@@ -1,0 +1,82 @@
+{
+  "schema": "mindie-l4-ablation-design/1",
+  "domain": "operators",
+  "candidate_id": "unit-deepgemm-ascend-residency-epilogue-and-peer-overlap-mutator",
+  "candidate_family": "deepgemm-ascend-residency-epilogue-and-peer-overlap",
+  "corpus_parent_revision": "130e216",
+  "experiment_status": "not_run_source_only",
+  "evidence_strength": "hypothesis",
+  "measurement_claims": [],
+  "conditions": {
+    "op_family": [
+      "matmul",
+      "grouped_gemm",
+      "sparse_mqa"
+    ],
+    "soc": [
+      "Ascend950"
+    ],
+    "dtype": [
+      "bfloat16",
+      "fp8_e4m3fn",
+      "fp4_e2m1"
+    ]
+  },
+  "source_files": {
+    "DeepGEMM-Ascend": {
+      "deep_gemm/include/deep_gemm/scheduler.hpp": "641703344aff7b29e6beda6f949976fd45473b38ef77c88329248b22ed218391",
+      "deep_gemm/include/deep_gemm/epilogue.hpp": "11a590647b6aee76effc87a29b43129d6bd85b62d5f9ba69bd50d4ee0618d74e",
+      "deep_gemm/include/deep_gemm/paged_sparse_mqa_logits.hpp": "fabb2f98bbc697b11d73c2c7b1c4de6229d7e51dee2beb90accbb2d72b589ac2",
+      "deep_gemm/include/deep_gemm/mega_moe.hpp": "839a5c5cc3a9947e7ab6eadcb53723dbb310218e1eb4efd1eb9d1f63b29c5429"
+    }
+  },
+  "correctness_prerequisites": [
+    "Matched logical ports, group ends, ordered routes, dtype/scales and accumulation order",
+    "Fixed topology, software versions and timing scope within each pair",
+    "Exact traffic obligations and live buffer, flag and credit conservation",
+    "Completed output parity and l_star_us <= duration_us"
+  ],
+  "factors": [
+    {
+      "id": "resident_panel",
+      "hypothesis": "Retaining an eligible A or B panel lowers executed refill bytes at the corresponding boundary.",
+      "baseline": "Refill the eligible panel at each use.",
+      "candidate": "Retain it through the last legally placed consumer.",
+      "witness": "L1 refills, P05 bytes and worst-owner waits. A complete equal-panel 4×8 cold rectangle has 64 requests over 12 distinct panels under ideal retention.",
+      "falsifier": "Eligible repeated work shows no refill-byte reduction, an owner exceeds L1/flags, or output parity fails.",
+      "kind": "performance"
+    },
+    {
+      "id": "epilogue_materialization",
+      "hypothesis": "A resident AIV epilogue removes one BF16 GM store and reload for 4*M*N logical bytes.",
+      "baseline": "Materialize the dense BF16 epilogue input in GM.",
+      "candidate": "Hand off directly to the eligible AIV epilogue.",
+      "witness": "P03 source/destination bytes, MTE3 and terminal scale/output stores.",
+      "falsifier": "The paired ledger fails the 4*M*N delta, an observable intermediate was removed, or output/padding parity fails.",
+      "kind": "performance"
+    },
+    {
+      "id": "sparse_snapshot_reuse",
+      "hypothesis": "FIRST then REUSE replaces repeated selected-page gathers with 132*U or 68*U compact bytes per read.",
+      "baseline": "Use FIRST for each matching score invocation.",
+      "candidate": "Use FIRST once and REUSE on a valid generation.",
+      "witness": "Count page gathers, compact reads and writes, and the break-even reuse count with FIRST charged.",
+      "falsifier": "Reuse retains page-gather demand, stale generations pass admission, or matched logits differ.",
+      "kind": "performance"
+    },
+    {
+      "id": "megamoe_peer_overlap",
+      "hypothesis": "Legal peer windows hide part of pull/push service behind independent local work at fixed payload.",
+      "baseline": "Serialize eligible local work and peer service.",
+      "candidate": "Overlap only when both dependencies and resources allow it.",
+      "witness": "Paired peer/compute intervals, ring credit retirement, conserved payload and drained graph P50.",
+      "falsifier": "No peer/compute intersection is exposed, ordered completion or payload conservation fails, or paired drained graph P50 shows no improvement.",
+      "kind": "performance"
+    }
+  ],
+  "measurement_plan": [
+    "Run cold and explicitly seeded warm strata separately.",
+    "Change one factor at a time and record paired P50 and P95.",
+    "Record useful/issued Cube work, allocation peaks and MTE/P05/P19 counters."
+  ]
+}

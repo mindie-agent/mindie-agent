@@ -1,0 +1,46 @@
+{
+  "schema": "mindie-real-capture-slice/1",
+  "source_archive": "capture://mindie-sim-data/a5/2026-10-23/kimi-k3-longctx/k3lc-os1.tgz",
+  "source_archive_sha256": "8b74c09cfdbdb14d010f7c941b4911abc88e865a9d625e88813f4096ed91a00d",
+  "source_member": "raw/prof-export/op_summary_20261023053244.csv",
+  "source_member_sha256": "ab1d44d3613ecb92d71af6d790ab9dfc72be5aabfe92bf4f99d584fbd0f9e648",
+  "fixture_sha256": "2c83e56125e8a982a531d0d4acc5dbbd8d902a6743c8c64314ba734514a803ea",
+  "rows": [
+    {
+      "source_row": 74,
+      "source_line": 74,
+      "fixture_row": 2,
+      "start_us": "1792733126768950.711\t",
+      "task_id": "6198470",
+      "stream_id": "61"
+    },
+    {
+      "source_row": 30516,
+      "source_line": 30516,
+      "fixture_row": 3,
+      "start_us": "1792733131107373.271\t",
+      "task_id": "111829",
+      "stream_id": "3"
+    }
+  ],
+  "full_source_counts": {
+    "kind_total": 5451,
+    "tensor_metadata_present": 276,
+    "tensor_metadata_NA": 5175
+  },
+  "source_code_evidence": {
+    "path": "repository://refs/vllm-ascend-pr14768-quarot-acceptance-fix/vllm_ascend/ops/triton/kda/fused_norm_gate.py",
+    "sha256": "2a0061a14841d32f323e8bdf5e579eda05734d0b06cefa90659e795aca8bad04",
+    "checkout_head": "3b0310aa32d735e01172346d8dbdac987a7f4643",
+    "wrapper_lines": [
+      252,
+      278
+    ],
+    "kernel_lines": [
+      27,
+      96
+    ],
+    "status": "Local implementation corroborates x/gate final-axis reshape and primary-output-only wrapper. Not a captured image build identity."
+  },
+  "comparison_scope": "Active row geometry/weight descriptor only. Captured native ranks and order remain in Event; no inferred RMS/gate scalar flags, bias/residual absence, stride or auxiliary statistics."
+}

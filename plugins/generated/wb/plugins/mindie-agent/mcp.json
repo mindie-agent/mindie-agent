@@ -1,0 +1,63 @@
+{
+  "mcpServers": {
+    "mindie-agent": {
+      "command": "${MINDIE_DATA_HOME}/current/mindie_shim.py",
+      "args": [
+        "mcp",
+        "serve",
+        "--surface",
+        "all",
+        "--host",
+        "wb"
+      ],
+      "timeout": 660000,
+      "env": {
+        "PYTHONUTF8": "1",
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GCM_INTERACTIVE": "never"
+      },
+      "envVars": [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "SSL_CLIENT_CERT",
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+        "NODE_EXTRA_CA_CERTS",
+        "PIP_CERT",
+        "UV_SYSTEM_CERTS",
+        "UV_NATIVE_TLS",
+        "UV_CACHE_DIR",
+        "UV_INDEX_URL",
+        "UV_EXTRA_INDEX_URL",
+        "UV_PYTHON_DOWNLOADS",
+        "UV_OFFLINE",
+        "UV_PYTHON_INSTALL_MIRROR",
+        "PIP_INDEX_URL",
+        "PIP_TRUSTED_HOST",
+        "MINDIE_CONFIG_HOME",
+        "MINDIE_DATA_HOME",
+        "MINDIE_DIAGNOSTICS_ROOT",
+        "MINDIE_CA_BUNDLE",
+        "MINDIE_OFFLINE",
+        "MINDIE_CHANNEL_URL",
+        "MINDIE_DISABLE_UPDATE_CHECK",
+        "REMOTE_DEV_AUTH_DIR",
+        "REMOTE_DEV_STATE_DIR",
+        "GIT_SSL_CAINFO",
+        "GIT_SSL_CAPATH",
+        "GIT_SSH_COMMAND",
+        "SSH_AUTH_SOCK"
+      ]
+    }
+  }
+}

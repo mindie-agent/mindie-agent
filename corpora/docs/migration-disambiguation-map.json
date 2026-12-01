@@ -1,0 +1,21 @@
+{
+  "schema": "mindie-migration-disambiguation/1",
+  "entries": [
+    {
+      "source_repo": "knowledge-vllm-ascend",
+      "source_relpath": "vllm-ascend/ops/triton/unit-triton-ascend-dimension-merge-and-ub-multibuffer-mutator.md",
+      "original_unit_id": "unit-triton-ascend-dimension-merge-and-ub-multibuffer-mutator",
+      "target_unit_id": "unit-vllm-ascend-triton-dimension-merge-and-ub-multibuffer-mutator",
+      "target_relpath": "nodes/vllm-ascend/ops/triton/unit-vllm-ascend-triton-dimension-merge-and-ub-multibuffer-mutator.md",
+      "body_sha256": "ebb6a98f89895bbca03261e38f766dcf3253c07d9d8eee342704fae5a75d6884"
+    },
+    {
+      "source_repo": "knowledge-vllm-ascend",
+      "source_relpath": "vllm-ascend/ops/triton/unit-triton-ascend-tiling-persistent-grid-and-ub-budget-workflow.md",
+      "original_unit_id": "unit-triton-ascend-tiling-persistent-grid-and-ub-budget-workflow",
+      "target_unit_id": "unit-vllm-ascend-triton-tiling-persistent-grid-and-ub-budget-workflow",
+      "target_relpath": "nodes/vllm-ascend/ops/triton/unit-vllm-ascend-triton-tiling-persistent-grid-and-ub-budget-workflow.md",
+      "body_sha256": "45413b6d2d1287dfec3d5087f44a2d94b5d55cb90e5d79e7e104d2fb2b562ce6"
+    }
+  ]
+}

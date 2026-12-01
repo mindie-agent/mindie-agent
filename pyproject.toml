@@ -1,0 +1,93 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mindie-agent"
+version = "0.2.0"
+description = "Ascend NPU AI engineering substrate: remote execution, daemonless coordination, graded knowledge, diagnostics, and profiling/simulation bridges."
+readme = "README.md"
+license = "MulanPSL-2.0"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
+requires-python = ">=3.11"
+authors = [{ name = "Ascend MindIE-Agent Contributors" }]
+keywords = ["ascend", "npu", "mindie", "mcp", "ai-agent"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "Operating System :: POSIX :: Linux",
+  "Operating System :: MacOS",
+  "Operating System :: Microsoft :: Windows",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+]
+# Runtime third-party dependencies are strictly limited to PyYAML + packaging (<5 MB).
+dependencies = [
+  "PyYAML>=6.0,<7",
+  "packaging>=24.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.3.0",
+  "ruff>=0.8.0",
+]
+streaming = [
+  "ijson>=3.4,<4",
+]
+
+[project.scripts]
+mindie-agent = "mindie_agent.cli:main"
+mindie = "mindie_agent.cli:main"
+mindie-askpass = "mindie_agent.remote.auth:askpass_main"
+
+[project.urls]
+Homepage = "https://gitcode.com/Ascend/MindIE-Agent"
+Repository = "https://gitcode.com/Ascend/MindIE-Agent"
+
+[tool.hatch.build.targets.wheel]
+packages = ["mindie_agent"]
+exclude = [
+  "**/__pycache__",
+  "**/*.pyc",
+  "**/*.pyo",
+  "**/.DS_Store",
+  "**/AGENTS.md",
+]
+
+[tool.hatch.build.targets.sdist]
+only-include = ["mindie_agent", "packages/mindie-host-js", "plugins/ssot.yaml", "plugins/templates", "skills", "pyproject.toml", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md"]
+exclude = ["**/__pycache__", "**/*.pyc", "**/*.pyo", "**/.DS_Store", "**/AGENTS.md"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"plugins/ssot.yaml" = "mindie_agent/install/_bundled/plugins/ssot.yaml"
+"plugins/templates/SKILL.md.tmpl" = "mindie_agent/install/_bundled/plugins/templates/SKILL.md.tmpl"
+"packages/mindie-host-js/package.json" = "mindie_agent/install/_bundled/mindie-host-js/package.json"
+"packages/mindie-host-js/index.mjs" = "mindie_agent/install/_bundled/mindie-host-js/index.mjs"
+"packages/mindie-host-js/win_process.mjs" = "mindie_agent/install/_bundled/mindie-host-js/win_process.mjs"
+"packages/mindie-host-js/paths.mjs" = "mindie_agent/install/_bundled/mindie-host-js/paths.mjs"
+"packages/mindie-host-js/index.d.ts" = "mindie_agent/install/_bundled/mindie-host-js/index.d.ts"
+"skills/mindie-optimize/SKILL.md" = "mindie_agent/install/_bundled/skills/mindie-optimize/SKILL.md"
+"skills/mindie-workflows/SKILL.md" = "mindie_agent/install/_bundled/skills/mindie-workflows/SKILL.md"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = ["mindie_agent", "tests", "scripts"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF100"]
+ignore = ["E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+markers = [
+  "tier0: Pure in-memory unit tests (<5s)",
+  "tier1: Local process/SQLite/filesystem integration tests (<15s)",
+  "live_npu: Live Ascend A2/A3/A5 hardware tests (<25s, skipped unless explicitly enabled)",
+  "live_host: Live 8-host CLI & canary smoke tests (<90s)",
+  "archive_integration: Opt-in heavy archive fixtures (skipped unless explicitly selected)",
+  "case_timeout(seconds): Explicit per-test-case wall-clock timeout budget in seconds (overrides tier default)",
+]

@@ -1,0 +1,16 @@
+- insert:
+    - id: mindie-agent-skill
+      name: "@deepseek-ai/dsh-skill-filesystem"
+      config:
+        providerName: mindie-agent
+        includeDefaultRoots: false
+        watch: false
+        customSkillDirs:
+          - "./skills"
+    - id: mindie-agent-host
+      name: "./index.mjs"
+      config:
+        mcpPluginUrl: !!js >-
+          process.getBuiltinModule('node:url').pathToFileURL(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('@deepseek-ai/dsh-mcp-client')).href
+      inject:
+        - agents

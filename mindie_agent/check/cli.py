@@ -1,0 +1,608 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
+# MindIE is licensed under Mulan PSL v2.
+# You can use this software according to the terms and conditions of the Mulan PSL v2.
+# You may obtain a copy of Mulan PSL v2 at:
+#          http://license.coscl.org.cn/MulanPSL2
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+# See the Mulan PSL v2 for more details.
+
+"""CLI entrypoints for `mindie-agent check {checkpoint, env, preflight}` on `core/cli_kit.py`.
+
+[Role] Parse command-line options for zero-NPU checkpoint, environment, and combined preflight
+checks and emit canonical `mindie.result/1` JSON envelopes or compact human text.
+[Invariants]
+- Strictly zero `torch` / `torch_npu` imports.
+- Uses `core/cli_kit.py` (`AgentArgumentParser`, `--schema`, `--input-file`, `emit_tool_result`,
+  `emit_error_result`) with zero raw stderr under `--json`.
+- Unified exit codes `{0, 1, 2, 3, 4, 10, 11, 130}`: `0`=valid/ok/warning, `3`=domain conflict/invalid,
+  `2`=CLI usage/input error, `1`=I/O or scan failure.
+- Always precedes `except OSError:` with `except TimeoutError: raise`.
+[Timeouts & Locks] Pure thin CLI dispatch.
+[Side-Effect Policy] Writes only to stdout/stderr (plus optional >16 KiB spill via `cli_kit`).
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from collections.abc import Callable, Sequence
+from dataclasses import replace
+
+from mindie_agent.check.api import (
+    CheckpointPreflightReport,
+    EnvCheckReport,
+    PreflightCombinedReport,
+)
+from mindie_agent.check.checkpoint import check_checkpoint, parse_target_and_path
+from mindie_agent.check.env_check import ENV_VALIDATORS, check_env
+from mindie_agent.check.hccl_shm import DEFAULT_SHM_DIR
+from mindie_agent.core.cli_kit import (
+    AgentArgumentParser,
+    InputPayloadError,
+    apply_input_file_defaults,
+    emit_error_result,
+    emit_tool_result,
+    parse_with_exit_guard,
+    reconfigure_stdio_utf8,
+    resolve_subparser,
+    scan_cli_modes,
+)
+from mindie_agent.core.observability import generate_op_id
+from mindie_agent.core.outcome import (
+    EffectState,
+    ExitCode,
+    MindieCoreError,
+    OutcomeState,
+    SubmissionState,
+)
+from mindie_agent.core.result import InputRepairHint, ToolResult, build_error_result
+
+__all__ = (
+    "cmd_checkpoint",
+    "cmd_env",
+    "cmd_preflight",
+    "main",
+)
+
+
+def _format_checkpoint_text(report: CheckpointPreflightReport) -> str:
+    lines = [
+        f"checkpoint: {report.model_dir} ({'VALID' if report.valid else 'INVALID'})",
+        (
+            f"  shards={report.shard_count} total={report.total_weight_gib:.2f} GiB "
+            f"per_die={report.estimated_per_die_weight_gib:.2f} GiB "
+            f"(tp={report.tp_size}, ep={report.ep_size})"
+        ),
+    ]
+    if report.head_dim is not None:
+        lines.append(
+            f"  head_dim={report.head_dim} elem_bytes={report.head_dim_elem_bytes} "
+            f"ub_32b_aligned={report.ub_32b_aligned}"
+        )
+    for issue in report.issues:
+        lines.append(f"  [{issue.severity.upper()}] {issue.code}: {issue.detail}")
+        if issue.remediation:
+            lines.append(f"    -> {issue.remediation}")
+    return "\n".join(lines) + "\n"
+
+
+def _format_env_text(report: EnvCheckReport) -> str:
+    target_label = report.target or "local"
+    lines = [
+        f"env ({report.framework} @ {target_label}): {report.status.upper()}",
+    ]
+    for issue in (*report.conflicts, *report.warnings):
+        lines.append(f"  [{issue.severity.upper()}] {issue.code}: {issue.detail}")
+        if issue.remediation:
+            lines.append(f"    -> {issue.remediation}")
+    if report.recommended_env:
+        lines.append("  recommended_env:")
+        for key, val in report.recommended_env:
+            lines.append(f"    export {key}={val}")
+    return "\n".join(lines) + "\n"
+
+
+def _format_preflight_text(report: PreflightCombinedReport) -> str:
+    parts = [_format_env_text(report.env)]
+    if report.checkpoint is not None:
+        parts.append(_format_checkpoint_text(report.checkpoint))
+    return "".join(parts)
+
+
+def _build_checkpoint_parser(
+    parser: AgentArgumentParser | None = None,
+) -> AgentArgumentParser:
+    if parser is None:
+        parser = AgentArgumentParser(
+            prog="mindie-agent check checkpoint",
+            description="Zero-NPU 8-byte safetensors header checkpoint preflight.",
+        )
+    parser.add_argument(
+        "model_spec",
+        nargs="?",
+        default=None,
+        help="Local checkpoint dir or <target>:<remote_dir>.",
+    )
+    parser.add_argument("--target", default=None, help="Optional remote target alias.")
+    parser.add_argument("--tp", type=int, default=1, help="Tensor parallel size (>=1).")
+    parser.add_argument("--ep", type=int, default=1, help="Expert parallel size (>=1).")
+    parser.add_argument("--dtype", default=None, help="Override activation/attention dtype.")
+    parser.add_argument(
+        "--per-die-hbm-gb",
+        type=float,
+        default=None,
+        help="Per-Die HBM capacity in GB for fit check.",
+    )
+    parser.add_argument(
+        "--input-file",
+        default=None,
+        help="JSON input file (or '-') supplying option defaults.",
+    )
+    parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
+    parser.add_argument("--schema", action="store_true", help="Emit CLI schema JSON and exit.")
+    return parser
+
+
+def _build_env_parser(
+    parser: AgentArgumentParser | None = None,
+) -> AgentArgumentParser:
+    if parser is None:
+        parser = AgentArgumentParser(
+            prog="mindie-agent check env",
+            description="Zero-NPU Ascend runtime environment & /dev/shm/hccl* preflight.",
+        )
+    parser.add_argument("target", nargs="?", default=None, help="Optional remote target alias.")
+    parser.add_argument(
+        "--target",
+        dest="target_flag",
+        default=None,
+        help="Optional remote target alias (alternative to positional target).",
+    )
+    parser.add_argument(
+        "--framework",
+        default="vllm-ascend",
+        choices=tuple(sorted(ENV_VALIDATORS)),
+        help="Target inference framework ruleset.",
+    )
+    parser.add_argument("--pid", type=int, default=None, help="Inspect /proc/<pid>/environ.")
+    parser.add_argument(
+        "--check-shm",
+        action="store_true",
+        help="Perform read-only /dev/shm/hccl* hygiene scan.",
+    )
+    parser.add_argument(
+        "--shm-dir",
+        default=DEFAULT_SHM_DIR,
+        help="Override shared-memory directory (read-only).",
+    )
+    parser.add_argument("--enforce-eager", action="store_true", help="Mark eager mode active.")
+    parser.add_argument(
+        "--enable-custom-ops", action="store_true", help="Mark AscendC custom ops active."
+    )
+    parser.add_argument("--multi-node", action="store_true", help="Mark multi-node deployment.")
+    parser.add_argument(
+        "--enable-sleep-mode", action="store_true", help="Mark CaMem sleep mode active."
+    )
+    parser.add_argument(
+        "--dynamic-shape-or-moe",
+        action="store_true",
+        help="Mark dynamic-shape or MoE workload active.",
+    )
+    parser.add_argument(
+        "--input-file",
+        default=None,
+        help="JSON input file (or '-') supplying option defaults.",
+    )
+    parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
+    parser.add_argument("--schema", action="store_true", help="Emit CLI schema JSON and exit.")
+    return parser
+
+
+def _build_preflight_parser(
+    parser: AgentArgumentParser | None = None,
+) -> AgentArgumentParser:
+    if parser is None:
+        parser = AgentArgumentParser(
+            prog="mindie-agent check preflight",
+            description="Combined zero-NPU Ascend environment and optional checkpoint preflight.",
+        )
+    parser.add_argument("--target", default=None, help="Optional remote target alias.")
+    parser.add_argument("--model", default=None, help="Optional model checkpoint directory.")
+    parser.add_argument("--tp", type=int, default=1, help="Tensor parallel size (>=1).")
+    parser.add_argument("--ep", type=int, default=1, help="Expert parallel size (>=1).")
+    parser.add_argument("--dtype", default=None, help="Override activation/attention dtype.")
+    parser.add_argument(
+        "--per-die-hbm-gb",
+        type=float,
+        default=None,
+        help="Per-Die HBM capacity in GB for fit check.",
+    )
+    parser.add_argument(
+        "--framework",
+        default="vllm-ascend",
+        choices=tuple(sorted(ENV_VALIDATORS)),
+        help="Target inference framework ruleset.",
+    )
+    parser.add_argument("--pid", type=int, default=None, help="Inspect /proc/<pid>/environ.")
+    parser.add_argument(
+        "--check-shm",
+        action="store_true",
+        help="Perform read-only /dev/shm/hccl* hygiene scan.",
+    )
+    parser.add_argument(
+        "--shm-dir",
+        default=DEFAULT_SHM_DIR,
+        help="Override shared-memory directory (read-only).",
+    )
+    parser.add_argument("--enforce-eager", action="store_true", help="Mark eager mode active.")
+    parser.add_argument(
+        "--enable-custom-ops", action="store_true", help="Mark AscendC custom ops active."
+    )
+    parser.add_argument("--multi-node", action="store_true", help="Mark multi-node deployment.")
+    parser.add_argument(
+        "--enable-sleep-mode", action="store_true", help="Mark CaMem sleep mode active."
+    )
+    parser.add_argument(
+        "--dynamic-shape-or-moe",
+        action="store_true",
+        help="Mark dynamic-shape or MoE workload active.",
+    )
+    parser.add_argument(
+        "--input-file",
+        default=None,
+        help="JSON input file (or '-') supplying option defaults.",
+    )
+    parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
+    parser.add_argument("--schema", action="store_true", help="Emit CLI schema JSON and exit.")
+    return parser
+
+
+def _build_root_parser() -> AgentArgumentParser:
+    parser = AgentArgumentParser(
+        prog="mindie-agent check",
+        description="Zero-NPU Ascend environment, checkpoint, and combined preflight checks.",
+    )
+    parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
+    parser.add_argument("--schema", action="store_true", help="Emit CLI schema JSON and exit.")
+    sub = parser.add_subparsers(dest="subcommand")
+    _build_checkpoint_parser(sub.add_parser("checkpoint", help="8-byte safetensors header checkpoint preflight.", description="8-byte safetensors header checkpoint preflight."))
+    _build_env_parser(sub.add_parser("env", help="Ascend runtime environment & /dev/shm/hccl* preflight.", description="Ascend runtime environment & /dev/shm/hccl* preflight."))
+    _build_preflight_parser(sub.add_parser("preflight", help="Combined environment + optional checkpoint preflight.", description="Combined environment + optional checkpoint preflight."))
+    return parser
+
+
+_PRECONNECT_SSH_255_NEEDLES: tuple[str, ...] = (
+    "ssh_255_preconnect",
+    "ssh_255_non_pubkey",
+    "ssh_connect_refused",
+    "ssh_connect_uncertain",
+    "connection refused",
+    "connection timed out",
+    "operation timed out",
+    "could not resolve hostname",
+    "name or service not known",
+    "no route to host",
+    "network is unreachable",
+    "host key verification failed",
+    "permission denied (publickey",
+    "pubkey_auth_failed",
+    "ssh_255",
+)
+
+
+def _emit_check_exception(exc: BaseException, *, as_json: bool) -> int:
+    """Emit check CLI exceptions honestly; pre-connect ssh_255 never reports submission='uncertain'."""
+    if isinstance(exc, (MindieCoreError, ValueError, OSError, KeyboardInterrupt)):
+        return emit_error_result(exc, as_json=as_json)
+
+    from mindie_agent.remote.api import RemoteError
+
+    if not isinstance(exc, RemoteError):
+        raise exc
+
+    code = str(exc.code or "REMOTE_ERROR")
+    details = exc.details if isinstance(exc.details, dict) else {}
+    reason = str(details.get("reason", ""))
+    combined_low = f"{code} {reason} {exc}".lower()
+    is_ssh_255 = (
+        details.get("exit_code") == 255
+        or "ssh_255" in combined_low
+        or code.lower().startswith("ssh_connect_")
+    )
+    is_post_ready = "post_ready" in combined_low
+    is_preconnect_not_sent = (
+        exc.submission_state is SubmissionState.NOT_SENT
+        or (
+            is_ssh_255
+            and not is_post_ready
+            and any(needle in combined_low for needle in _PRECONNECT_SSH_255_NEEDLES)
+        )
+    )
+
+    remediation = ""
+    reconcile = None
+    retryable = False
+    exit_code = ExitCode.RUNTIME_ERROR
+    effect = EffectState.FAILED
+    if is_preconnect_not_sent:
+        effect = EffectState.NOT_APPLIED
+        is_auth_fail = (
+            "pubkey_auth" in combined_low
+            or "pubkey_denied" in combined_low
+            or "permission denied (publickey" in combined_low
+            or "auth" in code.lower()
+        )
+        retryable = not is_auth_fail
+        remediation = "Verify SSH host reachability, port, credentials, or run `mindie-agent remote auth`."
+    elif exc.submission_state is SubmissionState.UNCERTAIN or exc.outcome is OutcomeState.UNKNOWN:
+        exit_code = ExitCode.UNCERTAIN
+        effect = EffectState.UNKNOWN
+        remediation = "Inspect target state over native SSH before retrying."
+        reconcile = getattr(exc, "reconcile_command", None)
+        reconcile = (reconcile.strip() if isinstance(reconcile, str) else "") or remediation
+
+    error = MindieCoreError(
+        str(exc), error_code=code, exit_code=exit_code, reportable=False,
+        remediation=remediation, effect_state=effect, retryable=retryable,
+        reconcile_command=reconcile,
+    )
+    result = build_error_result(error, op_id=generate_op_id())
+    if effect is EffectState.FAILED:
+        result = replace(result, submission=exc.submission_state)
+    return emit_tool_result(result, as_json=as_json)
+
+
+def _combine_model_spec(model_spec: str, target: str | None) -> str:
+    parsed_tgt, parsed_path = parse_target_and_path(model_spec)
+    if target is None or not str(target).strip():
+        return model_spec
+    clean_target = str(target).strip()
+    if clean_target == "local":
+        if parsed_tgt is not None:
+            raise InputPayloadError(
+                f"Conflicting target selectors: --target 'local' conflicts with remote model "
+                f"host {parsed_tgt!r} in {model_spec!r}.",
+                error_code="CONFLICTING_TARGET_SELECTORS",
+                remediation=(
+                    f"Use a single target: either `--target {parsed_tgt} --model {parsed_path}` "
+                    f"or `--model {parsed_tgt}:{parsed_path}` without `--target local`."
+                ),
+                input_repair=(
+                    InputRepairHint(
+                        field="target",
+                        problem=f"--target local conflicts with {parsed_tgt}:{parsed_path}",
+                        expected="A single matching target or omitted --target",
+                        suggestion="Omit `--target local` or pass a local path with `--target local`.",
+                        example=f"mindie-agent check preflight --target {parsed_tgt} --model {parsed_path} --json",
+                    ),
+                ),
+            )
+        return model_spec
+    if parsed_tgt is not None:
+        if parsed_tgt != clean_target:
+            raise InputPayloadError(
+                f"Conflicting target selectors: --target {clean_target!r} conflicts with model "
+                f"host {parsed_tgt!r} in {model_spec!r}.",
+                error_code="CONFLICTING_TARGET_SELECTORS",
+                remediation=(
+                    f"Specify one consistent host: `--target {clean_target} --model {parsed_path}` "
+                    f"or `--target {parsed_tgt} --model {parsed_path}`."
+                ),
+                input_repair=(
+                    InputRepairHint(
+                        field="model",
+                        problem=f"--target {clean_target!r} conflicts with --model {parsed_tgt!r}:...",
+                        expected=f"Bare path or matching {clean_target}:{parsed_path}",
+                        suggestion="Use one target across --target and --model.",
+                        example=f"mindie-agent check preflight --target {clean_target} --model {parsed_path} --json",
+                    ),
+                ),
+            )
+        return model_spec
+    return f"{clean_target}:{model_spec}"
+
+
+def cmd_checkpoint(argv: Sequence[str] | None = None) -> int:
+    """Execute `mindie-agent check checkpoint`."""
+    return _run_check(_build_checkpoint_parser(), argv, _check_checkpoint)
+
+
+def _check_checkpoint(ns: argparse.Namespace, as_json: bool) -> int:
+    if not ns.model_spec:
+        raise InputPayloadError(
+            "Missing required argument: model_spec",
+            error_code="INVALID_ARGUMENTS",
+            remediation="Provide a local checkpoint dir or <target>:<remote_dir> (or set model_spec in --input-file).",
+            input_repair=(
+                InputRepairHint(
+                    field="model_spec",
+                    problem="Missing required model_spec",
+                    expected="Local path or <target>:<remote_dir>",
+                    suggestion="Pass model_spec positionally or via --input-file.",
+                    example="mindie-agent check checkpoint /path/to/model --tp 2 --json",
+                ),
+            ),
+        )
+    effective_spec = _combine_model_spec(str(ns.model_spec), ns.target)
+    report = check_checkpoint(
+        effective_spec,
+        tp_size=int(ns.tp),
+        ep_size=int(ns.ep),
+        dtype=ns.dtype,
+        per_die_hbm_gb=ns.per_die_hbm_gb,
+    )
+
+    res = ToolResult(
+        outcome=OutcomeState.SUCCEEDED if report.valid else OutcomeState.FAILED,
+        op_id=generate_op_id(),
+        payload=report,
+        submission=SubmissionState.COMMITTED,
+        is_error=not report.valid,
+        exit_code=ExitCode.OK if report.valid else ExitCode.DOMAIN_GATE_3,
+        error_code=None if report.valid else "CHECKPOINT_PREFLIGHT_FAILED",
+        message=None if report.valid else f"Checkpoint preflight found {len(report.issues)} issue(s).",
+        remediation=(
+            report.issues[0].remediation
+            if (not report.valid and report.issues and report.issues[0].remediation)
+            else None
+        ),
+        reportable=False,
+        effect_state=EffectState.COMPLETED if report.valid else EffectState.FAILED,
+    )
+    return emit_tool_result(res, as_json=as_json, text_renderer=_format_checkpoint_text)
+
+
+def cmd_env(argv: Sequence[str] | None = None) -> int:
+    """Execute `mindie-agent check env`."""
+    return _run_check(_build_env_parser(), argv, _check_env)
+
+
+def _check_env(ns: argparse.Namespace, as_json: bool) -> int:
+    resolved_target = ns.target_flag if ns.target_flag is not None else ns.target
+    if resolved_target == "local":
+        resolved_target = None
+    report = check_env(
+        target=resolved_target,
+        framework=str(ns.framework),
+        pid=ns.pid,
+        check_shm=bool(ns.check_shm),
+        shm_dir=ns.shm_dir,
+        enforce_eager=bool(ns.enforce_eager),
+        enable_custom_ops=bool(ns.enable_custom_ops),
+        multi_node=bool(ns.multi_node),
+        enable_sleep_mode=bool(ns.enable_sleep_mode),
+        dynamic_shape_or_moe=bool(ns.dynamic_shape_or_moe),
+    )
+
+    res = ToolResult(
+        outcome=OutcomeState.SUCCEEDED if report.valid else OutcomeState.FAILED,
+        op_id=generate_op_id(),
+        payload=report,
+        submission=SubmissionState.COMMITTED,
+        is_error=not report.valid,
+        exit_code=ExitCode.OK if report.valid else ExitCode.DOMAIN_GATE_3,
+        error_code=None if report.valid else "ENV_PREFLIGHT_FAILED",
+        message=(
+            None
+            if report.valid
+            else f"Environment preflight found {len(report.conflicts)} conflict(s)."
+        ),
+        remediation=(
+            report.conflicts[0].remediation
+            if (not report.valid and report.conflicts and report.conflicts[0].remediation)
+            else None
+        ),
+        reportable=False,
+        effect_state=EffectState.COMPLETED if report.valid else EffectState.FAILED,
+    )
+    return emit_tool_result(res, as_json=as_json, text_renderer=_format_env_text)
+
+
+def cmd_preflight(argv: Sequence[str] | None = None) -> int:
+    """Execute `mindie-agent check preflight`."""
+    return _run_check(_build_preflight_parser(), argv, _check_preflight)
+
+
+def _check_preflight(ns: argparse.Namespace, as_json: bool) -> int:
+    effective_model_spec: str | None = None
+    if ns.model:
+        effective_model_spec = _combine_model_spec(str(ns.model), ns.target)
+    if ns.target == "local":
+        resolved_target: str | None = None
+    elif ns.target:
+        resolved_target = str(ns.target)
+    elif effective_model_spec is not None:
+        resolved_target, _ = parse_target_and_path(effective_model_spec)
+    else:
+        resolved_target = None
+
+    env_report = check_env(
+        target=resolved_target,
+        framework=str(ns.framework),
+        pid=ns.pid,
+        check_shm=bool(ns.check_shm),
+        shm_dir=ns.shm_dir,
+        enforce_eager=bool(ns.enforce_eager),
+        enable_custom_ops=bool(ns.enable_custom_ops),
+        multi_node=bool(ns.multi_node),
+        enable_sleep_mode=bool(ns.enable_sleep_mode),
+        dynamic_shape_or_moe=bool(ns.dynamic_shape_or_moe),
+    )
+    ckpt_report: CheckpointPreflightReport | None = None
+    if effective_model_spec is not None:
+        ckpt_report = check_checkpoint(
+            effective_model_spec,
+            tp_size=int(ns.tp),
+            ep_size=int(ns.ep),
+            dtype=ns.dtype,
+            per_die_hbm_gb=ns.per_die_hbm_gb,
+        )
+
+    valid = env_report.valid and (ckpt_report.valid if ckpt_report is not None else True)
+    combined = PreflightCombinedReport(
+        schema="mindie-preflight/1",
+        valid=valid,
+        target=resolved_target,
+        env=env_report,
+        checkpoint=ckpt_report,
+    )
+    res = ToolResult(
+        outcome=OutcomeState.SUCCEEDED if valid else OutcomeState.FAILED,
+        op_id=generate_op_id(),
+        payload=combined,
+        submission=SubmissionState.COMMITTED,
+        is_error=not valid,
+        exit_code=ExitCode.OK if valid else ExitCode.DOMAIN_GATE_3,
+        error_code=None if valid else "PREFLIGHT_FAILED",
+        message=None if valid else "Combined preflight checks reported blocking errors.",
+        reportable=False,
+        effect_state=EffectState.COMPLETED if valid else EffectState.FAILED,
+    )
+    return emit_tool_result(res, as_json=as_json, text_renderer=_format_preflight_text)
+
+
+_CHECK_HANDLERS = {"checkpoint": _check_checkpoint, "env": _check_env, "preflight": _check_preflight}
+
+
+def _run_check(
+    parser: AgentArgumentParser,
+    argv: Sequence[str] | None,
+    handler: Callable[[argparse.Namespace, bool], int] | None = None,
+) -> int:
+    reconfigure_stdio_utf8()
+    args = list(sys.argv[1:] if argv is None else argv)
+    as_json, _ = scan_cli_modes(args)
+    leaf = resolve_subparser(parser, args)
+    if isinstance(leaf, AgentArgumentParser):
+        # Argparse passes child parsers only the arguments after the subcommand.
+        leaf._agent_json_mode = as_json
+    ns = parse_with_exit_guard(parser, args)
+    if isinstance(ns, int):
+        return ns
+    as_json = as_json or ns.as_json
+    if handler is None:
+        handler = _CHECK_HANDLERS.get(ns.subcommand)
+    try:
+        if handler is None:
+            if not as_json:
+                parser.print_usage()
+                return 0
+            raise InputPayloadError(
+                "Missing check subcommand (expected checkpoint, env, or preflight).",
+                error_code="INVALID_ARGUMENTS",
+                remediation="Run 'mindie-agent check --schema'.",
+            )
+        if ns.input_file is not None:
+            apply_input_file_defaults(leaf, ns, ns.input_file, cli_argv=args)
+        return handler(ns, as_json)
+    except TimeoutError:
+        raise
+    except (Exception, KeyboardInterrupt) as exc:
+        return _emit_check_exception(exc, as_json=as_json)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Dispatch Check commands with the shared JSON and schema flags."""
+    return _run_check(_build_root_parser(), argv)

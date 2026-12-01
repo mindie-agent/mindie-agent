@@ -1,0 +1,136 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
+# MindIE is licensed under Mulan PSL v2.
+# You can use this software according to the terms and conditions of the Mulan PSL v2.
+# You may obtain a copy of Mulan PSL v2 at:
+#          http://license.coscl.org.cn/MulanPSL2
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+# See the Mulan PSL v2 for more details.
+
+"""[Role] Frozen public data contracts for mindie_agent.check (zero-NPU preflight).
+
+[Invariants] Zero runtime I/O, zero torch/torch_npu imports; all boundary DTOs are
+@dataclass(frozen=True, slots=True) + Literal.
+[Timeouts & Locks] Pure type declarations only.
+[Side-Effect Policy] None.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Literal
+
+PreflightSeverity = Literal["error", "warning", "info"]
+TensorRole = Literal["routed_expert", "shared_expert", "attention", "lm_head_or_embed", "other"]
+
+
+@dataclass(frozen=True, slots=True)
+class PreflightIssue:
+    """Structured preflight finding shared by `check checkpoint` and `check env`."""
+
+    code: str
+    severity: PreflightSeverity
+    detail: str
+    remediation: str
+    env_keys: tuple[str, ...] = ()
+    affected_shards: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class TensorRoleBreakdown:
+    """Per-role tensor byte accounting from 8B safetensors headers."""
+
+    role: TensorRole
+    tensor_count: int
+    total_bytes: int
+    dtypes: tuple[tuple[str, int], ...]  # (dtype_name, bytes)
+    per_die_bytes: int  # Sharded by tp/ep rule
+
+
+@dataclass(frozen=True, slots=True)
+class CheckpointPreflightReport:
+    """Result of `mindie-agent check checkpoint` (`mindie-checkpoint-preflight/1`)."""
+
+    schema: Literal["mindie-checkpoint-preflight/1"]
+    valid: bool
+    target: str | None  # None when local; target alias/addr when remote
+    model_dir: str
+    executed_remotely: bool
+    elapsed_ms: int
+    tp_size: int
+    ep_size: int
+    per_die_hbm_gb: float | None
+    shard_count: int
+    missing_shards: tuple[str, ...]
+    truncated_shards: tuple[str, ...]
+    declared_quantization: str | None
+    total_weight_gib: float
+    estimated_per_die_weight_gib: float
+    head_dim: int | None
+    head_dim_elem_bytes: int | None
+    ub_32b_aligned: bool | None
+    role_breakdown: tuple[TensorRoleBreakdown, ...]
+    issues: tuple[PreflightIssue, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class StaleShmEntry:
+    """Read-only stale `/dev/shm/hccl*` hygiene observation (`COOC-30`)."""
+
+    path: str
+    size_bytes: int
+    age_seconds: int
+    stale_candidate: bool
+    deletion_authorized: Literal[False] = False
+    suggested_cleanup_cmd: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class HostEnvProbe:
+    """Sanitized single-RTT Ascend host/container readiness probe."""
+
+    is_container: bool
+    cann_home: str | None
+    cann_version: str | None
+    cann_env_sourced: bool
+    driver_version: str | None
+    davinci_devices: tuple[str, ...]
+    visible_devices_env: str | None
+    shm_total_mb: int | None
+    shm_free_mb: int | None
+    ulimit_nofile_soft: int | None
+    ulimit_memlock_kb: int | None  # None = unlimited
+
+
+@dataclass(frozen=True, slots=True)
+class EnvCheckReport:
+    """Result of `mindie-agent check env` (`mindie-env-preflight/1`)."""
+
+    schema: Literal["mindie-env-preflight/1"]
+    valid: bool
+    status: Literal["ok", "warning", "invalid"]
+    framework: Literal["vllm-ascend"]
+    target: str | None
+    executed_remotely: bool
+    pid_inspected: int | None
+    elapsed_ms: int
+    conflicts: tuple[PreflightIssue, ...]  # severity == "error"
+    warnings: tuple[PreflightIssue, ...]  # severity == "warning"
+    recommended_env: tuple[tuple[str, str], ...]
+    stale_hccl_shm: tuple[StaleShmEntry, ...] = ()
+    shm_entries_scanned: int = 0
+    shm_truncated: bool = False
+    deletion_authorized: Literal[False] = False
+    host_probe: HostEnvProbe | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PreflightCombinedReport:
+    """Combined 1-shot preflight report (`mindie-preflight/1`) for `check preflight`."""
+
+    schema: Literal["mindie-preflight/1"]
+    valid: bool
+    target: str | None
+    env: EnvCheckReport
+    checkpoint: CheckpointPreflightReport | None = None

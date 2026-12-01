@@ -1,0 +1,81 @@
+name: MindIE-Agent Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: "Monotonic release-channel revision (>=1)"
+        required: false
+        default: "1"
+
+permissions:
+  contents: read
+
+jobs:
+  verify-and-build-release:
+    name: Build & Verify Release Artifacts (R3 + R7 + 9 CI Gates)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install build and gate dependencies
+        run: python -m pip install --upgrade pip && pip install build pytest ruff PyYAML packaging
+      - name: Run all 9 CI gates
+        run: |
+          python3 scripts/ci/check_lf_eol.py
+          python3 scripts/ci/check_docs_and_agents.py
+          python3 scripts/ci/check_no_raw_kill0.py
+          python3 scripts/ci/check_timeout_before_oserror.py
+          python3 scripts/ci/check_win_no_window.py
+          python3 scripts/ci/check_cross_platform_safety.py
+          python3 scripts/ci/check_dfx_no_silent_suppression.py
+          python3 scripts/ci/check_enterprise_net_invariants.py
+          python3 scripts/ci/check_license_headers.py
+          python3 corpora/scripts/publication_check.py --root corpora
+          node --test packages/mindie-host-js/test.mjs
+      - name: Stage core dependency wheels (PyYAML + packaging)
+        run: |
+          mkdir -p dist/dep-wheels
+          python -m pip download --only-binary=:all: -d dist/dep-wheels "PyYAML>=6.0,<7" "packaging>=24.0"
+      - name: Build release directory (wheelhouse, corpora, SHA256SUMS, release-channel.json)
+        env:
+          PYTHONPATH: .
+        run: |
+          REV="${{ inputs.revision || '1' }}"
+          python3 scripts/release/build_release.py \
+            --output-dir dist/release \
+            --extra-wheelhouse dist/dep-wheels \
+            --corpora-dir corpora \
+            --revision "${REV}" \
+            --json
+      - name: Run R3 Consumer Gate
+        env:
+          PYTHONPATH: .
+        run: |
+          python3 scripts/release/check_r3_consumer.py \
+            --release-dir dist/release \
+            --ssot plugins/ssot.yaml \
+            --json
+      - name: Run R7 Isolated Wheel Smoke Gate
+        env:
+          PYTHONPATH: .
+        run: |
+          python3 scripts/release/check_r7_wheel_smoke.py \
+            --wheelhouse-dir dist/release/wheelhouse \
+            --repo-root . \
+            --json
+      - name: Upload verified release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: mindie-agent-release
+          path: dist/release

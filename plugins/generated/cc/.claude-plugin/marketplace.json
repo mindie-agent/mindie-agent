@@ -1,0 +1,11 @@
+{
+  "name": "mindie-agent-marketplace",
+  "version": "0.2.0",
+  "plugins": [
+    {
+      "name": "mindie-agent",
+      "version": "0.2.0",
+      "source": "."
+    }
+  ]
+}

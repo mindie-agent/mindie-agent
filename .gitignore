@@ -1,0 +1,44 @@
+# Python / Packaging / Test artifacts
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Node / JS host lib build caches
+node_modules/
+.npm/
+.bun/
+
+# Generated plugin build outputs
+plugins/dist/
+
+# MindIE runtime, local state, SQLite, leases & debug artifacts (NEVER commit)
+.dinf/
+.mindie/
+.mindie-local/
+state/
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.inuse
+.trash/
+plog/
+*.safetensors
+*.safetensors.zst
+*.pt
+*.bin
+
+# Local worktrees, editor & OS noise
+.worktrees/
+.DS_Store
+Thumbs.db
+*.swp
+*.orig

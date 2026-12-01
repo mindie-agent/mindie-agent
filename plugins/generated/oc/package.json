@@ -1,0 +1,13 @@
+{
+  "name": "@mindie-agent/oc-plugin",
+  "version": "0.2.0",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs"
+  },
+  "license": "MulanPSL-2.0",
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

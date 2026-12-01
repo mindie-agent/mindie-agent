@@ -1,0 +1,1073 @@
+{
+  "schema": "mindie-sim.stack-manifest/2",
+  "protocol_version": "mindie-sim.stack-adapter/1",
+  "stack_id": "vllm-ascend",
+  "name": "vllm-ascend",
+  "repository": "vllm-project/vllm-ascend",
+  "manifest_revision": "0744daac050fc7708e16a7d823e693fa4b55aace",
+  "baseline_revision": "0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+  "cann_toolkit_revision": "9.3.0-20261112_192141454",
+  "cann_ops_transformer_revision": "1.0.0",
+  "fla_npu_revision": "26.10.0+feature",
+  "description": "vLLM-Ascend@0744daa framework features with a sealed CANN release matrix and audited proposed bindings.",
+  "supported_domains": [
+    "llm",
+    "vlm"
+  ],
+  "supported_work_units": [
+    "prefill_decode_step",
+    "vision_encode"
+  ],
+  "supported_hardware_backends": [
+    "ascend"
+  ],
+  "supported_phases": [
+    "prefill",
+    "decode",
+    "mixed"
+  ],
+  "supported_checkpoint_formats": [
+    "modelslim_description",
+    "hf_quantization_config",
+    "unquantized_native",
+    "explicit_synthetic_preset"
+  ],
+  "supported_tracks": [
+    "eager",
+    "shipping",
+    "proposed",
+    "target"
+  ],
+  "supported_recipe_ids": [
+    "aclnn_mixed_quant_sparse_flash_mla",
+    "ascend_attn_res_prefix",
+    "ascend_causal_conv1d_update",
+    "ascend_gdn_decode",
+    "ascend_grouped_int32_dequant_swiglu",
+    "ascend_kda_mixed_projection",
+    "ascend_mla_prolog_v3",
+    "ascend_moe_init_routing_v3_mxfp8",
+    "ascend_paged_mla_decode_arch22",
+    "ascend_paged_mla_decode_arch35",
+    "ascend_prepared_mx32_matrix",
+    "ascend_shared_gate_up_int32",
+    "ascend_sparse_flash_attention_arch22",
+    "ascend_w4a8_msd_grouped_down",
+    "ascendc_grouped_nd_bf16",
+    "cann_bf16_lightning_indexer_v2_complete",
+    "cann_megamoe_fusion",
+    "cann_quant_lightning_indexer_v2_complete",
+    "gdn_prefill_arch35",
+    "triton_noncontiguous_conv_state_copy",
+    "v41_partial_rotary",
+    "vllm_ascend_attn_res_prefix",
+    "vllm_ascend_cann_compressor",
+    "vllm_ascend_cann_keypool_caller",
+    "vllm_ascend_draft_context_prolog_v3",
+    "vllm_ascend_fla_kda_recurrent",
+    "vllm_ascend_gdn_decode",
+    "vllm_ascend_group_list_prefix",
+    "vllm_ascend_kda_chunk_prepare_state",
+    "vllm_ascend_kda_chunk_state",
+    "vllm_ascend_kda_in_kernel_gates",
+    "vllm_ascend_kda_mixed_projection",
+    "vllm_ascend_mc2_unfused_w8a8",
+    "vllm_ascend_mla_head_padding",
+    "vllm_ascend_mla_prolog_v3",
+    "vllm_ascend_mxfp8_single_group_eager",
+    "vllm_ascend_native_norm",
+    "vllm_ascend_recurrent_kda_arch22",
+    "vllm_ascend_recurrent_kda_arch35",
+    "vllm_ascend_sharedkv_scfa",
+    "vllm_ascend_sparse_kv_offload",
+    "vllm_ascend_sparse_mla_metadata"
+  ],
+  "promoted_merged_prs": [
+    {
+      "pr": 15851,
+      "summary": "Kimi-K3 5L GQA DSpark dcp_sharded=False"
+    },
+    {
+      "pr": 20167,
+      "summary": "MiniMax-M3 7-token dense DSpark drafter adapter"
+    },
+    {
+      "pr": 20756,
+      "summary": "Qwen3.5/3.6/3.8-27B dense FlashComm sequence parallelism"
+    },
+    {
+      "pr": 20946,
+      "summary": "AscendStep5ForCausalLM, Step5 CSA region score, and 3L NextN MTP"
+    },
+    {
+      "pr": 21510,
+      "summary": "GLM-5.3-Flash KDA TPxPCP head/context sharding"
+    },
+    {
+      "pr": 21549,
+      "summary": "Kimi-K3 KDA RecoverSSM speculative state verification"
+    },
+    {
+      "pr": 21550,
+      "summary": "Step-5 Triton swiglustep clamped-SwiGLU kernel"
+    },
+    {
+      "pr": 21568,
+      "summary": "Qwen GDN RecoverSSM Triton kernels (Part 1)"
+    },
+    {
+      "pr": 21588,
+      "summary": "GLM-5.3-Flash NoPE C16 cann_ops_transformer.sparse_flash_mla"
+    },
+    {
+      "pr": 21751,
+      "summary": "Qwen4Exp pinned host UVA AscendPLEHostEmbedding (BF16/INT8/MXFP8)"
+    },
+    {
+      "pr": 21771,
+      "summary": "Qwen4Exp weight-free QSA native cann_ops_transformer.lightning_indexer"
+    },
+    {
+      "pr": 21941,
+      "summary": "Kimi-K3 KDA TPxPCP sharding (supersedes #21017)"
+    },
+    {
+      "pr": 22048,
+      "summary": "GLM-5.3-Flash chunk_kda(use_qk_l2norm_in_kernel=True)"
+    }
+  ],
+  "bindings": [
+    {
+      "mechanism_id": "aclgraph_decode_capture",
+      "state": "merged",
+      "ref": "vllm-project/vllm-ascend@0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+      "notes": "FULL_DECODE_ONLY and FULL_AND_PIECEWISE NPUGraph capture across vLLM-Ascend LLM/VLM models",
+      "provenance": {
+        "repository": "vllm-project/vllm-ascend",
+        "revision": "0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+        "relative_path": "vllm_ascend/platform.py",
+        "source_sha256": "75e8784f57fd5125ee29dd3407dab8b0cf43bf6532104fe5a89540bf7df41ddf"
+      },
+      "provenance_scope": "verified_mounted_baseline",
+      "capability_predicates": [
+        "workload_domain in ('llm', 'vlm')"
+      ],
+      "phase_scope": [
+        "decode",
+        "mixed"
+      ],
+      "binding_id": "aclgraph_decode_capture",
+      "legacy_lowering_pass_id": "aclgraph_decode_capture"
+    },
+    {
+      "mechanism_id": "sequence_parallel",
+      "state": "merged",
+      "ref": "vllm-project/vllm-ascend@0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+      "notes": "TP sequence parallelism including merged #20756 FlashComm dense SP for Qwen3.5/3.6/3.8-27B",
+      "provenance": {
+        "repository": "vllm-project/vllm-ascend",
+        "revision": "0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+        "relative_path": "vllm_ascend/patch/worker/patch_qwen3_5.py",
+        "source_sha256": "399b34cbe264ab2c2599c5390ad594e90f9b172125fec13decd87601ea20678e"
+      },
+      "provenance_scope": "verified_mounted_baseline",
+      "capability_predicates": [
+        "tp > 1"
+      ],
+      "phase_scope": [
+        "prefill",
+        "decode",
+        "mixed"
+      ],
+      "binding_id": "sequence_parallel_sharding",
+      "legacy_lowering_pass_id": "sequence_parallel_sharding"
+    },
+    {
+      "mechanism_id": "add_rmsnorm_quant_fusion",
+      "state": "merged",
+      "ref": "vllm-project/vllm-ascend@0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+      "notes": "AddRMSNormQuantPass and NormQuantFusionPass including A5 DYNAMIC_MX_QUANT_FUSION",
+      "provenance": {
+        "repository": "vllm-project/vllm-ascend",
+        "revision": "0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+        "relative_path": "vllm_ascend/compilation/passes/norm_quant_fusion_pass.py",
+        "source_sha256": "519038f25a5be25a1acf3cc784245036c700fb9771fa8d8fc5054d3c2bb6fa04"
+      },
+      "provenance_scope": "verified_mounted_baseline",
+      "capability_predicates": [
+        "has_quant_activation"
+      ],
+      "phase_scope": [
+        "prefill",
+        "decode",
+        "mixed"
+      ],
+      "binding_id": "norm_quant_fusion",
+      "legacy_lowering_pass_id": "norm_quant_fusion",
+      "lowering_pass_id": "norm_quant"
+    },
+    {
+      "mechanism_id": "mla_prolog_fusion",
+      "state": "merged",
+      "ref": "vllm-project/vllm-ascend@0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+      "notes": "MlaPrologV3/V4WeightNz native MXFP8/INT8/BF16 prolog fusion",
+      "provenance": {
+        "repository": "vllm-project/vllm-ascend",
+        "revision": "0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+        "relative_path": "vllm_ascend/attention/mla_v1.py",
+        "source_sha256": "f7f672e001651a748d2e88ef0f36797ef78db63321ac657f1c7a944c0f561c22"
+      },
+      "provenance_scope": "verified_mounted_baseline",
+      "capability_predicates": [
+        "has_mla",
+        "qk_rope_head_dim > 0",
+        "not mla_use_nope",
+        "not mla_qkv_a_gate_fused"
+      ],
+      "phase_scope": [
+        "prefill",
+        "decode",
+        "mixed"
+      ],
+      "binding_id": "mla_prolog_v3_fusion",
+      "legacy_lowering_pass_id": "mla_prolog_v3_fusion",
+      "lowering_pass_id": "mla_prolog_v3"
+    },
+    {
+      "mechanism_id": "attn_res_prefix_fusion",
+      "state": "merged",
+      "ref": "vllm-project/vllm-ascend@0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+      "notes": "Block Attention Residuals prefix kernel (Kimi-K3 family)",
+      "provenance": {
+        "repository": "vllm-project/vllm-ascend",
+        "revision": "0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+        "relative_path": "vllm_ascend/models/kimi_k3/kimi_k3.py",
+        "source_sha256": "aa666ec743d3c8cd10d58196be9e05d0606aa4ca89d14a94f327a75c9fd44613"
+      },
+      "provenance_scope": "verified_mounted_baseline",
+      "capability_predicates": [
+        "has_attn_res"
+      ],
+      "phase_scope": [
+        "prefill",
+        "decode",
+        "mixed"
+      ],
+      "binding_id": "attn_res_prefix_fusion",
+      "legacy_lowering_pass_id": "attn_res_prefix_fusion"
+    },
+    {
+      "mechanism_id": "recurrent_decode_native_kernels",
+      "state": "merged",
+      "ref": "vllm-project/vllm-ascend@0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+      "notes": "Arch22/Arch35 recurrent_gated_delta_rule & recurrent_kda (+ merged #21510, #21549, #21568, #21941)",
+      "provenance": {
+        "repository": "vllm-project/vllm-ascend",
+        "revision": "0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+        "relative_path": "vllm_ascend/ops/gdn.py",
+        "source_sha256": "b170b30626cf46bc4ec1e47080f9487c1e5443e51add42bb8c67bfd20a79fac4"
+      },
+      "provenance_scope": "verified_mounted_baseline",
+      "capability_predicates": [
+        "has_recurrent"
+      ],
+      "phase_scope": [
+        "decode",
+        "mixed"
+      ],
+      "binding_id": "recurrent_decode_native",
+      "legacy_lowering_pass_id": "recurrent_decode_native"
+    },
+    {
+      "mechanism_id": "kda_recoverssm_shipping",
+      "state": "merged",
+      "ref": "vllm-project/vllm-ascend#21549",
+      "notes": "Kimi-K3/K3.1 KDA RecoverSSM speculative state verification merged with DSpark",
+      "provenance": {
+        "repository": "vllm-project/vllm-ascend",
+        "revision": "0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+        "relative_path": "vllm_ascend/ops/triton/kda/recoverssm.py",
+        "source_sha256": "7db140838acc15653aa73cc9df1bdb8e0452545caf6ab583401565fa8d0a6252"
+      },
+      "provenance_scope": "verified_mounted_baseline",
+      "capability_predicates": [
+        "has_kda",
+        "speculative_k > 0"
+      ],
+      "phase_scope": [
+        "decode"
+      ],
+      "binding_id": "kda_recoverssm_verify",
+      "legacy_lowering_pass_id": "kda_recoverssm_verify"
+    },
+    {
+      "mechanism_id": "gdn_chunk64_prefill",
+      "state": "merged",
+      "ref": "vllm-project/vllm-ascend@405617bae227fe5b097ff163efaa60bb7f22c698",
+      "archs": [
+        "a5"
+      ],
+      "notes": "FLA_GDN_PREFILL Chunk64(use_exp2=True) merged on A5 for Hv/Hk in {1,2,3,4}",
+      "provenance": {
+        "repository": "flash-linear-attention-npu-a5",
+        "revision": "26.10.0+feature",
+        "relative_path": "fla_npu/opp/vendors/fla_npu_transformer/op_impl/ai_core/tbe/fla_npu_transformer_impl/dynamic/chunk_gated_delta_rule_fwd.py",
+        "source_sha256": "524967882b658fd57b7d5516deb518314fe231a2877885cf38d47d874db4dbb5"
+      },
+      "provenance_scope": "external_package_snapshot",
+      "capability_predicates": [
+        "has_gdn",
+        "gdn_hv_hk_ratio in (1, 2, 3, 4)"
+      ],
+      "phase_scope": [
+        "prefill",
+        "mixed"
+      ],
+      "binding_id": "gdn_chunk64_prefill",
+      "legacy_lowering_pass_id": "gdn_chunk64_prefill"
+    },
+    {
+      "mechanism_id": "cann_megamoe_fusion",
+      "state": "merged",
+      "ref": "vllm-project/vllm-ascend@0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+      "archs": [
+        "a5"
+      ],
+      "options": {
+        "enable_fused_mc2": 3
+      },
+      "notes": "CANN_MEGAMOE + CANN_MEGAMOE_MXFP + CANN_MEGAMOE_SHARED_EXPERT_FUSION (enable_fused_mc2=3) merged structurally on A5 MXFP MoE models",
+      "provenance": {
+        "repository": "vllm-project/vllm-ascend",
+        "revision": "0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+        "relative_path": "vllm_ascend/ops/fused_moe/moe_mlp.py",
+        "source_sha256": "7882f9d0847e0303c78f2b216cfc50da9d3d062d6bd6f0cd22c94d1c7e78af0e"
+      },
+      "provenance_scope": "verified_mounted_baseline",
+      "capability_predicates": [
+        "has_moe",
+        "ep > 1",
+        "has_mxfp_weights",
+        "ffn_activation != 'situ'"
+      ],
+      "phase_scope": [
+        "decode",
+        "mixed"
+      ],
+      "binding_id": "megamoe_shared_mxfp_a5",
+      "legacy_lowering_pass_id": "megamoe_shared_mxfp_a5"
+    },
+    {
+      "mechanism_id": "kda_in_kernel_l2norm",
+      "state": "merged",
+      "ref": "vllm-project/vllm-ascend@0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+      "notes": "PR #22048 merged for GLM-5.3-Flash (ops/kda.py passes use_qk_l2norm_in_kernel=True)",
+      "provenance": {
+        "repository": "vllm-project/vllm-ascend",
+        "revision": "0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+        "relative_path": "vllm_ascend/ops/kda.py",
+        "source_sha256": "db94b9d9c2a11d3d7d6fcc0e4619328b01deb74f486f74787a6fd28805fa2a4c"
+      },
+      "provenance_scope": "verified_mounted_baseline",
+      "capability_predicates": [
+        "has_kda",
+        "has_mhc_sinkhorn"
+      ],
+      "phase_scope": [
+        "prefill",
+        "decode",
+        "mixed"
+      ],
+      "binding_id": "kda_in_kernel_l2norm",
+      "legacy_lowering_pass_id": "kda_in_kernel_l2norm",
+      "lowering_pass_id": "kda_in_kernel_l2norm"
+    },
+    {
+      "mechanism_id": "qkv_norm_rope_fusion",
+      "state": "merged",
+      "ref": "vllm-project/vllm-ascend@0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+      "archs": [
+        "a2",
+        "a3"
+      ],
+      "notes": "GRAPH_QKV_NORM_ROPE_FUSION FX pass active on A2/A3",
+      "provenance": {
+        "repository": "vllm-project/vllm-ascend",
+        "revision": "0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+        "relative_path": "vllm_ascend/device/hardware_profile.py",
+        "source_sha256": "1a881d2d4b2d302c2958740927f89a09c3388f4e1bfac27afdc99616ea17d63e"
+      },
+      "provenance_scope": "verified_mounted_baseline",
+      "capability_predicates": [
+        "has_gqa or has_gdn"
+      ],
+      "phase_scope": [
+        "prefill",
+        "decode",
+        "mixed"
+      ],
+      "binding_id": "qkv_norm_rope",
+      "legacy_lowering_pass_id": "qkv_norm_rope",
+      "lowering_pass_id": "qkv_norm_rope"
+    },
+    {
+      "mechanism_id": "qkv_norm_rope_fusion",
+      "state": "merged",
+      "ref": "vllm-project/vllm-ascend@0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+      "archs": [
+        "a5"
+      ],
+      "notes": "Direct model-level Triton QKNorm+RoPE calls on A5",
+      "provenance": {
+        "repository": "vllm-project/vllm-ascend",
+        "revision": "0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+        "relative_path": "vllm_ascend/patch/worker/patch_qwen3_5.py",
+        "source_sha256": "399b34cbe264ab2c2599c5390ad594e90f9b172125fec13decd87601ea20678e"
+      },
+      "provenance_scope": "verified_mounted_baseline",
+      "capability_predicates": [
+        "has_gqa or has_gdn"
+      ],
+      "phase_scope": [
+        "prefill",
+        "decode",
+        "mixed"
+      ],
+      "binding_id": "qkv_norm_rope_triton",
+      "legacy_lowering_pass_id": "qkv_norm_rope_triton",
+      "lowering_pass_id": "qkv_norm_rope"
+    },
+    {
+      "mechanism_id": "gdn_chunk32_prefill",
+      "state": "merged",
+      "ref": "vllm-project/vllm-ascend@0744daac050fc7708e16a7d823e693fa4b55aace",
+      "archs": [
+        "a5"
+      ],
+      "notes": "Switch A5 GDN prefill to fla-npu Chunk32 (Hv/Hk in {1,2,3,4})",
+      "provenance": {
+        "repository": "vllm-project/vllm-ascend",
+        "revision": "0744daac050fc7708e16a7d823e693fa4b55aace",
+        "relative_path": "vllm_ascend/attention/gdn.py",
+        "source_sha256": "cbcea4de1e66ff3ef5852c9c633285923a23091e3e2b15e799d53b5f19e19786"
+      },
+      "upstream_pr_revision": "57de212f6a",
+      "provenance_scope": "verified_mounted_baseline",
+      "capability_predicates": [
+        "has_gdn",
+        "gdn_hv_hk_ratio in (1, 2, 3, 4)"
+      ],
+      "phase_scope": [
+        "prefill",
+        "mixed"
+      ],
+      "binding_id": "gdn_chunk32_prefill",
+      "legacy_lowering_pass_id": "gdn_chunk32_prefill"
+    },
+    {
+      "mechanism_id": "cann_megamoe_fusion",
+      "state": "unmerged_pr",
+      "ref": "vllm-project/vllm-ascend#22333",
+      "archs": [
+        "a5"
+      ],
+      "options": {
+        "enable_fused_mc2": 2
+      },
+      "notes": "Fix packed MXFP4 uint8 validation in MegaMoE(activation=situglu, enable_fused_mc2=2) on A5",
+      "provenance": {
+        "repository": "vllm-project/vllm-ascend",
+        "revision": "0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+        "relative_path": "vllm_ascend/ops/fused_moe/moe_mlp.py",
+        "source_sha256": "7882f9d0847e0303c78f2b216cfc50da9d3d062d6bd6f0cd22c94d1c7e78af0e"
+      },
+      "upstream_pr_revision": "a45c664d76",
+      "provenance_scope": "baseline_anchor_pr_revision_unreachable",
+      "capability_predicates": [
+        "has_moe",
+        "ep > 1",
+        "ffn_activation == 'situ'",
+        "has_fp4_or_w4a8_experts"
+      ],
+      "phase_scope": [
+        "decode",
+        "mixed"
+      ],
+      "binding_id": "megamoe_routed_situ_packed",
+      "legacy_lowering_pass_id": "megamoe_routed_situ_packed"
+    },
+    {
+      "mechanism_id": "unit_offset_rmsnorm_fusion",
+      "state": "unmerged_pr",
+      "ref": "vllm-project/vllm-ascend#21449",
+      "notes": "Pre-fold (1+w) GemmaRMSNorm gamma at load time structurally across all unit-offset RMSNorm models",
+      "provenance": {
+        "repository": "vllm-project/vllm-ascend",
+        "revision": "0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+        "relative_path": "vllm_ascend/ops/layernorm.py",
+        "source_sha256": "5d23daa6eba43ddcefcb7ef79a1a2894e3d38a90d9c02ddfe9120f88e8ef745d"
+      },
+      "upstream_pr_revision": "bbf28393cc",
+      "provenance_scope": "baseline_anchor_pr_revision_unreachable",
+      "capability_predicates": [
+        "has_unit_offset_rmsnorm"
+      ],
+      "phase_scope": [
+        "prefill",
+        "decode",
+        "mixed"
+      ],
+      "binding_id": "unit_offset_rmsnorm_prefold",
+      "legacy_lowering_pass_id": "unit_offset_rmsnorm_prefold",
+      "lowering_pass_id": "unit_offset_rmsnorm"
+    },
+    {
+      "mechanism_id": "mhc_boundary_fusion_overlap",
+      "state": "unmerged_pr",
+      "ref": "vllm-project/vllm-ascend#22142",
+      "notes": "Fuse DSV4.1 mhc_post_collapse_norm (<=72 rows) and overlap HcPreCoefficients with MoE",
+      "provenance": {
+        "repository": "vllm-project/vllm-ascend",
+        "revision": "0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+        "relative_path": "vllm_ascend/models/deepseek_v41/model.py",
+        "source_sha256": "1006ded6d3c5b394299bdabb7619752198adbd6ab3612c058ef3659bbf9e24c0"
+      },
+      "upstream_pr_revision": "09d2eaea4d",
+      "provenance_scope": "baseline_anchor_pr_revision_unreachable",
+      "capability_predicates": [
+        "has_mhc_sinkhorn"
+      ],
+      "phase_scope": [
+        "decode",
+        "mixed"
+      ],
+      "binding_id": "mhc_boundary_pr",
+      "legacy_lowering_pass_id": "mhc_boundary_pr",
+      "lowering_pass_id": "mhc_boundary_pr"
+    },
+    {
+      "mechanism_id": "mhc_boundary_fusion_overlap",
+      "state": "unmerged_pr",
+      "ref": "vllm-project/vllm-ascend#20824",
+      "notes": "Overlap Qwen4Exp low-rank HC injection on auxiliary stream (+ #21901 retiled Triton fallback)",
+      "provenance": {
+        "repository": "vllm-project/vllm-ascend",
+        "revision": "0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+        "relative_path": "vllm_ascend/ops/triton/qwen4_exp/hc.py",
+        "source_sha256": "28c6c8c6f26ff6c92023334eaed86d3c8606200dd27a67446cef1d624a0c1f91"
+      },
+      "upstream_pr_revision": "f7f43a0cec",
+      "provenance_scope": "baseline_anchor_pr_revision_unreachable",
+      "capability_predicates": [
+        "has_low_rank_hc"
+      ],
+      "phase_scope": [
+        "prefill",
+        "decode",
+        "mixed"
+      ],
+      "binding_id": "low_rank_hc_aux_overlap",
+      "legacy_lowering_pass_id": "low_rank_hc_aux_overlap"
+    },
+    {
+      "mechanism_id": "torch_compile_support",
+      "state": "unmerged_pr",
+      "ref": "vllm-project/vllm-ascend#22342",
+      "notes": "Remove do_not_compile=True on AscendStep5Model, unlocking npugraph_ex FX passes",
+      "provenance": {
+        "repository": "vllm-project/vllm-ascend",
+        "revision": "0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+        "relative_path": "vllm_ascend/models/step5/model.py",
+        "source_sha256": "193afc949e580505e5a7e1e48110d12efd58cbc911c60ad4f1692e107637c36e"
+      },
+      "upstream_pr_revision": "1921c8c1a1",
+      "provenance_scope": "baseline_anchor_pr_revision_unreachable",
+      "capability_predicates": [
+        "not supports_torch_compile"
+      ],
+      "phase_scope": [
+        "prefill",
+        "decode",
+        "mixed"
+      ],
+      "binding_id": "unlock_torch_compile_fx",
+      "legacy_lowering_pass_id": "unlock_torch_compile_fx"
+    },
+    {
+      "mechanism_id": "fp32_residual_norm_fusion",
+      "state": "unmerged_pr",
+      "ref": "vllm-project/vllm-ascend#22336",
+      "notes": "Fuse Step-5 FP32 residual accumulate + (1+w) RMSNorm + BF16 cast",
+      "provenance": {
+        "repository": "vllm-project/vllm-ascend",
+        "revision": "0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+        "relative_path": "vllm_ascend/models/step5/model.py",
+        "source_sha256": "193afc949e580505e5a7e1e48110d12efd58cbc911c60ad4f1692e107637c36e"
+      },
+      "upstream_pr_revision": "9656f0535a",
+      "provenance_scope": "baseline_anchor_pr_revision_unreachable",
+      "capability_predicates": [
+        "has_fp32_residual_norm"
+      ],
+      "phase_scope": [
+        "prefill",
+        "decode",
+        "mixed"
+      ],
+      "binding_id": "fp32_residual_norm_fusion",
+      "legacy_lowering_pass_id": "fp32_residual_norm_fusion",
+      "lowering_pass_id": "fp32_residual_norm"
+    },
+    {
+      "mechanism_id": "tp_mc2_overlap",
+      "state": "merged",
+      "ref": "vllm-project/vllm-ascend@0744daac050fc7708e16a7d823e693fa4b55aace",
+      "archs": [
+        "a5"
+      ],
+      "notes": "Dense MLP & MoE TP MC2 AllGatherMatmulV2 + MatmulReduceScatterV2 structurally on TP>1",
+      "provenance": {
+        "repository": "vllm-project/vllm-ascend",
+        "revision": "0744daac050fc7708e16a7d823e693fa4b55aace",
+        "relative_path": "vllm_ascend/compilation/passes/mm_reduce_scatter_fusion_pass.py",
+        "source_sha256": "5e67e099d20e82ef9490ada2f3c29abafa61dc25f5daa73d1c45ad186773903f"
+      },
+      "upstream_pr_revision": "2ed6a1dc5b",
+      "provenance_scope": "verified_mounted_baseline",
+      "capability_predicates": [
+        "tp > 1",
+        "sp_enabled"
+      ],
+      "phase_scope": [
+        "prefill",
+        "decode",
+        "mixed"
+      ],
+      "binding_id": "mm_reduce_scatter_fusion",
+      "legacy_lowering_pass_id": "mm_reduce_scatter_fusion",
+      "lowering_pass_id": "tp_mc2_overlap"
+    },
+    {
+      "mechanism_id": "csa2_indexer_epilogue_fusion",
+      "state": "unmerged_pr",
+      "ref": "vllm-project/vllm-ascend#21830",
+      "archs": [
+        "a5"
+      ],
+      "notes": "Fused dsv41_indexer_prologue (#21830), dsv41_attn_epilogue (#21826), Engram overlap (#22328)",
+      "provenance": {
+        "repository": "vllm-project/vllm-ascend",
+        "revision": "0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+        "relative_path": "vllm_ascend/models/deepseek_v41/indexer.py",
+        "source_sha256": "45ec4290a41c25497d3cadfdb40c7466b5a40ae467a76200d82d4fa34b15fa02"
+      },
+      "upstream_pr_revision": "cd12a9c7f4",
+      "provenance_scope": "baseline_anchor_pr_revision_unreachable",
+      "capability_predicates": [
+        "has_csa2_compressed_indexer"
+      ],
+      "phase_scope": [
+        "prefill",
+        "decode",
+        "mixed"
+      ],
+      "binding_id": "csa2_indexer_qw_prologue",
+      "legacy_lowering_pass_id": "csa2_indexer_qw_prologue"
+    },
+    {
+      "mechanism_id": "mqsmla_dsl_544_320",
+      "state": "unmerged_pr",
+      "ref": "cann/ops-transformer@2d3f4f6db0231ac2e9e487cf62e94f6e173eb946",
+      "archs": [
+        "a5"
+      ],
+      "notes": "Non-CANN TileLang DSL MixedQuantSparseFlashMla (544B FP8 window + 320B FP4 compressed KV) for A5 decode",
+      "provenance": {
+        "repository": "cann/ops-transformer",
+        "revision": "2d3f4f6db0231ac2e9e487cf62e94f6e173eb946",
+        "relative_path": "attention/mixed_quant_sparse_flash_mla/op_dsl/mixed_quant_sparse_flash_mla.py",
+        "source_sha256": "7202ee9ae83ac0ceb553b1d0aeeab1cb8bc7e4b05e9ef6e84356ea493e27d74c"
+      },
+      "provenance_scope": "external_package_snapshot",
+      "capability_predicates": [
+        "has_csa2_compressed_indexer"
+      ],
+      "phase_scope": [
+        "decode",
+        "mixed"
+      ],
+      "binding_id": "mqsmla_dsl_544_320",
+      "legacy_lowering_pass_id": "mqsmla_dsl_544_320"
+    },
+    {
+      "mechanism_id": "gdn_projection_multistream_overlap",
+      "state": "unmerged_pr",
+      "ref": "vllm-project/vllm-ascend#21037",
+      "notes": "Overlap GDN in_proj_ba on auxiliary NPU stream with in_proj_qkvz during ACLGraph decode",
+      "provenance": {
+        "repository": "vllm-project/vllm-ascend",
+        "revision": "0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+        "relative_path": "vllm_ascend/ops/gdn.py",
+        "source_sha256": "b170b30626cf46bc4ec1e47080f9487c1e5443e51add42bb8c67bfd20a79fac4"
+      },
+      "upstream_pr_revision": "12f1e61127",
+      "provenance_scope": "baseline_anchor_pr_revision_unreachable",
+      "capability_predicates": [
+        "has_gdn"
+      ],
+      "phase_scope": [
+        "decode",
+        "mixed"
+      ],
+      "binding_id": "gdn_projection_overlap",
+      "legacy_lowering_pass_id": "gdn_projection_overlap",
+      "lowering_pass_id": "gdn_projection_overlap"
+    },
+    {
+      "mechanism_id": "latent_moe_dspark_c8_mla",
+      "state": "unmerged_pr",
+      "ref": "vllm-project/vllm-ascend#22115",
+      "archs": [
+        "a3",
+        "a5"
+      ],
+      "notes": "5L MLA DSpark C8 QuantFlashMLA (#22115), Latent-MoE norm+quant overlap (#22450), KDA decode gate fusion (#22346)",
+      "provenance": {
+        "repository": "vllm-project/vllm-ascend",
+        "revision": "0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+        "relative_path": "vllm_ascend/models/kimi_k3/kimi_k3_dspark.py",
+        "source_sha256": "6af8077aab72054aca0df8d3dd97e1ece568acd4c32976015e30b9f61f0a63d6"
+      },
+      "upstream_pr_revision": "2f91831ee2",
+      "provenance_scope": "baseline_anchor_pr_revision_unreachable",
+      "capability_predicates": [
+        "has_dspark_mla_draft"
+      ],
+      "phase_scope": [
+        "prefill",
+        "decode",
+        "mixed"
+      ],
+      "binding_id": "dspark_mla_c8_quant_mla",
+      "legacy_lowering_pass_id": "dspark_mla_c8_quant_mla"
+    },
+    {
+      "mechanism_id": "activation_quant_fusion",
+      "state": "unmerged_pr",
+      "ref": "vllm-project/vllm-ascend#21543",
+      "archs": [
+        "a2",
+        "a3"
+      ],
+      "notes": "Triton INT8 swiglu_quantize fusion scoped strictly to A2/A3",
+      "provenance": {
+        "repository": "vllm-project/vllm-ascend",
+        "revision": "0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+        "relative_path": "vllm_ascend/ops/activation.py",
+        "source_sha256": "ade25ace4722c1ae01c684fc914135c2ef6bbd901958afa5e83614d86e30271d"
+      },
+      "upstream_pr_revision": "4c0c1d30c0",
+      "provenance_scope": "baseline_anchor_pr_revision_unreachable",
+      "capability_predicates": [
+        "has_moe",
+        "ffn_activation in ('silu', 'swiglu')",
+        "has_quant_activation"
+      ],
+      "phase_scope": [
+        "prefill",
+        "decode",
+        "mixed"
+      ],
+      "binding_id": "activation_quant",
+      "legacy_lowering_pass_id": "activation_quant",
+      "lowering_pass_id": "activation_quant"
+    },
+    {
+      "mechanism_id": "moe_tail_residual_fusion",
+      "state": "unmerged_pr",
+      "ref": "vllm-project/vllm-ascend#21999",
+      "notes": "3-way shared+routed+residual combine eliminating ForeachAddList launch",
+      "provenance": {
+        "repository": "vllm-project/vllm-ascend",
+        "revision": "0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+        "relative_path": "vllm_ascend/ops/fused_moe/moe_mlp.py",
+        "source_sha256": "7882f9d0847e0303c78f2b216cfc50da9d3d062d6bd6f0cd22c94d1c7e78af0e"
+      },
+      "provenance_scope": "verified_mounted_baseline",
+      "capability_predicates": [
+        "has_moe",
+        "has_shared_expert"
+      ],
+      "phase_scope": [
+        "prefill",
+        "decode",
+        "mixed"
+      ],
+      "binding_id": "moe_tail_residual",
+      "legacy_lowering_pass_id": "moe_tail_residual",
+      "lowering_pass_id": "moe_tail_residual"
+    },
+    {
+      "mechanism_id": "shared_expert_multistream_overlap",
+      "state": "unmerged_pr",
+      "ref": "vllm-project/vllm-ascend#22128",
+      "archs": [
+        "a3"
+      ],
+      "notes": "A3 W4A8 INT MegaMoE shared-expert fusion only (A5 MXFP enable_fused_mc2=3 is already merged)",
+      "provenance": {
+        "repository": "vllm-project/vllm-ascend",
+        "revision": "0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+        "relative_path": "vllm_ascend/ops/fused_moe/moe_mlp.py",
+        "source_sha256": "7882f9d0847e0303c78f2b216cfc50da9d3d062d6bd6f0cd22c94d1c7e78af0e"
+      },
+      "upstream_pr_revision": "fbeab2eb9a",
+      "provenance_scope": "baseline_anchor_pr_revision_unreachable",
+      "capability_predicates": [
+        "has_shared_expert",
+        "has_w4a8_experts"
+      ],
+      "phase_scope": [
+        "decode",
+        "mixed"
+      ],
+      "binding_id": "megamoe_shared_w4a8_a3",
+      "legacy_lowering_pass_id": "megamoe_shared_w4a8_a3"
+    },
+    {
+      "mechanism_id": "universal_dcp_query_gather",
+      "state": "merged",
+      "ref": "vllm-project/vllm-ascend@0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+      "notes": "Universal DCP Q AllGather + AllToAll [+ PCP AllGather] + fused LSE combine",
+      "provenance": {
+        "repository": "vllm-project/vllm-ascend",
+        "revision": "0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+        "relative_path": "vllm_ascend/attention/context_parallel/mla_cp.py",
+        "source_sha256": "10c820fc90a228efa8088c8e5e37ddef8621e8625c2fdfdca9c892e59d71f55c"
+      },
+      "provenance_scope": "verified_mounted_baseline",
+      "capability_predicates": [
+        "dcp > 1",
+        "has_mla"
+      ],
+      "phase_scope": [
+        "decode",
+        "mixed"
+      ],
+      "binding_id": "universal_dcp_query_gather",
+      "legacy_lowering_pass_id": "universal_dcp_query_gather"
+    },
+    {
+      "mechanism_id": "local_projection_tp",
+      "state": "merged",
+      "ref": "vllm-project/vllm-ascend@0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+      "notes": "Composable per-sublayer Local-TP across Q/O/linear/MLP/shared-expert/lm_head projections",
+      "provenance": {
+        "repository": "vllm-project/vllm-ascend",
+        "revision": "0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+        "relative_path": "vllm_ascend/distributed/parallel_state.py",
+        "source_sha256": "308d7e59d02673a8c2fd44c8539f70396e69c08085d8104d4ce569bd1265dbce"
+      },
+      "provenance_scope": "verified_mounted_baseline",
+      "capability_predicates": [
+        "tp > 1"
+      ],
+      "phase_scope": [
+        "prefill",
+        "decode",
+        "mixed"
+      ],
+      "binding_id": "local_projection_tp",
+      "legacy_lowering_pass_id": "local_projection_tp"
+    },
+    {
+      "mechanism_id": "pcp_decode_request_sharding",
+      "state": "merged",
+      "ref": "vllm-project/vllm-ascend@0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+      "notes": "Shard independent decode requests across PCP lanes when DCP=1",
+      "provenance": {
+        "repository": "vllm-project/vllm-ascend",
+        "revision": "0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+        "relative_path": "vllm_ascend/attention/context_parallel/common_cp.py",
+        "source_sha256": "e20eaa698b825c24a9ab37f83870391d944aef7d57fa7e6d680db0c306cc5f65"
+      },
+      "provenance_scope": "verified_mounted_baseline",
+      "capability_predicates": [
+        "pcp > 1",
+        "dcp == 1"
+      ],
+      "phase_scope": [
+        "decode",
+        "mixed"
+      ],
+      "binding_id": "pcp_decode_request_sharding",
+      "legacy_lowering_pass_id": "pcp_decode_request_sharding"
+    },
+    {
+      "mechanism_id": "kda_pcp_head_sharding",
+      "state": "merged",
+      "ref": "vllm-project/vllm-ascend@0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+      "notes": "KDA TPxPCP head sharding (#21510 / #21941) with sequence-to-head AllGather/Restore/Scatter",
+      "provenance": {
+        "repository": "vllm-project/vllm-ascend",
+        "revision": "0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+        "relative_path": "vllm_ascend/ops/kda_pcp.py",
+        "source_sha256": "16e66eb6fecb95de2d1bf252046fb2090659078ffd58fe55dfcf6272cfdff47b"
+      },
+      "provenance_scope": "verified_mounted_baseline",
+      "capability_predicates": [
+        "has_kda",
+        "pcp > 1"
+      ],
+      "phase_scope": [
+        "prefill",
+        "decode",
+        "mixed"
+      ],
+      "binding_id": "kda_pcp_head_sharding",
+      "legacy_lowering_pass_id": "kda_pcp_head_sharding"
+    },
+    {
+      "mechanism_id": "dsv41_pcp_c2_ring_gather",
+      "state": "merged",
+      "ref": "vllm-project/vllm-ascend@0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+      "notes": "V4.1 PCP C2 ring-tail compressor boundary gather and restore unpermute",
+      "provenance": {
+        "repository": "vllm-project/vllm-ascend",
+        "revision": "0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+        "relative_path": "vllm_ascend/attention/context_parallel/dsa_v41_cp.py",
+        "source_sha256": "c1fc6cfbdf9d151ff0587709a3a448ec434025dc78c23bf3956b8954f8cfdb14"
+      },
+      "provenance_scope": "verified_mounted_baseline",
+      "capability_predicates": [
+        "has_csa2_compressed_indexer",
+        "pcp > 1"
+      ],
+      "phase_scope": [
+        "prefill",
+        "mixed"
+      ],
+      "binding_id": "csa2_pcp_ring_gather",
+      "legacy_lowering_pass_id": "csa2_pcp_ring_gather"
+    },
+    {
+      "mechanism_id": "sfa_dcp_sharded_indexer",
+      "state": "merged",
+      "ref": "vllm-project/vllm-ascend@0744daac050fc7708e16a7d823e693fa4b55aace",
+      "notes": "Optional DCP-sharded LightningIndexer KV cache reducing indexer HBM by 1/dcp",
+      "provenance": {
+        "repository": "vllm-project/vllm-ascend",
+        "revision": "0744daac050fc7708e16a7d823e693fa4b55aace",
+        "relative_path": "vllm_ascend/attention/context_parallel/sharded_indexer.py",
+        "source_sha256": "4186544151aeeda271f37b47f0f962244fa8cd456ab7df2654db4f4954bbc30f"
+      },
+      "provenance_scope": "verified_mounted_baseline",
+      "capability_predicates": [
+        "has_mla_indexer",
+        "dcp > 1"
+      ],
+      "phase_scope": [
+        "prefill",
+        "decode",
+        "mixed"
+      ],
+      "binding_id": "sfa_dcp_sharded_indexer",
+      "legacy_lowering_pass_id": "sfa_dcp_sharded_indexer"
+    },
+    {
+      "mechanism_id": "pcp_o_proj_weight_sharding",
+      "state": "merged",
+      "ref": "vllm-project/vllm-ascend@0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+      "notes": "Shard o_proj weights across PCP ranks with overlapped weight AllGather on cp_weight_stream",
+      "provenance": {
+        "repository": "vllm-project/vllm-ascend",
+        "revision": "0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+        "relative_path": "vllm_ascend/attention/context_parallel/dsa_cp.py",
+        "source_sha256": "0b1bbc0201c63441f1a163ce8d4a59edd4079202b2f5b3ce09d31ec9015185c5"
+      },
+      "provenance_scope": "verified_mounted_baseline",
+      "capability_predicates": [
+        "pcp > 1"
+      ],
+      "phase_scope": [
+        "prefill",
+        "decode",
+        "mixed"
+      ],
+      "binding_id": "pcp_o_proj_weight_sharding",
+      "legacy_lowering_pass_id": "pcp_o_proj_weight_sharding"
+    },
+    {
+      "mechanism_id": "pcp_w8a8_quantized_allgather",
+      "state": "unmerged_pr",
+      "ref": "vllm-project/vllm-ascend#22230",
+      "notes": "Quantized INT8/FP8 PCP activation AllGather halving inter-rank wire volume",
+      "provenance": {
+        "repository": "vllm-project/vllm-ascend",
+        "revision": "0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+        "relative_path": "vllm_ascend/attention/context_parallel/common_cp.py",
+        "source_sha256": "e20eaa698b825c24a9ab37f83870391d944aef7d57fa7e6d680db0c306cc5f65"
+      },
+      "provenance_scope": "verified_mounted_baseline",
+      "capability_predicates": [
+        "pcp > 1",
+        "has_quant_activation"
+      ],
+      "phase_scope": [
+        "prefill",
+        "decode",
+        "mixed"
+      ],
+      "binding_id": "pcp_w8a8_quantized_allgather",
+      "legacy_lowering_pass_id": "pcp_w8a8_quantized_allgather",
+      "lowering_pass_id": "pcp_w8a8_quantized_allgather"
+    },
+    {
+      "mechanism_id": "quantized_allreduce",
+      "state": "merged",
+      "ref": "vllm-project/vllm-ascend@0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+      "archs": [
+        "a2"
+      ],
+      "notes": "Opt-in INT8 quantized TP AllReduce on A2 (BF16, 2<=TP<=8, >=16,777,216 elements)",
+      "provenance": {
+        "repository": "vllm-project/vllm-ascend",
+        "revision": "0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+        "relative_path": "vllm_ascend/distributed/device_communicators/quantized_all_reduce.py",
+        "source_sha256": "d59bd4cd53418ae508ee6983401f9195bb3c4f5bc1f4d560e138da472922b8a8"
+      },
+      "provenance_scope": "verified_mounted_baseline",
+      "capability_predicates": [
+        "tp >= 2",
+        "tp <= 8"
+      ],
+      "phase_scope": [
+        "prefill",
+        "decode",
+        "mixed"
+      ],
+      "binding_id": "quantized_allreduce_a2",
+      "legacy_lowering_pass_id": "quantized_allreduce_a2",
+      "lowering_pass_id": "quantized_allreduce"
+    },
+    {
+      "mechanism_id": "gmm_swiglu_quant_fusion",
+      "binding_id": "gmm_swiglu_quant",
+      "state": "merged",
+      "ref": "vllm-project/vllm-ascend@0744daac050fc7708e16a7d823e693fa4b55aace",
+      "lowering_pass_id": "gmm_swiglu_quant",
+      "provenance": {
+        "repository": "vllm-project/vllm-ascend",
+        "revision": "0744daac050fc7708e16a7d823e693fa4b55aace",
+        "relative_path": "vllm_ascend/ascend_config.py",
+        "source_sha256": "ffcb8941c300234d14da7e70793403b2a5c337ce301bc070f35bcce66c7f869e"
+      },
+      "provenance_scope": "verified_mounted_baseline",
+      "capability_predicates": [
+        "has_moe",
+        "has_quant_activation"
+      ],
+      "notes": "Grouped matmul SwiGLU quant fusion defaults on upstream."
+    }
+  ]
+}

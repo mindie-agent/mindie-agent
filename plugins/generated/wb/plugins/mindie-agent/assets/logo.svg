@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="MindIE Agent">
+  <rect x="4" y="4" width="56" height="56" rx="14" fill="#7045F5"/>
+  <path d="M18 44V20h6l8 13 8-13h6v24h-6V30l-8 12-8-12v14h-6z" fill="#FFFFFF"/>
+</svg>

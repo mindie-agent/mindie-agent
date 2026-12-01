@@ -1,0 +1,91 @@
+name: MindIE-Agent CI
+
+on:
+  pull_request:
+  push:
+    branches: [main, feat/v0.2.0-dev]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  static-gates:
+    name: 9 CI Gates, Ruff & Corpora Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install lint and corpus check deps
+        run: python -m pip install --upgrade pip && pip install ruff PyYAML packaging
+      - name: 1/9 LF-only EOL gate
+        run: python3 scripts/ci/check_lf_eol.py
+      - name: 2/9 Docs & AGENTS budget gate
+        run: python3 scripts/ci/check_docs_and_agents.py
+      - name: 3/9 No raw os.kill(pid, 0) gate
+        run: python3 scripts/ci/check_no_raw_kill0.py
+      - name: 4/9 TimeoutError before OSError gate
+        run: python3 scripts/ci/check_timeout_before_oserror.py
+      - name: 5/9 Windows CREATE_NO_WINDOW gate
+        run: python3 scripts/ci/check_win_no_window.py
+      - name: 6/9 Cross-platform POSIX safety gate
+        run: python3 scripts/ci/check_cross_platform_safety.py
+      - name: 7/9 DFX no silent suppression gate
+        run: python3 scripts/ci/check_dfx_no_silent_suppression.py
+      - name: 8/9 Enterprise network invariants gate
+        run: python3 scripts/ci/check_enterprise_net_invariants.py
+      - name: 9/9 Huawei Mulan PSL v2 license headers gate
+        run: python3 scripts/ci/check_license_headers.py
+      - name: Sim hub DAG and ABI gates
+        run: |
+          python3 scripts/ci/check_sim_hub_dag.py --phase hub --self-test
+          python3 scripts/ci/check_sim_hub_dag.py --phase hub
+      - name: Sim feature truth gate self-test
+        run: python3 scripts/ci/check_sim_feature_truth.py --self-test
+      - name: Ruff lint check
+        run: ruff check mindie_agent scripts tests
+      - name: Corpora zero-trust publication check
+        run: python3 corpora/scripts/publication_check.py --root corpora
+
+  host-js-tests:
+    name: Host JS/TS Adapter Tests
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Run mindie-host-js tests
+        run: node --test packages/mindie-host-js/test.mjs
+
+  pytest-matrix:
+    name: Pytest (${{ matrix.os }}, py${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python-version: ["3.11"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install runtime and test dependencies
+        run: python -m pip install --upgrade pip && pip install pytest PyYAML packaging
+      - name: Run Tier-0/Tier-1 pytest suite
+        env:
+          PYTHONPATH: .
+          PYTHONUTF8: "1"
+        run: python -m pytest -m "not live_npu" -q tests/

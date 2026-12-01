@@ -1,0 +1,53 @@
+{
+  "schema": "mindie-sim.abi-catalog/2",
+  "description": "Schema index for sealed Ascend hardware-usable operator ABI catalogs (CANN and non-CANN backends).",
+  "soc_archs": [
+    "A2",
+    "A3",
+    "A5"
+  ],
+  "hardware_usable_backends": [
+    "cann_aclnn",
+    "catlass",
+    "hccl_mc2",
+    "third_party_wheel",
+    "torch_npu",
+    "triton",
+    "vllm_ascend_csrc"
+  ],
+  "cann_package_backends": [
+    "cann_aclnn",
+    "hccl_mc2"
+  ],
+  "non_cann_backends": [
+    "catlass",
+    "third_party_wheel",
+    "torch_npu",
+    "triton",
+    "vllm_ascend_csrc"
+  ],
+  "open_synthesis_backends": [
+    "ascendc",
+    "catlass",
+    "tilelang"
+  ],
+  "arch_manifest_pattern": "cann_abi_matrix_{arch}.json",
+  "sealed_sha256": {
+    "A2": "0126a6342e666881df59f5862e092c525dd5dd39658e515029f69d759326ebc6",
+    "A3": "d26ebeb81c29c5e29c6592884d91b75efd44617e3c78695243d5660e35ab878e",
+    "A5": "23cf47d17b8471f07839778e533581950f13b2e27f6b0c98ba4a4fc18220cab3"
+  },
+  "cann_timeline": {
+    "8.0": 800,
+    "8.1": 810,
+    "8.2": 820,
+    "8.3": 830,
+    "8.5": 850,
+    "9.0": 900,
+    "9.1": 910,
+    "9.2": 920,
+    "9.3": 930,
+    "26.2.rc1": 2620,
+    "26.2.0": 2621
+  }
+}

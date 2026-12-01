@@ -1,0 +1,27 @@
+{
+  "name": "@mindie-agent/host-js",
+  "version": "0.2.0",
+  "description": "Zero-dependency cross-platform ESM host utility library for MindIE-Agent (DSH, OpenCode, OMP).",
+  "type": "module",
+  "license": "MulanPSL-2.0",
+  "main": "./index.mjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.mjs"
+    }
+  },
+  "files": [
+    "index.mjs",
+    "win_process.mjs",
+    "paths.mjs",
+    "index.d.ts"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "test": "node --test ./test.mjs"
+  }
+}

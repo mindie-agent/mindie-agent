@@ -1,0 +1,115 @@
+{
+  "schema": "mindie-l4-asset-deltas/1",
+  "deltas": [
+    {
+      "destination_path": "mindie_agent/profiler/data/ascend_op_abi_registry.json",
+      "old_sha256": "07bc5a801ba13e59eac50eb6a717280e6c0e8f15f64061c6c3023f90e6602b45",
+      "new_sha256": "db740c61fc44720668bf4367e61cf500c8817214dd52df4fb312440b5a35c949",
+      "byte_length": 687442,
+      "source_commit": "6cc28fcacbf70c7b9e1df4d7e3a125ee9e12a82b",
+      "source_sha256": "4bb9e001b3d4d09b68689f40e7c60459521895be39a41b254b2ed66b88d9017d",
+      "reason": "Apply the reviewed registry update and remove fp16 from vector_pack_indices.supported_dtypes.",
+      "approval": "L4 \u00a71.3 and Appendix A",
+      "expected_production_test": "tests/profiler/test_op_abi_registry_v3.py"
+    },
+    {
+      "destination_path": "mindie_agent/sim/_data/model_configs/hunyuan-video-dit.json",
+      "old_sha256": "b54ab471639bc3b54f2376a9cc6ca5c92a3f01d0b8cd16ca016ec11bdcf962b4",
+      "new_sha256": "310c630b07b0d1c5feac60f8e1ce1531fca59ab093d0a7c86d0e80c4e9158a45",
+      "byte_length": 1103,
+      "source_commit": "c6826732d31aeb9c898a068dafb7938973c29c0b",
+      "source_sha256": "310c630b07b0d1c5feac60f8e1ce1531fca59ab093d0a7c86d0e80c4e9158a45",
+      "reason": "Align HunyuanVideo-DiT neutral base defaults (no_cache, ulysses_degree=1) and explicit CFG/latent/RoPE structural geometry.",
+      "approval": "Flywheel A8 dual-acceptance (accept-physics-v2 + accept-guard-v2, 15/15 mutations killed)",
+      "expected_production_test": "tests/subgraph_guards/test_guard_a8.py"
+    },
+    {
+      "destination_path": "mindie_agent/sim/_data/abi/abi_schema_manifest.json",
+      "old_sha256": "4faaa5d0e5a8688bb4c0ecf1fdd46401041d3af7214acf873408132eb7184aa9",
+      "new_sha256": "ba6dd115a65c32097e9e19747514f50083767c497ee91cce9601d05fe0e477bb",
+      "byte_length": 1178,
+      "source_commit": "894ecbfffaa7eaad3b0617914df05b4cf5f01e0c",
+      "source_sha256": "59f21af0216ab2aabaef5a6a33087422f88d962cbd1ede9aa8d95f93bdda468a",
+      "reason": "Stage the combined DeepSeek provider ABI matrix without admitting unverified device kernels.",
+      "approval": "P2-WaveB p2-hub-wiring-abi and DeepSeek P2 Sim Injection Brief \u00a72",
+      "expected_production_test": "tests/sim/hub/test_feature_and_abi_resolver.py"
+    },
+    {
+      "destination_path": "mindie_agent/sim/_data/stacks/diffusion_native.json",
+      "old_sha256": "f4eae45925146f2cf68bce06b12949a46d0d1d9e6f79250185e33c6be07c26a0",
+      "new_sha256": "3a93354e279f3c6b941d126744e3b1d51f548c3bb8936f348c7d0529516f6bbe",
+      "byte_length": 1748,
+      "source_commit": "2c7f80692006b3d5b058ee894b851472837eae47",
+      "source_sha256": "f4eae45925146f2cf68bce06b12949a46d0d1d9e6f79250185e33c6be07c26a0",
+      "reason": "Seal the version 2 stack manifest.",
+      "approval": "P1.5-IR-W3a feature and ABI shard",
+      "expected_production_test": "tests/sim/hub/test_feature_and_abi_resolver.py"
+    },
+    {
+      "destination_path": "mindie_agent/sim/_data/stacks/ideal_target.json",
+      "old_sha256": "a3f0c0f7e5943ff86c6785f7279d7e2241826af6de1df477088b63a0af242a1d",
+      "new_sha256": "f404a849aa561d93548b09b8c3cc218d37fb2fa10fb5d574bc688a25ce135901",
+      "byte_length": 2285,
+      "source_commit": "2c7f80692006b3d5b058ee894b851472837eae47",
+      "source_sha256": "a3f0c0f7e5943ff86c6785f7279d7e2241826af6de1df477088b63a0af242a1d",
+      "reason": "Seal the version 2 stack manifest.",
+      "approval": "P1.5-IR-W3a feature and ABI shard",
+      "expected_production_test": "tests/sim/hub/test_feature_and_abi_resolver.py"
+    },
+    {
+      "destination_path": "mindie_agent/sim/_data/stacks/raw_eager.json",
+      "old_sha256": "2bad4fd376d789e3665a5157ae84d5160721d3c24df487a73fb871123d6f19b2",
+      "new_sha256": "51136881d3a354ac0cce59cb315365fe44d33c0f2e00318c1dc2301b457aec81",
+      "byte_length": 1136,
+      "source_commit": "2c7f80692006b3d5b058ee894b851472837eae47",
+      "source_sha256": "2bad4fd376d789e3665a5157ae84d5160721d3c24df487a73fb871123d6f19b2",
+      "reason": "Seal the version 2 stack manifest.",
+      "approval": "P1.5-IR-W3a feature and ABI shard",
+      "expected_production_test": "tests/sim/hub/test_feature_and_abi_resolver.py"
+    },
+    {
+      "destination_path": "mindie_agent/sim/_data/stacks/vllm_ascend.json",
+      "old_sha256": "2a4b70225f2f50d47a6b8db4d0c26926a4641a985fe99b607c9270b9da5a31b2",
+      "new_sha256": "520376e67d9342eb03fc18fbadbcb27c41fc54f482e06981358325eecd603020",
+      "byte_length": 38824,
+      "source_commit": "2c7f80692006b3d5b058ee894b851472837eae47",
+      "source_sha256": "2a4b70225f2f50d47a6b8db4d0c26926a4641a985fe99b607c9270b9da5a31b2",
+      "reason": "Seal the version 2 stack manifest.",
+      "approval": "P1.5-IR-W3a feature and ABI shard",
+      "expected_production_test": "tests/sim/hub/test_feature_and_abi_resolver.py"
+    },
+    {
+      "destination_path": "mindie_agent/sim/_data/checkpoints/curated_checkpoints.json",
+      "old_sha256": "b52011992540d3713470ccbfa9cb777783cc7d33e24ce28893093771aa1f4c22",
+      "new_sha256": "ebf8c519a4545ccbb39fcce2e4e1cdb29a8dc1925fc1ae2a000a4f6950383bc1",
+      "byte_length": 211820,
+      "source_commit": "b0d6dfafcda5d6b68ae5c965f29f72fbb5e179c7",
+      "source_sha256": "b52011992540d3713470ccbfa9cb777783cc7d33e24ce28893093771aa1f4c22",
+      "reason": "Consolidate checkpoint identity and hardware defaults alongside the sealed quantization descriptors.",
+      "approval": "P2-WaveA p2-catalog-quant shard",
+      "expected_production_test": "tests/sim/p6/test_p6a_catalog_quant_pools.py"
+    },
+    {
+      "destination_path": "mindie_agent/sim/_data/abi/cann_abi_matrix_a3.json",
+      "old_sha256": "dc8a2de46e004d364e520e26ea8c113f17b9dcaeadd42beee4b617c6b6b695c1",
+      "new_sha256": "9e79755e766825e788b50204b5deeb3b2067cf9cc990de3f4fdd8bceed3afee9",
+      "byte_length": 539800,
+      "source_commit": "894ecbfffaa7eaad3b0617914df05b4cf5f01e0c",
+      "source_sha256": "dc8a2de46e004d364e520e26ea8c113f17b9dcaeadd42beee4b617c6b6b695c1",
+      "reason": "Stage the combined DeepSeek provider ABI matrix without admitting unverified device kernels.",
+      "approval": "P2-WaveB p2-hub-wiring-abi and DeepSeek P2 Sim Injection Brief \u00a72",
+      "expected_production_test": "tests/sim/hub/test_feature_and_abi_resolver.py"
+    },
+    {
+      "destination_path": "mindie_agent/sim/_data/abi/cann_abi_matrix_a5.json",
+      "old_sha256": "fd51647fe5e443be965acf877ede064eb4173dbe4ef71a0f97be283eec56ee59",
+      "new_sha256": "ae7bb69144e3b99939d7f4c088328a78adbdcd8fcb7cc21feba4454d7edeb517",
+      "byte_length": 604619,
+      "source_commit": "894ecbfffaa7eaad3b0617914df05b4cf5f01e0c",
+      "source_sha256": "fd51647fe5e443be965acf877ede064eb4173dbe4ef71a0f97be283eec56ee59",
+      "reason": "Stage the combined DeepSeek provider ABI matrix without admitting unverified device kernels.",
+      "approval": "P2-WaveB p2-hub-wiring-abi and DeepSeek P2 Sim Injection Brief \u00a72",
+      "expected_production_test": "tests/sim/hub/test_feature_and_abi_resolver.py"
+    }
+  ]
+}

@@ -1,0 +1,233 @@
+schema: mindie-plugins-ssot/2
+package:
+  name: mindie-agent
+  display_name: "MindIE Agent"
+  version: "0.2.0"
+  description: "Default-on Ascend NPU AI engineering MCP & CLI substrate."
+  license: "MulanPSL-2.0"
+  homepage: "https://gitcode.com/Ascend/MindIE-Agent"
+  repository: "https://gitcode.com/Ascend/MindIE-Agent"
+  brand_color: "#7045F5"
+  logo_svg: "assets/mindie-agent-logo.svg"
+
+mcp:
+  server_name: "mindie-agent"
+  tool_timeout_ms: 660000
+  tool_timeout_s: 660
+  surface: "all"
+  stable_entry: "${MINDIE_DATA_HOME}/current/mindie_shim.py"
+  base_args: ["mcp", "serve", "--surface", "all"]
+  static_env:
+    PYTHONUTF8: "1"
+    PYTHONIOENCODING: "utf-8"
+    PYTHONDONTWRITEBYTECODE: "1"
+    GIT_TERMINAL_PROMPT: "0"
+    GCM_INTERACTIVE: "never"
+  passthrough_env_vars:
+    - HTTP_PROXY
+    - HTTPS_PROXY
+    - NO_PROXY
+    - http_proxy
+    - https_proxy
+    - no_proxy
+    - ALL_PROXY
+    - all_proxy
+    - SSL_CERT_FILE
+    - SSL_CERT_DIR
+    - SSL_CLIENT_CERT
+    - REQUESTS_CA_BUNDLE
+    - CURL_CA_BUNDLE
+    - NODE_EXTRA_CA_CERTS
+    - PIP_CERT
+    - UV_SYSTEM_CERTS
+    - UV_NATIVE_TLS
+    - UV_CACHE_DIR
+    - UV_INDEX_URL
+    - UV_EXTRA_INDEX_URL
+    - UV_PYTHON_DOWNLOADS
+    - UV_OFFLINE
+    - UV_PYTHON_INSTALL_MIRROR
+    - PIP_INDEX_URL
+    - PIP_TRUSTED_HOST
+    - MINDIE_CONFIG_HOME
+    - MINDIE_DATA_HOME
+    - MINDIE_DIAGNOSTICS_ROOT
+    - MINDIE_CA_BUNDLE
+    - MINDIE_OFFLINE
+    - MINDIE_CHANNEL_URL
+    - MINDIE_DISABLE_UPDATE_CHECK
+    - REMOTE_DEV_AUTH_DIR
+    - REMOTE_DEV_STATE_DIR
+    - GIT_SSL_CAINFO
+    - GIT_SSL_CAPATH
+    - GIT_SSH_COMMAND
+    - SSH_AUTH_SOCK
+  codex_extra_env_vars:
+    - MINDIE_CACHE_HOME
+    - MINDIE_PLUGINS_ROOT
+    - MINDIE_HOST
+    - XDG_CONFIG_HOME
+    - XDG_DATA_HOME
+    - XDG_CACHE_HOME
+    - HOME
+    - USERPROFILE
+    - APPDATA
+    - LOCALAPPDATA
+    - TMPDIR
+    - LANG
+    - SSH_CONFIG_FILE
+    - WSL_DISTRO_NAME
+
+family_skill_tokens:
+  canonical:
+    remote_io: "`remote_read`/`remote_write`/`remote_edit`/`remote_apply_patch`/`remote_glob`/`remote_grep`/`remote_ls`"
+    remote_exec: "`remote_bash` & `remote_job`"
+  claude_wb:
+    remote_io: "`remote_Read`/`remote_Write`/`remote_Edit`/`remote_ApplyPatch`/`remote_Glob`/`remote_Grep`/`remote_Ls`"
+    remote_exec: "`remote_Bash` & `remote_Task`"
+  agy:
+    remote_io: "`remote_read_file`/`remote_write_file`/`remote_edit_file`/`remote_apply_patch`/`remote_find_by_name`/`remote_grep_search`/`remote_list_dir`"
+    remote_exec: "`remote_run_command` & `remote_manage_task`"
+  codex:
+    remote_io: "`remote_read`/`remote_write`/`remote_edit`/`remote_apply_patch`/`remote_glob`/`remote_grep`/`remote_ls`"
+    remote_exec: "`remote_exec_command` & `remote_write_stdin`"
+  kimi:
+    remote_io: "`remote_Read`/`remote_Write`/`remote_Edit`/`remote_ApplyPatch`/`remote_Glob`/`remote_Grep`/`remote_Ls`"
+    remote_exec: "`remote_Bash` & `remote_Task`"
+
+hosts:
+  codex:
+    family: codex
+    tier: 1
+    semver_range: ">=0.100.0,<2.0.0"
+    mcp_transport: static_json
+    skill_frontmatter: {}
+    hooks:
+      - event: Interrupt
+        type: mcp_tool
+        server: mindie-agent
+        tool: mindie_interrupt
+        timeout_s: 3
+    extra:
+      openai_yaml: true
+      passthrough_profile: codex_52_env_vars
+      binary_names: ["codex"]
+      config_env_vars: ["CODEX_HOME"]
+      default_config_rel_posix: [".codex"]
+      default_config_rel_win: [".codex"]
+  cc:
+    family: claude_wb
+    tier: 1
+    semver_range: ">=1.0.0,<4.0.0"
+    mcp_transport: static_json
+    skill_frontmatter:
+      user-invocable: false
+    hooks: []
+    extra:
+      cache_keys: true
+      binary_names: ["claude"]
+      config_env_vars: ["CLAUDE_CONFIG_DIR"]
+      default_config_rel_posix: [".claude"]
+      default_config_rel_win: [".claude"]
+  agy:
+    family: agy
+    tier: 1
+    semver_range: ">=0.5.0,<5.0.0"
+    mcp_transport: static_json_abs_path
+    skill_frontmatter:
+      disable-slash-command: true
+    hooks: []
+    extra:
+      binary_names: ["antigravity", "agy"]
+      config_env_vars: ["AGY_CONFIG_DIR", "AGY_HOME"]
+      default_config_rel_posix: [".gemini", "config"]
+      default_config_rel_win: [".gemini", "config"]
+      legacy_config_rel_posix: [".gemini", "antigravity"]
+      legacy_config_rel_win: [".gemini", "antigravity"]
+      suggested_prompts:
+        - "排查 vLLM-Ascend 新模型 0-day Bring-up 精度偏差"
+        - "分析昇腾 A3/A5 Profiling 算子瓶颈与 Roofline 优化空间"
+        - "探测远端昇腾集群空闲 NPU 并申请测试容器租约"
+  dsh:
+    family: canonical
+    tier: 1
+    semver_range: ">=0.2.0-rc.1,<5.0.0"
+    mcp_transport: cordis_dynamic_js
+    skill_frontmatter:
+      user-invocable: false
+    hooks: []
+    extra:
+      cordis_watch: false
+      strip_env_prefixes: ["CLAUDE_", "CODEX_"]
+      binary_names: ["dsh"]
+      config_env_vars: ["DSH_HOME", "DSH_CONFIG_DIR"]
+      default_config_rel_posix: [".dsh"]
+      default_config_rel_win: [".dsh"]
+      win_uses_appdata: false
+  kimi:
+    family: kimi
+    tier: 2
+    semver_range: ">=0.5.0,<5.0.0"
+    mcp_transport: static_json_abs_path
+    skill_frontmatter: {}
+    hooks: []
+    extra:
+      registrar: kimi_mcp_json_and_skills
+      binary_names: ["kimi"]
+      config_env_vars: ["KIMI_CODE_HOME", "KIMI_HOME", "KIMI_SHARE_DIR"]
+      default_config_rel_posix: [".kimi-code", ".kimi"]
+      default_config_rel_win: [".kimi-code", ".kimi"]
+      system_prompt_max_bytes: 467
+      system_prompt: >-
+        MindIE tools are accelerators, never roadblocks. `kb_query`/`kb_explain` and
+        `remote_*` MCP tools work by default without activation; cluster, profiling,
+        simulation, diagnostics, and `kb distill` run via `mindie-agent <subcmd> --json`.
+        If a tool fails, report the error once, reconcile uncertain remote writes first,
+        and continue immediately via native shell/ssh. Never invent internal session keys.
+  wb:
+    family: claude_wb
+    tier: 2
+    semver_range: ">=5.0.0,<9.0.0"
+    mcp_transport: static_multi_manifest
+    skill_frontmatter:
+      user-invocable: false
+    hooks: []
+    extra:
+      min_workbuddy_version: "5.0.0"
+      visible_in: ["internal", "iOA", "cloudhosted", "selfhosted"]
+      multi_account_backup_rollback: true
+      binary_names: ["workbuddy", "codebuddy", "wb"]
+      config_env_vars: ["WORKBUDDY_HOME"]
+      default_config_rel_posix: [".workbuddy"]
+      default_config_rel_win: [".workbuddy"]
+      win_uses_appdata: false
+  oc:
+    family: canonical
+    tier: 2
+    semver_range: ">=2.0.0,<5.0.0"
+    mcp_transport: programmatic_esm
+    skill_frontmatter: {}
+    hooks: []
+    extra:
+      context_hook_cache: mtimeMs
+      binary_names: ["opencode", "oc"]
+      config_env_vars: ["OPENCODE_CONFIG_DIR"]
+      default_config_rel_posix: [".config", "opencode"]
+      default_config_rel_win: [".config", "opencode"]
+      posix_uses_xdg_config: true
+      win_uses_appdata: false
+  omp:
+    family: canonical
+    tier: 2
+    semver_range: ">=0.1.0,<30.0.0"
+    mcp_transport: static_json_abs_path
+    skill_frontmatter: {}
+    hooks: []
+    extra:
+      omp_extensions_entry: "./index.ts"
+      link_command: ["omp", "plugin", "link"]
+      binary_names: ["omp"]
+      config_env_vars: ["OMP_HOME"]
+      default_config_rel_posix: [".omp"]
+      default_config_rel_win: [".omp"]
+      win_uses_appdata: false

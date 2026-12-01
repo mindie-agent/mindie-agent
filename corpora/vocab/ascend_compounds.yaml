@@ -1,0 +1,207 @@
+aclgraph:
+- acl
+- graph
+aclnn:
+- acl
+- nn
+aicore:
+- ai
+- core
+aicpu:
+- ai
+- cpu
+allgather:
+- all
+- gather
+allreduce:
+- all
+- reduce
+alltoall:
+- all
+- to
+- all
+alltoallv:
+- all
+- to
+- all
+- v
+argreduce:
+- arg
+- reduce
+ascend910b:
+- ascend
+- 910b
+ascend910c:
+- ascend
+- 910c
+ascend950:
+- ascend
+- '950'
+ascendc:
+- ascend
+- kernel
+ascendcl:
+- ascend
+- cl
+atb:
+- ascend
+- transformer
+- boost
+bisheng:
+- bi
+- sheng
+- compiler
+cann:
+- compute
+- architecture
+- neural
+- network
+chunkedprefill:
+- chunked
+- prefill
+datacopy:
+- data
+- copy
+datacopypad:
+- data
+- copy
+- pad
+deepseek:
+- deep
+- seek
+doublebuffer:
+- double
+- buffer
+dspark:
+- ds
+- park
+flashattention:
+- flash
+- attention
+groupedmatmul:
+- grouped
+- mat
+- mul
+hbm:
+- high
+- bandwidth
+- memory
+hccl:
+- huawei
+- collective
+- comm
+hccs:
+- huawei
+- cache
+- coherence
+- system
+kvcache:
+- kv
+- cache
+lccl:
+- low
+- latency
+- comm
+matmul:
+- mat
+- mul
+mindie:
+- mind
+- ie
+mindspeed:
+- mind
+- speed
+mlapo:
+- mla
+- prolog
+modelslim:
+- model
+- slim
+msmodelslim:
+- ms
+- modelslim
+- model
+- slim
+msprobe:
+- ms
+- probe
+msprof:
+- ms
+- prof
+- profiling
+multibuffer:
+- multi
+- buffer
+multistream:
+- multi
+- stream
+npugraph:
+- npu
+- graph
+npugraph_ex:
+- npugraph
+- npu
+- graph
+- ex
+opapi:
+- op
+- api
+pagedattention:
+- paged
+- attention
+pingpong:
+- ping
+- pong
+prefixcache:
+- prefix
+- cache
+quantmatmul:
+- quant
+- mat
+- mul
+reducescatter:
+- reduce
+- scatter
+rmsnorm:
+- rms
+- norm
+roce:
+- rdma
+- converged
+- ethernet
+sglang:
+- sg
+- lang
+shmem:
+- shared
+- memory
+speculative:
+- spec
+- decode
+streamk:
+- stream
+- k
+swiglu:
+- swi
+- glu
+tiling:
+- tile
+- tiling
+torch_npu:
+- torch
+- npu
+torchair:
+- torch
+- air
+triton_ascend:
+- triton
+- ascend
+vllm_ascend:
+- vllm
+- ascend
+wholereduce:
+- whole
+- reduce
+xllm:
+- x
+- llm

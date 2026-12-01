@@ -1,0 +1,168 @@
+{
+  "schema": "mindie-cann-firewall/1",
+  "allowed_authored_native": [
+    {
+      "destination": "mindie_agent/profiler/capture/_cann9_capture_mspti.h",
+      "origin_commit": "15ecc58d50612d2bbac81b8d23acf89d3379c81f",
+      "source_path": "mindie_profiler/_cann9_capture_mspti.h",
+      "sha256": "25b3e2debf1c640beee5f623dabff83ff230b207a62f3f18ca1642137c42a242",
+      "license": "MulanPSL-2.0",
+      "clearance": "L4 Appendix A authored native source"
+    },
+    {
+      "destination": "mindie_agent/profiler/capture/_cann9_capture_shim.c",
+      "origin_commit": "15ecc58d50612d2bbac81b8d23acf89d3379c81f",
+      "source_path": "mindie_profiler/_cann9_capture_shim.c",
+      "sha256": "b535be13268b1773d7052295dd9e9b4cd4022e0994df1a40bcce99eedfa6fc65",
+      "license": "MulanPSL-2.0",
+      "clearance": "L4 Appendix A authored native source"
+    },
+    {
+      "destination": "mindie_agent/sim/prediction/runtime/_engine_accel.c",
+      "origin_commit": "b1a71d0c0a2e5e1be3e2420a1a6026729fd06d2c",
+      "source_path": "mindie_sim/prediction/runtime/_engine_accel.c",
+      "sha256": "2851038f1590957b55d0d71231ab838e43cae7248618549a915153e4d643ef45",
+      "license": "MulanPSL-2.0",
+      "clearance": "L4 Appendix A authored native source"
+    },
+    {
+      "destination": "mindie_agent/sim/prediction/runtime/_engine_accel_abi.h",
+      "origin_commit": "b1a71d0c0a2e5e1be3e2420a1a6026729fd06d2c",
+      "source_path": "mindie_sim/prediction/runtime/_engine_accel_abi.h",
+      "sha256": "42f609e1bd07398806bfe9319ed60cf1b4a8bfcaebeff9312043ef7940c1ff09",
+      "license": "MulanPSL-2.0",
+      "clearance": "L4 Appendix A authored native source"
+    },
+    {
+      "destination": "mindie_agent/sim/prediction/runtime/_engine_accel_core.h",
+      "origin_commit": "b1a71d0c0a2e5e1be3e2420a1a6026729fd06d2c",
+      "source_path": "mindie_sim/prediction/runtime/_engine_accel_core.h",
+      "sha256": "142842b03303b35570b6fa3853afe96b864400d48bf53f9290727321d817acd1",
+      "license": "MulanPSL-2.0",
+      "clearance": "L4 Appendix A authored native source"
+    },
+    {
+      "destination": "mindie_agent/sim/prediction/runtime/_engine_accel_coupled.h",
+      "origin_commit": "b1a71d0c0a2e5e1be3e2420a1a6026729fd06d2c",
+      "source_path": "mindie_sim/prediction/runtime/_engine_accel_coupled.h",
+      "sha256": "b024eca34937f9d6f04d6f19ecfdf1d6853494eba42a08ec5e5fbb974a430030",
+      "license": "MulanPSL-2.0",
+      "clearance": "L4 Appendix A authored native source"
+    },
+    {
+      "destination": "mindie_agent/sim/prediction/runtime/_engine_accel_rates.h",
+      "origin_commit": "b1a71d0c0a2e5e1be3e2420a1a6026729fd06d2c",
+      "source_path": "mindie_sim/prediction/runtime/_engine_accel_rates.h",
+      "sha256": "bf858e292561fc0a871d07704aec90660e4ec45036bb2d2db9078245c84b7f5c",
+      "license": "MulanPSL-2.0",
+      "clearance": "L4 Appendix A authored native source"
+    },
+    {
+      "destination": "mindie_agent/sim/prediction/runtime/_engine_accel_submit.h",
+      "origin_commit": "b1a71d0c0a2e5e1be3e2420a1a6026729fd06d2c",
+      "source_path": "mindie_sim/prediction/runtime/_engine_accel_submit.h",
+      "sha256": "47039d2645495fb0816c3d5ffeb0dc7732d77d2f0559820d3e721e44831ca3f8",
+      "license": "MulanPSL-2.0",
+      "clearance": "L4 Appendix A authored native source"
+    },
+    {
+      "destination": "mindie_agent/sim/prediction/runtime/_engine_accel_terms.h",
+      "origin_commit": "b1a71d0c0a2e5e1be3e2420a1a6026729fd06d2c",
+      "source_path": "mindie_sim/prediction/runtime/_engine_accel_terms.h",
+      "sha256": "7a113ff757e0cd2e7abd79e99b328717cf623d38c269e4a8d44d3d359b9ab2b1",
+      "license": "MulanPSL-2.0",
+      "clearance": "L4 Appendix A authored native source"
+    },
+    {
+      "destination": "tests/sim/runtime/native/accel_sanitizer_handback.h",
+      "origin_commit": "227c4c330fbc3f015914a8dbe88f2b30099ff8a1",
+      "source_path": "tests/sim/runtime/native/accel_sanitizer_handback.h",
+      "sha256": "e78f5abdb36d0431e4b5cd45295885c16dddbc773025bf99f1df8dfad826adfd",
+      "license": "MulanPSL-2.0",
+      "clearance": "Pinned first-party sanitizer harness test source"
+    },
+    {
+      "destination": "tests/sim/runtime/native/accel_sanitizer_harness.c",
+      "origin_commit": "227c4c330fbc3f015914a8dbe88f2b30099ff8a1",
+      "source_path": "tests/sim/runtime/native/accel_sanitizer_harness.c",
+      "sha256": "156ae4d7006abc2ac3aad3d2bd17c064b37895cd92cde5aaa58a63931adf5656",
+      "license": "MulanPSL-2.0",
+      "clearance": "Pinned first-party sanitizer harness test source"
+    },
+    {
+      "destination": "tests/sim/runtime/native/accel_sanitizer_wide.h",
+      "origin_commit": "227c4c330fbc3f015914a8dbe88f2b30099ff8a1",
+      "source_path": "tests/sim/runtime/native/accel_sanitizer_wide.h",
+      "sha256": "dd322f06ffd8641af5d6337b6f0ad51f58a0b645d4a9ae8bb3a289c6abc502c7",
+      "license": "MulanPSL-2.0",
+      "clearance": "Pinned first-party sanitizer harness test source"
+    }
+  ],
+  "denied_exact_sha256": [],
+  "sdk_bom_status": "Qualified SDK BOM required for release; checkout manifest covers pinned authored-source exclusions.",
+  "denied_source_roots": [
+    "$ASCEND_HOME_PATH",
+    "$ASCEND_TOOLKIT_HOME",
+    "$ASCEND_OPP_PATH",
+    "$ASCEND_CUSTOM_OPP_PATH",
+    "/usr/local/Ascend/ascend-toolkit",
+    "/usr/local/Ascend/driver",
+    "~/code/sim/data/observations/sources",
+    "~/code/.worktrees/sim-monotonic/data/observations/sources",
+    "~/code/refs/ops-math",
+    "~/code/refs/ops-nn",
+    "~/code/refs/ops-tensor",
+    "~/code/refs/ops-transformer"
+  ],
+  "denied_archive_roots": [
+    "data/observations/sources",
+    "usr/local/ascend",
+    "ascend-toolkit",
+    "cann/opp"
+  ],
+  "denied_basename": [
+    "acl.h",
+    "acl_base.h",
+    "acl_prof.h",
+    "acl_rt.h",
+    "aclnn_base.h",
+    "aclprof.h",
+    "hccl.h",
+    "hccl_types.h",
+    "libaclprof.so",
+    "libascendcl.so",
+    "libhccl.so",
+    "libmspti.so",
+    "mspti.h"
+  ],
+  "denied_suffix": [
+    ".a",
+    ".bin",
+    ".c",
+    ".cc",
+    ".cpp",
+    ".dll",
+    ".dylib",
+    ".h",
+    ".hpp",
+    ".inc",
+    ".lib",
+    ".o",
+    ".obj",
+    ".pyd",
+    ".run",
+    ".so"
+  ],
+  "artifact_native_allowlist": [
+    "mindie_agent/profiler/capture/_cann9_capture_mspti.h",
+    "mindie_agent/profiler/capture/_cann9_capture_shim.c",
+    "mindie_agent/sim/prediction/runtime/_engine_accel.c",
+    "mindie_agent/sim/prediction/runtime/_engine_accel_abi.h",
+    "mindie_agent/sim/prediction/runtime/_engine_accel_core.h",
+    "mindie_agent/sim/prediction/runtime/_engine_accel_coupled.h",
+    "mindie_agent/sim/prediction/runtime/_engine_accel_rates.h",
+    "mindie_agent/sim/prediction/runtime/_engine_accel_submit.h",
+    "mindie_agent/sim/prediction/runtime/_engine_accel_terms.h"
+  ],
+  "terms_sha256": "89b1c114df62cfd183004f38d18d07f186436c3b37203dd69c3e84becf9d2282"
+}
