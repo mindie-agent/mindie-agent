@@ -1,0 +1,14 @@
+{
+  "name": "mindie-agent-marketplace",
+  "owner": {
+    "name": "MindIE Agent"
+  },
+  "plugins": [
+    {
+      "name": "mindie-agent",
+      "description": "Default-on Ascend NPU AI engineering MCP & CLI substrate.",
+      "source": "./plugins/mindie-agent",
+      "version": "0.2.0"
+    }
+  ]
+}

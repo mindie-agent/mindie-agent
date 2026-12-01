@@ -1,0 +1,8 @@
+interface:
+  display_name: MindIE Agent
+  short_description: Default-on Ascend NPU AI engineering MCP & CLI substrate.
+  brand_color: '#7045F5'
+  default_prompt: Use MindIE Agent MCP and CLI tools for Ascend NPU tasks.
+  icon_small: ../../assets/mindie-agent-logo.svg
+policy:
+  allow_implicit_invocation: true

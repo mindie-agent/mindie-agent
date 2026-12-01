@@ -1,0 +1,25 @@
+{
+  "mcpServers": {
+    "mindie-agent": {
+      "command": "${MINDIE_DATA_HOME}/current/mindie_shim.py",
+      "args": [
+        "mcp",
+        "serve",
+        "--surface",
+        "all",
+        "--host",
+        "agy"
+      ],
+      "timeoutSeconds": 660,
+      "env": {
+        "PYTHONUTF8": "1",
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GCM_INTERACTIVE": "never",
+        "UV_NATIVE_TLS": "true",
+        "UV_SYSTEM_CERTS": "true"
+      }
+    }
+  }
+}

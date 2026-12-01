@@ -1,0 +1,725 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
+# MindIE is licensed under Mulan PSL v2.
+# You can use this software according to the terms and conditions of the Mulan PSL v2.
+# You may obtain a copy of Mulan PSL v2 at:
+#          http://license.coscl.org.cn/MulanPSL2
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+# See the Mulan PSL v2 for more details.
+
+"""Wave-2 TRUE-RED real business-guarding tests for `mindie_agent.remote` (`v0.2.0-rc3a`)."""
+
+from __future__ import annotations
+
+import concurrent.futures
+import json
+import os
+import socket
+import sys
+import threading
+import time
+import tomllib
+from pathlib import Path
+from typing import Any, Never
+
+import pytest
+from mindie_agent.core.api import Deadline, ProcessSpec, run_owned
+
+if os.name == "posix":
+    from tests.remote.test_remote_ops import isolated_env as isolated_env
+    from tests.remote.test_remote_ops import local_worker_pool as local_worker_pool
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.mark.tier1
+def test_ops_patch_imports_without_fcntl_and_patches_win32_paths(tmp_path: Path) -> None:
+    """RC2-WIN11-IMPORT-FCNTL-002 / PERF-002 / S12 / RT-13."""
+    # 1. Real subprocess blocking `fcntl` via sys.meta_path simulates Win11 import.
+    script = (
+        "import sys\n"
+        "import mindie_agent.core.api  # noqa: F401 (already Win32-guarded)\n"
+        "class _BlockFcntl:\n"
+        "    def find_spec(self, name, path=None, target=None):\n"
+        "        if name == 'fcntl':\n"
+        "            raise ModuleNotFoundError(\"No module named 'fcntl'\")\n"
+        "        return None\n"
+        "sys.meta_path.insert(0, _BlockFcntl())\n"
+        "sys.modules.pop('fcntl', None)\n"
+        "import mindie_agent.remote.ops_patch as mod\n"
+        "assert hasattr(mod, 'apply_patch_local')\n"
+    )
+    proc = run_owned(
+        ProcessSpec(
+            argv=(sys.executable, "-B", "-c", script),
+            deadline=Deadline.from_timeout(10.0),
+            cwd=REPO_ROOT,
+            env_unset=("PYTHONPATH",),
+        )
+    )
+    assert proc.exit_code == 0, f"ops_patch failed without fcntl:\n{proc.stderr!r}"
+
+    # 2. Real FileLock atomic patch + cross-platform local path validation for Win32 paths.
+    from mindie_agent.remote import ops_patch
+
+    assert hasattr(ops_patch, "_validate_local_patch_path")
+    win_resolved = ops_patch._validate_local_patch_path(
+        r"sub\demo.py",
+        root=r"C:\Users\dev\repo",
+        cwd=r"C:\Users\dev\repo",
+        is_windows=True,
+    )
+    assert win_resolved.startswith("C:\\") and win_resolved.endswith("demo.py")
+
+    target_dir = tmp_path / "ws"
+    target_dir.mkdir()
+    (target_dir / "a.txt").write_text("hello\nworld\n", encoding="utf-8")
+    patch_text = (
+        "*** Begin Patch\n"
+        "*** Update File: a.txt\n"
+        "@@\n"
+        " hello\n"
+        "-world\n"
+        "+ascend\n"
+        "*** End Patch\n"
+    )
+    res = ops_patch.apply_patch_local(
+        patch_text,
+        root=str(target_dir),
+        cwd=str(target_dir),
+        lock_dir=tmp_path / "locks",
+    )
+    assert res["files_changed"][0]["action"] == "update"
+    assert (target_dir / "a.txt").read_text(encoding="utf-8") == "hello\nascend\n"
+
+
+@pytest.mark.tier1
+def test_askpass_native_entrypoint_and_corrupt_state_and_lazy_prune(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """REQ-006 / MA-P0-06 / MA-P0-07 / PERF-022."""
+    # 1. pyproject.toml registers native `mindie-askpass` entrypoint (no `.cmd` %* RCE).
+    pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    scripts = pyproject["project"]["scripts"]
+    assert scripts.get("mindie-askpass") == "mindie_agent.remote.auth:askpass_main"
+
+    from mindie_agent.core.outcome import EffectState, StateCorruptError
+    from mindie_agent.core.platform import PlatformKind
+    from mindie_agent.remote import auth as auth_mod
+    from mindie_agent.remote import target as target_mod
+    from mindie_agent.remote.api import (
+        AuthError,
+        JobLifecycleState,
+        ReadLedgerEntry,
+        RemoteJobState,
+    )
+
+    # Simulate Win32: create_askpass_context MUST resolve native mindie-askpass.exe, never .cmd.
+    fake_exe = tmp_path / "mindie-askpass.exe"
+    fake_exe.write_bytes(b"MZ" + b"\x00" * 64)
+    monkeypatch.setattr(auth_mod, "which_native", lambda name: fake_exe if name == "mindie-askpass" else None)
+    with auth_mod.create_askpass_context("S3cr3t!", platform_override=PlatformKind.WIN32) as env_pairs:
+        env_map = dict(env_pairs)
+        assert env_map["SSH_ASKPASS"] == str(fake_exe)
+        assert not env_map["SSH_ASKPASS"].lower().endswith(".cmd")
+
+    # Missing native exe on Win32 MUST raise AuthError rather than writing a .cmd file.
+    monkeypatch.setattr(auth_mod, "which_native", lambda _name: None)
+    monkeypatch.setattr(auth_mod.sys, "executable", str(tmp_path / "no-scripts" / "python.exe"))
+    with (
+        pytest.raises(AuthError) as exc_ask,
+        auth_mod.create_askpass_context("S3cr3t!", platform_override=PlatformKind.WIN32),
+    ):
+        pass
+    assert exc_ask.value.code == "askpass_binary_missing"
+    monkeypatch.undo()
+
+    # 2. Corrupt credentials.json raises StateCorruptError without touching disk (MA-P0-06).
+    auth_home = tmp_path / "auth"
+    auth_home.mkdir()
+    monkeypatch.setenv("REMOTE_DEV_AUTH_DIR", str(auth_home))
+    cred_path = auth_home / "credentials.json"
+    corrupt_bytes = b"{not-valid-json-credentials"
+    cred_path.write_bytes(corrupt_bytes)
+    with pytest.raises(StateCorruptError) as exc_cred:
+        auth_mod.load_stored_secret("auth-1")
+    assert exc_cred.value.error_code == "STATE_CORRUPT"
+    assert exc_cred.value.effect_state is EffectState.NOT_APPLIED
+    assert exc_cred.value.retryable is False
+    with pytest.raises(StateCorruptError):
+        auth_mod.store_secret("auth-1", "pw")
+    assert cred_path.read_bytes() == corrupt_bytes
+
+    # 3. Corrupt read_ledger.json & jobs_index.json raise StateCorruptError untouched (MA-P0-07).
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    bad_ledger = state_dir / "read_ledger.json"
+    bad_ledger.write_bytes(b"{broken-ledger")
+    with pytest.raises(StateCorruptError):
+        target_mod.load_read_ledger(state_dir=state_dir)
+    with pytest.raises(StateCorruptError):
+        target_mod.record_read_entry(
+            ReadLedgerEntry("ep", "/a.py", 10, 1, 1, None, time.time()),
+            state_dir=state_dir,
+        )
+    assert bad_ledger.read_bytes() == b"{broken-ledger"
+
+    bad_jobs = state_dir / "jobs_index.json"
+    bad_jobs.write_bytes(b"{broken-jobs")
+    with pytest.raises(StateCorruptError):
+        target_mod.load_jobs_index(state_dir=state_dir)
+    with pytest.raises(StateCorruptError):
+        target_mod.upsert_job_state(
+            RemoteJobState("j1", "ep", JobLifecycleState.RUNNING),
+            state_dir=state_dir,
+        )
+    assert bad_jobs.read_bytes() == b"{broken-jobs"
+
+    # 4. lazy_prune_state() is wired into write_receipt / upsert_job_state & caps read_ledger (PERF-022).
+    clean_state = tmp_path / "clean_state"
+    clean_state.mkdir()
+    old_ts = time.time() - 30 * 86400
+    stale_receipt = clean_state / "receipts" / "old.json"
+    stale_receipt.parent.mkdir(parents=True)
+    stale_receipt.write_text('{"ok":true}\n', encoding="utf-8")
+    os.utime(stale_receipt, (old_ts, old_ts))
+    target_mod.write_receipt("fresh", {"ok": True}, state_dir=clean_state)
+    assert not stale_receipt.exists(), "write_receipt must trigger lazy_prune_state to remove stale receipts"
+    assert getattr(target_mod, "MAX_READ_LEDGER_ENTRIES", 0) == 4096
+
+
+@pytest.mark.tier1
+def test_alias_target_key_and_run_remote_python_json(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RC2-MAC-TARGETKEY-IPV4-001 / S11."""
+    private_ip = "10." + "88.77.66"
+
+    from mindie_agent.remote import ops_exec
+    from mindie_agent.remote.api import RemoteError, TargetSpec
+    from mindie_agent.remote.ops_files import get_rpc_worker_source
+    from mindie_agent.remote.ssh_pool import RpcConnection, RpcConnectionPool
+    from mindie_agent.remote.target import endpoint_key_for_target, resolve_target
+
+    # 1. Alias-based target_key NEVER leaks raw IPv4.
+    cfg = tmp_path / "cfg"
+    cfg.mkdir()
+    machines_path = cfg / "machines.json"
+    machines_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "mindie-machines/2",
+                "default_alias": "ascend-a3-lab",
+                "machines": {
+                    "ascend-a3-lab": {
+                        "ssh_host": private_ip,
+                        "ssh_port": 22,
+                        "ssh_user": "root",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    spec = resolve_target("ascend-a3-lab", machines_path=machines_path)
+    tkey = endpoint_key_for_target(spec)
+    assert "ascend-a3-lab" in tkey
+    assert private_ip not in tkey
+
+    raw_ip_spec = TargetSpec(host=private_ip, port=22, user="root")
+    raw_tkey = endpoint_key_for_target(raw_ip_spec)
+    assert private_ip not in raw_tkey
+
+    # 2. run_remote_python_json executes python3 -I, restores sys.stdin, unwraps mindie-remote-payload/1, caps 512 KiB.
+    worker_path = tmp_path / "rpc_worker_local.py"
+    worker_path.write_text(get_rpc_worker_source(), encoding="utf-8")
+
+    def _local_connector(
+        target: TargetSpec,
+        _profile: Any,
+        auth_hash: str,
+        _deadline: Deadline,
+    ) -> RpcConnection:
+        from mindie_agent.core.api import SpawnSpec, spawn_owned
+
+        proc = spawn_owned(
+            SpawnSpec(
+                argv=(sys.executable, "-I", "-u", str(worker_path)),
+                stdin_pipe=True,
+                stdout_pipe=True,
+                stderr_pipe=True,
+                kill_tree=True,
+            )
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+        return RpcConnection(
+            pool_key=target.pool_key(auth_hash),
+            stdin=proc.stdin,
+            stdout=proc.stdout,
+            stderr=proc.stderr,
+            process=proc,
+        )
+
+    pool = RpcConnectionPool(connector=_local_connector)
+    try:
+        envelope_script = (
+            "import json, sys\n"
+            "req = json.loads(sys.stdin.read())\n"
+            "print(json.dumps({'schema': 'mindie-remote-payload/1', 'ok': True, "
+            "'payload': {'isolated': sys.flags.isolated, 'echo': req['v']}}))\n"
+        )
+        out = ops_exec.run_remote_python_json(spec, envelope_script, {"v": 42}, pool=pool)
+        assert out == {"isolated": 1, "echo": 42}
+
+        big_script = "import json; print(json.dumps({'blob': 'x' * (600 * 1024)}))\n"
+        with pytest.raises(RemoteError) as exc_big:
+            ops_exec.run_remote_python_json(spec, big_script, {}, pool=pool)
+        assert exc_big.value.code == "remote_python_stdout_too_large"
+    finally:
+        pool.close_all()
+
+
+@pytest.mark.tier0
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "$'reboot'",
+        "$'npu-smi' set -t reset",
+        r"$'\x72eboot'",
+        "! reboot",
+        "if true; then reboot; fi",
+        "for x in 1; do reboot; done",
+        "bash --norc -c reboot",
+        "sh -c -- reboot",
+        "sudo -nu root reboot",
+        "eval reboot",
+        "su -c reboot",
+        "setsid reboot",
+        "flock /tmp/lock reboot",
+        "doas reboot",
+        "taskset -c 0 reboot",
+        "numactl --interleave=all reboot",
+        "nsenter -t 1 reboot",
+        "chroot / reboot",
+        "echo reboot | sh",
+        "sh <<< 'reboot'",
+        "bash <<EOF\nreboot\nEOF",
+        "sh -c \"sh -c 'sh -c \\\"sh -c \\\\\\\"sh -c echo\\\\\\\"\\\"'\"",
+        "dd if=/dev/zero of=//dev/sda",
+        "cat /dev/zero > /dev/sda",
+        "cat /dev/zero > //dev/sda",
+        "echo x > /dev/./nvme0n1",
+        "shred /dev/sda",
+        "blkdiscard /dev/nvme0n1",
+        "sgdisk -Z /dev/sda",
+        "sfdisk /dev/sda",
+        "mkswap /dev/sda1",
+        "parted -l /dev/sda mklabel gpt",
+        "shutdown -c -r now",
+    ],
+)
+def test_command_policy_blocks_all_req008_bypass_vectors(cmd: str) -> None:
+    """REQ-008: all 15+ empirically verified bypass vectors MUST require confirmation."""
+    from mindie_agent.remote.command_policy import evaluate_command
+
+    verdict = evaluate_command(cmd)
+    assert verdict.allowed is False, f"Bypass succeeded for {cmd!r}: {verdict}"
+    assert verdict.requires_confirm is True
+
+
+@pytest.mark.tier0
+def test_command_policy_still_allows_safe_redirects_and_readonly_ops() -> None:
+    from mindie_agent.remote.command_policy import evaluate_command
+
+    for safe in (
+        "echo hello > /dev/null",
+        "dd if=/dev/zero of=/dev/null bs=1k count=1",
+        "parted -l",
+        "shutdown -c",
+        "npu-smi info",
+    ):
+        v = evaluate_command(safe)
+        assert v.allowed is True, f"False positive on safe command {safe!r}: {v}"
+
+
+@pytest.mark.tier0
+@pytest.mark.parametrize(
+    "command",
+    [
+        "rm -rf /",
+        "rm -rf /*",
+        "rm -rf --no-preserve-root /",
+        "rm -fr /",
+        "rm -rf /etc",
+        "rm -rf /usr",
+        "rm -rf /root",
+        "rm -rf /var",
+        "rm -rf /boot",
+        "rm -rf /lib",
+        "rm -rf /bin",
+        "rm -rf /sbin",
+        "rm -r -f /",
+        "rm --recursive --force /etc",
+        "rm -f -r /usr",
+        "rm -R /var",
+        "rm -rf -- /etc/",
+        "rm /tmp/build_dir /etc -rf",
+        "sudo '/bin/rm' -rf '/'",
+        "printf ready && sudo rm -rf /",
+        "sh -c 'rm -rf /'",
+        "sudo sh -c 'printf ready; rm --force --recursive /etc'",
+        "rm -rf //usr/./",
+        "rm -rf /tmp/../etc",
+        "rm -rf /etc/*",
+        "rm -rf /lib*",
+        "rm -rf /et[c]",
+    ],
+)
+def test_root_removal_is_blocked_before_ssh(
+    command: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mindie_agent.core.api import EffectState, ExitCode, SubmissionState
+    from mindie_agent.remote.api import DangerCategory, RemoteBashRequest
+    from mindie_agent.remote.command_policy import CONFIRM_ENV_VAR, evaluate_command
+    from mindie_agent.remote.ops_exec import remote_bash
+    from mindie_agent.remote.ssh_pool import RpcConnectionPool
+
+    monkeypatch.delenv(CONFIRM_ENV_VAR, raising=False)
+
+    def fail_on_connect(*_args: object) -> Never:
+        pytest.fail("Blocked command attempted to open an SSH connection")
+
+    verdict = evaluate_command(command)
+    assert verdict.allowed is False
+    assert verdict.requires_confirm is True
+    assert verdict.category is DangerCategory.DISK_FORMAT
+    assert verdict.matched_rule == "disk_rm_protected_root"
+    assert evaluate_command(command, confirm=True).allowed is True
+
+    result = remote_bash(
+        RemoteBashRequest(command=command, target="tester@127.0.0.1:2222"),
+        pool=RpcConnectionPool(connector=fail_on_connect),
+    )
+    assert result.error_code == "dangerous_command_blocked"
+    assert result.exit_code == ExitCode.PRECONDITION_DENIED
+    assert result.submission is SubmissionState.NOT_SENT
+    assert result.effect_state is EffectState.NOT_APPLIED
+
+
+@pytest.mark.tier0
+@pytest.mark.parametrize(
+    "command",
+    [
+        "rm -rf /tmp/build_dir",
+        "rm -rf /tmp/build_*",
+        "rm -r -- /var/tmp/project",
+        "sudo rm --recursive --force /opt/project/build",
+        "sh -c 'rm -rf ./build'",
+        "rm -rf /tmp/usr /tmp/etc",
+        "rm -rf /etc-build /usr-workspace",
+        "printf '%s\\n' 'rm -rf /etc'",
+    ],
+)
+def test_root_removal_policy_allows_project_cleanup(command: str) -> None:
+    from mindie_agent.remote.command_policy import evaluate_command
+
+    verdict = evaluate_command(command)
+    assert verdict.allowed is True
+    assert verdict.requires_confirm is False
+    assert verdict.matched_rule is None
+
+
+@pytest.mark.tier1
+def test_ssh_pool_hardening_perf_and_refused_classification(tmp_path: Path) -> None:
+    """REQ-005 / MA-P0-04 / PERF-003 / 014 / 015 / 016 / 018 / 021 / 025 / RC2-MAC-SSH-REFUSED."""
+    from mindie_agent.core.outcome import Deadline, SubmissionState
+    from mindie_agent.remote import ssh_pool
+    from mindie_agent.remote.api import ContainerMode, RemoteError, TargetSpec
+
+    # 1. Reject -oProxyCommand= in host, user, identity_file (REQ-005).
+    for bad_spec in (
+        TargetSpec(host="-oProxyCommand=id", port=22, user="root"),
+        TargetSpec(host="192.0.2.1", port=22, user="-oProxyCommand=id"),
+        TargetSpec(host="192.0.2.1", port=22, user="root", identity_file="-oProxyCommand=id"),
+        TargetSpec(host="192.0.2.1 evil", port=22, user="root"),
+    ):
+        with pytest.raises(RemoteError):
+            ssh_pool.build_ssh_argv(bad_spec, "true", ssh_bin="/usr/bin/ssh")
+
+    # 2. resolve_ssh_command_for_machine frozen contract + ConnectTimeout + ControlPath <= 52 B.
+    assert hasattr(ssh_pool, "resolve_ssh_command_for_machine")
+    key_file = tmp_path / "id_ed25519"
+    key_file.write_text("PRIVATE-KEY-PLACEHOLDER\n", encoding="utf-8")
+
+    argv_nomux = ssh_pool.resolve_ssh_command_for_machine(
+        {
+            "alias": "a3-node",
+            "ssh_host": "192.0.2.9",
+            "ssh_user": "ascend",
+            "ssh_port": 2222,
+            "identity_file": str(key_file),
+        },
+        "echo hi",
+        connect_timeout_s=7.0,
+        use_mux=False,
+        ssh_bin="/usr/bin/ssh",
+    )
+    assert "ConnectTimeout=7" in argv_nomux
+    assert "-i" in argv_nomux and str(key_file) in argv_nomux
+    assert "--" in argv_nomux
+
+    with pytest.raises(RemoteError) as exc_bad_host:
+        ssh_pool.resolve_ssh_command_for_machine(
+            {"ssh_host": "-oProxyCommand=id", "ssh_user": "root", "ssh_port": 22},
+            "true",
+            ssh_bin="/usr/bin/ssh",
+        )
+    assert exc_bad_host.value.submission_state is SubmissionState.NOT_SENT
+
+    with pytest.raises(RemoteError) as exc_missing_key:
+        ssh_pool.resolve_ssh_command_for_machine(
+            {
+                "ssh_host": "192.0.2.9",
+                "ssh_user": "root",
+                "ssh_port": 22,
+                "identity_file": str(tmp_path / "does_not_exist_key"),
+            },
+            "true",
+            ssh_bin="/usr/bin/ssh",
+        )
+    assert exc_missing_key.value.code == "SSH_IDENTITY_UNREADABLE"
+
+    good_spec = TargetSpec(host="192.0.2.9", port=22, user="root")
+    argv_mux = ssh_pool.build_ssh_argv(
+        good_spec,
+        "true",
+        ssh_bin="/usr/bin/ssh",
+        use_mux=True,
+        disable_mux=False,
+        connect_timeout_s=9,
+    )
+    assert "ConnectTimeout=9" in argv_mux
+    cp_opt = next(a for a in argv_mux if a.startswith("ControlPath="))
+    cp_val = cp_opt[len("ControlPath=") :]
+    assert len(cp_val.encode("utf-8")) <= 52, f"ControlPath too long ({len(cp_val)}B): {cp_val}"
+
+    # 3. Real TCP Connection refused -> NOT_SENT / FAILED (RC2-MAC-SSH-REFUSED-UNCERTAIN-001).
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    closed_port = sock.getsockname()[1]
+    sock.close()
+    refused_dec = ssh_pool.classify_connect_failure(
+        exit_code=255,
+        stdout_bytes=0,
+        ready_received=False,
+        stderr_text=f"ssh: connect to host 127.0.0.1 port {closed_port}: Connection refused",
+        repair_allowed_flag=True,
+        has_fallback_cred=True,
+        repair_attempt=0,
+    )
+    assert refused_dec.submission_state is SubmissionState.NOT_SENT
+    assert refused_dec.should_repair is False
+
+    # 4. PERF-003: >64KB bootstrap blob to a slow/unreading peer MUST NOT deadlock; honors deadline.
+    # Spawn a subprocess that never reads stdin and exits after sleeping 2s; 128KB write must honor 0.5s deadline.
+    from mindie_agent.core.api import SpawnSpec, spawn_owned
+
+    slow_proc = spawn_owned(
+        SpawnSpec(
+            argv=(sys.executable, "-c", "import time; time.sleep(2.0)"),
+            stdin_pipe=True,
+            stdout_pipe=True,
+            stderr_pipe=True,
+            kill_tree=True,
+        )
+    )
+    assert slow_proc.stdin is not None and slow_proc.stdout is not None
+    t0 = time.monotonic()
+    conn = ssh_pool.RpcConnection(
+        pool_key=("127.0.0.1", 22, "root", "h", None),
+        stdin=slow_proc.stdin,
+        stdout=slow_proc.stdout,
+        stderr=slow_proc.stderr,
+        process=slow_proc,
+        bootstrap_blob=b"X" * (128 * 1024),
+    )
+    try:
+        with pytest.raises((TimeoutError, Exception)):
+            conn.wait_ready(Deadline.from_timeout(0.4))
+    finally:
+        conn.close()
+    assert (time.monotonic() - t0) < 1.5, "Large bootstrap stdin write deadlocked past deadline!"
+
+    # 5. PERF-015: RpcConnectionPool._cond MUST NOT be held during conn.close().
+    lock_held_during_close: list[bool] = []
+    pool = ssh_pool.RpcConnectionPool(idle_ttl_s=0.01)
+
+    class _ProbeConn:
+        def __init__(self) -> None:
+            self.is_alive = True
+            self.in_flight_count = 0
+            self.last_used_mono = 0.0
+            self.use_order = 1
+
+        def close(self) -> None:
+            # Try acquiring pool._cond from a helper thread: if held by caller, acquire(blocking=False) fails!
+            acquired: list[bool] = []
+
+            def _try() -> None:
+                ok = pool._cond.acquire(blocking=False)
+                if ok:
+                    pool._cond.release()
+                acquired.append(ok)
+
+            th = threading.Thread(target=_try)
+            th.start()
+            th.join(timeout=1.0)
+            lock_held_during_close.append(not acquired[0])
+
+    probe_conn = _ProbeConn()
+    key = good_spec.pool_key("default")
+    pool._conns[key] = probe_conn  # type: ignore[assignment]
+    pool.evict_target(good_spec, auth_identity_hash="default")
+    assert lock_held_during_close == [False], "Pool _cond was still held during conn.close()!"
+
+    # 6. PERF-016: ContainerIdCache.resolve_pinned_id singleflight collapses 6 concurrent calls into 1.
+    cache = ssh_pool.ContainerIdCache()
+    ctr_target = TargetSpec(
+        host="192.0.2.9",
+        port=22,
+        user="root",
+        container_mode=ContainerMode.DOCKER_EXEC,
+        container_name="dev-ctr",
+    )
+    inspect_calls = 0
+    inspect_lock = threading.Lock()
+    valid_cid = "a" * 64
+
+    def _slow_inspect(_t: TargetSpec) -> tuple[str, bool]:
+        nonlocal inspect_calls
+        with inspect_lock:
+            inspect_calls += 1
+        time.sleep(0.08)
+        return (valid_cid, True)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+        futs = [ex.submit(cache.resolve_pinned_id, ctr_target, "h1", _slow_inspect) for _ in range(6)]
+        results = [f.result(timeout=5.0) for f in futs]
+    assert results == [valid_cid] * 6
+    assert inspect_calls == 1, f"Expected singleflight=1 inspect call, got {inspect_calls}"
+
+    # PERF-009: remote/__init__.py uses PEP 562 lazy __getattr__ (does not eagerly load ssh_pool).
+    proc = run_owned(
+        ProcessSpec(
+            argv=(
+                sys.executable,
+                "-B",
+                "-c",
+                (
+                    "import sys, mindie_agent.remote; "
+                    "assert 'mindie_agent.remote.ssh_pool' not in sys.modules; "
+                    "assert 'mindie_agent.remote.rpc_worker' not in sys.modules"
+                ),
+            ),
+            deadline=Deadline.from_timeout(10.0),
+            cwd=REPO_ROOT,
+            env_unset=("PYTHONPATH",),
+        )
+    )
+    assert proc.exit_code == 0, f"remote/__init__.py eagerly imported heavy modules:\n{proc.stderr!r}"
+
+
+@pytest.mark.tier1
+@pytest.mark.skipif(os.name != "posix", reason="POSIX executable fixtures")
+def test_rpc_worker_reports_real_rg_failure_and_bounded_stderr(tmp_path, monkeypatch, local_worker_pool):
+    from mindie_agent.remote.api import TargetSpec
+
+    pool, _, workspace = local_worker_pool
+    rg = tmp_path / "rg"
+    rg.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "assert '--no-messages' not in sys.argv\n"
+        "sys.stderr.write('rg: Permission denied\\n' * 8192)\n"
+        "raise SystemExit(2)\n",
+        encoding="utf-8",
+    )
+    rg.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+    (workspace / "search.txt").write_text("visible\n", encoding="utf-8")
+    response = pool.call_builtin(
+        TargetSpec("build.example", 22, "tester"), "grep",
+        {"path": str(workspace), "pattern": "visible"}, deadline=Deadline.from_timeout(5.0),
+    )
+    assert response.ok, response.error_message
+    doc = response.result
+    assert doc["incomplete"] is True
+    assert doc["rg_exit_code"] == 2
+    assert "Permission denied" in doc["stderr"]
+    assert len(doc["stderr"].encode()) <= 16_384
+    assert doc["stderr_truncated"] is True
+
+
+@pytest.mark.tier1
+@pytest.mark.skipif(os.name != "posix", reason="POSIX subreaper")
+def test_subreaper_sqlite_release_respects_lock_budget(tmp_path, monkeypatch):
+    from contextlib import closing
+
+    from mindie_agent.coord import host_queue_remote
+    from mindie_agent.coord.host_queue_client import load_host_queue_payload
+    from mindie_agent.core.sqlite import SqlitePolicy, open_database
+    from mindie_agent.remote.subreaper_daemon import SubreaperDaemon
+
+    db = tmp_path / "queue" / "queue.sqlite3"
+    req = {"protocol_version": 2, "host_state_dir": str(db.parent), "db_path": str(db)}
+    journal_settings = []
+
+    def observe_queue_connection(*args, **kwargs):
+        conn = open_database(*args, **kwargs)
+        assert conn is not None
+        journal_settings.append((
+            conn.execute("PRAGMA journal_mode").fetchone(),
+            conn.execute("PRAGMA journal_size_limit").fetchone(),
+        ))
+        return conn
+
+    with monkeypatch.context() as patch:
+        patch.setattr(host_queue_remote, "open_database", observe_queue_connection)
+        acquired = host_queue_remote.handle_request(
+            {**req, "action": "submit-acquire", "lease_id": "lease-locked", "mode": "compile", "compile_slots": 1},
+            listening_ports=[],
+            compile_budget_override={"memory_limit_mb": 8192, "cpu_quota_cores": 4.0, "total_workers": 4, "jobs_per_slot": 1},
+        )
+    assert journal_settings == [(("wal",), (16 * 1024 * 1024,))]
+    lease = acquired["lease"]
+    assert lease["state"] == "active"
+    daemon = SubreaperDaemon(run_dir=tmp_path / "run", jobs_dir=tmp_path / "jobs")
+    hook = {
+        "lease_id": lease["lease_id"], "fence_token": lease["fence_token"],
+        "coordination_epoch": acquired["coordination_epoch"], "db_path": str(db),
+    }
+    hq_bin = tmp_path / "hq_bin.py"
+    hq_bin.write_bytes(load_host_queue_payload().source_bytes)
+    hq_bin.chmod(0o700)
+    try:
+        assert daemon._run_hostqueue_release_hook(hook, effective_quiet=True, timeout_s=0.05) == (
+            "error", "host_queue_script_missing",
+        )
+        hook_with_script = {**hook, "host_queue_script": str(hq_bin), "host_state_dir": str(db.parent)}
+        with closing(open_database(db, policy=SqlitePolicy(create=False))) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            started = time.monotonic()
+            status, detail = daemon._run_hostqueue_release_hook(hook_with_script, effective_quiet=True, timeout_s=0.2)
+            assert status == "error" and detail
+            assert time.monotonic() - started < 2.0
+
+        active = host_queue_remote.handle_request({**req, "action": "status", "lease_id": lease["lease_id"]})
+        assert active["leases"] == [lease]
+        assert daemon._run_hostqueue_release_hook(hook_with_script, effective_quiet=True, timeout_s=5.0)[0] == "ok"
+        released = host_queue_remote.handle_request({**req, "action": "status", "lease_id": lease["lease_id"]})
+        assert released["leases"][0]["state"] == "released"
+    finally:
+        daemon._sel.close()

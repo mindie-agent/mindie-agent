@@ -1,0 +1,206 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
+# MindIE is licensed under Mulan PSL v2.
+# You can use this software according to the terms and conditions of the Mulan PSL v2.
+# You may obtain a copy of Mulan PSL v2 at:
+#          http://license.coscl.org.cn/MulanPSL2
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+# See the Mulan PSL v2 for more details.
+
+"""Replay the standby_glmflash eager worker clocks through the capture controller."""
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from mindie_agent.core import outcome
+from mindie_agent.profiler.capture import native_capture
+from mindie_agent.profiler.capture.native_capture_shm import (
+    GEAR_FAST_MSPTI,
+    PHASE_ARMED,
+    PHASE_STANDBY,
+    PHASE_START_NOW,
+    PHASE_STOP_NOW,
+    WORKER_CAPTURING,
+    WORKER_DONE,
+    WORKER_GATE_READY,
+    WORKER_WARMUP,
+    CaptureShmSession,
+    resolve_shm_backing_path,
+)
+
+DRIVER_SLOT = 1
+STEP_NS = 158_000_000
+STEADY_STEPS = 5
+CAPTURE_STEPS = 10
+WARMUP_TOTALS = (375, 580, 391, 404, 418, 432, 454, 471)
+FROZEN_LAST_STEP_NS = 26_500_000_000
+
+
+def _run_standby_trace(tmp_path, monkeypatch, *, jitter_clocks=(), invalid_peer=None):
+    session_id = "standby_glmflash"
+    shm_path = resolve_shm_backing_path(session_id, shm_dir=tmp_path)
+    phases = []
+    now_ns = 0
+    capture_start_ns = None
+
+    class ControllerSession(CaptureShmSession):
+        def set_phase(self, phase):
+            workers = self.snapshot_workers(generation=self.view.header.generation)
+            phases.append((phase, now_ns, workers))
+            super().set_phase(phase)
+
+    def finish_worker(slot_index, worker, steps):
+        out_dir = Path(standby.view.header.output_dir.decode())
+        artifact = out_dir / f"worker_{slot_index}.json"
+        artifact.write_text(json.dumps({
+            "interval_count": 1,
+            "device_busy_union_ns": 900,
+            "observed_event_span_ns": 900,
+            "exposed_comm_ns": 0,
+            "device_uncovered_ns": 0,
+            "operators": [{"name": "MatMul", "count": 1, "total_ns": 900}],
+        }), encoding="utf-8")
+        worker.artifact_path = str(artifact).encode()
+        worker.captured_steps = steps
+        worker.window_capture_sum_step_ns = steps * STEP_NS
+        worker.window_capture_sum_sq_us = steps * (STEP_NS // 1_000) ** 2
+        worker.capture_end_mono_ns = now_ns
+        worker.summary_written = 1
+        worker.worker_state = WORKER_DONE
+        if slot_index == 0 and invalid_peer is not None:
+            if invalid_peer == "artifact_path":
+                artifact.write_text("invalid JSON", encoding="utf-8")
+            elif invalid_peer == "summary_written":
+                worker.summary_written = 0
+            else:
+                setattr(worker, invalid_peer, getattr(worker, invalid_peer) + 1)
+
+    def sleep(seconds):
+        nonlocal now_ns, capture_start_ns
+        now_ns += max(1, round(seconds * 1_000_000_000)) if seconds > 0 else 0
+        phase = standby.view.header.desired_phase
+        driver = standby.view.slots[DRIVER_SLOT]
+        if phase == PHASE_ARMED:
+            step = now_ns // STEP_NS
+            driver.total_steps = WARMUP_TOTALS[DRIVER_SLOT] + step
+            driver.last_step_ns = FROZEN_LAST_STEP_NS + step * STEP_NS
+            peer = standby.view.slots[0]
+            if "total_steps" in jitter_clocks:
+                peer.total_steps = WARMUP_TOTALS[0] + step
+            if "last_step_ns" in jitter_clocks:
+                peer.last_step_ns = FROZEN_LAST_STEP_NS + step * STEP_NS
+        elif phase == PHASE_START_NOW:
+            if capture_start_ns is None:
+                capture_start_ns = now_ns
+                for worker in standby.view.slots[:len(WARMUP_TOTALS)]:
+                    worker.worker_state = WORKER_CAPTURING
+                    worker.capture_start_step = worker.total_steps
+                    worker.capture_start_mono_ns = now_ns
+                    worker.last_step_ns = now_ns
+            steps = (now_ns - capture_start_ns) // STEP_NS
+            driver.total_steps = driver.capture_start_step + steps
+            driver.last_step_ns = capture_start_ns + steps * STEP_NS
+            if steps == CAPTURE_STEPS and driver.worker_state == WORKER_CAPTURING:
+                finish_worker(DRIVER_SLOT, driver, steps)
+        elif phase == PHASE_STOP_NOW and capture_start_ns is not None:
+            for slot_index, worker in enumerate(standby.view.slots[:len(WARMUP_TOTALS)]):
+                if slot_index != DRIVER_SLOT and worker.worker_state == WORKER_CAPTURING:
+                    finish_worker(slot_index, worker, 0)
+
+    clock = SimpleNamespace(monotonic=lambda: now_ns / 1_000_000_000, sleep=sleep)
+    install = SimpleNamespace(libmsprofiler_so=tmp_path / "libmsprofiler.so")
+    monkeypatch.setattr(native_capture, "time", clock)
+    monkeypatch.setattr(outcome, "time", clock)
+    monkeypatch.setattr(native_capture, "require_linux_capture", lambda: None)
+    monkeypatch.setattr(native_capture, "discover_cann9", lambda _root: install)
+    monkeypatch.setattr(native_capture, "capability_matrix", lambda *args, **kwargs: {"native_shim": True})
+    monkeypatch.setattr(native_capture, "ensure_capture_shim_binary", lambda *args, **kwargs: tmp_path / "shim.so")
+    monkeypatch.setattr(native_capture, "_probe_local_chip", lambda: None)
+    monkeypatch.setattr(native_capture, "CaptureShmSession", ControllerSession)
+
+    with CaptureShmSession(shm_path, create=True, unlink_on_close=True) as standby:
+        standby.view.header.gear = GEAR_FAST_MSPTI
+        standby.view.header.active_worker_slots = len(WARMUP_TOTALS)
+        for slot_index, total_steps in enumerate(WARMUP_TOTALS):
+            worker = standby.view.slots[slot_index]
+            is_driver = slot_index == DRIVER_SLOT
+            worker.claimed = 2
+            worker.pid = 10_000 + slot_index
+            worker.acked_generation = 1
+            worker.logical_device_id = worker.physical_device_id = (1, 0, 2, 3, 4, 5, 6, 7)[slot_index]
+            worker.worker_state = WORKER_GATE_READY if is_driver else WORKER_WARMUP
+            worker.total_steps = total_steps
+            worker.last_step_ns = FROZEN_LAST_STEP_NS
+            worker.last_step_duration_ns = 152_700_000 if is_driver else 26_500_000_000
+            worker.window_mean_ns = 158_600_000 if is_driver else 0
+            worker.window_cv_ppm = 19_823 if is_driver else 1_813_163
+        del worker
+
+        report = native_capture.capture_profile(
+            attach_session_id=session_id, shm_dir=tmp_path, output_dir=tmp_path,
+            expected_workers=8, min_warmup_steps=5, steady_window_steps=STEADY_STEPS,
+            target_capture_steps=CAPTURE_STEPS, max_cv_pct=15.0, warmup_timeout_s=1.05,
+            capture_timeout_s=2.0, cleanup_grace_s=0.1,
+        )
+    return report, phases
+
+
+def test_driver_steps_arm_seven_sync_silent_peers_and_stop_the_window(tmp_path, monkeypatch):
+    report, phases = _run_standby_trace(tmp_path, monkeypatch)
+
+    assert [phase for phase, _, _ in phases] == [PHASE_START_NOW, PHASE_STOP_NOW, PHASE_STANDBY]
+    _, arm_ns, armed = phases[0]
+    assert STEADY_STEPS * STEP_NS <= arm_ns < (STEADY_STEPS + 1) * STEP_NS
+    assert armed[DRIVER_SLOT]["total_steps"] == 585
+    assert [worker["worker_state_code"] for worker in armed] == [
+        WORKER_WARMUP, WORKER_GATE_READY, *[WORKER_WARMUP] * 6,
+    ]
+    assert all(w["last_step_ns"] == FROZEN_LAST_STEP_NS for w in armed if w["slot_index"] != DRIVER_SLOT)
+    at_stop = phases[1][2]
+    assert at_stop[DRIVER_SLOT]["worker_state_code"] == WORKER_DONE
+    assert at_stop[DRIVER_SLOT]["summary_written"]
+    assert at_stop[DRIVER_SLOT]["captured_steps"] == CAPTURE_STEPS
+    assert all(w["worker_state_code"] == WORKER_CAPTURING for w in at_stop if w["slot_index"] != DRIVER_SLOT)
+    assert report["status"] == "completed"
+    assert report["attach_stop_ack"] == "confirmed"
+    assert report["transient_contaminated"] is False
+    assert report["workers"][DRIVER_SLOT]["steady_audit"]["steady_state_verified"] is True
+    for worker in report["workers"]:
+        if worker["slot_index"] != DRIVER_SLOT:
+            assert worker["total_steps"] == WARMUP_TOTALS[worker["slot_index"]]
+            assert worker["captured_steps"] == 0
+            assert worker["steady_audit"]["steady_state_verified"] is True
+            assert worker["steady_audit"]["complete_window"] is False
+            assert worker["steady_audit"]["audit_flags"] == ["driver_synced_async_worker"]
+
+
+@pytest.mark.parametrize("jitter_clocks", [
+    ("total_steps", "last_step_ns"), ("last_step_ns",), ("total_steps",),
+])
+def test_jittering_peer_blocks_start_despite_driver_steady_steps(tmp_path, monkeypatch, jitter_clocks):
+    report, phases = _run_standby_trace(tmp_path, monkeypatch, jitter_clocks=jitter_clocks)
+
+    assert PHASE_START_NOW not in [phase for phase, _, _ in phases]
+    assert report["status"] == "failed"
+    assert report["failure_class"] == "timeout"
+    assert report["workers"][DRIVER_SLOT]["total_steps"] >= 585
+    assert any(note.startswith("warmup_timeout_exceeded") for note in report["notes"])
+
+
+@pytest.mark.parametrize("invalid_peer", [
+    "summary_written", "artifact_path", "last_error_code", "graph_captures_in_window",
+    "allocs_in_window", "mspti_records_dropped", "total_steps",
+])
+def test_async_peer_requires_its_own_clean_capture_artifact(tmp_path, monkeypatch, invalid_peer):
+    report, phases = _run_standby_trace(tmp_path, monkeypatch, invalid_peer=invalid_peer)
+
+    assert [phase for phase, _, _ in phases][:2] == [PHASE_START_NOW, PHASE_STOP_NOW]
+    assert report["status"] == "failed"
+    assert report["workers"][DRIVER_SLOT]["steady_audit"]["steady_state_verified"] is True
+    peer = report["workers"][0]
+    assert peer["captured_steps"] == 0
+    assert peer["steady_audit"]["steady_state_verified"] is False
+    assert "driver_synced_async_worker" not in peer["steady_audit"]["audit_flags"]

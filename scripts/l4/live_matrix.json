@@ -1,0 +1,1017 @@
+{
+  "schema": "mindie-l4-live-matrix/1",
+  "hosts": {
+    "a2-1": {
+      "family": "A2",
+      "container": "q36-s1-main-1127",
+      "fallback_containers": [
+        "vllm_zhl_2"
+      ],
+      "sku": "Ascend910B4",
+      "priority": "deferred"
+    },
+    "a3-211-5-4": {
+      "family": "A3",
+      "container": "rg-accept-dsv41",
+      "fallback_containers": [
+        "glm53-dflash2"
+      ],
+      "jump": "a3-203-1-2",
+      "sku": "Ascend910_9362",
+      "driver": {
+        "release": "26.2.rc1",
+        "build": "V100R001C12SPC001B242"
+      },
+      "approved_dies": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15
+      ],
+      "aclgraph_task_wait_time_us_approx": 9.1
+    },
+    "a3-211-5-2": {
+      "family": "A3",
+      "container": "vllm-ascend",
+      "jump": "a3-203-1-2",
+      "sku": "Ascend910_9362",
+      "driver": {
+        "release": "26.2.rc1",
+        "build": "V100R001C12SPC001B242"
+      },
+      "approved_dies": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15
+      ],
+      "aclgraph_task_wait_time_us_approx": 9.1
+    },
+    "a3-211-5-5": {
+      "family": "A3",
+      "jump": "a3-203-1-2",
+      "sku": "Ascend910_9362",
+      "priority": "reserve",
+      "driver": {
+        "release": "26.2.rc1",
+        "build": "V100R001C12SPC001B242"
+      },
+      "approved_dies": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15
+      ],
+      "aclgraph_task_wait_time_us_approx": 9.1
+    },
+    "a5-192-168-13-248": {
+      "family": "A5",
+      "container": "msim-s5c-a5",
+      "sku": "Ascend950DT_9582",
+      "driver": {
+        "release": "25.6.rc1"
+      },
+      "approved_dies": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7
+      ]
+    },
+    "a5-172-168-18-1": {
+      "family": "A5",
+      "container": "msim-l1-a5",
+      "fallback_containers": [
+        "dsv4.1_deepinfer_hwtest_261113"
+      ],
+      "sku": "Ascend950DT_9582",
+      "approved_dies": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "excluded_dies": {
+        "4": "80F78C03 / ACSQ_check_fail",
+        "6": "80F78C03 / ACSQ_check_fail"
+      }
+    }
+  },
+  "a3_driver_quarantine": {
+    "driver": {
+      "release": "26.1.1",
+      "build": "V100R001C10SPC009B220"
+    },
+    "aclgraph_task_wait_time_bias_us": 284,
+    "hosts": [
+      "a3-203-1-8",
+      "a3-228-1-4",
+      "a3-211-5-3",
+      "a3-228-1-3",
+      "a3-216-5-3",
+      "a3-203-1-4",
+      "a3-203-1-6",
+      "a3-203-1-7"
+    ]
+  },
+  "reusable_hardware_truth": {
+    "archive_root": "/Volumes/data/mindie-sim-data",
+    "hardware_truth_reused": {
+      "a5_dt_pod_historical_collectives": {
+        "path": "a5/preserved_pod_truth/s1_pod_historical_collectives.jsonl",
+        "bytes": 15806080,
+        "rows": 4098,
+        "world_sizes": [
+          2,
+          4,
+          8,
+          16,
+          24,
+          28,
+          32,
+          64
+        ],
+        "sha256": "b964ddace6278dc6e2b7303e2f5e36570c6bee904ed28c130c3326b335af5525"
+      },
+      "a5_multinode_full_coverage": {
+        "path": "a5/multinode-full-coverage-20261108",
+        "files": 21163,
+        "tree_sha256": "0f904c8dfeaa9a7a5066ff64ce0f26701e3070bd98ccdf54725b32db4ef223fd"
+      },
+      "canonical_sim_json": {
+        "path": "mindie_agent/sim/_data",
+        "files": 60,
+        "tree_sha256": "8ccf9b1c81551c3e7e924bd5f1759a64500a66564dd55e96e91b087fb291fba1",
+        "primitive_captures": [
+          "Ascend910B4",
+          "Ascend910_9362",
+          "Ascend910_9382",
+          "Ascend950DT_9582"
+        ]
+      }
+    },
+    "subgraph_recollection_targets": {
+      "R1": {
+        "stage": "s0_local",
+        "case_kind": "subgraph",
+        "scope": "Composed local model subgraphs from the R1 workload lanes"
+      },
+      "R2": {
+        "stage": "s1_joint",
+        "case_kind": "subgraph",
+        "scope": "Composed model subgraphs with in-node collectives or compute overlap"
+      }
+    }
+  },
+  "cells": [
+    {
+      "id": "r1-a2-phy4",
+      "wave": "R1",
+      "host": "a2-1",
+      "devices": [
+        4
+      ],
+      "topology": "local",
+      "stage": "s0_local",
+      "maximum_keys": 32,
+      "shard": 0
+    },
+    {
+      "id": "r1-a2-phy5",
+      "wave": "R1",
+      "host": "a2-1",
+      "devices": [
+        5
+      ],
+      "topology": "local",
+      "stage": "s0_local",
+      "maximum_keys": 32,
+      "shard": 1
+    },
+    {
+      "id": "r1-a3-phy0",
+      "wave": "R1",
+      "host": "a3-211-5-2",
+      "devices": [
+        0
+      ],
+      "topology": "local",
+      "stage": "s0_local",
+      "maximum_keys": 48,
+      "shard": 0
+    },
+    {
+      "id": "r1-a3-phy2",
+      "wave": "R1",
+      "host": "a3-211-5-4",
+      "devices": [
+        2
+      ],
+      "topology": "local",
+      "stage": "s0_local",
+      "maximum_keys": 48,
+      "shard": 1
+    },
+    {
+      "id": "r1-a3-phy4",
+      "wave": "R1",
+      "host": "a3-211-5-2",
+      "devices": [
+        4
+      ],
+      "topology": "local",
+      "stage": "s0_local",
+      "maximum_keys": 48,
+      "shard": 2
+    },
+    {
+      "id": "r1-a3-phy6",
+      "wave": "R1",
+      "host": "a3-211-5-4",
+      "devices": [
+        6
+      ],
+      "topology": "local",
+      "stage": "s0_local",
+      "maximum_keys": 48,
+      "shard": 3
+    },
+    {
+      "id": "r1-a5-phy0",
+      "wave": "R1",
+      "host": "a5-172-168-18-1",
+      "devices": [
+        0
+      ],
+      "topology": "local",
+      "stage": "s0_local",
+      "maximum_keys": 40,
+      "shard": 0
+    },
+    {
+      "id": "r1-a5-phy1",
+      "wave": "R1",
+      "host": "a5-172-168-18-1",
+      "devices": [
+        1
+      ],
+      "topology": "local",
+      "stage": "s0_local",
+      "maximum_keys": 40,
+      "shard": 1
+    },
+    {
+      "id": "r1-a5-phy2",
+      "wave": "R1",
+      "host": "a5-172-168-18-1",
+      "devices": [
+        2
+      ],
+      "topology": "local",
+      "stage": "s0_local",
+      "maximum_keys": 40,
+      "shard": 2
+    },
+    {
+      "id": "r1-a5-phy3",
+      "wave": "R1",
+      "host": "a5-172-168-18-1",
+      "devices": [
+        3
+      ],
+      "topology": "local",
+      "stage": "s0_local",
+      "maximum_keys": 40,
+      "shard": 3
+    },
+    {
+      "id": "r2-a3-sio-tp2",
+      "wave": "R2",
+      "host": "a3-211-5-4",
+      "devices": [
+        0,
+        1
+      ],
+      "topology": "SIO",
+      "stage": "s1_joint",
+      "maximum_keys": 16
+    },
+    {
+      "id": "r2-a3-hccs-tp2",
+      "wave": "R2",
+      "host": "a3-211-5-4",
+      "devices": [
+        0,
+        2
+      ],
+      "topology": "HCCS_SW",
+      "stage": "s1_joint",
+      "maximum_keys": 16
+    },
+    {
+      "id": "r2-a3-hccs-tp4",
+      "wave": "R2",
+      "host": "a3-211-5-4",
+      "devices": [
+        0,
+        2,
+        4,
+        6
+      ],
+      "topology": "HCCS_SW",
+      "stage": "s1_joint",
+      "maximum_keys": 16
+    },
+    {
+      "id": "r2-a3-hccs-tp8",
+      "wave": "R2",
+      "host": "a3-211-5-4",
+      "devices": [
+        0,
+        2,
+        4,
+        6,
+        8,
+        10,
+        12,
+        14
+      ],
+      "topology": "HCCS_SW",
+      "stage": "s1_joint",
+      "maximum_keys": 16
+    },
+    {
+      "id": "r2-a3-hccs-ep4",
+      "wave": "R2",
+      "host": "a3-211-5-4",
+      "devices": [
+        0,
+        2,
+        4,
+        6
+      ],
+      "topology": "HCCS_SW",
+      "stage": "s1_joint",
+      "maximum_keys": 16
+    },
+    {
+      "id": "r2-a3-hccs-ep8",
+      "wave": "R2",
+      "host": "a3-211-5-4",
+      "devices": [
+        0,
+        2,
+        4,
+        6,
+        8,
+        10,
+        12,
+        14
+      ],
+      "topology": "HCCS_SW",
+      "stage": "s1_joint",
+      "maximum_keys": 16
+    },
+    {
+      "id": "r2-a5-ub-tp2",
+      "wave": "R2",
+      "host": "a5-192-168-13-248",
+      "devices": [
+        0,
+        1
+      ],
+      "topology": "UB",
+      "stage": "s1_joint",
+      "maximum_keys": 19
+    },
+    {
+      "id": "r2-a5-ub-tp4",
+      "wave": "R2",
+      "host": "a5-192-168-13-248",
+      "devices": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "topology": "UB",
+      "stage": "s1_joint",
+      "maximum_keys": 19
+    },
+    {
+      "id": "r2-a5-ub-tp8",
+      "wave": "R2",
+      "host": "a5-192-168-13-248",
+      "devices": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7
+      ],
+      "topology": "UB",
+      "stage": "s1_joint",
+      "maximum_keys": 19
+    },
+    {
+      "id": "r2-a5-ub-ep4",
+      "wave": "R2",
+      "host": "a5-192-168-13-248",
+      "devices": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "topology": "UB",
+      "stage": "s1_joint",
+      "maximum_keys": 19
+    },
+    {
+      "id": "r2-a5-ub-ep8",
+      "wave": "R2",
+      "host": "a5-192-168-13-248",
+      "devices": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7
+      ],
+      "topology": "UB",
+      "stage": "s1_joint",
+      "maximum_keys": 19
+    },
+    {
+      "id": "r2-a3-hccs-tp4-backup",
+      "wave": "R2",
+      "host": "a3-211-5-2",
+      "devices": [
+        0,
+        2,
+        4,
+        6
+      ],
+      "topology": "HCCS_SW",
+      "stage": "s1_joint",
+      "maximum_keys": 16,
+      "fallback_for": "r2-a3-hccs-tp4"
+    },
+    {
+      "id": "r2-a5-ub-tp4-backup",
+      "wave": "R2",
+      "host": "a5-172-168-18-1",
+      "devices": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "topology": "UB",
+      "stage": "s1_joint",
+      "maximum_keys": 19,
+      "fallback_for": "r2-a5-ub-tp4"
+    },
+    {
+      "id": "r3-a2-1",
+      "wave": "R3",
+      "host": "a2-1",
+      "devices": [
+        6
+      ],
+      "topology": "reviewed_launch",
+      "model": "Qwen3-4B-Instruct-2507",
+      "precision": "BF16",
+      "prompt_tokens": 3072,
+      "output_tokens": 128,
+      "concurrency": 1,
+      "traffic": "new_prefix"
+    },
+    {
+      "id": "r3-a2-2",
+      "wave": "R3",
+      "host": "a2-1",
+      "devices": [
+        6
+      ],
+      "topology": "reviewed_launch",
+      "model": "Qwen3-4B-Instruct-2507",
+      "precision": "BF16",
+      "prompt_tokens": 12288,
+      "output_tokens": 256,
+      "concurrency": 4,
+      "traffic": "new_prefix"
+    },
+    {
+      "id": "r3-a2-3",
+      "wave": "R3",
+      "host": "a2-1",
+      "devices": [
+        6
+      ],
+      "topology": "reviewed_launch",
+      "model": "Qwen3-4B-Instruct-2507",
+      "precision": "BF16",
+      "prompt_tokens": 24576,
+      "output_tokens": 128,
+      "concurrency": 2,
+      "traffic": "new_prefix"
+    },
+    {
+      "id": "r3-a2-4",
+      "wave": "R3",
+      "host": "a2-1",
+      "devices": [
+        6
+      ],
+      "topology": "reviewed_launch",
+      "model": "Qwen3-4B-Instruct-2507",
+      "precision": "BF16",
+      "prompt_tokens": 6144,
+      "output_tokens": 256,
+      "concurrency": 8,
+      "traffic": "repeated_prefix"
+    },
+    {
+      "id": "r3-a3-1",
+      "wave": "R3",
+      "host": "a3-211-5-4",
+      "devices": null,
+      "topology": "reviewed_launch",
+      "model": "MiniMax-M3.1-Flash",
+      "precision": "W8A8",
+      "prompt_tokens": 6144,
+      "output_tokens": 256,
+      "concurrency": 2,
+      "traffic": "new_prefix"
+    },
+    {
+      "id": "r3-a3-2",
+      "wave": "R3",
+      "host": "a3-211-5-4",
+      "devices": null,
+      "topology": "reviewed_launch",
+      "model": "MiniMax-M3.1-Flash",
+      "precision": "W8A8",
+      "prompt_tokens": 24576,
+      "output_tokens": 512,
+      "concurrency": 4,
+      "traffic": "new_prefix"
+    },
+    {
+      "id": "r3-a3-3",
+      "wave": "R3",
+      "host": "a3-211-5-4",
+      "devices": null,
+      "topology": "reviewed_launch",
+      "model": "MiniMax-M3.1-Flash",
+      "precision": "W8A8",
+      "prompt_tokens": 98304,
+      "output_tokens": 256,
+      "concurrency": 1,
+      "traffic": "new_prefix"
+    },
+    {
+      "id": "r3-a3-4",
+      "wave": "R3",
+      "host": "a3-211-5-4",
+      "devices": null,
+      "topology": "reviewed_launch",
+      "model": "MiniMax-M3.1-Flash",
+      "precision": "W8A8",
+      "prompt_tokens": 12288,
+      "output_tokens": 256,
+      "concurrency": 8,
+      "traffic": "new_prefix"
+    },
+    {
+      "id": "r3-a5-1",
+      "wave": "R3",
+      "host": "a5-192-168-13-248",
+      "devices": [
+        0,
+        1
+      ],
+      "topology": "reviewed_launch",
+      "model": "Qwen3-14B",
+      "precision": "BF16",
+      "prompt_tokens": 6144,
+      "output_tokens": 256,
+      "concurrency": 2,
+      "traffic": "new_prefix"
+    },
+    {
+      "id": "r3-a5-2",
+      "wave": "R3",
+      "host": "a5-192-168-13-248",
+      "devices": [
+        0,
+        1
+      ],
+      "topology": "reviewed_launch",
+      "model": "Qwen3-14B",
+      "precision": "BF16",
+      "prompt_tokens": 24576,
+      "output_tokens": 512,
+      "concurrency": 4,
+      "traffic": "new_prefix"
+    },
+    {
+      "id": "r3-a5-3",
+      "wave": "R3",
+      "host": "a5-192-168-13-248",
+      "devices": [
+        0,
+        1
+      ],
+      "topology": "reviewed_launch",
+      "model": "Qwen3-14B",
+      "precision": "BF16",
+      "prompt_tokens": 49152,
+      "output_tokens": 256,
+      "concurrency": 1,
+      "traffic": "new_prefix"
+    },
+    {
+      "id": "r3-a5-4",
+      "wave": "R3",
+      "host": "a5-192-168-13-248",
+      "devices": [
+        0,
+        1
+      ],
+      "topology": "reviewed_launch",
+      "model": "Qwen3-14B",
+      "precision": "BF16",
+      "prompt_tokens": 12288,
+      "output_tokens": 128,
+      "concurrency": 8,
+      "traffic": "mixed_prefill_decode"
+    }
+  ],
+  "controls": {
+    "R0": [
+      {
+        "host": "a2-1",
+        "model": "Qwen3.6-27B",
+        "mount": "/model",
+        "devices": [
+          4,
+          5,
+          6,
+          7
+        ],
+        "tp": 4
+      },
+      {
+        "host": "a3-211-5-4",
+        "model": "Qwen3-30B-A3B",
+        "tp": 2
+      },
+      {
+        "host": "a3-211-5-4",
+        "model": "DeepSeek-V4-Flash-0731",
+        "precision": "W8A8"
+      },
+      {
+        "host": "a5-172-168-18-1",
+        "native": [
+          "BF16 MatMul",
+          "INT8 QBMM",
+          "MXFP8 QBMM",
+          "empty graph",
+          "HBM copy"
+        ],
+        "devices": [
+          0,
+          1,
+          2,
+          3
+        ]
+      }
+    ],
+    "R1": {
+      "context_anchors": [
+        4096,
+        32768,
+        131072
+      ],
+      "prioritize": [
+        "known_good",
+        "cliff_or_tail",
+        "high_work",
+        "observed_page_tail"
+      ],
+      "query_modes": [
+        "q=1",
+        "scheduler_observed_verify_q"
+      ],
+      "lanes": {
+        "A2": {
+          "maximum_keys": 64,
+          "workloads": [
+            {
+              "model": "Qwen3-8B",
+              "precision": "BF16",
+              "scope": "norm -> QKV -> RoPE -> KV -> FIA",
+              "q": [
+                2048,
+                32,
+                128
+              ],
+              "kv": [
+                2048,
+                8,
+                128
+              ],
+              "page": 128
+            },
+            {
+              "model": "Qwen3-30B-A3B",
+              "precision": "W8A8",
+              "scope": "RMSNorm-quant, QBMM scale/cast, grouped FFN, SiLU",
+              "hidden": 2048,
+              "experts": 128,
+              "top_k": 8,
+              "intermediate": 768
+            },
+            {
+              "model": "Qwen3.6-27B",
+              "scope": "GDN, convolution and state",
+              "hidden": 5120,
+              "key_value_heads": [
+                16,
+                48
+              ],
+              "key_value_dims": [
+                128,
+                128
+              ]
+            }
+          ]
+        },
+        "A3": {
+          "maximum_keys": 192,
+          "workloads": [
+            {
+              "model": "DeepSeek-V3",
+              "precisions": [
+                "BF16",
+                "W8A8"
+              ],
+              "scope": "MLA, norm, QBMM, grouped FFN, cache write",
+              "hidden": 7168,
+              "q_kv_lora": [
+                1536,
+                512
+              ],
+              "q_heads": 128,
+              "experts": 256,
+              "top_k": 8
+            },
+            {
+              "model": "DeepSeek-V4.1 Flash",
+              "precision": "W8A8",
+              "scope": "mHC, SFA and SharedKV",
+              "tp_dp_ep": [
+                4,
+                4,
+                16
+              ],
+              "hidden": 5120,
+              "q": [
+                8,
+                16,
+                512
+              ],
+              "page": 128,
+              "top_k": 512
+            },
+            {
+              "model": "GLM-4.5",
+              "precision": "BF16",
+              "scope": "GQA and routed FFN",
+              "hidden": 5120,
+              "q_kv_heads": [
+                96,
+                8
+              ],
+              "head_dim": 128
+            },
+            {
+              "model": "GLM-5.3",
+              "precisions": [
+                "W4A8",
+                "W8A8C8"
+              ],
+              "scope": "MLA, KeyPool, indexer, SFA",
+              "hidden": 6144,
+              "q_kv_lora": [
+                2048,
+                512
+              ],
+              "local_heads": 8,
+              "mla_control_width": 7680
+            },
+            {
+              "model": "Kimi-K3.1",
+              "precisions": [
+                "W4A8 expert",
+                "W8A8 projection",
+                "checkpoint-qualified MX"
+              ],
+              "scope": "FP32 router, SiTU, KDA, AttnRes, store/recover, bare/composite sort and DSpark",
+              "router_score_shape": [
+                1,
+                896
+              ],
+              "router_bias_shape": [
+                896
+              ],
+              "top_k": 16,
+              "situ_in_out": [
+                [
+                  128,
+                  6144
+                ],
+                [
+                  128,
+                  3072
+                ]
+              ],
+              "tp8_kda_heads_dim": [
+                12,
+                128
+              ],
+              "attnres_width": 7168,
+              "draft_checkpoints": [
+                "Inferact/Kimi-K3-DSpark",
+                "Inferact/Kimi-K3-DSpark-Block5"
+              ]
+            }
+          ]
+        },
+        "A5": {
+          "maximum_keys": 160,
+          "workloads": [
+            {
+              "model": "DeepSeek-V4.1 Flash-1017",
+              "precision": "FP8",
+              "scope": "sparse MLA, SharedKV, mHC/Slice, grouped FP8 and rotary",
+              "weight_block": [
+                32,
+                32
+              ],
+              "scale": "UE8M0",
+              "expert_storage": "FP4",
+              "hidden": 5120,
+              "top_k": 512,
+              "index_heads_dim": [
+                32,
+                128
+              ],
+              "dspark_block": 5
+            },
+            {
+              "model": "Qwen3.8-27B",
+              "precision": "MXFP8",
+              "scope": "scale group 32, scalar and channel controls, cold/hot L2",
+              "mx_scale_group": 32
+            },
+            {
+              "model": "GLM-5.3",
+              "precision": "W4A8",
+              "scope": "GQA, MLA and indexer"
+            },
+            {
+              "model": "Kimi-K3.1",
+              "precisions": [
+                "W4A8 expert",
+                "W8A8 projection",
+                "checkpoint-qualified MX"
+              ],
+              "scope": "FP32 router, SiTU, KDA, AttnRes, store/recover, bare/composite sort and DSpark",
+              "router_score_shape": [
+                1,
+                896
+              ],
+              "router_bias_shape": [
+                896
+              ],
+              "top_k": 16,
+              "situ_in_out": [
+                [
+                  128,
+                  6144
+                ],
+                [
+                  128,
+                  3072
+                ]
+              ],
+              "tp8_kda_heads_dim": [
+                12,
+                128
+              ],
+              "attnres_width": 7168,
+              "draft_checkpoints": [
+                "Inferact/Kimi-K3-DSpark",
+                "Inferact/Kimi-K3-DSpark-Block5"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "R2": {
+      "maximum_keys_per_sku": 96,
+      "payload_controls_bytes": [
+        4096,
+        32768,
+        1048576
+      ],
+      "subgroup_controls": [
+        "EP [2,3] to compute",
+        "WORLD to TP cosets",
+        "TP to WORLD",
+        "named and unnamed subgroup",
+        "jitter and expired blocker",
+        "second repeat failure",
+        "[2,3] to [1,3] cache and deadline"
+      ],
+      "conditional": [
+        "A3 V4.1 TP4/DP4/EP16 full topology"
+      ],
+      "embedded_collectives": [
+        "AllReduce",
+        "AllGather",
+        "ReduceScatter",
+        "AllToAllV",
+        "dispatch -> GMM -> combine",
+        "FlashComm overlap"
+      ]
+    },
+    "unqualified": [
+      "Ascend910B4-1 64 GiB",
+      "Ascend950PR_9579",
+      "Ascend950PR_958b",
+      "A3 cross-host RoCE",
+      "A5 cross-host UB/Pod"
+    ]
+  },
+  "budgets": {
+    "probe_seconds": 15,
+    "idle_sample_interval_seconds": 2,
+    "cleanup_seconds": 60,
+    "bench_seconds": 630,
+    "serving_seconds": 5400,
+    "heartbeat_seconds": 30,
+    "score_seconds": 900
+  }
+}

@@ -1,0 +1,345 @@
+# Product-orthogonal test taxonomy (Vol 6 §2). Consumed by scripts/check_test_orthogonality.py.
+# Every tests/<domain>/test_*.py must be registered here with non-empty `owns = [...]`.
+schema_version = 1
+domains = ["schema", "runtime", "collectives", "operators", "spine", "serving", "observations", "export", "product", "hygiene"]
+support_dirs = ["_support", "_oracles", "fixtures", "runtime/native"]
+max_lines = 1500
+
+# ---------------------------------------------------------------- runtime
+[[module]]
+path = "runtime/test_engine_core.py"
+tier = "tier0"
+owns = ["mindie_sim/prediction/engine.py", "mindie_sim/prediction/ownership.py"]
+
+[[module]]
+path = "runtime/test_engine_accel_parity_and_abi.py"
+tier = "tier0"
+owns = ["mindie_sim/prediction/runtime/accel_tables.py", "mindie_sim/prediction/runtime/_engine_accel.c"]
+
+[[module]]
+path = "runtime/test_memory_ledger_and_capacity.py"
+tier = "tier0"
+owns = ["mindie_sim/prediction/cache_path", "mindie_sim/prediction/capacity", "mindie_sim/prediction/efficiency/cost.py", "mindie_sim/prediction/execution"]
+
+[[module]]
+path = "runtime/test_resource_services_and_exposed_time.py"
+tier = "tier0"
+owns = ["mindie_sim/backends/ascend.py", "mindie_sim/catalog/ops.py", "mindie_sim/catalog/quant.py", "mindie_sim/schema/model_types.py"]
+
+[[module]]
+path = "runtime/test_formal_lean_locks.py"
+tier = "tier0"
+owns = [
+  "formal/MindIESimSpec",
+  "formal/AxiomCheck.lean",
+  "mindie_sim/prediction/efficiency/exposed_breakdown.py",
+  "mindie_sim/prediction/execution/weight_prefetch.py",
+  "mindie_sim/prediction/sharding/local_tp.py",
+  "mindie_sim/prediction/operators/recurrent/recover_ssm_work.py",
+  "mindie_sim/prediction/collectives/startup.py",
+  "mindie_sim/prediction/efficiency/roofline_graph.py",
+  "mindie_sim/optimization/dual_bound.py",
+  "mindie_sim/rewrite/reload_bounds.py",
+]
+
+[[module]]
+path = "runtime/test_dual_cert_soundness_locks.py"
+tier = "tier0"
+owns = [
+  "mindie_sim/rewrite/dual_cert.py",
+  "mindie_sim/rewrite/reload_bounds.py",
+  "mindie_sim/prediction/runtime/memory_physics.py",
+  "mindie_sim/prediction/runtime/l2_residency.py",
+  "mindie_sim/prediction/runtime/engine_submit.py",
+  "mindie_sim/prediction/offload/policy.py",
+  "mindie_sim/primitives/loader.py",
+  "mindie_sim/schema/bench_matrix.py",
+  "mindie_sim/templates/contracts.py",
+  "mindie_sim/optimization/contracts.py",
+]
+
+[[module]]
+path = "runtime/test_catlass_periodic_live_locks.py"
+tier = "tier0"
+owns = [
+  "mindie_sim/templates/_catlass_periodic.py",
+  "mindie_sim/prediction/runtime/l2_residency.py",
+  "mindie_sim/prediction/runtime/engine_submit.py",
+  "mindie_sim/prediction/runtime/engine.py",
+  "mindie_sim/templates/fuse_region_live.py",
+]
+
+# ---------------------------------------------------------------- hygiene
+[[module]]
+path = "hygiene/test_arch_governance.py"
+tier = "tier0"
+owns = ["scripts/check_arch_governance.py"]
+
+[[module]]
+path = "hygiene/test_ag014_zero_model_name_branches.py"
+tier = "tier0"
+owns = [
+  "scripts/check_arch_governance.py",
+  "scripts/_arch_governance_runtime.py",
+]
+
+[[module]]
+path = "hygiene/test_ag015_architecture_bijection.py"
+tier = "tier0"
+owns = [
+  "scripts/_arch_governance_ag015.py",
+  "scripts/check_arch_governance.py",
+  "scripts/verify_m1.py",
+  "docs/architecture.md",
+  ".github/scripts/ci_scope.py",
+  ".github/workflows/ci.yml",
+]
+
+# ---------------------------------------------------------------- export
+[[module]]
+path = "export/test_dual_track_export_invariants.py"
+tier = "tier1"
+owns = [
+  "mindie_sim/export/models.py",
+  "mindie_sim/export/bundle.py",
+  "mindie_sim/export/public_view.py",
+  "mindie_sim/export/agent_brief.py",
+  "mindie_sim/export/xlsx_summary.py",
+  "mindie_sim/reporting.py",
+]
+
+[[module]]
+path = "export/test_evaluated_operator_receipts.py"
+tier = "tier0"
+owns = [
+  "mindie_sim/reporting.py",
+  "mindie_sim/export/models.py",
+  "mindie_sim/export/bundle.py",
+  "mindie_sim/export/operator_matrix.py",
+  "mindie_sim/export/matrix_writer.py",
+]
+
+# ---------------------------------------------------------------- spine
+[[module]]
+path = "spine/test_reshard_single_source_locks.py"
+tier = "tier0"
+owns = [
+  "mindie_sim/schema/parallel.py",
+  "mindie_sim/prediction/frontend/ports.py",
+  "mindie_sim/prediction/sharding/ffn_rules.py",
+  "mindie_sim/prediction/sharding/sequence_parallel.py",
+  "mindie_sim/prediction/sharding/local_tp.py",
+  "mindie_sim/prediction/operators/moe_transport/moe_transport_exchange.py",
+  "mindie_sim/prediction/operators/attention/_cp_tiling.py",
+  "mindie_sim/prediction/spine.py",
+]
+
+[[module]]
+path = "spine/test_occurrence_resource_bounds.py"
+tier = "tier0"
+owns = [
+  "mindie_sim/prediction/results.py",
+  "mindie_sim/prediction/spine.py",
+  "mindie_sim/prediction/efficiency/peaks.py",
+  "mindie_sim/prediction/execution/submission.py",
+  "mindie_sim/prediction/program/primitive_lowering.py",
+  "mindie_sim/rewrite/dual_cert.py",
+  "mindie_sim/rewrite/verify.py",
+]
+
+# ---------------------------------------------------------------- product (full-universe invariants)
+[[module]]
+path = "product/test_full_universe_invariants.py"
+tier = "tier1"
+owns = [
+  "mindie_sim/api.py",
+  "mindie_sim/prediction/spine.py",
+  "mindie_sim/export/operator_matrix.py",
+  "mindie_sim/optimization/ladder.py",
+  "mindie_sim/sweep/pd.py",
+  "mindie_sim/backends/abi_registry.py",
+  "mindie_sim/onboarding/whitebox_runner.py",
+  "scripts/run_monotonic_scoreboard.py",
+]
+
+[[module]]
+path = "product/test_dual_track_bounds_invariants.py"
+tier = "tier1"
+owns = [
+  "mindie_sim/optimization/fusion_witness.py",
+  "mindie_sim/optimization/ladder.py",
+  "mindie_sim/optimization/__init__.py",
+]
+
+[[module]]
+path = "product/test_fusion_witness_physics_locks.py"
+tier = "tier1"
+owns = [
+  "mindie_sim/optimization/fusion_witness.py",
+  "mindie_sim/optimization/ladder.py",
+  "mindie_sim/templates/dsl_catalog.py",
+  "mindie_sim/prediction/operators/paged_mla/paged_mla.py",
+  "mindie_sim/prediction/operators/mc2/megamoe.py",
+]
+
+[[module]]
+path = "product/test_abi_attribution_locks.py"
+tier = "tier0"
+owns = [
+  "mindie_sim/optimization/abi_attribution.py",
+  "mindie_sim/optimization/framework_solver.py",
+]
+
+[[module]]
+path = "product/test_law5_silicon_bands.py"
+tier = "tier0"
+owns = [
+  "scripts/verify_law5_silicon_bands.py",
+  "mindie_sim/observations/campaign_reconcile.py",
+]
+
+[[module]]
+path = "product/test_planned_grid_receipts.py"
+tier = "tier0"
+owns = [
+  "scripts/verify_law5_silicon_bands.py",
+  "scripts/run_monotonic_scoreboard.py",
+  "mindie_sim/backends/abi_registry.py",
+  "mindie_sim/export/operator_matrix.py",
+]
+
+# ---------------------------------------------------------------- collectives
+[[module]]
+path = "collectives/test_directed_transport_obligations.py"
+tier = "tier0"
+owns = [
+  "mindie_sim/schema/parallel.py",
+  "mindie_sim/backends/ascend_channels.py",
+  "mindie_sim/prediction/collectives/protocol.py",
+  "mindie_sim/prediction/collectives/band_plan.py",
+  "mindie_sim/prediction/collectives/topology.py",
+  "mindie_sim/prediction/execution/operator_replay.py",
+  "mindie_sim/prediction/execution/runner.py",
+  "mindie_sim/prediction/frontend/ports.py",
+]
+
+[[module]]
+path = "collectives/test_mc2_and_direct_peer_service.py"
+tier = "tier0"
+reserved = true
+owns = [
+  "mindie_sim/prediction/operators/collectives/direct_peer.py",
+  "mindie_sim/prediction/operators/collectives/topology_collective.py",
+  "mindie_sim/prediction/operators/mc2/arch22.py",
+  "mindie_sim/prediction/operators/mc2/arch35.py",
+]
+
+# ---------------------------------------------------------------- operators
+[[module]]
+path = "operators/test_moe_routing_and_grouped_gemm.py"
+tier = "tier0"
+reserved = true
+owns = [
+  "mindie_sim/prediction/operators/moe_routing/moe_init_instructions.py",
+  "mindie_sim/prediction/operators/moe_routing/moe_gating_fusion.py",
+  "mindie_sim/prediction/operators/mx_quant_matrix/mxfp8_grouped.py",
+  "mindie_sim/prediction/operators/vector/gated_activation.py",
+  "mindie_sim/prediction/feedforward.py",
+  "mindie_sim/prediction/operators/grouped_moe/arch22.py",
+  "mindie_sim/prediction/operators/grouped_moe/arch35.py",
+  "mindie_sim/prediction/operators/grouped_moe/grouped_gemm.py",
+  "mindie_sim/prediction/operators/moe_transport/moe_callers.py",
+  "mindie_sim/prediction/operators/sparse_indexer/gqa_indexer.py",
+]
+
+[[module]]
+path = "operators/test_matrix_panel_locality.py"
+tier = "tier0"
+owns = [
+  "mindie_sim/prediction/operators/matrix/matrix_mapping.py",
+  "mindie_sim/prediction/operators/matrix/matrix_mapping_owners.py",
+]
+
+[[module]]
+path = "operators/test_vector_queue_ownership.py"
+tier = "tier0"
+owns = [
+  "mindie_sim/prediction/operators/vector/vector_pipeline.py",
+  "mindie_sim/prediction/operators/vector/family_ascend_norm.py",
+  "mindie_sim/prediction/operators/vector/gated_activation.py",
+]
+
+[[module]]
+path = "operators/test_attention_selection_traffic.py"
+tier = "tier0"
+owns = [
+  "mindie_sim/prediction/memory_traffic.py",
+  "mindie_sim/prediction/operators/attention/attention.py",
+]
+
+[[module]]
+path = "operators/test_dense_fia_partition.py"
+tier = "tier0"
+owns = [
+  "mindie_sim/prediction/body_defaults.py",
+  "mindie_sim/prediction/operators/attention/common.py",
+  "mindie_sim/prediction/operators/attention/_fia.py",
+  "mindie_sim/prediction/operators/sharedkv/split_core.py",
+]
+
+[[module]]
+path = "operators/test_latent_kv_refill.py"
+tier = "tier0"
+owns = [
+  "mindie_sim/prediction/operators/mla/generic_latent_attention.py",
+]
+
+[[module]]
+path = "operators/test_indexer_source_binding.py"
+tier = "tier0"
+owns = [
+  "mindie_sim/stacks/vllm_ascend/adapter.py",
+  "mindie_sim/compose/operator_defaults.py",
+  "mindie_sim/prediction/operators/mla/mla_epilogs.py",
+  "mindie_sim/prediction/operators/sparse_indexer/common.py",
+  "mindie_sim/prediction/operators/sparse_indexer/arch22.py",
+  "mindie_sim/prediction/operators/sparse_indexer/arch35.py",
+  "mindie_sim/prediction/operators/sharedkv/sparse_indexer_v1.py",
+]
+
+[[module]]
+path = "operators/test_indexer_owner_partition.py"
+tier = "tier0"
+owns = [
+  "mindie_sim/prediction/operators/sparse_indexer/_bf16_access.py",
+  "mindie_sim/prediction/operators/sparse_indexer/_bf16_program.py",
+]
+
+[[module]]
+path = "operators/test_gating_store_partition.py"
+tier = "tier0"
+owns = [
+  "mindie_sim/prediction/operators/linear_attention/_gdn_decode_programs.py",
+  "mindie_sim/prediction/operators/linear_attention/gdn_decode.py",
+  "mindie_sim/prediction/operators/linear_attention/gdn_prefill.py",
+  "mindie_sim/prediction/operators/recurrent/recurrent.py",
+]
+
+[[module]]
+path = "operators/test_chunk_state_transition.py"
+tier = "tier0"
+owns = [
+  "mindie_sim/prediction/operators/linear_attention/__init__.py",
+  "mindie_sim/prediction/operators/linear_attention/common.py",
+  "mindie_sim/prediction/operators/linear_attention/gdn_prefill.py",
+  "mindie_sim/prediction/operators/recurrent/recurrent.py",
+]
+
+# ---------------------------------------------------------------- runtime
+[[module]]
+path = "runtime/test_capture_service_scope.py"
+tier = "tier0"
+owns = [
+  "mindie_sim/prediction/program/invocation.py",
+  "mindie_sim/schema/stack.py",
+]

@@ -1,0 +1,19 @@
+{
+  "hooks": {
+    "Interrupt": [
+      {
+        "hooks": [
+          {
+            "type": "mcp_tool",
+            "server": "mindie_agent",
+            "tool": "mindie_interrupt",
+            "arguments": {
+              "turn_id": "${turn_id}"
+            },
+            "timeout": 3
+          }
+        ]
+      }
+    ]
+  }
+}

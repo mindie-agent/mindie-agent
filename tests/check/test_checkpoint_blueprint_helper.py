@@ -1,0 +1,510 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
+# MindIE is licensed under Mulan PSL v2.
+# You can use this software according to the terms and conditions of the Mulan PSL v2.
+# You may obtain a copy of Mulan PSL v2 at:
+#          http://license.coscl.org.cn/MulanPSL2
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+# See the Mulan PSL v2 for more details.
+
+"""Tier-0/Tier-1 tests for `check/checkpoint.py:scan_checkpoint_headers` (Seam W9 SSOT)."""
+
+from __future__ import annotations
+
+import ast
+import builtins
+import io
+import json
+import os
+import struct
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+from mindie_agent.check.checkpoint import (
+    build_remote_checkpoint_scan_script,
+    scan_checkpoint_headers,
+)
+
+
+def _write_safetensors_shard(
+    path: Path,
+    tensors: dict[str, tuple[str, list[int], int]],
+    *,
+    metadata: dict[str, str] | None = None,
+    payload_fill: bytes = b"\xab",
+) -> tuple[Path, int]:
+    """Write a valid .safetensors shard returning (path, header_end_offset)."""
+    header: dict[str, Any] = {}
+    if metadata:
+        header["__metadata__"] = metadata
+    offset = 0
+    for name, (dtype, shape, nbytes) in tensors.items():
+        header[name] = {
+            "dtype": dtype,
+            "shape": shape,
+            "data_offsets": [offset, offset + nbytes],
+        }
+        offset += nbytes
+    header_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    prefix = struct.pack("<Q", len(header_bytes))
+    with open(path, "wb") as fh:
+        fh.write(prefix)
+        fh.write(header_bytes)
+        if offset > 0:
+            fh.write(payload_fill * offset)
+    return path, 8 + len(header_bytes)
+
+
+@pytest.mark.tier0
+def test_scan_checkpoint_headers_dense_gqa_local(tmp_path: Path) -> None:
+    model_dir = tmp_path / "llama_gqa"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "llama",
+                "hidden_size": 1024,
+                "intermediate_size": 2816,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 4,
+                "vocab_size": 32000,
+                "max_position_embeddings": 8192,
+                "torch_dtype": "bfloat16",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (model_dir / "generation_config.json").write_text(
+        json.dumps({"eos_token_id": 2, "max_new_tokens": 512}),
+        encoding="utf-8",
+    )
+    _write_safetensors_shard(
+        model_dir / "model-00001-of-00001.safetensors",
+        {
+            "model.embed_tokens.weight": ("BF16", [128, 64], 128 * 64 * 2),
+            "model.layers.0.self_attn.q_proj.weight": ("BF16", [64, 64], 64 * 64 * 2),
+            "model.layers.0.self_attn.k_proj.weight": ("BF16", [16, 64], 16 * 64 * 2),
+            "model.layers.0.self_attn.v_proj.weight": ("BF16", [16, 64], 16 * 64 * 2),
+            "model.layers.0.self_attn.o_proj.weight": ("BF16", [64, 64], 64 * 64 * 2),
+            "model.layers.0.mlp.gate_proj.weight": ("BF16", [128, 64], 128 * 64 * 2),
+            "model.layers.0.mlp.up_proj.weight": ("BF16", [128, 64], 128 * 64 * 2),
+            "model.layers.0.mlp.down_proj.weight": ("BF16", [64, 128], 64 * 128 * 2),
+            "model.layers.0.input_layernorm.weight": ("BF16", [64], 64 * 2),
+            "lm_head.weight": ("BF16", [128, 64], 128 * 64 * 2),
+        },
+    )
+
+    scan = scan_checkpoint_headers(model_dir)
+    assert scan["schema"] == "mindie-checkpoint-header-scan/1"
+    assert scan["executed_remotely"] is False
+    assert scan["inspection_mode"] == "safetensors_headers"
+    assert scan["shard_count"] == 1
+    assert scan["config_json"]["model_type"] == "llama"
+    assert scan["generation_config"]["eos_token_id"] == 2
+    assert scan["dtype_histogram"]["BF16"] == 10
+    assert scan["total_weight_bytes"] > 0
+    assert scan["total_params"] == scan["total_weight_bytes"] // 2
+    patterns = scan["tensor_name_patterns"]
+    assert patterns["attention_kind"] == "gqa"
+    assert "gqa" in patterns["detected_features"]
+    assert patterns["has_mla"] is False
+    assert patterns["has_moe"] is False
+    assert len(scan["scan_fingerprint_sha256"]) == 64
+
+
+@pytest.mark.tier0
+def test_scan_checkpoint_headers_mla_moe_shared_and_mtp(tmp_path: Path) -> None:
+    model_dir = tmp_path / "deepseek_mla_moe"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "deepseek_v3",
+                "hidden_size": 7168,
+                "intermediate_size": 18432,
+                "moe_intermediate_size": 2048,
+                "num_hidden_layers": 4,
+                "first_k_dense_replace": 1,
+                "num_attention_heads": 128,
+                "num_key_value_heads": 128,
+                "q_lora_rank": 1536,
+                "kv_lora_rank": 512,
+                "qk_nope_head_dim": 128,
+                "qk_rope_head_dim": 64,
+                "v_head_dim": 128,
+                "n_routed_experts": 64,
+                "num_experts_per_tok": 8,
+                "n_shared_experts": 1,
+                "num_nextn_predict_layers": 1,
+                "vocab_size": 129280,
+                "torch_dtype": "bfloat16",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (model_dir / "quant_model_description.json").write_text(
+        json.dumps(
+            {
+                "model_quant_type": "W8A8_DYNAMIC",
+                "model.layers.1.mlp.experts.0.gate_proj.weight": "W8A8_DYNAMIC",
+            }
+        ),
+        encoding="utf-8",
+    )
+    _write_safetensors_shard(
+        model_dir / "model-00001-of-00001.safetensors",
+        {
+            "model.embed_tokens.weight": ("BF16", [64, 64], 64 * 64 * 2),
+            "model.layers.0.self_attn.kv_a_proj_with_mqa.weight": ("BF16", [32, 64], 32 * 64 * 2),
+            "model.layers.0.self_attn.kv_b_proj.weight": ("BF16", [64, 32], 64 * 32 * 2),
+            "model.layers.0.self_attn.q_a_proj.weight": ("BF16", [32, 64], 32 * 64 * 2),
+            "model.layers.0.mlp.gate_proj.weight": ("BF16", [64, 64], 64 * 64 * 2),
+            "model.layers.1.self_attn.kv_a_proj_with_mqa.weight": ("BF16", [32, 64], 32 * 64 * 2),
+            "model.layers.1.mlp.gate.weight": ("BF16", [4, 64], 4 * 64 * 2),
+            "model.layers.1.mlp.shared_experts.gate_proj.weight": ("I8", [32, 64], 32 * 64),
+            "model.layers.1.mlp.shared_experts.gate_proj.weight_scale": ("F32", [32], 32 * 4),
+            "model.layers.1.mlp.experts.0.gate_proj.weight": ("I8", [32, 64], 32 * 64),
+            "model.layers.1.mlp.experts.0.gate_proj.weight_scale": ("F32", [32], 32 * 4),
+            "model.layers.1.mlp.experts.1.gate_proj.weight": ("I8", [32, 64], 32 * 64),
+            "model.layers.4.eh_proj.weight": ("BF16", [64, 64], 64 * 64 * 2),
+        },
+    )
+
+    scan = scan_checkpoint_headers(model_dir)
+    patterns = scan["tensor_name_patterns"]
+    assert patterns["has_mla"] is True
+    assert patterns["has_moe"] is True
+    assert patterns["has_shared_experts"] is True
+    assert patterns["has_mtp"] is True
+    assert "mla" in patterns["detected_features"]
+    assert "moe" in patterns["detected_features"]
+    assert "shared_experts" in patterns["detected_features"]
+    assert "mtp" in patterns["detected_features"]
+    assert any("W8A8" in q for q in patterns["detected_quantization"])
+    assert 0 in patterns["dense_layer_ids"]
+    assert 1 in patterns["moe_layer_ids"]
+    assert patterns["routed_expert_count_observed"] == 2
+    assert scan["category_accounting"]["quant_scales"]["bytes"] == 64 * 4
+
+
+@pytest.mark.tier0
+def test_scan_checkpoint_headers_hybrid_ssm_and_quant_recipes(tmp_path: Path) -> None:
+    hybrid_dir = tmp_path / "qwen_hybrid"
+    hybrid_dir.mkdir()
+    (hybrid_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "qwen3_next",
+                "hidden_size": 2048,
+                "num_hidden_layers": 4,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 4,
+                "layer_types": [
+                    "linear_attention",
+                    "linear_attention",
+                    "linear_attention",
+                    "full_attention",
+                ],
+                "linear_num_key_heads": 16,
+                "linear_num_value_heads": 32,
+                "linear_key_head_dim": 128,
+                "linear_value_head_dim": 128,
+                "linear_conv_kernel_dim": 4,
+                "torch_dtype": "bfloat16",
+            }
+        ),
+        encoding="utf-8",
+    )
+    _write_safetensors_shard(
+        hybrid_dir / "model.safetensors",
+        {
+            "model.layers.0.linear_attn.in_proj_qkvz.weight": ("BF16", [64, 32], 64 * 32 * 2),
+            "model.layers.0.linear_attn.conv1d.weight": ("BF16", [64, 1, 4], 64 * 4 * 2),
+            "model.layers.0.linear_attn.A_log": ("F32", [16], 16 * 4),
+            "model.layers.3.self_attn.q_proj.weight": ("BF16", [32, 32], 32 * 32 * 2),
+        },
+    )
+    hybrid_scan = scan_checkpoint_headers(hybrid_dir)
+    hp = hybrid_scan["tensor_name_patterns"]
+    assert hp["has_hybrid_ssm"] is True
+    assert "hybrid_ssm" in hp["detected_features"]
+    assert 0 in hp["linear_attn_layer_ids"]
+    assert 3 in hp["full_attn_layer_ids"]
+
+    # AWQ packed I32 W4A16 checkpoint
+    awq_dir = tmp_path / "awq_model"
+    awq_dir.mkdir()
+    (awq_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "llama",
+                "hidden_size": 1024,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 8,
+                "num_key_value_heads": 4,
+                "quantization_config": {"quant_method": "awq", "bits": 4, "group_size": 128},
+            }
+        ),
+        encoding="utf-8",
+    )
+    # 64 x (64 // 8) I32 stores 64 * 64 = 4096 packed 4-bit weights in 2048 bytes
+    _write_safetensors_shard(
+        awq_dir / "model.safetensors",
+        {
+            "model.layers.0.self_attn.q_proj.qweight": ("I32", [64, 8], 64 * 8 * 4),
+            "model.layers.0.self_attn.q_proj.qzeros": ("I32", [1, 8], 8 * 4),
+            "model.layers.0.self_attn.q_proj.scales": ("F16", [1, 64], 64 * 2),
+        },
+    )
+    awq_scan = scan_checkpoint_headers(awq_dir)
+    assert "AWQ" in awq_scan["tensor_name_patterns"]["detected_quantization"]
+    assert awq_scan["total_params"] == 64 * 64
+
+    # GPTQ + FP8 + W4A8 detection smoke
+    gptq_dir = tmp_path / "gptq_model"
+    gptq_dir.mkdir()
+    (gptq_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "llama",
+                "hidden_size": 1024,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 8,
+                "num_key_value_heads": 4,
+                "quantization_config": {"quant_method": "gptq", "bits": 4, "group_size": 128},
+            }
+        ),
+        encoding="utf-8",
+    )
+    _write_safetensors_shard(
+        gptq_dir / "model.safetensors",
+        {
+            "model.layers.0.mlp.gate_proj.qweight": ("I32", [8, 64], 8 * 64 * 4),
+            "model.layers.0.mlp.gate_proj.g_idx": ("I32", [64], 64 * 4),
+            "model.layers.0.mlp.gate_proj.scales": ("F16", [1, 64], 64 * 2),
+        },
+    )
+    gptq_scan = scan_checkpoint_headers(gptq_dir)
+    assert "GPTQ" in gptq_scan["tensor_name_patterns"]["detected_quantization"]
+
+
+@pytest.mark.tier0
+def test_scan_checkpoint_headers_config_only_and_path_traversal_guard(tmp_path: Path) -> None:
+    cfg_dir = tmp_path / "config_only_model"
+    cfg_dir.mkdir()
+    cfg_path = cfg_dir / "config.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "model_type": "qwen2",
+                "hidden_size": 4096,
+                "intermediate_size": 11008,
+                "num_hidden_layers": 32,
+                "num_attention_heads": 32,
+                "num_key_value_heads": 8,
+                "vocab_size": 151936,
+                "torch_dtype": "bfloat16",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    dir_scan = scan_checkpoint_headers(cfg_dir)
+    assert dir_scan["inspection_mode"] == "config_only"
+    assert dir_scan["shard_count"] == 0
+    assert dir_scan["total_weight_bytes"] == 0
+    assert dir_scan["config_json"]["hidden_size"] == 4096
+
+    file_scan = scan_checkpoint_headers(cfg_path)
+    assert file_scan["inspection_mode"] == "config_only"
+    assert file_scan["source_kind"] == "local_config_only"
+
+    bad_dir = tmp_path / "escape_model"
+    bad_dir.mkdir()
+    (bad_dir / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"w": "../outside.safetensors"}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="escape|traversal|outside"):
+        scan_checkpoint_headers(bad_dir)
+
+
+@pytest.mark.tier1
+def test_scan_checkpoint_headers_mocked_163_shard_ssh_under_200kib_and_zero_payload_reads(
+    tmp_path: Path,
+) -> None:
+    """Prove 1-RTT SSH scan over 163 shards transfers < 200 KiB and reads 0 bytes past 8+header_len."""
+    model_dir = tmp_path / "moe_671b_163shards"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "deepseek_v3",
+                "hidden_size": 7168,
+                "intermediate_size": 18432,
+                "moe_intermediate_size": 2048,
+                "num_hidden_layers": 61,
+                "first_k_dense_replace": 3,
+                "num_attention_heads": 128,
+                "num_key_value_heads": 128,
+                "q_lora_rank": 1536,
+                "kv_lora_rank": 512,
+                "qk_nope_head_dim": 128,
+                "qk_rope_head_dim": 64,
+                "v_head_dim": 128,
+                "n_routed_experts": 256,
+                "num_experts_per_tok": 8,
+                "n_shared_experts": 1,
+                "vocab_size": 129280,
+                "torch_dtype": "bfloat16",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    shard_header_bounds: dict[str, int] = {}
+    weight_map: dict[str, str] = {}
+    expected_total_bytes = 0
+    for idx in range(163):
+        shard_name = f"model-{idx + 1:05d}-of-00163.safetensors"
+        tensors: dict[str, tuple[str, list[int], int]] = {}
+        if idx == 0:
+            tensors["model.embed_tokens.weight"] = ("BF16", [16, 16], 512)
+        if idx < 3:
+            tensors[f"model.layers.{idx}.self_attn.kv_a_proj_with_mqa.weight"] = (
+                "BF16",
+                [16, 16],
+                512,
+            )
+            tensors[f"model.layers.{idx}.mlp.gate_proj.weight"] = ("BF16", [16, 16], 512)
+        else:
+            moe_layer = 3 + (idx - 3) % 58
+            exp_id = idx
+            tensors[f"model.layers.{moe_layer}.mlp.experts.{exp_id}.gate_proj.weight"] = (
+                "I8",
+                [32, 16],
+                512,
+            )
+            tensors[f"model.layers.{moe_layer}.mlp.experts.{exp_id}.gate_proj.weight_scale"] = (
+                "F32",
+                [32],
+                128,
+            )
+        if idx == 162:
+            tensors["lm_head.weight"] = ("BF16", [16, 16], 512)
+        for tname, (_, _, nb) in tensors.items():
+            weight_map[tname] = shard_name
+            expected_total_bytes += nb
+        shard_path, hdr_end = _write_safetensors_shard(
+            model_dir / shard_name,
+            tensors,
+            payload_fill=b"\xcd",
+        )
+        shard_header_bounds[str(shard_path.resolve())] = hdr_end
+
+    (model_dir / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {"total_size": expected_total_bytes}, "weight_map": weight_map}),
+        encoding="utf-8",
+    )
+
+    read_audit: dict[str, int] = {}
+    rtt_calls: list[str] = []
+    wire_bytes: list[int] = []
+
+    class _AuditedFile:
+        def __init__(self, inner: io.RawIOBase, key: str) -> None:
+            self._inner = inner
+            self._key = key
+            self._max_pos = 0
+
+        def fileno(self) -> int:
+            return self._inner.fileno()
+
+        def read(self, size: int = -1) -> bytes:
+            data = self._inner.read(size)
+            pos = self._inner.tell()
+            if pos > self._max_pos:
+                self._max_pos = pos
+                read_audit[self._key] = max(read_audit.get(self._key, 0), pos)
+            return data
+
+        def close(self) -> None:
+            self._inner.close()
+
+        def __enter__(self) -> _AuditedFile:
+            return self
+
+        def __exit__(self, *exc: Any) -> None:
+            self.close()
+
+    real_open = builtins.open
+
+    def _audited_open(file: Any, mode: str = "r", buffering: int = -1, *args: Any, **kwargs: Any) -> Any:
+        resolved = str(Path(file).resolve())
+        fh = real_open(file, mode, buffering, *args, **kwargs)
+        if "b" in mode and resolved in shard_header_bounds:
+            assert buffering == 0, f"Remote header reader must use buffering=0 on shard {resolved}"
+            return _AuditedFile(fh, resolved)
+        return fh
+
+    def _mock_remote_runner(target: str, script: str, payload: dict[str, Any]) -> dict[str, Any]:
+        rtt_calls.append(target)
+        assert target == "ascend-a3-node"
+        script_ast = ast.parse(script)
+        for node in ast.walk(script_ast):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert alias.name.split(".")[0] not in ("torch", "torch_npu", "safetensors")
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                assert node.module.split(".")[0] not in ("torch", "torch_npu", "safetensors")
+        ns: dict[str, Any] = {}
+        exec(compile(script, "<remote_scan>", "exec"), ns)
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(builtins, "open", _audited_open)
+            result = ns["run"](payload)
+        encoded = json.dumps(result, separators=(",", ":")).encode("utf-8")
+        wire_bytes.append(len(encoded))
+        return result
+
+    scan = scan_checkpoint_headers(
+        str(model_dir),
+        host="ascend-a3-node",
+        remote_runner=_mock_remote_runner,
+    )
+
+    assert len(rtt_calls) == 1, "Remote SSH scan must complete in strictly 1 RTT"
+    assert len(wire_bytes) == 1 and wire_bytes[0] < 200 * 1024, (
+        f"SSH wire payload {wire_bytes} exceeded 200 KiB hard budget"
+    )
+    assert scan["executed_remotely"] is True
+    assert scan["host"] == "ascend-a3-node"
+    assert scan["shard_count"] == 163
+    assert scan["total_weight_bytes"] == expected_total_bytes
+    assert scan["wire_transfer_bytes"] == wire_bytes[0]
+    assert len(read_audit) == 163
+    for shard_key, expected_hdr_end in shard_header_bounds.items():
+        assert read_audit[shard_key] == expected_hdr_end, (
+            f"Shard {shard_key}: read up to {read_audit[shard_key]} bytes, "
+            f"expected strictly 8 + header_len = {expected_hdr_end}"
+        )
+
+    # Also prove build_remote_checkpoint_scan_script() runs cleanly in isolated `python3 -I -S` stdlib.
+    script = build_remote_checkpoint_scan_script()
+    proc = subprocess.run(
+        [sys.executable, "-I", "-S", "-c", script],
+        input=json.dumps({"model_path": str(model_dir), "max_shards": 512}),
+        capture_output=True,
+        text=True,
+        env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+        timeout=20.0,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    iso_parsed = json.loads(proc.stdout)
+    assert iso_parsed["shard_count"] == 163
+    assert len(proc.stdout.encode("utf-8")) < 200 * 1024

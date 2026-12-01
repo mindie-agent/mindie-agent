@@ -1,0 +1,11 @@
+{
+  "name": "mindie-agent",
+  "version": "0.2.0",
+  "description": "Default-on Ascend NPU AI engineering MCP & CLI substrate.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "Ascend MindIE"
+  },
+  "homepage": "https://gitcode.com/Ascend/MindIE-Agent",
+  "repository": "https://gitcode.com/Ascend/MindIE-Agent"
+}

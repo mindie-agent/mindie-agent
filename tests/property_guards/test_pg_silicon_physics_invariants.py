@@ -1,0 +1,147 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
+# MindIE is licensed under Mulan PSL v2.
+# You can use this software according to the terms and conditions of the Mulan PSL v2.
+# You may obtain a copy of Mulan PSL v2 at:
+#          http://license.coscl.org.cn/MulanPSL2
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+# See the Mulan PSL v2 for more details.
+
+"""PG-07 through PG-11 against typed leaves and evaluated receipts."""
+
+from dataclasses import replace
+from functools import partial
+from math import isclose
+
+import pytest
+from mindie_agent.sim.api import compose_case
+from mindie_agent.sim.hub.evaluator import evaluate_plan
+from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
+from mindie_agent.sim.hub.leaf_registry import DefaultLeafFamilyRegistry
+from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+from mindie_agent.sim.ir import ResolvedAbiCapability
+from mindie_agent.sim.ir.leaf_specs import CollectiveKernelSpec, MatrixKernelSpec
+from mindie_agent.sim.ir.physical_plan import HcclCommGroup, PhysicalKernelOp
+from mindie_agent.sim.prediction.operators.collectives.leaf import COLLECTIVES_DESCRIPTOR
+from mindie_agent.sim.prediction.operators.matrix import MATRIX_DESCRIPTOR
+from mindie_agent.sim.schema.step import StepRequest
+from scripts.ci.check_r3_blind_holdout import require_disjoint
+from tests.property_guards.conftest import property_examples
+from tests.property_guards.test_pg_calibration_firewall_and_custody import _write_bundle
+
+
+def _plan(sku, *, batch=1, capture="none", tp=1):
+    case = compose_case("qwen3-32b", sku, options={
+        "layers": 1, "prompt_tokens": 128, "output_tokens": 2, "concurrency": batch,
+        "graph_capture_mode": capture, "tp": tp, "num_devices": tp,
+    })
+    request = StepRequest("decode", context=128, sequences=(batch,), scope="model")
+    spine = CanonicalOriginSpine(case)
+    env = spine.resolve_environment(request)
+    return spine, spine.compile_physical_plan(spine.build_logical_graph(request, env), env.hardware)
+
+
+def test_pg07_cold_matrix_physics():
+    hw = resolve_hardware_env("Ascend910_9382")
+    abi = ResolvedAbiCapability("matrix", "aclnnMatmul", True, None, "aclnn", "caller", None, abi_id="aclnnMatmul")
+    base = MatrixKernelSpec(m=2, n=32768, k=16384, l2_weight_cache_disable=True)
+    op = PhysicalKernelOp((0, 0, 0, "gemm"), ("gemm",), "matrix", abi, (), (), base, 0, None, 0, "eager", (), ())
+    kernel = MATRIX_DESCRIPTOR.kernel
+    for m in (1, 2, 4, 8):
+        bandwidth = {}
+        for dtype, size in (("bf16", 2), ("w8a8", 1)):
+            spec = replace(base, m=m, dtype_a=dtype, dtype_b=dtype, compute_dtype=dtype)
+            assert spec.n * spec.k * size >= 2 * hw.microarch.l2_bytes
+            program = kernel.build_program(replace(op, spec=spec), hw)
+            floor = program.lineage.theoretical_bound
+            assert floor.hbm_floor_us > 0
+            bandwidth[dtype] = program.total_work.hbm_read_bytes / (floor.hbm_floor_us * 1000)
+            assert 0 < bandwidth[dtype] <= hw.hbm_peak_gbps * 1.05
+            if dtype == "w8a8":
+                assert program.total_work.hbm_read_bytes > (spec.m + spec.n) * spec.k
+        assert bandwidth["w8a8"] <= bandwidth["bf16"]
+
+
+def test_pg08_collective_alpha_beta():
+    for sku in ("Ascend910_9382", "Ascend950DT_9582"):
+        spine, plan = _plan(sku, tp=2)
+        hw = plan.hardware_env
+        execution = spine._physical[plan.physical_plan_sha256]
+        tier = hw.fabric.tier("d2d_intra_node")
+        registry = DefaultLeafFamilyRegistry((COLLECTIVES_DESCRIPTOR,))
+        original = next(op for _, ops in plan.kernels_by_rank for op in ops if op.spec.kind == "collective")
+        group = HcclCommGroup("tp", (0, 1), tier.protocol, fabric_tier=tier.tier, link_semantics=tier.semantics,
+                              effective_rank_peak_gbps=tier.aggregate_physical_peak_gbps(2))
+        abi = replace(original.abi_binding, implementation_id="allreduce", active_feature_flags=frozenset())
+        previous = 0.0
+        for exponent in range(16, 27):
+            spec = CollectiveKernelSpec(collective="allreduce", payload_bytes=2**exponent, algorithm="ring")
+            op = replace(original, family="collectives", spec=spec, abi_binding=abi, hccl_group=group,
+                         data_deps=(), control_deps=(), stream_overlap=None)
+            single = replace(plan, kernels_by_rank=((op.occurrence_key[2], (op,)),))
+            result = evaluate_plan(single, execution.logical, execution.case, replace(execution.rewritten, executable=()),
+                                   "model", primitives=spine.primitives, primitive_table=spine.primitive_table,
+                                   registry=registry, lower=partial(spine.lower_kernel, registry=registry))
+            receipt, = result.kernels
+            duration = receipt.duration_us
+            assert duration > 0 and previous <= duration
+            assert duration >= tier.latency_us
+            assert receipt.link_bytes / (duration * 1000) <= group.effective_rank_peak_gbps + 1e-9
+            previous = duration
+
+
+@pytest.mark.parametrize("batch", (1, 8, 32, 128, 256))
+def test_pg09_capture_launch_and_step_monotonicity(batch):
+    sku = "Ascend950DT_9582"
+    dispatch = resolve_hardware_env(sku).dispatch_envelope
+    assert 0 < dispatch.npugraph_issue_ms <= dispatch.host_submit_ms <= dispatch.host_submit_burst_ms
+    assert dispatch.stars_queue_depth == 64
+    eager_spine, eager_plan = _plan(sku, batch=batch)
+    graph_spine, graph_plan = _plan(sku, batch=batch, capture="full")
+    eager = eager_spine.evaluate(eager_plan, "model")
+    graph = graph_spine.evaluate(graph_plan, "model")
+    assert eager.step_capture_summary.capture_mode == "eager"
+    assert graph.step_capture_summary.capture_mode == "aclgraph_full"
+    assert graph.summary.step_span_us <= eager.summary.step_span_us
+
+
+def test_pg10_evaluated_roofline_conservation():
+    for sku in ("Ascend910_9362", "Ascend910_9382", "Ascend950DT_9582"):
+        spine, plan = _plan(sku, batch=4, tp=2)
+        receipt = spine.evaluate(plan, "model")
+        assert receipt.kernels
+        for kernel in receipt.kernels:
+            assert 0 <= kernel.l_star_us <= kernel.duration_us + 1e-6
+            assert isclose(kernel.gap_vs_l_star_us, kernel.duration_us - kernel.l_star_us, abs_tol=1e-6)
+            assert kernel.hbm_total_bytes == kernel.hbm_read_bytes + kernel.hbm_write_bytes
+            metrics = (kernel.mfu, kernel.vec_mfu, kernel.mbu, kernel.link_util, kernel.roofline_efficiency)
+            assert all(0 <= metric <= 1 + 1e-6 for metric in metrics)
+            assert isclose(kernel.l_star_us, kernel.duration_us * kernel.roofline_efficiency, abs_tol=1e-6)
+            if kernel.capture_lineage is not None:
+                bound = kernel.capture_lineage.theoretical_bound
+                assert bound.l_star_us == max(bound.compute_floor_us, bound.hbm_floor_us,
+                                              bound.link_floor_us, bound.launch_floor_us)
+        summary = receipt.summary
+        assert 0 <= summary.l_star_step_us <= summary.step_span_us + 1e-6
+        assert summary.l_star_step_us == max(summary.l_star_resource_cut_us, summary.l_star_critical_path_us)
+        assert isclose(summary.mfu, summary.active_mfu * (1 - summary.bubble_ratio), abs_tol=1e-6)
+        assert isclose(summary.mbu, summary.active_mbu * (1 - summary.bubble_ratio), abs_tol=1e-6)
+
+
+def test_pg11_disjoint_lineage_and_empty_calibration(tmp_path):
+    def check(index):
+        digest = f"{index:064x}"
+        fit = (f"capture://fit/primitive/{digest}",)
+        require_disjoint(fit, (f"capture://eval/model/{index + 1:064x}",))
+        for uri in (fit[0], f"capture://eval/model/{digest}"):
+            with pytest.raises(ValueError, match="fit_evaluation_lineage_overlap"):
+                require_disjoint(fit, (uri,))
+
+    property_examples(check, upper=2**32, name="pg11_lineage")
+    bundle = tmp_path / "bundle.json"
+    sku = "Ascend910_9382"
+    _write_bundle(bundle, empirical_summary={"sample_count": 0, "status": "diagnostic_only"})
+    calibration = resolve_hardware_env(sku, calibration_bundle=bundle).calibration_receipt
+    assert calibration.bundle_admitted and not calibration.applied
+    assert calibration.fabric_tiers_applied == ()

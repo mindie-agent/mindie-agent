@@ -1,0 +1,12 @@
+{
+  "name": "@mindie-agent/omp-plugin",
+  "version": "0.2.0",
+  "type": "module",
+  "main": "./index.ts",
+  "license": "MulanPSL-2.0",
+  "omp": {
+    "extensions": [
+      "./index.ts"
+    ]
+  }
+}

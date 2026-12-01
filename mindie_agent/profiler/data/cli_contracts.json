@@ -1,0 +1,32 @@
+{
+  "schema_version": "mindie-profiler-cli-contracts/1",
+  "exit_codes": {
+    "ok": 0,
+    "failed": 1,
+    "usage_error": 2,
+    "incomparable": 3,
+    "integrity_failed": 4,
+    "uncertain": 11
+  },
+  "http_capture": {
+    "schema_version": "mindie-profiler-http-capture/1",
+    "default_timeout_s": 15.0,
+    "body_excerpt_chars": 512,
+    "exec_id_hex_len": 12
+  },
+  "memory_weights": {
+    "schema_version": "mindie-profiler-memory-weights/1",
+    "gib_round_digits": 4,
+    "header_prefix_bytes": 8
+  },
+  "aclgraph": {
+    "max_output_bytes": 250,
+    "sq_limit_default": 2048,
+    "launch_us_per_op_default": 4.5,
+    "superkernel_min_density": 0.35,
+    "diagnose_healthy_gain": 1.05,
+    "gain_round_digits": 3,
+    "ratio_round_digits": 4,
+    "us_round_digits": 2
+  }
+}

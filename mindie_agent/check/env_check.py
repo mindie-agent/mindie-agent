@@ -1,0 +1,1072 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
+# MindIE is licensed under Mulan PSL v2.
+# You can use this software according to the terms and conditions of the Mulan PSL v2.
+# You may obtain a copy of Mulan PSL v2 at:
+#          http://license.coscl.org.cn/MulanPSL2
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+# See the Mulan PSL v2 for more details.
+
+"""Zero-NPU Ascend runtime environment preflight validator (`check env`).
+
+[Role] Enforce the 4 high-signal `vllm-ascend` environment conflict rules, optional
+read-only `/proc/<pid>/environ` capture, read-only `/dev/shm/hccl*` inspection, and
+single-round remote in-place execution.
+[Invariants]
+- Strictly zero `torch` / `torch_npu` imports and zero NPU device context creation.
+- `deletion_authorized` is permanently `False` (read-only SHM inspection only).
+- Framework registry `ENV_VALIDATORS` contains only verified `vllm-ascend` in v0.2.0
+  (zero dead uncalled validators per NG-17).
+- Always precedes `except OSError:` with `except TimeoutError: raise`.
+[Timeouts & Locks] Pure memory evaluation <1 ms; `/proc/<pid>/environ` capped at 256 KiB.
+[Side-Effect Policy] Strictly read-only.
+"""
+
+from __future__ import annotations
+
+import importlib
+import os
+import time
+from collections.abc import Callable, Mapping
+from pathlib import Path
+from typing import Any
+
+from mindie_agent.check.api import EnvCheckReport, HostEnvProbe, PreflightIssue, StaleShmEntry
+from mindie_agent.check.hccl_shm import (
+    DEFAULT_MAX_SHM_ENTRIES,
+    DEFAULT_SHM_DIR,
+    DEFAULT_STALE_AFTER_SEC,
+    inspect_stale_hccl_shm,
+)
+from mindie_agent.contracts.ascend_env import is_loopback_value, is_truthy
+from mindie_agent.core.ascend_env import (
+    ALLOWED_REMOTE_ENV_EXACT as ALLOWED_REMOTE_ENV_EXACT,
+)
+from mindie_agent.core.ascend_env import (
+    ALLOWED_REMOTE_ENV_PREFIXES as ALLOWED_REMOTE_ENV_PREFIXES,
+)
+from mindie_agent.core.ascend_env import (
+    SECRET_ENV_KEY_RE as SECRET_ENV_KEY_RE,
+)
+from mindie_agent.core.ascend_env import (
+    decode_proc_environ,
+    match_davinci_device,
+    parse_visible_devices,
+)
+from mindie_agent.core.ascend_env import (
+    filter_allowed_env as filter_allowed_env,
+)
+
+__all__ = (
+    "ALLOWED_REMOTE_ENV_EXACT",
+    "ALLOWED_REMOTE_ENV_PREFIXES",
+    "ENV_VALIDATORS",
+    "MAX_PROC_ENVIRON_BYTES",
+    "SECRET_ENV_KEY_RE",
+    "EnvValidatorFn",
+    "RemoteEnvRunner",
+    "build_remote_env_script",
+    "check_env",
+    "filter_allowed_env",
+    "read_proc_environ",
+    "validate_vllm_ascend_runtime_env",
+)
+
+MAX_PROC_ENVIRON_BYTES: int = 256 * 1024
+
+_FALSY = frozenset({"0", "false", "no", "off", "none"})
+_SOCKET_IFNAME_KEYS: tuple[str, ...] = (
+    "HCCL_SOCKET_IFNAME",
+    "GLOO_SOCKET_IFNAME",
+    "TP_SOCKET_IFNAME",
+)
+_LOOPBACK_CHECK_KEYS: tuple[str, ...] = (
+    "HCCL_SOCKET_IFNAME",
+    "GLOO_SOCKET_IFNAME",
+    "TP_SOCKET_IFNAME",
+    "HCCL_IF_IP",
+    "VLLM_HOST_IP",
+)
+
+EnvValidatorFn = Callable[..., tuple[tuple[PreflightIssue, ...], tuple[tuple[str, str], ...]]]
+RemoteEnvRunner = Callable[[str, str, dict[str, Any]], Mapping[str, Any]]
+
+
+def _norm(value: str | None) -> str:
+    return (value or "").strip()
+
+
+def _parse_alloc_conf(raw: str) -> dict[str, str]:
+    parsed: dict[str, str] = {}
+    for item in raw.split(","):
+        token = item.strip()
+        if not token or ":" not in token:
+            continue
+        k, v = token.split(":", 1)
+        key = k.strip().lower()
+        val = v.strip().lower()
+        if key:
+            parsed[key] = val
+    return parsed
+
+
+def _check_rule1_aclgraph_blocking(
+    env: Mapping[str, str],
+    *,
+    enforce_eager: bool,
+    issues: list[PreflightIssue],
+    recommended: dict[str, str],
+) -> None:
+    eager_active = enforce_eager or is_truthy(env.get("VLLM_ENFORCE_EAGER"))
+    cudagraph_mode = _norm(env.get("VLLM_CUDAGRAPH_MODE")).upper()
+    cudagraph_disabled = cudagraph_mode in {"NONE", "0", "FALSE"}
+    alt_graph_enabled = any(
+        is_truthy(env.get(k))
+        for k in (
+            "VLLM_USE_TORCHAIR",
+            "VLLM_ASCEND_ENABLE_TORCHAIR",
+            "VLLM_ASCEND_ENABLE_XLITE",
+            "VLLM_ENABLE_NPUGRAPH_EX",
+            "VLLM_ASCEND_ENABLE_NPUGRAPH_EX",
+        )
+    )
+    graph_mode_active = (not eager_active and not cudagraph_disabled) or alt_graph_enabled
+
+    launch_blocking = _norm(env.get("ASCEND_LAUNCH_BLOCKING")).lower()
+    if graph_mode_active and launch_blocking in {"1", "true", "yes"}:
+        issues.append(
+            PreflightIssue(
+                code="aclgraph_launch_blocking_conflict",
+                severity="error",
+                detail=(
+                    f"ASCEND_LAUNCH_BLOCKING={env.get('ASCEND_LAUNCH_BLOCKING')} conflicts "
+                    "with ACLGraph/TorchAir graph capture mode."
+                ),
+                remediation=(
+                    "Set ASCEND_LAUNCH_BLOCKING=0 when graph mode is enabled, "
+                    "or pass --enforce-eager for synchronous debugging."
+                ),
+                env_keys=("ASCEND_LAUNCH_BLOCKING",),
+            )
+        )
+        recommended["ASCEND_LAUNCH_BLOCKING"] = "0"
+
+    dump_ge = _norm(env.get("DUMP_GE_GRAPH"))
+    global_log_level = _norm(env.get("ASCEND_GLOBAL_LOG_LEVEL"))
+    debug_keys: list[str] = []
+    if dump_ge in {"1", "2", "3"}:
+        debug_keys.append("DUMP_GE_GRAPH")
+        recommended["DUMP_GE_GRAPH"] = "0"
+    if global_log_level in {"0", "1"}:
+        debug_keys.append("ASCEND_GLOBAL_LOG_LEVEL")
+        recommended["ASCEND_GLOBAL_LOG_LEVEL"] = "3"
+    if debug_keys:
+        issues.append(
+            PreflightIssue(
+                code="aclgraph_launch_blocking_conflict",
+                severity="warning",
+                detail=(
+                    f"Verbose CANN/GE debug flags ({', '.join(debug_keys)}) are active "
+                    "and will severely degrade runtime latency and graph capture speed."
+                ),
+                remediation=(
+                    "Unset DUMP_GE_GRAPH (or set 0) and set ASCEND_GLOBAL_LOG_LEVEL=3 "
+                    "outside targeted fault collection."
+                ),
+                env_keys=tuple(debug_keys),
+            )
+        )
+
+
+def _check_rule2_custom_ops_lib_path(
+    env: Mapping[str, str],
+    *,
+    enable_custom_ops: bool,
+    issues: list[PreflightIssue],
+    recommended: dict[str, str],
+) -> None:
+    if is_truthy(env.get("VLLM_BATCH_INVARIANT")):
+        return
+
+    opp_raw = _norm(env.get("ASCEND_CUSTOM_OPP_PATH"))
+    compile_custom = is_truthy(env.get("COMPILE_CUSTOM_KERNELS"))
+    custom_ops_active = enable_custom_ops or bool(opp_raw) or compile_custom
+    if not custom_ops_active:
+        return
+
+    if not opp_raw:
+        issues.append(
+            PreflightIssue(
+                code="missing_custom_op_library_path",
+                severity="error",
+                detail=(
+                    "Custom AscendC operators are enabled, but ASCEND_CUSTOM_OPP_PATH "
+                    "is unset or empty."
+                ),
+                remediation=(
+                    "Set ASCEND_CUSTOM_OPP_PATH=<vendor_dir> and prepend "
+                    "<vendor_dir>/op_api/lib to LD_LIBRARY_PATH."
+                ),
+                env_keys=("ASCEND_CUSTOM_OPP_PATH", "LD_LIBRARY_PATH"),
+            )
+        )
+        recommended["ASCEND_CUSTOM_OPP_PATH"] = "<vendor_dir>"
+        recommended["LD_LIBRARY_PATH"] = "<vendor_dir>/op_api/lib:${LD_LIBRARY_PATH}"
+        return
+
+    ld_parts = {
+        part.rstrip("/")
+        for part in _norm(env.get("LD_LIBRARY_PATH")).split(":")
+        if part.strip()
+    }
+    vendor_dirs = [part.rstrip("/") for part in opp_raw.split(":") if part.strip()]
+    missing_lib_dirs = [
+        f"{vendor}/op_api/lib"
+        for vendor in vendor_dirs
+        if f"{vendor}/op_api/lib" not in ld_parts
+    ]
+    if missing_lib_dirs:
+        joined = ":".join(missing_lib_dirs)
+        existing_ld = _norm(env.get("LD_LIBRARY_PATH"))
+        rec_ld = f"{joined}:{existing_ld}" if existing_ld else joined
+        issues.append(
+            PreflightIssue(
+                code="missing_custom_op_library_path",
+                severity="error",
+                detail=(
+                    f"ASCEND_CUSTOM_OPP_PATH is set, but {joined} is missing from "
+                    "LD_LIBRARY_PATH."
+                ),
+                remediation=f"Export LD_LIBRARY_PATH={rec_ld}",
+                env_keys=("ASCEND_CUSTOM_OPP_PATH", "LD_LIBRARY_PATH"),
+            )
+        )
+        recommended["LD_LIBRARY_PATH"] = rec_ld
+
+
+def _check_rule3_multinode_socket(
+    env: Mapping[str, str],
+    *,
+    multi_node: bool,
+    issues: list[PreflightIssue],
+    recommended: dict[str, str],
+) -> None:
+    loopback_keys = [k for k in _LOOPBACK_CHECK_KEYS if is_loopback_value(_norm(env.get(k)))]
+    if loopback_keys:
+        details = ", ".join(f"{k}={env.get(k)}" for k in loopback_keys)
+        issues.append(
+            PreflightIssue(
+                code="multinode_socket_ifname_mismatch",
+                severity="error",
+                detail=f"Loopback interface/address detected in distributed env: {details}.",
+                remediation=(
+                    "Bind HCCL/GLOO/TP socket env vars to the routable cluster NIC "
+                    "(e.g. eth0 / bond0) instead of loopback."
+                ),
+                env_keys=tuple(loopback_keys),
+            )
+        )
+
+    present_ifnames = {k: _norm(env.get(k)) for k in _SOCKET_IFNAME_KEYS if _norm(env.get(k))}
+    if len(set(present_ifnames.values())) > 1:
+        summary = ", ".join(f"{k}={v}" for k, v in present_ifnames.items())
+        canonical = present_ifnames.get("HCCL_SOCKET_IFNAME") or next(
+            iter(present_ifnames.values())
+        )
+        issues.append(
+            PreflightIssue(
+                code="multinode_socket_ifname_mismatch",
+                severity="error",
+                detail=f"Inconsistent distributed socket interface names: {summary}.",
+                remediation=(
+                    f"Align HCCL_SOCKET_IFNAME, GLOO_SOCKET_IFNAME, and TP_SOCKET_IFNAME "
+                    f"to the same NIC (e.g. {canonical})."
+                ),
+                env_keys=tuple(present_ifnames.keys()),
+            )
+        )
+        for key in _SOCKET_IFNAME_KEYS:
+            recommended[key] = canonical
+
+    if multi_node:
+        missing = [
+            k for k in ("HCCL_SOCKET_IFNAME", "GLOO_SOCKET_IFNAME") if not _norm(env.get(k))
+        ]
+        if missing:
+            issues.append(
+                PreflightIssue(
+                    code="multinode_socket_ifname_mismatch",
+                    severity="error",
+                    detail=(
+                        f"Multi-node mode enabled, but required NIC env vars are missing: "
+                        f"{', '.join(missing)}."
+                    ),
+                    remediation=(
+                        "Explicitly export HCCL_SOCKET_IFNAME and GLOO_SOCKET_IFNAME "
+                        "matching your inter-node RDMA/Ethernet NIC."
+                    ),
+                    env_keys=tuple(missing),
+                )
+            )
+            for key in missing:
+                recommended[key] = "<cluster_nic>"
+
+
+def _check_rule4_npu_allocator(
+    env: Mapping[str, str],
+    *,
+    enable_sleep_mode: bool,
+    dynamic_shape_or_moe: bool,
+    issues: list[PreflightIssue],
+    recommended: dict[str, str],
+) -> None:
+    alloc_raw = _norm(env.get("PYTORCH_NPU_ALLOC_CONF"))
+    alloc = _parse_alloc_conf(alloc_raw)
+    exp_val = alloc.get("expandable_segments")
+    exp_true = is_truthy(exp_val)
+    exp_false = exp_val in _FALSY
+
+    sleep_active = (
+        enable_sleep_mode
+        or is_truthy(env.get("VLLM_ENABLE_SLEEP_MODE"))
+        or is_truthy(env.get("VLLM_ASCEND_ENABLE_SLEEP_MODE"))
+    )
+    dyn_or_moe = dynamic_shape_or_moe or is_truthy(env.get("VLLM_ASCEND_ENABLE_MOE"))
+
+    if sleep_active and exp_true:
+        issues.append(
+            PreflightIssue(
+                code="npu_allocator_fragmentation_hazard",
+                severity="error",
+                detail=(
+                    "CaMem sleep mode is active with PYTORCH_NPU_ALLOC_CONF "
+                    "expandable_segments:True, which breaks sleep/wake memory reclamation."
+                ),
+                remediation="Set PYTORCH_NPU_ALLOC_CONF=expandable_segments:False for sleep mode.",
+                env_keys=("PYTORCH_NPU_ALLOC_CONF",),
+            )
+        )
+        recommended["PYTORCH_NPU_ALLOC_CONF"] = "expandable_segments:False"
+    elif dyn_or_moe and not sleep_active:
+        if exp_false:
+            issues.append(
+                PreflightIssue(
+                    code="npu_allocator_fragmentation_hazard",
+                    severity="error",
+                    detail=(
+                        "Dynamic-shape/MoE workload explicitly disables expandable_segments "
+                        "in PYTORCH_NPU_ALLOC_CONF, risking severe HBM fragmentation OOM."
+                    ),
+                    remediation="Set PYTORCH_NPU_ALLOC_CONF=expandable_segments:True.",
+                    env_keys=("PYTORCH_NPU_ALLOC_CONF",),
+                )
+            )
+            recommended["PYTORCH_NPU_ALLOC_CONF"] = "expandable_segments:True"
+        elif not exp_true:
+            issues.append(
+                PreflightIssue(
+                    code="npu_allocator_fragmentation_hazard",
+                    severity="warning",
+                    detail=(
+                        "Dynamic-shape/MoE workload does not enable expandable_segments:True "
+                        "in PYTORCH_NPU_ALLOC_CONF."
+                    ),
+                    remediation="Set PYTORCH_NPU_ALLOC_CONF=expandable_segments:True.",
+                    env_keys=("PYTORCH_NPU_ALLOC_CONF",),
+                )
+            )
+            recommended["PYTORCH_NPU_ALLOC_CONF"] = "expandable_segments:True"
+
+    legacy_split_keys = [
+        k for k in ("max_split_size_mb", "garbage_collection_threshold") if k in alloc
+    ]
+    if exp_true and legacy_split_keys:
+        issues.append(
+            PreflightIssue(
+                code="npu_allocator_fragmentation_hazard",
+                severity="warning",
+                detail=(
+                    f"PYTORCH_NPU_ALLOC_CONF mixes expandable_segments:True with legacy "
+                    f"allocator flags ({', '.join(legacy_split_keys)})."
+                ),
+                remediation=(
+                    "Remove max_split_size_mb / garbage_collection_threshold when "
+                    "expandable_segments:True is enabled."
+                ),
+                env_keys=("PYTORCH_NPU_ALLOC_CONF",),
+            )
+        )
+
+
+def validate_vllm_ascend_runtime_env(
+    env: Mapping[str, str],
+    *,
+    enforce_eager: bool = False,
+    enable_custom_ops: bool = False,
+    multi_node: bool = False,
+    enable_sleep_mode: bool = False,
+    dynamic_shape_or_moe: bool = False,
+) -> tuple[tuple[PreflightIssue, ...], tuple[tuple[str, str], ...]]:
+    """Evaluate all 4 `vllm-ascend` environment conflict rules purely in memory."""
+    issues: list[PreflightIssue] = []
+    recommended: dict[str, str] = {}
+
+    _check_rule1_aclgraph_blocking(
+        env, enforce_eager=enforce_eager, issues=issues, recommended=recommended
+    )
+    _check_rule2_custom_ops_lib_path(
+        env, enable_custom_ops=enable_custom_ops, issues=issues, recommended=recommended
+    )
+    _check_rule3_multinode_socket(
+        env, multi_node=multi_node, issues=issues, recommended=recommended
+    )
+    _check_rule4_npu_allocator(
+        env,
+        enable_sleep_mode=enable_sleep_mode,
+        dynamic_shape_or_moe=dynamic_shape_or_moe,
+        issues=issues,
+        recommended=recommended,
+    )
+
+    return tuple(issues), tuple(sorted(recommended.items()))
+
+
+ENV_VALIDATORS: dict[str, EnvValidatorFn] = {
+    "vllm-ascend": validate_vllm_ascend_runtime_env,
+}
+
+
+def read_proc_environ(
+    pid: int,
+    *,
+    max_bytes: int = MAX_PROC_ENVIRON_BYTES,
+    proc_root: Path | str = "/proc",
+) -> tuple[dict[str, str], bool]:
+    """Read `/proc/<pid>/environ` with a strict 256 KiB cap (read-only)."""
+    if isinstance(pid, bool) or pid <= 0:
+        raise ValueError(f"pid must be a positive integer, got {pid!r}")
+    if max_bytes <= 0:
+        raise ValueError(f"max_bytes must be > 0, got {max_bytes}")
+
+    environ_path = Path(proc_root) / str(pid) / "environ"
+    with open(environ_path, "rb") as fh:
+        raw = fh.read(max_bytes + 1)
+
+    truncated = len(raw) > max_bytes
+    if truncated:
+        raw = raw[:max_bytes]
+
+    return decode_proc_environ(raw, truncated=truncated), truncated
+
+
+def _parse_host_env_probe(raw: Any) -> HostEnvProbe | None:
+    if not isinstance(raw, Mapping):
+        return None
+    bool_fields = ("is_container", "cann_env_sourced")
+    string_fields = ("cann_home", "cann_version", "driver_version", "visible_devices_env")
+    int_fields = ("shm_total_mb", "shm_free_mb", "ulimit_nofile_soft", "ulimit_memlock_kb")
+    if (
+        any(type(raw.get(key)) is not bool for key in bool_fields)
+        or any(key not in raw or (raw[key] is not None and not isinstance(raw[key], str))
+               for key in string_fields)
+        or any(key not in raw or (raw[key] is not None and type(raw[key]) is not int)
+               for key in int_fields)
+    ):
+        return None
+    raw_devs = raw.get("davinci_devices")
+    if not isinstance(raw_devs, (list, tuple)) or any(
+        not isinstance(dev, str) or match_davinci_device(dev) is None for dev in raw_devs
+    ):
+        return None
+
+    return HostEnvProbe(
+        is_container=raw["is_container"],
+        cann_home=raw["cann_home"],
+        cann_version=raw["cann_version"],
+        cann_env_sourced=raw["cann_env_sourced"],
+        driver_version=raw["driver_version"],
+        davinci_devices=tuple(raw_devs),
+        visible_devices_env=raw["visible_devices_env"],
+        shm_total_mb=raw["shm_total_mb"],
+        shm_free_mb=raw["shm_free_mb"],
+        ulimit_nofile_soft=raw["ulimit_nofile_soft"],
+        ulimit_memlock_kb=raw["ulimit_memlock_kb"],
+    )
+
+
+def _check_host_probe_rules(
+    probe: HostEnvProbe,
+    *,
+    multi_node: bool,
+    issues: list[PreflightIssue],
+) -> None:
+    if probe.cann_home and not probe.cann_env_sourced:
+        set_env_hint = (
+            f"source {probe.cann_home.rstrip('/')}/../set_env.sh"
+            if probe.cann_home.rstrip("/").endswith("latest")
+            else f"source {probe.cann_home.rstrip('/')}/set_env.sh"
+        )
+        issues.append(
+            PreflightIssue(
+                code="cann_env_not_sourced",
+                severity="error",
+                detail=(
+                    f"CANN toolkit detected at {probe.cann_home}, but ASCEND_TOOLKIT_HOME/"
+                    "LD_LIBRARY_PATH is not sourced in the active environment."
+                ),
+                remediation=set_env_hint,
+                env_keys=("ASCEND_TOOLKIT_HOME", "LD_LIBRARY_PATH"),
+            )
+        )
+
+    if probe.is_container and probe.shm_total_mb is not None and probe.shm_total_mb < 1024:
+        issues.append(
+            PreflightIssue(
+                code="shm_size_too_small",
+                severity="error",
+                detail=(
+                    f"Container /dev/shm capacity is only {probe.shm_total_mb} MiB (< 1024 MiB), "
+                    "which causes HCCL/EngineCore SIGBUS crashes."
+                ),
+                remediation=(
+                    "Recreate container with --shm-size=16g "
+                    "(or `mindie-agent container create --shm-size 16g`)."
+                ),
+            )
+        )
+
+    if probe.ulimit_nofile_soft is not None and 0 <= probe.ulimit_nofile_soft < 65535:
+        issues.append(
+            PreflightIssue(
+                code="ulimit_too_low",
+                severity="warning",
+                detail=(
+                    f"Open-file descriptor soft limit is {probe.ulimit_nofile_soft} (< 65535), "
+                    "risking EMFILE during distributed serving or checkpoint loading."
+                ),
+                remediation="Run `ulimit -n 65535` (or configure container `--ulimit nofile=65535:65535`).",
+            )
+        )
+    if multi_node and probe.ulimit_memlock_kb is not None and 0 <= probe.ulimit_memlock_kb < 65536:
+        issues.append(
+            PreflightIssue(
+                code="ulimit_too_low",
+                severity="warning",
+                detail=(
+                    f"Multi-node memlock soft limit is {probe.ulimit_memlock_kb} KiB (< 65536 KiB), "
+                    "risking RDMA MR registration failure (EL0006)."
+                ),
+                remediation="Run `ulimit -l unlimited` (or configure container `--ulimit memlock=-1:-1`).",
+            )
+        )
+
+    if probe.is_container and not probe.davinci_devices:
+        issues.append(
+            PreflightIssue(
+                code="davinci_devices_missing",
+                severity="error",
+                detail="Container has zero /dev/davinci[0-9]* NPU devices mounted.",
+                remediation=(
+                    "Pass `--device=/dev/davinci0 --device=/dev/davinci_manager "
+                    "--device=/dev/hisi_hdc` when creating the container."
+                ),
+            )
+        )
+
+    if probe.visible_devices_env:
+        avail_indices = {
+            phy_id for dev in probe.davinci_devices
+            if (phy_id := match_davinci_device(dev)) is not None
+        }
+        try:
+            indices = parse_visible_devices(probe.visible_devices_env)
+        except ValueError as exc:
+            issues.append(PreflightIssue(
+                code="visible_devices_invalid", severity="error",
+                detail=str(exc), remediation="Specify unique numeric Ascend device IDs.",
+                env_keys=("ASCEND_RT_VISIBLE_DEVICES",),
+            ))
+            return
+        bad_indices = [str(phy_id) for phy_id in indices if phy_id not in avail_indices]
+        if bad_indices:
+            issues.append(
+                PreflightIssue(
+                    code="visible_devices_out_of_range",
+                    severity="error",
+                    detail=(
+                        f"ASCEND_RT_VISIBLE_DEVICES={probe.visible_devices_env!r} references "
+                        f"unmounted device index(es): {', '.join(bad_indices)}."
+                    ),
+                    remediation=(
+                        "Align ASCEND_RT_VISIBLE_DEVICES with mounted /dev/davinci* indices "
+                        f"({sorted(avail_indices)})."
+                    ),
+                    env_keys=("ASCEND_RT_VISIBLE_DEVICES",),
+                )
+            )
+
+
+def build_remote_env_script() -> str:
+    """Return a self-contained Python 3.8+ stdlib script for 1-RTT filtered remote env & host probe."""
+    return r'''import json, os, posixpath, re, shlex, sys, time
+try:
+    import resource
+except ImportError:
+    resource = None
+ALLOW_PFX = (
+    'ASCEND_', 'HCCL_', 'LCCL_', 'ATB_', 'VLLM_', 'PYTORCH_NPU_', 'TORCH_NPU_',
+    'GLOO_', 'TP_', 'MASTER_', 'NPU_', 'DUMP_GE_', 'COMPILE_CUSTOM_', 'CANN_',
+)
+ALLOW_EXACT = {'RANK', 'LOCAL_RANK', 'WORLD_SIZE', 'LD_LIBRARY_PATH', 'PATH'}
+DENY_SECRET = re.compile(r'(?i)(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|COOKIE|PRIVATE)')
+DAVINCI_RE = re.compile(r'^davinci\d+$')
+def _filter_env(raw_map):
+    out = {}
+    for k, v in raw_map.items():
+        ks = str(k).strip()
+        if not ks:
+            continue
+        if ks not in ALLOW_EXACT and not ks.startswith(ALLOW_PFX):
+            continue
+        if DENY_SECRET.search(ks) is not None:
+            continue
+        out[ks] = str(v)
+    return out
+def _read_bounded_text(path, limit=8192):
+    try:
+        with open(path, 'rb') as fh:
+            return fh.read(limit).decode('utf-8', errors='replace')
+    except TimeoutError:
+        raise
+    except OSError:
+        return None
+def _probe_host(env, shm_dir):
+    is_ctr = os.path.exists('/.dockerenv')
+    container_status = 'ok'
+    if not is_ctr:
+        cg = _read_bounded_text('/proc/1/cgroup', 4096)
+        if cg is None:
+            container_status = 'failed'
+        else:
+            is_ctr = any(t in cg.lower() for t in ('docker', 'kubepods', 'containerd', 'lxc'))
+    cann_home = None
+    for cand in (env.get('ASCEND_TOOLKIT_HOME'), env.get('ASCEND_HOME_PATH'), '/usr/local/Ascend/ascend-toolkit/latest'):
+        if cand and os.path.isdir(cand):
+            cann_home = cand
+            break
+    cann_ver = None
+    if cann_home:
+        for vf in ('version.cfg', 'ascend_toolkit_install.info'):
+            txt = _read_bounded_text(posixpath.join(cann_home, vf), 4096) or ''
+            m = re.search(r'(?:version|Version)\s*[=:]\s*([^\s\r\n]+)', txt)
+            if m:
+                cann_ver = m.group(1)
+                break
+    cann_sourced = bool(env.get('ASCEND_TOOLKIT_HOME') or env.get('ASCEND_HOME_PATH') or ('ascend' in env.get('LD_LIBRARY_PATH', '').lower()))
+    drv_ver = None
+    drv_txt = _read_bounded_text('/usr/local/Ascend/driver/version.info', 4096) or ''
+    dm = re.search(r'(?:Version|version)\s*[=:]\s*([^\s\r\n]+)', drv_txt)
+    if dm:
+        drv_ver = dm.group(1)
+    dav_devs = []
+    davinci_status = 'ok'
+    try:
+        with os.scandir('/dev') as it:
+            for e in it:
+                if DAVINCI_RE.match(e.name):
+                    dav_devs.append('/dev/' + e.name)
+    except TimeoutError:
+        raise
+    except OSError:
+        davinci_status = 'failed'
+    dav_devs.sort()
+    shm_tot = None
+    shm_free = None
+    capacity_status = 'failed'
+    if hasattr(os, 'statvfs'):
+        try:
+            stv = os.statvfs(shm_dir)
+            if not os.path.isdir(shm_dir):
+                raise NotADirectoryError(shm_dir)
+            shm_tot = int((stv.f_frsize * stv.f_blocks) // (1024 * 1024))
+            shm_free = int((stv.f_frsize * stv.f_bavail) // (1024 * 1024))
+            capacity_status = 'ok'
+        except TimeoutError:
+            raise
+        except OSError:
+            capacity_status = 'failed'
+    nofile_soft = None
+    memlock_kb = None
+    if resource is not None:
+        inf = getattr(resource, 'RLIM_INFINITY', -1)
+        try:
+            soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+            nofile_soft = -1 if soft == inf else int(soft)
+        except TimeoutError:
+            raise
+        except (OSError, ValueError, AttributeError):
+            pass
+        if hasattr(resource, 'RLIMIT_MEMLOCK'):
+            try:
+                soft_ml, _ = resource.getrlimit(resource.RLIMIT_MEMLOCK)
+                memlock_kb = -1 if soft_ml == inf else int(soft_ml // 1024)
+            except TimeoutError:
+                raise
+            except (OSError, ValueError, AttributeError):
+                pass
+    return {
+        'is_container': is_ctr,
+        'container_status': container_status,
+        'cann_home': cann_home,
+        'cann_version': cann_ver,
+        'cann_env_sourced': cann_sourced,
+        'driver_version': drv_ver,
+        'davinci_devices': dav_devs,
+        'davinci_status': davinci_status,
+        'shm_capacity_status': capacity_status,
+        'visible_devices_env': env.get('ASCEND_RT_VISIBLE_DEVICES'),
+        'shm_total_mb': shm_tot,
+        'shm_free_mb': shm_free,
+        'ulimit_nofile_soft': nofile_soft,
+        'ulimit_memlock_kb': memlock_kb,
+    }
+def run(payload):
+    pid = payload.get('pid')
+    max_env = int(payload.get('max_env_bytes', 262144))
+    env_truncated = False
+    raw_env = {}
+    if pid is not None:
+        try:
+            with open('/proc/{}/environ'.format(int(pid)), 'rb') as fh:
+                raw = fh.read(max_env + 1)
+        except TimeoutError:
+            raise
+        except OSError as exc:
+            raise RuntimeError('Cannot read /proc/{}/environ: {}'.format(int(pid), exc))
+        if len(raw) > max_env:
+            env_truncated = True
+            raw = raw[:max_env]
+        parts = raw.split(b'\x00')
+        if env_truncated:
+            parts.pop()
+        for part in parts:
+            if b'=' in part:
+                k, v = part.split(b'=', 1)
+                ks = k.decode('utf-8', errors='replace').strip()
+                if ks:
+                    raw_env[ks] = v.decode('utf-8', errors='replace')
+    else:
+        raw_env = dict(os.environ)
+    env = _filter_env(raw_env)
+    shm_dir = str(payload.get('shm_dir', '/dev/shm'))
+    stale_after = int(payload.get('stale_after_sec', 900))
+    max_entries = int(payload.get('max_shm_entries', 200))
+    shm_entries = []
+    scanned = 0
+    shm_trunc = False
+    enumeration_status = 'not_requested'
+    if payload.get('check_shm', True):
+        enumeration_status = 'ok'
+        now = time.time()
+        try:
+            with os.scandir(shm_dir) as scanner:
+                for e in scanner:
+                    if not e.name.lower().startswith('hccl'):
+                        continue
+                    if scanned >= max_entries:
+                        shm_trunc = True
+                        enumeration_status = 'incomplete'
+                        break
+                    st = e.stat(follow_symlinks=False)
+                    scanned += 1
+                    age = max(0, int(now - st.st_mtime))
+                    stale = age > stale_after
+                    fp = posixpath.join(shm_dir.rstrip('/') or '/', e.name)
+                    shm_entries.append({
+                        'path': fp,
+                        'size_bytes': max(0, int(st.st_size)),
+                        'age_seconds': age,
+                        'stale_candidate': stale,
+                        'deletion_authorized': False,
+                        'suggested_cleanup_cmd': 'rm -f -- ' + shlex.quote(fp) if stale else '',
+                    })
+        except TimeoutError:
+            raise
+        except OSError:
+            enumeration_status = 'failed'
+    return {
+        'schema': 'mindie-remote-env-probe/1',
+        'env': env,
+        'shm_enumeration_status': enumeration_status,
+        'env_truncated': env_truncated,
+        'stale_hccl_shm': shm_entries,
+        'shm_entries_scanned': scanned,
+        'shm_truncated': shm_trunc,
+        'deletion_authorized': False,
+        'host_probe': _probe_host(env, shm_dir),
+    }
+if __name__ == '__main__':
+    data = json.loads(sys.stdin.read() or '{}')
+    sys.stdout.write(json.dumps(run(data)))
+'''
+
+
+def _resolve_default_remote_runner() -> RemoteEnvRunner | None:
+    try:
+        remote_mod = importlib.import_module("mindie_agent.remote")
+    except ImportError:
+        return None
+    runner = getattr(remote_mod, "run_remote_python_json", None)
+    return runner if callable(runner) else None
+
+
+def check_env(
+    *,
+    env: Mapping[str, str] | None = None,
+    target: str | None = None,
+    framework: str = "vllm-ascend",
+    pid: int | None = None,
+    check_shm: bool = False,
+    shm_dir: Path | str = DEFAULT_SHM_DIR,
+    stale_after_sec: int = DEFAULT_STALE_AFTER_SEC,
+    max_shm_entries: int = DEFAULT_MAX_SHM_ENTRIES,
+    enforce_eager: bool = False,
+    enable_custom_ops: bool = False,
+    multi_node: bool = False,
+    enable_sleep_mode: bool = False,
+    dynamic_shape_or_moe: bool = False,
+    proc_root: Path | str = "/proc",
+    remote_runner: RemoteEnvRunner | None = None,
+) -> EnvCheckReport:
+    """Run Ascend environment preflight locally or in-place on a remote target."""
+    t0 = time.perf_counter()
+    if stale_after_sec < 0 or max_shm_entries < 1:
+        raise ValueError("Shared-memory age must be nonnegative and the entry limit must be positive")
+    if framework not in ENV_VALIDATORS:
+        supported = ", ".join(sorted(ENV_VALIDATORS))
+        raise ValueError(f"Unsupported framework {framework!r}; supported: {supported}")
+
+    executed_remotely = False
+    collected_env: Mapping[str, str]
+    env_truncated = False
+    stale_entries: tuple[StaleShmEntry, ...] = ()
+    shm_scanned = 0
+    shm_truncated = False
+    host_probe: HostEnvProbe | None = None
+    extra_issues: list[PreflightIssue] = []
+
+    if target is not None:
+        runner = remote_runner or _resolve_default_remote_runner()
+        if runner is None:
+            elapsed_ms = int((time.perf_counter() - t0) * 1000)
+            err = PreflightIssue(
+                code="remote_runner_unavailable",
+                severity="error",
+                detail=f"Remote execution transport is unavailable for target {target!r}.",
+                remediation=(
+                    "Run `mindie-agent check env` directly inside the target container "
+                    "or configure the mindie_agent.remote SSH transport."
+                ),
+            )
+            return EnvCheckReport(
+                schema="mindie-env-preflight/1",
+                valid=False,
+                status="invalid",
+                framework="vllm-ascend",
+                target=target,
+                executed_remotely=False,
+                pid_inspected=pid,
+                elapsed_ms=elapsed_ms,
+                conflicts=(err,),
+                warnings=(),
+                recommended_env=(),
+                stale_hccl_shm=(),
+                shm_entries_scanned=0,
+                shm_truncated=False,
+                deletion_authorized=False,
+                host_probe=None,
+            )
+
+        payload = {
+            "pid": pid,
+            "check_shm": True,
+            "shm_dir": str(shm_dir),
+            "stale_after_sec": stale_after_sec,
+            "max_shm_entries": max_shm_entries,
+            "max_env_bytes": MAX_PROC_ENVIRON_BYTES,
+        }
+        remote_data = runner(target, build_remote_env_script(), payload)
+        if isinstance(remote_data, Mapping) and remote_data.get("_payload_schema") == "mindie-remote-payload/1":
+            remote_data = remote_data.get("data") if remote_data.get("_payload_ok") is True else None
+        executed_remotely = True
+        if not isinstance(remote_data, Mapping) or remote_data.get("schema") != "mindie-remote-env-probe/1":
+            remote_data = {}
+        raw_env = remote_data.get("env")
+        if (
+            not isinstance(raw_env, Mapping)
+            or any(not isinstance(k, str) or not isinstance(v, str) for k, v in raw_env.items())
+            or type(remote_data.get("env_truncated")) is not bool
+        ):
+            extra_issues.append(PreflightIssue(
+                code="remote_env_evidence_unavailable", severity="error",
+                detail="Remote helper did not return a valid environment observation.",
+                remediation="Verify the remote helper and rerun check env.",
+            ))
+            collected_env = {}
+        else:
+            collected_env = filter_allowed_env(raw_env)
+            env_truncated = remote_data["env_truncated"]
+
+        raw_probe = remote_data.get("host_probe")
+        host_probe = _parse_host_env_probe(raw_probe)
+        if host_probe is None:
+            extra_issues.append(PreflightIssue(
+                code="remote_host_probe_unavailable", severity="error",
+                detail="Remote helper did not return a valid host probe.",
+                remediation="Verify host access and rerun check env.",
+            ))
+        else:
+            if (
+                raw_probe.get("container_status") != "ok" or raw_probe.get("davinci_status") != "ok"
+                or host_probe.ulimit_nofile_soft is None or host_probe.ulimit_nofile_soft < -1
+                or (multi_node and (host_probe.ulimit_memlock_kb is None or host_probe.ulimit_memlock_kb < -1))
+                or host_probe.visible_devices_env != collected_env.get("ASCEND_RT_VISIBLE_DEVICES")
+            ):
+                extra_issues.append(PreflightIssue(
+                    code="remote_host_evidence_incomplete", severity="error",
+                    detail="Remote device inventory, environment, or resource limit evidence is incomplete.",
+                    remediation="Verify device and resource visibility on the target.",
+                ))
+            if (
+                raw_probe.get("shm_capacity_status") != "ok"
+                or host_probe.shm_total_mb is None or host_probe.shm_total_mb < 0
+                or host_probe.shm_free_mb is None
+                or not 0 <= host_probe.shm_free_mb <= host_probe.shm_total_mb
+            ):
+                extra_issues.append(PreflightIssue(
+                    code="shm_capacity_unavailable", severity="error",
+                    detail="Remote shared-memory capacity could not be verified.",
+                    remediation="Verify that the shared-memory mount is accessible.",
+                ))
+
+        raw_shm = remote_data.get("stale_hccl_shm")
+        raw_scanned = remote_data.get("shm_entries_scanned")
+        raw_truncated = remote_data.get("shm_truncated")
+        if (
+            remote_data.get("shm_enumeration_status") != "ok"
+            or raw_truncated is not False
+            or type(raw_scanned) is not int or not 0 <= raw_scanned <= max_shm_entries
+            or not isinstance(raw_shm, (list, tuple)) or len(raw_shm) != raw_scanned
+            or any(
+                not isinstance(item, Mapping)
+                or not isinstance(item.get("path"), str) or not item["path"]
+                or type(item.get("size_bytes")) is not int or item["size_bytes"] < 0
+                or type(item.get("age_seconds")) is not int or item["age_seconds"] < 0
+                or type(item.get("stale_candidate")) is not bool
+                or not isinstance(item.get("suggested_cleanup_cmd"), str)
+                or item.get("deletion_authorized") is not False
+                for item in raw_shm
+            )
+        ):
+            extra_issues.append(PreflightIssue(
+                code="shm_inventory_incomplete", severity="error",
+                detail="Remote HCCL shared-memory inventory could not be confirmed.",
+                remediation="Verify the mount or increase the HCCL inventory limit and retry.",
+            ))
+            shm_truncated = raw_truncated is True
+        else:
+            stale_entries = tuple(
+                StaleShmEntry(
+                    path=item["path"], size_bytes=item["size_bytes"], age_seconds=item["age_seconds"],
+                    stale_candidate=item["stale_candidate"], deletion_authorized=False,
+                    suggested_cleanup_cmd=item["suggested_cleanup_cmd"],
+                )
+                for item in raw_shm
+            )
+            shm_scanned = raw_scanned
+    else:
+        if pid is not None:
+            collected_env, env_truncated = read_proc_environ(pid, proc_root=proc_root)
+        elif env is not None:
+            collected_env = env
+        else:
+            collected_env = os.environ
+
+        if check_shm:
+            shm_res = inspect_stale_hccl_shm(
+                shm_dir=shm_dir,
+                stale_after_sec=stale_after_sec,
+                max_entries=max_shm_entries,
+            )
+            stale_entries = shm_res.entries
+            shm_scanned = shm_res.entries_scanned
+            shm_truncated = shm_res.truncated
+
+    validator = ENV_VALIDATORS[framework]
+    rule_issues, recommended_env = validator(
+        collected_env,
+        enforce_eager=enforce_eager,
+        enable_custom_ops=enable_custom_ops,
+        multi_node=multi_node,
+        enable_sleep_mode=enable_sleep_mode,
+        dynamic_shape_or_moe=dynamic_shape_or_moe,
+    )
+
+    if env_truncated:
+        extra_issues.append(
+            PreflightIssue(
+                code="env_scan_incomplete",
+                severity="error",
+                detail=f"Environment scan for PID {pid} exceeded {MAX_PROC_ENVIRON_BYTES} bytes.",
+                remediation="Reduce the process environment size, restart the workload, and rerun check env with its new PID.",
+            )
+        )
+
+    if host_probe is not None:
+        _check_host_probe_rules(host_probe, multi_node=multi_node, issues=extra_issues)
+
+    stale_candidates = [item for item in stale_entries if item.stale_candidate]
+    if stale_candidates:
+        sample_cmds = "; ".join(
+            item.suggested_cleanup_cmd for item in stale_candidates[:3] if item.suggested_cleanup_cmd
+        )
+        extra_issues.append(
+            PreflightIssue(
+                code="stale_hccl_shm_detected",
+                severity="warning",
+                detail=(
+                    f"Detected {len(stale_candidates)} stale /dev/shm/hccl* candidate(s) "
+                    f"older than {stale_after_sec}s (read-only inspection; deletion_authorized=False)."
+                ),
+                remediation=(
+                    f"Verify no live HCCL jobs use these segments, then manually run: {sample_cmds}"
+                ),
+            )
+        )
+
+    all_issues = (*rule_issues, *extra_issues)
+    conflicts = tuple(item for item in all_issues if item.severity == "error")
+    warnings = tuple(item for item in all_issues if item.severity == "warning")
+    valid = len(conflicts) == 0
+    status = "invalid" if conflicts else ("warning" if warnings else "ok")
+    elapsed_ms = int((time.perf_counter() - t0) * 1000)
+
+    return EnvCheckReport(
+        schema="mindie-env-preflight/1",
+        valid=valid,
+        status=status,
+        framework="vllm-ascend",
+        target=target,
+        executed_remotely=executed_remotely,
+        pid_inspected=pid,
+        elapsed_ms=elapsed_ms,
+        conflicts=conflicts,
+        warnings=warnings,
+        recommended_env=recommended_env,
+        stale_hccl_shm=stale_entries,
+        shm_entries_scanned=shm_scanned,
+        shm_truncated=shm_truncated,
+        deletion_authorized=False,
+        host_probe=host_probe,
+    )

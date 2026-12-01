@@ -1,0 +1,9 @@
+{
+  "schema": "mindie-vocab/1",
+  "version": "1.0.0",
+  "files": [
+    "ascend_compounds.yaml",
+    "cjk_en_aliases.yaml",
+    "stopwords.yaml"
+  ]
+}

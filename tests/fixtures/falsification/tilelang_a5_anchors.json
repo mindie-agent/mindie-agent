@@ -1,0 +1,294 @@
+{
+  "schema_version": "mindie-silicon-falsification/1",
+  "observed_silicon": "Ascend950DT_9582",
+  "tilelang_version": "0.1.15",
+  "L5_composite_anchors": {
+    "rmsnorm_simt_B64_D7168": {
+      "latency_us": {
+        "n_samples": 16,
+        "p05": 17.1103,
+        "p50": 18.4276,
+        "p95": 66.8057,
+        "p99": 68.9488,
+        "cv_pct": 66.341
+      },
+      "effective_gbps_p50": 200.7,
+      "max_abs_err": 1e-06
+    },
+    "rmsnorm_simt_B256_D7168": {
+      "error": "RuntimeError: aclrtLaunchKernelWithHostArgs failed for main_kernel with ACL error 107000, grid=64, dyn_ubuf_bytes=259072: [PID: 4009557] 2026-11-23-17:31:07.231.541 Invalid_A"
+    },
+    "rmsnorm_simt_B1024_D7168": {
+      "error": "RuntimeError: aclrtLaunchKernelWithHostArgs failed for main_kernel with ACL error 107000, grid=64, dyn_ubuf_bytes=259072: [PID: 4009557] 2026-11-23-17:31:14.235.113 Invalid_A"
+    },
+    "rmsnorm_simt_B4096_D7168": {
+      "error": "RuntimeError: aclrtLaunchKernelWithHostArgs failed for main_kernel with ACL error 107000, grid=64, dyn_ubuf_bytes=259072: [PID: 4009557] 2026-11-23-17:31:20.018.920 Invalid_A"
+    },
+    "fp8_group128_quant_simt_M128_D7168": {
+      "latency_us": {
+        "n_samples": 16,
+        "p05": 30.2755,
+        "p50": 31.6457,
+        "p95": 60.6088,
+        "p99": 60.7964,
+        "cv_pct": 31.106
+      },
+      "effective_gbps_p50": 145.9
+    },
+    "fp8_group128_quant_simd_M128_D7168": {
+      "latency_us": {
+        "n_samples": 16,
+        "p05": 30.2602,
+        "p50": 31.4564,
+        "p95": 61.4599,
+        "p99": 61.6794,
+        "cv_pct": 34.284
+      },
+      "effective_gbps_p50": 146.7
+    },
+    "fp8_group128_quant_simt_M1024_D7168": {
+      "latency_us": {
+        "n_samples": 16,
+        "p05": 30.1523,
+        "p50": 32.4435,
+        "p95": 60.6264,
+        "p99": 61.5977,
+        "cv_pct": 32.413
+      },
+      "effective_gbps_p50": 1138.3
+    },
+    "fp8_group128_quant_simd_M1024_D7168": {
+      "latency_us": {
+        "n_samples": 16,
+        "p05": 11.9317,
+        "p50": 31.2977,
+        "p95": 60.5857,
+        "p99": 60.8318,
+        "cv_pct": 44.517
+      },
+      "effective_gbps_p50": 1179.9
+    },
+    "fp8_group128_quant_simt_M4096_D7168": {
+      "latency_us": {
+        "n_samples": 16,
+        "p05": 57.9988,
+        "p50": 58.7943,
+        "p95": 78.6336,
+        "p99": 79.1385,
+        "cv_pct": 13.895
+      },
+      "effective_gbps_p50": 2512.5
+    },
+    "fp8_group128_quant_simd_M4096_D7168": {
+      "latency_us": {
+        "n_samples": 16,
+        "p05": 36.5175,
+        "p50": 37.1965,
+        "p95": 66.1395,
+        "p99": 66.8821,
+        "cv_pct": 28.549
+      },
+      "effective_gbps_p50": 3971.3
+    }
+  },
+  "bf16_llm_4096x7168_cold_m_curve": {
+    "M16_tm16_tn128": {
+      "M": 16,
+      "tile_m": 16,
+      "tile_n": 128,
+      "latency_us": {
+        "n_samples": 16,
+        "p05": 23.4808,
+        "p50": 24.0793,
+        "p95": 59.5129,
+        "p99": 70.27,
+        "cv_pct": 46.569
+      },
+      "tflops_die_p50": 39.02,
+      "effective_hbm_gbps_p50": 2453.6,
+      "rel_max_err": 0.0015
+    },
+    "M32_tm32_tn128": {
+      "M": 32,
+      "tile_m": 32,
+      "tile_n": 128,
+      "latency_us": {
+        "n_samples": 16,
+        "p05": 35.4991,
+        "p50": 37.4359,
+        "p95": 73.4587,
+        "p99": 73.5714,
+        "cv_pct": 33.731
+      },
+      "tflops_die_p50": 50.19,
+      "effective_hbm_gbps_p50": 1587.8,
+      "rel_max_err": 0.00124
+    },
+    "M64_tm64_tn128": {
+      "M": 64,
+      "tile_m": 64,
+      "tile_n": 128,
+      "latency_us": {
+        "n_samples": 16,
+        "p05": 36.4924,
+        "p50": 38.1316,
+        "p95": 75.4798,
+        "p99": 75.8508,
+        "cv_pct": 33.088
+      },
+      "tflops_die_p50": 98.56,
+      "effective_hbm_gbps_p50": 1577.7,
+      "rel_max_err": 0.00243
+    },
+    "M128_tm128_tn128": {
+      "M": 128,
+      "tile_m": 128,
+      "tile_n": 128,
+      "latency_us": {
+        "n_samples": 16,
+        "p05": 35.7662,
+        "p50": 37.5874,
+        "p95": 74.9294,
+        "p99": 76.1727,
+        "cv_pct": 36.172
+      },
+      "tflops_die_p50": 199.97,
+      "effective_hbm_gbps_p50": 1639.0,
+      "rel_max_err": 0.00238
+    },
+    "M256_tm256_tn256": {
+      "M": 256,
+      "tile_m": 256,
+      "tile_n": 256,
+      "latency_us": {
+        "n_samples": 16,
+        "p05": 74.9846,
+        "p50": 75.2741,
+        "p95": 101.1952,
+        "p99": 101.3987,
+        "cv_pct": 13.617
+      },
+      "tflops_die_p50": 199.7,
+      "effective_hbm_gbps_p50": 856.7,
+      "rel_max_err": 0.0026
+    },
+    "M512_tm256_tn256": {
+      "M": 512,
+      "tile_m": 256,
+      "tile_n": 256,
+      "latency_us": {
+        "n_samples": 16,
+        "p05": 75.3135,
+        "p50": 75.4716,
+        "p95": 100.6348,
+        "p99": 100.7807,
+        "cv_pct": 12.257
+      },
+      "tflops_die_p50": 398.36,
+      "effective_hbm_gbps_p50": 930.9,
+      "rel_max_err": 0.00213
+    },
+    "M1024_tm256_tn256": {
+      "M": 1024,
+      "tile_m": 256,
+      "tile_n": 256,
+      "latency_us": {
+        "n_samples": 16,
+        "p05": 146.1029,
+        "p50": 146.2473,
+        "p95": 147.0576,
+        "p99": 147.0822,
+        "cv_pct": 0.218
+      },
+      "tflops_die_p50": 411.15,
+      "effective_hbm_gbps_p50": 559.3,
+      "rel_max_err": 0.00229
+    },
+    "M2048_tm256_tn256": {
+      "M": 2048,
+      "tile_m": 256,
+      "tile_n": 256,
+      "latency_us": {
+        "n_samples": 16,
+        "p05": 287.5424,
+        "p50": 287.802,
+        "p95": 314.4362,
+        "p99": 314.9751,
+        "cv_pct": 3.566
+      },
+      "tflops_die_p50": 417.85,
+      "effective_hbm_gbps_p50": 364.3,
+      "rel_max_err": 0.00431
+    },
+    "M4096_tm256_tn256": {
+      "M": 4096,
+      "tile_m": 256,
+      "tile_n": 256,
+      "latency_us": {
+        "n_samples": 16,
+        "p05": 568.3808,
+        "p50": 569.7355,
+        "p95": 595.0375,
+        "p99": 595.3217,
+        "cv_pct": 2.184
+      },
+      "tflops_die_p50": 422.16,
+      "effective_hbm_gbps_p50": 265.0,
+      "rel_max_err": 0.00216
+    }
+  },
+  "wave5b_dispatch_us": {
+    "aclgraph": [
+      17.5,
+      25.4
+    ],
+    "eager": [
+      33.0,
+      862.3
+    ]
+  },
+  "cold_gemm_holdout": {
+    "9362": {
+      "cold_hbm_bf16_m2_gbps": 1213.3,
+      "cold_hbm_bf16_m2048_tflops": 235.4,
+      "cold_hbm_w8a8_nz_down_25600x5120_m2_gbps": 850.1,
+      "cold_hbm_w8a8_nz_std_m2048_tflops": 300.2,
+      "hccs_64mb_gbps": {
+        "allgather": {
+          "2die": 75.3,
+          "4die": 147.5,
+          "8die": 176.3
+        },
+        "reduce_scatter": {
+          "2die": 80.1,
+          "4die": 137.9,
+          "8die": 149.4
+        },
+        "allreduce": {
+          "2die": 78.3,
+          "4die": 85.4,
+          "8die": 82.0
+        },
+        "alltoall": {
+          "2die": 71.1,
+          "4die": 79.2,
+          "8die": 66.3
+        }
+      }
+    },
+    "9382": {
+      "cold_hbm_bf16_gbps": 1409.5,
+      "cold_hbm_bf16_m2048_tflops": 305.3,
+      "cold_hbm_w8a8_dynamic_gbps": 907.0,
+      "cold_hbm_w8a8_nz_down_25600x5120_m2_gbps": 852.8,
+      "cold_hbm_w8a8_nz_m2048_tflops": 351.25,
+      "hccs_2die_gbps": {
+        "allgather": 89.51,
+        "allreduce": 81.74,
+        "reduce_scatter": 79.93,
+        "alltoall": 69.49
+      },
+      "sim_calibration_gap_note": "Sim currently models A3 W8A8 M=2 decode at ~295 GB/s vs real 9382 907.0 GB/s (850.1 GB/s on 9362 NZ)."
+    }
+  }
+}

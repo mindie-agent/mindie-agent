@@ -1,0 +1,1152 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
+# MindIE is licensed under Mulan PSL v2.
+# You can use this software according to the terms and conditions of the Mulan PSL v2.
+# You may obtain a copy of Mulan PSL v2 at:
+#          http://license.coscl.org.cn/MulanPSL2
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+# See the Mulan PSL v2 for more details.
+
+"""Analysis orchestration for the compact MindIE profiler core.
+
+[Role]
+  Resolve explicit rank/window selection, probe and read one DB or CSV per
+  rank, classify events, account each window, hand measured observations to
+  the C7 report builder, then attach optional scene/steady/anomaly/modeling
+  enrichment without changing the core accounting definitions.
+
+[Invariants]
+  * A request without an explicit window/full-range is rejected; step ids are
+    never inferred.
+  * DB schema errors are surfaced, not bypassed with a CSV fallback.
+  * Every read is bounded by rows and wall time; schema/query timings are
+    recorded.  Content SHA256 is opt-in (``hash_sources=False`` by default);
+    the default identity is path+size_bytes+mtime_ns+schema_version.
+  * Empty/incomplete windows produce limitations and ``None`` metrics, never
+    fabricated zeros or conclusions.
+
+[Timeouts & Locks]
+  Per-window sqlite/CSV budgets default to 20s/30s and 1M/5M rows.  No lock is
+  held while parsing or accounting.
+
+[Side-Effect Policy]
+  Reads parsed source artifacts. A raw-only capture is exported in place
+  before analysis. The optional output JSON is written atomically by
+  ``report.write_report``.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+import time
+from collections.abc import Iterable, Mapping, Sequence
+from contextlib import ExitStack, contextmanager
+from dataclasses import replace
+from functools import wraps
+from pathlib import Path
+from typing import Any
+
+from mindie_agent.core.dfx_progress import ProgressTracker, progress_stderr
+from mindie_agent.core.io import safe_read_bounded, sha256_file
+from mindie_agent.core.outcome import PreconditionError
+from mindie_agent.profiler.capture.offline_export import DEFAULT_EXPORT_TIMEOUT_S
+from mindie_agent.profiler.sources import _dfx_trace
+from mindie_agent.profiler.sources.events import (
+    Event,
+    Observation,
+    ProfilerError,
+    ProfilerQueryError,
+    ProfilerSchemaError,
+    ProfilerUsageError,
+    QueryStats,
+    SourceRef,
+    Window,
+)
+from mindie_agent.profiler.sources.sources_csv import CsvSource, probe_csv
+from mindie_agent.profiler.sources.sources_db import DbSource, probe_db
+
+from .accounting import Accounting, HotspotAccounting, WindowAccounting, account_window
+from .classify import apply as classify_events
+from .classify import classify_event, classify_ordered
+from .enrichment import enrich_report
+from .measured_supply import deployment_source_identity, image_digest
+from .report import build_report, write_report
+from .report_sections import clock_coverage_collector
+from .segment import (
+    RankSource,
+    _NoParsedRankSources,
+    chrome_event,
+    discover_rank_sources,
+    iter_chrome_rows,
+    resolve_ranks,
+    validate_selection,
+)
+
+
+def _auto_resolve_scene(
+    root: Path,
+    scene: dict[str, Any] | None,
+    sources: Sequence[SourceRef],
+    schema_rows: Sequence[Mapping[str, Any]],
+) -> tuple[dict[str, Any], bool]:
+    resolved = dict(scene or {})
+    mode_auto = str(resolved.get("mode") or "").strip().lower() == "auto"
+    if not mode_auto and resolved:
+        return resolved, True
+    if mode_auto:
+        scene_root = root if root.is_dir() else root.parent
+        scene_candidates = [scene_root / "scene.json"]
+        if root.is_dir():
+            scene_candidates.extend(sorted(root.glob("gen_*/scene.json"))[:2])
+        for cand in scene_candidates:
+            try:
+                cand.lstat()
+            except FileNotFoundError:
+                continue
+            except TimeoutError:
+                raise
+            except OSError as exc:
+                raise ProfilerSchemaError(f"{cand}: cannot inspect scene document: {exc}") from exc
+            try:
+                read = safe_read_bounded(cand, root=scene_root,
+                                         max_bytes=_MAX_STATUS_JSON_BYTES)
+                if read.truncated:
+                    raise ValueError(f"scene document exceeds {_MAX_STATUS_JSON_BYTES} bytes")
+                loaded = json.loads(read.data.decode("utf-8"))
+                if not isinstance(loaded, dict):
+                    raise ValueError("expected a JSON object")
+            except TimeoutError:
+                raise
+            except (OSError, ValueError, PreconditionError, RecursionError) as exc:
+                raise ProfilerSchemaError(f"{cand}: invalid scene document: {exc}") from exc
+            for key, value in loaded.items():
+                if value is not None and not resolved.get(key):
+                    resolved[key] = value
+            resolved["scene_source"] = cand.relative_to(scene_root).as_posix()
+            return resolved, False
+        resolved.setdefault("scene_source", "auto_inferred")
+        if not resolved.get("framework"):
+            names = " ".join(Path(src.path).name.lower() for src in sources)
+            tables = " ".join(str(row) for row in schema_rows)
+            if "pytorch" in names or "PYTORCH_API" in tables:
+                resolved["framework"] = "torch_npu"
+            elif "worker_pid" in names:
+                resolved["framework"] = "cann9_native"
+            elif "msprof" in names or "op_summary" in names:
+                resolved["framework"] = "msprof"
+            elif sources:
+                resolved["framework"] = f"ascend_{sources[0].kind}"
+        return resolved, False
+    return resolved, bool(scene)
+
+
+def _add(limitations: list[dict], code: str, scope: str, detail: str, severity: str = "medium") -> None:
+    for item in limitations:
+        if item.get("code") == code and item.get("scope") == scope:
+            return
+    limitations.append({"code": code, "scope": scope, "detail": detail, "severity": severity})
+
+
+def _record_empty_source(limitations: list[dict], rank_id: str) -> None:
+    _add(limitations, "empty_source", rank_id,
+         "Full-range source yielded no positive-length device events. Window bounds are unavailable.",
+         "high")
+
+
+def _normalize_windows(windows: Iterable[Window] | None) -> list[Window]:
+    rows = list(windows or [])
+    for index, window in enumerate(rows):
+        if not isinstance(window, Window):
+            raise ProfilerUsageError(f"window #{index} must be a Window, got {type(window).__name__}")
+    return rows
+
+
+def _mtime_ns(path: str) -> int:
+    try:
+        return int(Path(path).stat().st_mtime_ns)
+    except TimeoutError:
+        raise
+    except OSError as exc:
+        raise ProfilerQueryError(f"{path}: cannot read source modification time: {exc}") from exc
+
+
+def _source_ref(
+    item: RankSource,
+    *,
+    schema_version: str,
+    schema_variant: str,
+    sha256: str | None,
+    size_bytes: int,
+    header_sha256: str | None = None,
+    optional_missing: Sequence[str] = (),
+) -> SourceRef:
+    path = item.path
+    if not path:
+        raise ProfilerUsageError(f"rank {item.rank_id!r} has no {item.kind} source path")
+    return SourceRef(
+        rank_id=item.rank_id,
+        rank_index=item.rank_index,
+        kind=str(item.kind),
+        path=path,
+        basename=Path(path).name,
+        sha256=sha256,
+        size_bytes=size_bytes,
+        schema_version=schema_version,
+        schema_variant=schema_variant,
+        header_sha256=header_sha256,
+        optional_missing=tuple(optional_missing),
+        notes=item.notes,
+        mtime_ns=_mtime_ns(path),
+    )
+
+
+def _observations_for_rank(
+    item: RankSource,
+    windows: list[Window],
+    *,
+    full_range: bool,
+    hash_sources: bool,
+    max_rows: int,
+    query_timeout_s: float,
+    csv_timeout_s: float,
+    sample_limit: int,
+    group_limit: int,
+    request_wall_ns: int | None,
+    limitations: list[dict],
+    query_timings: list[dict],
+    schema_rows: list[dict],
+) -> tuple[SourceRef, list[Observation]]:
+    rank_id = item.rank_id
+    source_path = item.path
+    if not source_path:
+        raise ProfilerUsageError(f"rank {rank_id!r} has no {item.kind} source")
+    started = time.perf_counter()
+    digest = sha256_file(source_path) if hash_sources else None
+    hash_ms = round((time.perf_counter() - started) * 1000.0, 6)
+    query_timings.append(
+        {"rank_id": rank_id, "phase": "sha256", "elapsed_ms": hash_ms, "enabled": bool(hash_sources)}
+    )
+    if not hash_sources:
+        _add(
+            limitations,
+            "sha256_disabled",
+            rank_id,
+            "content sha256 was not requested; identity uses path+size_bytes+mtime_ns+schema_version",
+            "low",
+        )
+
+    if item.kind == "db":
+        probe_started = time.perf_counter()
+        schema = probe_db(source_path, timeout_s=query_timeout_s)
+        probe_ms = round((time.perf_counter() - probe_started) * 1000.0, 6)
+        query_timings.append(
+            {"rank_id": rank_id, "phase": "schema_probe", "elapsed_ms": probe_ms, "schema_version": schema.schema_version}
+        )
+        source = _source_ref(
+            item,
+            schema_version=schema.exporter_schema_version,
+            schema_variant=schema.schema_variant,
+            sha256=digest,
+            size_bytes=schema.size_bytes,
+            optional_missing=schema.optional_missing,
+        )
+        db_source = DbSource(schema)
+        if full_range:
+            span = db_source.capture_range_ns(timeout_s=query_timeout_s)
+            if span is None or span[1] <= span[0]:
+                query_windows = []
+            else:
+                query_windows = [Window(span[0], span[1], label="full_range", source="full_range")]
+        else:
+            query_windows = list(windows)
+        observations: list[Observation] = []
+        for window in query_windows:
+            events, stats = db_source.iter_window(
+                window, max_rows=max_rows, timeout_s=query_timeout_s
+            )
+            for event in events:
+                event.rank_id = rank_id
+                event.rank_index = item.rank_index
+            classify_events(events)
+            accounting = account_window(events, window, request_wall_ns=request_wall_ns)
+            stats.rank_id = rank_id
+            stats.window_label = window.label or str(window.step)
+            observations.append(
+                Observation(
+                    rank_id=rank_id,
+                    rank_index=item.rank_index,
+                    window=window,
+                    accounting=accounting,
+                    events=events,
+                    source=source,
+                    stats=stats,
+                )
+            )
+            query_timings.append(
+                {
+                    "rank_id": rank_id,
+                    "phase": "read",
+                    "window": stats.window_label,
+                    "rows_read": stats.rows_read,
+                    "rows_selected": stats.rows_selected,
+                    "elapsed_ms": stats.elapsed_ms,
+                    "bad_rows": stats.bad_rows,
+                    "unresolved_string_ids": stats.unresolved_string_ids,
+                }
+            )
+        if full_range and not any(obs.accounting.available for obs in observations):
+            observations.clear()
+            _record_empty_source(limitations, rank_id)
+        schema_rows.append(
+            {
+                "rank_id": rank_id,
+                "kind": "db",
+                "basename": source.basename,
+                "schema_version": schema.schema_version,
+                "schema_variant": schema.schema_variant,
+                "tables": list(schema.tables),
+                "optional_missing": list(schema.optional_missing),
+                "block_column": schema.block_column,
+                "mix_block_column": schema.mix_block_column,
+                "shape_columns": list(schema.shape_columns),
+                "has_wait_ns": schema.has_wait_ns,
+                "size_bytes": schema.size_bytes,
+            }
+        )
+        if schema.schema_version == "unversioned":
+            _add(limitations, "schema_unversioned", rank_id, "META_DATA.SCHEMA_VERSION missing; verified columns were matched instead", "medium")
+        if len(schema.shape_columns) < 3:
+            _add(
+                limitations,
+                "shape_columns_absent",
+                rank_id,
+                "DB lacks some Input Shapes/Data Types/Formats columns; hotspot alignment reports an explicit unmodeled_reason.",
+                "medium",
+            )
+        if schema.optional_missing:
+            _add(
+                limitations,
+                "optional_table_absent",
+                rank_id,
+                "DB lacks optional tables: " + ", ".join(schema.optional_missing) + "; accounting uses the available COMPUTE_TASK_INFO/COMMUNICATION_OP rows",
+                "low",
+            )
+        if any(obs.stats.unresolved_string_ids for obs in observations):
+            _add(limitations, "unresolved_string_ids", rank_id, "STRING_IDS lacked ids used by selected rows; names are marked <unresolved:id>", "high")
+        bad_db_rows = sum(obs.stats.bad_rows for obs in observations)
+        if bad_db_rows:
+            _add(limitations, "bad_db_rows", rank_id, f"{bad_db_rows} DB rows had null/non-positive timing and were skipped", "high")
+        return source, observations
+
+    if item.kind == "aggregate":
+        return _aggregate_observation(item, digest, limitations)
+    probe_started = time.perf_counter()
+    schema = probe_csv(source_path) if item.kind == "csv" else None
+    schema_version = schema.schema_version if schema else "chrome-trace/1"
+    probe_ms = round((time.perf_counter() - probe_started) * 1000.0, 6)
+    query_timings.append(
+        {"rank_id": rank_id, "phase": "schema_probe", "elapsed_ms": probe_ms, "schema_version": schema_version}
+    )
+    source = _source_ref(
+        item, schema_version=schema_version,
+        schema_variant=schema.schema_variant if schema else "traceEvents",
+        sha256=digest, size_bytes=schema.size_bytes if schema else Path(source_path).stat().st_size,
+        header_sha256=schema.header_sha256 if schema else None,
+        optional_missing=schema.optional_missing if schema else (),
+    )
+    csv_source = CsvSource(schema, rank_id=rank_id, rank_index=item.rank_index) if schema else None
+    query_windows = [Window(-(2**63), 2**63 - 1, label="full_range", source="full_range")] if full_range else windows
+    sample_limit = sample_limit // max(1, len(query_windows))
+    group_limit = group_limit // max(1, len(query_windows))
+    samples: list[list[Event]] = [[] for _ in query_windows]
+    hotspots = [HotspotAccounting(window, group_limit=group_limit) for window in query_windows]
+    with ExitStack() as resources:
+        accounting = [WindowAccounting(window, resources) for window in query_windows]
+        coverage = [resources.enter_context(_closing_clock_collector(window)) for window in query_windows]
+
+        def consume(index, event):
+            accounting[index].add(event)
+            hotspots[index].add(event)
+            coverage[index].send(event)
+            if len(samples[index]) < sample_limit and _retainable_event(event):
+                samples[index].append(event)
+
+        if csv_source is not None:
+            stats_rows = csv_source.scan_windows(
+                query_windows, consume, max_rows=max_rows, timeout_s=csv_timeout_s,
+                transform=classify_ordered,
+            )
+        else:
+            stats_rows = _scan_chrome(item, query_windows, consume, max_rows=max_rows, timeout_s=csv_timeout_s)
+        observations = []
+        for index, window in enumerate(query_windows):
+            accumulator = accounting[index]
+            if full_range:
+                if accumulator.first_ns is None or accumulator.last_ns is None:
+                    _record_empty_source(limitations, rank_id)
+                    continue
+                window = replace(window, start_ns=accumulator.first_ns, end_ns=accumulator.last_ns)
+                accumulator.window = window
+            stats = stats_rows[index]
+            events = sorted(samples[index], key=lambda event: (event.start_ns, event.end_ns, event.task_id))
+            totals = accumulator.finish(request_wall_ns=request_wall_ns)
+            observations.append(Observation(
+                rank_id, item.rank_index, window, totals, events, source, stats,
+                hotspot_rows=list(hotspots[index].groups.values()), clock_coverage=coverage[index].send(window),
+            ))
+            query_timings.append({
+                "rank_id": rank_id, "phase": "read", "window": stats.window_label,
+                "rows_read": stats.rows_read, "rows_selected": stats.rows_selected,
+                "elapsed_ms": stats.elapsed_ms, "bad_rows": stats.bad_rows, "shared_scan": True,
+                "retained_event_count": len(events),
+                "omitted_hotspot_event_count": hotspots[index].omitted_count,
+                "omitted_hotspot_ms": round(hotspots[index].omitted_duration_ns / 1_000_000, 6),
+            })
+    if any(obs.stats.rows_selected > len(obs.events) for obs in observations):
+        _add(limitations, "bounded_event_evidence", rank_id,
+             "Event-level enrichment, cadence and mappings use a bounded prefix. Window totals use every selected event.",
+             "medium")
+    if any(accumulator.omitted_count for accumulator in hotspots):
+        _add(limitations, "hotspot_variant_budget", rank_id,
+             "Some high-cardinality or oversized variants were omitted from hotspot ranking. Window totals still include them.",
+             "medium")
+    if schema is None:
+        schema_rows.append({"rank_id": rank_id, "kind": "trace", "schema_version": schema_version})
+        return source, observations
+    schema_rows.append(
+        {
+            "rank_id": rank_id,
+            "kind": "csv",
+            "basename": source.basename,
+            "schema_version": schema.schema_version,
+            "schema_variant": schema.schema_variant,
+            "header_sha256": schema.header_sha256,
+            "columns": len(schema.header),
+            "block_column": schema.block_column,
+            "mix_block_column": schema.mix_block_column,
+            "optional_missing": list(schema.optional_missing),
+            "size_bytes": schema.size_bytes,
+        }
+    )
+    if schema.optional_missing:
+        _add(
+            limitations,
+            "optional_csv_column_absent",
+            rank_id,
+            "CSV lacks optional columns: " + ", ".join(schema.optional_missing),
+            "low",
+        )
+    bad_rows = max((obs.stats.bad_rows for obs in observations), default=0)
+    if bad_rows:
+        _add(limitations, "bad_csv_rows", rank_id, f"{bad_rows} CSV rows lacked valid start/duration and were skipped", "high")
+    return source, observations
+
+
+@contextmanager
+def _closing_clock_collector(window):
+    collector = clock_coverage_collector(window)
+    try:
+        next(collector)
+        yield collector
+    finally:
+        collector.close()
+
+
+def _retainable_event(event: Event) -> bool:
+    return sum(len(text) for text in (
+        event.name, event.op_type, event.task_type, event.core, event.device_id, event.stream_id, event.task_id,
+        event.input_shapes, event.input_dtypes, event.input_formats, event.output_shapes, event.output_dtypes,
+        event.output_formats, event.op_state, str(event.locator.get("transport") or ""),
+    )) <= 4096 and len(event.pmu) <= 64
+
+
+def _scan_chrome(item, windows, consume, *, max_rows, timeout_s):
+    started = time.perf_counter()
+    stats = [QueryStats(item.rank_id, w.label or str(w.step), budget=max_rows) for w in windows]
+    rows_read = 0
+
+    def device_events():
+        nonlocal rows_read
+        for index, row in iter_chrome_rows(item.trace_path, max_rows=max_rows, timeout_s=timeout_s):
+            rows_read += 1
+            event = chrome_event(item, index, row)
+            if event is not None:
+                yield event
+
+    for event in classify_ordered(device_events()):
+        for index, window in enumerate(windows):
+            if event.clipped(window.start_ns, window.end_ns) is not None:
+                consume(index, event)
+                stats[index].rows_selected += 1
+                stats[index].compute_rows += 1
+    elapsed_ms = round((time.perf_counter() - started) * 1000, 6)
+    for row in stats:
+        row.rows_read = rows_read
+        row.elapsed_ms = elapsed_ms
+    return stats
+
+
+def _aggregate_observation(item, digest, limitations):
+    path = Path(item.path)
+    try:
+        read = safe_read_bounded(path, root=path.parent, max_bytes=8 * 1024 * 1024)
+        if read.truncated:
+            raise ProfilerSchemaError(f"{path.name}: worker summary exceeds 8 MiB")
+        size = len(read.data)
+        payload = json.loads(read.data.decode("utf-8"))
+    except (ValueError, PreconditionError, RecursionError) as exc:
+        raise ProfilerSchemaError(f"{path.name}: invalid worker summary: {exc}") from exc
+
+    def counter(row, key):
+        value = row.get(key)
+        if type(value) is not int or not 0 <= value < 2**64:
+            raise ProfilerSchemaError(f"{path.name}: missing or invalid {key}")
+        return value
+
+    operators = payload.get("operators") if isinstance(payload, dict) else None
+    if not isinstance(operators, list) or len(operators) > 4096 or any(not isinstance(row, dict) for row in operators):
+        raise ProfilerSchemaError(f"{path.name}: invalid worker operator table")
+    busy = counter(payload, "device_busy_union_ns")
+    span = counter(payload, "observed_event_span_ns")
+    comm = counter(payload, "exposed_comm_ns")
+    uncovered = counter(payload, "device_uncovered_ns")
+    if busy > span or comm > busy or uncovered != span - busy:
+        raise ProfilerSchemaError(f"{path.name}: inconsistent worker interval totals")
+    window = Window(0, max(1, span), label="capture_aggregate", source="aggregate_only")
+    totals = Accounting(
+        available=bool(span or operators), event_count=counter(payload, "interval_count"),
+        comm_event_count=0, aicpu_event_count=0, stream_count=0, window_span_ns=window.span_ns,
+        observed_event_span_ns=span or None, busy_union_ns=busy, exposed_comm_ns=comm, device_uncovered_ns=uncovered,
+        underfeed_ratio=uncovered / span if span else None,
+    )
+    raw_sample = payload.get("sample_events")
+    sample_events: list[Event] = []
+    op_block_ns: dict[int, dict[str, int]] = {}
+    if isinstance(raw_sample, list) and raw_sample:
+        raw_objs: list[tuple[int, Event]] = []
+        for idx, entry in enumerate(raw_sample[:512]):
+            if not isinstance(entry, list) or len(entry) < 3:
+                continue
+            op_idx, rel_s, dur_ev = entry[0], entry[1], entry[2]
+            if not (isinstance(op_idx, int) and 0 <= op_idx < len(operators)):
+                continue
+            if not (isinstance(rel_s, int) and isinstance(dur_ev, int) and dur_ev > 0):
+                continue
+            row = operators[op_idx]
+            name = str(row.get("name") or row.get("comm_name") or row.get("op_type") or "<missing>")
+            op_type = str(row.get("op_type") or "")
+            is_comm_row = row.get("kind") in {"hccl", "comm"}
+            ev = Event(
+                rank_id=item.rank_id, rank_index=item.rank_index,
+                table="COMMUNICATION_OP" if is_comm_row else "TASK",
+                name=name, op_type=op_type, task_type="HCCL" if is_comm_row else "AI_CORE",
+                core="hccl" if is_comm_row else "aicore",
+                stream_id="0", task_id=str(idx), device_id="0",
+                start_ns=rel_s, end_ns=rel_s + dur_ev, source_kind="aggregate",
+            )
+            raw_objs.append((op_idx, ev))
+        classified_list = list(classify_ordered([ev for _, ev in raw_objs]))
+        for (op_idx, _), ev in zip(raw_objs, classified_list, strict=True):
+            sample_events.append(ev)
+            lbl = "FFN" if ev.in_ffn_pattern else ev.block
+            bucket = op_block_ns.setdefault(op_idx, {})
+            bucket[lbl] = bucket.get(lbl, 0) + max(0, ev.end_ns - ev.start_ns)
+        if sample_events:
+            max_end = max(ev.end_ns for ev in sample_events)
+            window = Window(0, max(window.end_ns, max_end), label="capture_aggregate", source="aggregate_only")
+
+    hotspots = []
+    for op_idx, row in enumerate(operators):
+        name = str(row.get("name") or row.get("comm_name") or row.get("op_type") or "<missing>")
+        op_type = str(row.get("op_type") or "")
+        duration = counter(row, "total_ns")
+        count = counter(row, "count")
+        match = classify_event(name=name, op_type=op_type,
+                               table="COMMUNICATION_OP" if row.get("kind") in {"hccl", "comm"} else "")
+        totals.comm_event_count += count if match.is_comm else 0
+        totals.aicpu_event_count += count if match.is_aicpu else 0
+        sample_dist = op_block_ns.get(op_idx)
+        dominant_block = match.block
+        if sample_dist and sum(sample_dist.values()) > 0:
+            s_total = sum(sample_dist.values())
+            dominant_block = max(sample_dist.items(), key=lambda kv: kv[1])[0]
+            assigned = 0
+            items_dist = list(sample_dist.items())
+            for pos, (blk_lbl, blk_dur) in enumerate(items_dist):
+                share = (duration - assigned) if pos == len(items_dist) - 1 else int(round(duration * (blk_dur / s_total)))
+                assigned += share
+                if blk_lbl == "FFN":
+                    totals.block_duration_ns["Unclassified"] = totals.block_duration_ns.get("Unclassified", 0) + share
+                    totals.model_ffn_pattern_ns += share
+                else:
+                    totals.block_duration_ns[blk_lbl] = totals.block_duration_ns.get(blk_lbl, 0) + share
+            totals.block_event_count[dominant_block if dominant_block != "FFN" else "Unclassified"] = (
+                totals.block_event_count.get(dominant_block if dominant_block != "FFN" else "Unclassified", 0) + count
+            )
+        else:
+            totals.block_duration_ns[match.block] = totals.block_duration_ns.get(match.block, 0) + duration
+            totals.block_event_count[match.block] = totals.block_event_count.get(match.block, 0) + count
+        hotspots.append({
+            "rank_id": item.rank_id, "semantic_block": dominant_block, "kernel_name": name,
+            "input_shapes": "", "input_dtypes": "", "input_formats": "", "duration_ns": duration,
+            "count": count, "durations": [], "duration_max": counter(row, "max_ns"), "complete_count": count,
+            "clipped_event_count": 0, "execution_engines": {match.execution_engine}, "bound_families": {"unknown"},
+            "op_type": op_type, "locators": [], "aggregate_only": True,
+        })
+    totals.device_activity_sum_ns = sum(totals.block_duration_ns.values())
+    totals.total_cost_ns = totals.device_activity_sum_ns + uncovered
+    source = _source_ref(item, schema_version="mspti-worker-aggregate/1", schema_variant="worker_summary",
+                         sha256=digest, size_bytes=size)
+    _add(limitations, "aggregate_only", item.rank_id,
+         "Worker summary provides whole-capture interval totals and operator aggregates. Step timing, per-call quantiles, layer cadence and event-level evidence are unavailable.", "high")
+    if (payload.get("interval_overflow") or payload.get("operator_table_overflow")
+            or payload.get("operator_records_dropped") or payload.get("mspti_records_dropped")):
+        _add(limitations, "capture_records_dropped", item.rank_id,
+             "The worker reported dropped records or overflow. Aggregate totals may be incomplete.", "high")
+    return source, [Observation(item.rank_id, item.rank_index, window, totals, sample_events, source,
+                                QueryStats(item.rank_id, window.label, rows_read=len(operators), rows_selected=len(operators)),
+                                hotspot_rows=hotspots)]
+
+
+_DEPLOYMENT_STATUS_ANCESTORS = 6
+_MAX_STATUS_JSON_BYTES = 4 * 1024 * 1024
+_CAPTURE_SUBDIR_RE = re.compile(
+    r"^(?:"
+    r"ascend_profiler_output|mindstudio_profiler_output|profile|"
+    r"prof_[a-z0-9_.-]+|device_\d+|node[_-]?\d+|\d{1,3}(?:\.\d{1,3}){3}|"
+    r"(?:pf|dc|prefill|decode|bench|warmup)(?:[_-][a-z0-9_.-]+)?"
+    r")$",
+    re.IGNORECASE,
+)
+
+
+def _is_internal_capture_dir(directory: Path) -> bool:
+    name = directory.name
+    folded = name.lower()
+    if "rank" in folded or "_ascend_" in folded or _CAPTURE_SUBDIR_RE.match(name):
+        return True
+    return directory.parent.name.lower() == "profile"
+
+
+def _capture_deployment_image(
+    root: str | Path,
+) -> tuple[str | None, str, Mapping[str, Any] | None]:
+    """Read the nearest same-capture status.json prepare record, bounded."""
+    current = Path(root).expanduser().resolve()
+    if current.is_file():
+        current = current.parent
+    for _ in range(_DEPLOYMENT_STATUS_ANCESTORS + 1):
+        path = current / "status.json"
+        if path.is_file():
+            try:
+                read = safe_read_bounded(path, root=current, max_bytes=_MAX_STATUS_JSON_BYTES)
+                if read.truncated:
+                    return None, "invalid_capture_status", None
+                data = json.loads(read.data.decode("utf-8"))
+            except TimeoutError:
+                raise
+            except (OSError, ValueError, PreconditionError, RecursionError):
+                return None, "invalid_capture_status", None
+            if not isinstance(data, Mapping):
+                return None, "invalid_capture_status", None
+            implementation = data.get("implementation")
+            implementation = implementation if isinstance(implementation, Mapping) else None
+            digests = set()
+            prepare = data.get("prepare")
+            if isinstance(prepare, Sequence) and not isinstance(prepare, (str, bytes)):
+                for item in prepare:
+                    if not isinstance(item, Mapping):
+                        continue
+                    if item.get("created") is False or item.get("success") is False:
+                        continue
+                    digest = image_digest(
+                        item.get("image_id")
+                        or item.get("oci_image_digest")
+                        or item.get("deployment_image_id")
+                    )
+                    if digest:
+                        digests.add(digest)
+            if len(digests) == 1:
+                return next(iter(digests)), "capture_status_prepare", implementation
+            if len(digests) > 1:
+                return None, "ambiguous_capture_prepare", implementation
+            return None, "capture_status_without_prepare", implementation
+        parent = current.parent
+        if (
+            parent == current
+            or not _is_internal_capture_dir(current)
+            or parent.name.startswith("pytest-")
+            or parent.name in {"tmp", "temp", "var", "private", "Users", "home"}
+        ):
+            break
+        current = parent
+    return None, "absent", None
+
+
+def _track_analysis(analyze):
+    @wraps(analyze)
+    def tracked(root, **options):
+        output = options.get("output")
+        with ProgressTracker("profiler", "analyze", out_dir=Path(output).parent if output else None,
+                             emit_stderr=progress_stderr()) as progress:
+            progress.stage("discover", item=str(root))
+            return analyze(root, **options, _progress=progress)
+
+    return tracked
+
+
+@_track_analysis
+def analyze_profile(
+    root: str | Path,
+    *,
+    ranks: Iterable[str] | None = None,
+    windows: Iterable[Window] | None = None,
+    full_range: bool = False,
+    auto_step: bool = False,
+    jobs: int | None = None,
+    source: str = "auto",
+    top_n: int = 8,
+    hash_sources: bool = False,
+    max_rows: int = 1_000_000,
+    query_timeout_s: float = 20.0,
+    csv_timeout_s: float = 30.0,
+    offline_export_timeout_s: float = DEFAULT_EXPORT_TIMEOUT_S,
+    group_by: str = "variant",
+    request_wall_ms: float | None = None,
+    aic_count: int | None = None,
+    deployment_image_id: str | None = None,
+    implementation_evidence: Mapping[str, Any] | None = None,
+    sparse_geometry: Mapping[str, Any] | None = None,
+    scene: dict[str, Any] | None = None,
+    dp: int | None = None,
+    tp: int | None = None,
+    model_provider: Any | None = None,
+    model_inputs: Any | None = None,
+    model_hardware: Any | None = None,
+    modeling_sku: str | None = None,
+    windows_by_rank: Mapping[str, Sequence[Window]] | None = None,
+    steady_config: Any | None = None,
+    structure: Any | None = None,
+    sim_case: Any | None = None,
+    structure_tokens: int | None = None,
+    structure_sequences: int | None = None,
+    structure_context: int | None = None,
+    structure_bindings: Any | None = None,
+    structure_correlations: Sequence[Any] | None = None,
+    structure_module_traces: Sequence[str | Path] | None = None,
+    mapping_limit: int = 200,
+    max_mapping_events: int = 100_000,
+    output: str | Path | None = None,
+    _progress: ProgressTracker,
+) -> dict:
+    """[Cohesive-Pipeline] Analyze explicit windows and return the enriched C7 report dict.
+
+    ``windows`` must carry explicit nanosecond bounds.  Use
+    ``segment.parse_step_windows`` / ``parse_windows`` for CLI-style parsing.
+    In a replica-scoped capture, ``ranks`` accepts exact discovered IDs or
+    decimal rank indices. ``dp`` and ``tp`` override the corresponding scene
+    metadata fields when supplied.
+
+    Optional modeling injection is explicit: ``model_provider`` must implement
+    the versioned provider protocol, ``model_inputs`` must be keyed by kernel
+    name/rank, and ``model_hardware`` is only used when the supplied kernel
+    inputs omit hardware.  Without both provider and inputs, hotspot fields
+    remain ``unmodeled`` with a reason.  Core accounting definitions are never
+    replaced by the enrichment fragment.
+    """
+
+    started = time.perf_counter()
+    if structure is None and (
+        structure_bindings is not None or structure_correlations or structure_module_traces
+    ):
+        raise ProfilerUsageError("structure bindings/correlations/module traces require a structure manifest")
+    if top_n <= 0:
+        raise ProfilerUsageError("top_n must be positive")
+    if max_rows <= 0:
+        raise ProfilerUsageError("max_rows must be positive")
+    if group_by not in {"variant", "kernel"}:
+        raise ProfilerUsageError("group_by must be 'variant' or 'kernel'")
+    request_wall_ns: int | None = None
+    if request_wall_ms is not None:
+        if (
+            not isinstance(request_wall_ms, (int, float))
+            or not math.isfinite(float(request_wall_ms))
+            or request_wall_ms < 0
+        ):
+            raise ProfilerUsageError("request_wall_ms must be a finite non-negative number")
+        request_wall_ns = int(round(float(request_wall_ms) * 1_000_000))
+    if aic_count is not None and (
+        isinstance(aic_count, bool) or not isinstance(aic_count, int) or aic_count <= 0
+    ):
+        raise ProfilerUsageError("aic_count must be a positive integer")
+    if sparse_geometry is not None and not isinstance(sparse_geometry, Mapping):
+        raise ProfilerUsageError("sparse_geometry must be a mapping")
+    if dp is not None or tp is not None:
+        scene = dict(scene or {})
+        for key, degree in (("dp", dp), ("tp", tp)):
+            if degree is None:
+                continue
+            if isinstance(degree, bool) or not isinstance(degree, int) or degree <= 0:
+                raise ProfilerUsageError(f"{key} must be a positive integer")
+            scene[key] = degree
+
+    from .analyze_windows import (
+        format_missing_window_error,
+        parallel_map,
+        resolve_auto_step_windows,
+    )
+
+    root_path = Path(root).expanduser()
+    if not root_path.exists():
+        raise ProfilerUsageError(f"profiling root not found: {root_path}")
+    selected_windows = _normalize_windows(windows)
+    if auto_step and full_range:
+        raise ProfilerUsageError(
+            "--auto-step and --full-range are mutually exclusive; auto-step "
+            "already discovers measured steady windows")
+    normalized_root = root_path.resolve()
+    offline_exported_dirs: list[str] = []
+    try:
+        discovered = discover_rank_sources(normalized_root, source=source)
+    except _NoParsedRankSources:
+        from ..capture.offline_export import export_raw_trace_dirs, find_unparsed_raw_trace_dirs
+
+        if not any(find_unparsed_raw_trace_dirs(normalized_root).values()):
+            raise
+        if not selected_windows and not full_range and not auto_step:
+            raise ProfilerUsageError(format_missing_window_error(root, ranks)) from None
+        export_started = time.perf_counter()
+        offline_exported_dirs = export_raw_trace_dirs(
+            normalized_root, timeout_s=offline_export_timeout_s,
+        )["offline_exported_dirs"]
+        started += time.perf_counter() - export_started
+        discovered = discover_rank_sources(normalized_root, source=source)
+    sources = resolve_ranks(discovered, ranks)
+    if not sources:
+        raise ProfilerUsageError("no ranks selected")
+    aggregate_only = all(item.kind == "aggregate" for item in sources)
+    if aggregate_only:
+        if selected_windows or windows_by_rank:
+            raise ProfilerUsageError("worker summaries contain whole-capture aggregates; use --full-range")
+        full_range, auto_step = True, False
+    if not selected_windows and not full_range and not auto_step:
+        raise ProfilerUsageError(format_missing_window_error(root, ranks))
+    validate_selection(selected_windows, full_range=full_range or auto_step)
+    per_rank_windows: dict[str, list[Window]] | None = (
+        {str(rank): list(items) for rank, items in windows_by_rank.items()}
+        if windows_by_rank is not None else None)
+    auto_provenance: dict[str, Any] | None = None
+    limitations: list[dict] = []
+    if auto_step and per_rank_windows is None:
+        per_rank_windows, auto_provenance = resolve_auto_step_windows(
+            normalized_root, sources, timeout_s=max(0.1, query_timeout_s))
+        selected_windows = list(per_rank_windows[sources[0].rank_id])
+    elif auto_step and per_rank_windows is not None:
+        missing = [source.rank_id for source in sources if source.rank_id not in per_rank_windows]
+        if missing:
+            raise ProfilerUsageError(
+                "auto-step rank coverage is incomplete: " + ",".join(missing))
+        selected_windows = list(per_rank_windows[sources[0].rank_id])
+    requested_steps = sorted({
+        window.step
+        for item_windows in (per_rank_windows.values() if per_rank_windows else [selected_windows])
+        for window in item_windows if window.step is not None
+    })
+    query_timings: list[dict] = []
+    schema_rows: list[dict] = []
+    observations: list[Observation] = []
+    source_refs: list[SourceRef] = []
+
+    if ranks is None:
+        _add(
+            limitations,
+            "rank_not_selected",
+            "global",
+            "No --rank filter was supplied; all discovered ranks are included and no target rank was inferred.",
+            "medium",
+        )
+    if len(sources) == 1:
+        _add(limitations, "single_rank", sources[0].rank_id, "Only one rank was selected; cross-rank slowest analysis is unavailable.", "medium")
+    if not requested_steps and not aggregate_only:
+        _add(
+            limitations,
+            "step_not_provided",
+            "global",
+            "No explicit step was supplied; steady_steps is empty. Kernel detail rows have no step-id column, so no step was inferred.",
+            "high",
+        )
+    if (not scene or not scene.get("clock_domain")) and len(sources) > 1:
+        _add(limitations, "clock_domain_unknown", "global", "Cross-rank comparison assumes comparable clocks; no --clock-domain was supplied.", "medium")
+
+    def read_rank(item: Any) -> Any:
+        local_limitations: list[dict] = []
+        local_query_timings: list[dict] = []
+        local_schema_rows: list[dict] = []
+        rank_windows = (per_rank_windows.get(item.rank_id, selected_windows)
+                        if per_rank_windows else selected_windows)
+        source_ref, rank_observations = _observations_for_rank(
+            item,
+            rank_windows,
+            full_range=full_range,
+            hash_sources=hash_sources,
+            max_rows=max_rows,
+            query_timeout_s=max(0.1, query_timeout_s),
+            csv_timeout_s=max(0.1, csv_timeout_s),
+            sample_limit=4096 // len(sources),
+            group_limit=8192 // len(sources),
+            request_wall_ns=request_wall_ns,
+            limitations=local_limitations,
+            query_timings=local_query_timings,
+            schema_rows=local_schema_rows,
+        )
+        return source_ref, rank_observations, local_limitations, local_query_timings, local_schema_rows
+
+    _progress.stage("parse_kernels", item=",".join(item.rank_id for item in sources), items_total=len(sources))
+    for source_ref, rank_observations, local_lim, local_qt, local_schema in parallel_map(
+            sources, read_rank, jobs=jobs):
+        limitations.extend(local_lim)
+        query_timings.extend(local_qt)
+        schema_rows.extend(local_schema)
+        source_refs.append(source_ref)
+        _progress.advance(item=source_ref.rank_id)
+        observations.extend(rank_observations)
+        for observation in rank_observations:
+            accounting = observation.accounting
+            if not accounting.available:
+                _add(
+                    limitations,
+                    "empty_window",
+                    f"{observation.rank_id}:{observation.window.label or observation.window.step}",
+                    "Selected window contains no kernel events; accounting metrics are null (not zero).",
+                    "high",
+                )
+            elif accounting.coverage_ratio is not None and accounting.coverage_ratio < 0.98:
+                _add(
+                    limitations,
+                    "partial_window_coverage",
+                    f"{observation.rank_id}:{observation.window.label or observation.window.step}",
+                    f"Observed event span covers {accounting.coverage_ratio:.1%} of the requested window; "
+                    "head/tail idle outside the span is not included in observed_event_span/device_uncovered.",
+                    "medium",
+                )
+
+    expected_rank_ids = {source.rank_id for source in source_refs}
+    if requested_steps:
+        observed = {
+            (obs.rank_id, obs.window.step)
+            for obs in observations
+            if obs.window.step is not None and obs.accounting.available
+        }
+        for rank_id in sorted(expected_rank_ids):
+            for step in requested_steps:
+                if (rank_id, step) not in observed:
+                    _add(
+                        limitations,
+                        "rank_step_missing",
+                        f"{rank_id}:step_{step}",
+                        "No kernel events for this explicit rank/step window; medians exclude it.",
+                        "high",
+                    )
+    _add(
+        limitations,
+        "modeling_not_run",
+        "global",
+        "Roofline and causal performance modeling is owned by mindie-sim; "
+        "ideal lower bounds and model predictions remain null with an unmodeled_reason.",
+        "high",
+    )
+
+    _progress.stage("align_topology", item=str(normalized_root), carry_items=True)
+    status_digest, status_basis, status_implementation = _capture_deployment_image(normalized_root)
+    effective_impl = implementation_evidence if implementation_evidence is not None else status_implementation
+    if status_basis == "invalid_capture_status":
+        _add(
+            limitations,
+            "invalid_capture_status",
+            "global",
+            "Same-capture status.json could not be parsed; deployment image identity was not certified from status.json.",
+            "medium",
+        )
+    elif status_basis == "ambiguous_capture_prepare":
+        _add(
+            limitations,
+            "ambiguous_capture_prepare",
+            "global",
+            "Same-capture status.json recorded multiple distinct prepare image digests; deployment image identity was not certified from status.json.",
+            "medium",
+        )
+    declared_digest = image_digest(deployment_image_id) if deployment_image_id else ""
+    if status_digest and declared_digest:
+        if status_digest == declared_digest:
+            source_identity = deployment_source_identity(
+                declared_digest, basis="capture_status_and_user_declared",
+                implementation=effective_impl
+            )
+        else:
+            _add(
+                limitations,
+                "conflicting_deployment_image_identity",
+                "global",
+                "Explicit --deployment-image-id disagrees with same-capture status.json prepare digest; deployment source was marked conflicting and not certified.",
+                "high",
+            )
+            source_identity = {
+                "source_scope": "conflicting",
+                "image_digest": None,
+                "basis": "conflicting_status_and_user_declared",
+                "status_image_digest": status_digest,
+                "declared_image_digest": declared_digest,
+            }
+    elif declared_digest:
+        source_identity = deployment_source_identity(
+            declared_digest, basis="user_declared", implementation=effective_impl)
+    elif status_digest:
+        source_identity = deployment_source_identity(
+            status_digest, basis=status_basis, implementation=effective_impl)
+    else:
+        source_identity = deployment_source_identity(
+            None, basis=status_basis, implementation=effective_impl)
+
+    from .collective_readiness import (
+        MIN_SQLITE_LOCK_BUDGET_S,
+        SQLITE_CLEANUP_GRACE_S,
+        read_collective_readiness,
+    )
+    from .collective_readiness import (
+        SCHEMA as READINESS_SCHEMA,
+    )
+
+    readiness_windows = (
+        None
+        if full_range or not selected_windows or per_rank_windows
+        else [(w.start_ns, w.end_ns) for w in selected_windows]
+    )
+    readiness_by_rank = (
+        {
+            rank_id: [(window.start_ns, window.end_ns) for window in rank_windows]
+            for rank_id, rank_windows in per_rank_windows.items()
+        }
+        if per_rank_windows else None
+    )
+    db_rank_count = sum(1 for item in sources if item.db_path and source != "csv")
+    per_rank_budget_s = (
+        max(MIN_SQLITE_LOCK_BUDGET_S, float(query_timeout_s))
+        + MIN_SQLITE_LOCK_BUDGET_S
+        + SQLITE_CLEANUP_GRACE_S
+    )
+    readiness_timeout_s = per_rank_budget_s * max(1, db_rank_count) + 1.0
+    try:
+        collective_readiness = read_collective_readiness(
+            normalized_root,
+            source=source,
+            ranks=[item.rank_id for item in sources],
+            windows=readiness_windows,
+            windows_by_rank=readiness_by_rank,
+            timeout_s=readiness_timeout_s,
+            resolved_sources=sources,
+        )
+    except ProfilerError as exc:
+        _add(
+            limitations,
+            "collective_readiness_failed",
+            "global",
+            f"Collective readiness extraction failed after primary profile analysis completed: {exc}",
+            "high",
+        )
+        collective_readiness = {
+            "schema": READINESS_SCHEMA,
+            "status": "error",
+            "error": str(exc),
+            "error_type": type(exc).__name__,
+            "calls": [],
+            "rank_count": len(sources),
+            "clock": {
+                "cross_rank_aligned": False,
+                "basis": "rank-local DB timestamps; no runtime clock correlation",
+            },
+            "limitations": ["collective_readiness_query_failed"],
+        }
+
+    from .correlate import read_windowed_host_events
+
+    host_events = []
+    for item in sources:
+        rank_windows = [obs.window for obs in observations if obs.rank_id == item.rank_id and obs.accounting.available]
+        try:
+            rows, truncated = read_windowed_host_events(
+                item, rank_windows, timeout_s=min(3.0, query_timeout_s), limit=2048 // len(sources),
+            )
+        except (TimeoutError, ProfilerQueryError) as exc:
+            timeout = isinstance(exc, TimeoutError) or any(
+                word in str(exc).lower() for word in ("interrupt", "deadline", "locked", "timeout")
+            )
+            code = "host_events_query_timeout" if timeout else "host_events_query_failed"
+            _add(limitations, code, item.rank_id, str(exc), "medium")
+            _dfx_trace.record_degraded(code, f"{item.rank_id}:{exc}")
+        else:
+            host_events.extend(rows)
+            if truncated:
+                _add(limitations, "host_events_truncated", item.rank_id,
+                     "Host evidence exceeded the per-rank preview budget.", "medium")
+
+    elapsed_ms = round((time.perf_counter() - started) * 1000.0, 6)
+    _progress.stage("build_report", item=str(output or normalized_root), carry_items=True)
+    resolved_scene, scene_provided = _auto_resolve_scene(normalized_root, scene, source_refs, schema_rows)
+    report = build_report(
+        sources=source_refs,
+        observations=observations,
+        requested_steps=requested_steps,
+        scene=resolved_scene,
+        scene_provided=scene_provided,
+        limitations=limitations,
+        query_timings=query_timings,
+        elapsed_ms=elapsed_ms,
+        schema_rows=schema_rows,
+        output_path=str(output) if output is not None else None,
+        top_n=top_n,
+        group_by=group_by,
+    )
+    report = enrich_report(
+        report,
+        observations=observations,
+        requested_steps=requested_steps,
+        scene=scene or {},
+        model_provider=model_provider,
+        model_inputs=model_inputs,
+        model_hardware=model_hardware,
+        steady_config=steady_config,
+        physical_owners=aic_count,
+        source_identity=source_identity,
+        sparse_geometry=sparse_geometry,
+        host_events=host_events,
+    )
+    if offline_exported_dirs:
+        report["offline_exported_dirs"] = offline_exported_dirs
+    if auto_provenance is not None:
+        report["window_provenance"] = dict(auto_provenance)
+    report["enrichment"]["deployment_source"] = dict(source_identity)
+    if structure is not None or sim_case is not None:
+        from .sim_structure_ingress import apply_structure_ingress
+
+        apply_structure_ingress(
+            report, observations, structure=structure, sim_case=sim_case,
+            phase=(scene or {}).get("phase"), tokens=structure_tokens,
+            sequences=structure_sequences, context=structure_context,
+            bindings=structure_bindings, correlations=structure_correlations,
+            module_traces=structure_module_traces,
+            mapping_limit=mapping_limit, max_events=max_mapping_events)
+    report["collective_readiness"] = collective_readiness
+    report["aggregate_only"] = aggregate_only
+    reasons = [item for item in report["limitations"] if item.get("code") in {
+        "empty_source", "empty_window", "collective_readiness_failed", "capture_records_dropped", "host_events_query_timeout", "host_events_query_failed",
+        "partial_window_coverage", "unresolved_string_ids",
+    }]
+    report["degraded"] = bool(reasons)
+    report["degradation_reasons"] = reasons
+    report["degraded_reasons"] = reasons
+    if output is not None:
+        write_report(report, output)
+    return report
