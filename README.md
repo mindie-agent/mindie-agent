@@ -134,6 +134,19 @@ See [Privacy & Security Architecture](docs/privacy-and-security.md) for the comp
 
 ---
 
+## 🛠️ 贡献指南
+
+欢迎提交 Issue、PR 或补充新的领域 Skills。完整流程、开发自检与各类贡献指引见 《[贡献指南](docs/zh/contributing/contributing.md)》。
+
+## ⚖️ 相关说明
+
+🔹 《[版本说明](docs/zh/release_notes.md)》<br>
+🔹 《[许可证声明](docs/zh/legal/license_notice.md)》<br>
+🔹 《[安全声明](docs/zh/legal/SECURITY.md)》<br>
+🔹 《[免责声明](docs/zh/legal/disclaimer.md)》
+
+---
+
 ## License
 
 MindIE-Agent is licensed under the [Mulan Permissive Software License, Version 2 (MulanPSL-2.0)](LICENSE). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party license attributions.
