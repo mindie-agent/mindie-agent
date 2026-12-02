@@ -28,7 +28,7 @@ stages:
 
       CodeCheck_pre_commit:
         name: CodeCheck_pre_commit
-        runs-on: [ self-hosted, default, x86, cpu=4 ]
+        runs-on: [ self-hosted, common, x86, cpu=4 ]
         container:
           image: swr.cn-north-4.myhuaweicloud.com/atlas-ci/common:latest
         steps:
@@ -48,7 +48,7 @@ stages:
 
       Detect_file_changes:
         name: Detect_file_changes
-        runs-on: [ self-hosted, default, x86, cpu=4 ]
+        runs-on: [ self-hosted, common, x86, cpu=4 ]
         container:
           image: swr.cn-north-4.myhuaweicloud.com/atlas-ci/common:latest
         outputs:
@@ -95,7 +95,7 @@ stages:
 
       sca-pr:
         name: sca-pr
-        runs-on: [ self-hosted, default, x86, cpu=4 ]
+        runs-on: [ self-hosted, common, x86, cpu=4 ]
         container:
           image: swr.cn-north-4.myhuaweicloud.com/atlas-ci/common:latest
           options: --user root
@@ -108,7 +108,7 @@ stages:
               project-name: MindIE
       malicious-scan:
         name: antipoison
-        runs-on: [ self-hosted, default, x86, cpu=4 ]
+        runs-on: [ self-hosted, common, x86, cpu=4 ]
         container:
           image: swr.cn-north-4.myhuaweicloud.com/atlas-ci/common:latest
           options: --user root
@@ -123,7 +123,7 @@ stages:
       associate_pr_comment:
         name: associate_pr_comment
         select: selected_by_default
-        runs-on: [ self-hosted, default, x86, cpu=16 ]
+        runs-on: [ self-hosted, common, x86, cpu=16 ]
         container:
           image: swr.cn-north-4.myhuaweicloud.com/atlas-ci/common:latest
         steps:
@@ -145,7 +145,7 @@ post:
     query_pipeline:
       name: associate_pr_comment
       select: selected_by_default
-      runs-on: [ self-hosted, default, x86, cpu=4 ]
+      runs-on: [ self-hosted, common, x86, cpu=4 ]
       container:
         image: swr.cn-north-4.myhuaweicloud.com/atlas-ci/common:latest
       steps:
