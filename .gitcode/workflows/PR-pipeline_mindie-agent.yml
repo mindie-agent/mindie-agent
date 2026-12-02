@@ -143,7 +143,7 @@ stages:
 post:
   jobs:
     query_pipeline:
-      name: associate_pr_comment
+      name: query_pipeline
       select: selected_by_default
       runs-on: [ self-hosted, common, x86, cpu=4 ]
       container:
