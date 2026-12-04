@@ -1,6 +1,6 @@
 # 📊 MindIE Agent 开源仓库与下载统计
 
-> **最近更新**：`2026-12-04 19:55 (UTC+8)` · 每 12 小时通过 GitHub Actions 自动同步。
+> **最近更新**：`2026-12-05 04:05 (UTC+8)` · 每 12 小时通过 GitHub Actions 自动同步。
 
 ![MindIE Agent Repository & Download Statistics](./dashboard.zh.svg)
 
@@ -8,11 +8,11 @@
 
 | 类型 | 仓库 | 最新版本 | Stars | Forks | 累计 Clone | 近 14 天 Clone (独立) | 近 14 天浏览 (独立) | Release 下载 (含附件) |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 产品入口 | [`mindie-agent`](https://github.com/mindie-agent/mindie-agent) | `v0.1.18` | 123 | 69 | **6,278** | 1,289 (419) | 646 (324) | 3,071 (5,380) |
+| 产品入口 | [`mindie-agent`](https://github.com/mindie-agent/mindie-agent) | `v0.1.18` | 123 | 69 | **6,278** | 1,289 (419) | 646 (324) | 3,117 (5,453) |
 | 技能目录 | [`awesome-mindie-skills`](https://github.com/mindie-agent/awesome-mindie-skills) | `commit@13619351` | 5 | 8 | **414** | 63 (39) | 51 (22) | 0 (0) |
-| 客户端插件 | [`mindie-agent-codex`](https://github.com/mindie-agent/mindie-agent-codex) | `v0.1.40` | 0 | 6 | **17,698** | 3,492 (295) | 67 (40) | 20,903 (21,463) |
+| 客户端插件 | [`mindie-agent-codex`](https://github.com/mindie-agent/mindie-agent-codex) | `v0.1.40` | 0 | 6 | **17,698** | 3,492 (295) | 67 (40) | 20,974 (21,534) |
 | 客户端插件 | [`mindie-agent-cc`](https://github.com/mindie-agent/mindie-agent-cc) | `v0.1.32` | 0 | 0 | **4,623** | 179 (77) | 8 (8) | 780 (1,292) |
-| 客户端插件 | [`mindie-agent-kimi`](https://github.com/mindie-agent/mindie-agent-kimi) | `v0.1.33` | 0 | 0 | **5,330** | 213 (92) | 4 (4) | 2,695 (3,247) |
+| 客户端插件 | [`mindie-agent-kimi`](https://github.com/mindie-agent/mindie-agent-kimi) | `v0.1.33` | 0 | 0 | **5,334** | 188 (82) | 4 (4) | 2,695 (3,247) |
 | 客户端插件 | [`mindie-agent-dsh`](https://github.com/mindie-agent/mindie-agent-dsh) | `v0.1.28` | 2 | 0 | **3,291** | 198 (92) | 38 (29) | 381 (890) |
 | 客户端插件 | [`mindie-agent-agy`](https://github.com/mindie-agent/mindie-agent-agy) | `v0.1.22` | 0 | 0 | **1,690** | 207 (76) | 28 (25) | 279 (622) |
 | 客户端插件 | [`mindie-agent-wb`](https://github.com/mindie-agent/mindie-agent-wb) | `v0.1.20` | 0 | 0 | **1,467** | 206 (71) | 5 (4) | 235 (538) |
@@ -36,7 +36,7 @@
 | 领域知识库 | [`knowledge-infer-observability`](https://github.com/mindie-agent/knowledge-infer-observability) | `commit@9288cbb1` | 0 | 0 | **308** | 45 (40) | 8 (5) | 0 (0) |
 | 领域知识库 | [`knowledge-infer-ops-compat`](https://github.com/mindie-agent/knowledge-infer-ops-compat) | `commit@c37c9c0f` | 0 | 0 | **248** | 43 (38) | 10 (6) | 0 (0) |
 | 领域知识库 | [`knowledge-agent-engineering`](https://github.com/mindie-agent/knowledge-agent-engineering) | `commit@3cf3f10c` | 0 | 0 | **261** | 35 (30) | 0 (0) | 0 (0) |
-| **合计** | **28 个公开仓库** | — | **139** | **127** | **135,666** | **14,732** | — | **33,789** (70,698) |
+| **合计** | **28 个公开仓库** | — | **139** | **127** | **135,670** | **14,707** | — | **33,906** (70,842) |
 
 ## 数据文件
 

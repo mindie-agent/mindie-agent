@@ -505,8 +505,8 @@
         "views_14d": 646,
         "views_14d_uniques": 324,
         "cumulative_views": 2926,
-        "pkg_downloads": 3071,
-        "all_asset_downloads": 5380,
+        "pkg_downloads": 3117,
+        "all_asset_downloads": 5453,
         "latest_release": "v0.1.18"
       }
     },
@@ -1521,8 +1521,8 @@
         "views_14d": 67,
         "views_14d_uniques": 40,
         "cumulative_views": 286,
-        "pkg_downloads": 20903,
-        "all_asset_downloads": 21463,
+        "pkg_downloads": 20974,
+        "all_asset_downloads": 21534,
         "latest_release": "v0.1.40"
       }
     },
@@ -2275,6 +2275,10 @@
         "2026-12-02": {
           "count": 3,
           "uniques": 2
+        },
+        "2026-12-03": {
+          "count": 4,
+          "uniques": 4
         }
       },
       "daily_views": {
@@ -2517,15 +2521,19 @@
         "2026-12-02": {
           "count": 0,
           "uniques": 0
+        },
+        "2026-12-03": {
+          "count": 0,
+          "uniques": 0
         }
       },
       "latest_snapshot": {
         "stars": 0,
         "forks": 0,
-        "clones_14d": 213,
-        "clones_14d_uniques": 92,
-        "cumulative_clones": 5330,
-        "cumulative_clone_uniques": 1143,
+        "clones_14d": 188,
+        "clones_14d_uniques": 82,
+        "cumulative_clones": 5334,
+        "cumulative_clone_uniques": 1147,
         "views_14d": 4,
         "views_14d_uniques": 4,
         "cumulative_views": 35,
@@ -12371,5 +12379,5 @@
       }
     }
   },
-  "updated_at_cst": "2026-12-04 19:55"
+  "updated_at_cst": "2026-12-05 04:05"
 }

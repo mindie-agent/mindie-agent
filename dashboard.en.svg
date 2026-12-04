@@ -20,7 +20,7 @@
   <rect x="1" y="1" width="958" height="56" rx="12" fill="#F8FAFC"/>
   <line x1="1" y1="57" x2="959" y2="57" stroke="#E2E8F0" stroke-width="1"/>
   <text x="24" y="35" class="font title">MindIE Agent Repository &amp; Download Statistics</text>
-  <text x="936" y="35" text-anchor="end" class="font sync">Updated every 12h · 2026-12-04 19:55 (UTC+8)</text>
+  <text x="936" y="35" text-anchor="end" class="font sync">Updated every 12h · 2026-12-05 04:05 (UTC+8)</text>
   <rect x="24" y="72" width="216" height="86" rx="8" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
   <rect x="24" y="72" width="4" height="86" rx="2" fill="#7045F5"/>
   <text x="38" y="95" class="font kpi-label">Stars / Forks</text>
@@ -29,24 +29,24 @@
   <rect x="256" y="72" width="216" height="86" rx="8" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
   <rect x="256" y="72" width="4" height="86" rx="2" fill="#10A37F"/>
   <text x="270" y="95" class="font kpi-label">Client Plugin Clones</text>
-  <text x="270" y="124" class="font kpi-val">35,525</text>
-  <text x="270" y="144" class="font kpi-sub">767 unique cloners (14d)</text>
+  <text x="270" y="124" class="font kpi-val">35,529</text>
+  <text x="270" y="144" class="font kpi-sub">757 unique cloners (14d)</text>
   <rect x="488" y="72" width="216" height="86" rx="8" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
   <rect x="488" y="72" width="4" height="86" rx="2" fill="#2563EB"/>
   <text x="502" y="95" class="font kpi-label">Total Git Clones</text>
-  <text x="502" y="124" class="font kpi-val">135,666</text>
+  <text x="502" y="124" class="font kpi-val">135,670</text>
   <text x="502" y="144" class="font kpi-sub">Across 28 public repositories</text>
   <rect x="720" y="72" width="216" height="86" rx="8" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
   <rect x="720" y="72" width="4" height="86" rx="2" fill="#0F766E"/>
   <text x="734" y="95" class="font kpi-label">Release Downloads</text>
-  <text x="734" y="124" class="font kpi-val">33,789</text>
-  <text x="734" y="144" class="font kpi-sub">70,698 total asset downloads</text>
+  <text x="734" y="124" class="font kpi-val">33,906</text>
+  <text x="734" y="144" class="font kpi-sub">70,842 total asset downloads</text>
   <rect x="24" y="174" width="912" height="178" rx="8" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
   <text x="40" y="198" class="font sec-title">Client Plugin Distribution</text>
   <rect x="40" y="210" width="880" height="12" rx="6" fill="#E2E8F0"/>
   <rect x="40.0" y="210" width="436.9" height="12" rx="3" fill="#10A37F"/>
   <rect x="478.4" y="210" width="113.0" height="12" rx="3" fill="#D97757"/>
-  <rect x="592.9" y="210" width="130.5" height="12" rx="3" fill="#2563EB"/>
+  <rect x="592.9" y="210" width="130.6" height="12" rx="3" fill="#2563EB"/>
   <rect x="725.0" y="210" width="80.0" height="12" rx="3" fill="#0EA5E9"/>
   <rect x="806.5" y="210" width="40.4" height="12" rx="3" fill="#4285F4"/>
   <rect x="848.3" y="210" width="34.8" height="12" rx="3" fill="#0EC8A9"/>
@@ -62,7 +62,7 @@
   <circle cx="486" cy="242" r="5" fill="#2563EB"/>
   <text x="496" y="246" class="font td-repo">Kimi Code (15.0%)</text>
   <text x="496" y="263" class="mono td-sub">mindie-agent-kimi</text>
-  <text x="496" y="279" class="font td-sub">5,330 clones · 92 unique</text>
+  <text x="496" y="279" class="font td-sub">5,334 clones · 82 unique</text>
   <circle cx="706" cy="242" r="5" fill="#0EA5E9"/>
   <text x="716" y="246" class="font td-repo">DeepSeek Harness (9.3%)</text>
   <text x="716" y="263" class="mono td-sub">mindie-agent-dsh</text>
@@ -96,7 +96,7 @@
   <text x="545" y="427" text-anchor="end" class="mono td-num">123 / 69</text>
   <text x="665" y="427" text-anchor="end" class="mono td-bold">6,278</text>
   <text x="815" y="427" text-anchor="end" class="mono td-num">1,289 (419)</text>
-  <text x="920" y="427" text-anchor="end" class="mono td-num">3,071</text>
+  <text x="920" y="427" text-anchor="end" class="mono td-num">3,117</text>
   <rect x="25" y="439" width="910" height="33" fill="#F8FAFC"/>
   <line x1="24" y1="439" x2="936" y2="439" stroke="#F1F5F9" stroke-width="1"/>
   <circle cx="40" cy="456" r="3.5" fill="#0F766E"/>
@@ -115,7 +115,7 @@
   <text x="545" y="493" text-anchor="end" class="mono td-num">0 / 6</text>
   <text x="665" y="493" text-anchor="end" class="mono td-bold">17,698</text>
   <text x="815" y="493" text-anchor="end" class="mono td-num">3,492 (295)</text>
-  <text x="920" y="493" text-anchor="end" class="mono td-num">20,903</text>
+  <text x="920" y="493" text-anchor="end" class="mono td-num">20,974</text>
   <rect x="25" y="505" width="910" height="33" fill="#F8FAFC"/>
   <line x1="24" y1="505" x2="936" y2="505" stroke="#F1F5F9" stroke-width="1"/>
   <circle cx="40" cy="522" r="3.5" fill="#D97757"/>
@@ -132,8 +132,8 @@
   <text x="268" y="559" class="font td-cat">Client Plugin</text>
   <text x="368" y="559" class="mono td-sub">v0.1.33</text>
   <text x="545" y="559" text-anchor="end" class="mono td-num">0 / 0</text>
-  <text x="665" y="559" text-anchor="end" class="mono td-bold">5,330</text>
-  <text x="815" y="559" text-anchor="end" class="mono td-num">213 (92)</text>
+  <text x="665" y="559" text-anchor="end" class="mono td-bold">5,334</text>
+  <text x="815" y="559" text-anchor="end" class="mono td-num">188 (82)</text>
   <text x="920" y="559" text-anchor="end" class="mono td-num">2,695</text>
   <rect x="25" y="571" width="910" height="33" fill="#F8FAFC"/>
   <line x1="24" y1="571" x2="936" y2="571" stroke="#F1F5F9" stroke-width="1"/>
