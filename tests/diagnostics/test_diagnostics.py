@@ -16,20 +16,22 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import http.server
 import io
 import json
-import linecache
 import os
-import sqlite3
 import ssl
 import stat
 import sys
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, Thread
+from types import FrameType
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from mindie_agent.core.consent import ConsentTier, write_consent
@@ -37,17 +39,18 @@ from mindie_agent.core.locks import try_singleflight_lock
 from mindie_agent.core.observability import emit_event, start_span
 from mindie_agent.core.outcome import Deadline, DrvFSUnsupportedError, ExitCode, MindieCoreError
 from mindie_agent.core.process import ProcessSpec, process_start_signature, run_owned
+from mindie_agent.core.sqlite import open_database
 from mindie_agent.diagnostics import (
     MAX_DRAIN_BATCH,
     NEVER_REPORTABLE_CATEGORIES,
     PROXY_TRANSPORT_ENV_ALLOWLIST,
-    BudgetExhaustedError,
     ExceptionEvidence,
+    GhIssueTransport,
+    GitCodeIssueTransport,
     Outbox,
     QueueFullError,
     Recorder,
     StackFrameEvidence,
-    TransportError,
     active_consent_scope_key,
     bind_self_log_root,
     build_bundle,
@@ -213,14 +216,14 @@ def test_ring_rotates_real_1mib_slots_with_eight_threads_and_two_processes(tmp_p
         thread_ready.wait()
         return _write_rotation_batch(tmp_path, writer, count)
 
-    def process_writer(writer: int) -> list[str]:
+    def process_writer(writer: int) -> tuple[int, list[str]]:
         script = (
-            "import json, runpy, sys\n"
+            "import json, os, runpy, sys\n"
             "from pathlib import Path\n"
             "write = runpy.run_path(sys.argv[1])['_write_rotation_batch']\n"
             "root = Path(sys.argv[2])\n"
             "(root / f'ready-{sys.argv[3]}').touch()\n"
-            "print(json.dumps(write(root, int(sys.argv[3]), int(sys.argv[4]))))\n"
+            "print(json.dumps((os.getpid(), write(root, int(sys.argv[3]), int(sys.argv[4])))))\n"
         )
         result = run_owned(
             ProcessSpec(
@@ -233,7 +236,9 @@ def test_ring_rotates_real_1mib_slots_with_eight_threads_and_two_processes(tmp_p
             )
         )
         assert result.exit_code == 0 and not result.timed_out, result.stderr
-        return json.loads(result.stdout)
+        # A Windows venv launcher can have a different PID from the Python writer.
+        pid, incident_ids = json.loads(result.stdout)
+        return pid, incident_ids
 
     with ThreadPoolExecutor(max_workers=10) as workers:
         processes = [workers.submit(process_writer, writer) for writer in range(8, 10)]
@@ -245,8 +250,14 @@ def test_ring_rotates_real_1mib_slots_with_eight_threads_and_two_processes(tmp_p
         archived_before = {path.read_bytes().split(b"\n", 1)[0] for path in archived_paths}
         assert len(archived_before) == 3
         (tmp_path / "continue").touch()
-        completed = [incident_id for task in threads + processes for incident_id in task.result()]
+        completed = [incident_id for task in threads for incident_id in task.result()]
+        process_pids = []
+        for task in processes:
+            pid, incident_ids = task.result()
+            process_pids.append(pid)
+            completed.extend(incident_ids)
 
+    assert len({os.getpid(), *process_pids}) == 3
     assert len(completed) == len(set(completed)) == 10 * count
     assert SLOT_MAX_BYTES == 1024 * 1024
     archived_after = {path.read_bytes().split(b"\n", 1)[0] for path in archived_paths}
@@ -271,6 +282,7 @@ def test_ring_rotates_real_1mib_slots_with_eight_threads_and_two_processes(tmp_p
             retained.add(incident_id)
             writer, index = divmod(int(incident_id, 16) - 1, count)
             assert record["operation"] == f"writer_{writer:02d}_{index:02d}"
+            assert record["pid"] == (os.getpid() if writer < 8 else process_pids[writer - 8])
     assert retained < set(completed)
 
 
@@ -602,19 +614,16 @@ def test_classifier_32_node_bfs_and_timeout_vs_oserror() -> None:
 
 @pytest.mark.tier0
 def test_evidence_pure_in_memory_zero_linecache_lexical_source_root(
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
-    def _forbid_linecache(*args: object, **kwargs: object) -> str:
-        raise AssertionError("evidence.py MUST NEVER call linecache!")
-
     # Build genuine CPython traceback spanning 28 owned frames inside source_root + 2 external frames
-    src_root = "/opt/repo"
-    chain_specs: list[tuple[str, str, str]] = [
-        ("/etc/outside/evil.py", "mindie_agent.fake", "leak"),
-        ("/opt/repo/../escape/bad.py", "mindie_agent.fake", "escape"),
+    src_root = tmp_path / "repo"
+    chain_specs = [
+        (tmp_path / "outside" / "external.py", "mindie_agent.external", "leak"),
+        (src_root / ".." / "escape" / "bad.py", "mindie_agent.external", "escape"),
         *(
             (
-                f"/opt/repo/mindie_agent/diagnostics/mod_{i}.py",
+                src_root / "mindie_agent" / "diagnostics" / f"mod_{i}.py",
                 f"mindie_agent.diagnostics.mod_{i}",
                 f"fn_{i}",
             )
@@ -622,23 +631,17 @@ def test_evidence_pure_in_memory_zero_linecache_lexical_source_root(
         ),
     ]
 
-    def _compile_step(filename: str, mod_name: str, fn_name: str, nxt: object) -> object:
-        body = (
-            f"def {fn_name}():\n"
-            + ("    _nxt()\n" if nxt is not None else "    raise ValueError('leaf')\n")
-        )
-        ns: dict[str, object] = {"__name__": mod_name, "_nxt": nxt}
-        exec(compile(body, filename, "exec"), ns)
-        return ns[fn_name]
-
-    entry_fn: object = None
-    for filename, mod_name, fn_name in reversed(chain_specs):
-        entry_fn = _compile_step(filename, mod_name, fn_name, entry_fn)
+    entry_fn = None
+    for path, mod_name, fn_name in reversed(chain_specs):
+        body = "raise ValueError('leaf')" if entry_fn is None else "_nxt()"
+        namespace = {"__name__": mod_name, "_nxt": entry_fn}
+        exec(compile(f"def {fn_name}():\n    {body}\n", str(path), "exec"), namespace)
+        entry_fn = namespace[fn_name]
 
     with pytest.raises(ValueError, match="^leaf$") as caught:
-        entry_fn()  # type: ignore[operator]
+        entry_fn()
     root_exc = caught.value
-    assert root_exc.__traceback__.tb_frame.f_code.co_filename == __file__
+    assert Path(root_exc.__traceback__.tb_frame.f_code.co_filename) == Path(__file__)
 
     # Wrap in 10-layer causal chain (within 64-layer cap, exceeds 8-name cap)
     cur: BaseException = root_exc
@@ -655,11 +658,15 @@ def test_evidence_pure_in_memory_zero_linecache_lexical_source_root(
         nxt_deep.__cause__ = deep
         deep = nxt_deep
 
-    # Strictly forbid linecache during evidence collection & validation
-    with monkeypatch.context() as mp:
-        mp.setattr(linecache, "getline", _forbid_linecache)
-        mp.setattr(linecache, "getlines", _forbid_linecache)
-        mp.setattr(linecache, "checkcache", _forbid_linecache)
+    linecache_calls = []
+
+    def observe_linecache(frame: FrameType, event: str, arg: object) -> None:
+        if event == "call" and frame.f_globals.get("__name__") == "linecache":
+            linecache_calls.append(frame.f_code.co_name)
+
+    previous_profile = sys.getprofile()
+    sys.setprofile(observe_linecache)
+    try:
         ev = exception_evidence("diagnostics", cur, source_root=src_root)
         ev_deep = exception_evidence("diagnostics", deep, source_root=src_root)
 
@@ -700,7 +707,10 @@ def test_evidence_pure_in_memory_zero_linecache_lexical_source_root(
                 "reason_code": "root_bug",
             },
         )
+    finally:
+        sys.setprofile(previous_profile)
 
+    assert linecache_calls == []
     assert len(ev.stack_frames) == 24
     assert ev.stack_truncated is True
     assert len(ev.exception_chain) == 8
@@ -852,94 +862,66 @@ def test_outbox_two_table_without_rowid_ddl_lazy_init_and_7d_ttl(tmp_path: Path)
 # ---------------------------------------------------------------------------
 
 
-class _FakeTransport:
-    """In-memory mock IssueTransport for deterministic reporter state-machine testing."""
+def _issue_response(method: str, target: str) -> tuple[int, object]:
+    if method == "GET":
+        return 200, []
+    if target.endswith("/comments"):
+        return 201, {"html_url": "https://gitcode.com/Ascend/MindIE-Agent/issues/77#note_1"}
+    return 201, {"number": 101, "html_url": "https://gitcode.com/Ascend/MindIE-Agent/issues/101"}
 
-    def __init__(
-        self,
-        *,
-        provider: str = "github",
-        repository: str = "Ascend/MindIE-Agent",
-        max_response_bytes: int = 8 * 1024 * 1024,
-        search_results: list[tuple[list[dict[str, object]], bool]] | None = None,
-        list_results: list[tuple[list[dict[str, object]], bool]] | None = None,
-        comment_results: list[tuple[list[dict[str, object]], bool]] | None = None,
-        bytes_per_call: int = 128,
-        fail_create: Exception | None = None,
-    ) -> None:
-        self.provider = provider
-        self.repository = repository
-        self.response_bytes_used = 0
-        self.max_response_bytes = max_response_bytes
-        self._search_results = list(search_results or [])
-        self._list_results = list(list_results or [])
-        self._comment_results = list(comment_results or [])
-        self._bytes_per_call = bytes_per_call
-        self._fail_create = fail_create
-        self.created_issues: list[tuple[str, str]] = []
-        self.created_comments: list[tuple[int, str]] = []
-        self.search_calls = 0
-        self.list_calls = 0
-        self.comment_list_calls = 0
 
-    def _charge(self) -> None:
-        self.response_bytes_used += self._bytes_per_call
-        if self.response_bytes_used > self.max_response_bytes:
-            raise BudgetExhaustedError(self.response_bytes_used, self.max_response_bytes)
+@contextmanager
+def serve_issue_api(
+    monkeypatch: pytest.MonkeyPatch,
+    respond: Callable[[str, str], tuple[int, object]] = _issue_response,
+    *,
+    max_response_bytes: int = 8 * 1024 * 1024,
+) -> Iterator[tuple[GitCodeIssueTransport, list[tuple[str, str, dict[str, object] | None]]]]:
+    """Exercise the real GitCode transport against an HTTP API bound to loopback."""
+    requests = []
 
-    def begin_cycle(self, *, timeout_s: float = 30.0) -> None:
-        self.response_bytes_used = 0
+    class IssueHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            pass
 
-    def search_issues(
-        self, marker: str, *, page: int, per_page: int = 30
-    ) -> tuple[Sequence[Mapping[str, object]], bool]:
-        self.search_calls += 1
-        self._charge()
-        if self._search_results:
-            idx = min(page - 1, len(self._search_results) - 1)
-            return self._search_results[idx]
-        return (), False
+        def _respond(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length)) if length else None
+            requests.append((self.command, self.path, body))
+            status, payload = respond(self.command, self.path)
+            encoded = json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
 
-    def list_recent_issues(
-        self, *, since_iso: str, page: int, per_page: int = 30
-    ) -> tuple[Sequence[Mapping[str, object]], bool]:
-        self.list_calls += 1
-        self._charge()
-        if self._list_results:
-            idx = min(page - 1, len(self._list_results) - 1)
-            return self._list_results[idx]
-        return (), False
+        do_GET = _respond
+        do_POST = _respond
 
-    def list_issue_comments(
-        self, issue_number: int, *, page: int, per_page: int = 25
-    ) -> tuple[Sequence[Mapping[str, object]], bool]:
-        self.comment_list_calls += 1
-        self._charge()
-        if self._comment_results:
-            idx = min(page - 1, len(self._comment_results) - 1)
-            return self._comment_results[idx]
-        return (), False
-
-    def create_issue(
-        self, *, title: str, body: str, labels: Sequence[str] = ()
-    ) -> tuple[int, str]:
-        self._charge()
-        if self._fail_create is not None:
-            raise self._fail_create
-        num = 100 + len(self.created_issues) + 1
-        self.created_issues.append((title, body))
-        host = "gitcode.com" if self.provider == "gitcode" else "github.com"
-        return num, f"https://{host}/{self.repository}/issues/{num}"
-
-    def create_comment(self, issue_number: int, *, body: str) -> str:
-        self._charge()
-        self.created_comments.append((issue_number, body))
-        host = "gitcode.com" if self.provider == "gitcode" else "github.com"
-        return f"https://{host}/{self.repository}/issues/{issue_number}#issuecomment-1"
+    monkeypatch.setenv("GITCODE_TOKEN", "issue-api-test-token")
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    with http.server.HTTPServer(("127.0.0.1", 0), IssueHandler) as server:
+        port = server.server_address[1]
+        transport = GitCodeIssueTransport(
+            api_base=f"http://127.0.0.1:{port}/api/v5",
+            allow_loopback_http=True,
+            max_response_bytes=max_response_bytes,
+        )
+        worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        worker.start()
+        try:
+            yield transport, requests
+        finally:
+            server.shutdown()
+            worker.join()
 
 
 @pytest.mark.tier1
-def test_reporter_proxy_allowlist_dry_run_singleflight_and_batch_8(tmp_path: Path) -> None:
+def test_reporter_proxy_allowlist_dry_run_singleflight_and_batch_8(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     # 20L proxy allowlist strips PATs & keeps proxy/CA vars
     ca = tmp_path / "enterprise-ca.pem"
     ca.write_text("-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n", encoding="utf-8")
@@ -1013,36 +995,33 @@ def test_reporter_proxy_allowlist_dry_run_singleflight_and_batch_8(tmp_path: Pat
         held.close()
 
     # 2. --dry-run does 0 network calls, 0 Outbox DB writes (REQ-025), clamps batch to 8
-    fake = _FakeTransport()
-    dry = run_report_drain(
-        dry_run=True,
-        batch=99,
-        diagnostics_root=diag_root,
-        config_home=cfg_home,
-        transport=fake,
-        enable_gitleaks=False,
-    )
-    assert dry.status == "dry_run"
-    assert dry.attempted_count == MAX_DRAIN_BATCH
-    assert fake.search_calls == 0 and len(fake.created_issues) == 0
-    assert all(item.outcome == "dry_run_ready" for item in dry.items)
-    assert all("<!-- mindie-incident:" in (item.dry_run_body_preview or "") for item in dry.items)
+    with serve_issue_api(monkeypatch) as (transport, requests):
+        dry = run_report_drain(
+            dry_run=True,
+            batch=99,
+            diagnostics_root=diag_root,
+            config_home=cfg_home,
+            transport=transport,
+            enable_gitleaks=False,
+        )
+        assert dry.status == "dry_run"
+        assert dry.attempted_count == MAX_DRAIN_BATCH
+        assert requests == []
+        assert all(item.outcome == "dry_run_ready" for item in dry.items)
+        assert all("<!-- mindie-incident:" in (item.dry_run_body_preview or "") for item in dry.items)
+        assert not (diag_root / "state" / "reporter.sqlite3").exists()
 
-    # REQ-025: --dry-run creates zero reporter.sqlite3 files
-    assert not (diag_root / "state" / "reporter.sqlite3").exists()
-
-    # 3. Real drain clamps batch=25 to MAX_DRAIN_BATCH=8 and publishes cleanly
-    real_receipt = run_report_drain(
-        dry_run=False,
-        batch=25,
-        diagnostics_root=diag_root,
-        config_home=cfg_home,
-        transport=fake,
-        enable_gitleaks=False,
-    )
+        # 3. Real drain clamps batch=25 to MAX_DRAIN_BATCH=8 and publishes cleanly
+        real_receipt = run_report_drain(
+            batch=25,
+            diagnostics_root=diag_root,
+            config_home=cfg_home,
+            transport=transport,
+            enable_gitleaks=False,
+        )
     assert real_receipt.status == "completed"
     assert real_receipt.attempted_count == MAX_DRAIN_BATCH
-    assert len(fake.created_issues) == MAX_DRAIN_BATCH
+    assert sum(method == "POST" for method, _, _ in requests) == MAX_DRAIN_BATCH
     assert all(item.outcome == "published" for item in real_receipt.items)
     with Outbox.open_writable(diag_root / "state" / "reporter.sqlite3") as obx:
         entries = obx.list_entries()
@@ -1051,7 +1030,7 @@ def test_reporter_proxy_allowlist_dry_run_singleflight_and_batch_8(tmp_path: Pat
         assert sum(1 for e in entries if e.state == "pending" and e.attempts == 0) == 2
     # Anti-backfill: withdraw & re-enable consent; old revision events must NOT backfill
     write_consent(tier=ConsentTier.LOCAL_ONLY, updated_by="test", config_home=cfg_home)
-    skipped = run_report_drain(diagnostics_root=diag_root, config_home=cfg_home, transport=fake)
+    skipped = run_report_drain(diagnostics_root=diag_root, config_home=cfg_home)
     assert skipped.status == "skipped_consent"
     # Outbox rows NOT deleted on withdrawal!
     assert Outbox.read_summary(diag_root / "state" / "reporter.sqlite3").initialized is True
@@ -1072,21 +1051,26 @@ def test_reporter_reconciliation_window_exhausted_comment_and_receipt_honesty(
     # -> MUST hard-stop as reconciliation_window_exhausted and NEVER POST!
     too_new_iso = datetime.fromtimestamp(now + 600.0, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     page_issues = [{"number": i, "body": "unrelated", "created_at": too_new_iso} for i in range(1, 31)]
-    exhausted_transport = _FakeTransport(
-        search_results=[([], False)],
-        list_results=[(page_issues, True)] * 6,
-    )
-    rec_ex = run_report_drain(
-        diagnostics_root=diag_root,
-        config_home=cfg_home,
-        transport=exhausted_transport,
-        enable_gitleaks=False,
-        now=now,
-    )
+
+    def full_recent_page(method: str, target: str) -> tuple[int, object]:
+        if method == "GET" and "since" in parse_qs(urlsplit(target).query):
+            return 200, page_issues
+        return _issue_response(method, target)
+
+    with serve_issue_api(monkeypatch, full_recent_page) as (transport, requests):
+        rec_ex = run_report_drain(
+            diagnostics_root=diag_root,
+            config_home=cfg_home,
+            transport=transport,
+            enable_gitleaks=False,
+            now=now,
+        )
     assert rec_ex.attempted_count == 1
     assert rec_ex.items[0].outcome == "reconciliation_window_exhausted"
     assert rec_ex.items[0].next_attempt_epoch == now + 3600.0
-    assert len(exhausted_transport.created_issues) == 0, "MUST NEVER POST when reconciliation window is exhausted!"
+    assert all(method == "GET" for method, _, _ in requests)
+    queries = [parse_qs(urlsplit(target).query) for _, target, _ in requests]
+    assert [query["page"][0] for query in queries if "since" in query] == ["1", "2", "3", "4", "5"]
 
     # Case B: Phase 1 search matches an existing CLOSED issue by fault_signature -> posts Regression comment
     diag_root_b = tmp_path / "diag_b"
@@ -1099,56 +1083,64 @@ def test_reporter_reconciliation_window_exhausted_comment_and_receipt_honesty(
         enable_gitleaks=False,
     )
     fault_sig = dry_b.items[0].fault_signature
-    matched_transport = _FakeTransport(
-        search_results=[
-            (
-                [
-                    {
-                        "number": 77,
-                        "state": "closed",
-                        "html_url": "https://github.com/Ascend/MindIE-Agent/issues/77",
-                        "body": f"<!-- mindie-fault:{fault_sig} -->\nold build",
-                    }
-                ],
-                False,
-            )
-        ],
-        comment_results=[([], False)],
-    )
-    rec_b = run_report_drain(
-        diagnostics_root=diag_root_b,
-        config_home=cfg_home,
-        transport=matched_transport,
-        enable_gitleaks=False,
-        now=now,
-    )
+
+    def closed_issue(method: str, target: str) -> tuple[int, object]:
+        if method == "GET" and "q" in parse_qs(urlsplit(target).query):
+            return 200, [{
+                "number": 77,
+                "state": "closed",
+                "html_url": "https://gitcode.com/Ascend/MindIE-Agent/issues/77",
+                "body": f"<!-- mindie-fault:{fault_sig} -->\nold build",
+            }]
+        return _issue_response(method, target)
+
+    with serve_issue_api(monkeypatch, closed_issue) as (transport, requests):
+        rec_b = run_report_drain(
+            diagnostics_root=diag_root_b,
+            config_home=cfg_home,
+            transport=transport,
+            enable_gitleaks=False,
+            now=now,
+        )
     assert rec_b.items[0].outcome == "commented"
     assert rec_b.items[0].issue_number == 77
-    assert len(matched_transport.created_comments) == 1
-    assert "### Regression" in matched_transport.created_comments[0][1]
+    [(endpoint, comment)] = [(path, body) for method, path, body in requests if method == "POST"]
+    assert endpoint.endswith("/issues/77/comments")
+    assert comment is not None and "### Regression" in str(comment["body"])
 
     # Case C: Receipt Honesty — remote create_issue succeeds, then local SQLite mark_published fails!
     diag_root_c = tmp_path / "diag_c"
     record_failure("profiler", "parse_crash", RuntimeError("bug"), diagnostics_root=diag_root_c, config_home=cfg_home)
+    db_path = diag_root_c / "state" / "reporter.sqlite3"
+    with Outbox.open_writable(db_path), closing(open_database(db_path)) as db:
+        assert db is not None
+        db.execute("""
+            CREATE TRIGGER reject_publication
+            BEFORE UPDATE OF state ON outbox
+            WHEN NEW.state = 'published'
+            BEGIN
+                SELECT RAISE(ABORT, 'publication update rejected');
+            END
+        """)
 
-    def _boom_mark_published(*args: object, **kwargs: object) -> None:
-        raise sqlite3.OperationalError("disk I/O error simulated")
-
-    monkeypatch.setattr(Outbox, "mark_published", _boom_mark_published)
-    ok_remote = _FakeTransport()
-    rec_c = run_report_drain(
-        diagnostics_root=diag_root_c,
-        config_home=cfg_home,
-        transport=ok_remote,
-        enable_gitleaks=False,
-        now=now,
-    )
+    with serve_issue_api(monkeypatch) as (transport, requests):
+        rec_c = run_report_drain(
+            diagnostics_root=diag_root_c,
+            config_home=cfg_home,
+            transport=transport,
+            enable_gitleaks=False,
+            now=now,
+        )
+    [endpoint] = [path for method, path, _ in requests if method == "POST"]
+    assert endpoint.endswith("/issues")
     assert rec_c.status == "completed"
     assert rec_c.receipt_unconfirmed is True
-    assert rec_c.receipt_warning == "local_outbox_record_failed:OperationalError"
+    assert rec_c.receipt_warning == "local_outbox_record_failed:IntegrityError"
     assert rec_c.items[0].outcome == "recording_failed"
     assert rec_c.items[0].issue_number == 101
     assert rec_c.items[0].receipt_unconfirmed is True
+    [unconfirmed] = Outbox.read_entries_readonly(db_path)
+    assert unconfirmed.state == "uncertain" and unconfirmed.issue_number is None
 
     # ToolResult wrapper keeps is_error=False and ExitCode.OK (P4.1 Receipt Honesty!)
     tr = drain_receipt_to_tool_result(rec_c)
@@ -1162,7 +1154,6 @@ def test_reporter_reconciliation_window_exhausted_comment_and_receipt_honesty(
     rec_corrupt = run_report_drain(
         diagnostics_root=diag_root,
         config_home=cfg_home,
-        transport=ok_remote,
         enable_gitleaks=False,
     )
     assert rec_corrupt.status == "error"
@@ -1173,16 +1164,21 @@ def test_reporter_reconciliation_window_exhausted_comment_and_receipt_honesty(
     diag_root_e = tmp_path / "diag_e"
     write_consent(tier=ConsentTier.DIAG_ONLY, updated_by="test", config_home=cfg_home_e)
     record_failure("sim", "net_flake", RuntimeError("bug"), diagnostics_root=diag_root_e, config_home=cfg_home_e)
-    flaky = _FakeTransport(
-        fail_create=TransportError("network reset", error_code="net_reset", retryable=True)
-    )
-    rec_e = run_report_drain(
-        diagnostics_root=diag_root_e,
-        config_home=cfg_home_e,
-        transport=flaky,
-        enable_gitleaks=False,
-        now=now,
-    )
+
+    def unavailable_on_post(method: str, target: str) -> tuple[int, object]:
+        if method == "POST":
+            return 503, {"message": "temporarily unavailable"}
+        return _issue_response(method, target)
+
+    with serve_issue_api(monkeypatch, unavailable_on_post) as (transport, requests):
+        rec_e = run_report_drain(
+            diagnostics_root=diag_root_e,
+            config_home=cfg_home_e,
+            transport=transport,
+            enable_gitleaks=False,
+            now=now,
+        )
+    assert [method for method, _, _ in requests] == ["GET", "GET", "POST"]
     assert rec_e.items[0].outcome == "retry_scheduled"
     assert (rec_e.items[0].next_attempt_epoch or 0) >= now + 30.0
     with Outbox.open_writable(diag_root_e / "state" / "reporter.sqlite3") as obx_e:
@@ -1192,8 +1188,10 @@ def test_reporter_reconciliation_window_exhausted_comment_and_receipt_honesty(
         assert entry_e.attempts == 1
 
 
-@pytest.mark.tier0
-def test_reporter_redaction_blocks_secret_and_card_size_cap(tmp_path: Path) -> None:
+@pytest.mark.tier1
+def test_reporter_projects_old_ring_records_and_caps_card_size(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     leaked_pat = "ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234"
 
     diag_root = tmp_path / "diag_redact"
@@ -1205,26 +1203,47 @@ def test_reporter_redaction_blocks_secret_and_card_size_cap(tmp_path: Path) -> N
     # Inject a reportable event whose operation text contains a real GitHub PAT pattern
     logs_dir = diag_root / "logs" / "sim"
     logs_dir.mkdir(parents=True, exist_ok=True)
+    incident = new_hex32()
+    private_ip = "10." "23.45.67"
+    private_host = "compute-22.cluster." "internal"
     leaky_evt = {
         "schema": "mindie.diag.event/2",
-        "incident_id": new_hex32(),
+        "incident_id": incident,
         "component": "sim",
         "operation": f"leak {leaked_pat}",
         "status": "error",
         "timestamp_utc": "2026-11-29T00:00:00Z",
         "classification": {"category": "internal", "reason_code": "bug", "reportable": True},
-        "evidence": None,
+        "evidence": {
+            "exception_chain": [
+                f"2026-12-03 02:49:15 pid=9421 incident {incident} lost {private_ip}.",
+                f"open /srv/Private Models/Plan SilverCedar_Deployment.safetensors at {private_host}",
+            ],
+        },
         "consent_scope_key": rec,
         "attributes": [],
     }
     (logs_dir / "reportable-0.jsonl").write_text(json.dumps(leaky_evt) + "\n", encoding="utf-8")
 
-    fake = _FakeTransport()
-    receipt = run_report_drain(diagnostics_root=diag_root, config_home=cfg_home, transport=fake)
-    assert receipt.items[0].outcome == "blocked_redaction"
-    assert len(fake.created_issues) == 0
+    with serve_issue_api(monkeypatch) as (transport, requests):
+        receipt = run_report_drain(
+            diagnostics_root=diag_root, config_home=cfg_home, transport=transport, enable_gitleaks=False,
+        )
+    assert receipt.items[0].outcome == "published"
+    [posted] = [body for method, _, body in requests if method == "POST"]
+    exported = repr(posted)
+    assert "lost [REDACTED:DIAGNOSTIC]." in exported
+    assert all(marker not in exported for marker in (
+        leaked_pat, incident, "2026-12-03", "pid=9421", private_ip, "/srv/",
+        "SilverCedar_Deployment.safetensors", ".internal",
+    ))
     with Outbox.open_writable(diag_root / "state" / "reporter.sqlite3") as obx:
-        assert obx.list_entries()[0].state == "blocked"
+        [entry] = obx.list_entries()
+        assert entry.state == "published"
+        assert entry.incident_ids == (incident,)
+        assert leaked_pat not in entry.operation
+        assert leaked_pat not in entry.payload_json
+        assert "incident_id" not in json.loads(entry.payload_json)
 
     # Also verify render_triage_card strips correlation/timestamp/pid completely
     clean_evt = {
@@ -1254,7 +1273,7 @@ def test_reporter_redaction_blocks_secret_and_card_size_cap(tmp_path: Path) -> N
 
 
 @pytest.mark.tier1
-def test_bundle_cap_1mib_redaction_drop_and_modes(tmp_path: Path) -> None:
+def test_bundle_cap_1mib_redaction_and_modes(tmp_path: Path) -> None:
     event_pat = "ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ123456"
 
     logs_root = tmp_path / "logs"
@@ -1296,7 +1315,8 @@ def test_bundle_cap_1mib_redaction_drop_and_modes(tmp_path: Path) -> None:
         output_path=out_file,
     )
     assert receipt.output_bytes <= 1024 * 1024
-    assert receipt.events_dropped_redaction == 1
+    assert receipt.events_dropped_redaction == 0
+    assert event_pat not in bundle_text
     assert receipt.events_included > 0
     assert out_file.exists()
     parsed = json.loads(bundle_text)
@@ -1416,23 +1436,120 @@ def test_doctor_strict_zero_disk_writes_local_only_and_snapshot(
     assert snap[0].component == "sim"
     assert snap[0].reporting_eligibility == "consent_local_only"
 
-    # Test --probe-remote with machines.json stripping legacy password + custom probe_fn
+    from mindie_agent.diagnostics.bundle_doctor import _read_machines_sanitized
+
+    # Read the same legacy inventory the live SSH probe consumes.
     cfg_home.mkdir(parents=True, exist_ok=True)
     (cfg_home / "machines.json").write_text(
         json.dumps({"npu0": {"host": "192.0.2.10", "user": "root", "password": "legacy-secret"}}),
         encoding="utf-8",
     )
-    seen_cfg: dict[str, object] = {}
+    machines, error = _read_machines_sanitized(cfg_home)
+    assert error is None
+    assert machines["npu0"] == {"host": "192.0.2.10", "user": "root"}
+    if sys.platform == "win32":
+        return
 
-    def _fake_probe(alias: str, cfg: Mapping[str, object], deadline: object) -> tuple[bool, str]:
-        seen_cfg.update(cfg)
-        return True, "Linux aarch64 | 8x Ascend 910B"
-
-    remote_rep = run_doctor(probe_remote=True, remote_alias="npu0", remote_probe_fn=_fake_probe)
-    assert "password" not in seen_cfg
+    ssh = tmp_path / "ssh"
+    ssh_args = tmp_path / "ssh-args.txt"
+    ssh.write_text(
+        '#!/bin/sh\nprintf "%s\\n" "$@" > "$TEST_SSH_ARGS"\nprintf "Linux aarch64\\n"\n',
+        encoding="utf-8",
+    )
+    ssh.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("TEST_SSH_ARGS", str(ssh_args))
+    remote_rep = run_doctor(probe_remote=True, remote_alias="npu0")
+    args = ssh_args.read_text(encoding="utf-8").splitlines()
+    assert args[args.index("--") + 1] == "192.0.2.10"
+    assert "legacy-secret" not in " ".join(args)
     rem_check = next(c for c in remote_rep.checks if c.section == "remote_npu")
     assert rem_check.status == "healthy"
-    assert any(k == "escape_command" for k, _ in rem_check.details)
+    assert dict(rem_check.details)["probe_detail"] == "Linux aarch64"
+    assert "192.0.2.10" in str(dict(rem_check.details)["escape_command"])
+
+
+@pytest.mark.tier1
+def test_bug100_doctor_and_diag_status_never_spawn_gh_or_write_device_id(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """BUG-100: doctor & diag status inspect gh read-only without spawning gh or writing disk."""
+    from mindie_agent.install.doctor import run_doctor as run_install_doctor
+
+    bin_dir = tmp_path / "fake_bin"
+    bin_dir.mkdir()
+    spawn_marker = tmp_path / "gh_was_spawned"
+    if sys.platform == "win32":
+        monkeypatch.setenv("PATHEXT", ".CMD;.BAT;.EXE")
+        gh_bin = bin_dir / "gh.cmd"
+        gh_bin.write_text(
+            f'@echo spawned > "{spawn_marker}"\n@exit /b 1\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+    else:
+        gh_bin = bin_dir / "gh"
+        gh_bin.write_text(
+            f'#!/bin/sh\nmkdir -p "$HOME/.local/state/gh"\n'
+            f'printf "id" > "$HOME/.local/state/gh/device-id"\n'
+            f'printf "spawned" > "{spawn_marker}"\nexit 1\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        gh_bin.chmod(0o755)
+
+    monkeypatch.setenv("PATH", str(bin_dir))
+    home_dir = Path(os.environ["HOME"])
+    cfg_home = Path(os.environ["MINDIE_CONFIG_HOME"])
+    data_home = Path(os.environ["MINDIE_DATA_HOME"])
+    diag_root = Path(os.environ["MINDIE_DIAGNOSTICS_ROOT"])
+
+    # 1. Local-only without hosts.yml: zero disk writes, gh never spawned
+    rep = run_doctor()
+    ic = next(c for c in rep.checks if c.section == "issue_channel")
+    assert ic.status == "healthy"
+    assert ic.summary == "optional_unconfigured"
+    assert dict(ic.details)["gh_installed"] is True
+    assert dict(ic.details)["gh_authenticated"] is False
+    assert not spawn_marker.exists()
+    assert not (home_dir / ".local" / "state" / "gh").exists()
+    assert not cfg_home.exists() and not data_home.exists() and not diag_root.exists()
+
+    # Also verify top-level `mindie doctor --json` and `diag status --json`
+    buf = io.StringIO()
+    assert run_diag_cli(["status", "--json"], stdout=buf) == 0
+    assert json.loads(buf.getvalue())["schema"] == "mindie-doctor/1"
+    assert run_install_doctor(["--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["schema"] == "mindie-doctor-report/1"
+    assert not spawn_marker.exists()
+    assert not (home_dir / ".local" / "state" / "gh").exists()
+
+    # 2. Opted-in with empty `{}` hosts.yml -> attention_needed, still zero spawn
+    gh_cfg = tmp_path / "gh_cfg"
+    gh_cfg.mkdir()
+    hosts_yml = gh_cfg / "hosts.yml"
+    hosts_yml.write_text("{}\n", encoding="utf-8")
+    monkeypatch.setenv("GH_CONFIG_DIR", str(gh_cfg))
+    write_consent(tier=ConsentTier.DIAG_ONLY, updated_by="bug100-test")
+    rep_empty = run_doctor()
+    ic_empty = next(c for c in rep_empty.checks if c.section == "issue_channel")
+    assert ic_empty.status == "attention_needed"
+    assert dict(ic_empty.details)["gh_authenticated"] is False
+    assert not spawn_marker.exists()
+    assert not (gh_cfg / "config.yml").exists()
+
+    # 3. Opted-in with BOM+CRLF populated hosts.yml -> healthy, zero spawn, zero config.yml write
+    hosts_yml.write_bytes(b"\xef\xbb\xbfgithub.com:\r\n    git_protocol: https\r\n    user: dev-user\r\n")
+    rep_auth = run_doctor()
+    ic_auth = next(c for c in rep_auth.checks if c.section == "issue_channel")
+    assert ic_auth.status == "healthy"
+    assert ic_auth.summary == "gh_authenticated"
+    assert dict(ic_auth.details)["gh_installed"] is True
+    assert dict(ic_auth.details)["gh_authenticated"] is True
+    assert not spawn_marker.exists()
+    assert not (gh_cfg / "config.yml").exists()
 
 
 # ---------------------------------------------------------------------------
@@ -1495,7 +1612,7 @@ def test_cli_diag_and_doctor_dispatch(
 
 
 @pytest.mark.tier1
-def test_cold_import_zero_sqlite_and_ring_zero_outbox_ast() -> None:
+def test_cold_import_zero_sqlite_and_no_eager_outbox_in_ring() -> None:
     import ast
 
     # Verify ring.py has zero static imports of sqlite3 or diagnostics.outbox
@@ -1503,7 +1620,7 @@ def test_cold_import_zero_sqlite_and_ring_zero_outbox_ast() -> None:
     ring_path = repo_root / "mindie_agent" / "diagnostics" / "ring.py"
     tree = ast.parse(ring_path.read_text(encoding="utf-8"))
     imported: set[str] = set()
-    for node in ast.walk(tree):
+    for node in tree.body:
         if isinstance(node, ast.Import):
             imported.update(alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom) and node.module:
@@ -1537,36 +1654,35 @@ def test_reporter_8mib_budget_exhausted_hard_stop_and_gh_transport_stdin(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from mindie_agent.diagnostics import GhIssueTransport
-
     diag_root = tmp_path / "diag_budget"
     cfg_home = tmp_path / "cfg_budget"
     write_consent(tier=ConsentTier.DIAG_ONLY, updated_by="test", config_home=cfg_home)
     record_failure("sim", "budget_op", RuntimeError("bug"), diagnostics_root=diag_root, config_home=cfg_home)
 
     now = 1_760_000_000.0
-    # Transport whose response budget runs out during Phase 2 list -> MUST hard-stop and NEVER POST!
-    tight = _FakeTransport(
-        max_response_bytes=200,
-        bytes_per_call=150,
-        search_results=[([], False)],
-        list_results=[([], False)],
-    )
-    rec = run_report_drain(
-        diagnostics_root=diag_root,
-        config_home=cfg_home,
-        transport=tight,
-        enable_gitleaks=False,
-        now=now,
-    )
+    def large_recent_page(method: str, target: str) -> tuple[int, object]:
+        if method == "GET" and "since" in parse_qs(urlsplit(target).query):
+            return 200, [{"number": 42, "body": "x" * 1024}]
+        return _issue_response(method, target)
+
+    # Set a smaller transport budget to exercise the same real byte accounting.
+    with serve_issue_api(monkeypatch, large_recent_page, max_response_bytes=1024) as (transport, requests):
+        rec = run_report_drain(
+            diagnostics_root=diag_root,
+            config_home=cfg_home,
+            transport=transport,
+            enable_gitleaks=False,
+            now=now,
+        )
     assert rec.items[0].outcome == "reconciliation_window_exhausted"
-    assert len(tight.created_issues) == 0
+    assert rec.response_bytes_used == rec.response_bytes_budget + 1 == 1025
+    assert [method for method, _, _ in requests] == ["GET", "GET"]
 
     # Verify GhIssueTransport sends JSON via stdin (never argv), blanks GH_TOKEN, discards stderr
     if sys.platform != "win32":
-        fake_gh = tmp_path / "fake_gh.py"
+        gh_shim = tmp_path / "gh"
         probe_out = tmp_path / "gh_probe.json"
-        fake_gh.write_text(
+        gh_shim.write_text(
             f"#!{sys.executable}\n"
             "import json, os, sys\n"
             "raw_in = sys.stdin.read()\n"
@@ -1576,10 +1692,11 @@ def test_reporter_8mib_budget_exhausted_hard_stop_and_gh_transport_stdin(
             "sys.stdout.write(json.dumps({'number': 99, 'html_url': 'https://github.com/Ascend/MindIE-Agent/issues/99'}))\n",
             encoding="utf-8",
         )
-        fake_gh.chmod(0o755)
+        gh_shim.chmod(0o755)
         monkeypatch.setenv("GH_TOKEN", "ghp_" + "SHOULD_BE_BLANKED_1234567890123456")
 
-        gh = GhIssueTransport(cli_path=fake_gh)
+        gh = GhIssueTransport(cli_path=gh_shim)
+        assert gh.max_response_bytes == 8 * 1024 * 1024
         gh.begin_cycle(timeout_s=10.0)
         num, url = gh.create_issue(title="triage title", body="secret-free body text")
         assert num == 99

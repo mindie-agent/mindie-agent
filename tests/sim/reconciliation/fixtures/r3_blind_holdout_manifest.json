@@ -1,0 +1,595 @@
+{
+  "schema_version": "mindie-sim.r3-holdout/1",
+  "manifest_id": "pass2-r3-archived-silicon",
+  "non_release_fixture": true,
+  "source_report": {
+    "filename": "pass2_subgraph_reconcile.json",
+    "sha256": "338fe87ec28fd4437d37eed72a7d56fcad2436f9d1ee2f66f162a13e2100abf5",
+    "evaluation_commit": "9648d838bc8737f40e63d7943b60bc966dc84518"
+  },
+  "fit_capture_uris": [
+    "capture://a3-9362-ep/camp-202611-l0/2f0903daf6ee5848d902710cc9ce7078468b80340565eda37dc4b463ff624382",
+    "capture://a3-9382-ep/camp-202611-l0/b0bdcd4dcae6eeeb05aa86a1a2195f88b2472bdb785551b5b36fc0f669f859c7",
+    "capture://a5-9582-ep/live-a5-9582-cann930-20261123/59948ea79cb4dda2337067447cbcdb9dfe4da3ffe4c7c736925930db23a81ace"
+  ],
+  "splits": {
+    "R3-A": [
+      {
+        "case_id": "a3_9382_qwen3_32b_w8a8_cross_sku_anchor::dp1_tp2_aclgraph",
+        "source_capture": "a3_9382_qwen3_32b_w8a8_cross_sku_anchor/kernel_details_dp1_tp2_aclgraph.csv",
+        "report": {
+          "schema_version": "mindie-sim.reconciliation-report/2",
+          "capture_uri": "capture://pass2/r3-a/3e49a0e968584ed9d5086305eb28c546c0f27795cfd3e4cb074599d4bd97456f",
+          "capture_sha256": "3e49a0e968584ed9d5086305eb28c546c0f27795cfd3e4cb074599d4bd97456f",
+          "disjoint_from_fit_lineage": true,
+          "driver_version": null,
+          "sku_id": "Ascend910_9382",
+          "overall_step_ape_pct": 53.013904816513744,
+          "layer4_host_bubble": {
+            "pred_step_span_us": 2134.85,
+            "obs_wall_span_us": 1395.2,
+            "suspected_driver_wait_bias": null,
+            "pred_eager_over_aclgraph_speedup": null,
+            "obs_eager_over_aclgraph_speedup": null
+          },
+          "layer1_ops": [
+            {
+              "pred_aclnn_symbol": "aclnnIndex",
+              "l_star_floor_breach": true
+            },
+            {
+              "pred_aclnn_symbol": "aclnnMatmul",
+              "l_star_floor_breach": true
+            }
+          ],
+          "layer2_regions": [],
+          "layer3_comms": [],
+          "waterfall": null
+        },
+        "archived_step_ape_pct": 53.01387559140519
+      },
+      {
+        "case_id": "a3_9382_qwen3_32b_w8a8_cross_sku_anchor::dp1_tp2_eager",
+        "source_capture": "a3_9382_qwen3_32b_w8a8_cross_sku_anchor/kernel_details_dp1_tp2_eager.csv",
+        "report": {
+          "schema_version": "mindie-sim.reconciliation-report/2",
+          "capture_uri": "capture://pass2/r3-a/40c3acd384174146aa8e0071642a040e94afeb54dcab7176f3bcf82f4c6721e1",
+          "capture_sha256": "40c3acd384174146aa8e0071642a040e94afeb54dcab7176f3bcf82f4c6721e1",
+          "disjoint_from_fit_lineage": true,
+          "driver_version": null,
+          "sku_id": "Ascend910_9382",
+          "overall_step_ape_pct": 46.712455836413994,
+          "layer4_host_bubble": {
+            "pred_step_span_us": 2151.01,
+            "obs_wall_span_us": 1466.14,
+            "suspected_driver_wait_bias": null,
+            "pred_eager_over_aclgraph_speedup": null,
+            "obs_eager_over_aclgraph_speedup": null
+          },
+          "layer1_ops": [
+            {
+              "pred_aclnn_symbol": "aclnnDynamicBlockQuantV2",
+              "l_star_floor_breach": true
+            },
+            {
+              "pred_aclnn_symbol": "aclnnQuantMatmulV5",
+              "l_star_floor_breach": true
+            },
+            {
+              "pred_aclnn_symbol": "aclnnDynamicBlockQuantV2",
+              "l_star_floor_breach": true
+            },
+            {
+              "pred_aclnn_symbol": "aclnnQuantMatmulV5",
+              "l_star_floor_breach": true
+            }
+          ],
+          "layer2_regions": [],
+          "layer3_comms": [],
+          "waterfall": null
+        },
+        "archived_step_ape_pct": 46.71261622823207
+      },
+      {
+        "case_id": "a3_9382_qwen3_32b_w8a8_cross_sku_anchor::dp1_tp2_sp_aclgraph",
+        "source_capture": "a3_9382_qwen3_32b_w8a8_cross_sku_anchor/kernel_details_dp1_tp2_sp_aclgraph.csv",
+        "report": {
+          "schema_version": "mindie-sim.reconciliation-report/2",
+          "capture_uri": "capture://pass2/r3-a/828b6a816ec26255b487b730de12174f38f1bdd86ddc79611f2427ab752bf40a",
+          "capture_sha256": "828b6a816ec26255b487b730de12174f38f1bdd86ddc79611f2427ab752bf40a",
+          "disjoint_from_fit_lineage": true,
+          "driver_version": null,
+          "sku_id": "Ascend910_9382",
+          "overall_step_ape_pct": 12.847552595411777,
+          "layer4_host_bubble": {
+            "pred_step_span_us": 2134.85,
+            "obs_wall_span_us": 1891.8,
+            "suspected_driver_wait_bias": null,
+            "pred_eager_over_aclgraph_speedup": null,
+            "obs_eager_over_aclgraph_speedup": null
+          },
+          "layer1_ops": [
+            {
+              "pred_aclnn_symbol": "aclnnMatmul",
+              "l_star_floor_breach": true
+            }
+          ],
+          "layer2_regions": [],
+          "layer3_comms": [],
+          "waterfall": null
+        },
+        "archived_step_ape_pct": 12.84753104193283
+      },
+      {
+        "case_id": "a3_9382_qwen3_32b_w8a8_cross_sku_anchor::dp2_tp1_aclgraph",
+        "source_capture": "a3_9382_qwen3_32b_w8a8_cross_sku_anchor/kernel_details_dp2_tp1_aclgraph.csv",
+        "report": {
+          "schema_version": "mindie-sim.reconciliation-report/2",
+          "capture_uri": "capture://pass2/r3-a/9d8f08a751970912334ef23205153b298c6f261fa0a8a9b5a7c578272a46749a",
+          "capture_sha256": "9d8f08a751970912334ef23205153b298c6f261fa0a8a9b5a7c578272a46749a",
+          "disjoint_from_fit_lineage": true,
+          "driver_version": null,
+          "sku_id": "Ascend910_9382",
+          "overall_step_ape_pct": 653.9602581364038,
+          "layer4_host_bubble": {
+            "pred_step_span_us": 3247.91,
+            "obs_wall_span_us": 430.78,
+            "suspected_driver_wait_bias": null,
+            "pred_eager_over_aclgraph_speedup": null,
+            "obs_eager_over_aclgraph_speedup": null
+          },
+          "layer1_ops": [],
+          "layer2_regions": [],
+          "layer3_comms": [],
+          "waterfall": null
+        },
+        "archived_step_ape_pct": 653.960550213618
+      },
+      {
+        "case_id": "a3_dsv32_w8a8_mla_dsa_ep4_forced_lb_mtp_spec3::dp2_tp2_ep4_nospec",
+        "source_capture": "a3_dsv32_w8a8_mla_dsa_ep4_forced_lb_mtp_spec3/kernel_details_dp2_tp2_ep4_nospec.csv",
+        "report": {
+          "schema_version": "mindie-sim.reconciliation-report/2",
+          "capture_uri": "capture://pass2/r3-a/d05cfb02c362ac77c6732a9295fcc5c970a47f3852838afb55ae41618d9f9d20",
+          "capture_sha256": "d05cfb02c362ac77c6732a9295fcc5c970a47f3852838afb55ae41618d9f9d20",
+          "disjoint_from_fit_lineage": true,
+          "driver_version": null,
+          "sku_id": "Ascend910_9362",
+          "overall_step_ape_pct": 14.586433447430494,
+          "layer4_host_bubble": {
+            "pred_step_span_us": 2949.26,
+            "obs_wall_span_us": 2573.83,
+            "suspected_driver_wait_bias": null,
+            "pred_eager_over_aclgraph_speedup": null,
+            "obs_eager_over_aclgraph_speedup": null
+          },
+          "layer1_ops": [
+            {
+              "pred_aclnn_symbol": "aclnnIndex",
+              "l_star_floor_breach": true
+            },
+            {
+              "pred_aclnn_symbol": "torch_npu.npu_rotary_mul",
+              "l_star_floor_breach": true
+            },
+            {
+              "pred_aclnn_symbol": "torch_npu.npu_rotary_mul",
+              "l_star_floor_breach": true
+            },
+            {
+              "pred_aclnn_symbol": "aclnnCast",
+              "l_star_floor_breach": true
+            },
+            {
+              "pred_aclnn_symbol": "torch_npu.npu_rotary_mul",
+              "l_star_floor_breach": true
+            },
+            {
+              "pred_aclnn_symbol": "aclnnCast",
+              "l_star_floor_breach": true
+            },
+            {
+              "pred_aclnn_symbol": "torch_npu.npu_rotary_mul",
+              "l_star_floor_breach": true
+            },
+            {
+              "pred_aclnn_symbol": "aclnnCast",
+              "l_star_floor_breach": true
+            },
+            {
+              "pred_aclnn_symbol": "aclnnMatmul",
+              "l_star_floor_breach": true
+            }
+          ],
+          "layer2_regions": [],
+          "layer3_comms": [],
+          "waterfall": null
+        },
+        "archived_step_ape_pct": 14.586374715658021
+      },
+      {
+        "case_id": "a3_dsv32_w8a8_mla_dsa_ep4_forced_lb_mtp_spec3::dp2_tp2_ep4_spec3_acc2",
+        "source_capture": "a3_dsv32_w8a8_mla_dsa_ep4_forced_lb_mtp_spec3/kernel_details_dp2_tp2_ep4_spec3_acc2.csv",
+        "report": {
+          "schema_version": "mindie-sim.reconciliation-report/2",
+          "capture_uri": "capture://pass2/r3-a/0b9d585529144490be552d6a2d593aabb672a0a21a7e43ed2ba09bc2d32b8504",
+          "capture_sha256": "0b9d585529144490be552d6a2d593aabb672a0a21a7e43ed2ba09bc2d32b8504",
+          "disjoint_from_fit_lineage": true,
+          "driver_version": null,
+          "sku_id": "Ascend910_9362",
+          "overall_step_ape_pct": 5.438412092351486,
+          "layer4_host_bubble": {
+            "pred_step_span_us": 2949.26,
+            "obs_wall_span_us": 2797.14,
+            "suspected_driver_wait_bias": null,
+            "pred_eager_over_aclgraph_speedup": null,
+            "obs_eager_over_aclgraph_speedup": null
+          },
+          "layer1_ops": [
+            {
+              "pred_aclnn_symbol": "aclnnIndex",
+              "l_star_floor_breach": true
+            },
+            {
+              "pred_aclnn_symbol": "torch_npu.npu_rotary_mul",
+              "l_star_floor_breach": true
+            },
+            {
+              "pred_aclnn_symbol": "torch_npu.npu_rotary_mul",
+              "l_star_floor_breach": true
+            },
+            {
+              "pred_aclnn_symbol": "aclnnCast",
+              "l_star_floor_breach": true
+            },
+            {
+              "pred_aclnn_symbol": "torch_npu.npu_rotary_mul",
+              "l_star_floor_breach": true
+            },
+            {
+              "pred_aclnn_symbol": "aclnnCast",
+              "l_star_floor_breach": true
+            },
+            {
+              "pred_aclnn_symbol": "torch_npu.npu_rotary_mul",
+              "l_star_floor_breach": true
+            },
+            {
+              "pred_aclnn_symbol": "aclnnCast",
+              "l_star_floor_breach": true
+            },
+            {
+              "pred_aclnn_symbol": "aclnnMatmul",
+              "l_star_floor_breach": true
+            }
+          ],
+          "layer2_regions": [],
+          "layer3_comms": [],
+          "waterfall": null
+        },
+        "archived_step_ape_pct": 5.438590761104037
+      },
+      {
+        "case_id": "a3_dsv32_w8a8_mla_dsa_ep4_forced_lb_mtp_spec3::dp2_tp2_ep4_spec7_acc4",
+        "source_capture": "a3_dsv32_w8a8_mla_dsa_ep4_forced_lb_mtp_spec3/kernel_details_dp2_tp2_ep4_spec7_acc4.csv",
+        "report": {
+          "schema_version": "mindie-sim.reconciliation-report/2",
+          "capture_uri": "capture://pass2/r3-a/92ccbb661b75e71b7c59b10822b7db0c27ad41acf9353d1c41cfcac089bc98a1",
+          "capture_sha256": "92ccbb661b75e71b7c59b10822b7db0c27ad41acf9353d1c41cfcac089bc98a1",
+          "disjoint_from_fit_lineage": true,
+          "driver_version": null,
+          "sku_id": "Ascend910_9362",
+          "overall_step_ape_pct": 4.153315177474594,
+          "layer4_host_bubble": {
+            "pred_step_span_us": 2949.26,
+            "obs_wall_span_us": 3077.06,
+            "suspected_driver_wait_bias": null,
+            "pred_eager_over_aclgraph_speedup": null,
+            "obs_eager_over_aclgraph_speedup": null
+          },
+          "layer1_ops": [
+            {
+              "pred_aclnn_symbol": "torch_npu.npu_rotary_mul",
+              "l_star_floor_breach": true
+            },
+            {
+              "pred_aclnn_symbol": "aclnnCast",
+              "l_star_floor_breach": true
+            },
+            {
+              "pred_aclnn_symbol": "torch_npu.npu_rotary_mul",
+              "l_star_floor_breach": true
+            },
+            {
+              "pred_aclnn_symbol": "aclnnCast",
+              "l_star_floor_breach": true
+            },
+            {
+              "pred_aclnn_symbol": "aclnnCast",
+              "l_star_floor_breach": true
+            },
+            {
+              "pred_aclnn_symbol": "aclnnMatmul",
+              "l_star_floor_breach": true
+            }
+          ],
+          "layer2_regions": [],
+          "layer3_comms": [],
+          "waterfall": null
+        },
+        "archived_step_ape_pct": 4.15332097506306
+      },
+      {
+        "case_id": "a3_dsv32_w8a8_mla_dsa_ep4_forced_lb_mtp_spec3::dp4_tp1_ep4_nospec",
+        "source_capture": "a3_dsv32_w8a8_mla_dsa_ep4_forced_lb_mtp_spec3/kernel_details_dp4_tp1_ep4_nospec.csv",
+        "report": {
+          "schema_version": "mindie-sim.reconciliation-report/2",
+          "capture_uri": "capture://pass2/r3-a/e9b366dfe36264e9391aa4f67de4ca67d9c9617b875259ce0aea57883ac3033d",
+          "capture_sha256": "e9b366dfe36264e9391aa4f67de4ca67d9c9617b875259ce0aea57883ac3033d",
+          "disjoint_from_fit_lineage": true,
+          "driver_version": null,
+          "sku_id": "Ascend910_9362",
+          "overall_step_ape_pct": 36.71113287857291,
+          "layer4_host_bubble": {
+            "pred_step_span_us": 5415.21,
+            "obs_wall_span_us": 3961.06,
+            "suspected_driver_wait_bias": null,
+            "pred_eager_over_aclgraph_speedup": null,
+            "obs_eager_over_aclgraph_speedup": null
+          },
+          "layer1_ops": [
+            {
+              "pred_aclnn_symbol": "aclnnIndex",
+              "l_star_floor_breach": true
+            },
+            {
+              "pred_aclnn_symbol": "torch_npu.npu_rotary_mul",
+              "l_star_floor_breach": true
+            },
+            {
+              "pred_aclnn_symbol": "torch_npu.npu_rotary_mul",
+              "l_star_floor_breach": true
+            },
+            {
+              "pred_aclnn_symbol": "aclnnCast",
+              "l_star_floor_breach": true
+            },
+            {
+              "pred_aclnn_symbol": "torch_npu.npu_rotary_mul",
+              "l_star_floor_breach": true
+            },
+            {
+              "pred_aclnn_symbol": "aclnnCast",
+              "l_star_floor_breach": true
+            },
+            {
+              "pred_aclnn_symbol": "torch_npu.npu_rotary_mul",
+              "l_star_floor_breach": true
+            },
+            {
+              "pred_aclnn_symbol": "aclnnCast",
+              "l_star_floor_breach": true
+            },
+            {
+              "pred_aclnn_symbol": "aclnnMatmul",
+              "l_star_floor_breach": true
+            }
+          ],
+          "layer2_regions": [],
+          "layer3_comms": [],
+          "waterfall": null
+        },
+        "archived_step_ape_pct": 36.71125486440005
+      },
+      {
+        "case_id": "a3_dsv32_w8a8_mla_dsa_ep4_forced_lb_mtp_spec3::dp4_tp1_ep4_spec3_acc2",
+        "source_capture": "a3_dsv32_w8a8_mla_dsa_ep4_forced_lb_mtp_spec3/kernel_details_dp4_tp1_ep4_spec3_acc2.csv",
+        "report": {
+          "schema_version": "mindie-sim.reconciliation-report/2",
+          "capture_uri": "capture://pass2/r3-a/06eba903cf9381fa1c115cb8bae301f6309d79a77ec4935df58a1ba3268364e7",
+          "capture_sha256": "06eba903cf9381fa1c115cb8bae301f6309d79a77ec4935df58a1ba3268364e7",
+          "disjoint_from_fit_lineage": true,
+          "driver_version": null,
+          "sku_id": "Ascend910_9362",
+          "overall_step_ape_pct": 32.835128929706826,
+          "layer4_host_bubble": {
+            "pred_step_span_us": 5415.21,
+            "obs_wall_span_us": 4076.64,
+            "suspected_driver_wait_bias": null,
+            "pred_eager_over_aclgraph_speedup": null,
+            "obs_eager_over_aclgraph_speedup": null
+          },
+          "layer1_ops": [
+            {
+              "pred_aclnn_symbol": "aclnnIndex",
+              "l_star_floor_breach": true
+            },
+            {
+              "pred_aclnn_symbol": "torch_npu.npu_rotary_mul",
+              "l_star_floor_breach": true
+            },
+            {
+              "pred_aclnn_symbol": "torch_npu.npu_rotary_mul",
+              "l_star_floor_breach": true
+            },
+            {
+              "pred_aclnn_symbol": "aclnnCast",
+              "l_star_floor_breach": true
+            },
+            {
+              "pred_aclnn_symbol": "aclnnAdd",
+              "l_star_floor_breach": true
+            },
+            {
+              "pred_aclnn_symbol": "torch_npu.npu_rotary_mul",
+              "l_star_floor_breach": true
+            },
+            {
+              "pred_aclnn_symbol": "aclnnCast",
+              "l_star_floor_breach": true
+            },
+            {
+              "pred_aclnn_symbol": "torch_npu.npu_rotary_mul",
+              "l_star_floor_breach": true
+            },
+            {
+              "pred_aclnn_symbol": "aclnnCast",
+              "l_star_floor_breach": true
+            },
+            {
+              "pred_aclnn_symbol": "aclnnMatmul",
+              "l_star_floor_breach": true
+            }
+          ],
+          "layer2_regions": [],
+          "layer3_comms": [],
+          "waterfall": null
+        },
+        "archived_step_ape_pct": 32.83518133726407
+      },
+      {
+        "case_id": "a3_dsv32_w8a8_mla_dsa_ep4_forced_lb_mtp_spec3::dp4_tp1_ep4_spec7_acc4",
+        "source_capture": "a3_dsv32_w8a8_mla_dsa_ep4_forced_lb_mtp_spec3/kernel_details_dp4_tp1_ep4_spec7_acc4.csv",
+        "report": {
+          "schema_version": "mindie-sim.reconciliation-report/2",
+          "capture_uri": "capture://pass2/r3-a/339e0ad3cd6a025d06b338856fe672c09df483471ed911dcd0d2b09a87f5b575",
+          "capture_sha256": "339e0ad3cd6a025d06b338856fe672c09df483471ed911dcd0d2b09a87f5b575",
+          "disjoint_from_fit_lineage": true,
+          "driver_version": null,
+          "sku_id": "Ascend910_9362",
+          "overall_step_ape_pct": 122.79772068050441,
+          "layer4_host_bubble": {
+            "pred_step_span_us": 5415.21,
+            "obs_wall_span_us": 2430.55,
+            "suspected_driver_wait_bias": null,
+            "pred_eager_over_aclgraph_speedup": null,
+            "obs_eager_over_aclgraph_speedup": null
+          },
+          "layer1_ops": [
+            {
+              "pred_aclnn_symbol": "aclnnCast",
+              "l_star_floor_breach": true
+            },
+            {
+              "pred_aclnn_symbol": "torch_npu.npu_rotary_mul",
+              "l_star_floor_breach": true
+            },
+            {
+              "pred_aclnn_symbol": "aclnnCast",
+              "l_star_floor_breach": true
+            },
+            {
+              "pred_aclnn_symbol": "aclnnCast",
+              "l_star_floor_breach": true
+            },
+            {
+              "pred_aclnn_symbol": "aclnnMatmul",
+              "l_star_floor_breach": true
+            }
+          ],
+          "layer2_regions": [],
+          "layer3_comms": [],
+          "waterfall": null
+        },
+        "archived_step_ape_pct": 122.79795489904774
+      }
+    ],
+    "R3-B": [
+      {
+        "case_id": "a5_950dt_w9_e2e_aclgraph_modes_8die::a5_950dt_w9_dsv32_eager_forced",
+        "source_capture": "a5_950dt_w9_e2e_aclgraph_modes_8die/kernel_details_dsv32_eager_forced_rank0.csv",
+        "report": {
+          "schema_version": "mindie-sim.reconciliation-report/2",
+          "capture_uri": "capture://pass2/r3-b/81707642209323697ff5b22dbef61f350a8546ffd99430207d4fcc8840eaf222",
+          "capture_sha256": "81707642209323697ff5b22dbef61f350a8546ffd99430207d4fcc8840eaf222",
+          "disjoint_from_fit_lineage": true,
+          "driver_version": null,
+          "sku_id": "Ascend950DT_9582",
+          "overall_step_ape_pct": 78.9602242873702,
+          "layer4_host_bubble": {
+            "pred_step_span_us": 2098.28,
+            "obs_wall_span_us": 9972.92,
+            "suspected_driver_wait_bias": null,
+            "pred_eager_over_aclgraph_speedup": null,
+            "obs_eager_over_aclgraph_speedup": null
+          },
+          "layer1_ops": [
+            {
+              "pred_aclnn_symbol": "aclnnCast",
+              "l_star_floor_breach": true
+            },
+            {
+              "pred_aclnn_symbol": "aclnnCast",
+              "l_star_floor_breach": true
+            },
+            {
+              "pred_aclnn_symbol": "aclnnCast",
+              "l_star_floor_breach": true
+            },
+            {
+              "pred_aclnn_symbol": "aclnnCast",
+              "l_star_floor_breach": true
+            }
+          ],
+          "layer2_regions": [],
+          "layer3_comms": [],
+          "waterfall": null
+        },
+        "die_count": 8,
+        "archived_step_ape_pct": 78.96021745198011
+      },
+      {
+        "case_id": "a5_950dt_w9_e2e_aclgraph_modes_8die::a5_950dt_w9_dsv32_full_decode_only_forced",
+        "source_capture": "a5_950dt_w9_e2e_aclgraph_modes_8die/kernel_details_dsv32_full_decode_only_forced_rank0.csv",
+        "report": {
+          "schema_version": "mindie-sim.reconciliation-report/2",
+          "capture_uri": "capture://pass2/r3-b/7999e184b517cc4e6559e4bfcbe8b8a54560663aaa0b26411b08eed8e75b1557",
+          "capture_sha256": "7999e184b517cc4e6559e4bfcbe8b8a54560663aaa0b26411b08eed8e75b1557",
+          "disjoint_from_fit_lineage": true,
+          "driver_version": null,
+          "sku_id": "Ascend950DT_9582",
+          "overall_step_ape_pct": 75.04085948856053,
+          "layer4_host_bubble": {
+            "pred_step_span_us": 2098.28,
+            "obs_wall_span_us": 8406.86,
+            "suspected_driver_wait_bias": null,
+            "pred_eager_over_aclgraph_speedup": null,
+            "obs_eager_over_aclgraph_speedup": null
+          },
+          "layer1_ops": [],
+          "layer2_regions": [],
+          "layer3_comms": [],
+          "waterfall": null
+        },
+        "die_count": 8,
+        "archived_step_ape_pct": 75.04086732841955
+      },
+      {
+        "case_id": "a5_950dt_w9_e2e_aclgraph_modes_8die::a5_950dt_w9_dsv32_piecewise_forced",
+        "source_capture": "a5_950dt_w9_e2e_aclgraph_modes_8die/kernel_details_dsv32_piecewise_forced_rank0.csv",
+        "report": {
+          "schema_version": "mindie-sim.reconciliation-report/2",
+          "capture_uri": "capture://pass2/r3-b/eb65cec3fc347f6c96fe6f7584eaf878f1cdfe33fa5148eba24062ba58eaf44b",
+          "capture_sha256": "eb65cec3fc347f6c96fe6f7584eaf878f1cdfe33fa5148eba24062ba58eaf44b",
+          "disjoint_from_fit_lineage": true,
+          "driver_version": null,
+          "sku_id": "Ascend950DT_9582",
+          "overall_step_ape_pct": 77.87028509618283,
+          "layer4_host_bubble": {
+            "pred_step_span_us": 2092.92,
+            "obs_wall_span_us": 9457.51,
+            "suspected_driver_wait_bias": null,
+            "pred_eager_over_aclgraph_speedup": null,
+            "obs_eager_over_aclgraph_speedup": null
+          },
+          "layer1_ops": [],
+          "layer2_regions": [],
+          "layer3_comms": [],
+          "waterfall": null
+        },
+        "die_count": 8,
+        "archived_step_ape_pct": 77.87027311676258
+      }
+    ]
+  }
+}

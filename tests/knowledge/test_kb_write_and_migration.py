@@ -51,8 +51,7 @@ from mindie_agent.knowledge.distill import (
 )
 from mindie_agent.knowledge.git_host import (
     BareGitPushAdapter,
-    ForgeTimeoutError,
-    RemoteBranchStatus,
+    GitHubAdapter,
     build_git_host_adapter,
 )
 from mindie_agent.knowledge.maintenance import (
@@ -252,29 +251,36 @@ def _make_minimal_corpus(root: Path) -> Path:
     return root
 
 
-def _make_fake_gitleaks(tmp_path: Path, *, leak: bool = False) -> Path:
-    tmp_path.mkdir(parents=True)
-    script = tmp_path / "gitleaks"
+def _build_gitleaks_cli(tmp_path: Path, *, leak: bool = False) -> Path:
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    py_driver = tmp_path / "gitleaks_driver.py"
     if leak:
-        body = (
-            f"#!{sys.executable}\n"
+        driver_body = (
             "import json, sys\n"
             "if 'version' in sys.argv:\n"
             "    print('8.30.1')\n"
             "    sys.exit(0)\n"
-            "print(json.dumps([{'File': 'item_0000_unit-contrib-sample.md', 'RuleID': 'fake-leak', 'StartLine': 1, 'StartColumn': 1, 'Secret': 'abc'}]))\n"
+            "print(json.dumps([{'File': 'item_0000_unit-contrib-sample.md', 'RuleID': 'generic-api-key', 'StartLine': 1, 'StartColumn': 1, 'Secret': 'abc'}]))\n"
             "sys.exit(1)\n"
         )
     else:
-        body = (
-            f"#!{sys.executable}\n"
+        driver_body = (
             "import sys\n"
             "if 'version' in sys.argv:\n"
             "    print('8.30.1')\n"
             "    sys.exit(0)\n"
             "sys.exit(0)\n"
         )
-    script.write_text(body, encoding="utf-8")
+    py_driver.write_text(driver_body, encoding="utf-8")
+    if os.name == "nt":
+        cmd = tmp_path / "gitleaks.cmd"
+        cmd.write_text(
+            f'@echo off\r\n"{sys.executable}" "{py_driver}" %*\r\nexit /b %ERRORLEVEL%\r\n',
+            encoding="utf-8",
+        )
+        return cmd
+    script = tmp_path / "gitleaks"
+    script.write_text(f"#!{sys.executable}\n{driver_body}", encoding="utf-8")
     script.chmod(script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     return script
 
@@ -285,7 +291,7 @@ def _make_distill_proposal(
     node_path: str = "vllm-ascend/aclgraph",
     tier: str = "L2",
     category: str = "sop",
-    evidence_strength: str = "reproduced_empirical",
+    evidence_strength: str = "single_observation",
     body: str = "## Verified Procedure\n\nPin workspace buffers before aclgraph capture to avoid stale addresses.\n",
     source_locator: str = "ascend/vllm-ascend@abcdef1234567:vllm_ascend/worker.py",
     ablation_receipt: dict[str, Any] | None = None,
@@ -684,7 +690,7 @@ def test_distill_milestone_consent_redaction_value_gate_and_sticky_origin(tmp_pa
         unit_id="unit-l4-no-receipt", tier="L4", category="mutator", evidence_strength="reproduced_empirical"
     )
     ok_vg, reason_vg = value_gate(l4_prop, l4_mats)
-    assert not ok_vg and "ablation_receipt" in reason_vg
+    assert not ok_vg and "independent_verified_captures" in reason_vg
 
     store = KbStateStore(kb_root / "kb-state.sqlite3")
     scope = compute_scope_digest(prop2.node_path, prop2.conditions)
@@ -756,7 +762,7 @@ def test_sync_offline_bundle_preserves_local_and_rejects_poisoned(tmp_path: Path
 
 
 @pytest.mark.tier1
-@pytest.mark.skipif(os.name != "posix", reason="uses POSIX Gitleaks executables on PATH")
+@pytest.mark.tier1
 def test_publish_fail_closed_bare_git_unknown_reconcile_and_receipt_honesty(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -773,8 +779,8 @@ def test_publish_fail_closed_bare_git_unknown_reconcile_and_receipt_honesty(
     ).ok
 
     write_consent(tier=ConsentTier.CONTRIBUTE_KB, project_roots=[str(ws)], updated_by="tester", config_home=cfg_home)
-    bare_remote = tmp_path / "remote.git"
-    bare_remote.mkdir()
+    bare_remote = tmp_path / "org" / "remote.git"
+    bare_remote.mkdir(parents=True)
     _run_git(bare_remote, "init", "--bare", "-b", "main")
     seed_repo = tmp_path / "seed"
     seed_repo.mkdir()
@@ -819,8 +825,8 @@ def test_publish_fail_closed_bare_git_unknown_reconcile_and_receipt_honesty(
 
     # Discover the scanner on PATH and fail closed on reported findings.
     monkeypatch.delenv("MINDIE_GITLEAKS_BIN")
-    gl_leak = _make_fake_gitleaks(tmp_path / "gl_leak", leak=True)
-    gl_ok = _make_fake_gitleaks(tmp_path / "gl_ok")
+    gl_leak = _build_gitleaks_cli(tmp_path / "gl_leak", leak=True)
+    gl_ok = _build_gitleaks_cli(tmp_path / "gl_ok")
     original_path = os.environ["PATH"]
     monkeypatch.setenv("PATH", str(gl_leak.parent), prepend=os.pathsep)
     r_leak = run_publish(
@@ -852,31 +858,48 @@ def test_publish_fail_closed_bare_git_unknown_reconcile_and_receipt_honesty(
     remote_branches = _run_git(bare_remote, "branch", "--list")
     assert r_ok.branch_name in remote_branches
 
-    # Timeout during forge PR -> freezes to state='unknown', blocks next publish, then --reconcile resolves!
-    class _TimeoutAdapter:
-        forge = "git"
+    # Real HTTP 504 Gateway Timeout during forge PR -> freezes to state='unknown', blocks next publish, then --reconcile resolves!
+    class _GatewayTimeoutHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(504)
+            self.end_headers()
+            self.wfile.write(b'{"message":"gateway timeout"}')
 
-        def create_or_update_pr(self, **_kw: Any) -> tuple[Any, Any, Any]:
-            raise ForgeTimeoutError("simulated forge timeout")
+        def do_POST(self) -> None:
+            self.send_response(504)
+            self.end_headers()
+            self.wfile.write(b'{"message":"gateway timeout"}')
 
-        def query_pr_and_branch(self, **kw: Any) -> RemoteBranchStatus:
-            return BareGitPushAdapter().query_pr_and_branch(**kw)
+        def log_message(self, format: str, *args: object) -> None:
+            return
 
-    mats_c2, prop_c2 = _make_distill_proposal(unit_id="unit-contrib-timeout")
-    assert run_distill(
-        task_state="completed", workspace_root=ws, materials=mats_c2, proposal=prop_c2, kb_root=kb_root, config_home=cfg_home
-    ).ok
-    r_to = run_publish(
-        target_repo=str(bare_remote),
-        forge="git",
-        unit_ids=("unit-contrib-timeout",),
-        kb_root=kb_root,
-        config_home=cfg_home,
-        project_path=ws,
-        adapter=_TimeoutAdapter(),  # type: ignore[arg-type]
-        gitleaks_bin=gl_ok,
-    )
-    assert not r_to.ok and r_to.state == "unknown" and r_to.error_code == "forge_timeout_unknown"
+    monkeypatch.setenv("GITHUB_TOKEN", "test-token")
+    monkeypatch.delenv("MINDIE_OFFLINE", raising=False)
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    timeout_srv = HTTPServer(("127.0.0.1", 0), _GatewayTimeoutHandler)
+    timeout_port = timeout_srv.server_address[1]
+    timeout_thread = threading.Thread(target=timeout_srv.serve_forever, daemon=True)
+    timeout_thread.start()
+    try:
+        mats_c2, prop_c2 = _make_distill_proposal(unit_id="unit-contrib-timeout")
+        assert run_distill(
+            task_state="completed", workspace_root=ws, materials=mats_c2, proposal=prop_c2, kb_root=kb_root, config_home=cfg_home
+        ).ok
+        r_to = run_publish(
+            target_repo=bare_remote.as_posix(),
+            forge="github",
+            unit_ids=("unit-contrib-timeout",),
+            kb_root=kb_root,
+            config_home=cfg_home,
+            project_path=ws,
+            adapter=GitHubAdapter(api_base=f"http://127.0.0.1:{timeout_port}"),
+            gitleaks_bin=gl_ok,
+        )
+        assert not r_to.ok and r_to.state == "unknown" and r_to.error_code == "forge_timeout_unknown", r_to.message
+    finally:
+        timeout_srv.shutdown()
+        timeout_srv.server_close()
+        timeout_thread.join(timeout=2.0)
 
     # Next publish immediately blocked until reconciled
     r_blk = run_publish(
@@ -1079,13 +1102,13 @@ def test_maintenance_redact_lint_pubcheck_doctor_eval_and_cli(
     src_u = corpus / "nodes" / "vllm-ascend" / "aclgraph" / "unit-aclgraph-capture-sop.md"
     dst_dir = corpus / "nodes" / "vllm-ascend" / "aclgraph" / "subnode"
     dst_dir.mkdir()
-    _run_git(corpus, "mv", str(src_u.relative_to(corpus)), str((dst_dir / src_u.name).relative_to(corpus)))
+    moved_u = dst_dir / src_u.name
+    _run_git(corpus, "mv", src_u.relative_to(corpus).as_posix(), moved_u.relative_to(corpus).as_posix())
     pc_mv = run_publication_check(corpus, base_revision="HEAD")
     assert pc_mv.ok is True
 
     # Semantic edit without revision bump fails publication_check --base-revision, and lint --bump-revisions fixes it
-    moved_u = dst_dir / src_u.name
-    moved_u.write_text(moved_u.read_text(encoding="utf-8") + "\nExtra rule.\n", encoding="utf-8")
+    moved_u.write_text(moved_u.read_text(encoding="utf-8") + "\nExtra rule.\n", encoding="utf-8", newline="\n")
     pc_fail = run_publication_check(corpus, base_revision="HEAD")
     assert pc_fail.ok is False and any("Revision bump required" in e for e in pc_fail.errors)
 
@@ -1142,3 +1165,19 @@ def test_maintenance_redact_lint_pubcheck_doctor_eval_and_cli(
     assert kb_cli.main(["--json", "lint", "--root", str(corpus)]) == 0
     assert kb_cli.main(["--json", "publication-check", "--root", str(corpus)]) == 0
     _ = capsys.readouterr()
+
+    # BUG-14: missing --evidence path fails deterministically as USAGE_ERROR (rc=2, reportable=False)
+    missing_ev = tmp_path / "does_not_exist_evidence.log"
+    rc_missing = kb_cli.main([
+        "--json", "distill",
+        "--title", "ACLGraph memory overhead check",
+        "--observation", "Observed 180MB capture pool overhead on 910B.",
+        "--evidence", str(missing_ev),
+    ])
+    out_missing = json.loads(capsys.readouterr().out)
+    assert rc_missing == 2
+    assert out_missing["exit_code"] == 2
+    assert out_missing["submission"] == "not_sent"
+    assert out_missing["reportable"] is False
+    assert out_missing["error_code"] == "EVIDENCE_FILE_NOT_FOUND"
+    assert str(missing_ev.name) in out_missing["message"]

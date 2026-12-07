@@ -34,25 +34,50 @@
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import replace
-from typing import Any, Mapping
 
-from mindie_agent.sim.catalog.config import _int, _require
+from typing import TypedDict, NotRequired
+from mindie_agent.sim.schema.json_wire import JsonNull, JsonValue, is_wire_null, wire_integer
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.catalog.config import _int, _float, _required_int, config_sequence
 from mindie_agent.sim.catalog.draft_spec import parse_draft_max_position_embeddings
-from mindie_agent.sim.schema.model_types import AuxiliarySpec, DraftSpec, merge_source
-from mindie_agent.sim.schema.model import LayerPlan
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.datapath import SourceRef
+from mindie_agent.sim.schema.model import LayerPlan
+from mindie_agent.sim.schema.model_types import AuxiliarySpec, DraftSpec, merge_source
 
 
-def _deepseek_dims(c: Mapping[str, Any], *, v41: bool) -> dict[str, int]:
-    h = int(_require(c, "hidden_size"))
-    heads = int(_require(c, "num_attention_heads"))
-    head_dim = int(_require(c, "head_dim"))
+class DeepSeekDimensions(TypedDict):
+    h: int
+    heads: int
+    head_dim: int
+    rope: int
+    q_rank: int
+    kv_rank: int
+    qk_nope: int
+    v_dim: int
+    o_rank: int
+    o_groups: int
+    kv_cache_elements: int
+    variant: str
+
+
+class _RouterOperands(TypedDict):
+    router_dtype: str
+    router_precast_weight_copy: bool
+    router_output_dtype: NotRequired[str]
+
+
+def _deepseek_dims(c: Mapping[str, JsonValue], *, v41: bool) -> DeepSeekDimensions:
+    h = _required_int(c, "hidden_size")
+    heads = _required_int(c, "num_attention_heads")
+    head_dim = _required_int(c, "head_dim")
     rope = _int(c, "qk_rope_head_dim", 0)
     q_rank = _int(c, "q_lora_rank", 0)
     if q_rank <= 0:
         raise ModelingError("model_config_q_lora_rank_missing")
-    has_kv_rank = "kv_lora_rank" in c and c.get("kv_lora_rank") is not None
+    has_kv_rank = "kv_lora_rank" in c and not is_wire_null(c["kv_lora_rank"])
     kv_rank = _int(c, "kv_lora_rank", head_dim) if has_kv_rank else head_dim
     qk_nope = _int(c, "qk_nope_head_dim", head_dim - rope)
     if qk_nope + rope != head_dim:
@@ -79,7 +104,7 @@ def _deepseek_dims(c: Mapping[str, Any], *, v41: bool) -> dict[str, int]:
 _FP32_ROUTER_DECLARATIONS = frozenset({"float32", "fp32"})
 
 
-def _router_operands(c: Mapping[str, Any], *, v41: bool) -> dict[str, Any]:
+def _router_operands(c: Mapping[str, JsonValue], *, v41: bool) -> _RouterOperands:
     """Declared router operand precision for one DeepSeek family config."""
     if str(c.get("moe_router_dtype", "")).strip().lower() in _FP32_ROUTER_DECLARATIONS:
         return {"router_dtype": "", "router_output_dtype": "fp32",
@@ -103,19 +128,19 @@ _DEEPSEEK_V41_DEFAULT_COMPRESS_RATES: dict[str, int] = {
 }
 
 
-def _resolve_compress_ratios(c: Mapping[str, Any], *, v41: bool) -> list[int]:
+def _resolve_compress_ratios(c: Mapping[str, JsonValue], *, v41: bool) -> list[int]:
     """Resolve per-layer compression ratios from legacy ``compress_ratios`` or HF ``layer_types``."""
-    raw_ratios = c.get("compress_ratios")
+    raw_ratios = config_sequence(c.get("compress_ratios", JsonNull.NULL), "compress_ratios")
     if raw_ratios:
-        return [int(v) for v in raw_ratios]
-    layer_types = c.get("layer_types")
+        return [wire_integer(v, "compress_ratios") for v in raw_ratios]
+    layer_types = config_sequence(c.get("layer_types", JsonNull.NULL), "layer_types")
     if not layer_types:
         return []
     rates = dict(_DEEPSEEK_V41_DEFAULT_COMPRESS_RATES if v41 else _DEEPSEEK_V4_DEFAULT_COMPRESS_RATES)
     raw_rates = c.get("compress_rates")
-    if isinstance(raw_rates, Mapping):
+    if isinstance(raw_rates, dict):
         for name, ratio in raw_rates.items():
-            rates[str(name)] = int(ratio)
+            rates[str(name)] = wire_integer(ratio, "compress_rates")
     out: list[int] = []
     for raw_kind in layer_types:
         kind = str(raw_kind)
@@ -125,9 +150,9 @@ def _resolve_compress_ratios(c: Mapping[str, Any], *, v41: bool) -> list[int]:
     return out
 
 
-def _deepseek_plans(c: Mapping[str, Any], *, v41: bool) -> list[LayerPlan]:
+def _deepseek_plans(c: Mapping[str, JsonValue], *, v41: bool) -> list[LayerPlan]:
     d = _deepseek_dims(c, v41=v41)
-    layers = int(_require(c, "num_hidden_layers"))
+    layers = _required_int(c, "num_hidden_layers")
     ratios = _resolve_compress_ratios(c, v41=v41)
     if len(ratios) < layers:
         raise ModelingError(f"model_config_compress_ratios_short:{len(ratios)}<{layers}")
@@ -140,11 +165,11 @@ def _deepseek_plans(c: Mapping[str, Any], *, v41: bool) -> list[LayerPlan]:
     hc_mult = _int(c, "hc_mult")
     hc_iters = _int(c, "hc_sinkhorn_iters")
     hash_layers = _int(c, "num_hash_layers", 0)
-    raw_mlp_types = c.get("mlp_layer_types")
-    mlp_layer_types = tuple(str(v) for v in raw_mlp_types) if raw_mlp_types is not None else None
+    raw_mlp_types = c.get("mlp_layer_types", JsonNull.NULL)
+    mlp_layer_types = tuple(str(v) for v in config_sequence(raw_mlp_types, "mlp_layer_types")) if not is_wire_null(raw_mlp_types) else None
     routed_scale = _routed_scaling_factor(c)
-    kv_sources = tuple(int(v) for v in c.get("kv_source_layer_ids", ()) or ())
-    index_sources = tuple(int(v) for v in c.get("index_source_layer_ids", ()) or ())
+    kv_sources = tuple(wire_integer(v, "kv_source_layer_ids") for v in config_sequence(c.get("kv_source_layer_ids", JsonNull.NULL), "kv_source_layer_ids"))
+    index_sources = tuple(wire_integer(v, "index_source_layer_ids") for v in config_sequence(c.get("index_source_layer_ids", JsonNull.NULL), "index_source_layer_ids"))
     candidate = _int(c, "candidate_source_layer_id", -1)
     if v41:
         if not kv_sources or not index_sources:
@@ -251,34 +276,34 @@ DSPARK_INPUT_MODE = "projected_concat"
 DSPARK_SOURCE_KIND = "native_dspark_declared_separately"
 DSPARK_BLOCK_THRESHOLD = 1
 DSPARK_PP_CAPABILITY = (1, 2, 4, 8, 16)
-DSV41_DSPARK_SOURCE: dict[str, str] = {
-    "repository": "vllm-project/vllm-ascend",
-    "revision": "405617bae227fe5b097ff163efaa60bb7f22c698",
-    "relative_path": "vllm_ascend/models/deepseek_v41/dspark.py",
-    "source_sha256": "2439810997a297b404d814fcf934a367f3daa3a937f594aa808c9204b3165379",
-}
-DSV4_DSPARK_SOURCE: dict[str, str] = {
-    "repository": "vllm-project/vllm-ascend",
-    "revision": "405617bae227fe5b097ff163efaa60bb7f22c698",
-    "relative_path": "vllm_ascend/models/deepseek_v4/model.py",
-    "source_sha256": "4327e0360c38b63898f107cdb70569ff2aa2bd10099bf324183ca57a3da31f0d",
-}
+DSV41_DSPARK_SOURCE: dict[str, str] = SourceRef(
+    repository="vllm-project/vllm-ascend",
+    revision="405617bae227fe5b097ff163efaa60bb7f22c698",
+    relative_path="vllm_ascend/models/deepseek_v41/dspark.py",
+    source_sha256="2439810997a297b404d814fcf934a367f3daa3a937f594aa808c9204b3165379",
+).to_dict()
+DSV4_DSPARK_SOURCE: dict[str, str] = SourceRef(
+    repository="vllm-project/vllm-ascend",
+    revision="405617bae227fe5b097ff163efaa60bb7f22c698",
+    relative_path="vllm_ascend/models/deepseek_v4/model.py",
+    source_sha256="4327e0360c38b63898f107cdb70569ff2aa2bd10099bf324183ca57a3da31f0d",
+).to_dict()
 
 
-def _aux_deepseek(c: Mapping[str, Any], *, v41: bool, d: Mapping[str, Any]) -> AuxiliarySpec:
-    h = int(c["hidden_size"])
+def _aux_deepseek(c: Mapping[str, JsonValue], *, v41: bool, d: DeepSeekDimensions) -> AuxiliarySpec:
+    h = _required_int(c, "hidden_size")
     experts = _int(c, "n_routed_experts")
     top_k = _int(c, "num_experts_per_tok")
     moe_i = _int(c, "moe_intermediate_size")
     shared = _int(c, "n_shared_experts")
-    targets = tuple(int(v) for v in c.get("dspark_target_layer_ids", ()) or ())
+    targets = tuple(wire_integer(v, "dspark_target_layer_ids") for v in config_sequence(c.get("dspark_target_layer_ids", JsonNull.NULL), "dspark_target_layer_ids"))
     block = _int(c, "dspark_block_size", 1)
     markov = _int(c, "dspark_markov_rank", 0)
     nextn = _int(c, "num_nextn_predict_layers", 0)
     layers = nextn if nextn > 0 else len(targets)
     if layers <= 0:
         return AuxiliarySpec()
-    body_layers = int(_require(c, "num_hidden_layers"))
+    body_layers = _required_int(c, "num_hidden_layers")
     ratios = _resolve_compress_ratios(c, v41=v41)
     draft_ratios = (
         tuple(ratios[body_layers : body_layers + layers])
@@ -324,11 +349,11 @@ def _aux_deepseek(c: Mapping[str, Any], *, v41: bool, d: Mapping[str, Any]) -> A
         max_position_embeddings=parse_draft_max_position_embeddings(c),
         source=merge_source(
             dspark_source,
-            {
+            Slot.of({
                 "kind": "native_mtp_dspark_selected",
                 "independent_context": "false",
                 "context_projection_mode": "shared_compressed_kv",
-            },
+            }),
         ),
         notes=("native se-tools MTP uses dspark expert geometry; one selected mode",),
         independent_context=False,
@@ -342,41 +367,40 @@ def _aux_deepseek(c: Mapping[str, Any], *, v41: bool, d: Mapping[str, Any]) -> A
             draft, kind=DSPARK_KIND, input_mode=DSPARK_INPUT_MODE,
             source=merge_source(
                 dspark_source,
-                {
+                Slot.of({
                     "kind": DSPARK_SOURCE_KIND,
                     "independent_context": "false",
                     "context_projection_mode": "shared_compressed_kv",
-                },
+                }),
             ))
     return AuxiliarySpec(
-        mtp=draft, dspark=None,
+        mtp=Slot.of(draft), dspark=EMPTY_SLOT,
         notes=("mtp_and_dspark_names_do_not_prove_two_modes",),
     )
 
 
 def _standard_deepseek_plans(
-    c: Mapping[str, Any], *, packed_input_projection: bool = False,
+    c: Mapping[str, JsonValue], *, packed_input_projection: bool = False,
 ) -> list[LayerPlan]:
     """Body plans for the native DeepSeek V2/V2-Lite/V3/R1 checkpoints."""
-    layers = int(_require(c, "num_hidden_layers"))
-    h = int(_require(c, "hidden_size"))
-    heads = int(_require(c, "num_attention_heads"))
-    nope = int(_require(c, "qk_nope_head_dim"))
-    rope = int(_require(c, "qk_rope_head_dim"))
-    v_dim = int(_require(c, "v_head_dim"))
-    kv_rank = int(_require(c, "kv_lora_rank"))
-    q_raw = c.get("q_lora_rank")
-    q_rank = 0 if q_raw is None else int(q_raw)
+    layers = _required_int(c, "num_hidden_layers")
+    h = _required_int(c, "hidden_size")
+    heads = _required_int(c, "num_attention_heads")
+    nope = _required_int(c, "qk_nope_head_dim")
+    rope = _required_int(c, "qk_rope_head_dim")
+    v_dim = _required_int(c, "v_head_dim")
+    kv_rank = _required_int(c, "kv_lora_rank")
+    q_rank = _int(c, "q_lora_rank")
     if min(nope, rope, v_dim, kv_rank) <= 0 or q_rank < 0:
         raise ModelingError("model_config_deepseek_standard_mla_dims_invalid")
     qk_width = nope + rope
-    dense_i = int(_require(c, "intermediate_size"))
+    dense_i = _required_int(c, "intermediate_size")
     first_dense = int(_int(c, "first_k_dense_replace", 0))
     freq = int(_int(c, "moe_layer_freq", 1))
     if freq <= 0:
         raise ModelingError("model_config_moe_layer_freq_invalid")
-    experts_raw = c.get("n_routed_experts")
-    experts = _int(c, "n_routed_experts") if experts_raw is not None else 0
+    has_experts = not is_wire_null(c.get("n_routed_experts", JsonNull.NULL))
+    experts = _int(c, "n_routed_experts")
     top_k = _int(c, "num_experts_per_tok")
     moe_i = _int(c, "moe_intermediate_size")
     shared = _int(c, "n_shared_experts")
@@ -389,7 +413,7 @@ def _standard_deepseek_plans(
     has_indexer = bool(idx_topk > 0 and idx_heads > 0 and idx_dim > 0 and q_rank > 0)
     plans: list[LayerPlan] = []
     for index in range(layers):
-        moe = experts_raw is not None and index >= first_dense and index % freq == 0
+        moe = has_experts and index >= first_dense and index % freq == 0
         if moe and (experts <= 0 or top_k <= 0 or moe_i <= 0):
             raise ModelingError(f"model_config_deepseek_moe_dims_invalid:{index}")
         plans.append(LayerPlan(
@@ -426,22 +450,19 @@ def _standard_deepseek_plans(
     return plans
 
 
-def _routed_scaling_factor(c: Mapping[str, Any]) -> float:
+def _routed_scaling_factor(c: Mapping[str, JsonValue]) -> float:
     """Declared post-selection weight scale (1.0 keeps raw scores)."""
-    factor = c.get("routed_scaling_factor")
-    if factor is None:
-        return 1.0
-    return float(factor)
+    return _float(c, "routed_scaling_factor", 1.0)
 
 
-def _aux_standard_deepseek(c: Mapping[str, Any]) -> AuxiliarySpec | None:
+def _aux_standard_deepseek(c: Mapping[str, JsonValue]) -> Slot[AuxiliarySpec]:
     """Native next-token modules are separate; no reliable body aux yet."""
     if _int(c, "num_nextn_predict_layers") > 0:
-        return None
-    return AuxiliarySpec()
+        return EMPTY_SLOT
+    return Slot.of(AuxiliarySpec())
 
 
-def _standard_deepseek_gaps(c: Mapping[str, Any]) -> tuple[str, ...]:
+def _standard_deepseek_gaps(c: Mapping[str, JsonValue]) -> tuple[str, ...]:
     gaps: list[str] = []
     if bool(c.get("attention_bias", False)):
         gaps.append("attention_bias_not_in_layer_plan")

@@ -21,16 +21,29 @@
   ``ResolvedBase`` and ``Case`` records."""
 from __future__ import annotations
 
-import json
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import (
+    TYPE_CHECKING,
+    NotRequired,
+    Protocol,
+    SupportsFloat,
+    SupportsIndex,
+    SupportsInt,
+    TypeAlias,
+    TypedDict,
+    TypeGuard,
+    TypeVar,
+    runtime_checkable,
+)
 
-from mindie_agent.sim.backends.abi_registry import default_abi_registry
 from mindie_agent.sim.catalog.context_parallel import is_v41_replicated_cache_model
-from mindie_agent.sim.schema.common import ModelingError, capture_keys
+from mindie_agent.sim.catalog.hardware_family import normalize_hw_family as _normalize_family_name
+from mindie_agent.sim.ir.linear_sharding import MeshTopology, PerLinearShardingPolicy, WidthExpr
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, JsonValue, Slot
+from mindie_agent.sim.schema.common import ModelingError, _text
 from mindie_agent.sim.schema.datapath import SourceRef
 from mindie_agent.sim.schema.defaults import (
     DEFAULT_WATERFALL_CONTEXT as DEFAULT_WATERFALL_CONTEXT,
@@ -39,14 +52,87 @@ from mindie_agent.sim.schema.defaults import (
     DEFAULT_WATERFALL_SEQUENCES as DEFAULT_WATERFALL_SEQUENCES,
 )
 from mindie_agent.sim.schema.hardware import Hardware
-from mindie_agent.sim.schema.model import ModelSpec
-from mindie_agent.sim.schema.model_types import QuantSpec
+from mindie_agent.sim.schema.json_wire import parse_json, project_json
+from mindie_agent.sim.schema.model import ModelSpec as ModelSpec
+from mindie_agent.sim.schema.model_types import QuantSpec as QuantSpec
 from mindie_agent.sim.schema.parallel import (
     ParallelSpec,
     right_padded_sequence_parallel,
     validate_right_padded_sequence_parallel,
 )
-from mindie_agent.sim.schema.stack import ManifestBinding, RuntimeQuantPlan, WorkloadDomain
+from mindie_agent.sim.schema.stack import (
+    MANIFEST_BINDING_STATES,
+    ManifestBinding,
+    StackValue,
+    _eval_capability_predicate,
+)
+from mindie_agent.sim.schema.stack import RuntimeQuantPlan as RuntimeQuantPlan
+from mindie_agent.sim.schema.stack import WorkloadDomain as WorkloadDomain
+
+if TYPE_CHECKING:
+    from mindie_agent.sim.schema.stack import ManifestBindingState
+
+
+# These Python payloads also carry tuples, read-only mappings and native None.
+_WireValue: TypeAlias = "JsonNull | bool | int | float | str | bytes | Mapping[str, _WireValue] | Sequence[_WireValue] | None"
+_WireRecord: TypeAlias = dict[str, _WireValue]
+_OptionValue: TypeAlias = "_WireValue | PerLinearShardingPolicy | MeshTopology"
+_Item = TypeVar("_Item")
+
+
+def _is_wire_dict(value: _OptionValue) -> TypeGuard[_WireRecord]:
+    return isinstance(value, dict)
+
+
+def _wire_record(value: _WireValue, *, method: str = "get") -> Mapping[str, _WireValue]:
+    if isinstance(value, Mapping):
+        return value
+    raise AttributeError(f"'{type(value).__name__}' object has no attribute {method!r}")
+
+
+def _wire_items(value: Iterable[_Item] | JsonNull | int | float | None) -> Iterable[_Item]:
+    if isinstance(value, Iterable):
+        return value
+    raise TypeError(f"'{type(value).__name__}' object is not iterable")
+
+
+def _copy_wire_record(value: _WireValue) -> _WireRecord:
+    if isinstance(value, Mapping):
+        return dict(value)
+    pairs: _WireRecord = {}
+    for index, item in enumerate(_wire_items(value)):
+        try:
+            pair = tuple(_wire_items(item))
+        except TypeError:
+            raise TypeError(f"cannot convert dictionary update sequence element #{index} to a sequence") from None
+        if len(pair) != 2:
+            raise ValueError(f"dictionary update sequence element #{index} has length {len(pair)}; 2 is required")
+        key, entry = pair
+        if not isinstance(key, str):
+            raise TypeError(f"wire record key must be a string: {key!r}")
+        pairs[key] = entry
+    return pairs
+
+
+def _runtime_metadata(runtime: Mapping[str, _WireValue]) -> _WireRecord:
+    return _copy_wire_record(runtime.get("metadata") or ())
+
+
+def _normalization_facts(facts: Mapping[str, JsonValue]) -> Mapping[str, _WireValue]:
+    return _wire_record(facts.get("normalization") or {})
+
+
+def _wire_int(value: _OptionValue) -> int:
+    if isinstance(value, (str, bytes, bytearray, memoryview, SupportsInt, SupportsIndex)):
+        return int(value)
+    raise TypeError(f"int() argument must be a string, a bytes-like object or a real number, not '{type(value).__name__}'")
+
+
+def _wire_float(value: _WireValue) -> float:
+    if isinstance(value, (str, bytes, bytearray, memoryview, SupportsFloat, SupportsIndex)):
+        return float(value)
+    raise TypeError(f"float() argument must be a string or a real number, not '{type(value).__name__}'")
+
 
 MX_SCALE_GROUP_SIZE = 32
 MSA_MIN_BLOCK_SIZE = 64
@@ -75,27 +161,38 @@ PASS_PRIORITY_ORDER: tuple[str, ...] = (
 )
 
 
-def _append_passes(runtime_dict: dict[str, Any], *names: str) -> None:
-    current = list(runtime_dict.get("lowering_passes") or ())
+def _append_passes(runtime_dict: _WireRecord, *names: str) -> None:
+    current = list(_wire_items(runtime_dict.get("lowering_passes") or ()))
     for name in names:
         if name not in current:
             current.append(name)
-    order = {name: idx for idx, name in enumerate(PASS_PRIORITY_ORDER)}
-    current.sort(key=lambda item: order.get(item, len(PASS_PRIORITY_ORDER)))
+    order: Mapping[_WireValue, int] = {name: idx for idx, name in enumerate(PASS_PRIORITY_ORDER)}
+
+    def priority(item: _WireValue) -> int:
+        return order.get(item, len(PASS_PRIORITY_ORDER))
+
+    current.sort(key=priority)
     runtime_dict["lowering_passes"] = current
 
 
-def _set_lowering(runtime_dict: dict[str, Any], selector: str, binding: Any) -> None:
-    kernels = dict(runtime_dict.get("kernels") or {})
-    lowerings = dict(kernels.get("lowerings") or {})
+def _set_lowering(runtime_dict: _WireRecord, selector: str, binding: JsonValue) -> None:
+    kernels = _copy_wire_record(runtime_dict.get("kernels") or ())
+    lowerings = _copy_wire_record(kernels.get("lowerings") or ())
     lowerings.setdefault(selector, binding)
     kernels["lowerings"] = lowerings
     runtime_dict["kernels"] = kernels
 
 
-def _set_layout_strided(runtime_dict: dict[str, Any], consumer: str, *args: str) -> None:
-    layouts = dict(runtime_dict.get("tensor_layouts") or {})
-    entry = dict(layouts.get(consumer) or {})
+def _declare_recipe_intent(runtime: _WireRecord, selector: str, binding: JsonValue) -> None:
+    runtime_fields = _runtime_metadata(runtime)
+    intents = _copy_wire_record(runtime_fields.get("mechanism_lowering_intents") or ())
+    intents.setdefault(selector, binding)
+    _update_meta(runtime, mechanism_lowering_intents=intents)
+
+
+def _set_layout_strided(runtime_dict: _WireRecord, consumer: str, *args: str) -> None:
+    layouts = _copy_wire_record(runtime_dict.get("tensor_layouts") or ())
+    entry = _copy_wire_record(layouts.get(consumer) or ())
     for arg in args:
         entry.setdefault(arg, "strided")
     layouts[consumer] = entry
@@ -103,29 +200,29 @@ def _set_layout_strided(runtime_dict: dict[str, Any], consumer: str, *args: str)
 
 
 def _has_quant_activations(model: ModelSpec) -> bool:
-    return (model.quant is not None
-            and str(model.quant.activation_format) != str(model.activation_dtype))
+    return (model.quant.present
+            and str(model.quant.value.activation_format) != str(model.activation_dtype))
 
 
 def _has_quant_moe_activations(model: ModelSpec) -> bool:
     """True when model activations or routed-expert overrides are quantized."""
     if _has_quant_activations(model):
         return True
-    q = model.quant
-    if q is None:
+    if not model.quant.present:
         return False
-    for category, override in (getattr(q, "category_overrides", ()) or ()):
+    q = model.quant.value
+    for category, override in (q.category_overrides or ()):
         if "routed_expert" not in str(category):
             continue
-        if isinstance(override, dict):
+        if _is_wire_dict(override):
             act_fmt = str(override.get("activation_format") or "")
             if act_fmt and act_fmt != str(model.activation_dtype):
                 return True
     return False
 
 
-def _apply_mhc_fusion_overlap(rt: dict[str, Any], ctx: MechanismContext) -> None:
-    existing_raw = list(rt.get("lowering_passes") or ())
+def _apply_mhc_fusion_overlap(rt: _WireRecord, ctx: MechanismContext) -> None:
+    existing_raw = list(_wire_items(rt.get("lowering_passes") or ()))
     unbounded = (
         bool(ctx.options.get("unbounded_rows", False))
         or "mhc_boundary_ideal" in existing_raw
@@ -150,9 +247,9 @@ def _model_supports_shipping_megamoe_activation(ctx: MechanismContext) -> bool:
     if not moe_plans:
         return False
     return all(
-        str(getattr(p, "ffn_activation", "silu") or "silu").strip().lower()
+        str(p.ffn_activation or "silu").strip().lower()
         in SHIPPING_MEGAMOE_SUPPORTED_ACTIVATIONS
-        and float(getattr(p, "swiglu_limit", 0.0) or 0.0) <= 0.0
+        and float(p.swiglu_limit or 0.0) <= 0.0
         for p in moe_plans
     )
 
@@ -161,49 +258,47 @@ def _fused_mc2_disabled(ctx: MechanismContext) -> bool:
     return (ctx.options or {}).get("enable_fused_mc2") == 0
 
 
-def _fused_mc2_explicitly_disabled(rt: Mapping[str, Any], ctx: MechanismContext) -> bool:
-    additional = (dict(rt.get("metadata") or {}).get("additional_config") or {})
-    if isinstance(additional, Mapping) and additional.get("enable_fused_mc2") == 0:
-        return True
-    return _fused_mc2_disabled(ctx)
+def _fused_mc2_explicitly_disabled(rt: Mapping[str, _WireValue], ctx: MechanismContext) -> bool:
+    runtime_fields = _wire_record(rt.get("metadata") or {})
+    return runtime_fields.get("fused_dispatch_level") == 0 or _fused_mc2_disabled(ctx)
 
 
-def _apply_tp_mc2_overlap(rt: dict[str, Any], ctx: MechanismContext) -> None:
+def _apply_tp_mc2_overlap(rt: _WireRecord, ctx: MechanismContext) -> None:
     if _fused_mc2_explicitly_disabled(rt, ctx):
         return
     _update_meta(rt, tp_mc2_overlap=True)
     if ctx.arch == "a5" and (
-        int(ctx.parallel.get("tp", 1) or 1) > 1 or _has_any_local_tp(ctx.parallel)
+        int(ctx.parallel.get("tp", 1) or 1) > 1 or _has_any_local_tp(ctx)
     ):
         _append_passes(rt, "tp_mc2_overlap")
 
 
-def _apply_shared_expert_overlap(rt: dict[str, Any], ctx: MechanismContext) -> None:
+def _apply_shared_expert_overlap(rt: _WireRecord, ctx: MechanismContext) -> None:
     if "multistream_overlap_shared_expert" in ctx.caller_explicit:
         return
     if int(ctx.parallel.get("ep", 1)) > 1:
         rt["multistream_overlap_shared_expert"] = True
-        meta = dict(rt.get("metadata") or {})
-        meta["multistream_overlap_shared_expert"] = True
-        rt["metadata"] = meta
+        runtime_fields = _runtime_metadata(rt)
+        runtime_fields["multistream_overlap_shared_expert"] = True
+        rt["metadata"] = runtime_fields
 
 
 def _is_mxfp_moe(ctx: MechanismContext) -> bool:
-    q = ctx.model.quant
-    if q is None:
+    if not ctx.model.quant.present:
         return False
-    expert_fmt = str(getattr(q, "expert_weight_format", "") or "").lower()
-    weight_fmt = str(getattr(q, "weight_format", "") or "").lower()
+    q = ctx.model.quant.value
+    expert_fmt = str(q.expert_weight_format or "").lower()
+    weight_fmt = str(q.weight_format or "").lower()
     if expert_fmt in MXFP_EXPERT_WEIGHT_FORMATS or weight_fmt in MXFP_EXPERT_WEIGHT_FORMATS:
         return True
-    overrides = getattr(q, "category_overrides", ()) or ()
-    for _, fields in overrides:
+    overrides: Sequence[tuple[str, _WireValue]] = q.category_overrides
+    for _, fields in overrides or ():
         if isinstance(fields, str):
             fmt = fields.lower()
         elif isinstance(fields, Mapping):
-            fmt = str(fields.get("weight_format") or "").lower()
+            fmt = str(_wire_record(fields).get("weight_format") or "").lower()
         elif isinstance(fields, (tuple, list)):
-            fmt = str(dict(fields).get("weight_format") or "").lower()
+            fmt = str(_copy_wire_record(fields).get("weight_format") or "").lower()
         else:
             fmt = ""
         if fmt in MXFP_EXPERT_WEIGHT_FORMATS:
@@ -215,36 +310,28 @@ def _is_mxfp_moe(ctx: MechanismContext) -> bool:
     )
 
 
-def _update_meta(rt: dict[str, Any], **entries: Any) -> dict[str, Any]:
-    meta = dict(rt.get("metadata") or {})
-    meta.update(entries)
-    rt["metadata"] = meta
-    return meta
-
-
-def _update_additional(rt: dict[str, Any], **entries: Any) -> None:
-    meta = dict(rt.get("metadata") or {})
-    additional = dict(meta.get("additional_config") or {})
-    additional.update(entries)
-    meta["additional_config"] = additional
-    rt["metadata"] = meta
+def _update_meta(rt: _WireRecord, **entries: _WireValue) -> _WireRecord:
+    runtime_fields = _runtime_metadata(rt)
+    runtime_fields.update(entries)
+    rt["metadata"] = runtime_fields
+    return runtime_fields
 
 
 def _has_unit_offset_norm(model: ModelSpec) -> bool:
-    normalization = dict(model.catalog_facts).get("normalization") or {}
+    normalization = _normalization_facts(dict(model.catalog_facts))
     return bool(normalization.get("norm_weight_offset", 0.0))
 
 
-def _apply_torch_compile_support(rt: dict[str, Any], ctx: MechanismContext) -> None:
+def _apply_torch_compile_support(rt: _WireRecord, ctx: MechanismContext) -> None:
     if "enable_torch_compile" in ctx.caller_explicit:
         return
     rt["enable_torch_compile"] = True
-    meta = dict(rt.get("metadata") or {})
-    meta["enable_torch_compile"] = True
-    policy = dict(meta.get("execution_policy") or {})
+    runtime_fields = _runtime_metadata(rt)
+    runtime_fields["enable_torch_compile"] = True
+    policy = _copy_wire_record(runtime_fields.get("execution_policy") or ())
     policy["enable_torch_compile"] = True
-    meta["execution_policy"] = policy
-    rt["metadata"] = meta
+    runtime_fields["execution_policy"] = policy
+    rt["metadata"] = runtime_fields
     if _has_quant_activations(ctx.model):
         if _has_unit_offset_norm(ctx.model):
             _append_passes(rt, "activation_quantization")
@@ -252,17 +339,17 @@ def _apply_torch_compile_support(rt: dict[str, Any], ctx: MechanismContext) -> N
             _append_passes(rt, "activation_quantization", "norm_quant")
 
 
-def _apply_fp32_residual_norm(rt: dict[str, Any], ctx: MechanismContext) -> None:
+def _apply_fp32_residual_norm(rt: _WireRecord, ctx: MechanismContext) -> None:
     if _has_quant_activations(ctx.model):
         _append_passes(rt, "activation_quantization", "norm_quant")
     _append_passes(rt, "residual_norm")
 
 
-def _apply_gdn_chunk32(rt: dict[str, Any], ctx: MechanismContext) -> None:
+def _apply_gdn_chunk32(rt: _WireRecord, ctx: MechanismContext) -> None:
     tp = int(ctx.parallel.get("tp", 1))
     if not _gdn_composite_supported(ctx.model, tp):
         return
-    policy = dict(rt.get("attention_policy") or {})
+    policy = _copy_wire_record(rt.get("attention_policy") or ())
     policy["recurrent_chunk"] = GDN_CHUNK32_TOKENS
     rt["attention_policy"] = policy
     _set_lowering(rt, "gdn_prefill", "gdn_prefill_arch35")
@@ -270,7 +357,7 @@ def _apply_gdn_chunk32(rt: dict[str, Any], ctx: MechanismContext) -> None:
 
 def _ep_within_ub_domain(ctx: MechanismContext) -> bool:
     ep = int(ctx.parallel.get("ep", 1))
-    rpn = int((ctx.options or {}).get("ranks_per_node", 0) or 0)
+    rpn = _wire_int((ctx.options or {}).get("ranks_per_node", 0) or 0)
     return ep > 1 and (rpn <= 0 or ep <= rpn)
 
 
@@ -280,22 +367,19 @@ def _cann_megamoe_routed_only(model: ModelSpec) -> bool:
         and (
             p.expert_latent_size > 0
             or p.ffn_activation == "situ"
-            or bool(getattr(p, "shared_expert_gate", False))
-            or int(getattr(p, "num_shared_experts", 0) or 0) <= 0
+            or bool(p.shared_expert_gate)
+            or int(p.num_shared_experts or 0) <= 0
         )
         for p in model.layer_plans
     )
 
 
 def _has_dspark_mla_draft(model: ModelSpec) -> bool:
-    dspark = model.auxiliary.dspark if model.auxiliary is not None else None
-    return (
-        dspark is not None
-        and str(dspark.attention_kind or "").strip().lower() == "mla"
-    )
+    dspark = model.auxiliary.value.dspark if model.auxiliary.present else EMPTY_SLOT
+    return dspark.present and str(dspark.value.attention_kind or "").strip().lower() == "mla"
 
 
-def _apply_cann_megamoe(rt: dict[str, Any], ctx: MechanismContext) -> None:
+def _apply_cann_megamoe(rt: _WireRecord, ctx: MechanismContext) -> None:
     if "moe_comm_mode" in ctx.caller_explicit or "enable_fused_mc2" in ctx.caller_explicit:
         return
     if _fused_mc2_explicitly_disabled(rt, ctx):
@@ -308,15 +392,15 @@ def _apply_cann_megamoe(rt: dict[str, Any], ctx: MechanismContext) -> None:
         return
     routed_only = _cann_megamoe_routed_only(ctx.model)
     default_mode = FUSED_MC2_ROUTED_MODE if routed_only else FUSED_MC2_SHARED_MODE
-    raw_level = int(ctx.options.get("enable_fused_mc2", default_mode))
+    raw_level = _wire_int(ctx.options.get("enable_fused_mc2", default_mode))
     level = min(raw_level, FUSED_MC2_ROUTED_MODE) if routed_only else raw_level
     _update_meta(
         rt,
         moe_comm_mode="dynamic",
         moe_mega_moe_supported=1,
         arch_family=ctx.arch.upper(),
+        fused_dispatch_level=level,
     )
-    _update_additional(rt, enable_fused_mc2=level)
 
 
 
@@ -327,13 +411,12 @@ def _apply_cann_megamoe(rt: dict[str, Any], ctx: MechanismContext) -> None:
 
 
 
-def _apply_csa2_indexer_epilogue(rt: dict[str, Any], ctx: MechanismContext) -> None:
-    if default_abi_registry().is_shipping_available("aclnnCompressor", ctx.arch.upper()):
-        _set_lowering(rt, "compressor", "vllm_ascend_cann_compressor")
+def _apply_csa2_indexer_epilogue(rt: _WireRecord, _ctx: MechanismContext) -> None:
+    _declare_recipe_intent(rt, "compressor", "cann_indexer_compressor")
     _update_meta(rt, csa2_epilogue_engram_overlap=True)
 
 
-def _apply_latent_moe_dspark_c8(rt: dict[str, Any], ctx: MechanismContext) -> None:
+def _apply_latent_moe_dspark_c8(rt: _WireRecord, ctx: MechanismContext) -> None:
     _apply_shared_expert_overlap(rt, ctx)
     _update_meta(rt, latent_moe_dspark_c8_mla=True)
 
@@ -342,21 +425,37 @@ def _apply_latent_moe_dspark_c8(rt: dict[str, Any], ctx: MechanismContext) -> No
 
 
 
-def _has_any_local_tp(parallel: Any) -> bool:
-    return any(
-        int(parallel.get(axis, 1) or 1) > 1
-        for axis in (
-            "q_proj_tp", "o_proj_tp", "linear_proj_tp", "dcp_linear_tp",
-            "mlp_tp", "shared_expert_tp", "lm_head_tp",
+def _has_any_local_tp(ctx: MechanismContext) -> bool:
+    policy = ctx.options.get("sharding_policy")
+    mesh = ctx.options.get("mesh_topology")
+    if isinstance(policy, PerLinearShardingPolicy) and isinstance(mesh, MeshTopology):
+        return any(
+            (width.resolve(mesh) if isinstance(width, WidthExpr) else width) > 1
+            for rule in policy.rules for partition in rule.weight_partitions
+            for width in (partition.shard_width,)
         )
-    )
+    return bool(ParallelSpec.from_mapping(ctx.parallel).linear_sharding.placements)
 
 
-def _apply_pcp_decode_request_sharding(rt: dict[str, Any], ctx: MechanismContext) -> None:
-    parallel = dict(rt.get("parallel") or ctx.parallel)
+def _apply_pcp_decode_request_sharding(rt: _WireRecord, ctx: MechanismContext) -> None:
+    parallel = _copy_wire_record(rt.get("parallel") or ctx.parallel)
     parallel.setdefault("pcp_lane_policy", "shard_decode_requests")
     rt["parallel"] = parallel
     _update_meta(rt, pcp_decode_request_sharding=True)
+
+
+def _quantized_allreduce_opted_in(options: Mapping[str, _OptionValue]) -> bool:
+    if (
+        _is_wire_dict(config := options.get("quantized_all_reduce_config"))
+        and "enable" in config
+        and str(config["enable"]).strip().lower() in {"false", "0", "no", "off", ""}
+    ):
+        return False
+    return bool(
+        options.get("explicit_opt_in")
+        or options.get("quantized_allreduce")
+        or (_is_wire_dict(config := options.get("quantized_all_reduce_config")) and config.get("enable", False))
+    )
 
 
 def _parallel_cp_mechanisms() -> tuple[OptimizationMechanism, ...]:
@@ -386,7 +485,7 @@ def _parallel_cp_mechanisms() -> tuple[OptimizationMechanism, ...]:
             id="local_projection_tp", category="parallelism",
             phases=("prefill", "decode"),
             summary="Composable per-sublayer Local-TP across Q/O/linear/MLP/shared-expert/lm_head",
-            eligible=lambda ctx: _has_any_local_tp(ctx.parallel),
+            eligible=lambda ctx: _has_any_local_tp(ctx),
             apply=lambda rt, _ctx: _update_meta(rt, local_projection_tp_active=True),
         ),
         OptimizationMechanism(
@@ -442,18 +541,7 @@ def _parallel_cp_mechanisms() -> tuple[OptimizationMechanism, ...]:
                 ctx.arch == "a2"
                 and 1 < int(ctx.parallel.get("tp", 1) or 1) <= QUANTIZED_ALLREDUCE_MAX_WORLD
                 and str(ctx.model.activation_dtype).strip().lower() in {"bf16", "bfloat16"}
-                and not (
-                    isinstance(ctx.options.get("quantized_all_reduce_config"), dict)
-                    and "enable" in ctx.options["quantized_all_reduce_config"]
-                    and str(ctx.options["quantized_all_reduce_config"]["enable"]).strip().lower()
-                    in {"false", "0", "no", "off", ""}
-                )
-                and bool(
-                    ctx.options.get("explicit_opt_in")
-                    or ctx.options.get("quantized_allreduce")
-                    or (isinstance(ctx.options.get("quantized_all_reduce_config"), dict)
-                        and bool(ctx.options["quantized_all_reduce_config"].get("enable", False)))
-                )
+                and _quantized_allreduce_opted_in(ctx.options)
             ),
             apply=lambda rt, _ctx: _update_meta(rt, quantized_allreduce=True),
         ),
@@ -480,7 +568,7 @@ def _source_attention_and_moe_mechanisms() -> tuple[OptimizationMechanism, ...]:
             id="tp_mc2_overlap", category="parallelism", phases=("prefill", "decode"),
             summary="AllGatherMatmulV2 + MatmulReduceScatterV2 overlapping TP collectives with Cube GEMMs",
             eligible=lambda ctx: (
-                (int(ctx.parallel.get("tp", 1) or 1) > 1 or _has_any_local_tp(ctx.parallel))
+                (int(ctx.parallel.get("tp", 1) or 1) > 1 or _has_any_local_tp(ctx))
                 and not _fused_mc2_disabled(ctx)
             ),
             apply=_apply_tp_mc2_overlap,
@@ -508,7 +596,7 @@ def _source_attention_and_moe_mechanisms() -> tuple[OptimizationMechanism, ...]:
                     any(
                         p.mla_variant == "latent_mqa"
                         and p.cache_kind == "window_compressed"
-                        and int(p.compress_ratio or 0) > 0
+                        and p.compress_ratio and int(p.compress_ratio) > 0
                         for p in ctx.model.layer_plans
                     )
                     or is_v41_replicated_cache_model(ctx.model)
@@ -537,13 +625,13 @@ def source_mechanisms() -> tuple[OptimizationMechanism, ...]:
         OptimizationMechanism(
             id="torch_compile_support", category="compilation", phases=("prefill", "decode"),
             summary="Enable torch.compile / npugraph_ex FX fusion passes on models with do_not_compile=True",
-            eligible=lambda ctx: dict(ctx.model.catalog_facts).get("supports_torch_compile") is False,
+            eligible=lambda ctx: _model_disables_torch_compile(ctx.model),
             apply=_apply_torch_compile_support,
         ),
         OptimizationMechanism(
             id="fp32_residual_norm_fusion", category="norm_fusion", phases=("prefill", "decode"),
             summary="Fuse FP32 residual accumulate + (1+w) RMSNorm + BF16 cast into one AIV kernel",
-            eligible=lambda ctx: bool((dict(ctx.model.catalog_facts).get("normalization") or {}).get("fp32_residual")),
+            eligible=lambda ctx: bool((_normalization_facts(dict(ctx.model.catalog_facts))).get("fp32_residual")),
             apply=_apply_fp32_residual_norm,
         ),
         OptimizationMechanism(
@@ -601,7 +689,7 @@ class MechanismContext:
     arch: str
     parallel: Mapping[str, int]
     caller_explicit: frozenset[str]
-    options: Mapping[str, Any]
+    options: Mapping[str, _OptionValue]
 
 
 @dataclass(frozen=True)
@@ -613,45 +701,36 @@ class OptimizationMechanism:
     phases: tuple[str, ...]
     summary: str
     eligible: Callable[[MechanismContext], bool]
-    apply: Callable[[dict[str, Any], MechanismContext], None]
+    apply: Callable[[_WireRecord, MechanismContext], _WireRecord | None]
 
 
-def _torch_compile_active(rt: Mapping[str, Any], model: ModelSpec) -> bool:
+def _model_disables_torch_compile(model: ModelSpec) -> bool:
+    facts = dict(model.catalog_facts)
+    return facts.get("supports_torch_compile") is False
+
+
+def _torch_compile_active(rt: Mapping[str, _WireValue], model: ModelSpec) -> bool:
     if "enable_torch_compile" in rt:
         return bool(rt["enable_torch_compile"])
-    meta = dict(rt.get("metadata") or {})
-    if "enable_torch_compile" in meta:
-        return bool(meta["enable_torch_compile"])
-    facts = dict(model.catalog_facts)
-    return facts.get("supports_torch_compile") is not False
+    runtime_fields = _runtime_metadata(rt)
+    if "enable_torch_compile" in runtime_fields:
+        return bool(runtime_fields["enable_torch_compile"])
+    return not _model_disables_torch_compile(model)
 
 
-def _apply_aclgraph(rt: dict[str, Any], ctx: MechanismContext) -> None:
-    if "graph_capture_mode" in ctx.caller_explicit:
-        return
-
-    rt["graph_mode"] = "full"
-    rt["graph_capture_mode"] = "full"
-    meta = dict(rt.get("metadata") or {})
-    draft = int(meta.get("draft_proposal_tokens", 0) or 0)
-    rt["graph_capture_keys"] = capture_keys(int(rt["max_num_seqs"]), draft)
-    policy = dict(meta.get("execution_policy") or {})
-    policy["graph_capture_mode"] = "full"
-    compile_on = _torch_compile_active(rt, ctx.model)
-    policy.setdefault("enable_torch_compile", compile_on)
-    meta.setdefault("enable_torch_compile", compile_on)
-    meta["execution_policy"] = policy
-    rt["metadata"] = meta
+def _request_decode_capture(rt: _WireRecord, ctx: MechanismContext) -> None:
+    if "graph_capture_mode" not in ctx.caller_explicit:
+        _update_meta(rt, decode_capture_requested=True)
 
 
-def _apply_sp(rt: dict[str, Any], ctx: MechanismContext) -> None:
+def _apply_sp(rt: _WireRecord, ctx: MechanismContext) -> None:
     if "sp" in ctx.caller_explicit:
         return
     tp = int(ctx.parallel.get("tp", 1))
     ep = int(ctx.parallel.get("ep", 1))
     pp = int(ctx.parallel.get("pp", 1))
     pcp = int(ctx.parallel.get("pcp", 1))
-    has_moe_layers = any(getattr(p, "ffn", "") == "moe" for p in ctx.model.layer_plans)
+    has_moe_layers = any(p.ffn == "moe" for p in ctx.model.layer_plans)
     dense_sp_requested = bool(
         ctx.options.get("enable_flashcomm1")
         or ctx.options.get("explicit_opt_in")
@@ -663,20 +742,20 @@ def _apply_sp(rt: dict[str, Any], ctx: MechanismContext) -> None:
     )
     if pcp >= 1 and pp >= 1 and tp > 1 and ep_compatible:
         validate_right_padded_sequence_parallel(ctx.model)
-        kernels = dict(rt.get("kernels") or {})
+        kernels = _copy_wire_record(rt.get("kernels") or ())
         kernels.setdefault(
             "sequence_parallel",
             right_padded_sequence_parallel(enable_expert_parallel=has_moe_layers),
         )
         rt["kernels"] = kernels
-        meta = dict(rt.get("metadata") or {})
-        meta["sp"] = True
-        rt["metadata"] = meta
+        runtime_fields = _runtime_metadata(rt)
+        runtime_fields["sp"] = True
+        rt["metadata"] = runtime_fields
 
 
-def _apply_basic_norm_quant(rt: dict[str, Any], ctx: MechanismContext) -> None:
+def _apply_basic_norm_quant(rt: _WireRecord, ctx: MechanismContext) -> None:
     compile_on = _torch_compile_active(rt, ctx.model)
-    normalization = dict(ctx.model.catalog_facts).get("normalization") or {}
+    normalization = _normalization_facts(dict(ctx.model.catalog_facts))
     has_unit_offset = bool(normalization.get("norm_weight_offset", 0.0))
     if _has_quant_activations(ctx.model):
         _append_passes(rt, "activation_quantization")
@@ -687,20 +766,20 @@ def _apply_basic_norm_quant(rt: dict[str, Any], ctx: MechanismContext) -> None:
     # ``add_rmsnorm`` is the residual boundary and is independent of qk_norm.
     if ctx.model.activation_dtype == "bf16" and not has_unit_offset:
         _append_passes(rt, "residual_norm")
-        _set_lowering(rt, "add_rmsnorm", "vllm_ascend_native_norm")
-        q = ctx.model.quant
-        if q is not None and _has_quant_activations(ctx.model):
+        _declare_recipe_intent(rt, "add_rmsnorm", "native_residual_norm")
+        if ctx.model.quant.present and _has_quant_activations(ctx.model):
+            q = ctx.model.quant.value
             is_mx = (q.activation_format == "fp8_e4m3"
                      and q.activation_group_size == MX_SCALE_GROUP_SIZE
                      and q.activation_scale_format == "fp8_e8m0"
                      and q.activation_scale_pack == MX_SCALE_PACK_FACTOR)
             if q.activation_format == "int8" or is_mx:
-                _set_lowering(rt, "add_rmsnorm_quant", "vllm_ascend_native_norm")
+                _declare_recipe_intent(rt, "add_rmsnorm_quant", "native_residual_norm")
             if is_mx:
-                _set_lowering(rt, "rmsnorm_quant", "vllm_ascend_native_norm")
+                _declare_recipe_intent(rt, "rmsnorm_quant", "native_residual_norm")
 
 
-def _apply_unit_offset_norm(rt: dict[str, Any], ctx: MechanismContext) -> None:
+def _apply_unit_offset_norm(rt: _WireRecord, ctx: MechanismContext) -> None:
     if _has_quant_activations(ctx.model):
         _append_passes(rt, "activation_quantization", "norm_quant")
     _append_passes(rt, "residual_norm")
@@ -712,7 +791,7 @@ NORM_QUANT_CONSUMER_FAMILIES = (
 )
 
 
-def norm_quant_domain() -> dict[str, Any]:
+def norm_quant_domain() -> _WireRecord:
     """One declared norm+quant fusion domain with a materialized BF16 output."""
     return {
         "consumers": [{"family": fam} for fam in NORM_QUANT_CONSUMER_FAMILIES],
@@ -720,19 +799,19 @@ def norm_quant_domain() -> dict[str, Any]:
     }
 
 
-def ensure_norm_quant_domain(kernels: dict[str, Any]) -> dict[str, Any]:
+def ensure_norm_quant_domain(kernels: _WireRecord) -> _WireRecord:
     """Install the shared norm+quant domain when its pass is declared."""
-    domains = dict(kernels.get("fusion_domains") or {})
+    domains = _copy_wire_record(kernels.get("fusion_domains") or ())
     domains.setdefault("norm_quant", norm_quant_domain())
     kernels["fusion_domains"] = domains
     return kernels
 
 
-def _apply_norm_quant_materialize_all(rt: dict[str, Any], ctx: MechanismContext) -> None:
+def _apply_norm_quant_materialize_all(rt: _WireRecord, ctx: MechanismContext) -> None:
     if not _has_quant_activations(ctx.model):
         return
     _append_passes(rt, "activation_quantization", "norm_quant", "residual_norm")
-    kernels = ensure_norm_quant_domain(dict(rt.get("kernels") or {}))
+    kernels = ensure_norm_quant_domain(_copy_wire_record(rt.get("kernels") or ()))
     rt["kernels"] = kernels
 
 
@@ -759,9 +838,9 @@ def _mla_prolog_fusion_eligible(ctx: MechanismContext) -> bool:
     mla_layers = [p for p in ctx.model.layer_plans if p.attention == "mla" and p.q_lora_rank > 0]
     if not mla_layers or ctx.model.activation_dtype != "bf16":
         return False
-    quant = ctx.model.quant
-    if quant is None:
+    if not ctx.model.quant.present:
         return False
+    quant = ctx.model.quant.value
     w_ports = tuple(quant.format_for(port) for port in _MLA_PROLOG_PROJECTIONS)
     act_ports = tuple(compute_dtype_for(quant, port)[1] for port in _MLA_PROLOG_PROJECTIONS)
     if len(set(w_ports)) != 1 or len(set(act_ports)) != 1:
@@ -796,22 +875,22 @@ def _mla_prolog_fusion_eligible(ctx: MechanismContext) -> bool:
     return True
 
 
-def _apply_mla_prolog(rt: dict[str, Any], ctx: MechanismContext) -> None:
+def _apply_mla_prolog(rt: _WireRecord, ctx: MechanismContext) -> None:
     """Declare the selected lowering. The program validates its execution operands."""
-    options: dict[str, Any] = {}
+    options: JsonObject = {}
     quant = ctx.model.quant
-    if ctx.arch in {"a3", "a5"} and quant is not None and quant.kv_dtype == "int8":
+    if ctx.arch in {"a3", "a5"} and quant.present and quant.value.kv_dtype == "int8":
         options["cache_layout"] = _MLA_PROLOG_PACKED_LAYOUT
-    _set_lowering(rt, "mla_prolog", (
-        {"implementation": "vllm_ascend_mla_prolog_v3", "options": options}
-        if options else "vllm_ascend_mla_prolog_v3"))
+    _declare_recipe_intent(rt, "mla_prolog", (
+        {"implementation": "mla_prolog_v3", "options": options}
+        if options else "mla_prolog_v3"))
 
 
-def _apply_attn_res(rt: dict[str, Any], _ctx: MechanismContext) -> None:
-    _set_lowering(rt, "attention_residual", "vllm_ascend_attn_res_prefix")
+def _apply_attn_res(rt: _WireRecord, _ctx: MechanismContext) -> None:
+    _declare_recipe_intent(rt, "attention_residual", "attention_residual_prefix")
 
 
-def _apply_recurrent_decode(rt: dict[str, Any], ctx: MechanismContext) -> None:
+def _apply_recurrent_decode(rt: _WireRecord, ctx: MechanismContext) -> None:
     is_a5 = ctx.arch == "a5"
     cp = int(ctx.parallel.get("cp", ctx.parallel.get("dcp", 1)))
     pcp = int(ctx.parallel.get("pcp", 1))
@@ -821,9 +900,9 @@ def _apply_recurrent_decode(rt: dict[str, Any], ctx: MechanismContext) -> None:
             and pcp >= SERIAL_CONTEXT_DEGREE
             and (cp == SERIAL_CONTEXT_DEGREE
                  or execution(ctx.model).get("recurrent_context_sharded") is False)):
-        kda_options = {}
+        kda_options: JsonObject = {}
         if is_a5:
-            bounds = {plan.kda_gate_lower_bound for plan in kda_layers}
+            bounds = {(slot.value if (slot := plan.kda_gate_lower_bound).present else None) for plan in kda_layers}
             if len(bounds) == 1:
                 bound = next(iter(bounds))
                 if bound is None or -5.0 <= bound < 0.0:
@@ -836,24 +915,24 @@ def _apply_recurrent_decode(rt: dict[str, Any], ctx: MechanismContext) -> None:
                         "has_a_log": True,
                         "has_dt_bias": True,
                     }
-        _set_lowering(rt, "kda", {
+        _declare_recipe_intent(rt, "kda", {
             "cases": [{
                 "domain": {
                     "phases": ["decode"],
                     "max_query_tokens": {"min": 1, "max": MAX_RECURRENT_DECODE_QUERY},
                 },
                 "binding": {
-                    "implementation": ("vllm_ascend_recurrent_kda_arch35" if is_a5
-                                       else "vllm_ascend_recurrent_kda_arch22"),
+                    "implementation": ("recurrent_kda_arch35" if is_a5
+                                       else "recurrent_kda_arch22"),
                     "options": kda_options,
                 },
             }],
             "otherwise": "analytical",
         })
     if any(p.attention == "gdn" for p in ctx.model.layer_plans) and pcp >= 1:
-        opts = {"recurrent_implementation": "arch35_fp32"} if is_a5 else {}
-        binding = {"implementation": "vllm_ascend_gdn_decode", "options": opts}
-        _set_lowering(rt, "gdn_decode", {
+        opts: JsonObject = {"recurrent_implementation": "arch35_fp32"} if is_a5 else {}
+        binding: JsonObject = {"implementation": "recurrent_gdn_decode", "options": opts}
+        _declare_recipe_intent(rt, "gdn_decode", {
             "cases": [
                 {"domain": {"phases": ["decode"], "min_query_tokens": {"min": 1},
                             "max_query_tokens": {"max": 1}},
@@ -866,17 +945,6 @@ def _apply_recurrent_decode(rt: dict[str, Any], ctx: MechanismContext) -> None:
         })
 
 
-def _apply_gdn_zero_copy(rt: dict[str, Any], _ctx: MechanismContext) -> None:
-    _set_layout_strided(rt, "gdn_gating", "beta", "alpha")
-    _set_layout_strided(rt, "short_convolution", "input")
-
-
-def _apply_packed_proj_zero_copy(rt: dict[str, Any], _ctx: MechanismContext) -> None:
-    _set_layout_strided(rt, "gdn_gating", "beta", "alpha")
-    _set_layout_strided(rt, "short_convolution", "input")
-    _set_layout_strided(rt, "kda_recurrent", "beta")
-
-
 def _gdn_composite_supported(model: ModelSpec, tp: int) -> bool:
     """Both native chunk sizes require the stack wrapper's V128 geometry."""
     plans = tuple(plan for plan in model.layer_plans if plan.attention == "gdn")
@@ -884,6 +952,7 @@ def _gdn_composite_supported(model: ModelSpec, tp: int) -> bool:
         return False
     degree = max(1, tp)
     for plan in plans:
+        recurrent_dtype = _text(plan.recurrent_state_dtype, "gdn_recurrent_state_dtype_required").lower()
         keys = -(-(plan.linear_key_heads or plan.linear_heads) // degree)
         values = -(-(plan.linear_value_heads or plan.linear_heads) // degree)
         key_width = plan.linear_key_head_dim or plan.linear_head_dim
@@ -893,39 +962,39 @@ def _gdn_composite_supported(model: ModelSpec, tp: int) -> bool:
             or key_width != GDN_COMPOSITE_HEAD_WIDTH
             or plan.linear_head_dim != GDN_COMPOSITE_HEAD_WIDTH
             or plan.conv_state_dtype != "bf16"
-            or (plan.recurrent_state_dtype or "fp32") != "fp32"
+            or recurrent_dtype != "fp32"
         ):
             return False
     return True
 
 
-def _apply_gdn_chunk64(rt: dict[str, Any], ctx: MechanismContext) -> None:
+def _apply_gdn_chunk64(rt: _WireRecord, ctx: MechanismContext) -> None:
     tp = int(ctx.parallel.get("tp", 1))
-    policy = dict(rt.get("attention_policy") or {})
+    policy = _copy_wire_record(rt.get("attention_policy") or ())
     policy.setdefault("recurrent_chunk", GDN_DEFAULT_CHUNK_SIZE)
     rt["attention_policy"] = policy
     if _gdn_composite_supported(ctx.model, tp):
         _set_lowering(rt, "gdn_prefill", "gdn_prefill_arch35")
 
 
-def _apply_recover_ssm(rt: dict[str, Any], ctx: MechanismContext) -> None:
+def _apply_recover_ssm(rt: _WireRecord, ctx: MechanismContext) -> None:
     if "recover_ssm" in ctx.caller_explicit:
         return
-    meta = dict(rt.get("metadata") or {})
-    if int(meta.get("draft_proposal_tokens", 0) or 0) > 0:
+    runtime_fields = _runtime_metadata(rt)
+    if _wire_int(runtime_fields.get("draft_proposal_tokens", 0) or 0) > 0:
         rt["recover_ssm"] = True
 
 
-def _apply_dynamic_mc2(rt: dict[str, Any], ctx: MechanismContext) -> None:
+def _apply_dynamic_mc2(rt: _WireRecord, ctx: MechanismContext) -> None:
     if "moe_comm_mode" in ctx.caller_explicit:
         return
     if _fused_mc2_explicitly_disabled(rt, ctx):
         return
     if int(ctx.parallel.get("ep", 1)) > 1:
-        meta = dict(rt.get("metadata") or {})
-        meta["moe_comm_mode"] = "dynamic"
-        meta.setdefault("arch_family", ctx.arch.upper())
-        rt["metadata"] = meta
+        runtime_fields = _runtime_metadata(rt)
+        runtime_fields["moe_comm_mode"] = "dynamic"
+        runtime_fields.setdefault("arch_family", ctx.arch.upper())
+        rt["metadata"] = runtime_fields
 
 
 MECHANISM_CATALOG: dict[str, OptimizationMechanism] = {}
@@ -948,7 +1017,7 @@ for _item in (
         id="aclgraph_decode_capture", category="graph_capture", phases=("decode",),
         summary="Full device graph capture & replay eliminating host launch gaps in decode",
         eligible=lambda ctx: ctx.model.layers > 0,
-        apply=_apply_aclgraph,
+        apply=_request_decode_capture,
     ),
     OptimizationMechanism(
         id="sequence_parallel", category="parallelism", phases=("prefill", "decode"),
@@ -965,7 +1034,7 @@ for _item in (
     OptimizationMechanism(
         id="unit_offset_rmsnorm_fusion", category="norm_fusion", phases=("prefill", "decode"),
         summary="Load-time (1+w) gamma folding enabling AddRmsNorm+Quant on Gemma/Qwen norms",
-        eligible=lambda ctx: bool((dict(ctx.model.catalog_facts).get("normalization") or {}).get("norm_weight_offset")),
+        eligible=lambda ctx: bool((_normalization_facts(dict(ctx.model.catalog_facts))).get("norm_weight_offset")),
         apply=_apply_unit_offset_norm,
     ),
     OptimizationMechanism(
@@ -989,7 +1058,7 @@ for _item in (
     OptimizationMechanism(
         id="mhc_boundary_fusion_overlap", category="mhc_overlap", phases=("prefill", "decode"),
         summary="Fuse HcPost+HcPreMix+RMSNorm sublayer boundary and overlap HcPre/HC-injection on aux stream",
-        eligible=lambda ctx: any(p.hyper_connections or getattr(p, "hc_lowrank", 0) > 0 for p in ctx.model.layer_plans),
+        eligible=lambda ctx: any(p.hyper_connections or p.hc_lowrank > 0 for p in ctx.model.layer_plans),
         apply=_apply_mhc_fusion_overlap,
     ),
     OptimizationMechanism(
@@ -1105,15 +1174,15 @@ def _speedup(before_ms: float, after_ms: float) -> float:
     return before_ms / after_ms
 
 
-def _network(analysis: Mapping[str, Any]) -> dict[str, float]:
+def _network(analysis: Mapping[str, _WireValue]) -> dict[str, float]:
     """Nominal network efficiency of one level, never a fitted target."""
     return {
-        "mbu": round(float(analysis["network_mbu"]), RATIO_PRECISION_DIGITS),
-        "cube_mfu": round(float(analysis["network_cube_mfu"]), RATIO_PRECISION_DIGITS),
-        "vec_mfu": round(float(analysis["network_vec_mfu"]), RATIO_PRECISION_DIGITS),
-        "link_util": round(float(analysis["network_link_util"]), RATIO_PRECISION_DIGITS),
+        "mbu": round(_wire_float(analysis["network_mbu"]), RATIO_PRECISION_DIGITS),
+        "cube_mfu": round(_wire_float(analysis["network_cube_mfu"]), RATIO_PRECISION_DIGITS),
+        "vec_mfu": round(_wire_float(analysis["network_vec_mfu"]), RATIO_PRECISION_DIGITS),
+        "link_util": round(_wire_float(analysis["network_link_util"]), RATIO_PRECISION_DIGITS),
         "roofline_efficiency": round(
-            float(analysis["network_roofline_efficiency"]), RATIO_PRECISION_DIGITS),
+            _wire_float(analysis["network_roofline_efficiency"]), RATIO_PRECISION_DIGITS),
     }
 
 
@@ -1124,20 +1193,80 @@ def _ms_to_ns(duration_ms: float) -> int:
     return int(round(float(duration_ms) * NS_PER_MS))
 
 
+class _MeasureTrack(Protocol):
+    def __call__(
+        self, *, feature_track: str,
+        optimizations: tuple[str, ...] = ..., exclude_optimizations: tuple[str, ...] = ...,
+    ) -> int: ...
+
+
+class _SinglePrAblation(TypedDict):
+    mechanism_id: str
+    ref: _WireValue
+    notes: _WireValue
+    step_ns: int
+    step_ms: float
+    delta_vs_shipping_ns: int
+    delta_vs_shipping_ms: float
+    delta_vs_shipping_pct: float
+    speedup_vs_shipping: float
+
+
+class _LeaveOneOutAblation(TypedDict):
+    mechanism_id: str
+    ref: _WireValue
+    notes: _WireValue
+    without_pr_step_ns: int
+    without_pr_step_ms: float
+    delta_vs_without_pr_ns: int
+    delta_vs_without_pr_ms: float
+    delta_vs_without_pr_pct: float
+    speedup_vs_without_pr: float
+
+
+class _ProposedWaterfall(TypedDict):
+    step_ns: int
+    step_ms: float
+    operator_sum_ms: float
+    hbm_bytes: float
+    network: dict[str, float]
+    delta_vs_shipping_ns: int
+    delta_vs_shipping_ms: float
+    delta_vs_shipping_pct: float
+    speedup_vs_shipping: float
+    active_open_prs: list[_WireRecord]
+    single_pr_ablation: list[_SinglePrAblation]
+    leave_one_out_ablation: list[_LeaveOneOutAblation]
+
+
+class _WaterfallPayload(TypedDict):
+    eager: _WireRecord
+    shipping: _WireRecord
+    proposed: _ProposedWaterfall
+    target: _WireRecord
+    hardware_roofline: _WireRecord
+
+
+def _report_entries(
+    report: Mapping[str, _WireValue], field: str,
+) -> Iterable[Mapping[str, _WireValue]]:
+    return (_wire_record(entry) for entry in _wire_items(report.get(field, ())))
+
+
 def _compare_pr_ablations(
-    proposed_report: Mapping[str, Any],
+    proposed_report: Mapping[str, _WireValue],
     shipping_ns: int,
     proposed_ns: int,
     *,
-    measure: Callable[..., int],
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    measure: _MeasureTrack,
+) -> tuple[list[_SinglePrAblation], list[_LeaveOneOutAblation]]:
     shipping_ms = shipping_ns / NS_PER_MS
     proposed_ms = proposed_ns / NS_PER_MS
-    pr_ablations: list[dict[str, Any]] = []
-    loo_ablations: list[dict[str, Any]] = []
+    pr_ablations: list[_SinglePrAblation] = []
+    loo_ablations: list[_LeaveOneOutAblation] = []
     single_cache: dict[str, int] = {}
     loo_cache: dict[str, int] = {}
-    for pr_item in proposed_report.get("unmerged_pr_mechanisms", ()):
+    for pr_item in _report_entries(proposed_report, "unmerged_pr_mechanisms"):
         mid = str(pr_item["mechanism_id"])
         if mid not in single_cache:
             single_cache[mid] = measure(feature_track="shipping", optimizations=(mid,))
@@ -1176,14 +1305,14 @@ def _compare_pr_ablations(
 
 def _build_waterfall_payload(
     *,
-    analyses: Mapping[str, Mapping[str, Any]],
-    reports: Mapping[str, Mapping[str, Any]],
+    analyses: Mapping[str, Mapping[str, _WireValue]],
+    reports: Mapping[str, Mapping[str, _WireValue]],
     step_ns: Mapping[str, int],
     roof_ns: int,
     roof_1p0_ms: float,
-    pr_ablations: list[dict[str, Any]],
-    loo_ablations: list[dict[str, Any]],
-) -> dict[str, Any]:
+    pr_ablations: list[_SinglePrAblation],
+    loo_ablations: list[_LeaveOneOutAblation],
+) -> _WaterfallPayload:
     eager_ns, ship_ns = step_ns["eager"], step_ns["shipping"]
     prop_ns, targ_ns = step_ns["proposed"], step_ns["target"]
     eager_ms, ship_ms = eager_ns / NS_PER_MS, ship_ns / NS_PER_MS
@@ -1192,28 +1321,28 @@ def _build_waterfall_payload(
         "eager": {
             "step_ns": eager_ns,
             "step_ms": round(eager_ms, MS_PRECISION_DIGITS),
-            "operator_sum_ms": round(float(analyses["eager"]["operator_sum_ms"]), MS_PRECISION_DIGITS),
-            "hbm_bytes": float(analyses["eager"]["total_hbm_bytes"]),
+            "operator_sum_ms": round(_wire_float(analyses["eager"]["operator_sum_ms"]), MS_PRECISION_DIGITS),
+            "hbm_bytes": _wire_float(analyses["eager"]["total_hbm_bytes"]),
             "network": _network(analyses["eager"]),
-            "active_mechanisms": [m["id"] for m in reports["eager"].get("active_mechanisms", ())],
+            "active_mechanisms": [m["id"] for m in _report_entries(reports["eager"], "active_mechanisms")],
         },
         "shipping": {
             "step_ns": ship_ns,
             "step_ms": round(ship_ms, MS_PRECISION_DIGITS),
-            "operator_sum_ms": round(float(analyses["shipping"]["operator_sum_ms"]), MS_PRECISION_DIGITS),
-            "hbm_bytes": float(analyses["shipping"]["total_hbm_bytes"]),
+            "operator_sum_ms": round(_wire_float(analyses["shipping"]["operator_sum_ms"]), MS_PRECISION_DIGITS),
+            "hbm_bytes": _wire_float(analyses["shipping"]["total_hbm_bytes"]),
             "network": _network(analyses["shipping"]),
             "delta_vs_eager_ns": ship_ns - eager_ns,
             "delta_vs_eager_ms": round((ship_ns - eager_ns) / NS_PER_MS, MS_PRECISION_DIGITS),
             "delta_vs_eager_pct": round(_pct_delta(eager_ms, ship_ms), PCT_PRECISION_DIGITS),
             "speedup_vs_eager": round(_speedup(eager_ms, ship_ms), RATIO_PRECISION_DIGITS),
-            "active_mechanisms": [m["id"] for m in reports["shipping"].get("active_mechanisms", ())],
+            "active_mechanisms": [m["id"] for m in _report_entries(reports["shipping"], "active_mechanisms")],
         },
         "proposed": {
             "step_ns": prop_ns,
             "step_ms": round(prop_ms, MS_PRECISION_DIGITS),
-            "operator_sum_ms": round(float(analyses["proposed"]["operator_sum_ms"]), MS_PRECISION_DIGITS),
-            "hbm_bytes": float(analyses["proposed"]["total_hbm_bytes"]),
+            "operator_sum_ms": round(_wire_float(analyses["proposed"]["operator_sum_ms"]), MS_PRECISION_DIGITS),
+            "hbm_bytes": _wire_float(analyses["proposed"]["total_hbm_bytes"]),
             "network": _network(analyses["proposed"]),
             "delta_vs_shipping_ns": prop_ns - ship_ns,
             "delta_vs_shipping_ms": round((prop_ns - ship_ns) / NS_PER_MS, MS_PRECISION_DIGITS),
@@ -1221,7 +1350,7 @@ def _build_waterfall_payload(
             "speedup_vs_shipping": round(_speedup(ship_ms, prop_ms), RATIO_PRECISION_DIGITS),
             "active_open_prs": [
                 {"mechanism_id": m["mechanism_id"], "ref": m.get("ref"), "notes": m.get("notes", "")}
-                for m in reports["proposed"].get("unmerged_pr_mechanisms", ())
+                for m in _report_entries(reports["proposed"], "unmerged_pr_mechanisms")
             ],
             "single_pr_ablation": pr_ablations,
             "leave_one_out_ablation": loo_ablations,
@@ -1229,8 +1358,8 @@ def _build_waterfall_payload(
         "target": {
             "step_ns": targ_ns,
             "step_ms": round(targ_ms, MS_PRECISION_DIGITS),
-            "operator_sum_ms": round(float(analyses["target"]["operator_sum_ms"]), MS_PRECISION_DIGITS),
-            "hbm_bytes": float(analyses["target"]["total_hbm_bytes"]),
+            "operator_sum_ms": round(_wire_float(analyses["target"]["operator_sum_ms"]), MS_PRECISION_DIGITS),
+            "hbm_bytes": _wire_float(analyses["target"]["total_hbm_bytes"]),
             "network": _network(analyses["target"]),
             "delta_vs_proposed_ns": targ_ns - prop_ns,
             "delta_vs_proposed_ms": round((targ_ns - prop_ns) / NS_PER_MS, MS_PRECISION_DIGITS),
@@ -1239,8 +1368,8 @@ def _build_waterfall_payload(
             "delta_vs_shipping_ms": round((targ_ns - ship_ns) / NS_PER_MS, MS_PRECISION_DIGITS),
             "delta_vs_shipping_pct": round(_pct_delta(ship_ms, targ_ms), PCT_PRECISION_DIGITS),
             "speedup_vs_shipping": round(_speedup(ship_ms, targ_ms), RATIO_PRECISION_DIGITS),
-            "unimplemented_architectural_gaps": list(reports["target"].get("unimplemented_gaps", ())),
-            "active_mechanisms": [m["id"] for m in reports["target"].get("active_mechanisms", ())],
+            "unimplemented_architectural_gaps": list(_wire_items(reports["target"].get("unimplemented_gaps", ()))),
+            "active_mechanisms": [m["id"] for m in _report_entries(reports["target"], "active_mechanisms")],
         },
         "hardware_roofline": {
             "physical_ideal_1p0x_ns": roof_ns,
@@ -1250,10 +1379,6 @@ def _build_waterfall_payload(
         },
     }
 
-
-_A5_FAMILY_TOKENS = ("a5", "950", "9582", "9581", "9579", "958b", "9599", "3510", "arch35")
-_A3_FAMILY_TOKENS = ("a3", "910c", "910_93", "9392", "9391", "9382", "9362")
-_A2_FAMILY_TOKENS = ("a2", "910b", "310p", "300i")
 
 _DIFFUSION_ARCH_TOKENS = ("dit", "unet", "diffusion", "hunyuan_video", "wan2", "flux", "sdxl", "sd3")
 
@@ -1279,43 +1404,43 @@ def normalize_hw_family(hw: Hardware | str) -> str:
         raw = " ".join(str(p or "") for p in probes).lower()
     else:
         raw = str(hw or "").strip().lower()
-    if any(tok in raw for tok in _A5_FAMILY_TOKENS):
-        return "a5"
-    if any(tok in raw for tok in _A3_FAMILY_TOKENS):
-        return "a3"
-    if any(tok in raw for tok in _A2_FAMILY_TOKENS):
-        return "a2"
-    return "other"
+    return _normalize_family_name(raw)
+
+
+def _is_workload_domain(value: str) -> TypeGuard[WorkloadDomain]:
+    return value in {"llm", "vlm", "diffusion", "custom"}
+
 
 def infer_model_workload_domain(model: ModelSpec) -> WorkloadDomain:
     """Classify ``ModelSpec`` structurally into ``llm`` / ``vlm`` / ``diffusion``."""
-    meta = dict(model.metadata)
+    runtime_fields = {key: value for key, value in model.metadata}
     facts = dict(model.catalog_facts)
-    explicit_domain = str(meta.get("domain") or facts.get("workload_domain") or "").strip().lower()
-    if explicit_domain in {"llm", "vlm", "diffusion", "custom"}:
-        return explicit_domain  # type: ignore[return-value]
+    explicit_domain = str(runtime_fields.get("domain") or facts.get("workload_domain") or "").strip().lower()
+    if _is_workload_domain(explicit_domain):
+        return explicit_domain
     for plan in model.layer_plans:
         arch = str(plan.architecture or "").lower()
         if any(tok in arch for tok in _DIFFUSION_ARCH_TOKENS):
             return "diffusion"
-    if model.vision is not None or bool(facts.get("vision_present")):
+    if model.vision.present or bool(facts.get("vision_present")):
         return "vlm"
     return "llm"
 
-def _quant_capabilities(model: ModelSpec, quant_plan: RuntimeQuantPlan | None) -> dict[str, Any]:
+def _quant_capabilities(model: ModelSpec, quant_plan: RuntimeQuantPlan | None) -> dict[str, bool]:
     """Extract weight/activation/KV quantization capability flags structurally."""
     qspec = model.quant
-    act_dtype = str(model.activation_dtype or "bf16").strip().lower()
+    act_dtype = _text(model.activation_dtype, "model_activation_dtype_required").lower()
     w_fmts: set[str] = set()
     e_fmts: set[str] = set()
     has_quant_act = False
     has_mxfp_scale = False
-    if qspec is not None:
-        wf = str(qspec.weight_format or "").strip().lower()
-        ef = str(qspec.expert_weight_format or "").strip().lower()
-        af = str(qspec.activation_format or "").strip().lower()
-        sf = str(qspec.scale_format or "").strip().lower()
-        asf = str(qspec.activation_scale_format or "").strip().lower()
+    if qspec.present:
+        quant = qspec.value
+        wf = str(quant.weight_format or "").strip().lower()
+        ef = str(quant.expert_weight_format or "").strip().lower()
+        af = str(quant.activation_format or "").strip().lower()
+        sf = str(quant.scale_format or "").strip().lower()
+        asf = str(quant.activation_scale_format or "").strip().lower()
         if wf:
             w_fmts.add(wf)
         if ef:
@@ -1326,7 +1451,7 @@ def _quant_capabilities(model: ModelSpec, quant_plan: RuntimeQuantPlan | None) -
         if af and af != act_dtype:
             has_quant_act = True
         overrides = ((key, str(value or "").strip().lower())
-                     for _, pairs in qspec.category_overrides for key, value in pairs)
+                     for _, pairs in quant.category_overrides for key, value in pairs)
         for key, value in overrides:
             if key == "activation_format" and value and value != act_dtype:
                 has_quant_act = True
@@ -1336,12 +1461,13 @@ def _quant_capabilities(model: ModelSpec, quant_plan: RuntimeQuantPlan | None) -
                 w_fmts.add(value)
             if key == "expert_weight_format" and value:
                 e_fmts.add(value)
-    has_fp8_kv = str((qspec.kv_dtype if qspec else "") or "").strip().lower() in _FP8_KV_MODES
+    has_fp8_kv = str((qspec.value.kv_dtype if qspec.present else "") or "").strip().lower() in _FP8_KV_MODES
     has_mxfp_weights = bool(w_fmts & _MXFP_FORMATS) or has_mxfp_scale
     if quant_plan is not None:
         plan_mxfp = False
         for (_sc, _lid, role_name), abi in quant_plan.port_abis or ():
-            lm = str(abi.linear_method or "").lower()
+            linear_method: str = abi.linear_method
+            lm = str(linear_method or "").lower()
             wd = str(abi.weight_dtype or "").lower()
             wsd = str(abi.weight_scale_dtype or "").lower()
             id_ = str(abi.input_dtype or "").lower()
@@ -1442,14 +1568,14 @@ def extract_model_capabilities(
     moe_acts = [str(p.ffn_activation or "silu").lower() for p in plans if p.ffn == "moe"]
     all_acts = [str(p.ffn_activation or "silu").lower() for p in plans]
     ffn_act = moe_acts[0] if moe_acts else (all_acts[0] if all_acts else "silu")
-    dspark = model.auxiliary.dspark if model.auxiliary is not None else None
-    if dspark is None and model.auxiliary is not None:
-        draft = model.auxiliary.mtp
-        if draft is not None and draft.kind == "dspark":
+    dspark = model.auxiliary.value.dspark if model.auxiliary.present else EMPTY_SLOT
+    if not dspark.present and model.auxiliary.present:
+        draft = model.auxiliary.value.mtp
+        if draft.present and draft.value.kind == "dspark":
             dspark = draft
     has_mla_idx = any(p.indexer for p in mla_plans)
-    normalization = facts.get("normalization") or {}
-    norm_offset = float(normalization.get("norm_weight_offset", 0.0) or 0.0)
+    normalization = _normalization_facts(facts)
+    norm_offset = _wire_float(normalization.get("norm_weight_offset", 0.0) or 0.0)
     base.update({
         "workload_domain": infer_model_workload_domain(model),
         "has_quant_activation": q_caps["has_quant_activation"],
@@ -1492,8 +1618,8 @@ def extract_model_capabilities(
         "has_region_gbsa_indexer": any(p.indexer and int(p.index_kpool) > _QSA_GROUP_KPOOL_RATIO for p in gqa_plans),
         "has_sfa_packed_fp8_kv": bool(has_mla_idx and q_caps["has_fp8_kv"]),
         "supports_torch_compile": bool(facts.get("supports_torch_compile", True)),
-        "has_dspark_draft": dspark is not None,
-        "has_dspark_mla_draft": dspark is not None and str(dspark.attention_kind).lower() == "mla",
+        "has_dspark_draft": dspark.present,
+        "has_dspark_mla_draft": dspark.present and str(dspark.value.attention_kind).lower() == "mla",
     })
     return base
 
@@ -1502,9 +1628,7 @@ def extract_model_capabilities(
 
 STACK_MANIFEST_SCHEMA = "mindie-sim.stack-manifest/2"
 SUPPORTED_STACK_MANIFEST_SCHEMAS = ("mindie-sim.stack-manifest/1", STACK_MANIFEST_SCHEMA)
-VLLM_ASCEND_MANIFEST_PATH = (
-    Path(__file__).resolve().parent / "_data" / "stacks" / "vllm_ascend.json"
-)
+_STACK_MANIFEST_DIR = Path(__file__).resolve().parent / "_data" / "stacks"
 MAX_MANIFEST_BYTES = 50 * 1024 * 1024
 
 TRACK_ALIASES: dict[str, str] = {
@@ -1559,24 +1683,35 @@ def excluded_lowering_bindings(
     return selectors, passes
 
 
-@dataclass(frozen=True)
+@runtime_checkable
+class _BindingEncoder(Protocol):
+    def to_dict(self) -> _WireValue: ...
+
+
+def _binding_payload(binding: ManifestBinding | _WireValue) -> _WireValue:
+    if isinstance(binding, _BindingEncoder):
+        return binding.to_dict()
+    return _copy_wire_record(binding)
+
+
+@dataclass(frozen=True, slots=True)
 class RuntimeStackProfile:
     """Declarative metadata for one serving runtime stack (zero built-in model-name gates)."""
 
     name: str
     repository: str
     description: str = ""
-    bindings: tuple[Any, ...] = ()
+    bindings: tuple[ManifestBinding, ...] = ()
     supported_models: tuple[str, ...] = ()
     unmerged_pr_models: tuple[str, ...] = ()
 
-    def to_dict(self) -> dict[str, Any]:
-        payload: dict[str, Any] = {
+    def to_dict(self) -> _WireRecord:
+        payload: _WireRecord = {
             "schema": STACK_MANIFEST_SCHEMA,
             "name": self.name,
             "repository": self.repository,
             "description": self.description,
-            "bindings": [b.to_dict() if hasattr(b, "to_dict") else dict(b) for b in self.bindings],
+            "bindings": [_binding_payload(b) for b in self.bindings],
         }
         if self.supported_models:
             payload["supported_models"] = list(self.supported_models)
@@ -1588,7 +1723,23 @@ class RuntimeStackProfile:
 StackMechanismBinding = ManifestBinding
 
 
-RUNTIME_STACKS: dict[str, RuntimeStackProfile] = {}
+_profile_lookup: Callable[[str], Slot[RuntimeStackProfile]] | None = None
+_profile_registration: Callable[[RuntimeStackProfile], RuntimeStackProfile] | None = None
+_profile_names: Callable[[], tuple[str, ...]] | None = None
+_pending_profiles: dict[str, RuntimeStackProfile] = {}
+
+
+def bind_runtime_profile_registry(
+    lookup: Callable[[str], Slot[RuntimeStackProfile]],
+    register: Callable[[RuntimeStackProfile], RuntimeStackProfile],
+    names: Callable[[], tuple[str, ...]],
+) -> None:
+    """Attach the outer registry to the legacy profile accessors."""
+    global _profile_lookup, _profile_registration, _profile_names
+    _profile_lookup, _profile_registration, _profile_names = lookup, register, names
+    for pending in tuple(_pending_profiles.values()):
+        register(pending)
+    _pending_profiles.clear()
 
 
 def normalize_feature_track(track: str) -> str:
@@ -1601,57 +1752,138 @@ def normalize_feature_track(track: str) -> str:
 def register_runtime_stack(profile: RuntimeStackProfile) -> RuntimeStackProfile:
     if not isinstance(profile, RuntimeStackProfile) or not profile.name.strip():
         raise ModelingError("invalid_runtime_stack_profile")
-    RUNTIME_STACKS[profile.name.strip().lower()] = profile
-    return profile
+    if _profile_registration is None:
+        key = profile.name.strip().lower().replace("-", "_")
+        _pending_profiles[key] = profile
+        return profile
+    return _profile_registration(profile)
 
 
-def load_runtime_stack_manifest(source: str | Path | Mapping[str, Any]) -> RuntimeStackProfile:
-    """Load a ``RuntimeStackProfile`` strictly into canonical ``ManifestBinding`` records."""
-    if isinstance(source, (str, Path)):
-        path = Path(source).expanduser()
+# Historical spellings of passes on the pinned stack.
+_LEGACY_STACK_PASS_IDS = {
+    "norm_quant_fusion": "norm_quant",
+    "mla_prolog_v3_fusion": "mla_prolog_v3",
+    "qkv_norm_rope_triton": "qkv_norm_rope",
+    "unit_offset_rmsnorm_prefold": "unit_offset_rmsnorm",
+    "fp32_residual_norm_fusion": "fp32_residual_norm",
+    "mm_reduce_scatter_fusion": "tp_mc2_overlap",
+    "quantized_allreduce_a2": "quantized_allreduce",
+}
+
+
+def canonical_stack_pass_id(pass_id: str) -> str:
+    return _LEGACY_STACK_PASS_IDS.get(pass_id, pass_id)
+
+
+_REGISTERED_STACK_BINDING_PASSES = frozenset({
+    "aclgraph_decode_capture", "sequence_parallel_sharding", "attn_res_prefix_fusion",
+    "recurrent_decode_native", "kda_recoverssm_verify", "gdn_chunk64_prefill", "gdn_chunk32_prefill",
+    "megamoe_shared_mxfp_a5", "megamoe_routed_situ_packed", "megamoe_shared_w4a8_a3",
+    "low_rank_hc_aux_overlap", "unlock_torch_compile_fx", "csa2_indexer_qw_prologue",
+    "mqsmla_dsl_544_320", "dspark_mla_c8_quant_mla", "universal_dcp_query_gather",
+    "local_projection_tp", "pcp_decode_request_sharding", "kda_pcp_head_sharding",
+    "csa2_pcp_ring_gather", "sfa_dcp_sharded_indexer", "pcp_o_proj_weight_sharding",
+})
+
+
+def read_stack_manifest(path: Path) -> JsonObject:
+    """Read a bounded local JSON manifest without mutating the packaged asset."""
+    try:
         if not path.is_file():
             raise ModelingError(f"stack_manifest_not_found:{path}")
         if path.stat().st_size > MAX_MANIFEST_BYTES:
             raise ModelingError(f"stack_manifest_exceeds_50_mib:{path}")
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = parse_json(path.read_text(encoding="utf-8"))
+    except TimeoutError:
+        raise
+    except ModelingError:
+        raise
+    except (OSError, ValueError) as exc:
+        raise ModelingError(f"stack_manifest_load_failed:{path.name}:{exc}") from exc
+    if not isinstance(raw, dict):
+        raise ModelingError(f"stack_manifest_invalid_mapping:{path}")
+    return raw
+
+
+def _manifest_predicates(raw: _WireValue, mechanism_id: str) -> tuple[str, ...]:
+    error = f"stack_manifest_capability_predicates_invalid:{mechanism_id}"
+    if isinstance(raw, (str, bytes)) or not isinstance(raw, Sequence):
+        raise ModelingError(error)
+    predicates: list[str] = []
+    for predicate in raw:
+        if not isinstance(predicate, str) or not predicate.strip():
+            raise ModelingError(error)
+        predicates.append(predicate.strip())
+    return tuple(predicates)
+
+
+def _is_manifest_binding_state(state: str) -> TypeGuard[ManifestBindingState]:
+    return state in MANIFEST_BINDING_STATES
+
+
+def _project_manifest_options(
+    options: Sequence[tuple[str, _WireValue]],
+) -> tuple[tuple[str, JsonValue], ...]:
+    try:
+        return tuple((key, project_json(value)) for key, value in options)
+    except ValueError as exc:
+        raise ModelingError("manifest_binding_options_invalid") from exc
+
+
+def load_runtime_stack_manifest(source: str | Path | Mapping[str, _WireValue]) -> RuntimeStackProfile:
+    """Load a ``RuntimeStackProfile`` strictly into canonical ``ManifestBinding`` records."""
+    from typing import get_args
+
+    from mindie_agent.sim.ir.feature_plan import CanonicalPassId
+
+    canonical_passes: tuple[str, ...] = get_args(CanonicalPassId)
+    registered_passes = _REGISTERED_STACK_BINDING_PASSES | frozenset(canonical_passes)
+    raw: Mapping[str, _WireValue]
+    if isinstance(source, (str, Path)):
+        raw = read_stack_manifest(Path(source).expanduser())
     elif isinstance(source, Mapping):
-        raw = dict(source)
+        raw = source
     else:
         raise ModelingError("stack_manifest_requires_path_or_mapping")
-    if not isinstance(raw, Mapping):
-        raise ModelingError("stack_manifest_invalid_mapping")
     schema = raw.get("schema", STACK_MANIFEST_SCHEMA)
     if schema not in SUPPORTED_STACK_MANIFEST_SCHEMAS:
         raise ModelingError(f"stack_manifest_schema_unsupported:{schema}")
     bindings: list[ManifestBinding] = []
-    for item in (raw.get("bindings") or ()):
+    predicate_capabilities = _base_capabilities("a5", None, 0, False)
+    for item in _wire_items(raw.get("bindings") or ()):
         if not isinstance(item, Mapping):
             raise ModelingError("stack_manifest_binding_invalid")
         mid = str(item.get("mechanism_id") or "").strip()
         if mid not in MECHANISM_CATALOG:
             raise ModelingError(f"unknown_optimization_mechanism:{mid}")
-        raw_models = tuple(str(m) for m in (item.get("models") or ()) if str(m).strip())
+        raw_models = tuple(str(m) for m in _wire_items(item.get("models") or ()) if str(m).strip())
         if raw_models:
             raise ModelingError(f"stack_manifest_models_forbidden_ag014:{mid}")
         raw_preds = item.get("capability_predicates") or ()
-        if isinstance(raw_preds, (str, bytes)) or not isinstance(raw_preds, Sequence):
-            raise ModelingError(f"stack_manifest_capability_predicates_invalid:{mid}")
-        cap_preds = tuple(str(p).strip() for p in raw_preds if str(p).strip())
+        cap_preds = _manifest_predicates(raw_preds, mid)
+        for predicate in cap_preds:
+            _eval_capability_predicate(predicate, predicate_capabilities)
         raw_opts = item.get("options") or {}
         if not isinstance(raw_opts, Mapping):
             raise ModelingError(f"stack_manifest_options_invalid:{mid}")
         options = dict(raw_opts)
-        canonical_pass = str(item.get("lowering_pass_id") or "").strip()
-        lowering_pass_id = canonical_pass
-        if schema == STACK_MANIFEST_SCHEMA:
-            lowering_pass_id = str(item.get("legacy_lowering_pass_id") or canonical_pass).strip()
-            if binding_id := str(item.get("binding_id") or "").strip():
-                options["binding_id"] = binding_id
-            if canonical_pass:
-                options["canonical_pass_id"] = canonical_pass
-        if not lowering_pass_id:
+        pass_ids = {
+            canonical_stack_pass_id(str(raw_id).strip())
+            for raw_id in (item.get("lowering_pass_id"), item.get("legacy_lowering_pass_id"),
+                           options.pop("canonical_pass_id", None))
+            if raw_id and str(raw_id).strip()
+        }
+        if not pass_ids:
             raise ModelingError(f"stack_manifest_missing_lowering_pass_id:{mid}")
-        prov_raw = item.get("provenance") if isinstance(item.get("provenance"), Mapping) else {}
+        if len(pass_ids) != 1:
+            raise ModelingError(f"stack_manifest_conflicting_lowering_pass_ids:{mid}:{sorted(pass_ids)}")
+        lowering_pass_id = pass_ids.pop()
+        if lowering_pass_id not in registered_passes:
+            raise ModelingError(f"stack_manifest_unregistered_lowering_pass:{mid}:{lowering_pass_id}")
+        if schema == STACK_MANIFEST_SCHEMA and (binding_id := str(item.get("binding_id") or "").strip()):
+            options["binding_id"] = binding_id
+        provenance = item.get("provenance")
+        prov_raw = provenance if isinstance(provenance, Mapping) else {}
         source_sha = str(prov_raw.get("source_sha256") or item.get("source_sha256") or "").strip()
         if not source_sha:
             raise ModelingError(f"stack_manifest_missing_source_sha256:{mid}")
@@ -1662,31 +1894,41 @@ def load_runtime_stack_manifest(source: str | Path | Mapping[str, Any]) -> Runti
             source_sha256=source_sha,
         )
         raw_phase_scope = item.get("phase_scope") or item.get("phases") or ()
+        phase_scope: tuple[str, ...]
         if isinstance(raw_phase_scope, str):
             phase_scope = (raw_phase_scope.strip().lower(),) if raw_phase_scope.strip() else ()
         else:
-            phase_scope = tuple(str(p).strip().lower() for p in raw_phase_scope if str(p).strip())
+            phase_scope = tuple(str(p).strip().lower() for p in _wire_items(raw_phase_scope) if str(p).strip())
+        state = str(item.get("state") or "").strip()
+        ref = str(item.get("ref") or "").strip()
+        archs = tuple(str(a).strip().lower() for a in _wire_items(item.get("archs") or ()) if str(a).strip())
+        option_pairs = tuple(sorted((str(k), v) for k, v in options.items()))
+        notes = str(item.get("notes") or "")
+        if not _is_manifest_binding_state(state):
+            raise ModelingError(f"manifest_binding_state_invalid:{state!r}")
+        if not ref:
+            raise ModelingError("manifest_binding_ref_required")
         bindings.append(ManifestBinding(
             mechanism_id=mid,
-            state=str(item.get("state") or "").strip(),  # type: ignore[arg-type]
-            ref=str(item.get("ref") or "").strip(),
+            state=state,
+            ref=ref,
             lowering_pass_id=lowering_pass_id,
             provenance=prov,
             models=(),
-            archs=tuple(str(a).strip().lower() for a in (item.get("archs") or ()) if str(a).strip()),
+            archs=archs,
             phase_scope=phase_scope,
             capability_predicates=cap_preds,
-            options=tuple(sorted((str(k), v) for k, v in options.items())),
-            notes=str(item.get("notes") or ""),
+            options=_project_manifest_options(option_pairs),
+            notes=notes,
         ))
     supported_models = tuple(
-        str(m).strip() for m in (raw.get("supported_models") or ()) if str(m).strip()
+        str(m).strip() for m in _wire_items(raw.get("supported_models") or ()) if str(m).strip()
     )
     unmerged_pr_models = tuple(
-        str(m).strip() for m in (raw.get("unmerged_pr_models") or ()) if str(m).strip()
+        str(m).strip() for m in _wire_items(raw.get("unmerged_pr_models") or ()) if str(m).strip()
     )
     return RuntimeStackProfile(
-        name=str(raw["name"]).strip(),
+        name=str(raw.get("name") or raw.get("stack_id") or "").strip(),
         repository=str(raw.get("repository") or ""),
         description=str(raw.get("description") or ""),
         bindings=tuple(bindings),
@@ -1695,29 +1937,74 @@ def load_runtime_stack_manifest(source: str | Path | Mapping[str, Any]) -> Runti
     )
 
 
+_packaged_profile_cache: Callable[
+    [Callable[[str], RuntimeStackProfile | None]], Callable[[str], RuntimeStackProfile | None],
+] = lru_cache(maxsize=32)
+
+
+@_packaged_profile_cache
+def _load_packaged_runtime_stack(stem: str) -> RuntimeStackProfile | None:
+    path = _STACK_MANIFEST_DIR / f"{stem}.json"
+    if path.is_file():
+        return load_runtime_stack_manifest(path)
+    return None
+
+
 def resolve_runtime_stack(
-    stack: str | Path | Mapping[str, Any] | RuntimeStackProfile,
+    stack: str | Path | Mapping[str, _WireValue] | RuntimeStackProfile,
 ) -> RuntimeStackProfile:
     if isinstance(stack, RuntimeStackProfile):
         return stack
     if isinstance(stack, (Mapping, Path)):
         return load_runtime_stack_manifest(stack)
     key = str(stack or "").strip()
-    lower = key.lower()
-    if lower in RUNTIME_STACKS:
-        return RUNTIME_STACKS[lower]
-    if lower == "raw-eager" and "raw_eager" in RUNTIME_STACKS:
-        return RUNTIME_STACKS["raw_eager"]
+    norm = key.lower().replace("-", "_")
+    if norm in _pending_profiles:
+        return _pending_profiles[norm]
+    if _profile_lookup is not None and (profile := _profile_lookup(key)).present:
+        return profile.value
+    if key and all(char.isalnum() or char in "-_" for char in key):
+        packaged = _load_packaged_runtime_stack(norm)
+        if packaged is not None:
+            return packaged
     candidate = Path(key).expanduser()
     if candidate.is_file():
         return load_runtime_stack_manifest(candidate)
     raise ModelingError(f"unknown_runtime_stack:{stack}")
 
 
+class _ActiveMechanism(TypedDict):
+    id: str
+    state: str
+    ref: str | None
+    options: dict[str, StackValue]
+    notes: str
+    refs: NotRequired[list[str]]
+
+
+class _MechanismGap(TypedDict):
+    mechanism_id: str
+    category: str
+    summary: str
+
+
+class _ResolvedTrack(TypedDict):
+    stack: str
+    repository: str
+    feature_track: str
+    arch: str
+    active_mechanisms: list[_ActiveMechanism]
+    merged_mechanisms: list[JsonObject]
+    unmerged_pr_mechanisms: list[JsonObject]
+    unimplemented_gaps: list[_MechanismGap]
+    explicit_included: list[str]
+    explicit_excluded: list[str]
+
+
 def _collapse_binding_group(
     mid: str, state: str, group: Sequence[ManifestBinding],
-) -> dict[str, Any]:
-    merged_options: dict[str, Any] = {}
+) -> _ActiveMechanism:
+    merged_options: dict[str, StackValue] = {}
     refs: list[str] = []
     notes: list[str] = []
     for item in group:
@@ -1727,7 +2014,7 @@ def _collapse_binding_group(
         if item.notes and item.notes not in notes:
             notes.append(item.notes)
     primary_ref = refs[0] if len(refs) == 1 else (", ".join(refs) if refs else None)
-    entry: dict[str, Any] = {
+    entry: _ActiveMechanism = {
         "id": mid,
         "state": state,
         "ref": primary_ref,
@@ -1764,19 +2051,35 @@ def assert_model_supported_by_runtime_stack(
         )
 
 
+@runtime_checkable
+class _NamedModel(Protocol):
+    @property
+    def name(self) -> str: ...
+
+
+def _model_name(model: _NamedModel | Mapping[str, _WireValue]) -> str:
+    return model.name if isinstance(model, _NamedModel) else ""
+
+
+def _manifest_bindings(
+    bindings: Iterable[ManifestBinding | _WireValue],
+) -> Iterable[ManifestBinding]:
+    return (binding for binding in bindings if isinstance(binding, ManifestBinding))
+
+
 def resolve_stack_track(
     stack_profile: RuntimeStackProfile,
     *,
     track: str,
     model_key: str = "",
     ctx: MechanismContext,
-    capabilities: Mapping[str, Any],
+    capabilities: Mapping[str, JsonValue],
     optimizations: Sequence[str] = (),
     exclude_optimizations: Sequence[str] = (),
-) -> dict[str, Any]:
+) -> _ResolvedTrack:
     """Resolve active mechanisms strictly via canonical ``StackTrack`` & structural predicates."""
     canonical_track = normalize_feature_track(track)
-    effective_model_key = str(model_key or getattr(ctx.model, "name", "") or "").strip()
+    effective_model_key = str(model_key or _model_name(ctx.model) or "").strip()
     assert_model_supported_by_runtime_stack(
         stack_profile, track=canonical_track, model_key=effective_model_key,
     )
@@ -1792,10 +2095,8 @@ def resolve_stack_track(
     phase = str((ctx.options or {}).get("phase") or "").strip().lower() or None
     merged_list: list[ManifestBinding] = []
     pr_list: list[ManifestBinding] = []
-    for binding in stack_profile.bindings:
-        if not isinstance(binding, ManifestBinding):
-            continue
-        if not binding.matches("", ctx.arch, phase=phase, capabilities=capabilities):
+    for binding in _manifest_bindings(stack_profile.bindings):
+        if not binding.matches("", ctx.arch, phase=Slot.of(phase) if phase is not None else Slot(), capabilities=Slot.of(capabilities)):
             continue
         mech = MECHANISM_CATALOG.get(binding.mechanism_id)
         if mech is None:
@@ -1819,7 +2120,7 @@ def resolve_stack_track(
     for b in pr_list:
         grouped_pr.setdefault(b.mechanism_id, []).append(b)
 
-    active_by_id: dict[str, dict[str, Any]] = {}
+    active_by_id: dict[str, _ActiveMechanism] = {}
     if canonical_track in {"shipping", "proposed", "target"}:
         for mid, group in grouped_merged.items():
             if mid not in exclude_ids:
@@ -1828,9 +2129,9 @@ def resolve_stack_track(
         for mid, group in grouped_pr.items():
             if mid not in exclude_ids:
                 if mid in active_by_id:
-                    merged_entry = dict(active_by_id[mid])
+                    merged_entry = active_by_id[mid].copy()
                     pr_entry = _collapse_binding_group(mid, "unmerged_pr", group)
-                    merged_entry["options"] = {**dict(merged_entry["options"]), **dict(pr_entry["options"])}
+                    merged_entry["options"] = {**merged_entry["options"], **pr_entry["options"]}
                     merged_entry["state"] = "unmerged_pr"
                     if pr_entry.get("ref"):
                         merged_entry["ref"] = pr_entry["ref"]
@@ -1838,7 +2139,7 @@ def resolve_stack_track(
                 else:
                     active_by_id[mid] = _collapse_binding_group(mid, "unmerged_pr", group)
 
-    unimplemented_gaps: list[dict[str, Any]] = []
+    unimplemented_gaps: list[_MechanismGap] = []
     if canonical_track == "target":
         target_opts = {**dict(ctx.options or {}), "allow_extended_activation_abi": True}
         if "enable_fused_mc2" not in ctx.caller_explicit and target_opts.get("enable_fused_mc2") == 0:
@@ -1854,7 +2155,7 @@ def resolve_stack_track(
                 continue
             if not mech.eligible(target_ctx):
                 continue
-            target_entry_opts: dict[str, Any] = {}
+            target_entry_opts: dict[str, StackValue] = {}
             if mid == "mhc_boundary_fusion_overlap":
                 target_entry_opts["unbounded_rows"] = True
             elif mid == "cann_megamoe_fusion":
@@ -1864,7 +2165,7 @@ def resolve_stack_track(
                     prev = active_by_id[mid]
                     active_by_id[mid] = {
                         **prev,
-                        "options": {**dict(prev.get("options") or {}), **target_entry_opts},
+                        "options": {**prev["options"], **target_entry_opts},
                     }
             else:
                 active_by_id[mid] = {
@@ -1921,35 +2222,48 @@ _CP_MECHANISM_METADATA = frozenset({
 })
 
 
+def _is_active_entry(
+    entry: _ActiveMechanism | _WireValue,
+) -> TypeGuard[_ActiveMechanism | Mapping[str, _WireValue]]:
+    return isinstance(entry, Mapping)
+
+
+def _active_mechanisms_by_id(
+    report: _ResolvedTrack | Mapping[str, _WireValue],
+) -> dict[_WireValue, _ActiveMechanism | Mapping[str, _WireValue]]:
+    active: dict[_WireValue, _ActiveMechanism | Mapping[str, _WireValue]] = {}
+    for entry in _wire_items(report["active_mechanisms"]):
+        if not _is_active_entry(entry):
+            raise TypeError(f"'{type(entry).__name__}' object is not subscriptable")
+        active[entry["id"]] = entry
+    return active
+
+
 def apply_resolved_mechanisms(
-    runtime_dict: dict[str, Any],
-    resolved_track: Mapping[str, Any],
+    runtime_dict: _WireRecord,
+    resolved_track: _ResolvedTrack | Mapping[str, _WireValue],
     base_ctx: MechanismContext,
 ) -> None:
     """Apply every active mechanism in deterministic catalog order."""
-    excluded_cp = _CP_MECHANISM_METADATA.intersection(resolved_track.get("explicit_excluded", ()))
-    if excluded_cp and (metadata := runtime_dict.get("metadata")):
+    excluded_cp = _CP_MECHANISM_METADATA.intersection(
+        _wire_items(resolved_track.get("explicit_excluded", ()))
+    )
+    if excluded_cp and (runtime_fields := runtime_dict.get("metadata")):
         runtime_dict["metadata"] = {
-            key: value for key, value in metadata.items() if key not in excluded_cp
+            key: value for key, value in _wire_record(runtime_fields, method="items").items() if key not in excluded_cp
         }
     if "universal_dcp_query_gather" in excluded_cp:
         _update_meta(runtime_dict, universal_dcp_query_gather=False)
     is_target = str(resolved_track.get("feature_track") or "").strip().lower() == "target"
     unlock_profile_mc2 = is_target and "enable_fused_mc2" not in base_ctx.caller_explicit
     if unlock_profile_mc2:
-        meta = dict(runtime_dict.get("metadata") or {})
-        additional = meta.get("additional_config")
-        if isinstance(additional, Mapping) and additional.get("enable_fused_mc2") == 0:
-            cleaned = dict(additional)
-            cleaned.pop("enable_fused_mc2", None)
-            meta["additional_config"] = cleaned
-            runtime_dict["metadata"] = meta
-    active = {entry["id"]: entry for entry in resolved_track["active_mechanisms"]}
+        _update_meta(runtime_dict, fused_dispatch_level=None)
+    active = _active_mechanisms_by_id(resolved_track)
     for mid, mech in MECHANISM_CATALOG.items():
         entry = active.get(mid)
         if entry is None:
             continue
-        opts = {**dict(base_ctx.options or {}), **dict(entry.get("options") or {})}
+        opts = {**dict(base_ctx.options or {}), **_copy_wire_record(entry.get("options") or ())}
         if unlock_profile_mc2 and opts.get("enable_fused_mc2") == 0:
             opts.pop("enable_fused_mc2", None)
         if entry.get("notes") == "caller_enabled":
@@ -2002,6 +2316,15 @@ class SoftwareStackRegistry:
         if key in self._specs:
             return self._specs[key]
         profile = resolve_runtime_stack(name)
+        if key.replace("-", "_") == "raw_eager":
+            return SoftwareStackSpec(
+                name=profile.name,
+                repository=profile.repository or "eager-baseline",
+                description=profile.description,
+                profile=profile,
+                default_track="eager",
+                decode_capture_mode="none",
+            )
         return SoftwareStackSpec(
             name=profile.name,
             repository=profile.repository,
@@ -2010,33 +2333,21 @@ class SoftwareStackRegistry:
         )
 
     def list_stacks(self) -> tuple[str, ...]:
-        return tuple(sorted(self._specs))
+        names = {path.stem for path in _STACK_MANIFEST_DIR.glob("*.json")}
+        if _profile_names is not None:
+            names.update(_profile_names())
+        return tuple(sorted(self._specs.keys() | names))
 
 
-register_runtime_stack(load_runtime_stack_manifest(VLLM_ASCEND_MANIFEST_PATH))
-register_runtime_stack(RuntimeStackProfile(
-    name="raw_eager",
-    repository="eager-baseline",
-    description="Unfused eager PyTorch/ATen execution baseline with zero optional fusions",
-    bindings=(),
-))
+_default_registry_cache: Callable[
+    [Callable[[], SoftwareStackRegistry]], Callable[[], SoftwareStackRegistry],
+] = lru_cache(maxsize=1)
 
 
-@lru_cache(maxsize=1)
+@_default_registry_cache
 def default_stack_registry() -> SoftwareStackRegistry:
-    """Return the built-in ``SoftwareStackRegistry`` facade."""
-    specs = [
-        SoftwareStackSpec(
-            name=profile.name,
-            repository=profile.repository,
-            description=profile.description,
-            profile=profile,
-            default_track="eager" if profile.name in {"raw_eager", "raw-eager"} else "shipping",
-            decode_capture_mode="none" if profile.name in {"raw_eager", "raw-eager"} else "full",
-        )
-        for profile in RUNTIME_STACKS.values()
-    ]
-    return SoftwareStackRegistry(specs)
+    """Return the legacy facade over the active registry and packaged profiles."""
+    return SoftwareStackRegistry()
 
 
 StackRegistry = SoftwareStackRegistry

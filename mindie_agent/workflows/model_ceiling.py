@@ -24,7 +24,7 @@ calibration overlays, `offload.router` remote CPU-pool dispatch, and bounded chi
   explicit `covered_families` / `baseline_fallback_families` in JSON and Markdown outputs.
 - Every `except OSError:` is preceded by `except TimeoutError: raise`.
 [Timeouts & Locks] Pure-CPU grid workflow with bounded per-cell timeout (`MINDIE_WORKFLOW_SIM_TIMEOUT_S`,
-default 45s); serialized per campaign by `CampaignKernel` `campaign.lock`.
+host-specific default) and a total sweep budget; serialized per campaign by `CampaignKernel` `campaign.lock`.
 [Side-Effect Policy] Zero disk writes on import, validation errors, or `--dry-run`; atomic
 artifacts written via `core.io.atomic_write_text` to `<campaign_dir>/artifacts/` and optional `out_dir`.
 """
@@ -46,36 +46,41 @@ import signal
 import sqlite3
 import sys
 import tempfile
+import time
 import uuid
-from argparse import Namespace
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, fields, replace
 from datetime import UTC, datetime
 from functools import cache, partial
 from pathlib import Path
-from typing import Any, Protocol, TypedDict
+from threading import Event
+from typing import Any, Literal, Protocol, TypedDict
 
-import mindie_agent.integrations.sim_adapter as sim_bridge
-from mindie_agent.contracts.digest import canonical_bytes, canonical_sha256
+from mindie_agent.contracts.digest import canonical_sha256
 from mindie_agent.core.api import Deadline
+from mindie_agent.core.dfx_progress import SimHeartbeatEmitter
 from mindie_agent.core.io import atomic_write_text, safe_read_bounded
 from mindie_agent.core.outcome import EffectState, ExitCode, MindieCoreError, PreconditionError
 from mindie_agent.core.process import ProcessSpec, run_owned
 from mindie_agent.core.result import rehydrate_worker_error, serialize_worker_error
-from mindie_agent.integrations.profiler_adapter import _sim_export_services
+from mindie_agent.integrations.api import DEFAULT_SERVING_STACK, SUPPORTED_SERVING_STACKS
 from mindie_agent.workflows.api import (
     DEFAULT_WORKFLOW_REGISTRY,
     SUMMARY_MAX_BYTES,
     ArtifactRecord,
     CalibrationSkuMismatchError,
+    CampaignCancelledError,
     CampaignError,
     CampaignNotFoundError,
     CampaignSpec,
     CampaignSpecMismatchError,
     CampaignState,
     CampaignSummary,
+    DomainResult,
+    DomainVerdict,
     FailureClass,
     ModelBlueprint,
+    ModelCeilingOptions,
     StageSpec,
     UnitContext,
     UnitExecutionResult,
@@ -97,6 +102,7 @@ from mindie_agent.workflows.calibration_staging import (
 from mindie_agent.workflows.kernel import (
     CampaignKernel,
     _sealed_resume_metadata,
+    bind_sim_reproduction,
     inspect_campaign,
     resolve_campaigns_root,
     validate_workflow_model_target,
@@ -105,7 +111,6 @@ from mindie_agent.workflows.kernel import (
 __all__ = (
     "CEILING_REPORT_SCHEMA",
     "KV_TRANSFER_HEADROOM_MIN_RATIO",
-    "PD_RECOMMENDATION_MIN_RATIO",
     "VALID_DEPLOYMENT_MODES",
     "VALID_SOLVE_MODES",
     "VALID_STACKS",
@@ -135,6 +140,7 @@ WORKFLOW_TYPE: WorkflowType = WorkflowType.MODEL_CEILING
 CEILING_REPORT_SCHEMA: str = "mindie-workflow.ceiling-report/1"
 _WORKFLOW_SPEC_SCHEMA: str = "mindie-model-ceiling-spec/1"
 _CELL_ARTIFACT_SCHEMA: str = "mindie-workflow.ceiling-cell/1"
+_SERVING_PLAN_SCHEMA = "mindie-sim.serving-plan/2"
 
 VALID_DEPLOYMENT_MODES: tuple[str, ...] = (
     "colocated",
@@ -143,11 +149,11 @@ VALID_DEPLOYMENT_MODES: tuple[str, ...] = (
     "pd_decode",
     "compare_colocated_vs_pd",
 )
-VALID_STACKS: tuple[str, ...] = ("vllm-ascend", "mindie-llm", "sglang", "ideal-target")
-VALID_SOLVE_MODES: tuple[str, ...] = ("analytical", "modeling", "simulation")
+VALID_STACKS = SUPPORTED_SERVING_STACKS
+_ANALYTICAL_PREVIEW_MODE = "analytical_preview"
+VALID_SOLVE_MODES: tuple[str, ...] = ("analytical", "modeling", "simulation", _ANALYTICAL_PREVIEW_MODE)
 
 KV_TRANSFER_HEADROOM_MIN_RATIO: float = 1.15
-PD_RECOMMENDATION_MIN_RATIO: float = 1.05
 
 _DEFAULT_CONTEXTS: tuple[tuple[int, int], ...] = ((4096, 1024),)
 _DEFAULT_TPOT_SLA_MS: float = 50.0
@@ -214,7 +220,7 @@ class CeilingGridCell:
     tpot_sla_ms: float | None
     quant: str | None = None
     kv_cache_dtype: str | None = None
-    stack: str = "vllm-ascend"
+    stack: str = DEFAULT_SERVING_STACK
     solve_mode: str = "modeling"
 
     def to_params(self) -> dict[str, Any]:
@@ -346,7 +352,7 @@ def _safe_float(value: Any) -> float | None:
         return None
     try:
         num = float(value)
-    except (TypeError, ValueError):
+    except (OverflowError, TypeError, ValueError):
         return None
     return num if math.isfinite(num) else None
 
@@ -366,18 +372,10 @@ def _slug(text: str, *, max_len: int = 24) -> str:
 
 
 def _normalize_stack(stack: str) -> str:
-    cleaned = stack.strip().lower().replace("_", "-") if isinstance(stack, str) else ""
-    aliases = {
-        "vllm": "vllm-ascend",
-        "vllm-ascend": "vllm-ascend",
-        "mindie": "mindie-llm",
-        "mindie-llm": "mindie-llm",
-        "sglang": "sglang",
-        "ideal": "ideal-target",
-        "ideal-target": "ideal-target",
-    }
-    resolved = aliases.get(cleaned)
-    if resolved is None:
+    from mindie_agent.integrations.sim_adapter import normalize_serving_stack_id
+
+    resolved = normalize_serving_stack_id(stack, canonical_separators=True)
+    if resolved not in VALID_STACKS:
         raise CeilingUsageError(
             f"Unsupported stack {stack!r}; expected one of {', '.join(VALID_STACKS)}.",
             error_code="INVALID_STACK",
@@ -404,6 +402,8 @@ def _normalize_solve_mode(mode: str | None, solve_mode: str | None) -> str:
 
 def validate_ceiling_deployment_mode(deployment_mode: str | None) -> tuple[str, tuple[str, ...]]:
     """Validate explicit deployment_mode (rejects 'auto' or invalid values with exit 2)."""
+    import mindie_agent.integrations.sim_adapter as sim_bridge
+
     raw = deployment_mode.strip().lower() if isinstance(deployment_mode, str) else ""
     if raw == "compare_colocated_vs_pd":
         return "compare_colocated_vs_pd", ("colocated", "pd_disaggregated")
@@ -436,49 +436,20 @@ def validate_ceiling_deployment_mode(deployment_mode: str | None) -> tuple[str, 
     )
 
 
-@cache
-def _hardware_catalog() -> dict[str, tuple[str, str | None]]:
-    catalog = sim_bridge._execute_cli(Namespace(command="catalog", hardware=True))
-    supported = {row["sku"] for row in sim_bridge.list_sim_hardware_skus()}
-    targets: dict[str, tuple[str, str | None]] = {}
-    for row in catalog["hardware"]:
-        sku = row["sku"]
-        if sku not in supported:
-            continue
-        targets[sku.lower()] = (sku, None)
-        for declaration in row["aliases"]:
-            alias, _, preset = declaration.partition(" (")
-            targets[alias] = (sku, preset.removesuffix(")") or None)
-    return targets
-
-
 def _resolve_hardware_target(raw_sku: str) -> tuple[str, str | None]:
+    from mindie_agent.integrations import sim_adapter
+
     token = "".join(raw_sku.lower().split())
-    target = _hardware_catalog().get(token)
+    target = sim_adapter.resolve_ceiling_hardware(token)
     if target is None:
         # The profiler catalog still carries legacy SKU spellings.
         from mindie_agent.integrations.profiler_adapter import resolve_hardware_sku
 
         canonical = resolve_hardware_sku(token)
-        target = _hardware_catalog().get(canonical.lower()) if canonical else None
+        target = sim_adapter.resolve_ceiling_hardware(canonical) if canonical else None
     if target is None:
         raise CeilingUsageError(f"Unsupported Ascend hardware SKU {raw_sku!r}.", error_code="UNSUPPORTED_SKU")
     return target
-
-
-@cache
-def _materialized_workflow_hardware(sku: str, topology_preset: str | None) -> dict[str, Any]:
-    return _sim_export_services().compose_case(
-        "qwen3-32b", sku, topology_preset=topology_preset,
-        runtime_stack="raw-eager", va_recommended=False, prompt_tokens=8, output_tokens=2,
-    )["machine"]
-
-
-def _sim_case_report(case: Mapping[str, Any], command: str, **options: Any) -> dict[str, Any]:
-    with tempfile.TemporaryDirectory(prefix="mindie-workflow-case-") as stage:
-        path = Path(stage) / "case.json"
-        path.write_text(canonical_bytes(case).decode("ascii"), encoding="utf-8")
-        return sim_bridge._execute_cli(Namespace(command=command, case=path, **options))
 
 
 def _parse_sku_tokens(sku: str | None, skus: Sequence[str] | str | None) -> tuple[str, ...]:
@@ -501,6 +472,8 @@ def parse_skus(
     skus: Sequence[str] | str | None = None,
 ) -> tuple[str, ...]:
     """Parse single or multi-SKU input into deduplicated canonical Ascend SKU names."""
+    import mindie_agent.integrations.sim_adapter as sim_bridge
+
     sim_bridge.assert_dev_zero_ctx()
     return tuple(dict.fromkeys(_resolve_hardware_target(token)[0] for token in _parse_sku_tokens(sku, skus)))
 
@@ -673,10 +646,12 @@ def _extract_model_blueprint_target(bp: Mapping[str, Any], *, source_kind: str, 
     src_path_str = str(raw_src.get("model_path") or raw_src.get("location") or raw_src.get("path") or "").strip()
     raw_catalog = proj.get("catalog_model")
     catalog_model = raw_catalog.strip() if isinstance(raw_catalog, str) else ""
-    if source_kind in ("local_checkpoint_dir", "local_config_file") and source_ref:
-        sim_input: str | Mapping[str, Any] = source_ref
-    elif catalog_model:
-        sim_input = catalog_model
+    if catalog_model:
+        sim_input: str | Mapping[str, Any] = catalog_model
+    elif hf_cfg is not None and not proj.get("modelslim_quant_summary"):
+        sim_input = dict(hf_cfg)
+    elif source_kind in ("local_checkpoint_dir", "local_config_file") and source_ref:
+        sim_input = source_ref
     elif src_path_str and Path(src_path_str).exists():
         sim_input = src_path_str
     else:
@@ -697,8 +672,8 @@ def _extract_model_blueprint_target(bp: Mapping[str, Any], *, source_kind: str, 
         model_digest=digest,
         sim_input=sim_input,
         architecture_family=str(arch.get("architecture_family") or fallback_model_type or "custom"),
-        total_params_b=round(total_p / 1e9, 3) if total_p and total_p > 0 else None,
-        active_params_b=round(active_p / 1e9, 3) if active_p and active_p > 0 else None,
+        total_params_b=total_p / _BYTES_PER_GB if total_p and total_p > 0 else None,
+        active_params_b=active_p / _BYTES_PER_GB if active_p and active_p > 0 else None,
         model_coverage="complete",
         unmodeled_features=(),
         source_kind=source_kind,
@@ -722,7 +697,7 @@ def _read_bounded_json_file(path: Path, *, label: str) -> dict[str, Any]:
             error_code="MODEL_FILE_UNREADABLE",
         ) from exc
     try:
-        parsed = json.loads(result.data.decode("utf-8"))
+        parsed = json.loads(result.data.decode("utf-8-sig"))
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise CeilingUsageError(
             f"Invalid JSON in {label} at {path}: {exc}",
@@ -747,6 +722,8 @@ def _resolve_model_target(
     allow_unverified_model: bool = False,
 ) -> ResolvedModelTarget:
     """Resolve catalog ID, `ModelBlueprint`, blueprint JSON, local checkpoint dir, or config mapping."""
+    import mindie_agent.integrations.sim_adapter as sim_bridge
+
     if model is None:
         raise CeilingUsageError("Target --model is required.", error_code="MISSING_MODEL")
 
@@ -822,26 +799,19 @@ def _resolve_model_target(
                     source_kind="model_blueprint_file",
                     source_ref=str(bp_file),
                 )
-            bp = _inspect_local_checkpoint_lazily(candidate)
-            return _extract_model_blueprint_target(
-                bp.to_dict(),
-                source_kind="local_checkpoint_dir",
-                source_ref=str(candidate),
-            )
-        doc = _read_bounded_json_file(candidate, label="model_json")
-        schema = str(doc.get("schema_version") or doc.get("schema") or "")
-        if schema in {"mindie-model-blueprint/1", "mindie-workflow.model-blueprint/1"} or isinstance(
-            doc.get("sim_config_projection"), Mapping
-        ):
-            return _extract_model_blueprint_target(
-                doc,
-                source_kind="model_blueprint_file",
-                source_ref=str(candidate),
-            )
-        bp = _inspect_local_checkpoint_lazily(candidate)
+        else:
+            doc = _read_bounded_json_file(candidate, label="model_json")
+            schema = str(doc.get("schema_version") or doc.get("schema") or "")
+            if schema in {"mindie-model-blueprint/1", "mindie-workflow.model-blueprint/1"} or isinstance(
+                doc.get("sim_config_projection"), Mapping
+            ):
+                return _extract_model_blueprint_target(
+                    doc, source_kind="model_blueprint_file", source_ref=str(candidate),
+                )
+        blueprint = _inspect_local_checkpoint_lazily(candidate)
         return _extract_model_blueprint_target(
-            bp.to_dict(),
-            source_kind="local_config_file",
+            blueprint.to_dict(),
+            source_kind="local_checkpoint_dir" if validated.source_kind == "local_dir" else "local_config_file",
             source_ref=str(candidate),
         )
 
@@ -858,25 +828,69 @@ def _resolve_model_target(
         )
 
     matched_row = validated.catalog_entry or {}
+    raw_str = str(matched_row["key"])
     arch_family = str(
         matched_row.get("architecture_family")
         or matched_row.get("family")
         or matched_row.get("architecture")
         or "catalog"
     )
-    total_b = _safe_float(matched_row.get("total_params_b") or matched_row.get("params_b"))
-    active_b = _safe_float(matched_row.get("active_params_b"))
-
     return ResolvedModelTarget(
         model_id=raw_str,
         model_digest=canonical_sha256({"catalog_model_id": raw_str}),
         sim_input=raw_str,
         architecture_family=arch_family,
-        total_params_b=total_b,
-        active_params_b=active_b,
         source_kind="catalog",
         source_ref=raw_str,
     )
+
+
+def _roofline_inputs(model: str | Mapping[str, Any], quant: str | None) -> tuple[int, int, float]:
+    from mindie_agent.integrations import sim_adapter
+
+    case = sim_adapter.project_advisor_model(model, quant=quant)
+    facts = case["model"]["catalog_facts"]
+    total = int(facts["parameter_count_body"])
+    active = sim_adapter.active_body_parameter_count(case, total)
+    return total, active, facts["resident_weight_bytes_body"]
+
+
+@cache
+def _catalog_roofline_inputs(model_id: str, quant: str | None = None) -> tuple[int, int, float]:
+    return _roofline_inputs(model_id, quant)
+
+
+def _preview_cell_roofline(
+    cell: CeilingGridCell, model: ResolvedModelTarget, sku_info: Mapping[str, Any],
+) -> Mapping[str, Any]:
+    total, active, resident_bytes = (
+        _catalog_roofline_inputs(model.model_id, cell.quant) if model.source_kind == "catalog"
+        else _roofline_inputs(model.sim_input, cell.quant)
+    )
+    active_bytes = resident_bytes * active / total
+    fleet_cube = max(sku_info["compute_peaks"].values()) * cell.num_devices
+    fleet_hbm = sku_info["hbm_bytes_per_s"] * cell.num_devices
+
+    def roofline(tokens: int) -> dict[str, float]:
+        cube_ms = (2 * active * tokens / fleet_cube) * 1000
+        hbm_ms = (active_bytes / fleet_hbm) * 1000
+        return {"cube_ms": cube_ms, "weight_read_ms": hbm_ms, "ideal_ms": max(cube_ms, hbm_ms)}
+
+    return {
+        "basis": "active_body_parameters_at_fleet_peak",
+        "resident_body_weights_bytes": resident_bytes,
+        "installed_fleet_hbm_bytes": sku_info["memory_bytes"] * cell.num_devices,
+        "prefill": roofline(cell.prompt_tokens) if cell.deployment_mode != "pd_decode" else None,
+        "decode": roofline(1) if cell.deployment_mode != "pd_prefill" else None,
+    }
+
+
+class _CeilingSimAdvisor:
+    @staticmethod
+    def doctor_report(*, compile_accel: bool) -> Mapping[str, Any]:
+        from mindie_agent.integrations import sim_adapter
+
+        return sim_adapter.ceiling_host_readiness(compile_accel=compile_accel)
 
 
 def _extract_bundle_sku_hint(
@@ -886,7 +900,8 @@ def _extract_bundle_sku_hint(
         doc: Mapping[str, Any] = calibration_bundle
     else:
         path = Path(calibration_bundle).expanduser()
-        target = path / "calibration_bundle.v1.json" if path.is_dir() else path
+        latest = path / "calibration_bundle.v2.json"
+        target = (latest if latest.is_file() else path / "calibration_bundle.v1.json") if path.is_dir() else path
         if not target.is_file():
             return None
         try:
@@ -991,6 +1006,8 @@ def validate_calibration_overlay(
     Raises `CalibrationSkuMismatchError` (exit 2) when SKU mismatches without
     `allow_cross_sku_overlay=True`. Zero mutations to installed package `_data/`.
     """
+    import mindie_agent.integrations.sim_adapter as sim_bridge
+
     sim_bridge.assert_dev_zero_ctx()
     per_sku: dict[str, dict[str, Any]] = {}
     for target_sku in skus:
@@ -1110,29 +1127,9 @@ def _build_report_calibration_overlay_block(
     return block, provenance, warnings
 
 
-def _pick_default_parallel(num_devices: int, *, pinned: Mapping[str, Any] | None = None) -> dict[str, int]:
-    if isinstance(pinned, Mapping):
-        return {
-            "tp": max(1, int(pinned.get("tp", 1) or 1)),
-            "dp": max(1, int(pinned.get("dp", 1) or 1)),
-            "ep": max(1, int(pinned.get("ep", 1) or 1)),
-            "pp": max(1, int(pinned.get("pp", 1) or 1)),
-            "pcp": max(1, int(pinned.get("pcp", 1) or 1)),
-            "dcp": max(1, int(pinned.get("dcp", pinned.get("cp", 1)) or 1)),
-        }
-    tp = 1
-    for cand in (8, 4, 2, 1):
-        if num_devices >= cand and num_devices % cand == 0:
-            tp = cand
-            break
-    dp = max(1, num_devices // tp)
-    return {"tp": tp, "dp": dp, "ep": 1, "pp": 1, "pcp": 1, "dcp": 1}
-
-
 def _extract_parallel_block(
     deployment_mode: str,
     best_cfg: Mapping[str, Any] | None,
-    num_devices: int,
 ) -> dict[str, Any]:
     cfg = best_cfg or {}
 
@@ -1149,18 +1146,17 @@ def _extract_parallel_block(
         }
 
     if deployment_mode == "pd_disaggregated":
-        p_dies = _safe_int(cfg.get("prefill_used_dies")) or max(1, num_devices // 4)
-        d_dies = _safe_int(cfg.get("decode_used_dies")) or max(1, num_devices - p_dies)
-        ratio = str(cfg.get("pd_ratio") or f"{p_dies}:{d_dies}")
+        p_dies = _safe_int(cfg.get("prefill_used_dies"))
+        d_dies = _safe_int(cfg.get("decode_used_dies"))
         return {
             "colocated": None,
-            "prefill": _clean_par(cfg.get("prefill_parallel"), p_dies),
-            "decode": _clean_par(cfg.get("decode_parallel"), d_dies),
-            "p_to_d_ratio": ratio,
+            "prefill": _clean_par(cfg.get("prefill_parallel"), p_dies) if p_dies else None,
+            "decode": _clean_par(cfg.get("decode_parallel"), d_dies) if d_dies else None,
+            "p_to_d_ratio": cfg.get("pd_ratio"),
         }
 
-    used_dies = _safe_int(cfg.get("used_dies")) or num_devices
-    par = _clean_par(cfg.get("parallel"), used_dies)
+    used_dies = _safe_int(cfg.get("used_dies"))
+    par = _clean_par(cfg.get("parallel"), used_dies) if used_dies else None
     if deployment_mode == "pd_prefill":
         return {"colocated": None, "prefill": par, "decode": None, "p_to_d_ratio": None}
     if deployment_mode == "pd_decode":
@@ -1168,266 +1164,59 @@ def _extract_parallel_block(
     return {"colocated": par, "prefill": None, "decode": None, "p_to_d_ratio": None}
 
 
-def _workflow_kv_transfer_bw(cell: CeilingGridCell) -> float:
-    machine = _materialized_workflow_hardware(cell.sku, cell.topology_preset)
-    return float(machine["transfer_channels"]["d2d_inter_node"]["effective_uni_bw_gbps"])
-
-
-def _compute_pd_analysis_from_row(
-    cell: CeilingGridCell,
-    best_cfg: Mapping[str, Any] | None,
-    ledger: Mapping[str, Any] | None,
-    *,
-    available_bw_override: float | None = None,
-) -> dict[str, Any] | None:
-    if cell.deployment_mode != "pd_disaggregated":
+def _project_pd_analysis(cell: CeilingGridCell, winner: Mapping[str, Any], kpis: Mapping[str, Any]) -> dict[str, Any] | None:
+    if cell.deployment_mode != "pd_disaggregated" or not winner:
         return None
-    cfg = best_cfg or {}
-    led = ledger or {}
-    avail_bw_gbps = (
-        available_bw_override
-        if available_bw_override is not None and available_bw_override > 0
-        else _workflow_kv_transfer_bw(cell)
-    )
-
-    kv_per_seq_gib = _safe_float(led.get("kv_per_seq_gib"))
-    if kv_per_seq_gib is None and isinstance(led.get("decode"), Mapping):
-        kv_per_seq_gib = _safe_float(led["decode"].get("kv_per_seq_gib"))
-    total_seq_len = max(1, cell.prompt_tokens + cell.output_tokens)
-    kv_transfer_bytes: int | None = None
-    if kv_per_seq_gib is not None and kv_per_seq_gib > 0.0:
-        kv_transfer_bytes = int(
-            round(kv_per_seq_gib * (1024**3) * (cell.prompt_tokens / float(total_seq_len)))
-        )
-
-    kv_transfer_ms = _safe_float(cfg.get("kv_transfer_ms_per_request"))
-    prefill_rps = _safe_float(cfg.get("prefill_kv_rps")) or _safe_float(cfg.get("sustainable_rps"))
-    req_bw_gbps: float | None = None
-    if kv_transfer_bytes is not None and prefill_rps is not None and prefill_rps > 0.0:
-        req_bw_gbps = round((prefill_rps * kv_transfer_bytes) / 1e9, 4)
-    elif kv_transfer_ms is not None and kv_transfer_ms > 0.0 and prefill_rps is not None and prefill_rps > 0.0:
-        req_bw_gbps = round(avail_bw_gbps * min(10.0, (kv_transfer_ms / 1000.0) * prefill_rps), 4)
-
-    headroom_ratio: float | None = None
-    if req_bw_gbps is not None and req_bw_gbps > 0.0:
-        headroom_ratio = round(avail_bw_gbps / req_bw_gbps, 4)
-
-    kv_bound = False
-    if headroom_ratio is not None and headroom_ratio < KV_TRANSFER_HEADROOM_MIN_RATIO:
-        kv_bound = True
-    if kv_transfer_ms is not None and cell.ttft_sla_ms is not None and kv_transfer_ms > cell.ttft_sla_ms:
-        kv_bound = True
-
+    requests = _safe_int(winner.get("replay_request_count"))
+    handoff_bytes = _safe_int(winner.get("handoff_bytes"))
+    bytes_per_request = _cell_metric(winner.get("kv_transfer_bytes_per_req"))
+    if bytes_per_request is None and handoff_bytes is not None and requests and requests > 0:
+        bytes_per_request = handoff_bytes / requests
+    transfer_ms = _cell_metric(_receipt_metric(kpis, "kv_transfer_total_ms", winner, "kv_transfer_ms_per_request"))
+    available_bw = _cell_metric(winner.get("kv_transfer_bw_gbps"))
+    rps = _cell_metric(_receipt_metric(kpis, "qps", winner, "qps"))
+    if rps is None:
+        rps = _cell_metric(winner.get("sustainable_rps"))
+    required_bw = bytes_per_request * rps / _BYTES_PER_GB if bytes_per_request is not None and rps is not None else None
+    headroom = available_bw / required_bw if available_bw is not None and required_bw else None
     return {
-        "kv_transfer_bytes_per_req": kv_transfer_bytes,
-        "kv_transfer_ms_per_request": round(kv_transfer_ms, 6) if kv_transfer_ms is not None else None,
-        "kv_transfer_required_bw_gbps": req_bw_gbps,
-        "kv_transfer_available_bw_gbps": round(avail_bw_gbps, 3),
-        "kv_transfer_headroom_ratio": headroom_ratio,
-        "kv_transfer_bound": kv_bound,
+        "kv_transfer_bytes_per_req": bytes_per_request,
+        "kv_transfer_ms_per_request": transfer_ms,
+        "kv_transfer_required_bw_gbps": required_bw,
+        "kv_transfer_available_bw_gbps": available_bw,
+        "kv_transfer_headroom_ratio": headroom,
+        "kv_transfer_bound": (headroom is not None and headroom < KV_TRANSFER_HEADROOM_MIN_RATIO) or (
+            transfer_ms is not None and cell.ttft_sla_ms is not None and transfer_ms > cell.ttft_sla_ms
+        ),
         "colocated_baseline_tps_per_die": None,
         "pd_vs_colocated_goodput_ratio": None,
         "pd_recommended": None,
     }
 
 
-def _evaluate_cell_analytical_via_bridge(
-    cell: CeilingGridCell,
-    model_target: ResolvedModelTarget,
-    calibration_bundle: Path | str | Mapping[str, Any] | None,
-    *,
-    allow_cross_sku_overlay: bool,
-    sku_info: Mapping[str, Any],
-    solve_kwargs: Mapping[str, Any],
-) -> AnalyticalCellOutcome:
-    """[Cohesive-Pipeline] Fast real-`sim` analytical roofline + 4D efficiency via `sim_bridge.analyze_sim_efficiency_4d`."""
-    sim_bridge.assert_dev_zero_ctx()
-    base_par = _pick_default_parallel(cell.num_devices, pinned=solve_kwargs.get("pinned_parallel"))
-    batch_size = max(1, int(solve_kwargs.get("batch_size") or solve_kwargs.get("max_sequences_per_dp") or 1))
-    layers_override = solve_kwargs.get("layers")
-
-    def _run_eff(phase: str, par: Mapping[str, int], tokens: int, context: int, seqs: int) -> dict[str, Any]:
-        model = model_target.sim_input
-        if isinstance(model, Mapping):
-            model = (model.get("sim_config_projection") or {}).get("hf_config") or model
-        options: dict[str, Any] = {
-            **par,
-            "role": f"pd_{phase}" if cell.deployment_mode != "colocated" else "colocated",
-            "topology_preset": cell.topology_preset,
-            "runtime_stack": cell.stack,
-            "prompt_tokens": cell.prompt_tokens,
-            "output_tokens": cell.output_tokens,
-            "concurrency": seqs * par["dp"],
-        }
-        if cell.quant:
-            options["quant"] = cell.quant
-        if cell.kv_cache_dtype:
-            options["kv_cache_dtype"] = cell.kv_cache_dtype
-        if layers_override is not None:
-            options["layers"] = int(layers_override)
-        case = _sim_export_services().compose_case(model, cell.sku, **options)
-        receipt = sim_bridge.evaluate_ceiling_step(
-            case, sku=cell.sku, phase=phase, tokens=tokens, context=context, sequences=seqs,
-            calibration_bundle=calibration_bundle, allow_cross_sku_overlay=allow_cross_sku_overlay,
-        )
-        eff = sim_bridge.analyze_sim_efficiency_4d(
-            case,
-            sku=cell.sku,
-            calibration_bundle=calibration_bundle,
-            allow_cross_sku_overlay=allow_cross_sku_overlay,
-            phase=phase,
-            tokens=tokens,
-            context=context,
-            sequences=seqs,
-        )
-        calibration = receipt.hardware_env.calibration_receipt
-        if eff.get("calibration_overlay"):
-            eff["calibration_overlay"]["applied"] = bool(calibration and calibration.applied)
-            if not eff["calibration_overlay"]["applied"]:
-                eff["provenance"] = "sim-builtin-baseline"
-        return {**eff, "capacity": receipt.memory}
-
-    prefill_eff: dict[str, Any] | None = None
-    decode_eff: dict[str, Any] | None = None
-    p_par = base_par
-    d_par = base_par
-    p_dies = cell.num_devices
-    d_dies = cell.num_devices
-
-    if cell.deployment_mode == "pd_disaggregated":
-        if cell.num_devices < 2:
-            hbm_cap = _safe_float(sku_info.get("memory_gib")) or 0.0
-            return AnalyticalCellOutcome(
-                feasible=False,
-                infeasible_reason="pd_disaggregated_requires_at_least_2_devices",
-                provenance="sim-builtin-baseline",
-                parallel={"colocated": None, "prefill": None, "decode": None, "p_to_d_ratio": None},
-                metrics={
-                    "ttft_ms": None,
-                    "tpot_ms": None,
-                    "goodput_output_tps_per_die": 0.0,
-                    "goodput_prefill_tps_per_die": 0.0,
-                    "max_batch_feasible": 0,
-                    "hbm_used_gib_per_die": None,
-                    "hbm_capacity_gib_per_die": round(hbm_cap, 3) if hbm_cap > 0 else None,
-                    "hbm_utilization": None,
-                    "hbm_usable_gib_per_die": None,
-                },
-                roofline={"prefill": None, "decode": None},
-                efficiency_4d={"prefill": None, "decode": None},
-                top_bottleneck_families=[],
-                pd_analysis=None,
-                calibration_overlay=None,
-            )
-        p_dies = max(1, cell.num_devices // 4) if cell.num_devices >= 4 else max(1, cell.num_devices // 2)
-        d_dies = max(1, cell.num_devices - p_dies)
-        p_par = _pick_default_parallel(p_dies, pinned=solve_kwargs.get("pinned_prefill_parallel"))
-        d_par = _pick_default_parallel(d_dies, pinned=solve_kwargs.get("pinned_decode_parallel"))
-        prefill_eff = _run_eff("prefill", p_par, cell.prompt_tokens, 0, 1)
-        decode_eff = _run_eff("decode", d_par, 1, cell.prompt_tokens, batch_size)
-    elif cell.deployment_mode == "pd_prefill":
-        prefill_eff = _run_eff("prefill", base_par, cell.prompt_tokens, 0, 1)
-    elif cell.deployment_mode == "pd_decode":
-        decode_eff = _run_eff("decode", base_par, 1, cell.prompt_tokens, batch_size)
-    else:
-        prefill_eff = _run_eff("prefill", base_par, cell.prompt_tokens, 0, 1)
-        decode_eff = _run_eff("decode", base_par, 1, cell.prompt_tokens, batch_size)
-
-    ttft_ms = _safe_float((prefill_eff or {}).get("roofline", {}).get("realized_ms"))
-    tpot_ms = _safe_float((decode_eff or {}).get("roofline", {}).get("realized_ms"))
-
-    phase_receipts = [eff for eff in (prefill_eff, decode_eff) if eff is not None]
-    infeasible_reasons = [
-        f"{eff['phase']}_hbm_oom" for eff in phase_receipts
-        if not eff["capacity"].fits_hbm
-    ]
-    if ttft_ms is not None and cell.ttft_sla_ms is not None and ttft_ms > cell.ttft_sla_ms:
-        infeasible_reasons.append(f"ttft_exceeds_sla({ttft_ms:.3f}ms>{cell.ttft_sla_ms:.3f}ms)")
-    if tpot_ms is not None and cell.tpot_sla_ms is not None and tpot_ms > cell.tpot_sla_ms:
-        infeasible_reasons.append(f"tpot_exceeds_sla({tpot_ms:.3f}ms>{cell.tpot_sla_ms:.3f}ms)")
-    feasible = not infeasible_reasons
-
-    prefill_rps = 1000.0 * p_par["dp"] / ttft_ms if feasible and ttft_ms else 0.0
-    decode_rps = 1000.0 * batch_size * d_par["dp"] / tpot_ms if feasible and tpot_ms else 0.0
-    output_tps = min(decode_rps, prefill_rps * cell.output_tokens) if cell.deployment_mode == "pd_disaggregated" else decode_rps
-    goodput_out_tps_per_die = round(output_tps / cell.num_devices, 4)
-    goodput_pre_tps_per_die = round(prefill_rps * cell.prompt_tokens / p_dies, 4)
-
-    primary_eff = decode_eff or prefill_eff
-    calibrated = next((eff for eff in phase_receipts if (eff.get("calibration_overlay") or {}).get("applied")), primary_eff)
-    provenance = str(calibrated.get("provenance") or "sim-builtin-baseline")
-    memory = max((eff["capacity"] for eff in phase_receipts), key=lambda receipt: receipt.total_used_bytes)
-    hbm_cap_gib = memory.installed_hbm_bytes / (1 << 30)
-    hbm_used = memory.total_used_bytes / (1 << 30)
-    hbm_usable = memory.usable_hbm_budget_bytes / (1 << 30)
-
-    parallel_block: dict[str, Any]
-    if cell.deployment_mode == "pd_disaggregated":
-        parallel_block = {
-            "colocated": None,
-            "prefill": {"dies": p_dies, **p_par},
-            "decode": {"dies": d_dies, **d_par},
-            "p_to_d_ratio": f"{p_dies}:{d_dies}",
-        }
-    elif cell.deployment_mode == "pd_prefill":
-        parallel_block = {"colocated": None, "prefill": {"dies": cell.num_devices, **base_par}, "decode": None, "p_to_d_ratio": None}
-    elif cell.deployment_mode == "pd_decode":
-        parallel_block = {"colocated": None, "prefill": None, "decode": {"dies": cell.num_devices, **base_par}, "p_to_d_ratio": None}
-    else:
-        parallel_block = {"colocated": {"dies": cell.num_devices, **base_par}, "prefill": None, "decode": None, "p_to_d_ratio": None}
-
-    pd_analysis: dict[str, Any] | None = None
-    if cell.deployment_mode == "pd_disaggregated":
-        avail_bw = float(solve_kwargs.get("kv_transfer_bw_gbps") or _workflow_kv_transfer_bw(cell))
-        pd_analysis = {
-            "kv_transfer_bytes_per_req": None,
-            "kv_transfer_ms_per_request": None,
-            "kv_transfer_required_bw_gbps": None,
-            "kv_transfer_available_bw_gbps": round(avail_bw, 3),
-            "kv_transfer_headroom_ratio": None,
-            "kv_transfer_bound": False,
-            "colocated_baseline_tps_per_die": None,
-            "pd_vs_colocated_goodput_ratio": None,
-            "pd_recommended": None,
-        }
-
-    return AnalyticalCellOutcome(
-        feasible=feasible,
-        infeasible_reason="; ".join(infeasible_reasons) if infeasible_reasons else None,
-        provenance=provenance,
-        parallel=parallel_block,
-        metrics={
-            "ttft_ms": round(ttft_ms, 6) if ttft_ms is not None else None,
-            "tpot_ms": round(tpot_ms, 6) if tpot_ms is not None else None,
-            "goodput_output_tps_per_die": goodput_out_tps_per_die,
-            "goodput_prefill_tps_per_die": goodput_pre_tps_per_die,
-            "max_batch_feasible": batch_size if feasible else 0,
-            "hbm_used_gib_per_die": round(hbm_used, 3),
-            "hbm_capacity_gib_per_die": round(hbm_cap_gib, 3) if hbm_cap_gib > 0 else None,
-            "hbm_utilization": round(hbm_used / hbm_usable, 4) if hbm_usable else None,
-            "hbm_usable_gib_per_die": round(hbm_usable, 3),
-        },
-        roofline={
-            "prefill": dict(prefill_eff["roofline"]) if prefill_eff else None,
-            "decode": dict(decode_eff["roofline"]) if decode_eff else None,
-        },
-        efficiency_4d={
-            "prefill": dict(prefill_eff["efficiency_4d"]) if prefill_eff else None,
-            "decode": dict(decode_eff["efficiency_4d"]) if decode_eff else None,
-        },
-        top_bottleneck_families=list(primary_eff.get("top_bottleneck_families") or ()),
-        pd_analysis=pd_analysis,
-        calibration_overlay=calibrated.get("calibration_overlay"),
-    )
-
-
-_DEFAULT_CEILING_CELL_TIMEOUT_S: float = 45.0
+_DEFAULT_CEILING_BUDGET_S = 1800.0
+_SLOW_CEILING_BUDGET_S = 300.0
+_DEFAULT_CEILING_CELL_TIMEOUT_S = 600.0
+_SLOW_CEILING_CELL_TIMEOUT_S = 90.0
+_BUDGET_ENV = "MINDIE_SIM_BUDGET_S"
+_BUDGET_REMEDIATION = "Resume with --retry-failed and a larger budget, or offload to a faster host."
+_CELL_CLEANUP_GRACE_S = 0.5
+_BYTES_PER_GB = 10**9
+_BYTES_PER_GIB = 1 << 30
 
 
 class _CeilingSimWorkerError(MindieCoreError):
     """Raised when a bounded or offloaded ceiling simulation cell crashes or times out."""
 
-    def __init__(self, message: str, *, error_code: str, remediation: str | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_code: str,
+        remediation: str | None = None,
+        retryable: bool | None = None,
+    ) -> None:
+        is_retryable = (error_code == "SIM_WORKER_TIMEOUT") if retryable is None else retryable
         super().__init__(
             message,
             error_code=error_code,
@@ -1435,28 +1224,38 @@ class _CeilingSimWorkerError(MindieCoreError):
                 remediation
                 if remediation is not None
                 else (
-                    "Pass `--analytical-only` / `--mode analytical` for fast analytical roofline sizing, "
-                    "offload to a remote Linux/Ascend server via `--target <alias>`, "
+                    "Narrow the grid, offload to a remote Linux/Ascend server via `--target <alias>`, "
                     "or increase `MINDIE_WORKFLOW_SIM_TIMEOUT_S`."
                 )
             ),
             reportable=False,
             exit_code=ExitCode.RUNTIME_ERROR,
+            retryable=is_retryable,
         )
 
 
-def _resolve_cell_timeout_s(explicit: float | None = None) -> float:
+def _resolve_budget_s(explicit: float | None) -> float | None:
+    raw_env = os.environ.get(_BUDGET_ENV)
+    for name, raw in ((_BUDGET_ENV, raw_env), ("--budget-s", explicit)):
+        if raw is not None and (isinstance(raw, bool) or (value := _safe_float(raw)) is None or value <= 0):
+            raise CeilingUsageError(f"{name} must be a positive finite number of seconds", error_code="INVALID_SIM_BUDGET")
+    return float(explicit) if explicit is not None else float(raw_env) if raw_env is not None else None
+
+
+def _resolve_cell_timeout_s(explicit: float | None, *, c11_active: bool | None) -> float:
     if explicit is not None and math.isfinite(float(explicit)) and float(explicit) > 0:
         return float(explicit)
-    raw_env = os.environ.get("MINDIE_WORKFLOW_SIM_TIMEOUT_S", "").strip()
-    if raw_env:
-        try:
-            val = float(raw_env)
-            if math.isfinite(val) and val > 0:
-                return val
-        except ValueError:
-            pass
-    return _DEFAULT_CEILING_CELL_TIMEOUT_S
+    env_name = "MINDIE_WORKFLOW_SIM_TIMEOUT_S"
+    raw_env = os.environ.get(env_name, "")
+    if not raw_env.strip():
+        return _SLOW_CEILING_CELL_TIMEOUT_S if c11_active is False else _DEFAULT_CEILING_CELL_TIMEOUT_S
+    try:
+        timeout = float(raw_env)
+    except ValueError as exc:
+        raise ValueError(f"invalid_timeout_env:{env_name}={raw_env!r}") from exc
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError(f"invalid_timeout_env:{env_name}={raw_env!r}")
+    return timeout
 
 
 def _describe_worker_crash(exit_code: int | None) -> str:
@@ -1496,19 +1295,29 @@ def _restore_sim_worker_error(err: Mapping[str, Any], target_sku: str) -> Except
     return rehydrate_worker_error(err, default_message=message, default_error_code="SIM_WORKER_ERROR")
 
 
+def _cell_solve_budget(deadline: Deadline, remaining_s: float) -> float:
+    return remaining_s - min(deadline.cleanup_grace_s, remaining_s / 2)
+
+
 def _invoke_ceiling_cell_isolated(
     req_payload: Mapping[str, Any],
     *,
     target_sku: str,
-    timeout_s: float,
+    deadline: Deadline,
+    cancel_token=None,
 ) -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="mindie-ceil-sim-") as tmp_dir:
         req_path = Path(tmp_dir) / "req.json"
         resp_path = Path(tmp_dir) / "resp.json"
-        req_path.write_text(
-            json.dumps(req_payload, ensure_ascii=False, separators=(",", ":")),
-            encoding="utf-8",
-        )
+        timeout_s = deadline.remaining_s()
+        if timeout_s <= 0:
+            raise _CeilingSimWorkerError("Ceiling cell deadline expired before launch", error_code="SIM_WORKER_TIMEOUT")
+        solve_budget_s = _cell_solve_budget(deadline, timeout_s)
+        req_payload = {**req_payload, "call_kwargs": {
+            **req_payload["call_kwargs"], "budget_s": solve_budget_s,
+            "deadline_monotonic": deadline.deadline_monotonic - (timeout_s - solve_budget_s),
+        }}
+        req_path.write_text(json.dumps(req_payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
         outcome = run_owned(
             ProcessSpec(
                 argv=(
@@ -1519,11 +1328,18 @@ def _invoke_ceiling_cell_isolated(
                     str(req_path),
                     str(resp_path),
                 ),
-                deadline=Deadline.from_timeout(timeout_s),
-                env_overrides=_build_ceiling_child_env(),
+                deadline=deadline,
+                cancel_token=cancel_token,
+                env_overrides=(
+                    *_build_ceiling_child_env(),
+                    ("TMPDIR", tmp_dir), ("TMP", tmp_dir), ("TEMP", tmp_dir),
+                ),
+                env_unset=(_BUDGET_ENV,),
                 max_capture_bytes=4 * 1024 * 1024,
             )
         )
+        if outcome.cancelled:
+            raise CampaignCancelledError(None, "Ceiling cell worker cancelled")
         if outcome.timed_out:
             raise _CeilingSimWorkerError(
                 f"Ceiling cell simulation timed out after {timeout_s:.1f}s on SKU {target_sku!r}.",
@@ -1553,10 +1369,15 @@ def _invoke_ceiling_cell_remote(
     offload_decision: Any,
     offload_policy: Any,
     offload_remote_runner: Any = None,
-    timeout_s: float,
+    deadline: Deadline,
 ) -> dict[str, Any]:
     from mindie_agent.offload.executor import execute_offloaded
 
+    timeout_s = deadline.remaining_s()
+    if timeout_s <= 0:
+        raise _CeilingSimWorkerError("Ceiling cell deadline expired before offload", error_code="SIM_WORKER_TIMEOUT")
+    solve_budget_s = _cell_solve_budget(deadline, timeout_s)
+    req_payload = {**req_payload, "call_kwargs": {**req_payload["call_kwargs"], "budget_s": solve_budget_s}}
     raw_bytes = json.dumps(req_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     b64_payload = base64.b64encode(raw_bytes).decode("ascii")
     if len(b64_payload) > _MAX_REMOTE_PAYLOAD_B64_BYTES:
@@ -1568,7 +1389,7 @@ def _invoke_ceiling_cell_remote(
         b64_payload[idx : idx + _REMOTE_B64_ARG_CHUNK_BYTES]
         for idx in range(0, len(b64_payload), _REMOTE_B64_ARG_CHUNK_BYTES)
     ] or [""]
-    eff_policy = replace(offload_policy, outer_timeout_s=max(float(timeout_s) + 15.0, 30.0))
+    eff_policy = replace(offload_policy, outer_timeout_s=timeout_s)
     receipt = execute_offloaded(
         eff_policy,
         offload_decision,
@@ -1619,17 +1440,37 @@ def _evaluate_cell_causal_via_bridge(
     offload_decision: Any = None,
     offload_policy: Any = None,
     offload_remote_runner: Any = None,
-    sim_timeout_s: float | None = None,
+    deadline: Deadline,
+    cancel_token=None,
 ) -> dict[str, Any]:
     """Run causal deployment ceiling via `sim_bridge.run_sim_model_ceiling` (remote or bounded isolated child)."""
+    import mindie_agent.integrations.sim_adapter as sim_bridge
+
     sim_bridge.assert_dev_zero_ctx()
     call_kw: dict[str, Any] = dict(solve_kwargs)
+    call_kw.pop("max_model_len", None)
+    call_kw.pop("jobs", None)
+    call_kw["granted_workers"] = offload_decision.resolved_jobs if offload_decision else 1
+    if cell.solve_mode == "analytical" and (batch_size := call_kw.pop("batch_size", None)) is not None:
+        call_kw.setdefault("max_sequences_per_dp", batch_size)
+    mode = "modeling" if cell.solve_mode == "analytical" else cell.solve_mode
+    target_track = call_kw.get("target_track")
+    if (
+        mode == "modeling"
+        and cell.deployment_mode != "pd_disaggregated"
+        and (
+            target_track is None
+            or str(target_track).strip().lower() == "target"
+            or call_kw.get("rewrite_plan") is not None
+        )
+    ):
+        call_kw.setdefault("allow_unbound_formula", True)
     call_kw.update(
         {
             "num_devices": cell.num_devices,
             "prompt_tokens": cell.prompt_tokens,
             "output_tokens": cell.output_tokens,
-            "mode": cell.solve_mode,
+            "mode": mode,
             "topology_preset": cell.topology_preset,
         }
     )
@@ -1651,7 +1492,6 @@ def _evaluate_cell_causal_via_bridge(
         and getattr(offload_decision, "location", "local") == "remote"
         and offload_policy is not None
     )
-    eff_timeout_s = _resolve_cell_timeout_s(sim_timeout_s)
 
     serialized_bundle: Any = None
     staged_bundle: dict[str, Any] | None = None
@@ -1673,7 +1513,7 @@ def _evaluate_cell_causal_via_bridge(
         "calibration_bundle": serialized_bundle,
         "calibration_bundle_stage": staged_bundle,
         "allow_cross_sku_overlay": allow_cross_sku_overlay,
-        "include_efficiency_4d": False,
+        "include_efficiency_4d": True,
         "call_kwargs": call_kw,
     }
     if is_remote_offload:
@@ -1683,12 +1523,13 @@ def _evaluate_cell_causal_via_bridge(
             offload_decision=offload_decision,
             offload_policy=offload_policy,
             offload_remote_runner=offload_remote_runner,
-            timeout_s=eff_timeout_s,
+            deadline=deadline,
         )
     return _invoke_ceiling_cell_isolated(
         req_payload,
         target_sku=cell.sku,
-        timeout_s=eff_timeout_s,
+        deadline=deadline,
+        cancel_token=cancel_token,
     )
 
 
@@ -1708,8 +1549,9 @@ def _winner_efficiency(solve: Mapping[str, Any]) -> tuple[dict[str, Any], dict[s
         "link_util": utilization["link_util"],
         "cv_overlap": utilization["cv_overlap"],
         "roofline_efficiency": utilization["roofline_efficiency"],
+        "primary_bottleneck": receipt.get("primary_bottleneck"),
     }
-    families = [{**row, "exposed_ms": row["duration_ms"]} for row in receipt["top_families"]]
+    families = [{"exposed_ms": row["duration_ms"], **row} for row in receipt["top_families"]]
     return roofline, efficiency, families
 
 
@@ -1728,7 +1570,7 @@ def _require_cell_metrics(
     if cell.deployment_mode != "pd_prefill":
         required.extend((tpot, output))
     if type(batch) is not int or batch <= 0 or any(
-        type(value) not in (int, float) or not math.isfinite(value) or value <= 0 for value in required
+        (metric := _cell_metric(value)) is None or metric <= 0 for value in required
     ):
         raise CeilingUsageError(
             "Feasible ceiling cell is missing positive role latency, goodput or batch evidence",
@@ -1746,12 +1588,12 @@ def _ceiling_memory_receipts(cell: CeilingGridCell, solve: Mapping[str, Any], *,
     observed = solve.get("memory_capacity_receipts")
     if observed is None and not feasible:
         return ()
-    if not isinstance(observed, Mapping) or any(role not in observed for role in roles):
+    if not isinstance(observed, Mapping) or (feasible and any(role not in observed for role in roles)):
         raise CeilingUsageError(
             f"Causal solve lacks memory capacity receipts for {', '.join(roles)}",
             error_code="CEILING_MEMORY_RECEIPTS_UNCONFIRMED",
         )
-    receipts = tuple(observed[role] for role in roles)
+    receipts = tuple(observed[role] for role in roles if role in observed)
     for receipt in receipts:
         if isinstance(receipt, Mapping):
             used = receipt.get("total_used_bytes")
@@ -1768,6 +1610,11 @@ def _ceiling_memory_receipts(cell: CeilingGridCell, solve: Mapping[str, Any], *,
     return receipts
 
 
+def _receipt_metric(kpis: Mapping[str, Any], key: str, winner: Mapping[str, Any], row_key: str) -> Any:
+    value = kpis.get(key)
+    return winner.get(row_key) if value is None else value
+
+
 def _normalize_cell_outcome(
     cell: CeilingGridCell,
     unit_id: str,
@@ -1775,78 +1622,81 @@ def _normalize_cell_outcome(
     raw_outcome: AnalyticalCellOutcome | Mapping[str, Any],
     *,
     sku_info: Mapping[str, Any],
-    solve_kwargs: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """[Cohesive-Pipeline] Normalize either a `mindie-bridge.model-ceiling/1` envelope or direct point mapping."""
-    default_prov = "sim-builtin-baseline"
+    """Project the canonical serving plan and its companion solve evidence."""
     if isinstance(raw_outcome, Mapping) and isinstance(raw_outcome.get("solve"), Mapping):
         solve = raw_outcome["solve"]
-        rec_dep = solve.get("recommended_deployment") if isinstance(solve.get("recommended_deployment"), Mapping) else {}
-        best_cfg = rec_dep.get("best_configuration") if isinstance(rec_dep.get("best_configuration"), Mapping) else None
-        ledger = solve.get("capacity_ledger") if isinstance(solve.get("capacity_ledger"), Mapping) else {}
-
+        if (solve.get("domain_outcome") == "partial"
+                or (solve.get("deployment_outcome") or {}).get("status") == "budget_incomplete"):
+            raise _CeilingSimWorkerError(
+                "The cell solver stopped with incomplete coverage", error_code="SIM_BUDGET_EXHAUSTED", retryable=True,
+            )
         feasible = solve.get("feasible")
         if type(feasible) is not bool:
             raise CeilingUsageError("Causal solve lacks a feasibility verdict", error_code="INVALID_CEILING_OUTCOME")
-        infeasible_reason: str | None = None
-        if not feasible:
-            if best_cfg and best_cfg.get("infeasible_reason"):
-                infeasible_reason = str(best_cfg["infeasible_reason"])
-            elif isinstance(rec_dep.get("infeasible_summary"), Sequence) and rec_dep["infeasible_summary"]:
-                first_inf = rec_dep["infeasible_summary"][0]
-                if isinstance(first_inf, Mapping) and first_inf.get("reason"):
-                    infeasible_reason = str(first_inf["reason"])
-            if not infeasible_reason:
-                infeasible_reason = str(solve.get("deployment_outcome") or "infeasible_sla_or_hbm")
+        plan = solve.get("serving_plan")
+        kpis = plan.get("kpi_receipt") if isinstance(plan, Mapping) else None
+        kpis = kpis if isinstance(kpis, Mapping) else {}
+        deployment = solve.get("recommended_deployment") or {}
+        winner = deployment.get("best_configuration") or {}
+        diagnostic = solve.get("infeasible_receipt")
+        infeasible_reason = None if feasible else (diagnostic or {}).get("reason") or solve.get("error_code") or "infeasible_sla_or_hbm"
+        if cell.deployment_mode == "pd_decode" and infeasible_reason == "fleet_checkpoint_hbm_oom":
+            infeasible_reason = "decode_hbm_oom"
 
-        best = best_cfg or {}
-        ttft_ms = _cell_metric(best.get("ttft_ms"))
-        tpot_ms = _cell_metric(best.get("effective_tpot_ms", best.get("decode_step_ms")))
-        goodput_out = 0.0
-        goodput_pre = 0.0
-        batch = best.get("b_feasible")
-        if feasible and cell.deployment_mode != "pd_prefill":
-            output_metric = "decode_tps_per_die" if cell.deployment_mode == "pd_decode" else "e2e_tps_per_die"
-            output_rate = best.get(output_metric)
-            if output_rate is None and cell.deployment_mode == "colocated":
-                output_rate = best.get("sustainable_tps_per_die")
-            goodput_out = _cell_metric(output_rate)
-        if feasible and cell.deployment_mode != "pd_decode":
-            prefill_rps_die = _cell_metric(best.get("prefill_rps_per_die"))
-            if prefill_rps_die is None:
-                rate_key = "prefill_kv_rps" if cell.deployment_mode == "pd_disaggregated" else "sustainable_rps"
-                dies_key = "prefill_used_dies" if cell.deployment_mode == "pd_disaggregated" else "used_dies"
-                prefill_rps = _cell_metric(best.get(rate_key))
-                prefill_dies = best.get(dies_key)
-                if prefill_rps is not None and type(prefill_dies) is int and prefill_dies > 0:
-                    prefill_rps_die = prefill_rps / prefill_dies
-            goodput_pre = prefill_rps_die * cell.prompt_tokens if prefill_rps_die is not None else None
-        _require_cell_metrics(cell, feasible=feasible, ttft=ttft_ms, tpot=tpot_ms,
-                              prefill=goodput_pre, output=goodput_out, batch=batch)
+        ttft_ms = tpot_ms = None
+        goodput_pre = goodput_out = 0.0
+        batch = 0
+        if feasible:
+            if cell.deployment_mode != "pd_decode":
+                ttft_ms = _cell_metric(_receipt_metric(kpis, "ttft_service_ms", winner, "ttft_ms"))
+                if cell.deployment_mode == "pd_disaggregated":
+                    dies = winner.get("prefill_used_dies")
+                    if type(dies) is not int or dies <= 0:
+                        raise CeilingUsageError(
+                            "Feasible disaggregated ceiling cell lacks a positive prefill die count",
+                            error_code="CEILING_METRICS_UNCONFIRMED",
+                        )
+                else:
+                    dies = winner.get("used_dies", kpis.get("used_dies"))
+                if winner.get("prefill_rps_per_die") is not None:
+                    prefill_rps_die = _cell_metric(winner["prefill_rps_per_die"])
+                else:
+                    rps = _cell_metric(_receipt_metric(kpis, "qps", winner, "qps"))
+                    if rps is None:
+                        rps = _cell_metric(winner.get("sustainable_rps"))
+                    prefill_rps_die = rps / dies if rps is not None and type(dies) is int and dies > 0 else None
+                goodput_pre = prefill_rps_die * cell.prompt_tokens if prefill_rps_die is not None else None
+            if cell.deployment_mode != "pd_prefill":
+                tpot_ms = _cell_metric(_receipt_metric(kpis, "tpot_mean_ctx_ms", winner, "effective_tpot_ms"))
+                if cell.deployment_mode == "pd_decode":
+                    rate = _receipt_metric(kpis, "decode_only_tps_per_decode_die", winner, "decode_tps_per_die")
+                else:
+                    rate = _receipt_metric(kpis, "goodput_tps_per_allocated_die", winner, "e2e_tps_per_die")
+                goodput_out = _cell_metric(rate)
+            batch = _receipt_metric(kpis, "b_goodput_opt", winner, "b_feasible")
+            if batch is None:
+                batch = kpis.get("b_active_per_dp")
+            _require_cell_metrics(cell, feasible=feasible, ttft=ttft_ms, tpot=tpot_ms,
+                                  prefill=goodput_pre, output=goodput_out, batch=batch)
 
         receipts = _ceiling_memory_receipts(cell, solve, feasible=feasible)
+        if feasible and (not kpis or plan.get("schema") != _SERVING_PLAN_SCHEMA):
+            raise CeilingUsageError("Feasible solve lacks a sealed serving plan", error_code="INVALID_CEILING_OUTCOME")
         memory = max(receipts, key=lambda receipt: receipt["total_used_bytes"], default=None)
-        hbm_cap = _safe_float(ledger.get("hbm_capacity_gib")) or _safe_float(sku_info.get("memory_gib")) or 0.0
+        hbm_cap = _safe_float(sku_info.get("memory_gib")) or 0.0
         hbm_used = hbm_usable = None
         if memory is not None:
-            hbm_cap = memory["installed_hbm_bytes"] / (1 << 30)
-            hbm_used = memory["total_used_bytes"] / (1 << 30)
-            hbm_usable = memory["usable_hbm_budget_bytes"] / (1 << 30)
-            if any(not receipt["fits_hbm"] for receipt in receipts):
-                feasible = False
-                infeasible_reason = "hbm_oom"
-                goodput_out = goodput_pre = 0.0
+            hbm_cap = memory["installed_hbm_bytes"] / _BYTES_PER_GIB
+            hbm_used = memory["total_used_bytes"] / _BYTES_PER_GIB
+            hbm_usable = memory["usable_hbm_budget_bytes"] / _BYTES_PER_GIB
+            if feasible and any(not receipt["fits_hbm"] for receipt in receipts):
+                raise CeilingUsageError("Serving plan contradicts its memory receipts", error_code="INVALID_CEILING_OUTCOME")
         hbm_util = round(hbm_used / hbm_usable, 4) if hbm_used is not None and hbm_usable else None
 
         roofline_block, eff4d_block, top_fams = _winner_efficiency(solve)
-        pd_analysis = _compute_pd_analysis_from_row(
-            cell,
-            best_cfg,
-            ledger,
-            available_bw_override=_safe_float(solve_kwargs.get("kv_transfer_bw_gbps")),
-        )
-        provenance = str(raw_outcome.get("provenance") or solve.get("provenance") or default_prov)
         return {
+            "schema": _CELL_ARTIFACT_SCHEMA,
             "unit_id": unit_id,
             "unit_key": unit_key,
             "sku": cell.sku,
@@ -1857,25 +1707,39 @@ def _normalize_cell_outcome(
             "sla": {"ttft_sla_ms": cell.ttft_sla_ms, "tpot_sla_ms": cell.tpot_sla_ms},
             "feasible": feasible,
             "infeasible_reason": infeasible_reason,
+            "domain_outcome": "ok" if feasible else "infeasible",
+            "error_code": solve.get("error_code"),
+            "infeasible_receipt": diagnostic,
+            "serving_plan": plan,
+            "coverage_receipt": solve.get("coverage_receipt"),
+            "resolved_deployment_bindings": solve.get("resolved_deployment_bindings"),
+            "quantization": {"weight": cell.quant, "kv_cache": cell.kv_cache_dtype},
+            "accelerator_use": (raw_outcome.get("efficiency_4d") or {}).get("accelerator_use"),
+            "modeled_target": {"scope": "model", "deployment_mode": cell.deployment_mode, "solve_mode": cell.solve_mode},
             "is_pareto_optimal": False,
-            "provenance": provenance,
+            "provenance": raw_outcome.get("provenance") or solve.get("provenance") or "sim-builtin-baseline",
             "calibration_overlay": raw_outcome.get("calibration_overlay") or solve.get("calibration_overlay"),
-            "parallel": _extract_parallel_block(cell.deployment_mode, best_cfg, cell.num_devices),
+            "parallel": _extract_parallel_block(cell.deployment_mode, winner),
             "metrics": {
-                "ttft_ms": round(ttft_ms, 6) if ttft_ms is not None else None,
-                "tpot_ms": round(tpot_ms, 6) if tpot_ms is not None else None,
-                "goodput_output_tps_per_die": round(goodput_out, 4),
-                "goodput_prefill_tps_per_die": round(goodput_pre, 4),
-                "max_batch_feasible": batch if feasible else 0,
+                "ttft_ms": ttft_ms,
+                "tpot_ms": tpot_ms,
+                "goodput_output_tps_per_die": goodput_out,
+                "goodput_prefill_tps_per_die": goodput_pre,
+                "prefill_input_tps": cell.prompt_tokens * 1000 / ttft_ms if ttft_ms else None,
+                "operating_batch": batch if feasible else None,
+                "max_batch_feasible": 0 if not feasible else (
+                    kpis.get("b_sla_max") if kpis.get("b_sla_certified_global") else None
+                ),
+                "max_batch_capacity": kpis.get("b_vram_max"),
                 "hbm_used_gib_per_die": round(hbm_used, 3) if hbm_used is not None else None,
                 "hbm_capacity_gib_per_die": round(hbm_cap, 3) if hbm_cap > 0 else None,
                 "hbm_utilization": hbm_util,
-                "hbm_usable_gib_per_die": round(hbm_usable, 3) if hbm_usable else None,
+                "hbm_usable_gib_per_die": round(hbm_usable, 3) if hbm_usable is not None else None,
             },
             "roofline": roofline_block,
             "efficiency_4d": eff4d_block,
             "top_bottleneck_families": top_fams,
-            "pd_analysis": pd_analysis,
+            "pd_analysis": _project_pd_analysis(cell, winner, kpis),
         }
 
     if not isinstance(raw_outcome, AnalyticalCellOutcome) or type(raw_outcome.feasible) is not bool:
@@ -1883,14 +1747,18 @@ def _normalize_cell_outcome(
             "Evaluator must return an analytical outcome or a causal solve receipt", error_code="INVALID_CEILING_OUTCOME",
         )
     metrics = raw_outcome.metrics
-    required_fields = CeilingMetrics.__required_keys__
-    if not isinstance(metrics, Mapping) or not required_fields <= metrics.keys():
-        raise CeilingUsageError("Analytical outcome has incomplete metrics", error_code="INVALID_CEILING_OUTCOME")
+    if not isinstance(metrics, Mapping):
+        raise CeilingUsageError("Analytical outcome has invalid metrics", error_code="INVALID_CEILING_OUTCOME")
     _require_cell_metrics(
-        cell, feasible=raw_outcome.feasible, ttft=metrics["ttft_ms"], tpot=metrics["tpot_ms"],
-        prefill=metrics["goodput_prefill_tps_per_die"], output=metrics["goodput_output_tps_per_die"],
-        batch=metrics["max_batch_feasible"],
+        cell, feasible=raw_outcome.feasible, ttft=metrics.get("ttft_ms"), tpot=metrics.get("tpot_ms"),
+        prefill=metrics.get("goodput_prefill_tps_per_die"), output=metrics.get("goodput_output_tps_per_die"),
+        batch=metrics.get("max_batch_feasible"),
     )
+    metrics = {
+        "ttft_ms": None, "tpot_ms": None, "goodput_output_tps_per_die": 0.0, "goodput_prefill_tps_per_die": 0.0,
+        "max_batch_feasible": 0, "hbm_used_gib_per_die": None, "hbm_usable_gib_per_die": None,
+        "hbm_capacity_gib_per_die": None, "hbm_utilization": None, **metrics,
+    }
     for name, value in metrics.items():
         if name == "max_batch_feasible":
             valid = type(value) is int and value >= 0
@@ -1916,12 +1784,9 @@ def _normalize_cell_outcome(
             pd_block["kv_transfer_headroom_ratio"] = round(avail_bw / req_bw, 4)
         hr = _safe_float(pd_block.get("kv_transfer_headroom_ratio"))
         pd_block.setdefault("kv_transfer_bound", hr is not None and hr < KV_TRANSFER_HEADROOM_MIN_RATIO)
-    elif cell.deployment_mode == "pd_disaggregated":
-        pd_block = _compute_pd_analysis_from_row(
-            cell, None, None, available_bw_override=_safe_float(solve_kwargs.get("kv_transfer_bw_gbps")),
-        )
 
     return {
+        "schema": _CELL_ARTIFACT_SCHEMA,
         "unit_id": unit_id,
         "unit_key": unit_key,
         "sku": cell.sku,
@@ -1936,7 +1801,7 @@ def _normalize_cell_outcome(
         "provenance": raw_outcome.provenance,
         "calibration_overlay": raw_outcome.calibration_overlay,
         "parallel": raw_outcome.parallel if raw_outcome.parallel is not None
-        else _extract_parallel_block(cell.deployment_mode, None, cell.num_devices),
+        else _extract_parallel_block(cell.deployment_mode, None),
         "metrics": dict(metrics),
         "roofline": raw_outcome.roofline or {"prefill": None, "decode": None},
         "efficiency_4d": raw_outcome.efficiency_4d or {"prefill": None, "decode": None},
@@ -2016,9 +1881,8 @@ def enrich_pd_vs_colocated_analysis(points: list[dict[str, Any]]) -> None:
             pd_block["pd_vs_colocated_goodput_ratio"] = None
             pd_block["pd_recommended"] = True
         elif pt.get("feasible") and base.get("feasible") and base_tps and base_tps > 0.0 and pd_tps is not None:
-            ratio = round(pd_tps / base_tps, 4)
-            pd_block["pd_vs_colocated_goodput_ratio"] = ratio
-            pd_block["pd_recommended"] = ratio > PD_RECOMMENDATION_MIN_RATIO
+            pd_block["pd_vs_colocated_goodput_ratio"] = round(pd_tps / base_tps, 4)
+            pd_block["pd_recommended"] = pd_tps > base_tps
         else:
             pd_block["pd_vs_colocated_goodput_ratio"] = None
             pd_block["pd_recommended"] = False
@@ -2035,7 +1899,9 @@ def _dominates(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
     ma = a.get("metrics") or {}
     mb = b.get("metrics") or {}
 
-    if (a.get("deployment_mode") == "pd_prefill") != (b.get("deployment_mode") == "pd_prefill"):
+    standalone = {"pd_prefill", "pd_decode"}
+    roles = {a.get("deployment_mode"), b.get("deployment_mode")}
+    if roles & standalone and len(roles) != 1:
         return False
     a_tps, b_tps = _point_goodput(a), _point_goodput(b)
 
@@ -2110,6 +1976,10 @@ def compute_pareto_frontier(points: list[dict[str, Any]]) -> list[dict[str, Any]
                         "goodput_output_tps_per_die": (points[i].get("metrics") or {}).get(
                             "goodput_output_tps_per_die"
                         ),
+                        "goodput_prefill_tps_per_die": (points[i].get("metrics") or {}).get(
+                            "goodput_prefill_tps_per_die"
+                        ),
+                        "prefill_input_tps": (points[i].get("metrics") or {}).get("prefill_input_tps"),
                         "tpot_ms": (points[i].get("metrics") or {}).get("tpot_ms"),
                         "ttft_ms": (points[i].get("metrics") or {}).get("ttft_ms"),
                         "provenance": points[i].get("provenance"),
@@ -2150,8 +2020,8 @@ def compute_sku_comparison_matrix(points: Sequence[Mapping[str, Any]]) -> list[d
                 if a.get("sku") == b.get("sku"):
                     continue
                 ma, mb = a.get("metrics") or {}, b.get("metrics") or {}
-                a_tps = _safe_float(ma.get("goodput_output_tps_per_die"))
-                b_tps = _safe_float(mb.get("goodput_output_tps_per_die"))
+                a_tps = _point_goodput(a)
+                b_tps = _point_goodput(b)
                 a_tpot = _safe_float(ma.get("tpot_ms"))
                 b_tpot = _safe_float(mb.get("tpot_ms"))
                 a_ttft = _safe_float(ma.get("ttft_ms"))
@@ -2164,6 +2034,8 @@ def compute_sku_comparison_matrix(points: Sequence[Mapping[str, Any]]) -> list[d
                         "deployment_mode": gkey[1],
                         "context": {"prompt_tokens": gkey[2], "output_tokens": gkey[3]},
                         "sla": {"ttft_sla_ms": gkey[4], "tpot_sla_ms": gkey[5]},
+                        "goodput_metric": ("input_tokens_per_second_per_die" if gkey[1] == "pd_prefill"
+                                           else "output_tokens_per_second_per_die"),
                         "goodput_tps_per_die_ratio": (
                             round(b_tps / a_tps, 4) if (a_tps and a_tps > 0 and b_tps is not None) else None
                         ),
@@ -2239,8 +2111,8 @@ def render_ceiling_summary_markdown(report: Mapping[str, Any]) -> str:
         [
             "",
             "## Pareto Frontier & SLA Grid",
-            "| SKU | Dies | Mode | Context | SLA (TTFT/TPOT ms) | Feasible | Parallel | TTFT (ms) | TPOT (ms) | Goodput (tok/s/die) | HBM (GiB) | Pareto |",
-            "| --- | ---: | --- | --- | --- | :---: | --- | ---: | ---: | ---: | ---: | :---: |",
+            "| SKU | Dies | Mode | Context | SLA (TTFT/TPOT ms) | Feasible | Parallel | TTFT (ms) | TPOT (ms) | Goodput (tok/s/die) | Operating batch | Certified maximum | HBM (GiB) | Pareto |",
+            "| --- | ---: | --- | --- | --- | :---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
         ]
     )
     for pt in points:
@@ -2250,11 +2122,14 @@ def render_ceiling_summary_markdown(report: Mapping[str, Any]) -> str:
         ctx_str = f"{ctx.get('prompt_tokens', '-')}:{ctx.get('output_tokens', '-')}"
         sla_str = f"{_fmt_num(sla.get('ttft_sla_ms'), 0)}/{_fmt_num(sla.get('tpot_sla_ms'), 1)}"
         hbm_str = f"{_fmt_num(met.get('hbm_used_gib_per_die'), 1)}/{_fmt_num(met.get('hbm_capacity_gib_per_die'), 0)}"
+        feasible = pt.get("feasible")
+        verdict = "unverified" if feasible is None else "yes" if feasible else "no"
         lines.append(
             f"| {pt.get('sku')} | {pt.get('num_devices')} | {pt.get('deployment_mode')} | {ctx_str} | "
-            f"{sla_str} | {'yes' if pt.get('feasible') else 'no'} | {_format_parallel_cell(pt.get('parallel'))} | "
+            f"{sla_str} | {verdict} | {_format_parallel_cell(pt.get('parallel'))} | "
             f"{_fmt_num(met.get('ttft_ms'), 2)} | {_fmt_num(met.get('tpot_ms'), 2)} | "
-            f"{_fmt_num(_point_goodput(pt), 2)} | {hbm_str} | "
+            f"{_fmt_num(_point_goodput(pt), 2)} | {_fmt_num(met.get('operating_batch'), 0)} | "
+            f"{_fmt_num(met.get('max_batch_feasible'), 0)} | {hbm_str} | "
             f"{'★' if pt.get('is_pareto_optimal') else ''} |"
         )
 
@@ -2543,7 +2418,7 @@ def build_model_ceiling_campaign_spec(
     tpot_sla_ms: float | Sequence[float | None] | str | None = _UNSET,
     quant: str | None = None,
     kv_cache_dtype: str | None = None,
-    stack: str = "vllm-ascend",
+    stack: str = DEFAULT_SERVING_STACK,
     mode: str | None = None,
     solve_mode: str | None = None,
     calibration_bundle: Path | str | Mapping[str, Any] | None = None,
@@ -2566,15 +2441,19 @@ def build_model_ceiling_campaign_spec(
     tuple[CeilingGridCell, ...],
 ]:
     """Validate inputs read-only and construct deterministic `CampaignSpec` for Workflow 3."""
+    import mindie_agent.integrations.sim_adapter as sim_bridge
+
     sim_bridge.assert_dev_zero_ctx()
     norm_stack = _normalize_stack(stack)
     norm_solve_mode = _normalize_solve_mode(mode, solve_mode)
     raw_mode, expanded_modes = validate_ceiling_deployment_mode(deployment_mode)
     raw_skus = _parse_sku_tokens(sku, skus)
-    sku_inventory = {row["sku"]: row for row in sim_bridge.list_sim_hardware_skus()}
+    hardware_targets = tuple(map(_resolve_hardware_target, raw_skus))
+    sku_inventory = {name: sim_bridge.ceiling_hardware_facts(name)
+                     for name in dict.fromkeys(name for name, _ in hardware_targets)}
     targets = tuple(dict.fromkeys(
         (name, preset or sku_inventory[name]["default_topology_preset"])
-        for name, preset in map(_resolve_hardware_target, raw_skus)
+        for name, preset in hardware_targets
     ))
     parsed_skus = tuple(dict.fromkeys(name for name, _ in targets))
     parsed_devices = parse_num_devices(num_devices)
@@ -2592,8 +2471,23 @@ def build_model_ceiling_campaign_spec(
         calibration_data_home=calibration_data_home,
     )
 
-    clean_quant = quant.strip() if isinstance(quant, str) and quant.strip() else None
-    clean_kv = kv_cache_dtype.strip() if isinstance(kv_cache_dtype, str) and kv_cache_dtype.strip() else None
+    clean_quant = clean_kv = None
+    if quant and quant.casefold() not in {"auto", "none", "from-blueprint"}:
+        from mindie_agent.workflows.model_advisor import _map_quant_for_sim
+
+        clean_quant = _map_quant_for_sim({}, "auto", quant)
+    if kv_cache_dtype:
+        from mindie_agent.workflows.model_advisor import _map_kv_dtype_for_sim
+
+        clean_kv = _map_kv_dtype_for_sim(kv_cache_dtype)
+    solver_options = dict(solve_kwargs or {})
+    model_cap = solver_options.get("max_model_len")
+    if model_cap is not None and (
+        type(model_cap) is not int or any(prompt + output > model_cap for prompt, output in parsed_contexts)
+    ):
+        raise CeilingUsageError(
+            "Every prompt + output length must fit within max_model_len.", error_code="INVALID_CONTEXT_LENGTH",
+        )
     cells = _build_grid_cells(
         targets=targets,
         device_counts=parsed_devices,
@@ -2618,6 +2512,7 @@ def build_model_ceiling_campaign_spec(
             **cell.to_params(),
             "model_id": model_target.model_id,
             "model_digest": model_target.model_digest,
+            "solve_kwargs": solver_options,
             "calibration_bundle_sha256": sku_bundle_sha,
             "allow_cross_sku_overlay": bool(allow_cross_sku_overlay),
         }
@@ -2667,7 +2562,7 @@ def build_model_ceiling_campaign_spec(
         "cann_version": cann_version,
         "allow_cross_sku_overlay": bool(allow_cross_sku_overlay),
         "out_dir": str(out_dir) if out_dir is not None else None,
-        "solve_kwargs": dict(solve_kwargs or {}),
+        "solve_kwargs": solver_options,
         "target": placement_meta["target"],
         "force_local": placement_meta["force_local"],
         "placement": placement_meta,
@@ -2735,9 +2630,12 @@ def _make_ceiling_executor(
     offload_decision: Any = None,
     offload_policy: Any = None,
     offload_remote_runner: Any = None,
-    sim_timeout_s: float | None = None,
+    sim_timeout_s: float,
+    deadline: Deadline,
 ) -> Any:
     def _execute(ctx: UnitContext) -> UnitExecutionResult:
+        import mindie_agent.integrations.sim_adapter as sim_bridge
+
         ctx.raise_if_cancelled()
         sim_bridge.assert_dev_zero_ctx()
         uid = ctx.unit_spec.unit_id
@@ -2749,6 +2647,7 @@ def _make_ceiling_executor(
             effective_cell_bundle = str(overlay["bundle_path"])
 
         try:
+            is_preview = cell.solve_mode == _ANALYTICAL_PREVIEW_MODE and cell_evaluator is None
             if cell_evaluator is not None:
                 raw_outcome = cell_evaluator(
                     cell,
@@ -2757,14 +2656,18 @@ def _make_ceiling_executor(
                     allow_cross_sku_overlay=allow_cross_sku_overlay,
                     solve_kwargs=solve_kwargs,
                 )
-            elif cell.solve_mode == "analytical":
-                raw_outcome = _evaluate_cell_analytical_via_bridge(
-                    cell,
-                    model_target,
-                    effective_cell_bundle,
-                    allow_cross_sku_overlay=allow_cross_sku_overlay,
-                    sku_info=sku_info,
-                    solve_kwargs=solve_kwargs,
+            elif is_preview:
+                raw_outcome = AnalyticalCellOutcome(
+                    feasible=False,
+                    metrics={
+                        "ttft_ms": None, "tpot_ms": None, "max_batch_feasible": 0,
+                        "goodput_output_tps_per_die": 0.0, "goodput_prefill_tps_per_die": 0.0,
+                        "hbm_used_gib_per_die": None, "hbm_utilization": None,
+                        "hbm_capacity_gib_per_die": None, "hbm_usable_gib_per_die": None,
+                    },
+                    provenance="analytical-roofline-preview",
+                    infeasible_reason="feasibility_unverified",
+                    roofline=_preview_cell_roofline(cell, model_target, sku_info),
                 )
             else:
                 raw_outcome = _evaluate_cell_causal_via_bridge(
@@ -2773,33 +2676,58 @@ def _make_ceiling_executor(
                     effective_cell_bundle,
                     allow_cross_sku_overlay=allow_cross_sku_overlay,
                     solve_kwargs=solve_kwargs,
+                    cancel_token=ctx.cancel_token,
                     offload_decision=offload_decision,
                     offload_policy=offload_policy,
                     offload_remote_runner=offload_remote_runner,
-                    sim_timeout_s=sim_timeout_s,
+                    deadline=deadline.tighter(Deadline.from_timeout(sim_timeout_s, cleanup_grace_s=_CELL_CLEANUP_GRACE_S)),
                 )
+                solve = raw_outcome["solve"]
+                if solve.get("domain_outcome") == "partial" and (frontier := solve.get("pareto_frontier")):
+                    path = ctx.work_dir / "partial_candidate_frontier.json"
+                    evidence = {
+                        "unit_id": uid, "pareto_frontier": frontier, "coverage_receipt": solve.get("coverage_receipt"),
+                    }
+                    atomic_write_text(path, json.dumps(evidence, ensure_ascii=False, allow_nan=False), mode=0o600)
+                    ctx.register_artifact(path.name, path, kind="ceiling_partial_candidate_frontier")
             point = _normalize_cell_outcome(
                 cell,
                 uid,
                 ctx.idempotency_key,
                 raw_outcome,
                 sku_info=sku_info,
-                solve_kwargs=solve_kwargs,
             )
+            if is_preview:
+                point.update(domain_outcome="preview", feasible=None, infeasible_reason=None)
         except TimeoutError:
             raise
         except CalibrationSkuMismatchError:
             raise
-        except Exception as exc:
-            err_code = str(getattr(exc, "error_code", None) or getattr(exc, "code", None) or type(exc).__name__)
+        except _CeilingSimWorkerError as exc:
+            budget_exhausted = exc.error_code == "SIM_BUDGET_EXHAUSTED" or deadline.is_expired()
+            if budget_exhausted:
+                return _budget_exhausted()
             return UnitExecutionResult(
-                state=UnitState.FAILED_TERMINAL,
-                failure_class=FailureClass.TERMINAL_CONFIG,
-                error_code=err_code,
-                message=str(exc)[:1024],
-                summary={"sku": cell.sku, "deployment_mode": cell.deployment_mode, "error_code": err_code},
+                state=UnitState.FAILED_RETRYABLE if exc.retryable else UnitState.FAILED_TERMINAL,
+                failure_class=FailureClass.RETRYABLE_TRANSIENT if exc.retryable else FailureClass.TERMINAL_CONFIG,
+                error_code=exc.error_code,
+                message=str(exc),
             )
 
+        config_artifacts = ()
+        if isinstance(model_target.sim_input, Mapping) and (point.get("serving_plan") or point.get("infeasible_receipt")):
+            config_dir = ctx.work_dir / "reproduction"
+            config_path = config_dir / "config.json"
+            config = model_target.sim_input
+            atomic_write_text(config_path, json.dumps(config, ensure_ascii=False, sort_keys=True), mode=0o600)
+            config_artifact = ctx.register_artifact("config.json", config_path, kind="model_reproduction_config")
+            config_artifacts = (config_artifact,)
+            point["reproduction"] = {"config": str(config_path), "config_sha256": config_artifact.sha256}
+            for key, command in (("serving_plan", "repro_cmd"), ("infeasible_receipt", "suggested_cmd")):
+                if receipt := point.get(key):
+                    point[key] = bind_sim_reproduction(
+                        receipt, command, config_path, weight_format=cell.quant, kv_cache_dtype=cell.kv_cache_dtype,
+                    )
         point_text = json.dumps(point, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
         point_path = ctx.work_dir / "cell_result.v1.json"
         atomic_write_text(point_path, point_text, mode=0o600)
@@ -2811,7 +2739,11 @@ def _make_ceiling_executor(
         )
         return UnitExecutionResult(
             state=UnitState.SUCCEEDED,
-            artifacts=(art,),
+            artifacts=(art, *config_artifacts),
+            domain_result=DomainResult(DomainVerdict.OK, ExitCode.OK) if point["feasible"] or is_preview else DomainResult(
+                DomainVerdict.INFEASIBLE, ExitCode.DOMAIN_GATE_3,
+                point.get("error_code") or "SIM_NO_ADMISSIBLE_PLACEMENT", point["infeasible_reason"],
+            ),
             summary={
                 "sku": cell.sku,
                 "num_devices": cell.num_devices,
@@ -2825,6 +2757,16 @@ def _make_ceiling_executor(
     return _execute
 
 
+def _budget_exhausted() -> UnitExecutionResult:
+    return UnitExecutionResult(
+        state=UnitState.FAILED_RETRYABLE, failure_class=FailureClass.RETRYABLE_TRANSIENT,
+        error_code="SIM_BUDGET_EXHAUSTED", message=_BUDGET_REMEDIATION,
+        domain_result=DomainResult(
+            DomainVerdict.PARTIAL, ExitCode.DOMAIN_GATE_3, "SIM_BUDGET_EXHAUSTED", _BUDGET_REMEDIATION,
+        ),
+    )
+
+
 def _make_finalize_hook(
     *,
     model_target: ResolvedModelTarget,
@@ -2836,48 +2778,29 @@ def _make_finalize_hook(
     out_dir: Path | None,
     out_json_file: Path | None,
     offload_info: Mapping[str, Any] | None = None,
-) -> Any:
+) -> Callable[[sqlite3.Connection, Path, CampaignState, Mapping[str, int]], tuple[ArtifactRecord, ...]]:
     """[Cohesive-Pipeline] Aggregate persisted cell artifacts into atomic JSON, Markdown, and CSV outputs."""
 
-    def _before_finalize(
-        conn: sqlite3.Connection,
-        campaign_dir: Path,
-        _final_state: CampaignState,
+    def _render_report(
+        cell_artifacts: Iterable[tuple[str, str, str]],
+        campaign_id: str,
+        final_state: CampaignState,
         counts: Mapping[str, int],
-    ) -> tuple[ArtifactRecord, ...]:
-        camp_row = conn.execute(
-            "SELECT campaign_id, active_generation FROM campaigns LIMIT 1"
-        ).fetchone()
-        campaign_id = str(camp_row["campaign_id"]) if camp_row is not None else campaign_dir.name
-        active_gen = int(camp_row["active_generation"]) if camp_row is not None else 1
-
-        # Load every SUCCEEDED unit's persisted cell_result.v1.json in deterministic unit order.
-        rows = conn.execute(
-            """
-            SELECT u.unit_id, a.path
-            FROM work_units u
-            JOIN artifacts a
-              ON a.campaign_id = u.campaign_id AND a.unit_id = u.unit_id
-            WHERE u.campaign_id = ?
-              AND u.state = 'SUCCEEDED'
-              AND a.kind = 'ceiling_cell'
-              AND a.quarantined = 0
-            ORDER BY u.unit_order, u.unit_id, a.created_at_utc DESC
-            """,
-            (campaign_id,),
-        ).fetchall()
-
+        *,
+        budget_exhausted: bool = False,
+    ) -> tuple[str, str, str]:
         points: list[dict[str, Any]] = []
         seen_units: set[str] = set()
         load_warnings: list[str] = []
-        for row in rows:
-            uid = str(row["unit_id"])
+        for uid, path, digest in cell_artifacts:
             if uid in seen_units:
                 continue
             seen_units.add(uid)
-            cell_path = Path(str(row["path"]))
             try:
-                parsed = json.loads(cell_path.read_text(encoding="utf-8"))
+                raw = Path(path).read_bytes()
+                if hashlib.sha256(raw).hexdigest() != digest:
+                    raise CeilingUsageError(f"Ceiling cell digest mismatch for {uid}", error_code="CAMPAIGN_ARTIFACT_CORRUPT")
+                parsed = json.loads(raw)
             except TimeoutError:
                 raise
             except (OSError, json.JSONDecodeError) as exc:
@@ -2891,22 +2814,30 @@ def _make_finalize_hook(
         sku_matrix = compute_sku_comparison_matrix(points)
 
         cal_block, report_prov, cal_warnings = _build_report_calibration_overlay_block(overlays_by_sku, points)
-        if cal_block["applied"]:
-            confidence_tier = "calibrated"
-        elif solve_mode == "analytical":
-            confidence_tier = "analytical_lower_bound"
-        else:
-            confidence_tier = "causal_sim"
+        has_preview = any(pt.get("domain_outcome") == "preview" for pt in points)
+        confidence_tier = "analytical_preview" if has_preview else "calibrated" if cal_block["applied"] else "causal_sim"
+        if has_preview:
+            report_prov = "analytical-roofline-preview"
 
         feasible_cnt = sum(1 for pt in points if pt.get("feasible"))
-        infeasible_cnt = sum(1 for pt in points if not pt.get("feasible"))
+        infeasible_cnt = sum(1 for pt in points if pt.get("feasible") is False)
         offload_warnings = (
             [str(offload_info["notice"])]
             if isinstance(offload_info, Mapping) and offload_info.get("notice")
             else []
         )
         all_warnings = [*cal_warnings, *offload_warnings, *load_warnings]
-
+        complete = final_state is CampaignState.SUCCEEDED and len(points) == counts["total"]
+        infeasible = complete and bool(points) and infeasible_cnt == len(points)
+        domain_outcome = "infeasible" if infeasible else "ok" if complete else "partial"
+        if complete and has_preview:
+            domain_outcome = "preview"
+        model_report = model_target.to_report_dict()
+        if model_target.source_kind == "catalog" and (
+            model_target.total_params_b is None or model_target.active_params_b is None
+        ):
+            total, active, _ = _catalog_roofline_inputs(model_target.model_id)
+            model_report.update(total_params_b=total / _BYTES_PER_GB, active_params_b=active / _BYTES_PER_GB)
         report: dict[str, Any] = {
             "schema": CEILING_REPORT_SCHEMA,
             "campaign_id": campaign_id,
@@ -2914,8 +2845,9 @@ def _make_finalize_hook(
             "provenance": report_prov,
             "confidence_tier": confidence_tier,
             "solve_mode": solve_mode,
+            "domain_outcome": domain_outcome,
             "dev_zero_ctx_verified": True,
-            "model": model_target.to_report_dict(),
+            "model": model_report,
             "calibration_overlay": cal_block,
             "offload": dict(offload_info) if isinstance(offload_info, Mapping) else None,
             "grid_summary": {
@@ -2936,35 +2868,73 @@ def _make_finalize_hook(
             "sku_comparison_matrix": sku_matrix,
             "warnings": all_warnings,
         }
+        if budget_exhausted:
+            report.update(status="partial_budget_exceeded", error_code="SIM_BUDGET_EXHAUSTED")
+        elif infeasible:
+            report.update(error_code=points[0].get("error_code"), infeasible_reason=points[0]["infeasible_reason"])
 
         report_text = json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
-        summary_md = render_ceiling_summary_markdown(report)
-        pareto_csv = render_pareto_csv(points)
+        return report_text, render_ceiling_summary_markdown(report), render_pareto_csv(points)
 
-        art_root = campaign_dir / "artifacts"
-        report_path = art_root / "ceiling_report.v1.json"
-        summary_path = art_root / "ceiling_summary.md"
-        csv_path = art_root / "pareto_frontier.csv"
+    def _before_finalize(
+        conn: sqlite3.Connection,
+        campaign_dir: Path,
+        final_state: CampaignState,
+        counts: Mapping[str, int],
+    ) -> tuple[ArtifactRecord, ...]:
+        camp_row = conn.execute("SELECT campaign_id, active_generation FROM campaigns LIMIT 1").fetchone()
+        campaign_id = str(camp_row["campaign_id"]) if camp_row is not None else campaign_dir.name
+        active_gen = int(camp_row["active_generation"]) if camp_row is not None else 1
+        rows = conn.execute(
+            """
+            SELECT u.unit_id, a.path, a.sha256
+            FROM work_units u
+            JOIN artifacts a
+              ON a.campaign_id = u.campaign_id AND a.unit_id = u.unit_id
+            WHERE u.campaign_id = ?
+              AND u.state = 'SUCCEEDED'
+              AND a.kind = 'ceiling_cell'
+              AND a.quarantined = 0
+            ORDER BY u.unit_order, u.unit_id, a.created_at_utc DESC
+            """,
+            (campaign_id,),
+        )
+        budget_exhausted = conn.execute(
+            "SELECT 1 FROM work_units WHERE campaign_id = ? AND state = 'FAILED_RETRYABLE' "
+            "AND last_error_code = 'SIM_BUDGET_EXHAUSTED' LIMIT 1",
+            (campaign_id,),
+        ).fetchone() is not None
+        report_text, summary_md, pareto_csv = _render_report(
+            ((row["unit_id"], row["path"], row["sha256"]) for row in rows), campaign_id, final_state, counts,
+            budget_exhausted=budget_exhausted,
+        )
 
-        atomic_write_text(report_path, report_text, mode=0o600)
-        atomic_write_text(summary_path, summary_md, mode=0o600)
-        atomic_write_text(csv_path, pareto_csv, mode=0o600)
-
+        digest = hashlib.sha256(report_text.encode("utf-8")).hexdigest()
+        published_root = campaign_dir / "artifacts"
+        art_root = published_root / "generations" / f"gen_{active_gen}" / digest
+        outputs = (
+            ("ceiling_report.v1.json", "ceiling_report", CEILING_REPORT_SCHEMA, report_text),
+            ("ceiling_summary.md", "ceiling_summary", "mindie-workflow.ceiling-summary/1", summary_md),
+            ("pareto_frontier.csv", "pareto_frontier_csv", "mindie-workflow.pareto-csv/1", pareto_csv),
+        )
+        for name, _, _, content in outputs:
+            atomic_write_text(art_root / name, content, mode=0o600)
+        for name, _, _, content in outputs:
+            atomic_write_text(published_root / name, content, mode=0o600)
         if out_json_file is not None:
             atomic_write_text(out_json_file, report_text, mode=0o644)
         elif out_dir is not None:
-            atomic_write_text(out_dir / "ceiling_report.v1.json", report_text, mode=0o644)
-            atomic_write_text(out_dir / "ceiling_summary.md", summary_md, mode=0o644)
-            atomic_write_text(out_dir / "pareto_frontier.csv", pareto_csv, mode=0o644)
+            for name, _, _, content in outputs:
+                atomic_write_text(out_dir / name, content, mode=0o644)
 
         now = _utc_now_iso()
 
-        def _make_record(name: str, path: Path, kind: str, schema_ver: str, text: str) -> ArtifactRecord:
+        def _make_record(name: str, kind: str, schema_ver: str, text: str) -> ArtifactRecord:
             raw = text.encode("utf-8")
             return ArtifactRecord(
                 artifact_id=f"art_campaign_{kind}_{uuid.uuid4().hex[:12]}",
                 name=name,
-                path=str(path),
+                path=str(art_root / name),
                 kind=kind,
                 schema_version=schema_ver,
                 location_type="local",
@@ -2976,13 +2946,58 @@ def _make_finalize_hook(
                 created_at_utc=now,
             )
 
-        return (
-            _make_record("ceiling_report.v1.json", report_path, "ceiling_report", CEILING_REPORT_SCHEMA, report_text),
-            _make_record("ceiling_summary.md", summary_path, "ceiling_summary", "mindie-workflow.ceiling-summary/1", summary_md),
-            _make_record("pareto_frontier.csv", csv_path, "pareto_frontier_csv", "mindie-workflow.pareto-csv/1", pareto_csv),
-        )
+        return tuple(_make_record(*output) for output in outputs)
 
     return _before_finalize
+
+
+@dataclass(frozen=True, slots=True)
+class _CeilingRunSummary(CampaignSummary):
+    status: str = ""
+    budget_s: float | None = None
+    elapsed_s: float = 0.0
+    c11_active: bool | None = None
+    best_feasible_so_far: Mapping[str, Any] | None = None
+    infeasible_receipt: Mapping[str, Any] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = CampaignSummary.to_dict(self)
+        payload["status"] = self.status
+        if self.status == "partial_budget_exceeded":
+            payload.update(
+                domain_outcome="partial", budget_exceeded=True, budget_s=self.budget_s, elapsed_s=self.elapsed_s,
+                completed_candidates=self.counts["succeeded"], total_candidates=self.counts["total"],
+                c11_active=self.c11_active, best_feasible_so_far=self.best_feasible_so_far,
+                remediation=_BUDGET_REMEDIATION,
+            )
+        else:
+            payload.update(domain_outcome="infeasible", infeasible_receipt=self.infeasible_receipt)
+        return payload
+
+
+def _domain_summary(summary: CampaignSummary, *, error_code: str, message: str, **receipt: Any) -> _CeilingRunSummary:
+    base = {field.name: getattr(summary, field.name) for field in fields(CampaignSummary)}
+    base.update(exit_code=ExitCode.DOMAIN_GATE_3, error_code=error_code, message=message)
+    return _CeilingRunSummary(**base, **receipt)
+
+
+def _best_completed_cell(summary: CampaignSummary, completed_units: set[str]) -> dict[str, Any] | None:
+    best = None
+    best_goodput = 0.0
+    for artifact in summary.artifacts:
+        if artifact.kind != "ceiling_cell" or artifact.unit_id not in completed_units:
+            continue
+        try:
+            point = json.loads(Path(artifact.path).read_bytes())
+        except TimeoutError:
+            raise
+        except (OSError, ValueError) as exc:
+            _LOGGER.warning("Cannot read completed ceiling cell %s: %s", artifact.name, exc)
+            continue
+        if point.get("feasible") and (goodput := _point_goodput(point)) > best_goodput:
+            best_goodput = goodput
+            best = {key: point[key] for key in ("unit_id", "sku", "deployment_mode", "metrics")}
+    return best
 
 
 def run_model_ceiling(
@@ -2997,7 +3012,7 @@ def run_model_ceiling(
     tpot_sla_ms: float | Sequence[float | None] | str | None = _UNSET,
     quant: str | None = None,
     kv_cache_dtype: str | None = None,
-    stack: str = "vllm-ascend",
+    stack: str = DEFAULT_SERVING_STACK,
     mode: str | None = None,
     solve_mode: str | None = None,
     calibration_bundle: Path | str | Mapping[str, Any] | None = None,
@@ -3012,6 +3027,10 @@ def run_model_ceiling(
     local_probe: Any = None,
     offload_remote_runner: Any = None,
     sim_timeout_s: float | None = None,
+    budget_s: float | None = None,
+    requested_workers: int | Literal["auto"] | None = None,
+    allow_slow_local: bool = False,
+    quiet: bool = False,
     out_dir: Path | str | None = None,
     options: WorkflowRunOptions | None = None,
     kernel: CampaignKernel | None = None,
@@ -3020,7 +3039,13 @@ def run_model_ceiling(
     **extra_kwargs: Any,
 ) -> CampaignSummary:
     """Run Workflow 3 (`model-ceiling`) pure-CPU resumable grid evaluation on `CampaignKernel`."""
+    import mindie_agent.integrations.sim_adapter as sim_bridge
+
     sim_bridge.assert_dev_zero_ctx()
+    if isinstance(options, ModelCeilingOptions):
+        budget_s = budget_s if budget_s is not None else options.budget_s
+        allow_slow_local = allow_slow_local or options.allow_slow_local
+    explicit_budget = _resolve_budget_s(budget_s)
     resolved_out_dir, resolved_json_file, opts = _resolve_out_target_and_options(out_dir, options)
     effective_cross_sku = bool(allow_cross_sku_overlay or opts.allow_cross_sku_overlay)
 
@@ -3057,6 +3082,12 @@ def run_model_ceiling(
         solve_kwargs=merged_solve_kw,
     )
 
+    active_kernel = kernel if kernel is not None else CampaignKernel(opts.state_dir)
+    if opts.dry_run:
+        return active_kernel.preview(spec, opts)
+    if opts.resume:
+        active_kernel.preview(spec, opts)
+
     _, expanded_modes = validate_ceiling_deployment_mode(deployment_mode)
     parsed_skus = tuple(dict.fromkeys(c.sku for c in cells))
     parsed_contexts = tuple(dict.fromkeys((c.prompt_tokens, c.output_tokens) for c in cells))
@@ -3065,10 +3096,24 @@ def run_model_ceiling(
     offload_policy: Any = None
     offload_decision: Any = None
     offload_info: dict[str, Any] | None = None
-    if effective_mode != "analytical" and cell_evaluator is None and not opts.dry_run:
-        from mindie_agent.offload.api import OffloadPolicy, WorkloadTier
-        from mindie_agent.offload.router import route_workload
+    if local_probe is None and effective_mode != _ANALYTICAL_PREVIEW_MODE:
+        from mindie_agent.offload.router import probe_local_environment
 
+        local_probe = probe_local_environment(advisor_module=_CeilingSimAdvisor())
+    c11_active = local_probe.c11_accel_active if local_probe is not None else None
+    c11_ready = local_probe.c11_ready if local_probe is not None else None
+    disable_accel = os.environ.get("MINDIE_SIM_DISABLE_ACCEL", "").strip().lower()
+    accel_mode = os.environ.get("MINDIE_SIM_ACCEL", os.environ.get("MINDIE_SIM_ENGINE_BACKEND", "")).strip().lower()
+    if disable_accel in {"1", "true", "yes", "on"} or accel_mode in {"python", "py", "off", "0"}:
+        c11_active = False
+        c11_ready = False
+    if cell_evaluator is None and effective_mode != _ANALYTICAL_PREVIEW_MODE:
+        from mindie_agent.offload.api import OffloadPolicy, WorkloadTier
+        from mindie_agent.offload.router import OffloadRoutingError, route_workload
+
+        worker_grant = requested_workers if requested_workers is not None else merged_solve_kw.get("granted_workers")
+        if worker_grant is None:
+            worker_grant = opts.workers if options is not None else "auto"
         offload_policy = OffloadPolicy(
             tier=WorkloadTier.T1,
             command_domain="workflow",
@@ -3076,22 +3121,50 @@ def run_model_ceiling(
             target=str(target or "auto"),
             force_local=bool(force_local),
             work_units=max(1, len(cells)),
-            outer_timeout_s=max(_resolve_cell_timeout_s(sim_timeout_s) + 15.0, 30.0),
+            requested_jobs=worker_grant,
         )
-        offload_decision = route_workload(
-            offload_policy,
-            local_probe=local_probe,
-            machines=offload_machines,
-        )
+        try:
+            offload_decision = route_workload(offload_policy, local_probe=local_probe, machines=offload_machines)
+        except OffloadRoutingError as exc:
+            if exc.error_code != "HEAVY_LOCAL_WORKLOAD_GUARD" or not (allow_slow_local or explicit_budget is not None):
+                raise
+            offload_decision = route_workload(
+                replace(offload_policy, force_local=True), local_probe=local_probe, machines=offload_machines,
+            )
+        if offload_decision.location == "remote":
+            c11_active = None  # The local probe does not establish the remote worker backend.
+            c11_ready = None
+        elif len(cells) > 1:
+            admission = sim_bridge.evaluate_preflight_admission(
+                "model-ceiling", candidate_count=len(cells),
+                safe_workers=min(spec.concurrency, opts.concurrency, offload_decision.resolved_jobs),
+                c11_active=bool(c11_ready),
+                allow_slow_local=allow_slow_local or force_local, budget_s=explicit_budget,
+            )
+            if not admission.ok:
+                raise PreconditionError(
+                    admission.error_code or admission.status,
+                    f"Local compute insufficient for {admission.command} "
+                    f"({admission.estimated_local_eta_s:g}s estimated).",
+                    " ".join(admission.recommended_actions),
+                )
         offload_info = {
             "location": offload_decision.location,
             "target_host": offload_decision.target_host,
             "resolved_jobs": offload_decision.resolved_jobs,
             "notice": offload_decision.notice,
             "reasons": list(offload_decision.reasons),
+            "local_c11_ready": c11_ready,
         }
 
-    active_kernel = kernel if kernel is not None else CampaignKernel(opts.state_dir)
+    effective_budget = explicit_budget if explicit_budget is not None else (
+        _SLOW_CEILING_BUDGET_S if c11_ready is False else _DEFAULT_CEILING_BUDGET_S
+    )
+    cell_timeout = _resolve_cell_timeout_s(sim_timeout_s, c11_active=c11_ready)
+    if offload_policy is not None:
+        offload_policy = replace(offload_policy, outer_timeout_s=cell_timeout)
+    started = time.monotonic()
+    deadline = Deadline(started + effective_budget, cleanup_grace_s=_CELL_CLEANUP_GRACE_S)
     cells_by_uid = {unit.unit_id: cell for unit, cell in zip(spec.units, cells, strict=True)}
     executor = _make_ceiling_executor(
         cells_by_unit_id=cells_by_uid,
@@ -3105,9 +3178,9 @@ def run_model_ceiling(
         offload_decision=offload_decision,
         offload_policy=offload_policy,
         offload_remote_runner=offload_remote_runner,
-        sim_timeout_s=sim_timeout_s,
+        sim_timeout_s=cell_timeout,
+        deadline=deadline,
     )
-
     finalize_hook = _make_finalize_hook(
         model_target=model_target,
         overlays_by_sku=overlays_by_sku,
@@ -3119,12 +3192,56 @@ def run_model_ceiling(
         out_json_file=resolved_json_file,
         offload_info=offload_info,
     )
-    return active_kernel.run(
-        spec,
-        executor,
-        options=opts,
-        before_finalize_hook=finalize_hook,
-    )
+    completed_units: set[str] = set()
+    loaded_progress = opts.campaign_id is None
+    budget_stop = Event()
+    with SimHeartbeatEmitter(
+        "model-ceiling", total=len(cells), c11_active=c11_active, quiet=quiet,
+        out_dir=resolved_out_dir,
+    ) as progress:
+        if loaded_progress:
+            progress.update(0, len(cells), 0)
+
+        def execute(ctx: UnitContext) -> UnitExecutionResult:
+            nonlocal loaded_progress
+            if not loaded_progress:
+                # Read the persisted successes under the kernel's campaign lock.
+                snapshot = inspect_campaign(ctx.campaign_dir, include_attempts=False)
+                assert snapshot is not None
+                completed_units.update(
+                    unit["unit_id"] for unit in snapshot["units"] if unit["state"] == UnitState.SUCCEEDED.value
+                )
+                loaded_progress = True
+                progress.update(len(completed_units), len(cells), 0)
+            if deadline.is_expired():
+                budget_stop.set()
+                return _budget_exhausted()
+            unit_id = ctx.unit_spec.unit_id
+            completed_units.discard(unit_id)
+            progress.update(len(completed_units), len(cells), 1)
+            try:
+                result = executor(ctx)
+                if result.state is UnitState.SUCCEEDED:
+                    completed_units.add(unit_id)
+                elif result.error_code == "SIM_BUDGET_EXHAUSTED":
+                    budget_stop.set()
+                return result
+            finally:
+                progress.update(len(completed_units), len(cells), 0)
+
+        summary = active_kernel.run(
+            spec, execute, options=opts, stop_event=budget_stop, before_finalize_hook=finalize_hook,
+        )
+        progress.update(summary.counts["succeeded"], len(cells), 0)
+        if summary.error_code == "SIM_BUDGET_EXHAUSTED":
+            progress.fail("partial_budget_exceeded")
+    if summary.error_code == "SIM_BUDGET_EXHAUSTED":
+        return _domain_summary(
+            summary, error_code=summary.error_code, message=summary.message,
+            status="partial_budget_exceeded", budget_s=effective_budget, elapsed_s=time.monotonic() - started,
+            c11_active=c11_active, best_feasible_so_far=_best_completed_cell(summary, completed_units),
+        )
+    return summary
 
 
 def resume_model_ceiling(
@@ -3140,9 +3257,15 @@ def resume_model_ceiling(
     local_probe: Any = None,
     offload_remote_runner: Any = None,
     sim_timeout_s: float | None = None,
+    budget_s: float | None = None,
+    requested_workers: int | Literal["auto"] | None = None,
+    allow_slow_local: bool = False,
+    quiet: bool = False,
     **extra_kwargs: Any,
 ) -> CampaignSummary:
     """Resume a persisted `model-ceiling` campaign skipping `SUCCEEDED` cells with zero duplicate compute."""
+    import mindie_agent.integrations.sim_adapter as sim_bridge
+
     sim_bridge.assert_dev_zero_ctx()
     opts = options if options is not None else WorkflowRunOptions()
     active_kernel = kernel if kernel is not None else CampaignKernel(opts.state_dir)
@@ -3227,7 +3350,20 @@ def resume_model_ceiling(
         state_dir=state_root,
         allow_cross_sku_overlay=eff_cross,
     )
+    if "deployment_mode" in extra_kwargs and validate_ceiling_deployment_mode(extra_kwargs["deployment_mode"])[0] != dep_mode:
+        raise CampaignSpecMismatchError(campaign_id, "deployment mode differs from the sealed campaign")
     persisted_solve_kw = dict(meta.get("solve_kwargs") or {})
+    campaign_inputs = {
+        "model": model_arg, "skus": tuple(sku_requests), "deployment_mode": dep_mode,
+        "num_devices": tuple(devices), "contexts": ctxs, "ttft_sla_ms": ttft_arg, "tpot_sla_ms": tpot_arg,
+        "quant": meta.get("quant"), "kv_cache_dtype": meta.get("kv_cache_dtype"), "stack": meta["stack"],
+        "solve_mode": meta["solve_mode"], "calibration_bundle": cal_bundle,
+    }
+    if "sku" in extra_kwargs:
+        campaign_inputs.pop("skus")
+        campaign_inputs["sku"] = extra_kwargs.pop("sku")
+    for key in campaign_inputs.keys() & extra_kwargs.keys():
+        campaign_inputs[key] = extra_kwargs.pop(key)
     persisted_solve_kw.update(extra_kwargs)
     eff_target, eff_force_local = _resolve_resume_placement(
         meta,
@@ -3236,18 +3372,7 @@ def resume_model_ceiling(
     )
 
     return run_model_ceiling(
-        model=model_arg,
-        skus=tuple(sku_requests),
-        deployment_mode=dep_mode,
-        num_devices=tuple(devices),
-        contexts=ctxs,
-        ttft_sla_ms=ttft_arg,
-        tpot_sla_ms=tpot_arg,
-        quant=meta.get("quant"),
-        kv_cache_dtype=meta.get("kv_cache_dtype"),
-        stack=meta["stack"],
-        solve_mode=meta["solve_mode"],
-        calibration_bundle=cal_bundle,
+        **campaign_inputs,
         allow_cross_sku_overlay=eff_cross,
         auto_calibration=bool(meta.get("auto_calibration", True)),
         cann_version=meta.get("cann_version"),
@@ -3257,6 +3382,10 @@ def resume_model_ceiling(
         local_probe=local_probe,
         offload_remote_runner=offload_remote_runner,
         sim_timeout_s=sim_timeout_s,
+        budget_s=budget_s,
+        requested_workers=requested_workers,
+        allow_slow_local=allow_slow_local,
+        quiet=quiet,
         out_dir=eff_out,
         options=resume_opts,
         kernel=active_kernel,
@@ -3279,6 +3408,10 @@ def _registry_runner(options: WorkflowRunOptions, params: Mapping[str, Any]) -> 
             "local_probe",
             "offload_remote_runner",
             "sim_timeout_s",
+            "budget_s",
+            "requested_workers",
+            "allow_slow_local",
+            "quiet",
         ):
             if key in params and params[key] is not None:
                 res_kw[key] = params[key]
@@ -3296,15 +3429,20 @@ def _registry_runner(options: WorkflowRunOptions, params: Mapping[str, Any]) -> 
         tpot_sla_ms=tpot_val,
         quant=params.get("quant"),
         kv_cache_dtype=params.get("kv_cache_dtype"),
-        stack=str(params.get("stack", "vllm-ascend")),
+        stack=str(params.get("stack", DEFAULT_SERVING_STACK)),
         mode=params.get("mode"),
-        solve_mode=params.get("solve_mode"),
+        solve_mode=_ANALYTICAL_PREVIEW_MODE if params.get("analytical_preview") is True else params.get("solve_mode"),
         calibration_bundle=params.get("calibration_bundle"),
         allow_cross_sku_overlay=bool(params.get("allow_cross_sku_overlay", options.allow_cross_sku_overlay)),
         auto_calibration=bool(params.get("auto_calibration", True)),
         cann_version=params.get("cann_version"),
         target=str(params.get("target", "auto")),
         force_local=bool(params.get("force_local", False)),
+        sim_timeout_s=params.get("sim_timeout_s"),
+        budget_s=params.get("budget_s"),
+        requested_workers=params.get("requested_workers"),
+        allow_slow_local=bool(params.get("allow_slow_local", False)),
+        quiet=bool(params.get("quiet", False)),
         out_dir=params.get("out_dir"),
         options=options,
         cell_evaluator=params.get("cell_evaluator"),
@@ -3317,6 +3455,9 @@ DEFAULT_WORKFLOW_REGISTRY.register(WORKFLOW_TYPE, _registry_runner)
 
 def _run_sim_cell_worker_cli(argv: list[str]) -> int:
     """Isolated/remote worker entry point for bounded ceiling cell simulation."""
+    import mindie_agent.integrations.sim_adapter as sim_bridge
+
+    sim_bridge.install_parent_death_watchdog()
     req_doc: dict[str, Any]
     resp_path: Path | None = None
     if len(argv) == 3 and argv[0] == "--_sim-cell-worker":
@@ -3365,4 +3506,7 @@ def _run_sim_cell_worker_cli(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
+    # The supervising workflow owns the total deadline. An inherited override
+    # would start a separate clock inside each cell's sweep.
+    os.environ.pop(_BUDGET_ENV, None)
     raise SystemExit(_run_sim_cell_worker_cli(sys.argv[1:]))

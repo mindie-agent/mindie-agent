@@ -6,7 +6,6 @@ conditions:
   - Atlas_A2
   - Atlas_A3
   - Ascend_950
-  - Ascend_310P
 domain_path: infer-core/concepts/frameworks-and-platforms/executors-and-serving
 evidence_strength: software_contract
 id: unit-infer-core-cann-executor-sglang-pd-and-kv-manager-axioms
@@ -27,7 +26,7 @@ provenance:
   source_locator: cann/cannbot-knowledge@be5882ef29fa9943305085652d2025a038ba491c:knowledge/model/inference/concepts/frameworks/cann_executor.md
   source_type: cannbot_concept_distillation
   supersedes: []
-revision: 1
+revision: 2
 schema: mindie-graded-unit/1
 tier: L1
 title: Execution model invariants of CANN Executor, SGLang, Online PD Disaggregation,

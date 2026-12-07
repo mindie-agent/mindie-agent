@@ -11,15 +11,15 @@
 """CLI parsers and dispatchers for ``onboard-sku`` and ``onboard-operator``.
 
 [Role] Register ``onboard-sku`` and ``onboard-operator`` subcommands on the
-  shared ``mindie-sim`` argument parser and provide standalone CLI entrypoints
+  shared ``mindie sim`` argument parser and provide standalone CLI entrypoints
   reused by ``tools/onboard_sku.py`` and ``tools/onboard_operator.py``.
-[Invariants] Both ``mindie-sim onboard-sku`` / ``tools/onboard_sku.py`` and
-  ``mindie-sim onboard-operator`` / ``tools/onboard_operator.py`` share one
+[Invariants] Both ``mindie sim onboard-sku`` / ``tools/onboard_sku.py`` and
+  ``mindie sim onboard-operator`` / ``tools/onboard_operator.py`` share one
   authoritative flag grammar and return exit code ``2`` whenever any gate,
   contract check, ``calibrated_count == 0``, or ``plan_only`` fails
   (``ok is False``). ``TimeoutError`` propagates cleanly.
 [Timeouts & Locks] Pure argument construction; delegates bounded execution to
-  ``mindie_sim.onboarding``.
+  ``mindie_agent.sim.onboarding``.
 [Side-Effect Policy] Writes only caller-requested output paths via the
   onboarding pipelines or CLI emitter.
 """
@@ -30,7 +30,7 @@ import json
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Literal, Protocol, TypeGuard, TypeVar
 
 from mindie_agent.sim.schema.defaults import (
     CONTEXT_MAX_TOKENS,
@@ -41,8 +41,21 @@ from mindie_agent.sim.schema.defaults import (
     DEFAULT_L0_BUDGET_S,
     DEFAULT_PROBE_TIMEOUT_S,
 )
+from mindie_agent.sim.schema.json_wire import PlainJsonValue
 
-ONBOARDING_COMMANDS = frozenset({"onboard-sku", "onboard-operator"})
+if TYPE_CHECKING:
+    from mindie_agent.sim.onboarding.contracts import _DocumentDict, _DocumentValue
+
+_ParserT = TypeVar("_ParserT", bound=argparse.ArgumentParser)
+
+ONBOARDING_COMMANDS = frozenset({"onboard", "onboard-sku", "onboard-operator", "probe-soc"})
+_OPERATOR_TARGET_STAGES = frozenset({"validate-contract", "run-all"})
+
+
+def onboarding_owns_target(command: str, arguments: Sequence[str]) -> bool:
+    """Identify the operator leaves whose target is a source path."""
+    return command == "onboard-operator" and bool(arguments) and arguments[0] in _OPERATOR_TARGET_STAGES
+
 ONBOARDING_BOOLEAN_FLAGS = frozenset({
     "--allow-scaffold",
     "--live-bench",
@@ -71,24 +84,29 @@ def _parse_repo_map(entries: Sequence[str] | None) -> dict[str, Path]:
     return mapping
 
 
+def _configure_probe_arguments(parser: argparse.ArgumentParser) -> None:
+    """Register the common SoC probe inputs."""
+    parser.add_argument("--endpoint-alias", default="")
+    parser.add_argument("--probe-json", default=None)
+    parser.add_argument("--profiles-path", default=None)
+    parser.add_argument("--scaffold-out", default=None, help="write the profile after validating the template ABI")
+    parser.add_argument("--allow-scaffold", action="store_true")
+    parser.add_argument("--base-template-sku", default="")
+    parser.add_argument("--container", default="")
+    parser.add_argument("--npu-id", type=int, default=0)
+    parser.add_argument("--campaign-id", default="camp-probe-soc")
+    parser.add_argument("--timeout-s", type=int, default=DEFAULT_PROBE_TIMEOUT_S)
+    parser.add_argument("--output", "-o", default=None)
+
+
 def _configure_sku_stages(parser: argparse.ArgumentParser) -> None:
     stages = parser.add_subparsers(dest="stage", required=True)
-
-    p1 = stages.add_parser("probe-soc", help="probe SoC truth and validate/scaffold ascend.json")
-    p1.add_argument("--endpoint-alias", default="")
-    p1.add_argument("--probe-json", default=None)
-    p1.add_argument("--profiles-path", default=None)
-    p1.add_argument("--scaffold-out", default=None)
-    p1.add_argument("--allow-scaffold", action="store_true")
-    p1.add_argument("--base-template-sku", default="")
-    p1.add_argument("--container", default="")
-    p1.add_argument("--npu-id", type=int, default=0)
-    p1.add_argument("--campaign-id", default="camp-probe-soc")
-    p1.add_argument("--timeout-s", type=int, default=DEFAULT_PROBE_TIMEOUT_S)
-    p1.add_argument("--output", "-o", default=None)
+    probe = stages.add_parser("probe-soc", help="probe SoC truth and validate or scaffold a SKU")
+    _configure_probe_arguments(probe)
 
     p2 = stages.add_parser("calibrate-l0-and-fabric", help="calibrate P01..P20 L0 + fabric/DMA via canonical sealer")
     p2.add_argument("--sku", required=True)
+    p2.add_argument("--profiles-path")
     p2.add_argument("--endpoint-alias", default="")
     p2.add_argument("--raw-l0-json", default=None)
     p2.add_argument("--raw-fabric-json", default=None)
@@ -142,6 +160,7 @@ def _configure_sku_stages(parser: argparse.ArgumentParser) -> None:
 
     pa = stages.add_parser("run-all", help="execute all 4 SKU onboarding stages end-to-end")
     pa.add_argument("--sku", default=None)
+    pa.add_argument("--profiles-path")
     pa.add_argument("--endpoint-alias", default="")
     pa.add_argument("--probe-json", default=None)
     pa.add_argument("--raw-l0-json", default=None)
@@ -167,7 +186,7 @@ def _configure_sku_stages(parser: argparse.ArgumentParser) -> None:
 def _configure_operator_stages(parser: argparse.ArgumentParser) -> None:
     stages = parser.add_subparsers(dest="stage", required=True)
 
-    p1a = stages.add_parser("scaffold", help="scaffold governed operator package skeleton with TilingAxes")
+    p1a = stages.add_parser("scaffold", help="scaffold a governed operator with tiling axes and a canonical ABI binder")
     p1a.add_argument("--family", required=True)
     p1a.add_argument("--upstream-abi-arch22", required=True)
     p1a.add_argument("--upstream-abi-arch35", required=True)
@@ -184,7 +203,8 @@ def _configure_operator_stages(parser: argparse.ArgumentParser) -> None:
     p1b.add_argument("--target", required=True)
     p1b.add_argument("--repo-root", default=None)
     p1b.add_argument("--refs-root", default=None)
-    p1b.add_argument("--repo-map", action="append", default=[])
+    contract_repo_map: list[str] = []
+    p1b.add_argument("--repo-map", action="append", default=contract_repo_map)
     p1b.add_argument("--profiler-root", default=None)
     p1b.add_argument("--profiler-family", default="")
     p1b.add_argument("--profiler-recipe", default="")
@@ -254,7 +274,8 @@ def _configure_operator_stages(parser: argparse.ArgumentParser) -> None:
     pa.add_argument("--lean-bounds-json", default=None)
     pa.add_argument("--repo-root", default=None)
     pa.add_argument("--refs-root", default=None)
-    pa.add_argument("--repo-map", action="append", default=[])
+    run_all_repo_map: list[str] = []
+    pa.add_argument("--repo-map", action="append", default=run_all_repo_map)
     pa.add_argument("--profiler-root", default=None)
     pa.add_argument("--profiler-family", default="")
     pa.add_argument("--profiler-recipe", default="")
@@ -276,8 +297,16 @@ def _configure_operator_stages(parser: argparse.ArgumentParser) -> None:
     pa.add_argument("--output", "-o", default=None)
 
 
-def add_onboarding_commands(subparsers) -> None:
-    """Register ``onboard-sku`` and ``onboard-operator`` on the shared parser."""
+def add_onboarding_commands(subparsers: argparse._SubParsersAction[_ParserT]) -> None:
+    """Register model, SKU and operator onboarding commands."""
+    model = subparsers.add_parser("onboard", help="inspect a local model declaration or probe a SKU")
+    model.add_argument("--model", help="model catalog key, local Hugging Face config, or model directory")
+    _configure_probe_arguments(model)
+    stages = model.add_subparsers(dest="stage")
+    _configure_probe_arguments(stages.add_parser("probe-soc", help="probe SoC evidence"))
+    probe = subparsers.add_parser("probe-soc", help="probe SoC evidence")
+    probe.set_defaults(stage="probe-soc")
+    _configure_probe_arguments(probe)
     sku_parser = subparsers.add_parser(
         "onboard-sku",
         help="standardized 4-stage turnkey New-SKU onboarding pipeline",
@@ -290,7 +319,56 @@ def add_onboarding_commands(subparsers) -> None:
     _configure_operator_stages(op_parser)
 
 
-def _run_sku_stage(args: argparse.Namespace) -> dict[str, Any]:
+class _SkuStageArguments(Protocol):
+    """Fields registered by the parser for the selected stage."""
+
+    stage: str | None
+    allow_scaffold: bool
+    base_template_sku: str
+    campaign_id: str
+    cann_version: str
+    capture_root: str | None
+    cleanup_grace_s: int
+    container: str
+    coordinator_bin: str
+    diagnosis_out: str | None
+    endpoint_alias: str
+    expected_cann_version: str
+    fabric_budget_s: int
+    fits_json: str | None
+    l0_budget_s: int
+    lean_bounds_json: str | None
+    live_bench: bool
+    live_profiler: bool
+    manifest: str | None
+    multilevel_manifest_json: str | None
+    npu_id: int
+    observations_json: str | None
+    orthogonality_base: str | None
+    out_dir: str | None
+    out_primitives: str | None
+    out_receipt: str | None
+    outer_timeout_s: int | None
+    plan_out: str | None
+    primitives_json: str | None
+    probe_json: str | None
+    profiler_root: str | None
+    profiles_path: str | None
+    raw_fabric_json: str | None
+    raw_l0_json: str | None
+    repo_root: str | None
+    report_out: str | None
+    scaffold_out: str | None
+    skip_repo_gates: bool
+    sku: str | None
+    threshold_pct: float
+    timeout_s: int
+    train_manifest_json: str | None
+    train_manifest_out: str | None
+    validation_report_json: str | None
+
+
+def _run_sku_stage(namespace: argparse.Namespace) -> _DocumentDict:
     from mindie_agent.sim.onboarding import (
         calibrate_l0_and_fabric,
         probe_soc,
@@ -299,7 +377,9 @@ def _run_sku_stage(args: argparse.Namespace) -> dict[str, Any]:
         verify_sku_gates,
     )
 
+    args: _SkuStageArguments = namespace
     stage = args.stage
+    sku: str
     if stage == "probe-soc":
         return probe_soc(
             endpoint_alias=args.endpoint_alias,
@@ -314,8 +394,10 @@ def _run_sku_stage(args: argparse.Namespace) -> dict[str, Any]:
             timeout_s=args.timeout_s,
         )
     if stage == "calibrate-l0-and-fabric":
+        sku = namespace.sku
         return calibrate_l0_and_fabric(
-            sku=args.sku,
+            sku=sku,
+            profiles_path=args.profiles_path,
             endpoint_alias=args.endpoint_alias,
             raw_l0_json=args.raw_l0_json,
             raw_fabric_json=args.raw_fabric_json,
@@ -334,8 +416,9 @@ def _run_sku_stage(args: argparse.Namespace) -> dict[str, Any]:
             coordinator_bin=args.coordinator_bin,
         )
     if stage == "validate-512-400k":
+        sku = namespace.sku
         return validate_512_400k(
-            sku=args.sku,
+            sku=sku,
             observations_json=args.observations_json,
             train_manifest_json=args.train_manifest_json,
             primitives_json=args.primitives_json,
@@ -351,8 +434,9 @@ def _run_sku_stage(args: argparse.Namespace) -> dict[str, Any]:
             require_capture_files=bool(args.capture_root),
         )
     if stage == "verify-gates":
+        sku = namespace.sku
         return verify_sku_gates(
-            sku=args.sku,
+            sku=sku,
             validation_report_json=args.validation_report_json,
             multilevel_manifest_json=args.multilevel_manifest_json,
             fits_json=args.fits_json,
@@ -371,6 +455,7 @@ def _run_sku_stage(args: argparse.Namespace) -> dict[str, Any]:
     if stage == "run-all":
         return run_sku_onboarding(
             sku=args.sku,
+            profiles_path=args.profiles_path,
             endpoint_alias=args.endpoint_alias,
             probe_json=args.probe_json,
             raw_l0_json=args.raw_l0_json,
@@ -395,18 +480,80 @@ def _run_sku_stage(args: argparse.Namespace) -> dict[str, Any]:
     raise ValueError(f"unknown_sku_stage:{stage}")
 
 
-def _run_operator_stage(args: argparse.Namespace) -> dict[str, Any]:
+def _is_source_refs(value: PlainJsonValue) -> TypeGuard[Sequence[Mapping[str, PlainJsonValue]]]:
+    return isinstance(value, list) and all(isinstance(ref, Mapping) for ref in value)
+
+
+class _OperatorStageArguments(Protocol):
+    """Fields registered by the parser for the selected stage."""
+
+    stage: str | None
+    bytes_per_token: int
+    campaign_id: str
+    capture_root: str | None
+    captured_json: str | None
+    cliff_plan_json: str
+    context_max: int
+    context_min: int
+    contract_report_json: str
+    coordinator_bin: str
+    core_count: int
+    diagnosis_out: str | None
+    endpoint_alias: str
+    family: str
+    l2_bytes: int
+    lean_bounds_json: str | None
+    live_profiler: bool
+    operator_id: str
+    orthogonality_base: str | None
+    out_dir: str | None
+    out_receipt: str | None
+    out_score: str | None
+    overwrite: bool
+    plan_out: str | None
+    profiler_builder: str
+    profiler_family: str
+    profiler_impl: str
+    profiler_recipe: str
+    profiler_root: str | None
+    refs_root: str | None
+    repo_map: Sequence[str]
+    repo_root: str | None
+    require_mounted_refs: bool
+    require_profiler_builder: bool
+    require_sim_owner: bool
+    require_taxonomy: bool
+    require_tiling_axes: bool
+    scaffold_test: bool
+    score_report_json: str
+    skip_repo_gates: bool
+    sku: str
+    source_refs_json: str
+    target: str
+    target_kind: Literal["operator_family", "template"]
+    target_root: str
+    template_id: str
+    threshold_pct: float
+    tile_dim: int
+    topk_threshold: int | None
+    upstream_abi_arch22: str
+    upstream_abi_arch35: str
+
+
+def _run_operator_stage(args: _OperatorStageArguments) -> _DocumentDict:
     import mindie_agent.sim.onboarding as onboarding
 
     stage = args.stage
     if stage == "scaffold":
         raw_refs = onboarding.contracts.read_bounded_json(args.source_refs_json)
-        refs = raw_refs.get("source_refs", raw_refs) if isinstance(raw_refs, Mapping) else raw_refs
+        refs = raw_refs.get("source_refs") if isinstance(raw_refs, Mapping) else raw_refs
+        if not _is_source_refs(refs):
+            raise ValueError("operator_scaffold_source_refs_must_be_array_of_objects")
         return onboarding.scaffold_operator(
             family=args.family,
             upstream_abi_arch22=args.upstream_abi_arch22,
             upstream_abi_arch35=args.upstream_abi_arch35,
-            source_refs=list(refs),
+            source_refs=refs,
             target_root=args.target_root,
             target_kind=args.target_kind,
             profiler_builder=args.profiler_builder,
@@ -516,13 +663,75 @@ def _run_operator_stage(args: argparse.Namespace) -> dict[str, Any]:
     raise ValueError(f"unknown_operator_stage:{stage}")
 
 
-def run_onboarding_command(args: argparse.Namespace) -> dict[str, Any]:
-    """Execute ``onboard-sku`` or ``onboard-operator`` from the main CLI."""
-    if args.command == "onboard-sku":
-        return _run_sku_stage(args)
-    if args.command == "onboard-operator":
+def _model_field(
+    fields: Sequence[tuple[str, _DocumentValue]], name: str, default: _DocumentValue = None,
+) -> _DocumentValue:
+    for key, value in reversed(fields):
+        if key == name:
+            return value
+    return default
+
+
+def _inspect_model_declaration(key: str) -> _DocumentDict:
+    """Report the model's executable catalog components and known coverage gaps."""
+    from mindie_agent.sim.model_catalog import load_model
+
+    model = load_model(key)
+    components: dict[str, _DocumentValue] = {
+        "text_attention": all(plan.attention not in {"unmodeled", "projection_only"} for plan in model.layer_plans),
+        "text_feed_forward": all(plan.ffn in {"dense", "moe"} for plan in model.layer_plans),
+    }
+    vision = model.vision
+    if vision.present:
+        components.update(vision_encoder=True, vision_projector=True, media_token_geometry=True)
+    gaps = _model_field(model.metadata, "unmodeled_features", ())
+    if not isinstance(gaps, (Sequence, Mapping)):
+        raise TypeError(f"'{type(gaps).__name__}' object is not iterable")
+    for gap in gaps:
+        if not isinstance(gap, str):
+            raise AttributeError(f"'{type(gap).__name__}' object has no attribute 'startswith'")
+        if gap.startswith("vision_encoder_and_projector:"):
+            components.update(vision_encoder=False, vision_projector=False, media_token_geometry=False)
+            break
+    model_type = _model_field(model.metadata, "source_model_type", _model_field(model.catalog_facts, "model_type"))
+    result: _DocumentDict = {
+        "stage": "model-intake", "ok": all(components.values()),
+        "status": "partial" if gaps or not all(components.values()) else "pass",
+        "model_type": model_type,
+        "components": components, "coverage_gaps": list(gaps),
+    }
+    if vision.present:
+        result["vision"] = vision.value.to_dict()
+    return result
+
+
+def run_onboarding_command(args: argparse.Namespace) -> _DocumentDict:
+    """Dispatch the selected model, SKU or operator intake."""
+    command: str = args.command
+    if command == "onboard":
+        options: _SkuStageArguments = args
+        probe_requested = options.stage == "probe-soc" or options.probe_json or options.endpoint_alias
+        model: str | None = args.model
+        if model:
+            if probe_requested:
+                raise ValueError("onboard_model_and_probe_soc_are_mutually_exclusive")
+            return _inspect_model_declaration(model)
+        if not probe_requested:
+            raise ValueError("onboard_requires_model_or_probe_soc")
+        args.stage = "probe-soc"
+    if command == "onboard-operator":
         return _run_operator_stage(args)
-    raise ValueError(f"not_an_onboarding_command:{args.command}")
+    if command in ONBOARDING_COMMANDS:
+        return _run_sku_stage(args)
+    raise ValueError(f"not_an_onboarding_command:{command}")
+
+
+def _write_standalone_result(result: Mapping[str, _DocumentValue], output: str | None) -> None:
+    rendered = json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+    if output:
+        Path(output).write_bytes(rendered.encode("utf-8"))
+    else:
+        sys.stdout.write(rendered)
 
 
 def _standalone_main(
@@ -537,17 +746,17 @@ def _standalone_main(
     args.command = command
     try:
         result = run_onboarding_command(args)
-        rendered = json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
-        if getattr(args, "output", None):
-            Path(args.output).write_bytes(rendered.encode("utf-8"))
-        else:
-            sys.stdout.write(rendered)
-        return 0 if result.get("ok", True) else CLI_FAILURE_EXIT
+        output: str | None = None
+        if "output" in args:
+            output = args.output
+        _write_standalone_result(result, output)
     except TimeoutError:
         raise
     except (ValueError, TypeError, OSError) as exc:
-        sys.stderr.write(json.dumps({"status": "failed", "ok": False, "error": str(exc)}) + "\n")
+        error: _DocumentDict = {"status": "failed", "ok": False, "error": str(exc)}
+        sys.stderr.write(json.dumps(error) + "\n")
         return CLI_FAILURE_EXIT
+    return 0 if result.get("ok") is True else CLI_FAILURE_EXIT
 
 
 def sku_main(argv: Sequence[str] | None = None) -> int:

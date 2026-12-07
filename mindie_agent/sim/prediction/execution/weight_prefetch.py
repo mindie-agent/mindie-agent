@@ -24,12 +24,12 @@
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
 import math
-
-from mindie_agent.sim.prediction.program import Stage
+from dataclasses import dataclass, replace
 
 from mindie_agent.sim.prediction.fusion.graph import Constraint, TypedGraph, local_nbytes
+from mindie_agent.sim.prediction.runtime.stage import Stage
+from mindie_agent.sim.schema.json_wire import JsonObject, JsonValue
 
 _PREFETCH_BANDWIDTH_SAFETY = 0.9
 _PREFETCH_ALIGNMENT_BYTES = 256
@@ -51,7 +51,7 @@ class PrefetchPhysics:
     min_fraction: float = _PREFETCH_MIN_WEIGHT_FRACTION
     priority: int = PREFETCH_TASK_PRIORITY
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if self.hbm_bytes_per_ms <= 0 or self.onchip_bytes_per_ms <= 0:
             raise ValueError("prefetch_bandwidth_must_be_positive")
         if self.capacity_bytes < 0 or self.tensor_parallel < 1:
@@ -104,7 +104,7 @@ class PrefetchDecision:
                      after=(entry_name,), priority=self.priority,
                      caps={"hbm": float(self.spare_bytes_per_ms)})
 
-    def settled(self, completed_bytes: int) -> "PrefetchDecision":
+    def settled(self, completed_bytes: int) -> PrefetchDecision:
         """Credit only Engine-completed bytes before the consumer start."""
         done = max(0, min(int(completed_bytes), int(self.target_bytes)))
         done = (done // max(1, self.alignment)) * max(1, self.alignment)
@@ -120,7 +120,10 @@ class PrefetchDecision:
                        onchip_read_bytes=done,
                        estimated_gain_ms=max(0.0, gain), allowed=True, reason=reason)
 
-    def record(self) -> dict:
+    def record(self) -> JsonObject:
+        constraints: list[JsonValue] = []
+        for constraint in self.constraints:
+            constraints.append(dict[str, JsonValue](constraint.record()))
         return {"op_id": self.op_id, "weight_ids": list(self.weight_ids),
                 "weight_bytes": self.weight_bytes,
                 "target_bytes": self.target_bytes,
@@ -134,7 +137,7 @@ class PrefetchDecision:
                 "priority": self.priority, "shard_basis": self.shard_basis,
                 "allowed": self.allowed, "reason": self.reason,
                 "hbm_conserved": self.conserved,
-                "constraints": [c.record() for c in self.constraints]}
+                "constraints": constraints}
 
 
 def static_weight_values(graph: TypedGraph, op_id: str) -> tuple[str, ...]:
@@ -145,7 +148,8 @@ def static_weight_values(graph: TypedGraph, op_id: str) -> tuple[str, ...]:
         value = graph.values[value_id]
         if value.role == "weight" and value.producer is None and value.state_version is None:
             found.append(value_id)
-    return tuple(dict.fromkeys(found))
+    unique_ids: dict[str, None] = dict.fromkeys(found)
+    return tuple(unique_ids)
 
 
 def raw_independent(graph: TypedGraph, op_id: str, weight_ids: tuple[str, ...]) -> bool:
@@ -287,7 +291,7 @@ def apply_to_work(work: tuple[tuple[str, float], ...],
 
 
 def prefetch_weight_entries(graph: TypedGraph, op_id: str, *,
-                            tensor_parallel: int = 1) -> tuple[dict, ...]:
+                            tensor_parallel: int = 1) -> tuple[JsonObject, ...]:
     """Typed local weight ledger for the optimizer's kernel report."""
     return tuple({"value_id": v,
                   "bytes": local_nbytes(graph.values[v], tensor_parallel),
@@ -298,7 +302,7 @@ def prefetch_weight_entries(graph: TypedGraph, op_id: str, *,
                  for v in static_weight_values(graph, op_id))
 
 
-def residency_peak(intervals: tuple[tuple[float, float, int], ...]) -> tuple[int, tuple]:
+def residency_peak(intervals: tuple[tuple[float, float, int], ...]) -> tuple[int, tuple[tuple[float, int], ...]]:
     """Peak simultaneous resident bytes over half-open ``[start, end)`` intervals."""
     events: list[tuple[float, int, int, str]] = []
     for start, end, amount in intervals:

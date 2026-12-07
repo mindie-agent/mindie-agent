@@ -49,15 +49,17 @@ from pathlib import Path
 from typing import Any
 
 from mindie_agent.core.cli_kit import (
+    SPILL_THRESHOLD_BYTES,
     AgentArgumentParser,
     InputPayloadError,
     emit_error_result,
     emit_raw_json,
     load_json_input_file,
+    scan_cli_modes,
     write_parser_schema,
 )
-from mindie_agent.core.io import atomic_write_text
-from mindie_agent.core.outcome import Deadline, ExitCode
+from mindie_agent.core.io import atomic_write_text, read_text_utf8
+from mindie_agent.core.outcome import Deadline, ExitCode, MindieCoreError
 
 from ..capture.offline_export import DEFAULT_EXPORT_TIMEOUT_S
 from ..sources import _dfx_trace
@@ -78,26 +80,26 @@ SUBCOMMANDS = (
     "analyze",
     "correlate",
     "compare",
+    "reconcile",
+    "comm",
+    "advisor",
     "sql",
-    "memory",
     "kernels",
     "export-sim-case",
     "export-raw",
     "capture",
+    "build-shim",
     "inspect-op",
     "inspect-op-abi",
-    "repro-op",
     "fabric-probe",
     "aclgraph",
     "version",
     "doctor",
     "bench",
-    "camodel",
 )
-_PRIMARY_COMMANDS = ("capture", "analyze", "compare", "inventory", "export-sim-case", "doctor")
+_PRIMARY_COMMANDS = ("capture", "analyze", "compare", "reconcile", "inventory", "export-sim-case", "doctor")
 EXPLICIT_STREAM_COMMANDS = frozenset({"version", "doctor", "inventory", "analyze", "correlate", "sql"})
-_RESEARCH_SUBCOMMANDS = ("camodel",)
-_HIDDEN_SUBCOMMANDS = ("research", "profile")
+_HIDDEN_SUBCOMMANDS = ("profile",)
 _INSPECT_COMMANDS = frozenset({"inspect-op", "inspect-op-abi"})
 
 
@@ -200,7 +202,7 @@ def _parse_max_rss_mib_env() -> float | None:
 
 
 def _peak_rss_bytes() -> int | None:
-    from ..memory.process_memory import peak_rss_bytes
+    from ..sources._host_exec import peak_rss_bytes
 
     try:
         return peak_rss_bytes()
@@ -273,8 +275,8 @@ def _add_analyze_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--graph-task-time", help="task-time CSV with graph execute/wait markers")
     parser.add_argument("--graph-op-summary", help="operator CSV to correlate with graph marker envelopes")
     parser.add_argument("--full-range", action="store_true", help="explicitly analyze each source's full captured range")
-    parser.add_argument("--auto-step", action="store_true",
-                        help="select post-warmup steady native STEP_TIME / ProfilerStep# steps per rank")
+    parser.add_argument("--auto-step", action="store_true", default=None,
+                        help="select post-warmup native steps or complete primary forwards per rank")
     parser.add_argument("--jobs", type=_jobs_value, default=None,
                         help="bounded rank-parallel jobs (an integer, or 'auto')")
     parser.add_argument("--unit", choices=("us", "ns", "ms"), default="us", help="unit for window bounds (default us)")
@@ -326,6 +328,7 @@ def _add_analyze_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--graph-mode", default=None, help="graph mode, e.g. piecewise_graph")
     parser.add_argument("--clock-domain", default=None, help="clock domain, e.g. syscnt_aligned")
     parser.add_argument("--input-signature", default=None, help="identity of the profiled workload and inputs")
+    parser.add_argument("--scene-file", help="JSON scene binding for strict comparison")
     parser.add_argument("--hardware", default=None,
                         help="declared Ascend SKU/alias (a2/a3/a5 or exact SKU) for Roofline modeling")
     parser.add_argument("--sim-case", default=None,
@@ -384,11 +387,44 @@ def _inventory_parser(*, out_stream: Any = None, err_stream: Any = None) -> argp
         "--root", "--remote-root", dest="root", required=True,
         help="profiling root, rank dir, or source file",
     )
+    parser.add_argument("--target", choices=("local",), default="local", help="inspect the local profiling root")
+    parser.add_argument("--json", action="store_true", help="emit a mindie.result/1 envelope")
     parser.add_argument("--output", default=None, help="write JSON here (atomic); otherwise print to stdout")
     parser.add_argument("--max-dirs", type=int, default=4096, help="bounded directory walk (default 4096)")
     parser.add_argument("--timeout-s", type=float, default=5.0, help="per-DB inventory deadline")
     parser.add_argument("--jobs", type=_jobs_value, default=None,
                         help="bounded rank-parallel jobs (an integer, or 'auto')")
+    parser.add_argument(
+        "--verify-bundles",
+        action="store_true",
+        help=(
+            "run fail-closed bundle integrity checks (non-empty kernel_details.csv, positive durations, "
+            "SHA256SUMS, npu-smi precheck, PipeUtilization/AICORE_FREQ telemetry, reject quarantined 26.1.1)"
+        ),
+    )
+    parser.add_argument(
+        "--write-index",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="PATH",
+        help="write deterministic HARVEST_INDEX.json (defaults to <root>/HARVEST_INDEX.json when PATH is omitted)",
+    )
+    parser.add_argument(
+        "--require-pipe-utilization",
+        action="store_true",
+        help="fail bundles missing PipeUtilization PMU columns during --verify-bundles",
+    )
+    parser.add_argument(
+        "--require-aicore-freq",
+        action="store_true",
+        help="fail bundles missing observed AICORE_FREQ / AI Core Freq telemetry during --verify-bundles",
+    )
+    parser.add_argument(
+        "--no-require-precheck",
+        action="store_true",
+        help="allow bundles without npu-smi precheck evidence during --verify-bundles",
+    )
     return parser
 
 
@@ -483,6 +519,19 @@ def _scene(args: argparse.Namespace) -> dict:
     return {key: value for key, value in scene.items() if value is not None}
 
 
+def _analysis_scene(args: argparse.Namespace) -> dict:
+    from ..analyze.scene_detector import capture_scene
+    from ..sources.capture_bundle import read_capture_evidence
+
+    scene = capture_scene(read_capture_evidence(args.root))
+    if args.scene_file:
+        scene.update(_json_file(args.scene_file))
+    if args.hardware:
+        scene.setdefault("device", args.hardware)
+    scene.update(_scene(args))
+    return scene
+
+
 def _json_file(path: str | None) -> Mapping[str, Any] | None:
     if not path:
         return None
@@ -568,7 +617,7 @@ def _run_analyze(
         ranks=args.rank,
         windows=windows,
         full_range=args.full_range,
-        auto_step=bool(args.auto_step),
+        auto_step=args.auto_step,
         jobs=args.jobs,
         source=args.source,
         top_n=args.top,
@@ -582,7 +631,7 @@ def _run_analyze(
         aic_count=args.aic_count,
         deployment_image_id=args.deployment_image_id,
         sparse_geometry=_json_file(args.sparse_geometry),
-        scene=_scene(args),
+        scene=_analysis_scene(args),
         modeling_sku=(args.hardware or None),
         structure=args.structure,
         sim_case=args.sim_case,
@@ -594,7 +643,7 @@ def _run_analyze(
         structure_module_traces=args.module_trace,
         mapping_limit=args.mapping_limit,
         max_mapping_events=args.max_mapping_events,
-        output=args.output if graph is None else None,
+        output=args.output if graph is None and command != "advisor" else None,
     )
     if graph is not None:
         report["graph_execution"] = graph
@@ -606,6 +655,11 @@ def _run_analyze(
         for reason in report.get("degradation_reasons", ()):
             _dfx_trace.record_degraded(reason["code"], reason["detail"])
     exit_code = 1 if _analyze_failed_hard(report) else 0
+    if command == "advisor":
+        from .advisor import emit_advice
+
+        emit_advice(report, args.output, stdout=stdout)
+        return exit_code
     if args.full_report and not args.output:
         emit_report(report, None, stdout=stdout)
         return exit_code
@@ -629,7 +683,7 @@ def _run_analyze(
 def _emit_analyze_receipt(
     report: Mapping[str, Any], output: str, top_n: int, return_budget: int, target: Any,
 ) -> None:
-    from .workflow_analysis import bounded_analysis_json, hotspot_preview
+    from .workflow_analysis import bounded_analysis_json, hotspot_preview, simulation_lineage
 
     summary = {
         "output": output,
@@ -642,6 +696,7 @@ def _emit_analyze_receipt(
         "limitations_count": len(report["limitations"]),
         "aggregate_only": bool(report.get("aggregate_only")),
         "top_kernels": hotspot_preview(report, top_n),
+        **simulation_lineage(report),
     }
     if "structure_mapping" in report:
         mapping = report["structure_mapping"]
@@ -670,6 +725,45 @@ def _run_inventory(
     if list(argv) == ["--schema"]:
         return _print_schema(parser, stdout)
     args = parser.parse_args(argv)
+    if args.verify_bundles or args.write_index is not None:
+        from ..capture.bundle_verify import verify_bundles_root, write_harvest_index
+
+        verified = verify_bundles_root(
+            args.root,
+            require_precheck=not bool(args.no_require_precheck),
+            require_pipe_utilization=bool(args.require_pipe_utilization),
+            require_aicore_freq=bool(args.require_aicore_freq),
+            max_dirs=args.max_dirs,
+        )
+        _check_deadline(deadline_monotonic)
+        payload = verified.to_dict()
+        if args.write_index is not None:
+            index_path = (
+                Path(args.root).resolve() / "HARVEST_INDEX.json"
+                if args.write_index == ""
+                else Path(args.write_index)
+            )
+            write_harvest_index(verified, index_path)
+            payload["index_path"] = str(index_path)
+        summary = {
+            "output": args.output,
+            "schema_version": verified.schema_version,
+            "total_bundles": verified.total_bundles,
+            "verified_count": verified.verified_count,
+            "rejected_count": verified.rejected_count,
+            "index_path": payload.get("index_path"),
+        }
+        if args.output:
+            if args.json:
+                write_json_report(payload, args.output)
+                _emit_readonly_result(summary, stdout)
+            else:
+                emit_report(payload, args.output, summary=summary, stdout=stdout)
+        elif args.json:
+            _emit_readonly_result(payload, stdout)
+        else:
+            emit_report(payload, None, stdout=stdout)
+        return 0 if verified.total_bundles > 0 and verified.rejected_count == 0 else 1
     timeout_s = _remaining_budget(deadline_monotonic, float(args.timeout_s))
     report = inventory_profile(args.root, max_dirs=args.max_dirs, timeout_s=timeout_s,
                                jobs=args.jobs)
@@ -682,7 +776,12 @@ def _run_inventory(
         "aggregate_only": bool(report.get("aggregate_only")),
     }
     if args.output:
+        if args.json:
+            write_json_report(report, args.output)
+            return _emit_readonly_result(summary, stdout)
         return emit_report(report, args.output, summary=summary, stdout=stdout)
+    if args.json:
+        return _emit_readonly_result(report, stdout)
     return emit_report(report, None, stdout=stdout)
 
 
@@ -763,7 +862,7 @@ def _run_sql(
     query = args.query
     if args.query_file:
         try:
-            query = Path(args.query_file).read_text(encoding="utf-8")
+            query = Path(args.query_file).read_text(encoding="utf-8-sig")
         except TimeoutError:
             raise
         except OSError as exc:
@@ -813,75 +912,37 @@ class _RouteParser(_StreamArgumentParser):
         raise ProfilerUsageError(message)
 
 
-def _camodel_parser(**streams: Any) -> argparse.ArgumentParser:
-    parser = _RouteParser(
-        prog="mindie profiler camodel",
-        description="Extract simulated micro-stage durations from an offline CAModel Chrome trace.",
+def _build_shim_parser(**streams: Any) -> argparse.ArgumentParser:
+    parser = _StreamArgumentParser(
+        prog="mindie profiler build-shim",
+        description="Check packaged capture shim sources and the installed CANN ABI offline.",
         allow_abbrev=False,
         **streams,
     )
-    parser.add_argument("--trace", required=True, help="CAModel or Chrome trace JSON")
-    parser.add_argument("--plan", required=True, help="Context, timestamp unit and stage invocations JSON")
-    parser.add_argument("--output", help="Write simulated stage durations to this path")
-    parser.add_argument("--max-intervals", type=int, default=200_000, help="Maximum selected intervals")
-    parser.add_argument("--timeout-s", type=float, default=30.0, help="Trace scan deadline in seconds")
+    parser.add_argument("--check", action="store_true", required=True, help="run the read-only shim check")
+    parser.add_argument("--gear", choices=("fast", "deep"), default="fast")
+    parser.add_argument("--cann-root", help="explicit CANN toolkit root for the ABI probe")
+    parser.add_argument("--json", action="store_true", help="emit the check receipt as JSON")
+    parser.add_argument("--schema", action="store_true", help="print the command schema as JSON and exit")
     return parser
 
 
-def _camodel_payload(args: argparse.Namespace) -> Mapping[str, Any]:
-    from ..sources.camodel import export_camodel
-
-    plan_path = Path(args.plan)
-    try:
-        plan = load_json_input_file(plan_path.absolute(), max_bytes=1024 * 1024)
-    except InputPayloadError as exc:
-        if exc.error_code == "INPUT_TOO_LARGE":
-            raise ProfilerUsageError("CAModel plan exceeds 1 MiB") from exc
-        if isinstance(exc.__cause__, (OSError, UnicodeError)):
-            raise exc.__cause__ from None
-        raise ProfilerUsageError(f"invalid CAModel plan: {exc}") from exc
-    if not isinstance(plan, Mapping):
-        raise ProfilerUsageError("CAModel plan must be an object")
-    return export_camodel(args.trace, plan, max_intervals=args.max_intervals, timeout_s=args.timeout_s)
+def _fabric_placement_parser() -> argparse.ArgumentParser:
+    parser = _RouteParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("--target", default="auto")
+    parser.add_argument("--outer-timeout-s", type=float)
+    return parser
 
 
-def _fabric_probe_parser(**streams: Any) -> argparse.ArgumentParser:
-    parser = _RouteParser(
+def _fabric_probe_parser(*, out_stream: Any = None, err_stream: Any = None) -> argparse.ArgumentParser:
+    from ..bench.fabric_probe import build_fabric_probe_parser
+
+    return _RouteParser(
         prog="mindie profiler fabric-probe",
         description="Plan or measure multi-tier Ascend fabric performance.",
-        allow_abbrev=False,
-        **streams,
+        parents=[build_fabric_probe_parser(), _fabric_placement_parser()],
+        add_help=False, allow_abbrev=False, out_stream=out_stream, err_stream=err_stream,
     )
-    from ..capture.lease_receipt import add_lease_arguments
-
-    for flag in ("world-size", "ranks-per-node", "dies-per-package", "nodes"):
-        parser.add_argument(f"--{flag}", type=int)
-    for flag in ("placement", "topology", "samples", "plan", "script", "run-id",
-                 "campaign-dir", "emit-bench-plan", "sku"):
-        parser.add_argument(f"--{flag}")
-    for flag in ("ops", "timing-mode"):
-        parser.add_argument(f"--{flag}", action="append")
-    parser.add_argument("--duration-s", type=float)
-    parser.add_argument("--warmup", type=int)
-    parser.add_argument("--iterations", type=int)
-    parser.add_argument("--outer-timeout-s", type=float)
-    parser.add_argument("--output", "-o")
-    parser.add_argument("--allow-cpu-smoke", action="store_true")
-    parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--target", default="auto")
-    add_lease_arguments(parser)
-    return parser
-
-
-def _run_research(argv: Sequence[str]) -> int:
-    parser = _RouteParser(prog="mindie profiler research", description="Offline simulated tools.")
-    parser.add_argument("command", choices=_RESEARCH_SUBCOMMANDS)
-    raw = list(argv)
-    if not raw or raw[0] in {"-h", "--help"}:
-        parser.print_help()
-        return 0
-    parser.parse_args(raw[:1])
-    return run_cli(raw)
 
 
 def _dispatch_command(
@@ -901,14 +962,21 @@ def _dispatch_command(
         from .advisor import doctor_main
 
         return doctor_main(rest, stdout=stdout, stderr=stderr)
+    if command == "comm":
+        from .comm import main as comm_main
+
+        return comm_main([token for token in rest if token != "--json"])
     if command == "capture":
         from .capture import main as capture_main
 
         return capture_main(rest)
-    if command == "memory":
-        from .memory import main as memory_main
+    if command == "build-shim":
+        from ..capture.cann_abi import check_capture_shim
 
-        return memory_main(rest)
+        args = _build_shim_parser(out_stream=stdout, err_stream=stderr).parse_args(rest)
+        result = check_capture_shim(args.cann_root, gear=args.gear)
+        emit_report(result, None, stdout=stdout)
+        return 0 if result["ok"] else 1
     if command in _INSPECT_COMMANDS:
         from ..abi.op_api_registry import main as inspect_main
 
@@ -917,15 +985,19 @@ def _dispatch_command(
         from .aclgraph import main as aclgraph_main
 
         return aclgraph_main(rest)
-    if command == "repro-op":
-        from ..repro.repro_op import main as repro_main
-
-        return repro_main(rest)
     if command == "fabric-probe":
         return run_cli([command, *rest], stdout=stdout, stderr=stderr)
     if command == "bench":
         from ..bench import main as bench_main
+        from ..bench import usage as bench_usage
 
+        if rest[:1] == ["acceptance"]:
+            from ..compare.compare_acceptance import main as acceptance_main
+
+            return acceptance_main(rest[1:])
+        if not rest or rest[0] in {"-h", "--help"}:
+            print(bench_usage(), "  acceptance compare matched exported evidence", sep="\n", file=stdout)
+            return 0 if rest else 2
         return bench_main(rest)
     if command == "export-raw":
         from ..capture.offline_export import export_raw_trace_dirs
@@ -944,14 +1016,12 @@ def _dispatch_command(
         from .kernels import main as kernels_main
 
         return kernels_main(rest)
-    if command == "research":
-        return _run_research(rest)
-    if command == "camodel":
-        return run_cli([command, *rest], stdout=stdout, stderr=stderr)
     if command == "compare":
         from .compare import main as compare_main
 
         return compare_main(rest)
+    if command == "reconcile":
+        return _run_reconciliation(rest, stdout=stdout, stderr=stderr)
     if command == "inventory":
         return (
             _run_inventory(rest, stdout=stdout, stderr=stderr, deadline_monotonic=deadline_monotonic)
@@ -970,7 +1040,7 @@ def _dispatch_command(
             if use_explicit
             else _run_sql(rest)
         )
-    if command == "profile":
+    if command in {"profile", "advisor"}:
         return _run_analyze(
             rest, stdout=stdout, stderr=stderr, deadline_monotonic=deadline_monotonic, command=command,
         )
@@ -996,23 +1066,25 @@ def _schema_request(argv: Sequence[str], stdout: Any, stderr: Any) -> int | None
     if not args or args[0] in {"-h", "--help", "-V", "--version"}:
         return _print_schema(_root_parser(out_stream=stdout, err_stream=stderr), stdout, commands=SUBCOMMANDS)
     command, *rest = args
-    if command == "research" and rest[:1] == ["camodel"]:
-        command, rest = "camodel", rest[1:]
     if command.startswith("-"):
         command = "analyze"
-    if command in {"analyze", "profile"}:
+    if command in {"analyze", "profile", "advisor"}:
         return _print_schema(_analyze_parser(out_stream=stdout, err_stream=stderr, command=command), stdout)
     if command not in SUBCOMMANDS:
         print(_unknown_command_message(command), file=stderr or sys.stderr)
         return 2
     builders = {
         "inventory": _inventory_parser, "correlate": _correlate_parser,
-        "sql": _sql_parser, "camodel": _camodel_parser, "fabric-probe": _fabric_probe_parser,
-        "export-raw": _export_raw_parser,
+        "sql": _sql_parser, "fabric-probe": _fabric_probe_parser,
+        "export-raw": _export_raw_parser, "build-shim": _build_shim_parser,
     }
     if command in builders:
         return _print_schema(builders[command](out_stream=stdout, err_stream=stderr), stdout)
-    parser, commands = _subcommand_schema_parser(command, rest)
+    try:
+        parser, commands = _subcommand_schema_parser(command, rest)
+    except (argparse.ArgumentError, ProfilerUsageError) as exc:
+        return emit_error_result(InputPayloadError(str(exc), error_code="INVALID_ARGUMENTS"),
+                                 as_json="--json" in head, stdout=stdout, stderr=stderr)
     return _print_schema(parser, stdout, commands=commands)
 
 
@@ -1021,12 +1093,19 @@ def _subcommand_schema_parser(
 ) -> tuple[argparse.ArgumentParser, Sequence[str]]:
     from importlib import import_module
 
+    if command == "aclgraph":
+        from .aclgraph import _schema_parser
+
+        return _checked_group_schema(command, rest, *_schema_parser(rest))
+
+    if command == "capture":
+        return _capture_schema(rest)
+
     parsers = {
-        "capture": (".capture", "_build_http_capture_parser" if rest[:1] == ["http"] else "build_capture_parser"),
+        "comm": (".comm", "_parser"),
         "compare": (".compare", "_parser"), "kernels": (".kernels", "_parser"),
-        "memory": (".memory", "_root_parser"), "aclgraph": (".aclgraph", "_root_parser"),
         "export-sim-case": ("..sim_export.sim_bridge", "_parser"),
-        "repro-op": ("..repro.repro_op", "_parser"),
+        "reconcile": (".reconcile", "build_reconcile_parser"),
     }
     parser = (getattr(import_module(parsers[command][0], __package__), parsers[command][1])()
               if command in parsers else argparse.ArgumentParser(prog=f"mindie profiler {command}"))
@@ -1035,31 +1114,65 @@ def _subcommand_schema_parser(
     if command == "bench":
         from ..bench import SUBCOMMANDS as bench_commands
 
+        bench_commands = (*bench_commands, "acceptance")
         if rest and rest[0] in bench_commands:
             subcommand = rest[0]
             bench_parsers = {
                 "abi": ("..bench.abi", "_abi_parser"),
-                "diff": ("..bench.campaign_diff", "_diff_parser"),
-                "pr-ab": ("..bench.pr_overlay", "_pr_ab_parser"),
                 "run-plan": ("..bench.campaign_runner", "_run_plan_parser"),
                 "sku": ("..bench.campaign_runner", "_sku_alias_parser"),
+                "suite": ("..bench", "_suite_parser"),
                 "subgraph": ("..bench.campaign_runner", "_subgraph_parser"),
+                "acceptance": ("..compare.compare_acceptance", "_parser"),
             }
             module, factory = bench_parsers[subcommand]
             parser = getattr(import_module(module, __package__), factory)()
             parser.prog = f"mindie profiler bench {subcommand}"
             return parser, ()
-        return parser, bench_commands
+        return _checked_group_schema(command, rest, parser, bench_commands)
     if command in {"version", "doctor"}:
         parser.add_argument("--json", action="store_true")
     if command in _INSPECT_COMMANDS:
         from ..abi.op_api_registry import _parser as inspect_parser
 
         parser = inspect_parser(parser)
-    return resolve_subparser(parser, rest), ()
+    return resolve_subparser(parser, rest, strict=True), ()
 
 
-def _emit_readonly_result(payload: Mapping[str, Any], stdout: Any) -> int:
+def _checked_group_schema(
+    command: str, rest: Sequence[str], parser: argparse.ArgumentParser, choices: Sequence[str],
+) -> tuple[argparse.ArgumentParser, Sequence[str]]:
+    if choices and rest and not rest[0].startswith("-") and rest[0] not in choices:
+        raise ProfilerUsageError(f"Unknown profiler {command} command {rest[0]!r}; choose from {', '.join(choices)}")
+    return parser, choices
+
+
+def _capture_schema(rest: Sequence[str]) -> tuple[argparse.ArgumentParser, Sequence[str]]:
+    from .capture import (
+        _build_http_capture_parser,
+        build_capture_parser,
+        build_capture_summary_parser,
+        build_http_reconcile_parser,
+    )
+
+    match list(rest[:2]):
+        case ["http", "reconcile"]:
+            return build_http_reconcile_parser(), ()
+        case ["http", *_]:
+            parser = _build_http_capture_parser()
+            actions = parser._get_positional_actions()[0].choices
+            _checked_group_schema("capture http", rest[1:], parser, actions)
+            return parser, ("reconcile",)
+        case ["summarize", *_]:
+            return build_capture_summary_parser(), ()
+        case _:
+            return _checked_group_schema("capture", rest, build_capture_parser(), ("http", "summarize"))
+
+
+
+def _emit_readonly_result(
+    payload: Mapping[str, Any], stdout: Any, *, spill_threshold_bytes: int = SPILL_THRESHOLD_BYTES,
+) -> int:
     from mindie_agent.core.cli_kit import emit_tool_result
     from mindie_agent.core.observability import generate_op_id
     from mindie_agent.core.outcome import OutcomeState, SubmissionState
@@ -1068,7 +1181,34 @@ def _emit_readonly_result(payload: Mapping[str, Any], stdout: Any) -> int:
     return emit_tool_result(ToolResult(
         outcome=OutcomeState.SUCCEEDED, op_id=generate_op_id(), payload=payload,
         submission=SubmissionState.NOT_SENT, reportable=False,
-    ), as_json=True, stdout=stdout)
+    ), as_json=True, stdout=stdout, spill_threshold_bytes=spill_threshold_bytes)
+
+
+def _run_reconciliation(
+    rest: Sequence[str], *, stdout: Any, stderr: Any,
+    guard_write: Callable[[str], Path] | None = None,
+) -> int:
+    from .reconcile import build_reconcile_parser, run_reconcile
+
+    as_json, _ = scan_cli_modes(rest, honor_env=False)
+    try:
+        args = build_reconcile_parser(stdout=stdout, stderr=stderr).parse_args(rest)
+        if args.output and guard_write is not None:
+            guard_write(args.output)
+        result = run_reconcile(args)
+        if args.json:
+            if args.output:
+                write_json_report(result, args.output)
+                result = {"output": args.output}
+            return _emit_readonly_result(result, stdout)
+        return emit_report(result, args.output, stdout=stdout)
+    except (ProfilerUsageError, ValueError, FileNotFoundError) as exc:
+        error = InputPayloadError(str(exc), error_code="INVALID_ARGUMENTS")
+        return emit_error_result(error, as_json=as_json, stdout=stdout, stderr=stderr, read_only=True)
+    except MindieCoreError as exc:
+        return emit_error_result(exc, as_json=as_json, stdout=stdout, stderr=stderr, read_only=True)
+    except SystemExit as exc:
+        return exc.code if isinstance(exc.code, int) else int(ExitCode.RUNTIME_ERROR)
 
 
 def _run_inspect_json(command: str, rest: Sequence[str], *, stdout: Any, stderr: Any) -> int:
@@ -1091,10 +1231,8 @@ def _run_inspect_json(command: str, rest: Sequence[str], *, stdout: Any, stderr:
     )
 
 
-def _advisor_route(command: str, rest: Sequence[str], *, as_json: bool, schema: bool, stdout: Any, stderr: Any) -> int:
+def _version_or_doctor_route(command: str, rest: Sequence[str], *, as_json: bool, stdout: Any, stderr: Any) -> int:
     parser = _RouteParser(prog=f"mindie profiler {command}", out_stream=stdout, err_stream=stderr)
-    if schema:
-        return _print_schema(parser, stdout)
     parser.parse_args(rest)
     from .advisor import doctor_main, doctor_report, version_main, version_report
 
@@ -1104,57 +1242,64 @@ def _advisor_route(command: str, rest: Sequence[str], *, as_json: bool, schema: 
     return handler(rest, stdout=stdout, stderr=stderr)
 
 
+def _emit_fabric_dry_run(args: argparse.Namespace, stdout: Any) -> int:
+    from contextlib import redirect_stdout
+    from io import StringIO
+
+    from mindie_agent.core.outcome import MindieCoreError, normalize_exit_code
+
+    from ..bench.fabric_probe import _execute_fabric_probe_cli
+    from ..sources.assets import guard_packaged_resource_write
+
+    for path in (args.output, args.plan, args.campaign_dir, args.emit_bench_plan, args.script, args.output_dir):
+        if path:
+            guard_packaged_resource_write(path)
+    args.lease_file = args.lease_json = args.fence_token = None
+    with redirect_stdout(StringIO()) as captured:
+        rc = _execute_fabric_probe_cli(args)
+    if rc:
+        error = MindieCoreError("Fabric probe dry run failed.", error_code="FABRIC_PROBE_FAILED",
+                                exit_code=ExitCode(normalize_exit_code(rc)))
+        return emit_error_result(error, as_json=True, stdout=stdout)
+    plan = json.loads(read_text_utf8(args.output) if args.output else captured.getvalue())
+    return _emit_readonly_result({**plan, "lease_check_skipped": True}, stdout, spill_threshold_bytes=sys.maxsize)
+
+
 def _fabric_route(
     args: argparse.Namespace, rest: Sequence[str], *, as_json: bool, stdout: Any,
     guard_write: Callable[[str], Path] | None, run_remote: Callable[..., int] | None,
 ) -> int:
 
-    if args.dry_run:
-        payload = {
-            "schema": "mindie-profiler.fabric-probe-plan/1",
-            "target": args.target,
-            "dry_run": True,
-            "lease_check_skipped": True,
-            "phases": ["resolve-placement", "acquire-lease", "run-fabric-probe", "collect-summary"],
-        }
-        return _emit_readonly_result(payload, stdout) if as_json else emit_report(payload, None, stdout=stdout)
+    from ..bench.fabric_probe import main as fabric_main
+
     if guard_write is not None:
-        for path in (args.output, args.campaign_dir, args.emit_bench_plan, args.script):
+        for path in (args.output, args.plan, args.campaign_dir, args.emit_bench_plan, args.script, args.output_dir):
             if path:
                 guard_write(path)
-    from mindie_agent.profiler.bench.fabric_probe import main as fabric_main
-
-    forwarded = [token for token in rest if not token.startswith("--target=") and not token.startswith("--outer-timeout-s=")]
-    for flag in ("--target", "--outer-timeout-s"):
-        if flag in forwarded:
-            index = forwarded.index(flag)
-            del forwarded[index:index + 2]
-    if args.target not in {"local", "auto"}:
+    if as_json and args.dry_run:
+        return _emit_fabric_dry_run(args, stdout)
+    _, forwarded = _fabric_placement_parser().parse_known_args(rest)
+    if not args.dry_run and args.target not in {"local", "auto"}:
         if run_remote is None:
             raise ProfilerUsageError("Use `mindie profiler fabric-probe` to route to a named target")
         return run_remote(tuple(forwarded), args.target, args.outer_timeout_s, as_json=as_json, stdout=stdout)
-    return fabric_main(forwarded)
+    if stdout is None:
+        return fabric_main(forwarded)
+    from contextlib import redirect_stdout
+
+    with redirect_stdout(stdout):
+        return fabric_main(forwarded)
 
 
 def _run_public_route(
-    command: str, rest: Sequence[str], *, as_json: bool, schema: bool, stdout: Any, stderr: Any,
+    command: str, rest: Sequence[str], *, as_json: bool, stdout: Any, stderr: Any,
     guard_write: Callable[[str], Path] | None, run_remote: Callable[..., int] | None,
 ) -> int:
     if command in {"version", "doctor"}:
-        return _advisor_route(command, rest, as_json=as_json, schema=schema, stdout=stdout, stderr=stderr)
-    factory = _camodel_parser if command == "camodel" else _fabric_probe_parser
-    parser = factory(out_stream=stdout, err_stream=stderr)
-    if schema:
-        return _print_schema(parser, stdout)
+        return _version_or_doctor_route(command, rest, as_json=as_json, stdout=stdout, stderr=stderr)
+    parser = _fabric_probe_parser(out_stream=stdout, err_stream=stderr)
     args = parser.parse_args(rest)
-    if command == "fabric-probe":
-        return _fabric_route(args, rest, as_json=as_json, stdout=stdout, guard_write=guard_write, run_remote=run_remote)
-    if args.output and guard_write is not None:
-        guard_write(args.output)
-    payload = _camodel_payload(args)
-    if args.output or not as_json:
-        return emit_report(payload, args.output, stdout=stdout)
-    return _emit_readonly_result(payload, stdout)
+    return _fabric_route(args, rest, as_json=as_json, stdout=stdout, guard_write=guard_write, run_remote=run_remote)
 
 
 def run_cli(
@@ -1174,14 +1319,18 @@ def run_cli(
         parser.print_help()
         return 0
     command, *rest = args
-    if command == "research" and rest[:1] == ["camodel"]:
-        command, rest = "camodel", rest[1:]
     if as_json and command in _INSPECT_COMMANDS:
         return _run_inspect_json(command, rest, stdout=stdout, stderr=stderr)
-    if command not in {"camodel", "fabric-probe", "version", "doctor"}:
+    if as_json and command == "inventory":
+        return main([command, "--json", *rest], stdout=stdout, stderr=stderr)
+    if command == "reconcile":
+        if as_json:
+            rest = ["--json", *rest]
+        return _run_reconciliation(rest, stdout=stdout, stderr=stderr, guard_write=guard_write)
+    if command not in {"fabric-probe", "version", "doctor"}:
         return main(args, stdout=stdout, stderr=stderr)
     try:
-        return _run_public_route(command, rest, as_json=as_json, schema=False, stdout=stdout, stderr=stderr, guard_write=guard_write, run_remote=run_remote)
+        return _run_public_route(command, rest, as_json=as_json, stdout=stdout, stderr=stderr, guard_write=guard_write, run_remote=run_remote)
     except ProfilerUsageError as exc:
         return emit_error_result(InputPayloadError(str(exc), error_code="INVALID_ARGUMENTS"),
                                  as_json=as_json, stdout=stdout, stderr=stderr)

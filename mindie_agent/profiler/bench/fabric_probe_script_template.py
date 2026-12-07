@@ -33,6 +33,21 @@
 
 from __future__ import annotations
 
+import contextlib
+import json
+import math
+import os
+import statistics
+import sys
+import time
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+
+from mindie_agent.core.io import atomic_write_text
+from mindie_agent.profiler.capture.collector_evidence import make_text_profiler
+from mindie_agent.profiler.sources.events import ProfilerUsageError
+
 PROBE_TEMPLATE = r'''#!/usr/bin/env python3
 """[Role] Standalone HCCL sweep. [Invariants] Validated groups and bounded counts. [Timeouts & Locks] Monotonic deadline and guarded cleanup. [Side-Effect Policy] Explicit output and abort paths only."""
 from __future__ import annotations
@@ -43,6 +58,7 @@ import errno
 import hashlib
 import io
 import json
+import logging
 import os
 import signal
 import socket
@@ -53,6 +69,7 @@ import time
 PLAN = __PLAN__
 BENCH_PLAN_V2 = __BENCH_PLAN_V2__
 ABORT_FILE = None
+_LOGGER = logging.getLogger(__name__)
 _RUN_ID = str(PLAN.get("run_id") or "fabric-probe")
 _HELDOUT_SIZES = (1 << 15, 1 << 19, 1 << 23, 1 << 27)
 _BLOCKER_QUAL_MARGIN = 0.9
@@ -443,6 +460,8 @@ def _supports_group(method, name, kwarg="group"):
     _GROUP_KWARG_SUPPORT[name] = supported
     return supported
 def _tier_groups(dist, rank, deadline):
+    if dist is None:
+        return {"local_memory": (None, True, [0])}
     # The default WORLD communicator is always active for send/recv unless a
     # group is supplied; register it so the watcher can abort every
     # communicator that could be blocking, not just the tier group.
@@ -474,13 +493,17 @@ def _buffers(torch, nbytes, group_size, op, rank):
     if op == "all_to_all" and count % int(group_size) != 0:
         raise ProfilerUsageError("all_to_all payload elements must divide group_size")
     first = count  # total per-rank send payload for every collective
-    second = {"all_gather": count * group_size, "reduce_scatter": count * group_size, "all_to_all": count, "all_to_all_v": count}.get(op)
+    second = {"all_gather": count * group_size, "reduce_scatter": count * group_size,
+              "all_to_all": count, "all_to_all_v": count, "tensor_copy": count}.get(op)
     zero = lambda size: torch.zeros(size, dtype=torch.float32, device="npu")
     buffers = (zero(first), None if second is None else zero(second))
     if op in {"all_gather", "reduce_scatter"}:
         buffers[0].fill_(float(rank + 1))
     return buffers
 def _call_once(torch, dist, op, buf, second, group, pair, rank, tag, ranks=(), style=None):
+    if op == "tensor_copy":
+        second.copy_(buf)
+        return True
     if op == "send_recv":
         if pair is None or rank not in pair:
             return False
@@ -512,6 +535,7 @@ def _call_once(torch, dist, op, buf, second, group, pair, rank, tag, ranks=(), s
 def _group_decision(torch, dist, group, member, value):
     """Reduce one continue flag across the group; every member joins."""
     if not member: return 1
+    if dist is None: return int(value)
     tensor = torch.tensor([int(value)], dtype=torch.int32, device="npu")
     dist.all_reduce(tensor, op=dist.ReduceOp.MIN, group=group)
     return int(tensor.item())
@@ -563,36 +587,36 @@ def main(argv=None):
     parser.add_argument("--allow-cpu-smoke", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--abort-file", help="shared sentinel for cross-rank aborts")
+    parser.add_argument("--profile-output-dir", help="rank-0 torch_npu profiler export directory")
     parser.add_argument("--run-id", help="explicit run identity shared by every rank")
-    parser.add_argument("--max-bytes", type=int, default=256 * 1024 * 1024, help="maximum buffer size (default: 256 MiB)")
+    parser.add_argument("--max-bytes", type=int, default=1 << 32, help="maximum buffer size (default: 4 GiB)")
     args = parser.parse_args(argv)
-    try: bounded_count(args.max_bytes, "max_bytes", 4096, 268_435_456)
+    try: bounded_count(args.max_bytes, "max_bytes", 4096, 1 << 32)
     except ProfilerUsageError as exc: parser.error(str(exc))
+    if not 1 <= args.master_port <= 65535:
+        parser.error("--master-port must be in 1..65535")
+    for case in BENCH_PLAN_V2["cases"]:
+        for field in ("work_bytes", "input_bytes", "output_bytes"):
+            if case[field] > args.max_bytes:
+                parser.error(f"fabric case {field}={case[field]} exceeds --max-bytes={args.max_bytes}")
+    if args.dry_run:
+        receipt = {"schema": PLAN["schema"], "status": "dry_run", "plan_id": PLAN["plan_id"],
+                   "world_size": PLAN["world_size"], "case_count": len(BENCH_PLAN_V2["cases"])}
+        text = json.dumps(receipt, sort_keys=True)
+        destination = args.campaign_out or args.output
+        if destination:
+            from pathlib import Path
+
+            Path(destination).write_text(text + "\n", encoding="utf-8")
+        else:
+            print(text)
+        return 0
     if args.campaign_dir:
         from mindie_agent.profiler.bench import campaign_runner
-        for case in (BENCH_PLAN_V2.get("cases") or ()):
-            if not isinstance(case, dict):
-                continue
-            for bfield in ("work_bytes", "input_bytes", "output_bytes"):
-                val = case.get(bfield)
-                if val is not None and int(val) > int(args.max_bytes):
-                    parser.error("fabric campaign case %s=%s exceeds --max-bytes=%s" % (bfield, val, args.max_bytes))
-        os.makedirs(args.campaign_dir, exist_ok=True)
-        plan_path = os.path.join(args.campaign_dir, "fabric_bench_plan_v2.json")
-        tmp_path = "%s.%d.%s.tmp" % (plan_path, os.getpid(), os.urandom(8).hex())
-        try:
-            with open(tmp_path, "w", encoding="utf-8", newline="\n") as handle:
-                handle.write(json.dumps(BENCH_PLAN_V2, indent=2, sort_keys=True) + "\n")
-            os.replace(tmp_path, plan_path)
-        except BaseException:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp_path)
-            raise
-        eff_nnodes = int(args.nnodes) if args.nnodes is not None else int(os.environ.get("NNODES") or 1)
+        eff_nnodes = int(args.nnodes) if args.nnodes is not None else int(os.environ.get("NNODES", str(PLAN["nodes"])))
         cli_argv = [
-            "--plan", plan_path,
             "--campaign-dir", str(args.campaign_dir),
-            "--stage", "s1_joint",
+            "--stage", BENCH_PLAN_V2["stage"],
             "--world-size", str(int(PLAN.get("world_size") or 1)),
             "--nnodes", str(eff_nnodes),
             "--node-rank", str(int(args.node_rank)),
@@ -604,11 +628,9 @@ def main(argv=None):
             cli_argv.extend(["--allowed-phy-ids", ",".join(str(v) for v in allowed_phy)])
         if args.allow_cpu_smoke:
             cli_argv.append("--allow-cpu-smoke")
-        if args.dry_run:
-            cli_argv.append("--dry-run")
         if args.campaign_out or args.output:
             cli_argv.extend(["--out", str(args.campaign_out or args.output)])
-        return int(campaign_runner.main(cli_argv))
+        return campaign_runner.run_campaign_plan_cli(BENCH_PLAN_V2, cli_argv)
     ABORT_FILE = args.abort_file or os.environ.get("MINDIE_FABRIC_PROBE_ABORT_FILE")
     warm_cases = _warm_case_meta(BENCH_PLAN_V2)
     explicit_run_id = args.run_id or os.environ.get("MINDIE_PROBE_RUN_ID") or (PLAN.get("run_id") if PLAN.get("explicit_run_id") else None)
@@ -619,7 +641,7 @@ def main(argv=None):
         import torch_npu  # noqa: F401
         import torch.distributed as dist
     except TimeoutError: raise
-    except Exception as exc:
+    except (ImportError, OSError, RuntimeError) as exc:
         print(json.dumps({"status": "torch_npu_unavailable", "error": str(exc)}))
         return 3
     try:
@@ -631,6 +653,8 @@ def main(argv=None):
         bounded_count(world, "WORLD_SIZE", 1, 4096)
         bounded_count(rank, "RANK", 0, world - 1)
         bounded_count(local_rank, "LOCAL_RANK", 0, 4095)
+        if PLAN["world_size"] == 1 and world != 1:
+            raise ProfilerUsageError("the local baseline requires WORLD_SIZE=1")
         visible = os.environ.get("ASCEND_RT_VISIBLE_DEVICES")
         allowed_phy = [int(value) for value in (PLAN.get("allowed_phy_ids") or ())]
         sparse_unmasked = (not visible) and local_rank in allowed_phy
@@ -653,7 +677,10 @@ def main(argv=None):
     init_timeout_s = max(1e-6, min(remaining, max_wall))
     init_timeout_s = min(init_timeout_s, max_wall) if max_wall > 0 else init_timeout_s
     try:
-        dist.init_process_group(backend="hccl", rank=rank, world_size=world, timeout=datetime.timedelta(seconds=init_timeout_s))
+        if PLAN["world_size"] == 1:
+            dist = None
+        else:
+            dist.init_process_group(backend="hccl", rank=rank, world_size=world, timeout=datetime.timedelta(seconds=init_timeout_s))
         if not explicit_run_id and world > 1 and callable(getattr(dist, "all_reduce", None)) and hasattr(torch, "tensor") and hasattr(getattr(dist, "ReduceOp", None), "MAX"):
             seed_tok = torch.tensor([int.from_bytes(os.urandom(3), "big") + 1 if rank == 0 else 0], dtype=torch.int32, device="npu")
             dist.all_reduce(seed_tok, op=dist.ReduceOp.MAX)
@@ -686,7 +713,7 @@ def main(argv=None):
         if not tier.get("available", True):
             continue
         group, member, _ranks = groups[tier["tier"]]
-        if member and group is None:
+        if member and group is None and dist is not None:
             local_ok = 0
     world_ok = _world_decision(torch, dist, local_ok)
     if not world_ok:
@@ -704,7 +731,21 @@ def main(argv=None):
                               or PLAN.get("cleanup_allowance_s") or 0.1)
     body_completed = False
     destroyed, cleanup_failed = True, False
+    text_profile = None
+    text_profile_started = False
     try:
+        if rank == 0 and PLAN.get("aicpu_isolation"):
+            from pathlib import Path
+            from mindie_agent.profiler.capture.collector_evidence import make_text_profiler
+
+            if not args.profile_output_dir:
+                parser.error("this AICPU probe requires --profile-output-dir")
+            text_profile = make_text_profiler(
+                torch_npu, Path(args.profile_output_dir), aic_metrics=PLAN["aic_metrics"],
+                data_simplification=False,
+            )
+            text_profile.start()
+            text_profile_started = True
         for item in PLAN.get("admitted") or ():
             tier = next((entry for entry in PLAN["tiers"] if entry["tier"] == item["tier"]), None)
             if tier is None:
@@ -886,7 +927,7 @@ def main(argv=None):
                                 "case_id": obs_case_id, "acquisition_uid": obs_acq,
                                 "env_fingerprint_id": env_fp_id, "observed_clock_mhz": clock_val,
                                 "clock_operator": "elapsed_span", "capture_mode": "eager", "residency": "warm_reuse",
-                                "hardware": resolved_sku, "upstream_abi": _FABRIC_ABI_MAP.get(item["op"], "hccl"),
+                                "hardware": resolved_sku, "upstream_abi": _FABRIC_ABI_MAP[item["op"]],
                                 "actual_executed_shape": {"bytes": size, "group_size": len(ranks)},
                                 "tier": item["tier"], "op": item["op"], "bytes": size, "latency_us": latency_us, "rank": rank, "world_size": world,
                                 "group_size": len(ranks), "group_ranks": list(ranks), "protocol": tier.get("protocol"), "link": tier.get("link"),
@@ -995,7 +1036,7 @@ def main(argv=None):
             _cleanup_call(lambda: _signal_abort(dist, rank, "exception", active_exc), active_exc)
         def finish():
             nonlocal destroyed, cleanup_failed, run_ok, final_failure
-            if not group_faulted:
+            if not group_faulted and dist is not None:
                 destroyed = bool(_bounded_destroy(dist, cleanup_allowance))
                 if not destroyed:
                     cleanup_failed = True
@@ -1024,7 +1065,11 @@ def main(argv=None):
         try:
             _cleanup_call(finish, active_exc)
         finally:
-            _cleanup_call(_stop_abort_watcher, active_exc or sys.exc_info()[1])
+            try:
+                if text_profile_started:
+                    _cleanup_call(text_profile.stop, active_exc or sys.exc_info()[1])
+            finally:
+                _cleanup_call(_stop_abort_watcher, active_exc or sys.exc_info()[1])
     if final_failure is not None:
         _write(sys.stdout, {"kind": "status", "status": final_failure, "reason": final_failure, "rank": rank}, output_path)
     for record in buffered:
@@ -1033,3 +1078,138 @@ def main(argv=None):
 if __name__ == "__main__":
     raise SystemExit(main())
 '''
+
+
+def _live_collective(
+    torch: Any, dist: Any, op: str, elements: int, world: int, rank: int,
+) -> tuple[Any, int, Any]:
+    if op == "all_reduce":
+        x = torch.ones(elements, dtype=torch.float32, device="npu")
+        return x, world, lambda: dist.all_reduce(x, async_op=True)
+    if op == "reduce_scatter":
+        x = torch.ones(elements, dtype=torch.float32, device="npu")
+        y = torch.empty(elements // world, dtype=x.dtype, device=x.device)
+        return y, world, lambda: dist.reduce_scatter_tensor(y, x, async_op=True)
+    if op == "all_gather":
+        x = torch.ones(elements // world, dtype=torch.float32, device="npu")
+        y = torch.empty(elements, dtype=x.dtype, device=x.device)
+        return y, 1, lambda: dist.all_gather_into_tensor(y, x, async_op=True)
+    x = torch.full((elements,), rank + 1, dtype=torch.float32, device="npu")
+    y = torch.empty_like(x)
+    if op == "all_to_all":
+        return y, 1, lambda: dist.all_to_all_single(y, x, async_op=True)
+    if op == "all_to_all_v":
+        from .operators_moe_comm import _circulant_splits
+
+        send, recv = _circulant_splits(rank, world, elements, "skew_circulant")
+        expected_first = next(idx + 1 for idx, count in enumerate(recv) if count > 0)
+        return y, expected_first, lambda: dist.all_to_all_single(
+            y, x, output_split_sizes=recv, input_split_sizes=send, async_op=True,
+        )
+    raise ProfilerUsageError(f"unsupported live collective {op!r}")
+
+
+def live_hccl_worker() -> int:
+    """Entry point for the local torchrun child. Only rank 0 owns a trace."""
+    import torch
+    import torch.distributed as dist
+    import torch_npu
+
+    from .fabric_probe import _hccl_driver_caps
+
+    options = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+    rank, local_rank, world = (int(os.environ[key]) for key in ("RANK", "LOCAL_RANK", "WORLD_SIZE"))
+    if world != len(options["devices"]) or rank != local_rank or not 0 <= rank < world:
+        raise ProfilerUsageError("torchrun rank placement does not match the admitted device mask")
+    if os.environ["ASCEND_RT_VISIBLE_DEVICES"] != ",".join(map(str, options["devices"])):
+        raise ProfilerUsageError("torchrun device mask differs from prechecked devices")
+    torch.npu.set_device(local_rank)
+    observed_sku = torch.npu.get_device_name(local_rank)
+    caps = _hccl_driver_caps(observed_sku, options["driver_version"])
+    for case in options["cases"]:
+        op = case["op"]
+        if op in caps and case["bytes"] > caps[op]:
+            raise ProfilerUsageError(f"observed SKU {observed_sku} rejects {op} above {caps[op]} bytes")
+
+    timeout = timedelta(seconds=options["timeout_s"])
+    out = Path(options["output_dir"])
+    torch.npu.synchronize()
+    dist.init_process_group(backend="hccl", timeout=timeout)
+    measured = []
+    profiled_windows: dict[tuple[str, int], tuple[int, int]] = {}
+    try:
+        # Pass 1: Clean unprofiled device-event timing (no profiler instrumentation or per-iter host sync).
+        with torch.inference_mode():
+            for case in options["cases"]:
+                op, count = case["op"], case["bytes"] // 4
+                actual, expected, enqueue = _live_collective(torch, dist, op, count, world, rank)
+                enqueue().wait()
+                if actual[0].item() != expected:
+                    raise ProfilerUsageError(f"{op} collective output failed validation on rank {rank}")
+                if op == "all_reduce":
+                    actual.zero_()
+                for _ in range(case["warmup"]):
+                    enqueue().wait()
+                dist.barrier()
+                torch.npu.synchronize()
+                events = [(torch.npu.Event(enable_timing=True), torch.npu.Event(enable_timing=True))
+                          for _ in range(case["iterations"])]
+                for begin, end in events:
+                    begin.record()
+                    enqueue().wait()
+                    end.record()
+                torch.npu.synchronize()
+                local = [float(begin.elapsed_time(end)) * 1000.0 for begin, end in events]
+                if any(not math.isfinite(value) or value <= 0 for value in local):
+                    raise ProfilerUsageError(f"{op} produced invalid NPU event durations on rank {rank}")
+                measured.append((case, local))
+        # Pass 2: Short profiled pass (PipeUtilization + AI Core Freq + communication.json + AICPU windows).
+        by_op: dict[str, list[dict[str, Any]]] = {}
+        for case in options["cases"]:
+            by_op.setdefault(case["op"], []).append(case)
+        profile_cases: list[dict[str, Any]] = []
+        for op_cases in by_op.values():
+            ordered = sorted(op_cases, key=lambda item: item["bytes"])
+            profile_cases.append(ordered[0])
+            if len(ordered) > 1:
+                profile_cases.append(ordered[-1])
+        profile = (
+            make_text_profiler(torch_npu, out / "profile", aic_metrics="PipeUtilization",
+                               data_simplification=False, worker_name="rank0")
+            if rank == 0 else contextlib.nullcontext()
+        )
+        with torch.inference_mode(), profile:
+            for case in profile_cases:
+                op, count = case["op"], case["bytes"] // 4
+                actual, _, enqueue = _live_collective(torch, dist, op, count, world, rank)
+                if op == "all_reduce":
+                    actual.zero_()
+                dist.barrier()
+                torch.npu.synchronize()
+                wall_start = time.time_ns()
+                with torch.autograd.profiler.record_function(f"{op}/{case['bytes']}"):
+                    for _ in range(2):
+                        enqueue().wait()
+                    torch.npu.synchronize()
+                wall_end = time.time_ns()
+                profiled_windows[(op, case["bytes"])] = (wall_start, wall_end)
+        curves = []
+        for case, local in measured:
+            times = torch.tensor(local, dtype=torch.float32, device="npu")
+            dist.all_reduce(times, op=dist.ReduceOp.MAX)
+            if rank == 0:
+                samples = times.cpu().tolist()
+                entry: dict[str, Any] = {
+                    "op": case["op"], "bytes": case["bytes"], "world_size": world,
+                    "validated": True, "latency_us": statistics.median(samples), "samples_us": samples,
+                    "timing_source": "cross_rank_max_device_event_unprofiled",
+                }
+                window = profiled_windows.get((case["op"], case["bytes"]))
+                if window is not None:
+                    entry["wall_start_ns"], entry["wall_end_ns"] = window
+                curves.append(entry)
+    finally:
+        dist.destroy_process_group()
+    if rank == 0:
+        atomic_write_text(out / "curves.json", json.dumps(curves, indent=2, allow_nan=False) + "\n")
+    return 0

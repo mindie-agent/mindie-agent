@@ -39,7 +39,9 @@ import math
 import os
 import re
 import shlex
+import shutil
 import sqlite3
+import sys
 import threading
 import time
 import urllib.parse
@@ -48,7 +50,9 @@ from dataclasses import replace
 from pathlib import Path, PurePosixPath
 from typing import Any, TypedDict
 
+from mindie_agent.core.cli_kit import decode_output_object
 from mindie_agent.core.io import atomic_write_text
+from mindie_agent.core.observability import record_degraded
 from mindie_agent.core.outcome import Deadline, EffectState, ExitCode, MindieCoreError, OutcomeState
 from mindie_agent.core.process import ProcessSpec, run_owned
 from mindie_agent.core.sqlite import SqlitePolicy, open_database
@@ -58,6 +62,7 @@ from mindie_agent.workflows.api import (
     DEFAULT_WORKFLOW_REGISTRY,
     SUMMARY_MAX_BYTES,
     ArtifactRecord,
+    CampaignCancelledError,
     CampaignNotFoundError,
     CampaignSpec,
     CampaignSpecMismatchError,
@@ -73,7 +78,11 @@ from mindie_agent.workflows.api import (
     WorkflowType,
     WorkUnitSpec,
 )
-from mindie_agent.workflows.kernel import CampaignKernel, inspect_campaign
+from mindie_agent.workflows.kernel import (
+    CampaignKernel,
+    inspect_campaign,
+    validate_workflow_model_target,
+)
 
 __all__ = (
     "CAPTURE_MODES",
@@ -203,7 +212,7 @@ def _load_spec_source(spec: Mapping[str, Any] | Path | str | None) -> dict[str, 
 def _read_spec_file(path: Path) -> dict[str, Any]:
     if not path.is_file():
         raise FileNotFoundError(f"Profile-capture spec file not found: {path}")
-    text = path.read_text(encoding="utf-8")
+    text = path.read_text(encoding="utf-8-sig")
     if path.suffix.lower() == ".json":
         parsed = json.loads(text)
     else:
@@ -1038,6 +1047,77 @@ def _format_cell_command(tokens: Sequence[str], cell: Mapping[str, Any], *, outp
     return [_PLACEHOLDER_RE.sub(lambda m: replacements[m.group(1)], str(tok)) for tok in tokens]
 
 
+def _capture_command_plan(
+    spec: Mapping[str, Any], cell: Mapping[str, Any], *, output_dir: str, unit_id: str,
+) -> dict[str, Any]:
+    command = _format_cell_command(spec["command"], cell, output_dir=output_dir, unit_id=unit_id)
+    return profiler_bridge.build_capture_command(
+        spec["mode"], output_dir=output_dir, command=command or None, endpoint=spec["endpoint"],
+        framework=spec["framework"], cards=spec["cards"], devices=spec["devices"],
+        msprof_options=spec["msprof"], native_cann9_options=spec["native_cann9"],
+        framework_options=spec["framework_torch_npu"], http_options=spec["online_http"],
+        timeouts=spec["timeouts"],
+    )
+
+
+def _capture_preflight(
+    spec: Mapping[str, Any], *, campaign_id: str | None, check_local: bool,
+) -> dict[str, Any]:
+    mode, host = spec["mode"], spec["host"]
+    output = Path(spec["output_dir"]).expanduser()
+    if host == "local":
+        occupied = next((path for path in (output, *output.parents) if path.exists()), None)
+        if occupied is not None and not occupied.is_dir():
+            raise ProfileCaptureUsageError(
+                f"Capture output directory is obstructed by {occupied}", error_code="INVALID_CAPTURE_OUTPUT",
+            )
+    native = spec["native_cann9"]
+    if mode in {"cann9_mspti_fast", "cann9_aclprof_deep"}:
+        session = native.get("attach_session_id")
+        if session and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", session):
+            raise ProfileCaptureUsageError("Invalid capture session ID", error_code="INVALID_CAPTURE_SESSION")
+        for key in ("target_capture_steps", "min_warmup_steps", "steady_window_steps"):
+            if key in native:
+                _positive_int(native[key], field_name=key, default=1)
+        workers = _positive_int(native.get("expected_workers"), field_name="expected_workers", default=spec["cards"])
+        if workers > 32:
+            raise ProfileCaptureUsageError("expected_workers must be in 1..32", error_code="INVALID_CAPTURE_WORKERS")
+        for key in ("max_cv_pct", "lock_timeout_s"):
+            if key in native:
+                _finite_nonneg_float(native[key], field_name=key, default=0.0)
+    plans = [
+        _capture_command_plan(spec, cell, output_dir=str(output), unit_id="preview")
+        for cell in spec["matrix_cells"]
+    ]
+    deferred = ["device_health", "cann_runtime", "capture_evidence"]
+    if host != "local" or not check_local:
+        deferred.append("workload_executable")
+    else:
+        for cell in spec["matrix_cells"]:
+            argv = _format_cell_command(spec["command"], cell, output_dir=str(output), unit_id="preview")
+            if argv and shutil.which(os.path.expanduser(argv[0])) is None:
+                raise ProfileCaptureUsageError(
+                    f"Capture executable is unavailable on the local target: {argv[0]}",
+                    error_code="CAPTURE_EXECUTABLE_NOT_FOUND",
+                )
+            for flag in ("--model", "--model-path"):
+                model = next((value.split("=", 1)[1] for value in argv if value.startswith(f"{flag}=")), None)
+                if flag in argv:
+                    index = argv.index(flag) + 1
+                    model = argv[index] if index < len(argv) else ""
+                if model is not None and (not model or model.startswith(("/", ".", "~"))):
+                    validate_workflow_model_target(model)
+    if mode == "msprof":
+        deferred.append("msprof_runtime")
+    return {
+        "schema": "mindie-profile-preflight/1", "campaign_id": campaign_id, "mode": mode,
+        "backend": plans[0]["mode"], "host": host, "cards": spec["cards"], "devices": spec["devices"],
+        "outer_timeout_s": plans[0]["outer_timeout_s"], "submission": "not_sent",
+        "expected_artifacts": ["preflight_receipt.json", "capture_receipt", "profile_capture_rollup.json"],
+        "deferred_live_checks": deferred,
+    }
+
+
 def _is_oom_failure(raw: Mapping[str, Any]) -> bool:
     status = str(raw.get("status") or raw.get("outcome") or "").lower()
     code = raw.get("exit_code", raw.get("process_exit_code"))
@@ -1303,8 +1383,15 @@ def _classify_capture_outcome(
                 "REMOTE_HOST_UNAVAILABLE",
                 "NO_TRACE_EVIDENCE",
                 "ABI_MISSING",
+                "CAPTURE_EXECUTABLE_NOT_FOUND",
+                "MODEL_PATH_NOT_FOUND",
+                "MODEL_CONFIG_NOT_FOUND",
+                "MISSING_EXECUTABLE",
+                "TARGET_EXECUTABLE_NOT_FOUND",
+                "WORKLOAD_EXECUTABLE_NOT_FOUND",
+                "LAUNCH_TARGET_NOT_FOUND",
             )
-            or exit_code == 2
+            or exit_code in (2, 126, 127)
             or raw.get("terminal") is True
         )
         return UnitExecutionResult(
@@ -1398,16 +1485,17 @@ def _classify_capture_outcome(
 class _CtxCancellationToken:
     """Lightweight CancellationToken adapter wrapping UnitContext.cancel_token / check_cancelled."""
 
-    __slots__ = ("_ctx", "_local", "_reason")
+    __slots__ = ("_ctx", "_lease_failed", "_local", "_reason")
 
-    def __init__(self, ctx: UnitContext) -> None:
+    def __init__(self, ctx: UnitContext, *, lease_failed: threading.Event | None = None) -> None:
         self._ctx = ctx
+        self._lease_failed = lease_failed
         self._local = threading.Event()
         self._reason: str | None = None
 
     @property
     def is_cancelled(self) -> bool:
-        if self._local.is_set():
+        if self._local.is_set() or (self._lease_failed is not None and self._lease_failed.is_set()):
             return True
         tok = self._ctx.cancel_token
         if tok is not None and bool(getattr(tok, "is_cancelled", False)):
@@ -1418,6 +1506,8 @@ class _CtxCancellationToken:
     def reason(self) -> str | None:
         if self._reason is not None:
             return self._reason
+        if self._lease_failed is not None and self._lease_failed.is_set():
+            return "HOST_LEASE_HEARTBEAT_FAILED"
         tok = self._ctx.cancel_token
         if tok is not None:
             tok_reason = getattr(tok, "reason", None)
@@ -1440,7 +1530,8 @@ class _LeaseLifecycle:
         "_coordination_epoch",
         "_devices",
         "_fence_token",
-        "_hb_errors",
+        "_hb_error",
+        "_hb_failed_event",
         "_hb_thread",
         "_host",
         "_hq_client",
@@ -1481,7 +1572,37 @@ class _LeaseLifecycle:
         self._hq_client: Any = None
         self._stop_event: threading.Event | None = None
         self._hb_thread: threading.Thread | None = None
-        self._hb_errors: list[str] = []
+        self._hb_error: ProfileCaptureUsageError | None = None
+        self._hb_failed_event = threading.Event()
+
+    @property
+    def heartbeat_error(self) -> ProfileCaptureUsageError | None:
+        return self._hb_error if self._hb_failed_event.is_set() else None
+
+    def capture_context(self, ctx: UnitContext) -> UnitContext:
+        token = _CtxCancellationToken(ctx, lease_failed=self._hb_failed_event)
+        return replace(ctx, cancel_token=token, _cancel_check_cb=lambda: token.is_cancelled)
+
+    def _run_heartbeat(
+        self, renew: Callable[[], Any], stop_event: threading.Event, interval_s: float,
+    ) -> None:
+        renewal_error: str | None = None
+        stopped = False
+        try:
+            while not stop_event.wait(timeout=interval_s):
+                renew()
+            stopped = True
+        except TimeoutError:
+            renewal_error = "heartbeat_timeout"
+        except (MindieCoreError, OSError, RuntimeError, ValueError) as exc:
+            renewal_error = f"{type(exc).__name__}: {exc}"
+        finally:
+            if not stopped:
+                self._hb_error = ProfileCaptureUsageError(
+                    renewal_error or "Heartbeat thread exited unexpectedly",
+                    error_code="HOST_LEASE_HEARTBEAT_FAILED",
+                )
+                self._hb_failed_event.set()
 
     def current_info(self) -> dict[str, Any]:
         with self._lock:
@@ -1508,11 +1629,9 @@ class _LeaseLifecycle:
         if not self._lease_required:
             return self.current_info()
         with self._lock:
+            if (heartbeat_error := self.heartbeat_error) is not None:
+                raise heartbeat_error
             if self._active and self._lease_id:
-                if self._hb_errors:
-                    raise ProfileCaptureUsageError(
-                        self._hb_errors[-1], error_code="HOST_LEASE_HEARTBEAT_FAILED",
-                    )
                 return {
                     "required": True,
                     "lease_id": self._lease_id,
@@ -1566,20 +1685,9 @@ class _LeaseLifecycle:
             stop_ev = threading.Event()
             hb_thread: threading.Thread | None = None
             if callable(renew_fn):
-                def _custom_hb() -> None:
-                    while not stop_ev.wait(timeout=interval_s):
-                        try:
-                            renew_fn(**ownership)
-                        except TimeoutError:
-                            self._hb_errors.append("heartbeat_timeout")
-                            return
-                        except Exception as exc:
-                            self._hb_errors.append(f"{type(exc).__name__}: {exc}")
-                            return
-
-
                 hb_thread = threading.Thread(
-                    target=_custom_hb,
+                    target=self._run_heartbeat,
+                    args=(lambda: renew_fn(**ownership), stop_ev, interval_s),
                     name=f"wf-lease-hb-{lease_id[:8]}",
                     daemon=True,
                 )
@@ -1620,23 +1728,18 @@ class _LeaseLifecycle:
         coord_epoch = receipt.coordination_epoch
         fence_token = receipt.fence_token
 
-        def _hq_hb() -> None:
-            while not stop_ev.wait(timeout=hb_interval):
-                try:
-                    hq.heartbeat(
-                        self._host,
-                        lease_id=lease_id,
-                        coordination_epoch=coord_epoch,
-                        fence_token=fence_token,
-                        timeout_s=min(15.0, max(2.0, hb_interval)),
-                    )
-                except TimeoutError:
-                    self._hb_errors.append("heartbeat_timeout")
-                except Exception as exc:
-                    self._hb_errors.append(str(exc))
+        def _renew_host_queue() -> None:
+            hq.heartbeat(
+                self._host,
+                lease_id=lease_id,
+                coordination_epoch=coord_epoch,
+                fence_token=fence_token,
+                timeout_s=min(15.0, max(2.0, hb_interval)),
+            )
 
         hb_thread = threading.Thread(
-            target=_hq_hb,
+            target=self._run_heartbeat,
+            args=(_renew_host_queue, stop_ev, hb_interval),
             name=f"wf-hq-hb-{lease_id[:8]}",
             daemon=True,
         )
@@ -1923,16 +2026,33 @@ def _execute_default_capture(
     # The native controller owns its warmup, capture, export and cleanup phases.
     native = mode in ("cann9_mspti_fast", "cann9_aclprof_deep")
     if native and host == "local":
-        cap_idx = argv.index("capture") + 1 if "capture" in argv else 0
-        out = profiler_bridge.capture_native(argv[cap_idx:], timeout_s=outer_s, env_overrides=env_pairs)
-        parsed = dict(out.parsed_json) if isinstance(out.parsed_json, Mapping) else {}
-        parsed.setdefault("status", "completed" if out.outcome is OutcomeState.SUCCEEDED else "failed")
-        parsed.setdefault("exit_code", out.exit_code)
-        parsed.setdefault("stderr_tail", out.stderr_tail)
+        if not parsed_spec["lease_required"]:
+            cap_idx = argv.index("capture") + 1 if "capture" in argv else 0
+            out = profiler_bridge.capture_native(argv[cap_idx:], timeout_s=outer_s, env_overrides=env_pairs)
+            parsed = dict(out.parsed_json) if isinstance(out.parsed_json, Mapping) else {}
+            parsed.setdefault("status", "completed" if out.outcome is OutcomeState.SUCCEEDED else "failed")
+            parsed.setdefault("exit_code", out.exit_code)
+            parsed.setdefault("stderr_tail", out.stderr_tail)
+        else:
+            # The leased local worker must observe the cancellation token while capture is in flight.
+            native_argv = (sys.executable, *argv[1:])
+            separator = native_argv.index("--") if "--" in native_argv else len(native_argv)
+            proc = run_owned(ProcessSpec(
+                argv=(*native_argv[:separator], "--json", *native_argv[separator:]),
+                deadline=outer_deadline, env_overrides=env_pairs, cancel_token=cancel_token,
+            ))
+            parsed = decode_output_object(_decode_process_output(proc.stdout)) or {}
+            parsed.setdefault("status", "completed" if proc.exit_code == 0 else "failed")
+            parsed.setdefault("exit_code", proc.exit_code)
+            parsed.setdefault("stderr_tail", _decode_process_output(proc.stderr)[-2048:])
+            if proc.cancelled:
+                parsed.update(status="failed", cancelled=True, error_code="CANCELLED")
         parsed.setdefault("trace_dir", parsed.get("generation_output_dir") or cell_out)
         return parsed
 
     def run_phase(phase_argv: Sequence[str], phase: str, phase_s: float) -> dict[str, Any]:
+        if cancel_token.is_cancelled:
+            return {"status": "failed", "cancelled": True, "error_code": "CANCELLED"}
         now = time.monotonic()
         timeout_s = min(phase_s, outer_deadline.remaining_s(now=now) - cleanup_grace_s)
         if timeout_s <= 0.0:
@@ -1992,6 +2112,11 @@ def _execute_default_capture(
                 "status": "failed", "cancelled": True, "error_code": "CANCELLED",
                 "message": f"Local {phase} cancelled cleanly",
                 "stderr": stderr_text, "exit_code": proc.exit_code,
+            }
+        if proc.pid is None and not proc.timed_out:
+            return {
+                "status": "failed", "terminal": True, "error_code": "CAPTURE_EXECUTABLE_NOT_FOUND",
+                "message": stderr_text,
             }
         if proc.timed_out:
             return {
@@ -2087,7 +2212,7 @@ def _summarize_fast_capture(
             return {"ok": False, "error_code": "INVALID_MSPTI_ARTIFACT", "error_message": str(exc)}
     if not isinstance(result, dict):
         return {"ok": False, "error_code": "INVALID_MSPTI_ARTIFACT", "error_message": "Expected a worker rollup object"}
-    return None if result.get("status") == "absent" else result
+    return None if result.get("status") in {"absent", "csv_discovered"} else result
 
 
 def _find_unit_capture_receipt(campaign_dir: Path, unit: Mapping[str, Any], host: str) -> dict[str, Any] | None:
@@ -2168,6 +2293,15 @@ def _make_profile_capture_executor_with_lease(
 
     def _run_s0_preflight(ctx: UnitContext) -> UnitExecutionResult:
         ctx.raise_if_cancelled()
+        try:
+            receipt = _capture_preflight(
+                parsed_spec, campaign_id=ctx.campaign_id, check_local=capture_runner is None,
+            )
+        except ValueError as exc:
+            if isinstance(exc, MindieCoreError) or capture_runner is None:
+                raise
+            # Preserve the per-capture validation result for an injected executor.
+            receipt = {"ok": False, "error_code": "INVALID_CAPTURE_COMMAND", "message": str(exc)}
         observation: PreflightObservation = (
             preflight_runner(ctx, dict(parsed_spec)) if preflight_runner is not None else {"ok": True}
         )
@@ -2183,16 +2317,12 @@ def _make_profile_capture_executor_with_lease(
                 error_code=str(observation.get("error_code") or "PREFLIGHT_FAILED"),
                 message=str(observation.get("message") or "Preflight environment check failed"),
             )
-        receipt = {
-            "schema": "mindie-profile-preflight/1",
-            "mode": parsed_spec["mode"],
-            "host": parsed_spec["host"],
-            "cards": parsed_spec["cards"],
+        receipt.update({
             "env_fingerprint_id": parsed_spec["env_fingerprint_id"],
             "matrix_cell_count": len(parsed_spec["matrix_cells"]),
             "thermal_guard": parsed_spec["thermal_guard"],
             "extra": dict(observation),
-        }
+        })
         out_file = ctx.work_dir / "preflight_receipt.json"
         atomic_write_text(out_file, json.dumps(receipt, indent=2, sort_keys=True) + "\n", mode=0o600)
         art = ctx.register_artifact("preflight_env", out_file, kind="preflight_env")
@@ -2258,6 +2388,13 @@ def _make_profile_capture_executor_with_lease(
         return str(PurePosixPath("/var/tmp/mindie-profile-capture", _safe_trace_component(ctx.campaign_id), *suffix))
 
 
+    def _heartbeat_failed(error: ProfileCaptureUsageError) -> UnitExecutionResult:
+        return UnitExecutionResult(
+            state=UnitState.FAILED_TERMINAL,
+            failure_class=FailureClass.TERMINAL_CONFIG,
+            error_code=error.error_code, message=str(error),
+        )
+
     def _run_s2_capture(ctx: UnitContext) -> UnitExecutionResult:
         ctx.raise_if_cancelled()
         cell = dict(ctx.unit_spec.params)
@@ -2277,6 +2414,9 @@ def _make_profile_capture_executor_with_lease(
             except TimeoutError:
                 raise
             except Exception as exc:
+                if (heartbeat_error := lease_lifecycle.heartbeat_error) is not None:
+                    record_degraded(heartbeat_error.error_code, str(heartbeat_error))
+                    return _heartbeat_failed(heartbeat_error)
                 return UnitExecutionResult(
                     state=UnitState.FAILED_TERMINAL,
                     failure_class=FailureClass.TERMINAL_CONFIG,
@@ -2289,28 +2429,9 @@ def _make_profile_capture_executor_with_lease(
         else:
             lease_info = lease_lifecycle.current_info()
 
-        formatted_cmd = _format_cell_command(
-            parsed_spec["command"],
-            cell,
-            output_dir=cell_out,
-            unit_id=ctx.unit_spec.unit_id,
-        )
-
-        # Build mode-specific command plan via profiler_bridge (ISO-03 lazy seam).
         try:
-            command_plan = profiler_bridge.build_capture_command(
-                mode,
-                output_dir=cell_out,
-                command=formatted_cmd or None,
-                endpoint=parsed_spec["endpoint"],
-                framework=parsed_spec["framework"],
-                cards=int(parsed_spec["cards"]),
-                devices=parsed_spec["devices"],
-                msprof_options=parsed_spec["msprof"],
-                native_cann9_options=parsed_spec["native_cann9"],
-                framework_options=parsed_spec["framework_torch_npu"],
-                http_options=parsed_spec["online_http"],
-                timeouts=parsed_spec["timeouts"],
+            command_plan = _capture_command_plan(
+                parsed_spec, cell, output_dir=cell_out, unit_id=ctx.unit_spec.unit_id,
             )
         except ValueError as exc:
             return UnitExecutionResult(
@@ -2319,6 +2440,9 @@ def _make_profile_capture_executor_with_lease(
                 error_code="INVALID_CAPTURE_COMMAND",
                 message=str(exc),
             )
+
+        if (heartbeat_error := lease_lifecycle.heartbeat_error) is not None:
+            return _heartbeat_failed(heartbeat_error)
 
         # Pre-dispatch barrier (submission_state='in_flight') for external/remote mutating dispatches (P1-1):
         # crash recovery transitions stale in_flight units to UNKNOWN_EXTERNAL instead of blindly dispatching attempt 2!
@@ -2353,18 +2477,29 @@ def _make_profile_capture_executor_with_lease(
                 },
             )
 
-        if capture_runner is not None:
-            raw_outcome = capture_runner(ctx, cell, command_plan)
-        else:
-            raw_outcome = _execute_default_capture(
-                ctx,
-                parsed_spec,
-                cell,
-                command_plan,
-                http_controller_cls=http_controller_cls,
-                remote_runner=remote_runner,
-                lease_env_overrides=lease_lifecycle.env_overrides(),
+        capture_ctx = lease_lifecycle.capture_context(ctx) if parsed_spec["lease_required"] else ctx
+        try:
+            if capture_runner is not None:
+                raw_outcome = capture_runner(capture_ctx, cell, command_plan)
+            else:
+                raw_outcome = _execute_default_capture(
+                    capture_ctx,
+                    parsed_spec,
+                    cell,
+                    command_plan,
+                    http_controller_cls=http_controller_cls,
+                    remote_runner=remote_runner,
+                    lease_env_overrides=lease_lifecycle.env_overrides(),
+                )
+        except FileNotFoundError as exc:
+            return UnitExecutionResult(
+                state=UnitState.FAILED_TERMINAL, failure_class=FailureClass.TERMINAL_CONFIG,
+                error_code="CAPTURE_EXECUTABLE_NOT_FOUND", message=str(exc),
             )
+        except CampaignCancelledError:
+            if (heartbeat_error := lease_lifecycle.heartbeat_error) is None:
+                raise
+            return _heartbeat_failed(heartbeat_error)
 
         if host != "local" and isinstance(raw_outcome, Mapping):
             atomic_write_text(
@@ -2384,6 +2519,13 @@ def _make_profile_capture_executor_with_lease(
             guards=parsed_spec["guards"],
             default_trace_dir=cell_out,
         )
+        if (heartbeat_error := lease_lifecycle.heartbeat_error) is not None:
+            if result.state is UnitState.UNKNOWN_EXTERNAL:
+                return replace(result, error_code=heartbeat_error.error_code, message=str(heartbeat_error))
+            return replace(
+                result, state=UnitState.FAILED_TERMINAL, failure_class=FailureClass.TERMINAL_CONFIG,
+                error_code=heartbeat_error.error_code, message=str(heartbeat_error),
+            )
         if ctx.check_cancelled() or result.failure_class is FailureClass.CANCELLED:
             lease_lifecycle.release()
         return result
@@ -2400,8 +2542,10 @@ def _make_profile_capture_executor_with_lease(
                 error_code=exc.error_code, message=str(exc),
                 reconcile_hint={"host": parsed_spec["host"], **lease_lifecycle.current_info()},
             )
+        if (heartbeat_error := lease_lifecycle.heartbeat_error) is not None:
+            return _heartbeat_failed(heartbeat_error)
         ctx.raise_if_cancelled()
-        inspected = inspect_campaign(ctx.campaign_dir, include_attempts=False)
+        inspected = inspect_campaign(ctx.campaign_dir)
         units = list((inspected or {}).get("units") or ())
         s2_units = [u for u in units if u.get("stage_id") == STAGE_CAPTURE]
         host = str(parsed_spec["host"])
@@ -2414,6 +2558,12 @@ def _make_profile_capture_executor_with_lease(
             params = json.loads(str(urow.get("params_canonical_json") or "{}"))
             succeeded = state == UnitState.SUCCEEDED.value
             receipt = _find_unit_capture_receipt(ctx.campaign_dir, urow, host) if succeeded else None
+            if (
+                receipt is None and succeeded and host == "local" and parsed_spec["mode"] == "online_http"
+                and parsed_spec["output_dir_explicit"] and len(s2_units) == 1
+                and urow["attempts"] and urow["attempts"][-1]["state"] == "ADOPTED_SUCCEEDED"
+            ):
+                receipt = {"trace_dir": parsed_spec["output_dir"], "custody": "operator_reconciled"}
             trace_dir = receipt["trace_dir"] if receipt is not None else None
             corrupt_dbs: list[dict[str, str | None]] = []
             qualified = receipt is not None
@@ -2479,11 +2629,16 @@ def _make_profile_capture_executor_with_lease(
 
     def _run_s4_analyze(ctx: UnitContext) -> UnitExecutionResult:
         ctx.raise_if_cancelled()
-        evidence_path = ctx.stage_dir.parent / STAGE_COLLECT / "collect_evidence" / "evidence_index.json"
-        if evidence_path.is_file():
-            evidence_index = json.loads(evidence_path.read_text(encoding="utf-8"))
-        else:
-            evidence_index = {"cells": [], "total_cells": 0, "succeeded_cells": 0, "oom_pruned_cells": 0}
+        collected = inspect_campaign(ctx.campaign_dir, unit_id="collect_evidence", include_attempts=False)
+        assert collected is not None
+        source = next(
+            artifact for artifact in collected["units"][0]["artifacts"]
+            if artifact["kind"] == "evidence_index" and not artifact["quarantined"]
+        )
+        data = Path(source["path"]).read_bytes()
+        if hashlib.sha256(data).hexdigest() != source["sha256"]:
+            raise ProfileCaptureUsageError("Evidence index digest mismatch", error_code="CAPTURE_EVIDENCE_CORRUPT")
+        evidence_index = json.loads(data)
 
         analysis_cfg = parsed_spec["analysis"]
         analyze_enabled = bool(parsed_spec["analyze"])
@@ -2638,6 +2793,14 @@ def _make_profile_capture_executor_with_lease(
                 artifacts=(rollup_art, *cell_artifacts),
                 summary=summary_dict,
             )
+        if analyze_enabled and not analyzed_ok_cells:
+            failed = next((cell for cell in evidence_index["cells"] if cell.get("error_code")), None)
+            return UnitExecutionResult(
+                state=UnitState.FAILED_TERMINAL, failure_class=FailureClass.TERMINAL_CONFIG,
+                error_code=failed["error_code"] if failed else "NO_ANALYZED_CAPTURES",
+                message="No capture produced usable analysis evidence.",
+                artifacts=(rollup_art, *cell_artifacts), summary=summary_dict,
+            )
         return UnitExecutionResult(
             state=UnitState.SUCCEEDED,
             artifacts=(rollup_art, *cell_artifacts),
@@ -2740,13 +2903,20 @@ def run_profile_capture(
         machines=machines,
     )
     try:
-        return resolved_kernel.run(
+        summary = resolved_kernel.run(
             campaign_spec,
             executor,
             options=opts,
             cancel_event=cancel_event,
             reconcile_running_hook=reconcile_running_hook,
         )
+        if opts.dry_run:
+            receipt = _capture_preflight(
+                campaign_spec.metadata["profile_capture_spec"],
+                campaign_id=summary.campaign_id, check_local=capture_runner is None,
+            )
+            return replace(summary, preflight=receipt)
+        return summary
     finally:
         lease_lifecycle.release()
 
@@ -2822,13 +2992,18 @@ def resume_profile_capture(
         from_stage=from_stage,
     )
     try:
-        return resolved_kernel.run(
+        summary = resolved_kernel.run(
             campaign_spec,
             executor,
             options=resume_opts,
             cancel_event=cancel_event,
             reconcile_running_hook=reconcile_running_hook,
         )
+        if resume_opts.dry_run:
+            return replace(summary, preflight=_capture_preflight(
+                saved_spec, campaign_id=campaign_id, check_local=False,
+            ))
+        return summary
     finally:
         lease_lifecycle.release()
 

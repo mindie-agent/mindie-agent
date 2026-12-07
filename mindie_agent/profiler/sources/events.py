@@ -44,10 +44,13 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Mapping
-from dataclasses import dataclass, field
-from typing import Any
+from dataclasses import InitVar, dataclass, field
+from typing import Any, NamedTuple
 
 from mindie_agent.contracts.abi_invocation import AbiInvocationSpec
+from mindie_agent.contracts.trace_structure import TraceStructure
+from mindie_agent.core.trace_structure import LayerTiming, StructureEvent
+from mindie_agent.core.trace_structure import structure_event as project_structure_event
 
 from .errors import (
     ProfilerError as ProfilerError,
@@ -351,6 +354,10 @@ class Event:
     locator: dict[str, Any] = field(default_factory=dict)
     in_ffn_pattern: bool = False
     abi_invocation: AbiInvocationSpec | None = None
+    source_row: int | None = None
+    model_id: str | None = None
+    csv_source: InitVar[str | None] = None
+    csv_layout: InitVar[str | None] = None
 
     def identity(self) -> dict[str, Any]:
         return composite_event_identity(
@@ -374,12 +381,20 @@ class Event:
     def duration_ns(self) -> int:
         return max(0, self.end_ns - self.start_ns)
 
-    def __post_init__(self) -> None:
+    def __post_init__(self, csv_source: str | None, csv_layout: str | None) -> None:
         # CSV adapters convert microseconds to nanoseconds before creating
         # this record; the adapter supplies the raw tick fields where the
         # layout has them.  Declared units/scale are retained, epoch magnitude
         # never establishes a shared reference, and no offset is fitted.
-        if isinstance(self.locator, Mapping):
+        if csv_source is not None and self.source_row is not None:
+            self.locator = {
+                "source": csv_source, "table": self.table, "row_index": self.source_row - 1,
+                "csv_line": self.source_row + 1, "task_id": self.task_id,
+                "stream_id": self.stream_id, "device_id": self.device_id,
+            }
+            if csv_layout != "kernel_details":
+                self.locator["layout"] = csv_layout
+        elif isinstance(self.locator, Mapping):
             from .values import bounded_mapping
             self.locator = bounded_mapping(self.locator, "event locator")
         if self.source_kind == "kernel_details_csv" and self.clock == UNKNOWN_CLOCK:
@@ -398,8 +413,8 @@ class Event:
         return start_ns, end_ns
 
     def clipped(self, start_ns: int, end_ns: int) -> tuple[int, int] | None:
-        left = max(self.start_ns, start_ns)
-        right = min(self.end_ns, end_ns)
+        left = self.start_ns if self.start_ns >= start_ns else start_ns
+        right = self.end_ns if self.end_ns <= end_ns else end_ns
         if right <= left:
             return None
         return left, right
@@ -464,6 +479,7 @@ class QueryStats:
     measurement_scan_ms: float = 0.0
     elapsed_ms: float = 0.0
     budget: int | None = None
+    shared_scan: bool = False
 
     def merge(self, other: QueryStats) -> None:
         self.rows_read += other.rows_read
@@ -484,6 +500,11 @@ class QueryStats:
         self.elapsed_ms = round(self.elapsed_ms + other.elapsed_ms, 6)
 
 
+class StructureScan(NamedTuple):
+    structure: TraceStructure
+    layer_timings: tuple[LayerTiming, ...]
+
+
 @dataclass(slots=True)
 class Observation:
     """Accounting for one rank inside one explicit window."""
@@ -497,6 +518,7 @@ class Observation:
     stats: QueryStats
     hotspot_rows: list[dict] | None = None
     clock_coverage: dict | None = None
+    structure: StructureScan | None = None
 
     def identity(self) -> dict[str, Any]:
         payload = {
@@ -512,3 +534,14 @@ class Observation:
         canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:24]
         return {"observation_id": f"observation:{digest}", "payload": payload}
+
+
+def structure_event(event: Event, ordinal: int, *, block: str) -> StructureEvent:
+    return project_structure_event(
+        row_index=event.source_row - 1 if event.source_row is not None else ordinal,
+        start_ns=event.start_ns, end_ns=event.end_ns,
+        op_type=event.op_type, name=event.name, stream_id=event.stream_id, device_id=event.device_id,
+        model_id=event.model_id, block=block,
+        descriptors=(event.input_shapes, event.input_dtypes, event.input_formats,
+                     event.output_shapes, event.output_dtypes, event.output_formats),
+    )

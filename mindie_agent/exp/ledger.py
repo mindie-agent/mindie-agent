@@ -20,7 +20,8 @@
 - Atomic `PROGRESS.md` rendering (preserving `in_flight_runs` block + Receipt Honesty) & JSONL export
 [Invariants]
 - Zero direct `sqlite3.connect` or `subprocess.*` calls; all DB/git I/O routes through `core`.
-- Every multi-statement write executes inside `BEGIN IMMEDIATE ... COMMIT` with explicit `ROLLBACK`.
+- Admission reserves a run and its maximum occupancy under an immediate transaction.
+- Records commit evidence projection intent along with the observation.
 - SQLite `CHECK` constraints mirror Python invariants for zero `.so` SHA, `pending` vs `screened_out`,
   non-completed runs, and joint measurement digests.
 [Timeouts & Locks] Git steps capped at 15s each (<=60s total) via `Deadline`; SQLite connections
@@ -36,14 +37,15 @@ import math
 import os
 import re
 import sqlite3
-import threading
+import struct
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
+from mindie_agent.contracts.sim_screen import SimScreenResult, decode_sim_screen, metric_unit
 from mindie_agent.core.api import (
     Deadline,
     ExitCode,
@@ -63,39 +65,47 @@ from mindie_agent.core.api import (
 from mindie_agent.core.artifacts import (
     RunArtifactRef,
     RunManifest,
+    VerifiedRunArtifact,
     read_run_manifest,
+    read_verified_run_artifact,
     register_run_artifact,
+    validate_artifact_id,
     write_active_campaign,
 )
-from mindie_agent.core.io import sha256_file
+from mindie_agent.core.io import atomic_write_bytes, read_text_utf8, sha256_file
+from mindie_agent.core.locks import FileLock
+from mindie_agent.core.outcome import StateCorruptError
+from mindie_agent.core.platform import resolve_data_home
 from mindie_agent.core.redact import redact_env_assignment, redact_text_local
 from mindie_agent.core.result import unwrap_mindie_result
+from mindie_agent.core.sqlite import transaction
 from mindie_agent.exp.api import (
     DISTILL_CANDIDATE_SCHEMA,
+    EXP_RECORD_SCHEMA,
     AbGateVerdict,
     AblationReceipt,
     DistillCandidate,
     ExperimentBudget,
     ExperimentFingerprint,
     ExperimentRecord,
-    ExperimentVerdict,
     LoadedNativeLib,
     MetricDirection,
     PreSubmitGateDecision,
     RunStatus,
-    ScreenCandidateRecord,
     ScreenImportSummary,
-    ScreenLifecycleState,
-    ScreenResultLike,
-    ScreenResultRecord,
     StagnationVerdict,
     TrialMeasurement,
 )
 from mindie_agent.exp.evaluator import (
+    CI_LOWER_NOT_ABOVE_UNITY,
     assess_stagnation,
+    canonical_trials,
+    classify_record_run_status,
     evaluate_ab_gate,
-    evaluate_budget_gate,
+    parse_compare_trials,
+    parse_pr_ab_trials,
     recommended_gate_from_sim,
+    validate_record_evidence_schema,
 )
 
 __all__ = (
@@ -104,6 +114,7 @@ __all__ = (
     "CampaignInitReceipt",
     "CampaignStatus",
     "ExperimentLedger",
+    "ExperimentNotFoundError",
     "RecordCommitReceipt",
     "build_distill_candidate",
     "build_experiment_fingerprint",
@@ -115,6 +126,19 @@ __all__ = (
     "sanitize_runtime_env",
     "validate_screen_result_payload",
 )
+
+class ExperimentNotFoundError(KeyError):
+    """Raised when a requested experiment ID does not exist in an existing campaign."""
+
+    def __init__(self, exp_id: str, campaign_id: str) -> None:
+        self.exp_id = exp_id
+        self.campaign_id = campaign_id
+        self.message = f"Experiment {exp_id!r} not found in campaign {campaign_id!r}."
+        super().__init__(self.message)
+
+    def __str__(self) -> str:
+        return self.message
+
 
 ALLOWED_ENV_PREFIXES: tuple[str, ...] = (
     "ASCEND_",
@@ -146,12 +170,42 @@ _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _ZERO_SHA256 = "0" * 64
 _HASH_CHUNK_BYTES = 1024 * 1024
 
-_SCHEMA_STATEMENTS: tuple[str, ...] = (
+_SCREEN_CANDIDATES_SQL = """
+    CREATE TABLE screen_candidates (
+        campaign_id        TEXT NOT NULL REFERENCES campaigns(campaign_id),
+        candidate_id       TEXT NOT NULL,
+        source_digest      TEXT,
+        config_key         TEXT NOT NULL,
+        screen_state       TEXT NOT NULL CHECK (screen_state IN (
+            'queued', 'screened_out', 'pending', 'measured'
+        )),
+        hbm_feasible       INTEGER CHECK (hbm_feasible IS NULL OR hbm_feasible IN (0, 1)),
+        predicted_metric   REAL,
+        reject_reason      TEXT,
+        infra_error_reason TEXT,
+        linked_exp_id      TEXT,
+        screen_json        TEXT NOT NULL,
+        updated_at_utc     TEXT NOT NULL,
+        target_knobs_json  TEXT NOT NULL DEFAULT '{}',
+        sim_headroom_ratio REAL CHECK (sim_headroom_ratio IS NULL OR sim_headroom_ratio > 0.0),
+        PRIMARY KEY (campaign_id, candidate_id),
+        FOREIGN KEY (campaign_id, linked_exp_id) REFERENCES experiments(campaign_id, exp_id),
+        CHECK (screen_state != 'screened_out' OR (
+            infra_error_reason IS NULL
+            AND (hbm_feasible IS 0 OR (hbm_feasible IS 1 AND reject_reason IS 'below_baseline'))
+        )),
+        CHECK (screen_state != 'pending' OR infra_error_reason IS NOT NULL)
+    )
     """
-    CREATE TABLE IF NOT EXISTS campaigns (
+
+_SCHEMA_STATEMENTS: tuple[str, ...] = (
+    "CREATE TABLE ledger_settings (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), evidence_home TEXT NOT NULL)",
+    """
+    CREATE TABLE campaigns (
         campaign_id        TEXT PRIMARY KEY CHECK (length(trim(campaign_id)) > 0),
         goal               TEXT NOT NULL DEFAULT '',
         metric_name        TEXT NOT NULL DEFAULT 'throughput_tok_s',
+        unit               TEXT NOT NULL,
         direction          TEXT NOT NULL CHECK (direction IN ('maximize', 'minimize')),
         min_speedup_ratio  REAL NOT NULL DEFAULT 1.05 CHECK (min_speedup_ratio >= 1.0),
         noise_margin       REAL NOT NULL DEFAULT 0.01 CHECK (noise_margin >= 0.0),
@@ -163,7 +217,7 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
     )
     """,
     """
-    CREATE TABLE IF NOT EXISTS experiments (
+    CREATE TABLE experiments (
         campaign_id              TEXT NOT NULL REFERENCES campaigns(campaign_id),
         exp_id                   TEXT NOT NULL CHECK (length(trim(exp_id)) > 0),
         supersedes_exp_id        TEXT,
@@ -177,7 +231,6 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         config_key               TEXT NOT NULL,
         conditions_json          TEXT NOT NULL,
         redacted_env_json        TEXT NOT NULL,
-        parent_exp_ids_json      TEXT NOT NULL DEFAULT '[]',
         baseline_exp_id          TEXT,
         baseline_source_digest   TEXT,
         joint_measurement_digest TEXT,
@@ -195,14 +248,24 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         ci_lower_ratio           REAL CHECK (ci_lower_ratio IS NULL OR ci_lower_ratio > 0.0),
         baseline_median          REAL,
         candidate_median         REAL,
-        card_seconds             REAL NOT NULL DEFAULT 0.0 CHECK (card_seconds >= 0.0),
+        card_seconds             REAL CHECK (card_seconds >= 0.0),
         new_observation          INTEGER NOT NULL DEFAULT 0 CHECK (new_observation IN (0, 1)),
         divergent_layer_found    INTEGER NOT NULL DEFAULT 0 CHECK (divergent_layer_found IN (0, 1)),
         gate_detail_json         TEXT NOT NULL,
         created_at_utc           TEXT NOT NULL,
         target_knobs_json        TEXT NOT NULL DEFAULT '{}',
         sim_headroom_ratio       REAL CHECK (sim_headroom_ratio IS NULL OR sim_headroom_ratio > 0.0),
+        request_digest           TEXT NOT NULL,
+        screen_state             TEXT NOT NULL,
+        admission                TEXT NOT NULL,
+        require_loaded_so        INTEGER NOT NULL CHECK (require_loaded_so IN (0, 1)),
+        candidate_id             TEXT,
         PRIMARY KEY (campaign_id, exp_id),
+        UNIQUE (campaign_id, supersedes_exp_id),
+        FOREIGN KEY (campaign_id, supersedes_exp_id) REFERENCES experiments(campaign_id, exp_id),
+        FOREIGN KEY (campaign_id, baseline_exp_id) REFERENCES experiments(campaign_id, exp_id),
+        FOREIGN KEY (campaign_id, candidate_id) REFERENCES screen_candidates(campaign_id, candidate_id),
+        CHECK (exp_id IS NOT supersedes_exp_id AND exp_id IS NOT baseline_exp_id),
         CHECK (
             run_status = 'completed' OR verdict = 'inconclusive'
         ),
@@ -221,7 +284,7 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         ON experiments(campaign_id, created_at_utc, exp_id)
     """,
     """
-    CREATE TABLE IF NOT EXISTS loaded_native_libs (
+    CREATE TABLE loaded_native_libs (
         campaign_id  TEXT NOT NULL,
         exp_id       TEXT NOT NULL,
         lib_path     TEXT NOT NULL,
@@ -234,42 +297,90 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
     )
     """,
     """
-    CREATE TABLE IF NOT EXISTS trial_measurements (
+    CREATE TABLE trial_measurements (
         campaign_id       TEXT NOT NULL,
         exp_id            TEXT NOT NULL,
         round_index       INTEGER NOT NULL CHECK (round_index >= 1),
         pair_order        TEXT NOT NULL CHECK (pair_order IN ('AB', 'BA')),
-        baseline_metric   REAL NOT NULL CHECK (baseline_metric > 0.0),
-        candidate_metric  REAL NOT NULL CHECK (candidate_metric > 0.0),
+        baseline_metric   REAL,
+        candidate_metric  REAL,
         baseline_status   TEXT NOT NULL,
         candidate_status  TEXT NOT NULL,
         evidence_sha256   TEXT NOT NULL,
         thermal_throttled INTEGER NOT NULL DEFAULT 0 CHECK (thermal_throttled IN (0, 1)),
-        card_seconds      REAL NOT NULL DEFAULT 0.0 CHECK (card_seconds >= 0.0),
+        card_seconds      REAL CHECK (card_seconds >= 0.0),
+        identity_json     TEXT NOT NULL,
         PRIMARY KEY (campaign_id, exp_id, round_index),
         FOREIGN KEY (campaign_id, exp_id) REFERENCES experiments(campaign_id, exp_id) ON DELETE CASCADE
     )
     """,
+    _SCREEN_CANDIDATES_SQL,
     """
-    CREATE TABLE IF NOT EXISTS screen_candidates (
-        campaign_id        TEXT NOT NULL REFERENCES campaigns(campaign_id),
-        candidate_id       TEXT NOT NULL,
-        source_digest      TEXT,
-        config_key         TEXT NOT NULL,
-        screen_state       TEXT NOT NULL CHECK (screen_state IN (
-            'queued', 'screened_out', 'pending', 'measured'
-        )),
-        hbm_feasible       INTEGER CHECK (hbm_feasible IS NULL OR hbm_feasible IN (0, 1)),
-        predicted_metric   REAL,
-        reject_reason      TEXT,
-        infra_error_reason TEXT,
-        linked_exp_id      TEXT,
-        updated_at_utc     TEXT NOT NULL,
-        target_knobs_json  TEXT NOT NULL DEFAULT '{}',
-        sim_headroom_ratio REAL CHECK (sim_headroom_ratio IS NULL OR sim_headroom_ratio > 0.0),
-        PRIMARY KEY (campaign_id, candidate_id),
-        CHECK (NOT (screen_state = 'screened_out' AND infra_error_reason IS NOT NULL)),
-        CHECK (screen_state != 'pending' OR infra_error_reason IS NOT NULL)
+    CREATE TABLE experiment_parents (
+        campaign_id TEXT NOT NULL,
+        exp_id TEXT NOT NULL,
+        parent_exp_id TEXT NOT NULL CHECK (parent_exp_id != exp_id),
+        PRIMARY KEY (campaign_id, exp_id, parent_exp_id),
+        FOREIGN KEY (campaign_id, exp_id) REFERENCES experiments(campaign_id, exp_id),
+        FOREIGN KEY (campaign_id, parent_exp_id) REFERENCES experiments(campaign_id, exp_id)
+    )
+    """,
+    """
+    CREATE TABLE proposals (
+        campaign_id TEXT NOT NULL REFERENCES campaigns(campaign_id),
+        exp_id TEXT NOT NULL,
+        source_digest TEXT NOT NULL,
+        config_key TEXT NOT NULL,
+        conditions_json TEXT NOT NULL,
+        candidate_id TEXT,
+        proposal_json TEXT NOT NULL,
+        retry_of TEXT,
+        PRIMARY KEY (campaign_id, exp_id),
+        FOREIGN KEY (campaign_id, candidate_id) REFERENCES screen_candidates(campaign_id, candidate_id),
+        FOREIGN KEY (campaign_id, retry_of) REFERENCES experiments(campaign_id, exp_id)
+    )
+    """,
+    """
+    CREATE TABLE reservations (
+        campaign_id TEXT NOT NULL,
+        exp_id TEXT NOT NULL,
+        slots INTEGER NOT NULL CHECK (slots > 0),
+        duration_seconds REAL CHECK (duration_seconds > 0),
+        card_seconds REAL CHECK (card_seconds > 0),
+        reconciled INTEGER NOT NULL DEFAULT 0 CHECK (reconciled IN (0, 1)),
+        screen_override INTEGER NOT NULL CHECK (screen_override IN (0, 1)),
+        PRIMARY KEY (campaign_id, exp_id),
+        FOREIGN KEY (campaign_id, exp_id) REFERENCES proposals(campaign_id, exp_id)
+    )
+    """,
+    """
+    CREATE TABLE evidence_intents (
+        campaign_id TEXT NOT NULL,
+        exp_id TEXT NOT NULL,
+        ordinal INTEGER NOT NULL,
+        ref_json TEXT NOT NULL,
+        content BLOB,
+        PRIMARY KEY (campaign_id, exp_id, ordinal),
+        FOREIGN KEY (campaign_id, exp_id) REFERENCES experiments(campaign_id, exp_id)
+    )
+    """,
+    """
+    CREATE TABLE selections (
+        campaign_id TEXT PRIMARY KEY REFERENCES campaigns(campaign_id),
+        exp_id TEXT,
+        revision INTEGER NOT NULL,
+        FOREIGN KEY (campaign_id, exp_id) REFERENCES experiments(campaign_id, exp_id)
+    )
+    """,
+    """
+    CREATE TABLE selection_history (
+        campaign_id TEXT NOT NULL REFERENCES campaigns(campaign_id),
+        revision INTEGER NOT NULL,
+        exp_id TEXT,
+        previous_revision INTEGER,
+        PRIMARY KEY (campaign_id, revision),
+        FOREIGN KEY (campaign_id, previous_revision) REFERENCES selection_history(campaign_id, revision),
+        FOREIGN KEY (campaign_id, exp_id) REFERENCES experiments(campaign_id, exp_id)
     )
     """,
 )
@@ -290,6 +401,7 @@ class CampaignConfig:
     created_at_utc: str
     target_knobs: tuple[tuple[str, str], ...] = ()
     sim_headroom_ratio: float | None = None
+    unit: str = "tok/s"
 
 
 @dataclass(frozen=True, slots=True)
@@ -314,6 +426,19 @@ class RecordCommitReceipt:
 
 
 @dataclass(frozen=True, slots=True)
+class ExperimentProposal:
+    campaign_id: str
+    exp_id: str
+    hypothesis: str
+    fingerprint: ExperimentFingerprint
+    conditions: tuple[tuple[str, str], ...]
+    candidate_id: str | None
+    target_knobs: tuple[tuple[str, str], ...]
+    sim_headroom_ratio: float | None
+    retry_of: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class CampaignStatus:
     """Live campaign summary combining best candidate, budget, screen queue, and stagnation verdict."""
 
@@ -326,6 +451,7 @@ class CampaignStatus:
     screened_out_candidates: int
     measured_candidates: int
     stagnation: StagnationVerdict
+    selected_exp_id: str | None = None
 
 
 def _utc_now_iso() -> str:
@@ -590,165 +716,86 @@ def build_experiment_fingerprint(
     )
 
 
-def _opt_finite_float(val: Any, label: str) -> float | None:
-    if val is None:
-        return None
-    if isinstance(val, bool):
-        raise ValueError(f"{label} must be finite")
-    fval = float(val)
-    if not math.isfinite(fval):
-        raise ValueError(f"{label} must be finite")
-    return fval
-
-
-def _field_get(obj: Any, key: str, default: Any = None) -> Any:
-    if isinstance(obj, Mapping):
-        return obj.get(key, default)
-    return getattr(obj, key, default)
-
-
-def _is_screen_result_object(payload: object) -> bool:
-    return (
-        not isinstance(payload, Mapping)
-        and hasattr(payload, "schema_version")
-        and hasattr(payload, "candidates")
-    )
-
-
-def _extract_screen_result(payload: Mapping[str, Any]) -> Mapping[str, Any]:
-    """Auto-unwrap `mindie.result/1` CLI stdout envelopes for direct piping from `sim screen --json`."""
-    cur: Mapping[str, Any] = payload
-    for _ in range(3):
-        inner = unwrap_mindie_result(cur, label="sim screen", max_depth=1, default_error_code="SIM_SCREEN_ERROR")
-        if inner is not cur:
-            cur = inner
-            continue
-        if (
-            cur.get("schema_version") != "sim-screen-result/1"
-            and isinstance(cur.get("screen_result"), Mapping)
-        ):
-            cur = cur["screen_result"]
-            continue
-        if (
-            cur.get("schema_version") != "sim-screen-result/1"
-            and isinstance(cur.get("result"), Mapping)
-            and cur["result"].get("schema_version") == "sim-screen-result/1"
-        ):
-            cur = cur["result"]
-            continue
-        break
-    return cur
-
-
 def validate_screen_result_payload(
-    payload: ScreenResultLike | Mapping[str, Any],
-) -> tuple[ScreenResultRecord, dict[str, tuple[str | None, str]]]:
-    """Validate `sim-screen-result/1` payload and extract per-candidate `(source_digest, config_key)`.
+    payload: SimScreenResult | Mapping[str, Any],
+) -> tuple[SimScreenResult, dict[str, tuple[str | None, str]]]:
+    """Read the simulator's observations from a screening handoff."""
+    batch, _ = _decode_screen_import(payload)
+    return batch, {row.candidate_id: (row.source_digest, row.config_key or row.candidate_id)
+                   for row in batch.candidates}
 
-    Accepts raw `sim-screen-result/1` `Mapping` dicts, direct `mindie.result/1` stdout envelopes
-    from `mindie sim screen --json`, and structural `ScreenResultLike` objects.
-    Enforces anti-false-rejection: infra errors MUST stay `pending` and NEVER `screened_out`.
-    """
-    is_mapping = isinstance(payload, Mapping)
-    if not is_mapping and not _is_screen_result_object(payload):
-        raise ValueError("sim-screen-result/1 payload must be a JSON object")
-    if is_mapping:
-        payload = _extract_screen_result(payload)
 
-    schema_ver = _field_get(payload, "schema_version")
-    if schema_ver != "sim-screen-result/1":
-        raise ValueError(
-            f"Unsupported sim screen schema_version {schema_ver!r}; expected 'sim-screen-result/1'"
-        )
-    direction_raw = str(_field_get(payload, "direction", "maximize"))
-    if direction_raw not in ("maximize", "minimize"):
-        raise ValueError(f"Invalid direction {direction_raw!r}; expected 'maximize' or 'minimize'")
-    raw_candidates = _field_get(payload, "candidates")
-    if not isinstance(raw_candidates, Sequence) or isinstance(raw_candidates, (str, bytes)):
-        raise ValueError("sim-screen-result/1 payload must contain a 'candidates' list")
+def _decode_screen_import(
+    payload: SimScreenResult | Mapping[str, Any],
+) -> tuple[SimScreenResult, frozenset[str]]:
+    if isinstance(payload, SimScreenResult):
+        return payload, frozenset()
+    if not isinstance(payload, Mapping):
+        raise ValueError("sim screen result must be an object")
+    source = unwrap_mindie_result(payload, label="sim screen")
+    raw_candidates = source.get("candidates")
+    if not isinstance(raw_candidates, (list, tuple)):
+        raise ValueError("screen result requires a candidates list")
 
-    extra_meta: dict[str, tuple[str | None, str]] = {}
-    entries: list[ScreenCandidateRecord] = []
-    for idx, raw in enumerate(raw_candidates):
-        if not isinstance(raw, Mapping) and not (
-            hasattr(raw, "candidate_id") and hasattr(raw, "status")
+    # A feasible simulation observation can still be rejected by the campaign's performance screen.
+    observations = []
+    below_baseline = []
+    for index, row in enumerate(raw_candidates):
+        if isinstance(row, Mapping) and (
+            row.get("status") == "screened_out" and row.get("hbm_feasible") is True
+            and row.get("reject_reason") == "below_baseline"
         ):
-            raise ValueError(f"candidates[{idx}] must be a JSON object")
-        cand_id = str(_field_get(raw, "candidate_id", "")).strip()
-        if not cand_id:
-            raise ValueError(f"candidates[{idx}].candidate_id must be non-empty")
-        status_raw = str(_field_get(raw, "status", "")).strip()
-        if status_raw not in ("pass", "screened_out", "pending"):
-            raise ValueError(
-                f"candidates[{idx}].status must be pass|screened_out|pending, got {status_raw!r}"
-            )
-        hbm_val = _field_get(raw, "hbm_feasible")
-        if hbm_val is not None and not isinstance(hbm_val, bool):
-            raise ValueError(f"candidates[{idx}].hbm_feasible must be bool or null")
-
-        reject_reason = _field_get(raw, "reject_reason")
-        infra_reason = _field_get(raw, "infra_error_reason")
-        raw_knobs = _field_get(raw, "target_knobs")
-        sim_headroom = _opt_finite_float(
-            _field_get(raw, "sim_headroom_ratio"), f"candidates[{idx}].sim_headroom_ratio"
-        )
-        entry = ScreenCandidateRecord(
-            candidate_id=cand_id,
-            status=status_raw,  # type: ignore[arg-type]
-            hbm_feasible=hbm_val,
-            predicted_metric=_opt_finite_float(
-                _field_get(raw, "predicted_metric"), f"candidates[{idx}].predicted_metric"
-            ),
-            baseline_metric=_opt_finite_float(
-                _field_get(raw, "baseline_metric"), f"candidates[{idx}].baseline_metric"
-            ),
-            predicted_ratio=_opt_finite_float(
-                _field_get(raw, "predicted_ratio"), f"candidates[{idx}].predicted_ratio"
-            ),
-            hbm_used_gib=_opt_finite_float(
-                _field_get(raw, "hbm_used_gib"), f"candidates[{idx}].hbm_used_gib"
-            ),
-            hbm_budget_gib=_opt_finite_float(
-                _field_get(raw, "hbm_budget_gib"), f"candidates[{idx}].hbm_budget_gib"
-            ),
-            reject_reason=str(reject_reason) if reject_reason is not None else None,
-            infra_error_reason=str(infra_reason) if infra_reason is not None else None,
-            target_knobs=normalize_conditions_tuple(raw_knobs),
-            sim_headroom_ratio=sim_headroom,
-        )
-        entries.append(entry)
-        src_digest = _field_get(raw, "source_digest")
-        raw_cfg_key = _field_get(raw, "config_key")
-        cfg_key = (str(raw_cfg_key).strip() if raw_cfg_key is not None else "") or cand_id
-        extra_meta[cand_id] = (str(src_digest) if src_digest is not None else None, cfg_key)
-
-    baseline_m = _opt_finite_float(_field_get(payload, "baseline_metric"), "baseline_metric")
-    result = ScreenResultRecord(
-        schema_version="sim-screen-result/1",
-        metric_name=str(_field_get(payload, "metric_name", "throughput_tok_s")),
-        direction="maximize" if direction_raw == "maximize" else "minimize",
-        baseline_metric=baseline_m,
-        execution_backend=str(_field_get(payload, "execution_backend", "c11")),
-        candidates=tuple(entries),
-    )
-    return result, extra_meta
+            below_baseline.append(index)
+            row = dict(row, status="pass")
+        observations.append(row)
+    batch = decode_sim_screen(dict(source, candidates=observations))
+    return batch, frozenset(batch.candidates[index].candidate_id for index in below_baseline)
 
 
-def _derive_single_measurement_digest(
-    source_digest: str,
-    trials: Sequence[TrialMeasurement],
-) -> str:
-    hasher = hashlib.sha256()
-    hasher.update(b"mindie-exp-single-meas/1\n")
-    hasher.update(source_digest.encode("ascii"))
-    for trial in trials:
-        hasher.update(
-            (
-                f"\n{trial.round_index}:{trial.order}:{trial.baseline_metric:.12g}:"
-                f"{trial.candidate_metric:.12g}:{trial.evidence_sha256}"
-            ).encode()
-        )
-    return f"sha256:{hasher.hexdigest()}"
+def _record_digest(value: object) -> str:
+    encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _derive_single_measurement_digest(source_digest: str, trials: Sequence[TrialMeasurement]) -> str:
+    return "sha256:" + _record_digest((source_digest, [asdict(trial) for trial in trials]))
+
+
+@dataclass(frozen=True, slots=True)
+class EvidenceIntent:
+    ref: RunArtifactRef
+    content: bytes | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ExperimentVerification:
+    record: ExperimentRecord
+    artifacts: tuple[VerifiedRunArtifact, ...]
+    problems: tuple[str, ...]
+    loaded_so_verified: bool
+
+    @property
+    def verified(self) -> bool:
+        return not self.problems and self.record.gate_verdict.verdict == "supported"
+
+
+@dataclass(frozen=True, slots=True)
+class ExperimentComparison:
+    campaign_id: str
+    metric_name: str
+    direction: MetricDirection
+    unit: str
+    baseline: ExperimentRecord
+    candidate: ExperimentRecord
+    relative_speedup_ratio: float | None
+
+
+@dataclass(frozen=True, slots=True)
+class CampaignSelection:
+    campaign_id: str
+    exp_id: str | None
+    previous_exp_id: str | None
+    revision: int
 
 
 class ExperimentLedger:
@@ -762,11 +809,24 @@ class ExperimentLedger:
         data_home: Path | str | None = None,
     ) -> None:
         self.db_path = Path(db_path)
-        self.progress_path: Path | None = (
-            Path(progress_path) if progress_path is not None else self.db_path.parent / "PROGRESS.md"
-        )
-        self.data_home: Path | None = Path(data_home) if data_home is not None else None
-        self._progress_lock = threading.Lock()
+        self.progress_path = Path(progress_path) if progress_path is not None else None
+        self.data_home = Path(data_home).expanduser().resolve() if data_home is not None else self.db_path.resolve().parent
+
+    def resolve_evidence_home(self) -> Path:
+        with self._connect(create=False, readonly=True) as conn:
+            if conn is None:
+                raise KeyError(f"Ledger does not exist: {self.db_path}")
+        return self.data_home
+
+    def evidence_path(self, sha256: str) -> Path:
+        if not _HEX64_RE.fullmatch(sha256):
+            raise ValueError("Evidence locator requires a SHA-256 digest")
+        return self.data_home / "runs" / "evidence" / sha256
+
+    def campaign_progress_path(self, campaign_id: str) -> Path:
+        if self.progress_path is not None:
+            return self.progress_path
+        return self.db_path.parent / "campaigns" / validate_artifact_id(campaign_id) / "PROGRESS.md"
 
     @contextmanager
     def _connect(
@@ -790,6 +850,9 @@ class ExperimentLedger:
                 yield None
                 return
             try:
+                conn.execute("PRAGMA foreign_keys = ON;")
+                if conn.execute("PRAGMA foreign_keys;").fetchone() != (1,):
+                    raise ValueError("Experiment ledger requires SQLite foreign keys")
                 if not readonly:
                     journal_mode = conn.execute("PRAGMA journal_mode").fetchone()
                     if journal_mode is None or str(journal_mode[0]).lower() != "wal":
@@ -797,7 +860,9 @@ class ExperimentLedger:
                             "EXP_LEDGER_WAL_REQUIRED", "Experiment ledger requires SQLite WAL journal mode",
                             "Open an existing ledger with SQLite WAL support.",
                         )
-                    self._ensure_schema(conn)
+                self._ensure_schema(conn, readonly=readonly)
+                home, = conn.execute("SELECT evidence_home FROM ledger_settings WHERE singleton = 1").fetchone()
+                self.data_home = Path(home)
                 yield conn
             finally:
                 conn.close()
@@ -808,104 +873,83 @@ class ExperimentLedger:
                 raise LockContentionError(self.db_path, "Experiment ledger is busy") from exc
             raise
 
-    @staticmethod
-    def _table_columns(conn: sqlite3.Connection, table: str) -> frozenset[str]:
-        rows = conn.execute(f"PRAGMA table_info({table});").fetchall()
-        return frozenset(str(r[1]) for r in rows)
-
-    @classmethod
-    def _ensure_schema(cls, conn: sqlite3.Connection) -> None:
-        ver_row = conn.execute("PRAGMA user_version;").fetchone()
-        ver = int(ver_row[0]) if ver_row is not None else 0
-        if ver >= 2:
+    def _ensure_schema(self, conn: sqlite3.Connection, *, readonly: bool) -> None:
+        version, = conn.execute("PRAGMA user_version;").fetchone()
+        if version == 4 or (version == 3 and readonly):
             return
-        conn.execute("BEGIN IMMEDIATE;")
-        try:
-            if ver < 1:
-                for stmt in _SCHEMA_STATEMENTS:
-                    conn.execute(stmt)
-            else:
-                for table in ("campaigns", "experiments", "screen_candidates"):
-                    cols = cls._table_columns(conn, table)
-                    if "target_knobs_json" not in cols:
-                        conn.execute(
-                            f"ALTER TABLE {table} ADD COLUMN target_knobs_json TEXT NOT NULL DEFAULT '{{}}';"
-                        )
-                    if "sim_headroom_ratio" not in cols:
-                        conn.execute(
-                            f"ALTER TABLE {table} ADD COLUMN sim_headroom_ratio REAL;"
-                        )
-            conn.execute("PRAGMA user_version = 2;")
-            conn.execute("COMMIT;")
-        except BaseException:
-            if conn.in_transaction:
-                conn.execute("ROLLBACK;")
-            raise
+        if version == 3:
+            self._migrate_screen_candidates(conn)
+            return
+        if version != 0 or readonly:
+            raise ValueError(f"Unsupported experiment ledger schema version {version}")
+        with transaction(conn):
+            version, = conn.execute("PRAGMA user_version;").fetchone()
+            if version == 4:
+                return
+            if version != 0 or conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table'").fetchone():
+                raise ValueError("Unsupported nonempty experiment ledger")
+            for statement in _SCHEMA_STATEMENTS:
+                conn.execute(statement)
+            conn.execute("INSERT INTO ledger_settings VALUES (1, ?)", (str(self.data_home),))
+            conn.execute("PRAGMA user_version = 4;")
 
     @staticmethod
-    def _row_to_campaign(row: tuple[Any, ...]) -> CampaignConfig:
-        raw_knobs = json.loads(row[9]) if len(row) > 9 and row[9] else {}
-        sim_headroom = float(row[10]) if len(row) > 10 and row[10] is not None else None
-        return CampaignConfig(
-            campaign_id=str(row[0]),
-            goal=str(row[1]),
-            metric_name=str(row[2]),
-            direction="maximize" if row[3] == "maximize" else "minimize",
-            min_speedup_ratio=float(row[4]),
-            noise_margin=float(row[5]),
-            max_runs=int(row[6]) if row[6] is not None else None,
-            max_card_seconds=float(row[7]) if row[7] is not None else None,
-            created_at_utc=str(row[8]),
-            target_knobs=normalize_conditions_tuple(raw_knobs),
-            sim_headroom_ratio=sim_headroom,
-        )
+    def _migrate_screen_candidates(conn: sqlite3.Connection) -> None:
+        # SQLite requires rebuilding a table to change a CHECK constraint.
+        conn.execute("PRAGMA foreign_keys = OFF")
+        try:
+            with transaction(conn):
+                if conn.execute("PRAGMA user_version").fetchone() == (4,):
+                    return
+                conn.execute(_SCREEN_CANDIDATES_SQL.replace("screen_candidates", "new_screen_candidates", 1))
+                conn.execute("INSERT INTO new_screen_candidates SELECT * FROM screen_candidates")
+                conn.execute("DROP TABLE screen_candidates")
+                conn.execute("ALTER TABLE new_screen_candidates RENAME TO screen_candidates")
+                if conn.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                    raise ValueError("Experiment ledger migration found broken foreign keys")
+                conn.execute("PRAGMA user_version = 4")
+        finally:
+            conn.execute("PRAGMA foreign_keys = ON")
 
     def _fetch_campaign(self, conn: sqlite3.Connection, campaign_id: str) -> CampaignConfig:
-        cols = self._table_columns(conn, "campaigns")
-        has_v2 = "target_knobs_json" in cols and "sim_headroom_ratio" in cols
-        if has_v2:
-            row = conn.execute(
-                """
-                SELECT campaign_id, goal, metric_name, direction, min_speedup_ratio,
-                       noise_margin, max_runs, max_card_seconds, created_at_utc,
-                       target_knobs_json, sim_headroom_ratio
-                FROM campaigns
-                WHERE campaign_id = ?
-                """,
-                (campaign_id,),
-            ).fetchone()
-        else:
-            row = conn.execute(
-                """
-                SELECT campaign_id, goal, metric_name, direction, min_speedup_ratio,
-                       noise_margin, max_runs, max_card_seconds, created_at_utc
-                FROM campaigns
-                WHERE campaign_id = ?
-                """,
-                (campaign_id,),
-            ).fetchone()
+        row = conn.execute(
+            """
+            SELECT campaign_id, goal, metric_name, direction, min_speedup_ratio, noise_margin,
+                   max_runs, max_card_seconds, created_at_utc, target_knobs_json, sim_headroom_ratio, unit
+            FROM campaigns WHERE campaign_id = ?
+            """,
+            (campaign_id,),
+        ).fetchone()
         if row is None:
             raise KeyError(f"Unknown campaign_id: {campaign_id!r}")
-        return self._row_to_campaign(row)
+        return CampaignConfig(*row[:9], normalize_conditions_tuple(json.loads(row[9])), *row[10:])
 
     def _fetch_budget(
         self, conn: sqlite3.Connection, campaign: CampaignConfig
     ) -> ExperimentBudget:
-        row = conn.execute(
+        spent_runs, spent_card_s, unknown_runs = conn.execute(
             """
-            SELECT COUNT(*), COALESCE(SUM(card_seconds), 0.0)
-            FROM experiments
-            WHERE campaign_id = ?
+            SELECT COUNT(*), COALESCE(SUM(card_seconds), 0.0), COUNT(*) - COUNT(card_seconds)
+            FROM experiments WHERE campaign_id = ?
             """,
             (campaign.campaign_id,),
         ).fetchone()
-        spent_runs = int(row[0]) if row is not None else 0
-        spent_card_s = float(row[1]) if row is not None else 0.0
+        reserved_runs, reserved_card_s, unknown_reserved = conn.execute(
+            """
+            SELECT COUNT(*), COALESCE(SUM(card_seconds), 0.0), COUNT(*) - COUNT(card_seconds)
+            FROM reservations WHERE campaign_id = ? AND reconciled = 0
+            """,
+            (campaign.campaign_id,),
+        ).fetchone()
         return ExperimentBudget(
             max_runs=campaign.max_runs,
             max_card_seconds=campaign.max_card_seconds,
             spent_runs=spent_runs,
             spent_card_seconds=spent_card_s,
+            outstanding_runs=reserved_runs,
+            outstanding_card_seconds=reserved_card_s,
+            unknown_cost_runs=unknown_runs,
+            unknown_reserved_runs=unknown_reserved,
         )
 
     def init_campaign(
@@ -914,6 +958,7 @@ class ExperimentLedger:
         *,
         goal: str = "",
         metric_name: str = "throughput_tok_s",
+        unit: str | None = None,
         direction: MetricDirection = "maximize",
         min_speedup_ratio: float = 1.05,
         noise_margin: float = 0.01,
@@ -925,9 +970,11 @@ class ExperimentLedger:
         deadline: Deadline | None = None,
     ) -> CampaignInitReceipt:
         """Create a campaign row and atomically initialize `PROGRESS.md`."""
-        cid = campaign_id.strip()
-        if not cid:
-            raise ValueError("campaign_id must be non-empty")
+        cid = validate_artifact_id(campaign_id)
+        expected_unit = metric_unit(metric_name)
+        unit = expected_unit if unit is None else unit
+        if not metric_name.strip() or not unit.strip() or (expected_unit != "unspecified" and unit != expected_unit):
+            raise ValueError("invalid campaign metric or unit")
         if direction not in ("maximize", "minimize"):
             raise ValueError(f"direction must be 'maximize' or 'minimize', got {direction!r}")
         if min_speedup_ratio < 1.0 or not math.isfinite(min_speedup_ratio):
@@ -952,45 +999,32 @@ class ExperimentLedger:
         created = False
         with self._connect(create=True, readonly=False, deadline=deadline) as conn:
             assert conn is not None
-            conn.execute("BEGIN IMMEDIATE;")
-            try:
-                existing = conn.execute(
-                    "SELECT campaign_id FROM campaigns WHERE campaign_id = ?",
-                    (cid,),
-                ).fetchone()
-                if existing is not None:
+            with transaction(conn):
+                values = (
+                    cid, goal, metric_name, direction, min_speedup_ratio, noise_margin, max_runs,
+                    max_card_seconds, now_utc, knobs_json, sim_headroom_ratio, unit,
+                )
+                cursor = conn.execute(
+                    """
+                    INSERT INTO campaigns (
+                        campaign_id, goal, metric_name, direction, min_speedup_ratio, noise_margin,
+                        max_runs, max_card_seconds, created_at_utc, target_knobs_json, sim_headroom_ratio, unit
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(campaign_id) DO NOTHING
+                    """,
+                    values,
+                )
+                created = cursor.rowcount == 1
+                campaign = self._fetch_campaign(conn, cid)
+                if not created:
                     if not exist_ok:
                         raise ValueError(f"Campaign {cid!r} already exists")
-                else:
-                    conn.execute(
-                        """
-                        INSERT INTO campaigns (
-                            campaign_id, goal, metric_name, direction, min_speedup_ratio,
-                            noise_margin, max_runs, max_card_seconds, created_at_utc,
-                            target_knobs_json, sim_headroom_ratio
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            cid,
-                            goal,
-                            metric_name,
-                            direction,
-                            float(min_speedup_ratio),
-                            float(noise_margin),
-                            max_runs,
-                            float(max_card_seconds) if max_card_seconds is not None else None,
-                            now_utc,
-                            knobs_json,
-                            float(sim_headroom_ratio) if sim_headroom_ratio is not None else None,
-                        ),
+                    requested = CampaignConfig(
+                        *values[:8], campaign.created_at_utc, normalize_conditions_tuple(target_knobs),
+                        sim_headroom_ratio, unit,
                     )
-                    created = True
-                campaign = self._fetch_campaign(conn, cid)
-                conn.execute("COMMIT;")
-            except BaseException:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK;")
-                raise
+                    if campaign != requested:
+                        raise ValueError(f"Campaign {cid!r} initialization conflicts with stored settings")
 
         prog_path, unconfirmed, warning = self._best_effort_write_progress(cid)
         return CampaignInitReceipt(
@@ -1011,234 +1045,275 @@ class ExperimentLedger:
             return self._fetch_campaign(conn, campaign_id)
 
     def import_screen_result(
-        self,
-        campaign_id: str,
-        screen_result: ScreenResultLike | Mapping[str, Any],
-        *,
-        deadline: Deadline | None = None,
+        self, campaign_id: str, screen_result: SimScreenResult | Mapping[str, Any],
+        *, deadline: Deadline | None = None,
     ) -> ScreenImportSummary:
-        """Transactionally import `sim-screen-result/1` preserving `pending` infra errors."""
-        parsed, extra_meta = validate_screen_result_payload(screen_result)
-        now_utc = _utc_now_iso()
-        queued = 0
-        screened_out = 0
-        pending_preserved = 0
-
-        with self._connect(create=True, readonly=False, deadline=deadline) as conn:
-            assert conn is not None
-            conn.execute("BEGIN IMMEDIATE;")
-            try:
-                self._fetch_campaign(conn, campaign_id)
-                for entry in parsed.candidates:
-                    src_digest, cfg_key = extra_meta.get(
-                        entry.candidate_id, (None, entry.candidate_id)
+        """Import screening observations and report the rows that actually changed."""
+        batch, below_baseline = _decode_screen_import(screen_result)
+        counts = {"queued": 0, "screened_out": 0, "pending": 0}
+        with self._connect(create=False, deadline=deadline) as conn:
+            if conn is None:
+                raise KeyError(f"Ledger does not exist: {self.db_path}")
+            with transaction(conn):
+                campaign = self._fetch_campaign(conn, campaign_id)
+                if (batch.metric_name, batch.direction, batch.metric_unit) != (
+                    campaign.metric_name, campaign.direction, campaign.unit,
+                ):
+                    raise ValueError("Screen metric, direction, or unit does not match campaign")
+                for row in batch.candidates:
+                    source, config = row.source_digest, row.config_key or row.candidate_id
+                    state = "screened_out" if row.candidate_id in below_baseline else (
+                        "queued" if row.status in ("pass", "queued") else row.status
                     )
-                    if entry.status == "pass":
-                        state: ScreenLifecycleState = "queued"
-                        queued += 1
-                    elif entry.status == "screened_out":
-                        if entry.infra_error_reason is not None:
-                            raise ValueError(
-                                f"Candidate {entry.candidate_id!r} cannot be screened_out "
-                                "when infra_error_reason is set"
-                            )
-                        state = "screened_out"
-                        screened_out += 1
-                    else:
-                        if not entry.infra_error_reason:
-                            raise ValueError(
-                                f"Pending candidate {entry.candidate_id!r} requires infra_error_reason"
-                            )
-                        state = "pending"
-                        pending_preserved += 1
-
-                    hbm_int = (
-                        None
-                        if entry.hbm_feasible is None
-                        else (1 if entry.hbm_feasible else 0)
-                    )
+                    screen_json = json.dumps(asdict(row) | {
+                        "status": state, "metric_name": batch.metric_name, "direction": batch.direction,
+                        "unit": batch.metric_unit, "baseline_metric": (
+                            row.baseline_metric if row.baseline_metric is not None else batch.baseline_metric
+                        ),
+                        "execution_backend": batch.execution_backend,
+                    }, sort_keys=True)
+                    prior = conn.execute(
+                        """
+                        SELECT source_digest, config_key, screen_state, screen_json
+                        FROM screen_candidates WHERE campaign_id = ? AND candidate_id = ?
+                        """,
+                        (campaign_id, row.candidate_id),
+                    ).fetchone()
+                    if prior is not None:
+                        if (source, config) != prior[:2]:
+                            raise ValueError(f"Screen candidate {row.candidate_id!r} fingerprint conflicts")
+                        if prior[2] == "measured" or prior[3] == screen_json:
+                            continue
+                        if prior[2] == "screened_out" and state == "pending":
+                            continue
+                        if prior[2] == "screened_out" and state == "queued":
+                            raise ValueError(f"Cannot reopen screened-out candidate {row.candidate_id!r}")
                     conn.execute(
                         """
                         INSERT INTO screen_candidates (
-                            campaign_id, candidate_id, source_digest, config_key,
-                            screen_state, hbm_feasible, predicted_metric,
-                            reject_reason, infra_error_reason, linked_exp_id, updated_at_utc,
-                            target_knobs_json, sim_headroom_ratio
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
+                            campaign_id, candidate_id, source_digest, config_key, screen_state,
+                            hbm_feasible, predicted_metric, reject_reason, infra_error_reason,
+                            updated_at_utc, target_knobs_json, sim_headroom_ratio, screen_json
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(campaign_id, candidate_id) DO UPDATE SET
-                            source_digest = COALESCE(excluded.source_digest, screen_candidates.source_digest),
-                            config_key = excluded.config_key,
-                            screen_state = CASE
-                                WHEN screen_candidates.screen_state = 'measured' THEN 'measured'
-                                ELSE excluded.screen_state
-                            END,
-                            hbm_feasible = excluded.hbm_feasible,
-                            predicted_metric = excluded.predicted_metric,
-                            reject_reason = excluded.reject_reason,
-                            infra_error_reason = excluded.infra_error_reason,
-                            updated_at_utc = excluded.updated_at_utc,
+                            screen_state = excluded.screen_state, hbm_feasible = excluded.hbm_feasible,
+                            predicted_metric = excluded.predicted_metric, reject_reason = excluded.reject_reason,
+                            infra_error_reason = excluded.infra_error_reason, updated_at_utc = excluded.updated_at_utc,
                             target_knobs_json = excluded.target_knobs_json,
-                            sim_headroom_ratio = excluded.sim_headroom_ratio
+                            sim_headroom_ratio = excluded.sim_headroom_ratio, screen_json = excluded.screen_json
                         """,
                         (
-                            campaign_id,
-                            entry.candidate_id,
-                            src_digest,
-                            cfg_key,
-                            state,
-                            hbm_int,
-                            entry.predicted_metric,
-                            entry.reject_reason,
-                            entry.infra_error_reason,
-                            now_utc,
-                            canonical_conditions_json(entry.target_knobs),
-                            entry.sim_headroom_ratio,
+                            campaign_id, row.candidate_id, source, config, state, row.hbm_feasible,
+                            row.predicted_metric, row.reject_reason, row.infra_error_reason, _utc_now_iso(),
+                            canonical_conditions_json(row.target_knobs), row.sim_headroom_ratio, screen_json,
                         ),
                     )
-                conn.execute("COMMIT;")
-            except BaseException:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK;")
-                raise
-
+                    counts[state] += 1
         return ScreenImportSummary(
-            campaign_id=campaign_id,
-            imported_total=len(parsed.candidates),
-            queued_count=queued,
-            screened_out_count=screened_out,
-            pending_preserved_count=pending_preserved,
+            campaign_id, sum(counts.values()), counts["queued"], counts["screened_out"], counts["pending"]
         )
 
-    def check_presubmit_gate(
-        self,
-        campaign_id: str,
-        *,
-        source_digest: str,
-        config_key: str,
-        conditions: Sequence[tuple[str, str]] | Mapping[str, Any] | None = None,
-        candidate_id: str | None = None,
-        force_override_screened_out: bool = False,
-        deadline: Deadline | None = None,
-    ) -> PreSubmitGateDecision:
-        """Run pre-device submission gate: deduplication -> sim screen -> hard budget."""
-        cond_json = canonical_conditions_json(conditions)
-        norm_digest = source_digest.strip().lower()
+    @staticmethod
+    def _candidate(conn, campaign_id, candidate_id, source_digest, config_key):
+        if candidate_id is None:
+            return None
+        row = conn.execute(
+            """
+            SELECT source_digest, config_key, screen_state, reject_reason, infra_error_reason,
+                   target_knobs_json, sim_headroom_ratio
+            FROM screen_candidates WHERE campaign_id = ? AND candidate_id = ?
+            """,
+            (campaign_id, candidate_id),
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"Unknown screening candidate {candidate_id!r} in campaign {campaign_id!r}")
+        if row[1] != config_key or (row[0] is not None and row[0] != source_digest):
+            raise ValueError(f"Screening candidate {candidate_id!r} fingerprint does not match")
+        return row
 
-        with self._connect(create=False, readonly=True, deadline=deadline) as conn:
+    @staticmethod
+    def _proposal_id(campaign_id, source_digest, config_key, conditions_json, candidate_id, retry_of=None) -> str:
+        return "exp-" + _record_digest((
+            campaign_id, source_digest, config_key, conditions_json, candidate_id, retry_of,
+        ))[:32]
+
+    def propose_experiment(
+        self, campaign_id: str, *, fingerprint: ExperimentFingerprint, hypothesis: str,
+        conditions: Mapping[str, Any] | None = None, candidate_id: str | None = None,
+        preview: bool = False, retry_of: str | None = None,
+    ) -> ExperimentProposal:
+        cond_json = canonical_conditions_json(conditions)
+        source = "sha256:" + fingerprint.source_digest.removeprefix("sha256:").lower()
+        fingerprint = replace(fingerprint, source_digest=source)
+        exp_id = self._proposal_id(campaign_id, source, fingerprint.config_key, cond_json, candidate_id, retry_of)
+        with self._connect(create=False, readonly=preview) as conn:
             if conn is None:
                 raise KeyError(f"Ledger does not exist: {self.db_path}")
-            campaign = self._fetch_campaign(conn, campaign_id)
-            budget = self._fetch_budget(conn, campaign)
-
-            # 1. Pre-submission deduplication against latest non-superseded matching experiment
-            dup_row = conn.execute(
-                """
-                SELECT exp_id, verdict, outcome, run_status
-                FROM experiments
-                WHERE campaign_id = ?
-                  AND source_digest = ?
-                  AND config_key = ?
-                  AND conditions_json = ?
-                  AND exp_id NOT IN (
-                      SELECT supersedes_exp_id
-                      FROM experiments
-                      WHERE campaign_id = ? AND supersedes_exp_id IS NOT NULL
-                  )
-                ORDER BY created_at_utc DESC, exp_id DESC
-                LIMIT 1
-                """,
-                (campaign_id, norm_digest, config_key, cond_json, campaign_id),
-            ).fetchone()
-
-            if dup_row is not None:
-                prior_id = str(dup_row[0])
-                prior_verdict: ExperimentVerdict = dup_row[1]
-                prior_outcome = str(dup_row[2])
-                prior_status = str(dup_row[3])
-                is_settled = prior_verdict in (
-                    "supported",
-                    "subtarget_valid",
-                    "refuted",
-                ) or (
-                    prior_verdict == "inconclusive"
-                    and prior_outcome == "speedup_within_noise"
-                    and prior_status == "completed"
+            with transaction(conn, mode="DEFERRED" if preview else "IMMEDIATE"):
+                campaign = self._fetch_campaign(conn, campaign_id)
+                if retry_of is not None:
+                    prior = self._get_record(conn, campaign, validate_artifact_id(retry_of))
+                    if prior.gate_verdict.verdict != "inconclusive" or prior.gate_verdict.outcome == "speedup_within_noise":
+                        raise ValueError("Only an unsettled experiment can be retried")
+                    if (prior.fingerprint.source_digest, prior.fingerprint.config_key, prior.conditions) != (
+                        source, fingerprint.config_key, normalize_conditions_tuple(conditions),
+                    ):
+                        raise ValueError("Retry must match the prior experiment fingerprint and conditions")
+                screen = self._candidate(conn, campaign_id, candidate_id, source, fingerprint.config_key)
+                knobs = dict(campaign.target_knobs)
+                if screen is not None:
+                    knobs.update(json.loads(screen[5]))
+                knobs.update(fingerprint.target_knobs)
+                headroom = screen[6] if screen is not None and screen[6] is not None else campaign.sim_headroom_ratio
+                proposal = ExperimentProposal(
+                    campaign_id, exp_id, hypothesis, fingerprint, normalize_conditions_tuple(conditions),
+                    candidate_id, normalize_conditions_tuple(knobs), headroom, retry_of,
                 )
-                if is_settled:
-                    return PreSubmitGateDecision(
-                        decision="duplicate",
-                        reason=(
-                            f"Duplicate fingerprint already settled by {prior_id} "
-                            f"(verdict={prior_verdict}, outcome={prior_outcome}); "
-                            "skipping redundant NPU burn."
-                        ),
-                        prior_exp_id=prior_id,
-                        prior_verdict=prior_verdict,
-                        budget=budget,
+                if not preview:
+                    content = json.dumps(asdict(proposal), sort_keys=True)
+                    conn.execute(
+                        """
+                        INSERT INTO proposals VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(campaign_id, exp_id) DO NOTHING
+                        """,
+                        (campaign_id, exp_id, source, fingerprint.config_key, cond_json, candidate_id, content, retry_of),
                     )
+                    saved, = conn.execute(
+                        "SELECT proposal_json FROM proposals WHERE campaign_id = ? AND exp_id = ?",
+                        (campaign_id, exp_id),
+                    ).fetchone()
+                    if json.loads(saved) != json.loads(content):
+                        raise ValueError(f"Experiment proposal {exp_id!r} conflicts with stored settings")
+        return proposal
 
-            # 2. Sim screen candidate check (pending infra errors NEVER block submission)
-            screen_row: tuple[Any, ...] | None = None
-            if candidate_id:
-                screen_row = conn.execute(
+    def check_presubmit_gate(
+        self, campaign_id: str, *, source_digest: str | None = None, config_key: str | None = None,
+        conditions: Sequence[tuple[str, str]] | Mapping[str, Any] | None = None,
+        candidate_id: str | None = None, force_override_screened_out: bool = False,
+        exp_id: str | None = None, slots: int = 1, duration_seconds: float | None = None,
+        deadline: Deadline | None = None,
+    ) -> PreSubmitGateDecision:
+        """Admit one run and reserve its device occupancy in the same write transaction."""
+        if type(slots) is not int or slots < 1:
+            raise ValueError("slots must be a positive integer")
+        if duration_seconds is not None and (
+            type(duration_seconds) not in (int, float) or not math.isfinite(duration_seconds) or duration_seconds <= 0
+        ):
+            raise ValueError("duration_seconds must be finite and positive")
+        requested = None if duration_seconds is None else slots * duration_seconds
+        if requested is not None and not math.isfinite(requested):
+            raise ValueError("requested card-seconds must be finite")
+        with self._connect(create=False, deadline=deadline) as conn:
+            if conn is None:
+                raise KeyError(f"Ledger does not exist: {self.db_path}")
+            with transaction(conn):
+                campaign = self._fetch_campaign(conn, campaign_id)
+                if exp_id is not None:
+                    exp_id = validate_artifact_id(exp_id)
+                    proposal = conn.execute(
+                        """
+                        SELECT source_digest, config_key, conditions_json, candidate_id
+                        FROM proposals WHERE campaign_id = ? AND exp_id = ?
+                        """,
+                        (campaign_id, exp_id),
+                    ).fetchone()
+                    if proposal is None:
+                        raise ExperimentNotFoundError(exp_id, campaign_id)
+                    for value, stored in zip(
+                        (source_digest, config_key, canonical_conditions_json(conditions) if conditions is not None
+                         else None, candidate_id), proposal, strict=True,
+                    ):
+                        if value is not None and value != stored:
+                            raise ValueError("Gate arguments conflict with the experiment proposal")
+                    source_digest, config_key, cond_json, candidate_id = proposal
+                else:
+                    if not source_digest or not config_key:
+                        raise ValueError("Gate requires an experiment ID or a source digest and config key")
+                    digest = source_digest.removeprefix("sha256:").lower()
+                    if not _HEX64_RE.fullmatch(digest) or digest == _ZERO_SHA256:
+                        raise ValueError("invalid source_digest")
+                    source_digest = "sha256:" + digest
+                    cond_json = canonical_conditions_json(conditions)
+                    exp_id = self._proposal_id(campaign_id, source_digest, config_key, cond_json, candidate_id)
+
+                budget = self._fetch_budget(conn, campaign)
+                prior = conn.execute(
                     """
-                    SELECT candidate_id, screen_state, reject_reason, infra_error_reason
-                    FROM screen_candidates
-                    WHERE campaign_id = ? AND candidate_id = ?
+                    SELECT exp_id, verdict FROM experiments
+                    WHERE campaign_id = ? AND (
+                        exp_id = ? OR (source_digest = ? AND config_key = ? AND conditions_json = ?
+                        AND (verdict != 'inconclusive' OR outcome = 'speedup_within_noise'))
+                    )
+                    ORDER BY created_at_utc DESC, exp_id DESC LIMIT 1
                     """,
-                    (campaign_id, candidate_id),
+                    (campaign_id, exp_id, source_digest, config_key, cond_json),
                 ).fetchone()
-            if screen_row is None:
-                screen_row = conn.execute(
-                    """
-                    SELECT candidate_id, screen_state, reject_reason, infra_error_reason
-                    FROM screen_candidates
-                    WHERE campaign_id = ?
-                      AND config_key = ?
-                      AND (source_digest IS NULL OR source_digest = ?)
-                    ORDER BY updated_at_utc DESC
-                    LIMIT 1
-                    """,
-                    (campaign_id, config_key, norm_digest),
-                ).fetchone()
-
-            pending_note: str | None = None
-            if screen_row is not None:
-                cand_name = str(screen_row[0])
-                screen_state = str(screen_row[1])
-                reject_reason = str(screen_row[2] or "screened out by sim screen")
-                infra_reason = str(screen_row[3] or "")
-                if screen_state == "screened_out" and not force_override_screened_out:
+                if prior is not None:
                     return PreSubmitGateDecision(
-                        decision="screened_out",
-                        reason=f"Candidate {cand_name!r} screened out by sim: {reject_reason}",
-                        budget=budget,
+                        "duplicate", f"Experiment fingerprint already recorded by {prior[0]}",
+                        prior[0], prior[1], budget, exp_id,
                     )
-                if screen_state == "pending":
-                    pending_note = (
-                        f"sim screen candidate {cand_name!r} stayed pending due to infra error "
-                        f"({infra_reason}); proceeding without false rejection"
+                open_reservation = conn.execute(
+                    """
+                    SELECT r.exp_id, r.slots, r.duration_seconds, r.card_seconds
+                    FROM reservations r JOIN proposals p USING (campaign_id, exp_id)
+                    WHERE r.campaign_id = ? AND r.reconciled = 0
+                      AND p.source_digest = ? AND p.config_key = ? AND p.conditions_json = ?
+                    ORDER BY r.exp_id LIMIT 1
+                    """,
+                    (campaign_id, source_digest, config_key, cond_json),
+                ).fetchone()
+                if open_reservation is not None:
+                    reserved_exp, reserved_slots, reserved_duration, reserved_cost = open_reservation
+                    return PreSubmitGateDecision(
+                        "duplicate", f"Run already reserved by {reserved_exp}", prior_exp_id=reserved_exp,
+                        budget=budget, exp_id=exp_id, slots=reserved_slots, duration_seconds=reserved_duration,
+                        reserved_card_seconds=reserved_cost,
                     )
 
-            # 3. Budget gate
-            within_budget, budget_reason = evaluate_budget_gate(budget)
-            if not within_budget:
+                screen = self._candidate(conn, campaign_id, candidate_id, source_digest, config_key)
+                if screen is None and candidate_id is None:
+                    screen = conn.execute(
+                        """
+                        SELECT source_digest, config_key, screen_state, reject_reason, infra_error_reason
+                        FROM screen_candidates
+                        WHERE campaign_id = ? AND config_key = ? AND source_digest = ? AND screen_state = 'screened_out'
+                        ORDER BY candidate_id LIMIT 1
+                        """,
+                        (campaign_id, config_key, source_digest),
+                    ).fetchone()
+                if screen is not None and screen[2] == "screened_out" and not force_override_screened_out:
+                    return PreSubmitGateDecision("screened_out", screen[3] or "hbm_oom", budget=budget, exp_id=exp_id)
+
+                denial = None
+                if budget.max_runs is not None and budget.spent_runs + budget.outstanding_runs + 1 > budget.max_runs:
+                    denial = "Campaign run budget exhausted"
+                elif requested is None and budget.max_card_seconds is not None:
+                    denial = "Capped campaign requires known card-seconds"
+                elif budget.max_card_seconds is not None:
+                    if budget.unknown_cost_runs or budget.unknown_reserved_runs:
+                        denial = "Capped campaign has unresolved card-seconds"
+                    elif budget.spent_card_seconds + budget.outstanding_card_seconds + requested > budget.max_card_seconds:
+                        denial = "Campaign card-seconds budget exhausted"
+                if denial:
+                    return PreSubmitGateDecision("budget_exhausted", denial, budget=budget, exp_id=exp_id)
+
+                conn.execute(
+                    "INSERT INTO proposals VALUES (?, ?, ?, ?, ?, ?, '{}', NULL) ON CONFLICT DO NOTHING",
+                    (campaign_id, exp_id, source_digest, config_key, cond_json, candidate_id),
+                )
+                conn.execute(
+                    "INSERT INTO reservations (campaign_id, exp_id, slots, duration_seconds, card_seconds, screen_override) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (campaign_id, exp_id, slots, duration_seconds, requested, force_override_screened_out),
+                )
+                reason = "Run reserved"
+                if screen is not None and screen[2] == "pending":
+                    reason += f" with screening pending ({screen[4]})"
                 return PreSubmitGateDecision(
-                    decision="budget_exhausted",
-                    reason=budget_reason,
-                    budget=budget,
+                    "submit", reason, budget=self._fetch_budget(conn, campaign), exp_id=exp_id,
+                    slots=slots, duration_seconds=duration_seconds, reserved_card_seconds=requested,
                 )
-
-            submit_reason = (
-                f"Gate passed ({pending_note})."
-                if pending_note is not None
-                else "Gate passed: unique source/config fingerprint within campaign budget."
-            )
-            return PreSubmitGateDecision(
-                decision="submit",
-                reason=submit_reason,
-                budget=budget,
-            )
 
     def record_experiment(
         self,
@@ -1258,9 +1333,9 @@ class ExperimentLedger:
         baseline_exp_id: str | None = None,
         baseline_source_digest: str | None = None,
         joint_measurement_digest: str | None = None,
-        compile_ok: bool | None = True,
-        oracle_passed: bool | None = True,
-        generalization_ok: bool | None = True,
+        compile_ok: bool | None = None,
+        oracle_passed: bool | None = None,
+        generalization_ok: bool | None = None,
         ablation_retained: bool | None = None,
         require_ablation: bool = False,
         guard_workloads: Any = None,
@@ -1277,357 +1352,267 @@ class ExperimentLedger:
         divergent_layer_identified: bool = False,
         target_knobs: Sequence[tuple[str, str]] | Mapping[str, Any] | None = None,
         sim_headroom_ratio: float | None = None,
+        workload_id: str | None = None,
+        evidence: Sequence[EvidenceIntent] = (),
         deadline: Deadline | None = None,
     ) -> RecordCommitReceipt:
         """Validate native library SHA-256 proofs, anti-multiply guard, and 4-stage gate and commit atomically."""
-        eid = exp_id.strip()
-        if not eid:
-            raise ValueError("exp_id must be non-empty")
-        if require_loaded_so and not fingerprint.loaded_so_sha256:
-            raise ValueError("At least one verified loaded native library SHA-256 is required")
-        if sim_headroom_ratio is not None and (
-            isinstance(sim_headroom_ratio, bool)
-            or sim_headroom_ratio <= 0.0
-            or not math.isfinite(sim_headroom_ratio)
-        ):
-            raise ValueError("sim_headroom_ratio must be finite and > 0.0 when specified")
-
-        # Validate every loaded native lib strictly (non-empty path + non-zero 64-hex SHA)
-        validated_libs: list[LoadedNativeLib] = []
-        for lib in fingerprint.loaded_so_sha256:
-            norm_sha = lib.sha256.removeprefix("sha256:").lower()
-            validated_libs.append(LoadedNativeLib(path=lib.path, sha256=norm_sha))
-
-        knobs_tuple = (
-            normalize_conditions_tuple(target_knobs)
-            if target_knobs is not None
-            else normalize_conditions_tuple(fingerprint.target_knobs)
-        )
-        knobs_json = canonical_conditions_json(knobs_tuple)
-        norm_fp = ExperimentFingerprint(
-            source_digest=f"sha256:{fingerprint.source_digest.removeprefix('sha256:').lower()}",
+        eid = validate_artifact_id(exp_id)
+        campaign_id = validate_artifact_id(campaign_id)
+        for ref_id in (*parent_exp_ids, baseline_exp_id, supersedes_exp_id):
+            if ref_id is not None and validate_artifact_id(ref_id) == eid:
+                raise ValueError("Experiment cannot refer to itself")
+        parent_tuple = tuple(sorted(set(parent_exp_ids)))
+        trials_tuple = canonical_trials(trials)
+        cond_json = canonical_conditions_json(conditions)
+        norm_fp = replace(
+            fingerprint, source_digest="sha256:" + fingerprint.source_digest.removeprefix("sha256:").lower(),
             git_head=fingerprint.git_head.lower(),
-            dirty=fingerprint.dirty,
-            config_key=fingerprint.config_key,
-            loaded_so_sha256=tuple(validated_libs),
-            redacted_env=fingerprint.redacted_env,
-            untracked_files=fingerprint.untracked_files,
-            submodules=fingerprint.submodules,
-            target_knobs=knobs_tuple,
+            loaded_so_sha256=tuple(sorted(
+                (LoadedNativeLib(lib.path, lib.sha256.removeprefix("sha256:").lower())
+                 for lib in fingerprint.loaded_so_sha256), key=lambda lib: lib.path,
+            )),
+            target_knobs=normalize_conditions_tuple(target_knobs if target_knobs is not None else fingerprint.target_knobs),
         )
-
-        parent_tuple = tuple(p.strip() for p in parent_exp_ids if p.strip())
-        trials_tuple = tuple(trials)
-        cond_tuple = normalize_conditions_tuple(conditions)
-        cond_json = canonical_conditions_json(cond_tuple)
-        run_ids_tuple = tuple(str(r) for r in run_ids)
-        computed_card_s = (
-            float(card_seconds)
-            if card_seconds is not None
-            else float(sum(t.card_seconds for t in trials_tuple))
-        )
-        if computed_card_s < 0.0 or not math.isfinite(computed_card_s):
-            raise ValueError("card_seconds must be finite and >= 0")
-
-        now_utc = _utc_now_iso()
-
-        with self._connect(create=True, readonly=False, deadline=deadline) as conn:
-            assert conn is not None
-            conn.execute("BEGIN IMMEDIATE;")
-            try:
+        computed_card_s = card_seconds
+        if computed_card_s is None and trials_tuple and all(t.card_seconds is not None for t in trials_tuple):
+            computed_card_s = sum(t.card_seconds for t in trials_tuple)
+        if computed_card_s is not None and (
+            type(computed_card_s) not in (int, float) or computed_card_s < 0 or not math.isfinite(computed_card_s)
+        ):
+            raise ValueError("card_seconds must be finite and nonnegative")
+        request_digest = _record_digest((
+            hypothesis, asdict(norm_fp), [asdict(t) for t in trials_tuple], run_status, tuple(run_ids),
+            cond_json, parent_tuple, is_stacked_patch, estimated_by_product, claimed_speedup_ratio,
+            baseline_exp_id, baseline_source_digest, joint_measurement_digest, compile_ok, oracle_passed,
+            generalization_ok, ablation_retained, require_ablation, guard_workloads, max_guard_regression_pct,
+            workspace_delta_bytes, max_workspace_delta_bytes, require_paired_order, min_paired_rounds,
+            require_loaded_so, candidate_id, computed_card_s, supersedes_exp_id, new_observation,
+            divergent_layer_identified, sim_headroom_ratio, workload_id,
+            [(item.ref.kind, item.ref.schema, item.ref.path, item.ref.sha256, item.ref.run_id) for item in evidence],
+        ))
+        with self._connect(create=False, deadline=deadline) as conn:
+            if conn is None:
+                raise KeyError(f"Ledger does not exist: {self.db_path}")
+            with transaction(conn):
                 campaign = self._fetch_campaign(conn, campaign_id)
-
-                # Collect parent measurement digests so composite cannot reuse parent measurements
-                parent_digests: set[str] = set()
-                if parent_tuple:
-                    placeholders = ",".join("?" for _ in parent_tuple)
-                    p_rows = conn.execute(
-                        f"""
-                        SELECT joint_measurement_digest
-                        FROM experiments
-                        WHERE campaign_id = ? AND exp_id IN ({placeholders})
-                          AND joint_measurement_digest IS NOT NULL
+                for item in evidence:
+                    if item.ref.exp_id is not None and item.ref.exp_id != eid:
+                        raise ValueError("Evidence refers to a different experiment")
+                    if item.content is not None and (
+                        Path(item.ref.path) != self.evidence_path(item.ref.sha256)
+                        or hashlib.sha256(item.content).hexdigest() != item.ref.sha256
+                    ):
+                        raise ValueError("Retained evidence does not match its content address")
+                existing = conn.execute(
+                    "SELECT request_digest FROM experiments WHERE campaign_id = ? AND exp_id = ?",
+                    (campaign_id, eid),
+                ).fetchone()
+                if existing is not None:
+                    if existing[0] != request_digest:
+                        raise ValueError(f"Experiment {eid!r} already exists with different content")
+                else:
+                    proposal = conn.execute(
+                        """
+                        SELECT source_digest, config_key, conditions_json, candidate_id, proposal_json
+                        FROM proposals WHERE campaign_id = ? AND exp_id = ?
                         """,
-                        (campaign_id, *parent_tuple),
-                    ).fetchall()
-                    for (dig,) in p_rows:
-                        if dig:
-                            parent_digests.add(str(dig))
-                    t_rows = conn.execute(
-                        f"""
-                        SELECT evidence_sha256
-                        FROM trial_measurements
-                        WHERE campaign_id = ? AND exp_id IN ({placeholders})
-                          AND length(trim(evidence_sha256)) > 0
-                        """,
-                        (campaign_id, *parent_tuple),
-                    ).fetchall()
-                    for (ev_sha,) in t_rows:
-                        if ev_sha:
-                            parent_digests.add(str(ev_sha))
+                        (campaign_id, eid),
+                    ).fetchone()
+                    if proposal is not None:
+                        if candidate_id is None:
+                            candidate_id = proposal[3]
+                        if (norm_fp.source_digest, norm_fp.config_key, cond_json, candidate_id) != proposal[:4]:
+                            raise ValueError("Record does not match the experiment proposal")
+                        saved = json.loads(proposal[4])
+                        if saved:
+                            norm_fp = replace(norm_fp, target_knobs=normalize_conditions_tuple(saved["target_knobs"]))
+                            sim_headroom_ratio = saved["sim_headroom_ratio"]
+                    screen = self._candidate(conn, campaign_id, candidate_id, norm_fp.source_digest, norm_fp.config_key)
+                    if sim_headroom_ratio is not None and (
+                        type(sim_headroom_ratio) not in (int, float)
+                        or not math.isfinite(sim_headroom_ratio) or sim_headroom_ratio <= 0
+                    ):
+                        raise ValueError("sim_headroom_ratio must be finite and positive")
 
-                gate = evaluate_ab_gate(
-                    trials_tuple,
-                    direction=campaign.direction,
-                    min_speedup_ratio=campaign.min_speedup_ratio,
-                    noise_margin=campaign.noise_margin,
-                    run_status=run_status,
-                    compile_ok=compile_ok,
-                    oracle_passed=oracle_passed,
-                    generalization_ok=generalization_ok,
-                    source_digest=norm_fp.source_digest,
-                    baseline_source_digest=baseline_source_digest,
-                    ablation_retained=ablation_retained,
-                    require_ablation=require_ablation,
-                    guard_workloads=guard_workloads,
-                    max_guard_regression_pct=max_guard_regression_pct,
-                    workspace_delta_bytes=workspace_delta_bytes,
-                    max_workspace_delta_bytes=max_workspace_delta_bytes,
-                    parent_exp_ids=parent_tuple,
-                    is_stacked_patch=is_stacked_patch,
-                    claimed_speedup_ratio=claimed_speedup_ratio,
-                    joint_measurement_digest=joint_measurement_digest,
-                    parent_measurement_digests=frozenset(parent_digests),
-                    estimated_by_product=estimated_by_product,
-                    require_paired_order=require_paired_order,
-                    min_paired_rounds=min_paired_rounds,
-                )
+                    related = {}
+                    for related_id in sorted(set(parent_tuple) | {x for x in (baseline_exp_id, supersedes_exp_id) if x}):
+                        related[related_id] = self._related_experiment(conn, campaign_id, related_id)
+                    if baseline_exp_id is not None:
+                        baseline = related[baseline_exp_id][0]
+                        if baseline_source_digest is not None and baseline != baseline_source_digest:
+                            raise ValueError("Baseline source digest conflicts with campaign baseline experiment")
+                        baseline_source_digest = baseline
+                    parent_digests = {related[parent][2] for parent in parent_tuple if related[parent][2]}
+                    parent_arm_hashes = set()
+                    parent_run_ids = set()
+                    for parent in parent_tuple:
+                        for digest, identity in conn.execute(
+                            "SELECT evidence_sha256, identity_json FROM trial_measurements "
+                            "WHERE campaign_id = ? AND exp_id = ?",
+                            (campaign_id, parent),
+                        ):
+                            if digest:
+                                parent_digests.add(digest)
+                            fields = json.loads(identity)
+                            for arm in ("baseline", "candidate"):
+                                if source := fields[f"{arm}_evidence_sha256"]:
+                                    parent_arm_hashes.add(source.removeprefix("sha256:").lower())
+                                if run_id := fields[f"{arm}_run_id"]:
+                                    parent_run_ids.add(run_id)
 
-                is_composite = len(parent_tuple) >= 2 or is_stacked_patch
-                effective_joint_digest: str | None = (
-                    joint_measurement_digest.strip()
-                    if joint_measurement_digest and joint_measurement_digest.strip()
-                    else None
-                )
-                if (
-                    not is_composite
-                    and effective_joint_digest is None
-                    and gate.verdict in ("supported", "subtarget_valid")
-                    and trials_tuple
-                ):
-                    effective_joint_digest = _derive_single_measurement_digest(
-                        norm_fp.source_digest, trials_tuple
+                    if require_loaded_so:
+                        checked = self._check_evidence(tuple(item.ref for item in evidence), evidence)
+                        if not self._has_worker_load(checked, norm_fp, tuple(run_ids), trials_tuple):
+                            raise ValueError("A verified worker load receipt with matching ELF bytes is required")
+
+                    gate = evaluate_ab_gate(
+                        trials_tuple, direction=campaign.direction, min_speedup_ratio=campaign.min_speedup_ratio,
+                        noise_margin=campaign.noise_margin, run_status=run_status, compile_ok=compile_ok,
+                        oracle_passed=oracle_passed, generalization_ok=generalization_ok,
+                        source_digest=norm_fp.source_digest, baseline_source_digest=baseline_source_digest,
+                        candidate_id=candidate_id or eid, config_key=norm_fp.config_key,
+                        workload_id=workload_id, metric_name=campaign.metric_name, unit=campaign.unit,
+                        ablation_retained=ablation_retained, require_ablation=require_ablation,
+                        guard_workloads=guard_workloads, max_guard_regression_pct=max_guard_regression_pct,
+                        workspace_delta_bytes=workspace_delta_bytes, max_workspace_delta_bytes=max_workspace_delta_bytes,
+                        parent_exp_ids=parent_tuple, is_stacked_patch=is_stacked_patch,
+                        claimed_speedup_ratio=claimed_speedup_ratio, joint_measurement_digest=joint_measurement_digest,
+                        parent_measurement_digests=frozenset(parent_digests), estimated_by_product=estimated_by_product,
+                        parent_arm_hashes=frozenset(parent_arm_hashes), parent_run_ids=frozenset(parent_run_ids),
+                        require_paired_order=require_paired_order, min_paired_rounds=min_paired_rounds,
                     )
+                    if supersedes_exp_id is not None:
+                        prior_verdict = related[supersedes_exp_id][1]
+                        if prior_verdict != "inconclusive" and gate.verdict == "inconclusive":
+                            raise ValueError("An inconclusive observation cannot supersede a settled experiment")
+                        if conn.execute(
+                            "SELECT 1 FROM experiments WHERE campaign_id = ? AND supersedes_exp_id = ?",
+                            (campaign_id, supersedes_exp_id),
+                        ).fetchone():
+                            raise ValueError(f"Experiment {supersedes_exp_id!r} already has a successor")
+                        if conn.execute(
+                            "SELECT 1 FROM selections WHERE campaign_id = ? AND exp_id = ?",
+                            (campaign_id, supersedes_exp_id),
+                        ).fetchone():
+                            raise ValueError("Cannot supersede the current campaign selection")
+                    joint_digest = joint_measurement_digest
+                    if joint_digest is None and gate.verdict in ("supported", "subtarget_valid"):
+                        joint_digest = _derive_single_measurement_digest(norm_fp.source_digest, trials_tuple)
 
-                gate_detail_json = json.dumps(
-                    {
-                        "compile_ok": gate.compile_ok,
-                        "oracle_passed": gate.oracle_passed,
-                        "measurement_passed": gate.measurement_passed,
-                        "ablation_retained": gate.ablation_retained,
-                        "paired_rounds": gate.paired_rounds,
-                        "direction": gate.direction,
-                        "min_speedup_ratio": gate.min_speedup_ratio,
-                        "noise_margin": gate.noise_margin,
-                        "joint_measurement_verified": gate.joint_measurement_verified,
-                        "distill_ready": gate.distill_ready,
-                        "problems": list(gate.problems),
-                        "untracked_files": norm_fp.untracked_files,
-                        "submodules": norm_fp.submodules,
-                    },
-                    sort_keys=True,
-                    separators=(",", ":"),
-                    ensure_ascii=False,
-                )
-
-                conn.execute(
-                    """
-                    INSERT INTO experiments (
-                        campaign_id, exp_id, supersedes_exp_id, hypothesis,
-                        source_digest, git_head, git_dirty, config_key,
-                        conditions_json, redacted_env_json, parent_exp_ids_json,
-                        baseline_exp_id, baseline_source_digest, joint_measurement_digest,
-                        run_status, run_ids_json, verdict, outcome, gate_reached,
-                        speedup_ratio, ci_lower_ratio, baseline_median, candidate_median,
-                        card_seconds, new_observation, divergent_layer_found,
-                        gate_detail_json, created_at_utc, target_knobs_json, sim_headroom_ratio
-                    ) VALUES (
-                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-                    )
-                    """,
-                    (
-                        campaign_id,
-                        eid,
-                        supersedes_exp_id,
-                        hypothesis,
-                        norm_fp.source_digest,
-                        norm_fp.git_head,
-                        1 if norm_fp.dirty else 0,
-                        norm_fp.config_key,
-                        cond_json,
-                        json.dumps(
-                            dict(norm_fp.redacted_env),
-                            sort_keys=True,
-                            separators=(",", ":"),
-                            ensure_ascii=False,
-                        ),
-                        json.dumps(list(parent_tuple), separators=(",", ":")),
-                        baseline_exp_id,
-                        baseline_source_digest,
-                        effective_joint_digest,
-                        run_status,
-                        json.dumps(list(run_ids_tuple), separators=(",", ":")),
-                        gate.verdict,
-                        gate.outcome,
-                        int(gate.gate_reached),
-                        gate.speedup_ratio,
-                        gate.ci_lower_ratio,
-                        gate.baseline_median,
-                        gate.candidate_median,
-                        computed_card_s,
-                        1 if new_observation else 0,
-                        1 if divergent_layer_identified else 0,
-                        gate_detail_json,
-                        now_utc,
-                        knobs_json,
-                        float(sim_headroom_ratio) if sim_headroom_ratio is not None else None,
-                    ),
-                )
-
-                for lib in norm_fp.loaded_so_sha256:
+                    reservation = conn.execute(
+                        "SELECT card_seconds, screen_override FROM reservations "
+                        "WHERE campaign_id = ? AND exp_id = ? AND reconciled = 0",
+                        (campaign_id, eid),
+                    ).fetchone()
+                    admission = "out_of_band"
+                    if reservation is not None:
+                        admission = "reserved"
+                        if computed_card_s is None:
+                            admission = "unknown_cost"
+                        elif reservation[0] is not None and computed_card_s > reservation[0]:
+                            admission = "overrun"
+                    measured = run_status == "completed" and gate.paired_rounds > 0
+                    state = screen[2] if screen is not None else "pending"
+                    # A proved OOM requires explicit admission before a matching run can replace it.
+                    advanced = measured and (state in ("pending", "queued") or (
+                        state == "screened_out" and reservation is not None and reservation[1]
+                    ))
+                    if advanced:
+                        state = "measured"
+                    now = _utc_now_iso()
+                    detail = asdict(gate)
+                    for column in (
+                        "verdict", "outcome", "gate_reached", "speedup_ratio", "ci_lower_ratio",
+                        "baseline_median", "candidate_median",
+                    ):
+                        detail.pop(column)
+                    detail.update(untracked_files=norm_fp.untracked_files, submodules=norm_fp.submodules)
                     conn.execute(
                         """
-                        INSERT INTO loaded_native_libs (campaign_id, exp_id, lib_path, sha256)
-                        VALUES (?, ?, ?, ?)
+                        INSERT INTO experiments (
+                            campaign_id, exp_id, supersedes_exp_id, hypothesis, source_digest,
+                            git_head, git_dirty, config_key, conditions_json, redacted_env_json,
+                            baseline_exp_id, baseline_source_digest, joint_measurement_digest, run_status,
+                            run_ids_json, verdict, outcome, gate_reached, speedup_ratio, ci_lower_ratio,
+                            baseline_median, candidate_median, card_seconds, new_observation,
+                            divergent_layer_found, gate_detail_json, created_at_utc, target_knobs_json,
+                            sim_headroom_ratio, request_digest, screen_state, admission, require_loaded_so, candidate_id
+                        ) VALUES (
+                            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                        )
                         """,
-                        (campaign_id, eid, lib.path, lib.sha256),
+                        (
+                            campaign_id, eid, supersedes_exp_id, hypothesis, norm_fp.source_digest,
+                            norm_fp.git_head, norm_fp.dirty, norm_fp.config_key, cond_json,
+                            json.dumps(dict(norm_fp.redacted_env)), baseline_exp_id, baseline_source_digest,
+                            joint_digest, run_status, json.dumps(tuple(run_ids)), gate.verdict, gate.outcome,
+                            gate.gate_reached, gate.speedup_ratio, gate.ci_lower_ratio, gate.baseline_median,
+                            gate.candidate_median, computed_card_s, new_observation, divergent_layer_identified,
+                            json.dumps(detail), now, canonical_conditions_json(norm_fp.target_knobs),
+                            sim_headroom_ratio, request_digest, state, admission, require_loaded_so, candidate_id,
+                        ),
                     )
-
-                valid_trials_inserted = 0
-                for trial in trials_tuple:
-                    if (
-                        math.isfinite(trial.baseline_metric)
-                        and trial.baseline_metric > 0.0
-                        and math.isfinite(trial.candidate_metric)
-                        and trial.candidate_metric > 0.0
-                    ):
+                    conn.executemany("INSERT INTO experiment_parents VALUES (?, ?, ?)", (
+                        (campaign_id, eid, parent) for parent in parent_tuple
+                    ))
+                    conn.executemany("INSERT INTO loaded_native_libs VALUES (?, ?, ?, ?)", (
+                        (campaign_id, eid, lib.path, lib.sha256) for lib in norm_fp.loaded_so_sha256
+                    ))
+                    for trial in trials_tuple:
+                        fields = asdict(trial)
                         conn.execute(
-                            """
-                            INSERT INTO trial_measurements (
-                                campaign_id, exp_id, round_index, pair_order,
-                                baseline_metric, candidate_metric,
-                                baseline_status, candidate_status,
-                                evidence_sha256, thermal_throttled, card_seconds
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            """,
+                            "INSERT INTO trial_measurements VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                             (
-                                campaign_id,
-                                eid,
-                                trial.round_index,
-                                trial.order,
-                                trial.baseline_metric,
-                                trial.candidate_metric,
-                                trial.baseline_status,
-                                trial.candidate_status,
-                                trial.evidence_sha256,
-                                1 if trial.thermal_throttled else 0,
-                                trial.card_seconds,
+                                campaign_id, eid, *(fields.pop(key) for key in (
+                                    "round_index", "order", "baseline_metric", "candidate_metric", "baseline_status",
+                                    "candidate_status", "evidence_sha256", "thermal_throttled", "card_seconds",
+                                )), json.dumps(fields),
                             ),
                         )
-                        valid_trials_inserted += 1
-
-                # Transition matching screen candidate to 'measured' ONLY when a real
-                # measurement trial actually completed (`run_status == "completed"` and
-                # `valid_trials_inserted > 0`). Non-completed / 0-trial records (e.g.
-                # `infra_failed`) MUST preserve existing screen_state (such as `screened_out`).
-                measurement_completed = run_status == "completed" and valid_trials_inserted > 0
-                record_screen_state: ScreenLifecycleState = "measured"
-                if measurement_completed:
-                    if candidate_id:
+                    if candidate_id is not None and advanced:
                         conn.execute(
-                            """
-                            UPDATE screen_candidates
-                            SET screen_state = 'measured',
-                                linked_exp_id = ?,
-                                updated_at_utc = ?
-                            WHERE campaign_id = ? AND candidate_id = ?
-                            """,
-                            (eid, now_utc, campaign_id, candidate_id),
+                            "UPDATE screen_candidates SET screen_state = 'measured', linked_exp_id = ?, updated_at_utc = ? "
+                            "WHERE campaign_id = ? AND candidate_id = ?",
+                            (eid, now, campaign_id, candidate_id),
                         )
-                    else:
+                    if reservation is not None:
                         conn.execute(
-                            """
-                            UPDATE screen_candidates
-                            SET screen_state = 'measured',
-                                linked_exp_id = ?,
-                                updated_at_utc = ?
-                            WHERE campaign_id = ?
-                              AND config_key = ?
-                              AND (source_digest IS NULL OR source_digest = ?)
-                              AND screen_state IN ('queued', 'pending')
-                            """,
-                            (eid, now_utc, campaign_id, norm_fp.config_key, norm_fp.source_digest),
+                            "UPDATE reservations SET reconciled = 1 WHERE campaign_id = ? AND exp_id = ?",
+                            (campaign_id, eid),
                         )
-                else:
-                    existing_screen_row: tuple[Any, ...] | None = None
-                    if candidate_id:
-                        existing_screen_row = conn.execute(
-                            """
-                            SELECT screen_state
-                            FROM screen_candidates
-                            WHERE campaign_id = ? AND candidate_id = ?
-                            """,
-                            (campaign_id, candidate_id),
-                        ).fetchone()
-                    if existing_screen_row is None:
-                        existing_screen_row = conn.execute(
-                            """
-                            SELECT screen_state
-                            FROM screen_candidates
-                            WHERE campaign_id = ?
-                              AND config_key = ?
-                              AND (source_digest IS NULL OR source_digest = ?)
-                            ORDER BY updated_at_utc DESC
-                            LIMIT 1
-                            """,
-                            (campaign_id, norm_fp.config_key, norm_fp.source_digest),
-                        ).fetchone()
-                    if existing_screen_row is not None:
-                        preserved = str(existing_screen_row[0])
-                        if preserved in ("queued", "screened_out", "pending", "measured"):
-                            record_screen_state = preserved  # type: ignore[assignment]
-                    else:
-                        record_screen_state = "pending"
+                    conn.executemany("INSERT INTO evidence_intents VALUES (?, ?, ?, ?, ?)", (
+                        (
+                            campaign_id, eid, index,
+                            json.dumps(asdict(replace(item.ref, created_at=item.ref.created_at or now))), item.content,
+                        )
+                        for index, item in enumerate(evidence)
+                    ))
+                record = self._get_record(conn, campaign, eid)
+                intents = self._evidence_intents(conn, campaign_id, eid)
 
-                conn.execute("COMMIT;")
-            except BaseException:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK;")
-                raise
+        warnings = []
+        try:
+            self._materialize_evidence(record, intents)
+        except TimeoutError:
+            raise
+        except (OSError, LockContentionError, StateCorruptError) as exc:
+            warnings.append(f"Run manifest write failed: {exc}")
+        prog_path, _, warning = self._best_effort_write_progress(campaign_id)
+        if warning:
+            warnings.append(warning)
+        return RecordCommitReceipt(record, str(prog_path), bool(warnings), "\n".join(warnings) or None)
 
-        record = ExperimentRecord(
-            campaign_id=campaign_id,
-            exp_id=eid,
-            hypothesis=hypothesis,
-            fingerprint=norm_fp,
-            direction=campaign.direction,
-            run_status=run_status,
-            run_ids=run_ids_tuple,
-            conditions=cond_tuple,
-            trials=trials_tuple,
-            gate_verdict=gate,
-            parent_exp_ids=parent_tuple,
-            baseline_exp_id=baseline_exp_id,
-            baseline_source_digest=baseline_source_digest,
-            joint_measurement_digest=effective_joint_digest,
-            screen_state=record_screen_state,
-            card_seconds=computed_card_s,
-            supersedes_exp_id=supersedes_exp_id,
-            new_observation=new_observation,
-            divergent_layer_identified=divergent_layer_identified,
-            created_at_utc=now_utc,
-            target_knobs=knobs_tuple,
-            sim_headroom_ratio=float(sim_headroom_ratio) if sim_headroom_ratio is not None else None,
-        )
-
-        prog_path, unconfirmed, warning = self._best_effort_write_progress(campaign_id)
-        return RecordCommitReceipt(
-            record=record,
-            progress_path=str(prog_path) if prog_path is not None else None,
-            progress_unconfirmed=unconfirmed,
-            progress_warning=warning,
-        )
+    @staticmethod
+    def _related_experiment(conn, campaign_id, exp_id):
+        row = conn.execute(
+            "SELECT source_digest, verdict, joint_measurement_digest FROM experiments WHERE campaign_id = ? AND exp_id = ?",
+            (campaign_id, exp_id),
+        ).fetchone()
+        if row is None:
+            raise ExperimentNotFoundError(exp_id, campaign_id)
+        return row
 
     def list_experiments(
         self,
@@ -1639,164 +1624,103 @@ class ExperimentLedger:
         with self._connect(create=False, readonly=True, deadline=deadline) as conn:
             if conn is None:
                 raise KeyError(f"Ledger does not exist: {self.db_path}")
-            campaign = self._fetch_campaign(conn, campaign_id)
-            return self._load_experiments_with_conn(conn, campaign)
+            with transaction(conn, mode="DEFERRED"):
+                campaign = self._fetch_campaign(conn, campaign_id)
+                return self._load_experiments_with_conn(conn, campaign)
 
-    @classmethod
+    @staticmethod
     def _load_experiments_with_conn(
-        cls, conn: sqlite3.Connection, campaign: CampaignConfig
+        conn: sqlite3.Connection, campaign: CampaignConfig, exp_id: str | None = None,
     ) -> tuple[ExperimentRecord, ...]:
-        exp_cols = cls._table_columns(conn, "experiments")
-        has_v2 = "target_knobs_json" in exp_cols and "sim_headroom_ratio" in exp_cols
-        v2_select = ", target_knobs_json, sim_headroom_ratio" if has_v2 else ""
-        exp_rows = conn.execute(
+        params = (campaign.campaign_id, exp_id, exp_id)
+        experiment_filter = "campaign_id = ? AND (? IS NULL OR exp_id = ?)"
+        parents: dict[str, list[str]] = {}
+        for eid, parent in conn.execute(
+            f"SELECT exp_id, parent_exp_id FROM experiment_parents WHERE {experiment_filter} ORDER BY parent_exp_id",
+            params,
+        ):
+            parents.setdefault(eid, []).append(parent)
+        libs: dict[str, list[LoadedNativeLib]] = {}
+        for eid, path, digest in conn.execute(
+            f"SELECT exp_id, lib_path, sha256 FROM loaded_native_libs WHERE {experiment_filter} ORDER BY lib_path",
+            params,
+        ):
+            libs.setdefault(eid, []).append(LoadedNativeLib(path, digest))
+        trials: dict[str, list[TrialMeasurement]] = {}
+        for eid, rnd, order, base, cand, bs, cs, digest, throttled, cost, identity in conn.execute(
             f"""
-            SELECT exp_id, supersedes_exp_id, hypothesis, source_digest, git_head,
-                   git_dirty, config_key, conditions_json, redacted_env_json,
-                   parent_exp_ids_json, baseline_exp_id, baseline_source_digest,
-                   joint_measurement_digest, run_status, run_ids_json, verdict,
-                   outcome, gate_reached, speedup_ratio, ci_lower_ratio,
-                   baseline_median, candidate_median, card_seconds,
-                   new_observation, divergent_layer_found, gate_detail_json,
-                   created_at_utc{v2_select}
-            FROM experiments
-            WHERE campaign_id = ?
-            ORDER BY created_at_utc ASC, exp_id ASC
+            SELECT exp_id, round_index, pair_order, baseline_metric, candidate_metric, baseline_status,
+                   candidate_status, evidence_sha256, thermal_throttled, card_seconds, identity_json
+            FROM trial_measurements WHERE {experiment_filter} ORDER BY round_index
             """,
-            (campaign.campaign_id,),
-        ).fetchall()
-
-        libs_by_exp: dict[str, list[LoadedNativeLib]] = {}
-        for eid, lib_path, sha_hex in conn.execute(
-            """
-            SELECT exp_id, lib_path, sha256
-            FROM loaded_native_libs
-            WHERE campaign_id = ?
-            ORDER BY lib_path ASC
-            """,
-            (campaign.campaign_id,),
-        ).fetchall():
-            libs_by_exp.setdefault(str(eid), []).append(
-                LoadedNativeLib(path=str(lib_path), sha256=str(sha_hex))
-            )
-
-        trials_by_exp: dict[str, list[TrialMeasurement]] = {}
+            params,
+        ):
+            trials.setdefault(eid, []).append(TrialMeasurement(
+                rnd, order, base, cand, bs, cs, digest, bool(throttled), cost, **json.loads(identity),
+            ))
+        records = []
         for (
-            eid,
-            r_idx,
-            p_order,
-            b_met,
-            c_met,
-            b_stat,
-            c_stat,
-            ev_sha,
-            throttled,
-            c_sec,
+            eid, hypothesis, source, head, dirty, config, conditions, env, baseline_id, baseline_digest,
+            joint, status, run_ids, cost, supersedes, new_observation, divergent, detail_json, created,
+            target_knobs, headroom, screen_state, admission, verdict, outcome, gate_reached,
+            speedup, ci_lower, baseline_median, candidate_median,
         ) in conn.execute(
-            """
-            SELECT exp_id, round_index, pair_order, baseline_metric, candidate_metric,
-                   baseline_status, candidate_status, evidence_sha256,
-                   thermal_throttled, card_seconds
-            FROM trial_measurements
-            WHERE campaign_id = ?
-            ORDER BY round_index ASC
+            f"""
+            SELECT exp_id, hypothesis, source_digest, git_head, git_dirty, config_key, conditions_json,
+                   redacted_env_json, baseline_exp_id, baseline_source_digest, joint_measurement_digest,
+                   run_status, run_ids_json, card_seconds, supersedes_exp_id, new_observation,
+                   divergent_layer_found, gate_detail_json, created_at_utc, target_knobs_json,
+                   sim_headroom_ratio, screen_state, admission, verdict, outcome, gate_reached,
+                   speedup_ratio, ci_lower_ratio, baseline_median, candidate_median
+            FROM experiments WHERE {experiment_filter} ORDER BY created_at_utc, exp_id
             """,
-            (campaign.campaign_id,),
-        ).fetchall():
-            trials_by_exp.setdefault(str(eid), []).append(
-                TrialMeasurement(
-                    round_index=int(r_idx),
-                    order="AB" if p_order == "AB" else "BA",
-                    baseline_metric=float(b_met),
-                    candidate_metric=float(c_met),
-                    baseline_status=b_stat,
-                    candidate_status=c_stat,
-                    evidence_sha256=str(ev_sha),
-                    thermal_throttled=bool(throttled),
-                    card_seconds=float(c_sec),
-                )
-            )
-
-        records: list[ExperimentRecord] = []
-        for row in exp_rows:
-            eid = str(row[0])
-            cond_obj = json.loads(row[7]) if row[7] else {}
-            env_obj = json.loads(row[8]) if row[8] else {}
-            parents = tuple(str(x) for x in json.loads(row[9] or "[]"))
-            run_ids = tuple(str(x) for x in json.loads(row[14] or "[]"))
-            detail = json.loads(row[25]) if row[25] else {}
+            params,
+        ):
+            detail = json.loads(detail_json)
             if not isinstance(detail, dict) or any(
                 type(detail.get(key)) is not bool for key in ("compile_ok", "oracle_passed")
             ):
                 raise MindieCoreError(
                     f"Experiment {eid!r} has incomplete persisted compile or oracle evidence",
                     error_code="EXP_LEDGER_GATE_EVIDENCE_INCOMPLETE",
-                    exit_code=ExitCode.RUNTIME_ERROR,
-                    reportable=False,
+                    exit_code=ExitCode.RUNTIME_ERROR, reportable=False,
                 )
-            raw_knobs = json.loads(row[27]) if len(row) > 27 and row[27] else {}
-            knobs_tuple = normalize_conditions_tuple(raw_knobs)
-            sim_headroom = float(row[28]) if len(row) > 28 and row[28] is not None else None
+            knobs = normalize_conditions_tuple(json.loads(target_knobs))
             fp = ExperimentFingerprint(
-                source_digest=str(row[3]),
-                git_head=str(row[4]),
-                dirty=bool(row[5]),
-                config_key=str(row[6]),
-                loaded_so_sha256=tuple(libs_by_exp.get(eid, ())),
-                redacted_env=tuple(
-                    (str(k), str(v)) for k, v in sorted(env_obj.items(), key=lambda kv: str(kv[0]))
+                source, head, bool(dirty), config, tuple(libs.get(eid, ())),
+                tuple(sorted(json.loads(env).items())), detail.pop("untracked_files"), detail.pop("submodules"), knobs,
+            )
+            detail["problems"] = tuple(detail["problems"])
+            # Apply the current Gate 4 rule to verdicts recorded before the strict bound.
+            if verdict in ("supported", "subtarget_valid") and ci_lower is not None and ci_lower <= 1.0:
+                verdict, outcome = "inconclusive", "speedup_within_noise"
+                detail["distill_ready"] = False
+                detail["problems"] += (CI_LOWER_NOT_ABOVE_UNITY,)
+            for key in ("pair_ratios", "block_ratios", "order_effects"):
+                detail[key] = tuple(tuple(value) for value in detail[key])
+            records.append(ExperimentRecord(
+                campaign_id=campaign.campaign_id, exp_id=eid, hypothesis=hypothesis, fingerprint=fp,
+                direction=campaign.direction, run_status=status, run_ids=tuple(json.loads(run_ids)),
+                conditions=normalize_conditions_tuple(json.loads(conditions)),
+                trials=canonical_trials(trials.get(eid, ())),
+                gate_verdict=AbGateVerdict(
+                    verdict=verdict, outcome=outcome, gate_reached=gate_reached,
+                    speedup_ratio=speedup, ci_lower_ratio=ci_lower,
+                    baseline_median=baseline_median, candidate_median=candidate_median, **detail,
                 ),
-                untracked_files=int(detail.get("untracked_files", 0)),
-                submodules=int(detail.get("submodules", 0)),
-                target_knobs=knobs_tuple,
-            )
-            gate = AbGateVerdict(
-                verdict=row[15],
-                outcome=str(row[16]),
-                gate_reached=int(row[17]),  # type: ignore[arg-type]
-                compile_ok=detail["compile_ok"],
-                oracle_passed=detail["oracle_passed"],
-                measurement_passed=bool(detail.get("measurement_passed", False)),
-                ablation_retained=detail.get("ablation_retained"),
-                paired_rounds=int(detail.get("paired_rounds", len(trials_by_exp.get(eid, ())))),
-                direction=campaign.direction,
-                baseline_median=float(row[20]) if row[20] is not None else None,
-                candidate_median=float(row[21]) if row[21] is not None else None,
-                speedup_ratio=float(row[18]) if row[18] is not None else None,
-                min_speedup_ratio=float(detail.get("min_speedup_ratio", campaign.min_speedup_ratio)),
-                noise_margin=float(detail.get("noise_margin", campaign.noise_margin)),
-                ci_lower_ratio=float(row[19]) if row[19] is not None else None,
-                joint_measurement_verified=bool(detail.get("joint_measurement_verified", False)),
-                distill_ready=bool(detail.get("distill_ready", False)),
-                problems=tuple(str(p) for p in detail.get("problems", ())),
-            )
-            records.append(
-                ExperimentRecord(
-                    campaign_id=campaign.campaign_id,
-                    exp_id=eid,
-                    hypothesis=str(row[2]),
-                    fingerprint=fp,
-                    direction=campaign.direction,
-                    run_status=row[13],
-                    run_ids=run_ids,
-                    conditions=normalize_conditions_tuple(cond_obj),
-                    trials=tuple(trials_by_exp.get(eid, ())),
-                    gate_verdict=gate,
-                    parent_exp_ids=parents,
-                    baseline_exp_id=str(row[10]) if row[10] is not None else None,
-                    baseline_source_digest=str(row[11]) if row[11] is not None else None,
-                    joint_measurement_digest=str(row[12]) if row[12] is not None else None,
-                    screen_state="measured",
-                    card_seconds=float(row[22]),
-                    supersedes_exp_id=str(row[1]) if row[1] is not None else None,
-                    new_observation=bool(row[23]),
-                    divergent_layer_identified=bool(row[24]),
-                    created_at_utc=str(row[26]),
-                    target_knobs=knobs_tuple,
-                    sim_headroom_ratio=sim_headroom,
-                )
-            )
+                parent_exp_ids=tuple(parents.get(eid, ())), baseline_exp_id=baseline_id,
+                baseline_source_digest=baseline_digest, joint_measurement_digest=joint, screen_state=screen_state,
+                card_seconds=cost, supersedes_exp_id=supersedes, new_observation=bool(new_observation),
+                divergent_layer_identified=bool(divergent), created_at_utc=created, target_knobs=knobs,
+                sim_headroom_ratio=headroom, admission=admission,
+            ))
         return tuple(records)
+
+    def _get_record(self, conn: sqlite3.Connection, campaign: CampaignConfig, exp_id: str) -> ExperimentRecord:
+        records = self._load_experiments_with_conn(conn, campaign, exp_id)
+        if not records:
+            raise ExperimentNotFoundError(exp_id, campaign.campaign_id)
+        return records[0]
 
     def _snapshot_campaign_status_and_records(
         self,
@@ -1814,6 +1738,21 @@ class ExperimentLedger:
                 campaign = self._fetch_campaign(conn, campaign_id)
                 budget = self._fetch_budget(conn, campaign)
                 records = self._load_experiments_with_conn(conn, campaign)
+                infra_refutations = {
+                    exp_id for exp_id, content in conn.execute(
+                        """
+                        SELECT intents.exp_id, intents.content
+                        FROM evidence_intents AS intents JOIN experiments USING (campaign_id, exp_id)
+                        WHERE intents.campaign_id = ? AND experiments.verdict = 'refuted'
+                          AND json_extract(intents.ref_json, '$.kind') = 'exp_evidence'
+                          AND intents.content IS NOT NULL
+                        """, (campaign_id,),
+                    )
+                    if classify_record_run_status(json.loads(content), "completed") == "infra_failed"
+                }
+                selected = conn.execute(
+                    "SELECT exp_id FROM selections WHERE campaign_id = ?", (campaign_id,),
+                ).fetchone()
                 counts = {"queued": 0, "pending": 0, "screened_out": 0, "measured": 0}
                 for state, cnt in conn.execute(
                     """
@@ -1832,10 +1771,13 @@ class ExperimentLedger:
 
         superseded_ids = {rec.supersedes_exp_id for rec in records if rec.supersedes_exp_id}
         active_records = [rec for rec in records if rec.exp_id not in superseded_ids]
+        selected_exp_id = None
         best_supported: ExperimentRecord | None = None
         for rec in active_records:
             if rec.gate_verdict.verdict != "supported" or rec.gate_verdict.speedup_ratio is None:
                 continue
+            if selected is not None and rec.exp_id == selected[0]:
+                selected_exp_id = rec.exp_id
             if best_supported is None or (
                 best_supported.gate_verdict.speedup_ratio is not None
                 and rec.gate_verdict.speedup_ratio > best_supported.gate_verdict.speedup_ratio
@@ -1843,7 +1785,8 @@ class ExperimentLedger:
                 best_supported = rec
 
         stagnation = assess_stagnation(
-            active_records,
+            [replace(record, run_status="infra_failed") if record.exp_id in infra_refutations else record
+             for record in active_records],
             consecutive_limit=consecutive_limit,
             budget=budget,
         )
@@ -1858,6 +1801,7 @@ class ExperimentLedger:
                 screened_out_candidates=counts["screened_out"],
                 measured_candidates=counts["measured"],
                 stagnation=stagnation,
+                selected_exp_id=selected_exp_id,
             ),
             records,
         )
@@ -1890,6 +1834,16 @@ class ExperimentLedger:
         camp = status.campaign
         budget = status.budget
         stag = status.stagnation
+
+        if existing_text is None:
+            try:
+                existing_text = read_text_utf8(self.campaign_progress_path(campaign_id))
+            except FileNotFoundError:
+                existing_text = ""
+        if existing_text.startswith("# Experiment Progress — ") and (
+            existing_text.splitlines()[0] != f"# Experiment Progress — `{campaign_id}`"
+        ):
+            raise ValueError("Progress projection belongs to a different campaign")
 
         in_flight_block = (
             f"{_IN_FLIGHT_START}\n"
@@ -1924,7 +1878,8 @@ class ExperimentLedger:
             f"- **Metric**: `{camp.metric_name}` (`{camp.direction}`, "
             f"min_speedup={camp.min_speedup_ratio:.3f}x, noise_margin={camp.noise_margin:.3f})",
             f"- **Budget**: runs `{budget.spent_runs}/{runs_cap}`, "
-            f"card_seconds `{budget.spent_card_seconds:.1f}s/{card_cap}`",
+            f"card_seconds `{budget.spent_card_seconds:.1f}s/{card_cap}`, "
+            f"outstanding runs={budget.outstanding_runs}, unknown recorded costs={budget.unknown_cost_runs}",
             f"- **Best Supported**: {best_line}",
             f"- **Screen Queue**: queued={status.queued_candidates}, "
             f"pending={status.pending_candidates}, "
@@ -1967,35 +1922,32 @@ class ExperimentLedger:
         deadline: Deadline | None = None,
     ) -> Path:
         """Atomically render and write `PROGRESS.md`, preserving `in_flight_runs` recovery block."""
-        target = Path(output_path) if output_path is not None else self.progress_path
-        if target is None:
-            raise ValueError("No progress_path configured for PROGRESS.md output")
-        with self._progress_lock:
-            existing: str | None = None
-            if target.exists():
-                existing = target.read_text(encoding="utf-8")
+        source = self.campaign_progress_path(campaign_id)
+        target = Path(output_path) if output_path is not None else source
+        with FileLock(target.with_suffix(target.suffix + ".lock"), deadline=deadline):
+            try:
+                existing = read_text_utf8(source)
+            except FileNotFoundError:
+                existing = ""
+            if not existing and target != source:
+                try:
+                    existing = read_text_utf8(target)
+                except FileNotFoundError:
+                    existing = ""
             rendered = self.render_progress_markdown(
-                campaign_id,
-                existing_text=existing,
-                consecutive_limit=consecutive_limit,
-                deadline=deadline,
+                campaign_id, existing_text=existing, consecutive_limit=consecutive_limit, deadline=deadline,
             )
             atomic_write_text(target, rendered)
         return target
 
-    def _best_effort_write_progress(
-        self, campaign_id: str
-    ) -> tuple[Path | None, bool, str | None]:
-        """Receipt Honesty helper: PROGRESS.md write error never rolls back committed DB state."""
-        if self.progress_path is None:
-            return None, False, None
+    def _best_effort_write_progress(self, campaign_id: str) -> tuple[Path, bool, str | None]:
+        """Return a receipt warning if a committed record could not be projected."""
         try:
-            written = self.write_progress_markdown(campaign_id, self.progress_path)
-            return written, False, None
+            return self.write_progress_markdown(campaign_id), False, None
         except TimeoutError:
             raise
-        except OSError as exc:
-            return self.progress_path, True, f"PROGRESS.md write failed: {exc}"
+        except (OSError, LockContentionError, ValueError) as exc:
+            return self.campaign_progress_path(campaign_id), True, f"PROGRESS.md write failed: {exc}"
 
     def export_jsonl(
         self,
@@ -2008,80 +1960,223 @@ class ExperimentLedger:
         records = self.list_experiments(campaign_id, deadline=deadline)
         lines: list[str] = []
         for rec in records:
-            obj = {
-                "schema_version": "mindie-exp-record/1",
-                "campaign_id": rec.campaign_id,
-                "exp_id": rec.exp_id,
-                "supersedes_exp_id": rec.supersedes_exp_id,
-                "hypothesis": rec.hypothesis,
-                "direction": rec.direction,
-                "run_status": rec.run_status,
-                "run_ids": list(rec.run_ids),
-                "conditions": dict(rec.conditions),
-                "parent_exp_ids": list(rec.parent_exp_ids),
-                "baseline_exp_id": rec.baseline_exp_id,
-                "baseline_source_digest": rec.baseline_source_digest,
-                "joint_measurement_digest": rec.joint_measurement_digest,
-                "card_seconds": rec.card_seconds,
-                "new_observation": rec.new_observation,
-                "divergent_layer_identified": rec.divergent_layer_identified,
-                "created_at_utc": rec.created_at_utc,
-                "target_knobs": dict(rec.target_knobs),
-                "sim_headroom_ratio": rec.sim_headroom_ratio,
-                "fingerprint": {
-                    "source_digest": rec.fingerprint.source_digest,
-                    "git_head": rec.fingerprint.git_head,
-                    "dirty": rec.fingerprint.dirty,
-                    "config_key": rec.fingerprint.config_key,
-                    "loaded_so_sha256": [
-                        {"path": lib.path, "sha256": lib.sha256}
-                        for lib in rec.fingerprint.loaded_so_sha256
-                    ],
-                    "redacted_env": dict(rec.fingerprint.redacted_env),
-                    "untracked_files": rec.fingerprint.untracked_files,
-                    "submodules": rec.fingerprint.submodules,
-                    "target_knobs": dict(rec.fingerprint.target_knobs),
-                },
-                "trials": [
-                    {
-                        "round_index": t.round_index,
-                        "order": t.order,
-                        "baseline_metric": t.baseline_metric,
-                        "candidate_metric": t.candidate_metric,
-                        "baseline_status": t.baseline_status,
-                        "candidate_status": t.candidate_status,
-                        "evidence_sha256": t.evidence_sha256,
-                        "thermal_throttled": t.thermal_throttled,
-                        "card_seconds": t.card_seconds,
-                    }
-                    for t in rec.trials
-                ],
-                "gate_verdict": {
-                    "verdict": rec.gate_verdict.verdict,
-                    "outcome": rec.gate_verdict.outcome,
-                    "gate_reached": rec.gate_verdict.gate_reached,
-                    "compile_ok": rec.gate_verdict.compile_ok,
-                    "oracle_passed": rec.gate_verdict.oracle_passed,
-                    "measurement_passed": rec.gate_verdict.measurement_passed,
-                    "ablation_retained": rec.gate_verdict.ablation_retained,
-                    "paired_rounds": rec.gate_verdict.paired_rounds,
-                    "direction": rec.gate_verdict.direction,
-                    "baseline_median": rec.gate_verdict.baseline_median,
-                    "candidate_median": rec.gate_verdict.candidate_median,
-                    "speedup_ratio": rec.gate_verdict.speedup_ratio,
-                    "min_speedup_ratio": rec.gate_verdict.min_speedup_ratio,
-                    "noise_margin": rec.gate_verdict.noise_margin,
-                    "ci_lower_ratio": rec.gate_verdict.ci_lower_ratio,
-                    "joint_measurement_verified": rec.gate_verdict.joint_measurement_verified,
-                    "distill_ready": rec.gate_verdict.distill_ready,
-                    "problems": list(rec.gate_verdict.problems),
-                },
-            }
+            obj = asdict(rec)
+            obj["schema_version"] = EXP_RECORD_SCHEMA
+            for key in ("conditions", "target_knobs"):
+                obj[key] = dict(obj[key])
+            for key in ("redacted_env", "target_knobs"):
+                obj["fingerprint"][key] = dict(obj["fingerprint"][key])
             lines.append(json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False))
         content = ("\n".join(lines) + "\n") if lines else ""
         if output_path is not None and str(output_path) != "-":
             atomic_write_text(Path(output_path), content)
         return content
+
+    @staticmethod
+    def _evidence_intents(conn: sqlite3.Connection, campaign_id: str, exp_id: str) -> tuple[EvidenceIntent, ...]:
+        return tuple(EvidenceIntent(RunArtifactRef(**json.loads(ref)), content) for ref, content in conn.execute(
+            "SELECT ref_json, content FROM evidence_intents WHERE campaign_id = ? AND exp_id = ? ORDER BY ordinal",
+            (campaign_id, exp_id),
+        ))
+
+    def _materialize_evidence(self, record: ExperimentRecord, intents: tuple[EvidenceIntent, ...]) -> None:
+        for item in intents:
+            if item.content is not None:
+                atomic_write_bytes(Path(item.ref.path), item.content, mode=0o600)
+            register_run_artifact(
+                record.exp_id, item.ref, campaign_id=record.campaign_id,
+                active_run_id=item.ref.run_id, data_home=self.data_home,
+            )
+        write_active_campaign(
+            exp_id=record.exp_id, campaign_id=record.campaign_id,
+            active_run_id=record.run_ids[-1] if record.run_ids else None, data_home=self.data_home,
+        )
+
+    @staticmethod
+    def _check_evidence(
+        refs: Sequence[RunArtifactRef], intents: Sequence[EvidenceIntent] = (),
+    ) -> tuple[VerifiedRunArtifact, ...]:
+        snapshots = {item.ref: item.content for item in intents if item.content is not None}
+        artifacts = []
+        for ref in refs:
+            if ref in snapshots:
+                content = snapshots[ref]
+                if hashlib.sha256(content).hexdigest() != ref.sha256:
+                    raise ValueError(f"sha256_mismatch:{ref.kind}")
+                artifacts.append(VerifiedRunArtifact(ref, content))
+            else:
+                limit = 256 * 1024 * 1024 if ref.kind == "loaded_so" else 16 * 1024 * 1024
+                artifacts.append(read_verified_run_artifact(ref, max_bytes=limit))
+        return tuple(artifacts)
+
+    @staticmethod
+    def _has_worker_load(
+        artifacts: Sequence[VerifiedRunArtifact], fingerprint: ExperimentFingerprint,
+        run_ids: tuple[str, ...], trials: tuple[TrialMeasurement, ...],
+    ) -> bool:
+        candidate_runs = {trial.candidate_run_id for trial in trials if trial.candidate_run_id}
+        worker_runs = candidate_runs.intersection(run_ids) if candidate_runs else set(run_ids)
+        elf_digests = {item.ref.sha256 for item in artifacts if item.ref.kind == "loaded_so" and _shared_elf(item.content)}
+        declared = {(lib.path, lib.sha256) for lib in fingerprint.loaded_so_sha256}
+        for item in artifacts:
+            if item.ref.kind != "worker_load_receipt" or item.ref.schema != "mindie-worker-load-receipt/1":
+                continue
+            raw = json.loads(item.content)
+            if not isinstance(raw, Mapping):
+                raise ValueError("Worker load receipt must be a JSON object")
+            pid = raw.get("worker_pid")
+            digest = raw.get("elf_sha256")
+            path = raw.get("loaded_path")
+            if (
+                raw.get("schema") == item.ref.schema and raw.get("run_id") == item.ref.run_id
+                and item.ref.run_id in worker_runs and type(pid) is int and pid > 0
+                and raw.get("loaded") is True and type(digest) is str and type(path) is str
+                and (path, digest) in declared and digest in elf_digests
+            ):
+                return True
+        return False
+
+    @staticmethod
+    def _measurement_matches(
+        item: VerifiedRunArtifact, trials: tuple[TrialMeasurement, ...],
+    ) -> bool:
+        if item.ref.kind not in {"exp_evidence", "profiler_pr_ab", "pr_ab", "profiler_compare", "profiler_diff"}:
+            return False
+        raw = json.loads(item.content)
+        if not isinstance(raw, Mapping):
+            raise ValueError("Experiment evidence must be a JSON object")
+        if item.ref.kind == "exp_evidence":
+            if item.ref.schema != EXP_RECORD_SCHEMA:
+                raise ValueError(f"Unsupported record evidence reference schema {item.ref.schema!r}.")
+            validate_record_evidence_schema(raw)
+            if raw.keys() & {"trials", "rounds", "pairs", "differences"}:
+                return parse_pr_ab_trials(raw, schema=EXP_RECORD_SCHEMA) == trials
+            if not (raw.keys() & {"baseline_metric", "candidate_metric"}):
+                return False
+        if item.ref.kind in {"profiler_pr_ab", "pr_ab"}:
+            return parse_pr_ab_trials(raw) == trials
+        return parse_compare_trials(raw) == trials
+
+    def _verify_record(
+        self, conn: sqlite3.Connection, record: ExperimentRecord, *,
+        require_loaded_so: bool = False, data_home: Path | None = None,
+    ) -> ExperimentVerification:
+        cid, eid = record.campaign_id, record.exp_id
+        required, = conn.execute(
+            "SELECT require_loaded_so FROM experiments WHERE campaign_id = ? AND exp_id = ?", (cid, eid),
+        ).fetchone()
+        intents = self._evidence_intents(conn, cid, eid)
+        try:
+            manifest = get_run_manifest(eid, campaign_id=cid, data_home=self.data_home)
+            if data_home is not None and data_home.resolve() != self.data_home:
+                raise ValueError("Verification data home conflicts with the ledger evidence namespace")
+            refs = tuple(dict.fromkeys(
+                (*[item.ref for item in intents], *(manifest.refs if manifest is not None else ()))
+            ))
+            artifacts = self._check_evidence(refs)
+            # Validate every record evidence declaration, even with separate trial evidence.
+            eligible = False
+            for item in artifacts:
+                if not eligible or item.ref.kind == "exp_evidence":
+                    eligible |= self._measurement_matches(item, record.trials)
+            loaded = self._has_worker_load(artifacts, record.fingerprint, record.run_ids, record.trials)
+        except TimeoutError:
+            raise
+        except (OSError, MindieCoreError, ValueError) as exc:
+            return ExperimentVerification(record, (), (f"artifact_invalid:{exc}",), False)
+        problems = []
+        if not eligible:
+            problems.append("no_verified_measurement_artifact")
+        if (require_loaded_so or required) and not loaded:
+            problems.append("worker_load_receipt_or_elf_unverified")
+        return ExperimentVerification(record, artifacts, tuple(problems), loaded)
+
+    def verify_experiment(
+        self, campaign_id: str, exp_id: str, *, require_loaded_so: bool = False,
+        data_home: Path | None = None, deadline: Deadline | None = None,
+    ) -> ExperimentVerification:
+        with self._connect(create=False, readonly=True, deadline=deadline) as conn:
+            if conn is None:
+                raise KeyError(f"Ledger does not exist: {self.db_path}")
+            with transaction(conn, mode="DEFERRED"):
+                record = self._get_record(conn, self._fetch_campaign(conn, campaign_id), exp_id)
+                return self._verify_record(conn, record, require_loaded_so=require_loaded_so, data_home=data_home)
+
+    def compare_experiments(
+        self, campaign_id: str, baseline_exp_id: str, candidate_exp_id: str,
+    ) -> ExperimentComparison:
+        with self._connect(create=False, readonly=True) as conn:
+            if conn is None:
+                raise KeyError(f"Ledger does not exist: {self.db_path}")
+            with transaction(conn, mode="DEFERRED"):
+                campaign = self._fetch_campaign(conn, campaign_id)
+                baseline = self._get_record(conn, campaign, baseline_exp_id)
+                candidate = self._get_record(conn, campaign, candidate_exp_id)
+        if baseline.conditions != candidate.conditions:
+            raise ValueError("Comparison requires matching experiment conditions")
+        a, b = baseline.gate_verdict.speedup_ratio, candidate.gate_verdict.speedup_ratio
+        delta = b / a if a is not None and b is not None and (
+            baseline.baseline_source_digest == candidate.baseline_source_digest
+            and {t.workload_id for t in baseline.trials} == {t.workload_id for t in candidate.trials}
+        ) else None
+        return ExperimentComparison(campaign_id, campaign.metric_name, campaign.direction, campaign.unit,
+                                    baseline, candidate, delta)
+
+    def select_experiment(self, campaign_id: str, exp_id: str | None = None) -> CampaignSelection:
+        """Promote a verified experiment, or roll back to the previous selection."""
+        with self._connect(create=False) as conn:
+            if conn is None:
+                raise KeyError(f"Ledger does not exist: {self.db_path}")
+            with transaction(conn):
+                campaign = self._fetch_campaign(conn, campaign_id)
+                current = conn.execute(
+                    "SELECT exp_id, revision FROM selections WHERE campaign_id = ?", (campaign_id,),
+                ).fetchone()
+                previous_id, current_revision = current if current is not None else (None, None)
+                if exp_id is None:
+                    if current_revision is None:
+                        raise ValueError("Campaign has no selection to roll back")
+                    parent, = conn.execute(
+                        "SELECT previous_revision FROM selection_history WHERE campaign_id = ? AND revision = ?",
+                        (campaign_id, current_revision),
+                    ).fetchone()
+                    if parent is None:
+                        conn.execute("DELETE FROM selections WHERE campaign_id = ?", (campaign_id,))
+                        return CampaignSelection(campaign_id, None, previous_id, 0)
+                    exp_id, = conn.execute(
+                        "SELECT exp_id FROM selection_history WHERE campaign_id = ? AND revision = ?",
+                        (campaign_id, parent),
+                    ).fetchone()
+                    revision = parent
+                else:
+                    revision, = conn.execute(
+                        "SELECT COALESCE(MAX(revision), 0) + 1 FROM selection_history WHERE campaign_id = ?",
+                        (campaign_id,),
+                    ).fetchone()
+                if conn.execute(
+                    "SELECT 1 FROM experiments WHERE campaign_id = ? AND supersedes_exp_id = ?",
+                    (campaign_id, exp_id),
+                ).fetchone():
+                    raise ValueError("Cannot select a superseded experiment")
+                record = self._get_record(conn, campaign, exp_id)
+                _require_verified(self._verify_record(conn, record))
+                if exp_id == previous_id:
+                    return CampaignSelection(campaign_id, exp_id, previous_id, current_revision)
+                if exp_id is not None and revision != current_revision and (
+                    current is None or revision > current_revision
+                ):
+                    conn.execute(
+                        "INSERT INTO selection_history VALUES (?, ?, ?, ?)",
+                        (campaign_id, revision, exp_id, current_revision),
+                    )
+                conn.execute(
+                    """
+                    INSERT INTO selections (campaign_id, exp_id, revision) VALUES (?, ?, ?)
+                    ON CONFLICT(campaign_id) DO UPDATE SET exp_id = excluded.exp_id, revision = excluded.revision
+                    """,
+                    (campaign_id, exp_id, revision),
+                )
+                return CampaignSelection(campaign_id, exp_id, previous_id, revision)
 
     def export_distill_candidate(
         self,
@@ -2100,22 +2195,13 @@ class ExperimentLedger:
         deadline: Deadline | None = None,
     ) -> dict[str, Any]:
         """Export a verified experiment as an S8 `mindie-distill-candidate/1` payload."""
-        records = self.list_experiments(campaign_id, deadline=deadline)
-        match = next((r for r in records if r.exp_id == exp_id), None)
-        if match is None:
-            raise KeyError(f"Experiment {exp_id!r} not found in campaign {campaign_id!r}")
-        effective_home = Path(data_home) if data_home is not None else self.data_home
-        manifest = get_run_manifest(exp_id, data_home=effective_home)
+        verification = self.verify_experiment(
+            campaign_id, exp_id, data_home=Path(data_home) if data_home is not None else None,
+            deadline=deadline,
+        )
         payload = build_distill_candidate(
-            match,
-            title=title,
-            domain=domain,
-            tier=tier,
-            observation=observation,
-            root_cause=root_cause,
-            fix=fix,
-            manifest=manifest,
-            require_distill_ready=require_distill_ready,
+            verification, title=title, domain=domain, tier=tier, observation=observation,
+            root_cause=root_cause, fix=fix, require_distill_ready=require_distill_ready,
         )
         if output_path is not None and str(output_path) != "-":
             atomic_write_text(
@@ -2162,7 +2248,7 @@ def link_run_artifact(
         data_home=resolved_home,
         deadline=deadline,
     )
-    if campaign_id is not None and resolved_home is not None:
+    if campaign_id is not None:
         write_active_campaign(
             exp_id=exp_id,
             campaign_id=campaign_id,
@@ -2174,17 +2260,54 @@ def link_run_artifact(
 
 
 def get_run_manifest(
-    exp_id: str,
-    *,
-    data_home: Path | str | None = None,
+    exp_id: str, *, campaign_id: str | None = None, data_home: Path | str | None = None,
 ) -> RunManifest | None:
-    """Read L1 `RunManifest` for `exp_id` without side effects."""
-    resolved_home = Path(data_home) if data_home is not None else None
-    return read_run_manifest(exp_id, data_home=resolved_home)
+    """Read a manifest from the selected campaign namespace."""
+    resolved_home = Path(data_home) if data_home is not None else resolve_data_home()
+    return read_run_manifest(exp_id, campaign_id=campaign_id, data_home=resolved_home)
+
+
+def _shared_elf(content: bytes) -> bool:
+    if len(content) < 64 or content[:4] != b"\x7fELF" or content[6] != 1:
+        return False
+    endian = {1: "<", 2: ">"}.get(content[5])
+    layout = {1: ("I", 28, 42, 32), 2: ("Q", 32, 54, 56)}.get(content[4])
+    if endian is None or layout is None:
+        return False
+    fmt, offset, count_offset, expected_size = layout
+    elf_type, machine, version = struct.unpack_from(endian + "HHI", content, 16)
+    program_offset, = struct.unpack_from(endian + fmt, content, offset)
+    size, count = struct.unpack_from(endian + "HH", content, count_offset)
+    if (
+        elf_type != 3 or machine == 0 or version != 1 or size != expected_size
+        or not count or program_offset < (52 if content[4] == 1 else 64)
+        or program_offset + size * count > len(content)
+    ):
+        return False
+    segment_layout = "IIIIIIII" if content[4] == 1 else "IIQQQQQQ"
+    load_types = set()
+    for i in range(count):
+        segment = struct.unpack_from(endian + segment_layout, content, program_offset + size * i)
+        segment_type = segment[0]
+        file_offset, file_size = (segment[1], segment[4]) if content[4] == 1 else (segment[2], segment[5])
+        if segment_type in (1, 2) and file_size and file_offset + file_size <= len(content):
+            load_types.add(segment_type)
+    return {1, 2}.issubset(load_types)
+
+
+def _require_verified(verification: ExperimentVerification) -> None:
+    if verification.verified:
+        return
+    gate = verification.record.gate_verdict
+    detail = ", ".join(verification.problems or gate.problems) or gate.verdict
+    raise MindieCoreError(
+        f"Experiment {verification.record.exp_id!r} failed verification: {detail}",
+        error_code="EXP_EVIDENCE_UNVERIFIED", exit_code=ExitCode.DOMAIN_GATE_3, reportable=False,
+    )
 
 
 def build_distill_candidate(
-    record: ExperimentRecord,
+    verification: ExperimentVerification,
     *,
     title: str | None = None,
     domain: str = "performance",
@@ -2192,10 +2315,11 @@ def build_distill_candidate(
     observation: str | None = None,
     root_cause: str | None = None,
     fix: str | None = None,
-    manifest: RunManifest | None = None,
     require_distill_ready: bool = True,
 ) -> dict[str, Any]:
     """Build a redacted S8 `mindie-distill-candidate/1` dict from a verified `ExperimentRecord`."""
+    _require_verified(verification)
+    record = verification.record
     gv = record.gate_verdict
     if require_distill_ready and not gv.distill_ready:
         raise MindieCoreError(
@@ -2214,14 +2338,11 @@ def build_distill_candidate(
         paired_rounds=gv.paired_rounds,
         joint_measurement_verified=gv.joint_measurement_verified,
         distill_ready=gv.distill_ready,
+        confidence_level=gv.confidence_level,
+        independent_block_count=gv.independent_block_count,
     )
 
-    refs: list[str] = []
-    for rid in record.run_ids:
-        refs.append(f"run:{rid}")
-    if manifest is not None:
-        for art in manifest.refs:
-            refs.append(f"{art.kind}:{art.schema}:{art.path}#sha256:{art.sha256[:16]}")
+    refs = [f"{item.ref.kind}:sha256:{item.ref.sha256}" for item in verification.artifacts]
 
     resolved_title = redact_text_local((title or record.hypothesis or f"Experiment {record.exp_id}").strip())
     default_obs = (
@@ -2271,14 +2392,7 @@ def build_distill_candidate(
             "untracked_files": candidate.fingerprint.untracked_files,
             "submodules": candidate.fingerprint.submodules,
         },
-        "ablation_receipt": {
-            "retained": candidate.ablation_receipt.retained,
-            "speedup_ratio": candidate.ablation_receipt.speedup_ratio,
-            "ci_lower_ratio": candidate.ablation_receipt.ci_lower_ratio,
-            "paired_rounds": candidate.ablation_receipt.paired_rounds,
-            "joint_measurement_verified": candidate.ablation_receipt.joint_measurement_verified,
-            "distill_ready": candidate.ablation_receipt.distill_ready,
-        },
+        "ablation_receipt": asdict(candidate.ablation_receipt),
         "observation": candidate.observation,
         "root_cause": candidate.root_cause,
         "fix": candidate.fix,

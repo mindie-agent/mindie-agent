@@ -11,24 +11,71 @@
 """Regression coverage for registry authority and native capture evidence."""
 
 import json
+import os
+import re
+import shutil
+import sys
+from pathlib import Path
 
 import pytest
-
-from mindie_agent.profiler.abi import hardware_presets, native_abi_model, op_api_registry
+from mindie_agent.core.outcome import Deadline
+from mindie_agent.core.process import ProcessSpec, run_owned
+from mindie_agent.profiler.abi import hardware_presets, op_api_registry
 from mindie_agent.profiler.abi.op_abi_binding import row_attrs
 from mindie_agent.profiler.capture import cann_abi, native_capture
 from mindie_agent.profiler.capture.native_capture_shm import audit_worker_steady_state
 from mindie_agent.profiler.sources.errors import ProfilerSchemaError, ProfilerUsageError
+from test_cann9_native_capture import (
+    _cpu_capture_lease,
+    _create_synthetic_cann_tree,
+    _write_capture_msprof,
+    _write_tool,
+)
 
 
-def test_invocation_cannot_supply_its_own_catalog_slots(monkeypatch):
-    monkeypatch.setattr(native_abi_model, "resolve_catalog_entry", lambda *args, **kwargs: {
-        "entry": {"c_abi_slots": {"input_slots": ["declared_input"]}},
-    })
-    invocation = {"api": {"entry": "Synthetic"}, "tensors": {
-        "invented": {"role": "input", "shape": [8], "dtype": "float16"},
-    }}
-    assert native_abi_model.build_plan(invocation) == (None, "t12_invocation_unavailable:descriptors_missing")
+def _run_with_packaged_json(tmp_path, module, data_file, payload, code, *args):
+    """Import the actual reader in a fresh process with an isolated package resource."""
+    repo = Path(__file__).resolve().parents[2]
+    module_path = Path(module.__file__).relative_to(repo)
+    data_path = data_file.relative_to(repo)
+    private_files = (module_path, data_path)
+
+    def populate(relative):
+        source = repo / relative
+        target = tmp_path / relative
+        if relative == data_path:
+            target.write_text(json.dumps(payload), encoding="utf-8")
+        elif relative == module_path:
+            shutil.copyfile(source, target)
+        elif any(path.is_relative_to(relative) for path in private_files):
+            target.mkdir()
+            for child in source.iterdir():
+                populate(relative / child.name)
+        else:
+            target.symlink_to(source, target_is_directory=source.is_dir())
+
+    populate(Path("mindie_agent"))
+    return run_owned(ProcessSpec(
+        argv=(sys.executable, "-B", "-c", code, *args), cwd=tmp_path,
+        env_overrides=(("PYTHONPATH", str(tmp_path)),),
+        deadline=Deadline.from_timeout(10),
+    ))
+
+
+def test_invocation_cannot_supply_its_own_catalog_slots(tmp_path):
+    catalog = op_api_registry.registry_path()
+    payload = json.loads(catalog.read_text(encoding="utf-8"))
+    operator = "aclnnMatmul"
+    del payload["operators"][operator]["c_abi_slots"]["slot_specs"]
+    result = _run_with_packaged_json(tmp_path, op_api_registry, catalog, payload, """
+from mindie_agent.profiler.abi.native_abi_model import build_plan
+invocation = {"api": {"entry": "aclnnMatmul"}, "tensors": {
+    "invented": {"role": "input", "shape": [8], "dtype": "float16"},
+}}
+print(build_plan(invocation))
+""")
+    assert result.exit_code == 0, result.stderr.decode()
+    assert result.stdout.decode().strip() == "(None, 't12_invocation_unavailable:descriptors_missing')"
 
 
 @pytest.mark.parametrize(("builder", "name"), [("hc_pre", "HcPre"), ("hc_post", "HcPost")])
@@ -56,29 +103,27 @@ def test_captured_attributes_keep_alias_precedence_and_absence():
 
 
 @pytest.fixture
-def hardware_profile(tmp_path, monkeypatch):
-    payload = json.loads(hardware_presets._PRESETS_PATH.read_text(encoding="utf-8"))
-    sku = "Ascend910B4"
-    path = tmp_path / "hardware.json"
-    monkeypatch.setattr(hardware_presets, "_PRESETS_PATH", path)
-    hardware_presets._preset_payload.cache_clear()
-    yield sku, payload, path
-    hardware_presets._preset_payload.cache_clear()
+def hardware_profile():
+    path = hardware_presets._PRESETS_PATH
+    return "Ascend910B4", json.loads(path.read_text(encoding="utf-8")), path
 
 
 @pytest.mark.parametrize(("field", "bad"), [
     ("architecture", "unknown"), ("aic_cores", False), ("aiv_cores", 0),
     ("dies_per_package", None), ("l2_bytes_per_die", 1.5), ("clock_mhz", float("inf")),
 ])
-def test_bad_topology_is_rejected_during_preset_load(hardware_profile, field, bad):
+def test_bad_topology_is_rejected_during_preset_load(tmp_path, hardware_profile, field, bad):
     sku, payload, path = hardware_profile
     if bad is None:
         del payload["skus"][sku][field]
     else:
         payload["skus"][sku][field] = bad
-    path.write_text(json.dumps(payload), encoding="utf-8")
-    with pytest.raises(ProfilerSchemaError, match=rf"{sku}.*{field}"):
-        hardware_presets.supported_hardware_skus()
+    result = _run_with_packaged_json(tmp_path, hardware_presets, path, payload, """
+from mindie_agent.profiler.abi.hardware_presets import supported_hardware_skus
+supported_hardware_skus()
+""")
+    assert result.exit_code == 1
+    assert re.search(rf"ProfilerSchemaError: .*{sku}.*{field}", result.stderr.decode())
 
 
 @pytest.mark.parametrize(("field", "bad", "resource"), [
@@ -87,17 +132,30 @@ def test_bad_topology_is_rejected_during_preset_load(hardware_profile, field, ba
     ("compute_peaks", {}, "compute_peaks"),
     ("compute_peaks", {"bf16": True}, r"compute_peaks\.bf16"),
 ])
-def test_analysis_reports_named_missing_peak(hardware_profile, field, bad, resource):
+def test_analysis_reports_named_missing_peak(tmp_path, hardware_profile, field, bad, resource):
     sku, payload, path = hardware_profile
     if bad is None:
         del payload["skus"][sku][field]
     else:
         payload["skus"][sku][field] = bad
-    path.write_text(json.dumps(payload), encoding="utf-8")
-    with pytest.raises(ProfilerUsageError, match=rf"hardware_missing_peak:{sku}:{resource}"):
-        hardware_presets.resolve_hardware_peaks(sku)
-    if field == "vector_ops_per_s":
-        assert hardware_presets.resolve_hardware_preset(sku).peak_flops_per_s > 0
+    result = _run_with_packaged_json(tmp_path, hardware_presets, path, payload, """
+import sys
+from mindie_agent.profiler.abi.hardware_presets import resolve_hardware_peaks, resolve_hardware_preset
+sku, field = sys.argv[1:]
+if field == "vector_ops_per_s":
+    print(resolve_hardware_preset(sku).peak_flops_per_s)
+resolve_hardware_peaks(sku)
+""", sku, field)
+    assert result.exit_code == 1
+    assert re.search(rf"ProfilerUsageError: hardware_missing_peak:{sku}:{resource}", result.stderr.decode())
+    expected = str(float(payload["skus"][sku]["compute_peaks"]["bf16"])) if field == "vector_ops_per_s" else ""
+    assert result.stdout.decode().strip() == expected
+
+
+@pytest.mark.parametrize("dtype", [None, "", "  "])
+def test_hardware_preset_requires_nonempty_dtype(dtype):
+    with pytest.raises(ValueError, match="hardware_preset_dtype_required"):
+        hardware_presets.resolve_hardware_preset("Ascend910_9362", dtype=dtype)
 
 
 @pytest.fixture
@@ -204,66 +262,73 @@ def test_disabled_gates_allow_missing_allocation_and_timing_counters(audit_count
     assert result["captured_step_cv_ppm"] is None
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Native CANN capture requires Linux")
 def test_explicit_root_discovery_error_never_enters_backend_selection(tmp_path, monkeypatch):
-    monkeypatch.setattr(native_capture, "require_linux_capture", lambda: None)
-
-    def invalid_root(root):
-        raise ProfilerUsageError(f"invalid CANN root {root}")
-
-    def unexpected_selection(*args, **kwargs):
-        pytest.fail("explicit root error entered backend selection")
-
-    monkeypatch.setattr(native_capture, "discover_cann9", invalid_root)
-    monkeypatch.setattr(native_capture, "capability_matrix", unexpected_selection)
-    with pytest.raises(ProfilerUsageError, match="invalid CANN root"):
-        native_capture.capture_profile(command=["workload"], cann_root=tmp_path / "missing")
+    output = tmp_path / "output"
+    calls = tmp_path / "msprof.jsonl"
+    msprof = _write_capture_msprof(tmp_path / "bin" / "msprof", calls)
+    monkeypatch.setenv("PATH", str(msprof.parent), prepend=os.pathsep)
+    with pytest.raises(ProfilerUsageError, match="CANN root does not exist"):
+        native_capture.capture_profile(
+            command=[sys.executable], cann_root=tmp_path / "missing", output_dir=output,
+        )
+    assert not calls.exists()
+    assert not output.exists()
 
 
-@pytest.mark.parametrize(("command", "attach_session_id", "msprof"), [
-    (["workload"], None, None),
-    (None, "standby", "/pinned/bin/msprof"),
-])
-def test_pinned_install_requires_usable_backend(tmp_path, monkeypatch, command, attach_session_id, msprof):
-    monkeypatch.setattr(native_capture, "require_linux_capture", lambda: None)
-    monkeypatch.setattr(native_capture, "discover_cann9", lambda root: object())
-
-    def capabilities(installation, *, gear, allow_host_msprof):
-        assert allow_host_msprof is False
-        return {"native_shim": False, "msprof": msprof}
-
-    monkeypatch.setattr(native_capture, "capability_matrix", capabilities)
-    with pytest.raises(ProfilerUsageError, match="lacks the native capture ABI"):
-        native_capture.capture_profile(command=command, attach_session_id=attach_session_id, cann_root=tmp_path)
-
-
-def test_unspecified_install_allows_discovered_msprof(monkeypatch):
-    monkeypatch.setattr(native_capture, "require_linux_capture", lambda: None)
-
-    def no_install(root):
-        assert root is None
-        raise ProfilerUsageError("no toolkit discovered")
-
-    def capabilities(installation, *, gear, allow_host_msprof):
-        assert installation is None
-        assert allow_host_msprof is True
-        return {"native_shim": False, "msprof": "/host/bin/msprof"}
-
-    def capture_with_msprof(command, *, msprof, **kwargs):
-        assert command == ["workload"]
-        assert msprof == "/host/bin/msprof"
-        return {"backend": "msprof", "status": "completed"}
-
-    monkeypatch.setattr(native_capture, "discover_cann9", no_install)
-    monkeypatch.setattr(native_capture, "capability_matrix", capabilities)
-    monkeypatch.setattr(native_capture, "_capture_msprof", capture_with_msprof)
-    assert native_capture.capture_profile(command=["workload"])["backend"] == "msprof"
+@pytest.mark.skipif(sys.platform != "linux", reason="Native CANN capture requires Linux")
+@pytest.mark.parametrize("attach", [False, True])
+def test_pinned_install_requires_usable_backend(tmp_path, monkeypatch, attach):
+    root = _create_synthetic_cann_tree(tmp_path / "cann")
+    install = cann_abi.discover_cann9(root)
+    install.libmspti_so.unlink()
+    host_calls = tmp_path / "host-msprof.jsonl"
+    host = _write_capture_msprof(tmp_path / "bin" / "msprof", host_calls)
+    monkeypatch.setenv("PATH", str(host.parent), prepend=os.pathsep)
+    if not attach:
+        install.msprof_bin.unlink()
+    capability = cann_abi.capability_matrix(install, allow_host_msprof=False)
+    assert capability["msprof"] == (str(install.msprof_bin) if attach else None)
+    assert capability["missing_paths"] == [str(install.libmspti_so)]
+    with pytest.raises(ProfilerUsageError, match="lacks the native capture ABI.*missing ABI paths"):
+        native_capture.capture_profile(
+            command=None if attach else [sys.executable],
+            attach_session_id="standby" if attach else None,
+            cann_root=root, output_dir=tmp_path / "output",
+        )
+    assert not host_calls.exists()
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Native CANN capture requires Linux")
+def test_unspecified_install_allows_discovered_msprof(tmp_path, monkeypatch):
+    root = _create_synthetic_cann_tree(tmp_path / "cann", version="9.1.0")
+    cann_abi.discover_cann9(root).msprof_bin.unlink()
+    monkeypatch.setenv("MINDIE_CANN_ROOT", str(root))
+    calls = tmp_path / "msprof.jsonl"
+    msprof = _write_capture_msprof(tmp_path / "bin" / "msprof", calls)
+    lease = _cpu_capture_lease(tmp_path, monkeypatch)
+    assert cann_abi.capability_matrix(None)["msprof"] == str(msprof)
+    workload = tmp_path / "workload.ran"
+    command = [sys.executable, "-c", f"from pathlib import Path; Path({str(workload)!r}).touch()"]
+    report = native_capture.capture_profile(
+        command=command, output_dir=tmp_path / "output", lease_overlay=lease,
+        warmup_timeout_s=1, capture_timeout_s=1, export_timeout_s=1, cleanup_grace_s=0.1,
+    )
+    assert report["backend"] == "msprof", report
+    assert report["status"] == "completed"
+    assert workload.is_file()
+    assert [json.loads(line)[1][0] for line in calls.read_text().splitlines()] == [str(msprof)] * 2
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Native CANN discovery requires Linux")
 def test_install_scoped_msprof_lookup_skips_host_path(tmp_path, monkeypatch):
-    monkeypatch.setattr(cann_abi._host_exec, "which_native", lambda name: "/host/bin/msprof")
-    install = type("Install", (), {"cann_root": tmp_path})()
+    root = _create_synthetic_cann_tree(tmp_path / "cann")
+    install = cann_abi.discover_cann9(root)
+    install.msprof_bin.unlink()
+    executable = _write_tool(tmp_path / "bin" / "msprof", "import sys\nsys.exit(0)\n")
+    monkeypatch.setenv("PATH", str(executable.parent), prepend=os.pathsep)
     assert cann_abi.resolve_msprof(install, allow_host_msprof=False) is None
-    assert cann_abi.resolve_msprof(install) == "/host/bin/msprof"
+    assert cann_abi.resolve_msprof(install) == str(executable)
 
 
 def test_empty_worker_without_timing_stays_unusable():

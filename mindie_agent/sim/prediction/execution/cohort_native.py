@@ -28,15 +28,293 @@
 """
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable, Mapping
+from fractions import Fraction
+from typing import (
+    TYPE_CHECKING,
+    Protocol,
+    TypeAlias,
+    TypedDict,
+    runtime_checkable,
+)
+
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.operators import (
+    OpSpec,
+)
+
+from ..runtime.contracts import Event
+
+if TYPE_CHECKING:
+    from typing_extensions import TypeIs
+
+    from mindie_agent.sim.schema.hardware_links import Link
+
+    from ..collectives.launch import Mc2LaunchView
+    from ..collectives.topology import Topology
+    from ..frontend.ports import DirectedTransportProjection
+    from ..program.binding import RecipeContext
+    from ..program.stages import (
+        NativeProgram,
+        _NativeHandles,
+        _NativePeers,
+        _NativePlaceholders,
+        _NativeSignal,
+    )
+    from ..runtime.engine import Engine
+    from ..runtime.stage import Program
+    from .context import _NativeTransport as _NativeTransport
+
 
 NATIVE_GROUP_SUMMARY_LIMIT = 64
+
+_WorkAmount = float | Fraction
+_Work: TypeAlias = Mapping[str, _WorkAmount]
+_PhaseWork: TypeAlias = Mapping[str, _Work]
+_Frames: TypeAlias = tuple[tuple[int, int], ...]
+
+
+_Transport: TypeAlias = "_NativeTransport | DirectedTransportProjection"
+
+
+class _TransportAccount(TypedDict, total=False):
+    frames: int
+    edges: int
+    tx_bytes: float
+    rx_bytes: float
+    group: Iterable[int]
+    sources: Iterable[int]
+    work: _Work
+
+
+class _TransportDetails(TypedDict):
+    frames: int
+    edges: int
+    tx_bytes: float
+    rx_bytes: float
+    basis: str
+    group: list[int]
+    sources: list[int]
+    count: bool
+
+
+class _Phase(Protocol):
+    @property
+    def name(self) -> str: ...
+
+
+@runtime_checkable
+class _HasProgram(Protocol):
+    @property
+    def program(self) -> Program: ...
+
+
+@runtime_checkable
+class _ResourceNames(Protocol):
+    @property
+    def names(self) -> Mapping[str, str]: ...
+
+
+@runtime_checkable
+class _ResourceContext(Protocol):
+    @property
+    def resource_names(self) -> Mapping[str, str]: ...
+
+
+@runtime_checkable
+class _PhasedProgram(Protocol):
+    @property
+    def phases(self) -> tuple[_Phase, ...]: ...
+
+
+@runtime_checkable
+class _PhaseLinks(Protocol):
+    @property
+    def link_by_phase(self) -> _PhaseWork: ...
+
+
+@runtime_checkable
+class _PeerCount(Protocol):
+    @property
+    def peer_count(self) -> int: ...
+
+
+@runtime_checkable
+class _LaunchViewSource(Protocol):
+    @property
+    def view(self) -> Mc2LaunchView | None: ...
+
+
+@runtime_checkable
+class _LaunchHandles(Protocol):
+    @property
+    def start_with_handles(self) -> Callable[[Engine, str, Event], tuple[Event, _NativeHandles]]: ...
+
+
+@runtime_checkable
+class _RankFrames(Protocol):
+    def frames_for(self, rank: int) -> Iterable[tuple[int, int]]: ...
+
+
+@runtime_checkable
+class _RankPayloadBasis(Protocol):
+    def payload_basis_for(self, rank: int) -> str: ...
+
+
+@runtime_checkable
+class _RankPhaseLinks(Protocol):
+    def link_by_phase_for(self, rank: int) -> _PhaseWork: ...
+
+
+@runtime_checkable
+class _RankWork(Protocol):
+    def work_for_rank(self, rank: int) -> Iterable[tuple[str, _WorkAmount]] | _Work: ...
+
+
+@runtime_checkable
+class _TransportAccounting(Protocol):
+    @property
+    def transport_account(self) -> Callable[[_Transport], tuple[_TransportAccount, _TransportAccount]]: ...
+
+
+@runtime_checkable
+class _TransportBasis(Protocol):
+    @property
+    def transport_basis(self) -> str: ...
+
+
+class _BuildLaunchView(Protocol):
+    def __call__(
+        self, view: Mc2LaunchView | None, rank: int, labels: tuple[int, ...], /, *,
+        node_ranks: int | None, peer_classes: Iterable[tuple[int, str]] | None,
+        peer_weights: Iterable[Fraction] | None, intra_latency_ms: _WorkAmount | None,
+        inter_latency_ms: _WorkAmount | None, resource_names: Mapping[str, str] | None,
+    ) -> Mc2LaunchView: ...
+
+
+@runtime_checkable
+class _TopologyLinks(Protocol):
+    @property
+    def links(self) -> Mapping[str, Link]: ...
+
+    def resource(self, link: Link, source: int, destination: int, /) -> str: ...
+
+
+_PhaseTransportDetails = _TransportDetails | dict[str, float | int | bool]
+_PartialTransport = str | tuple[str, int, int]
+
+
+class _LaunchIdentity(TypedDict):
+    op_id: str
+    kind: str
+    launch_mode: str
+    payload_basis: dict[str, str]
+    payload_packet_bytes: dict[str, int]
+    payload_frames: dict[str, dict[int, int]]
+    link_by_phase_by_rank: dict[str, dict[str, dict[str, float]]]
+    transport_by_rank: Mapping[str, Mapping[str, _PhaseTransportDetails]]
+    transport_tx_bytes: float
+    transport_rx_bytes: float
+    transport_frames: int
+    transport_edges: int
+    total_edges: int
+    payload_edges: int
+    count_edges: int
+    directed_edges: int
+    directed_frames: int
+    protocol_edges: int
+    unresolved_edges: int
+
+
+class _NativeGroupLaunch(_LaunchIdentity):
+    ranks: tuple[int, ...]
+    work_by_rank: dict[str, tuple[tuple[str, _WorkAmount], ...]]
+    transport_work_by_rank: dict[str, dict[str, float]]
+    partial: tuple[_PartialTransport, ...]
+
+
+class _NativeGroupSummary(_LaunchIdentity):
+    ranks: list[int]
+    work_by_rank: dict[str, list[list[str | float]]]
+    transport_work_by_rank: dict[str, list[list[str | float]]]
+    partial: list[_PartialTransport]
+
+
+def _source_stage(op: OpSpec) -> int:
+    return op.sharding.source_stage.value_or(op.stage)
+
+def _is_native(program: Program | NativeProgram) -> TypeIs[NativeProgram]:
+    from ..program.stages import NativeProgram
+
+    native_class: type[_HasProgram] = NativeProgram
+    return isinstance(program, native_class)
+
+
+def _unwrap_program(program: Program | NativeProgram) -> Program:
+    if isinstance(program, _HasProgram):
+        inner: Program = program.program
+        return inner
+    return program
+
+
+def _source_view(inner: Program) -> Mc2LaunchView | None:
+    return inner.view if isinstance(inner, _LaunchViewSource) else None
+
+
+def _payload_frames(inner: Program) -> _Frames:
+    view = _source_view(inner)
+    return tuple((view.payload_frames if view is not None else ()) or ())
+
+
+def _payload_basis(inner: Program) -> str:
+    view = _source_view(inner)
+    return str(view.payload_basis if view is not None else "unknown")
+
+
+def _native_rank_payload(inner: Program, rank: int) -> tuple[_Frames, str, int]:
+    frames_for = inner.frames_for if isinstance(inner, _RankFrames) else None
+    frames = tuple(frames_for(rank)) if callable(frames_for) else _payload_frames(inner)
+    basis_for = inner.payload_basis_for if isinstance(inner, _RankPayloadBasis) else None
+    basis = basis_for(rank) if callable(basis_for) else _payload_basis(inner)
+    view = _source_view(inner)
+    packet = int((view.payload_packet_bytes if view is not None else 0) or 0)
+    return frames, basis, packet
+
+
+def _native_rank_links(inner: Program, rank: int) -> _PhaseWork:
+    links_for = inner.link_by_phase_for if isinstance(inner, _RankPhaseLinks) else None
+    if callable(links_for):
+        return links_for(rank)
+    return dict(inner.link_by_phase or {}) if isinstance(inner, _PhaseLinks) else {}
+
+
+def _native_rank_work(
+    inner: Program, rank: int, default_work: Iterable[tuple[str, _WorkAmount]],
+) -> dict[str, _WorkAmount]:
+    work_for = inner.work_for_rank if isinstance(inner, _RankWork) else None
+    return dict(work_for(rank) if callable(work_for) else default_work)
+
+
+def _resolved_transport_basis(inner: Program, basis: str) -> str:
+    return str(inner.transport_basis if isinstance(inner, _TransportBasis) else basis)
+
+
+def _has_count_exchange(inner: Program) -> bool:
+    phases = inner.phases if isinstance(inner, _PhasedProgram) else ()
+    return any(item.name == "count_status_exchange" for item in phases)
 
 
 class _CohortNativeMixin:
     """Native participant launching, port binding, and bounded launch records."""
 
-    def participant_peer_ready(self, replica, source_stage, ready_by_rank):
+    topology: Topology
+    engine: Engine
+    native_group_launches: dict[str, _NativeGroupLaunch]
+
+    def participant_peer_ready(
+        self, replica: int, source_stage: int, ready_by_rank: Mapping[int, Event],
+    ) -> dict[int, Event]:
         """Actual peer ready Events for one participant, keyed by EP rank."""
         local_ranks = set(self.topology.ranks(replica, source_stage))
         for group in self.topology.groups("ep", replica, source_stage):
@@ -47,7 +325,7 @@ class _CohortNativeMixin:
         return {rank: event for rank, event in ready_by_rank.items()
                 if rank not in local_ranks}
 
-    def participant_rank_index(self, replica, source_stage):
+    def participant_rank_index(self, replica: int, source_stage: int) -> int | None:
         """Local EP rank index for one participant (TP1/MC2 ingress)."""
         local_ranks = tuple(self.topology.ranks(replica, source_stage))
         for group in self.topology.groups("ep", replica, source_stage):
@@ -56,11 +334,12 @@ class _CohortNativeMixin:
                     return group.index(rank)
         return None
 
-    def _topology_class_resource(self, rank, pipe):
+    def _topology_class_resource(self, rank: int, pipe: str) -> str | None:
         """Actual TX port for this rank/class, or None when not port-scoped."""
         rank = int(rank)
         kind = "roce" if pipe == "link_roce" else "hccs"
-        links = list(getattr(self.topology, "links", {}).values())
+        topology: _TopologyLinks = self.topology
+        links = list(topology.links.values()) if isinstance(topology, _TopologyLinks) else []
         preferred = [link for link in links
                      if (kind == "roce") == ("roce" in link.name.lower()
                                              or "inter" in link.name.lower())]
@@ -72,15 +351,17 @@ class _CohortNativeMixin:
                              if member != rank), None)
                 if peer is None:
                     continue
-                return self.topology.resource(link, rank, peer)
+                return topology.resource(link, rank, peer)
             if link.semantics in {"per_port", "fully_connected", "mesh"}:
                 return f"{self.topology.namespace}link:{link.name}:tx:port{rank}"
         return None
 
-    def native_transport(self, op, replica):
+    if TYPE_CHECKING:
+        def destination_window_resource(self, destination_rank: int, stage: int) -> str | None: ...
+
+    def native_transport(self, op: OpSpec, replica: int) -> _NativeTransport:
         """Whole actual EP membership and source cells for this launch."""
-        metadata = dict(op.metadata)
-        source_stage = int(metadata.get("source_stage", op.stage))
+        source_stage = _source_stage(op)
         local_ranks = tuple(self.topology.ranks(replica, source_stage))
         groups = tuple(self.topology.groups("ep", replica, source_stage))
         group = next(
@@ -97,18 +378,22 @@ class _CohortNativeMixin:
                 "route": self.topology.route_message,
                 "destination_memory": destination_memory}
 
-    def native_resource_names(self, context, program, *, rank=None,
-                              replica=None):
+    def native_resource_names(
+        self, context: RecipeContext | None, program: Program | NativeProgram, *,
+        rank: int | None = None, replica: int | None = None,
+    ) -> dict[str, str]:
         """Public launch-resource binding for canonical cohort drivers."""
         return self._native_resource_names(
             context, program, rank=rank, replica=replica)
 
-    def _native_resource_names(self, context, program, *, rank=None,
-                               replica=None):
+    def _native_resource_names(
+        self, context: RecipeContext | None, program: Program | NativeProgram, *,
+        rank: int | None = None, replica: int | None = None,
+    ) -> dict[str, str]:
         """Bind native pipe names to this rank's physical stage resources."""
-        inner = getattr(program, "program", program)
-        native_names = getattr(inner, "names", {}) or {}
-        available = dict(getattr(context, "resource_names", {}) or {})
+        inner = _unwrap_program(program)
+        native_names = (inner.names or {}) if isinstance(inner, _ResourceNames) else {}
+        available = dict(context.resource_names or {}) if isinstance(context, _ResourceContext) else {}
         bound = {str(role): str(physical)
                  for role, physical in available.items()}
         for pipe, native_name in native_names.items():
@@ -129,63 +414,67 @@ class _CohortNativeMixin:
         return bound
 
     @staticmethod
-    def _build_launch_view(inner, rank_index, *, node_ranks=None,
-                           peer_classes=None, peer_weights=None,
-                           intra_latency_ms=None, inter_latency_ms=None,
-                           resource_names=None):
+    def _build_launch_view(
+        inner: Program, rank_index: int | None, *, node_ranks: int | None = None,
+        peer_classes: Iterable[tuple[int, str]] | None = None, peer_weights: Iterable[Fraction] | None = None,
+        intra_latency_ms: _WorkAmount | None = None, inter_latency_ms: _WorkAmount | None = None,
+        resource_names: Mapping[str, str] | None = None,
+    ) -> Mc2LaunchView | None:
         """Immutable per-launch rank/topology view; cached program untouched."""
-        from .cohort_launch import build_launch_view
-        peer_count = int(getattr(inner, "peer_count", 0) or 0)
+        from ..collectives.launch import build_launch_view
+        peer_count = int(inner.peer_count or 0) if isinstance(inner, _PeerCount) else 0
         if peer_count <= 0 or rank_index is None:
             return None
         rank = int(rank_index)
         if not 0 <= rank < peer_count:
             raise ModelingError(f"native_launch_rank_out_of_range:{rank}")
         labels = tuple(item for item in range(peer_count) if item != rank)
-        return build_launch_view(
-            getattr(inner, "view", None), rank, labels,
+        make_view: _BuildLaunchView = build_launch_view
+        return make_view(
+            _source_view(inner), rank, labels,
             node_ranks=node_ranks, peer_classes=peer_classes,
             peer_weights=peer_weights, intra_latency_ms=intra_latency_ms,
             inter_latency_ms=inter_latency_ms, resource_names=resource_names,
         )
 
     @staticmethod
-    def _phase_scope(program, mapping):
+    def _phase_scope(program: Program | NativeProgram, mapping: _NativePeers | None) -> _NativePeers | None:
         """Normalise a flat peer map to MOE10's named-phase mapping."""
         if mapping is None:
             return None
-        inner = getattr(program, "program", program)
-        phases = getattr(inner, "phases", None)
-        link_by_phase = getattr(inner, "link_by_phase", None)
+        inner = _unwrap_program(program)
+        phases = inner.phases if isinstance(inner, _PhasedProgram) else ()
+        link_by_phase = inner.link_by_phase if isinstance(inner, _PhaseLinks) else {}
         if not phases or not link_by_phase:
-            return dict(mapping)
+            return dict(mapping.items())
         names = {phase.name for phase in phases}
         if mapping and all(isinstance(key, str) and key in names
                            for key in mapping):
-            return dict(mapping)
-        peers = dict(mapping)
-        return {phase.name: dict(peers) for phase in phases
-                if phase.name in link_by_phase}
+            return dict(mapping.items())
+        peers: dict[int | str, _NativeSignal] = dict(mapping.items())
+        by_phase: dict[int | str, _NativeSignal] = {
+            phase.name: dict(peers) for phase in phases if phase.name in link_by_phase
+        }
+        return by_phase
 
-    def start_native_participant_with_handles(self, program, name, ready, *,
-                                              owner="", local_ready=None,
-                                              peer_ready=None, peer_send=None,
-                                              rank_index=None, launch=None,
-                                              source_send=None,
-                                              send_placeholders=None,
-                                              resource_names=None,
-                                              transport=None):
+    def start_native_participant_with_handles(
+        self, program: Program | NativeProgram, name: str, ready: Event, *,
+        owner: str = "", local_ready: Event | None = None,
+        peer_ready: _NativePeers | None = None, peer_send: _NativePeers | None = None,
+        rank_index: int | None = None, launch: Mc2LaunchView | None = None,
+        source_send: Mapping[str, Event] | None = None, send_placeholders: _NativePlaceholders | None = None,
+        resource_names: Mapping[str, str] | None = None, transport: _Transport | None = None,
+    ) -> tuple[Event, _NativeHandles]:
         """Start a native peer program and return its actual phase handles."""
-        from ..program import NativeProgram
         phase_ready = self._phase_scope(program, peer_ready)
         phase_send = self._phase_scope(program, peer_send)
         start = local_ready if local_ready is not None else ready
-        if isinstance(program, NativeProgram):
-            inner = program.program
+        if _is_native(program):
+            inner: Program = program.program
             if launch is None and rank_index is not None:
                 launch = self._build_launch_view(
                     inner, rank_index, resource_names=resource_names)
-            if hasattr(inner, "start_with_handles"):
+            if isinstance(inner, _LaunchHandles):
                 return program.start_with_handles(
                     self.engine, name, start, peer_ready=phase_ready,
                     peer_send=phase_send, launch=launch,
@@ -195,8 +484,7 @@ class _CohortNativeMixin:
             if peer_send is not None:
                 raise ModelingError(
                     "native_peer_send_requires_start_with_handles")
-            return program.start(self.engine, name, start,
-                                 peer_ready=phase_ready), {}
+            return program.start(self.engine, name, start, peer_ready=phase_ready), {}
         event = self._start_engine_program(
             program, self.engine, name, ready, owner,
             local_ready=local_ready, peer_ready=peer_ready,
@@ -204,24 +492,25 @@ class _CohortNativeMixin:
         return event, {}
 
     @staticmethod
-    def _start_engine_program(program, engine, name, ready, owner,
-                              local_ready=None, peer_ready=None,
-                              peer_send=None, rank_index=None, launch=None,
-                              source_send=None, send_placeholders=None,
-                              resource_names=None, transport=None):
+    def _start_engine_program(
+        program: Program | NativeProgram, engine: Engine, name: str, ready: Event, owner: str,
+        local_ready: Event | None = None, peer_ready: _NativePeers | None = None,
+        peer_send: _NativePeers | None = None, rank_index: int | None = None, launch: Mc2LaunchView | None = None,
+        source_send: Mapping[str, Event] | None = None, send_placeholders: _NativePlaceholders | None = None,
+        resource_names: Mapping[str, str] | None = None, transport: _Transport | None = None,
+    ) -> Event:
         """Start one lowered program on the caller's shared Engine."""
-        from ..program import NativeProgram
-        if isinstance(program, NativeProgram) and (
+        if _is_native(program) and (
                 peer_ready is not None or peer_send is not None):
             start = local_ready if local_ready is not None else ready
-            inner = program.program
+            inner: Program = program.program
             if launch is None and rank_index is not None:
                 launch = _CohortNativeMixin._build_launch_view(
                     inner, rank_index, resource_names=resource_names)
             phase_ready = _CohortNativeMixin._phase_scope(program, peer_ready)
             phase_send = _CohortNativeMixin._phase_scope(program, peer_send)
             if peer_send is not None:
-                if not hasattr(program.program, "start_with_handles"):
+                if not isinstance(inner, _LaunchHandles):
                     raise ModelingError(
                         "native_peer_send_requires_start_with_handles")
                 event, _handles = program.start_with_handles(
@@ -232,56 +521,45 @@ class _CohortNativeMixin:
                     transport=transport)
                 return event
             return program.start(engine, name, start, peer_ready=phase_ready,
-                                 launch=launch, source_send=source_send,
-                                 transport=transport)
+                                launch=launch, source_send=source_send, transport=transport)
         start = ready
         if local_ready is not None and local_ready is not ready:
             start = engine.submit(name + ":cohort_gate", after=(ready,))
-        if isinstance(program, NativeProgram):
+        if _is_native(program):
             return program.start(engine, name, start, transport=transport)
         return program.start(engine, name, start, owner=owner)
 
-    def _record_single_native(self, context, program, replica, name,
-                              transport=None):
+    def _record_single_native(
+        self, context: RecipeContext, program: Program | NativeProgram, replica: int | None, name: str,
+        transport: _Transport | None = None,
+    ) -> None:
         """Retain an actual non-cohort native launch as public evidence."""
-        from ..program import NativeProgram
-        if not isinstance(program, NativeProgram):
+        if not _is_native(program):
             return
-        inner = program.program
-        if not hasattr(inner, "start_with_handles"):
+        inner: Program = program.program
+        if not isinstance(inner, _LaunchHandles):
             return
-        key = context.op.op_id
+        op = context.op
+        if not isinstance(op, OpSpec):
+            raise TypeError("native_launch_context_requires_operator_declaration")
+        key = op.op_id
         if key in self.native_group_launches:
             return
-        meta = dict(context.op.metadata)
-        raw = meta.get("mc2_phase", {})
-        source_stage = int(meta.get("source_stage", context.op.stage))
+        transport_declaration = op.execution.transport
+        phase = transport_declaration.value.mc2_phase if transport_declaration.present else EMPTY_SLOT
+        source_stage = _source_stage(op)
         rank = (self.participant_rank_index(replica, source_stage)
                 if replica is not None else None)
         if rank is None:
             rank = 0
-        frames_for = getattr(inner, "frames_for", None)
-        frames = (tuple(frames_for(rank)) if callable(frames_for) else
-                  tuple(getattr(getattr(inner, "view", None),
-                                "payload_frames", ()) or ()))
-        basis_for = getattr(inner, "payload_basis_for", None)
-        basis = (basis_for(rank) if callable(basis_for) else
-                 str(getattr(getattr(inner, "view", None),
-                             "payload_basis", "unknown")))
-        packet = int(getattr(getattr(inner, "view", None),
-                            "payload_packet_bytes", 0) or 0)
-        links_for = getattr(inner, "link_by_phase_for", None)
-        links = (links_for(rank) if callable(links_for)
-                 else dict(getattr(inner, "link_by_phase", {}) or {}))
-        work_for = getattr(inner, "work_for_rank", None)
-        work = dict(work_for(rank) if callable(work_for)
-                    else tuple(getattr(program, "work", ()) or ()))
-        transport_details = {}
-        transport_work = {}
-        if transport is not None and hasattr(inner, "transport_account"):
+        frames, basis, packet = _native_rank_payload(inner, rank)
+        links = _native_rank_links(inner, rank)
+        work = _native_rank_work(inner, rank, tuple(program.work or ()))
+        transport_details: dict[str, _TransportDetails] = {}
+        transport_work: dict[str, float] = {}
+        if transport is not None and isinstance(inner, _TransportAccounting):
             payload_account, count_account = inner.transport_account(transport)
-            has_count = any(getattr(item, "name", "") == "count_status_exchange"
-                            for item in getattr(inner, "phases", ()))
+            has_count = _has_count_exchange(inner)
             for phase_name, account in (("payload_exchange", payload_account),
                                         ("count_status_exchange", count_account)):
                 if phase_name == "count_status_exchange" and not has_count:
@@ -293,7 +571,7 @@ class _CohortNativeMixin:
                     "edges": int(account.get("edges", 0)),
                     "tx_bytes": float(account.get("tx_bytes", 0.0)),
                     "rx_bytes": float(account.get("rx_bytes", 0.0)),
-                    "basis": str(getattr(inner, "transport_basis", basis)),
+                    "basis": _resolved_transport_basis(inner, basis),
                     "group": list(account.get("group") or ()),
                     "sources": list(account.get("sources") or ()),
                     "count": phase_name == "count_status_exchange",
@@ -308,12 +586,12 @@ class _CohortNativeMixin:
                 work[pipe] = work.get(pipe, 0.0) + amount
         total_edges = sum(item["edges"] for item in transport_details.values())
         transport_frames = sum(item["frames"] for item in transport_details.values())
-        payload_edges = int(transport_details.get(
-            "payload_exchange", {}).get("edges", 0))
-        count_edges = int(transport_details.get(
-            "count_status_exchange", {}).get("edges", 0))
+        payload_details = transport_details.get("payload_exchange")
+        count_details = transport_details.get("count_status_exchange")
+        payload_edges = int(payload_details["edges"]) if payload_details is not None else 0
+        count_edges = int(count_details["edges"]) if count_details is not None else 0
         self.native_group_launches[key] = {
-            "op_id": key, "kind": str(raw.get("kind", "")),
+            "op_id": key, "kind": phase.value.kind.value if phase.present and phase.value.kind.present else "",
             "launch_mode": "single_program",
             "ranks": (rank,),
             "payload_basis": {name: str(basis)},
@@ -335,19 +613,17 @@ class _CohortNativeMixin:
             "total_edges": total_edges,
             "payload_edges": payload_edges,
             "count_edges": count_edges,
-            "directed_edges": (transport_details.get(
-                "payload_exchange", {}).get("edges") or len(frames)),
-            "directed_frames": (transport_details.get(
-                "payload_exchange", {}).get("frames")
-                or sum(int(count) for _peer, count in frames)),
+            "directed_edges": (payload_edges or len(frames)),
+            "directed_frames": ((payload_details["frames"] if payload_details is not None else 0)
+                                or sum(int(count) for _peer, count in frames)),
             "protocol_edges": 0,
             "unresolved_edges": 0,
             "partial": (),
         }
 
-    def native_group_summary(self) -> list:
+    def native_group_summary(self) -> list[_NativeGroupSummary]:
         """Bounded actual launch evidence from the shared native cohorts."""
-        groups = []
+        groups: list[_NativeGroupSummary] = []
         for key in sorted(self.native_group_launches):
             item = self.native_group_launches[key]
             groups.append({
@@ -370,7 +646,7 @@ class _CohortNativeMixin:
                     name: [[str(pipe), float(amount)] for pipe, amount in work]
                     for name, work in sorted(item["work_by_rank"].items())},
                 "transport_by_rank": {
-                    name: {phase: dict(details)
+                    name: {phase: details.copy()
                            for phase, details in sorted(phases.items())}
                     for name, phases in sorted(
                         item.get("transport_by_rank", {}).items())},

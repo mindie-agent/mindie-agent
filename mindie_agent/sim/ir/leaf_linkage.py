@@ -12,12 +12,18 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections import Counter
+from dataclasses import dataclass, field
 from fractions import Fraction
-from math import isfinite
+from math import gcd, isfinite
 from typing import Literal
 
+from mindie_agent.contracts.ir.types import MeshAxisName
+from mindie_agent.sim.ir.bindings import CanonicalBytesEncoder, CanonicalValueEncoder
+from mindie_agent.sim.ir.total_values import JsonObject
+
 from .bindings import OccurrenceKey
+from .total_values import Slot
 
 # ---------------------------------------------------------------------------
 # 1. TensorPortContract — Layout + Quant Scale Producer-Consumer Linkage
@@ -55,6 +61,73 @@ ScalePlaneKind = Literal[
 
 
 @dataclass(frozen=True, slots=True)
+class ScalePlane:
+    kind: ScalePlaneKind
+    dtype: str
+    packing: str
+    shape: tuple[int, ...]
+    byte_count: int
+    group_size: int
+
+    def __post_init__(self) -> None:
+        if min(self.byte_count, self.group_size, *self.shape, 0) < 0:
+            raise ValueError("invalid_scale_plane_geometry")
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "byte_count": encode(self.byte_count),
+            "dtype": encode(self.dtype),
+            "group_size": encode(self.group_size),
+            "kind": encode(self.kind),
+            "packing": encode(self.packing),
+            "shape": encode(self.shape),
+        }
+
+    def canonical_slots(self, wire: CanonicalBytesEncoder) -> tuple[bytes, ...]:
+        return (
+            wire(self.byte_count), wire(self.dtype), wire(self.group_size),
+            wire(self.kind), wire(self.packing), wire(self.shape),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class DirectedCell:
+    source: int
+    destination: int
+    phase: str
+    payload_bytes: int
+    protocol_bytes: int
+    frames: int
+
+    def __post_init__(self) -> None:
+        if not self.phase or min(self.source, self.destination, self.payload_bytes,
+                                 self.protocol_bytes, self.frames) < 0:
+            raise ValueError("invalid_directed_cell")
+
+
+@dataclass(frozen=True, slots=True)
+class CommIntent:
+    collective_kind: str
+    group_axis: MeshAxisName
+    transport_axis: MeshAxisName
+    ranks: tuple[int, ...]
+    source_stage: int
+    payload_dtype: str
+    directed_cells: tuple[DirectedCell, ...] = ()
+
+    def __post_init__(self) -> None:
+        members = frozenset(self.ranks)
+        if (not self.collective_kind or not self.payload_dtype or not members
+                or len(members) != len(self.ranks) or min(members) < 0 or self.source_stage < 0):
+            raise ValueError("invalid_comm_intent")
+        if any(cell.source not in members or cell.destination not in members for cell in self.directed_cells):
+            raise ValueError("comm_intent_cell_outside_group")
+
+
+_NO_SCALE = ScalePlane("none", "", "", (), 0, 0)
+
+
+@dataclass(frozen=True, slots=True)
 class TensorPortContract:
     """Lossless producer->consumer tensor layout, quantization & scale-plane contract.
 
@@ -69,22 +142,62 @@ class TensorPortContract:
     physical_shape: tuple[int, ...]
     payload_bytes: int
     physical_bytes: int
-    scale_plane: ScalePlaneKind = "none"
-    scale_dtype: str = ""
-    scale_shape: tuple[int, ...] = ()
-    scale_bytes: int = 0
-    scale_group_size: int = 0
+    scales: ScalePlane = _NO_SCALE
     producer_op_id: str = ""
     producer_port_name: str = ""
     quant_already_materialized: bool = False
     onchip_ub_resident: bool = False
+
+    @property
+    def scale_plane(self) -> ScalePlaneKind:
+        return self.scales.kind
+
+    @property
+    def scale_dtype(self) -> str:
+        return self.scales.dtype
+
+    @property
+    def scale_shape(self) -> tuple[int, ...]:
+        return self.scales.shape
+
+    @property
+    def scale_bytes(self) -> int:
+        return self.scales.byte_count
+
+    @property
+    def scale_group_size(self) -> int:
+        return self.scales.group_size
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "dtype": encode(self.dtype),
+            "logical_shape": encode(self.logical_shape),
+            "onchip_ub_resident": encode(self.onchip_ub_resident),
+            "payload_bytes": encode(self.payload_bytes),
+            "physical_bytes": encode(self.physical_bytes),
+            "physical_shape": encode(self.physical_shape),
+            "port_name": encode(self.port_name),
+            "producer_op_id": encode(self.producer_op_id),
+            "producer_port_name": encode(self.producer_port_name),
+            "quant_already_materialized": encode(self.quant_already_materialized),
+            "scales": encode(self.scales),
+            "storage_format": encode(self.storage_format),
+        }
+
+    def canonical_slots(self, wire: CanonicalBytesEncoder) -> tuple[bytes, ...]:
+        return (
+            wire(self.dtype), wire(self.logical_shape), wire(self.onchip_ub_resident),
+            wire(self.payload_bytes), wire(self.physical_bytes), wire(self.physical_shape),
+            wire(self.port_name), wire(self.producer_op_id), wire(self.producer_port_name),
+            wire(self.quant_already_materialized), wire(self.scales), wire(self.storage_format),
+        )
 
 
 # ---------------------------------------------------------------------------
 # 2. SpeculativeStepContract — Verify (1+K) -> Commit/Rollback -> Draft Linkage
 # ---------------------------------------------------------------------------
 
-SpeculativeMethod = Literal["none", "mtp", "eagle3", "dflash", "dflash2", "dspark", "ngram"]
+SpeculativeMethod = Literal["none", "mtp", "eagle3", "dflash", "dflash2", "dspark", "ngram", "draft_model"]
 SpeculativeRole = Literal[
     "none", "target_verify", "cache_commit", "draft_step", "rejection_sample"
 ]
@@ -138,6 +251,29 @@ class SpeculativeStepContract:
         if not 0.0 <= self.accepted_tokens_expected <= self.verify_width + 1e-9:
             raise ValueError("spec_accepted_tokens_out_of_bounds")
 
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "accepted_tokens_expected": encode(self.accepted_tokens_expected),
+            "draft_is_block_parallel": encode(self.draft_is_block_parallel),
+            "draft_query_tokens": encode(self.draft_query_tokens),
+            "draft_step_count": encode(self.draft_step_count),
+            "draft_step_index": encode(self.draft_step_index),
+            "kv_lookahead_slots": encode(self.kv_lookahead_slots),
+            "method": encode(self.method),
+            "mrv2_aligned_ssm_copy": encode(self.mrv2_aligned_ssm_copy),
+            "next_draft_proposal_tokens": encode(self.next_draft_proposal_tokens),
+            "ngram_history_tokens": encode(self.ngram_history_tokens),
+            "num_speculative_tokens": encode(self.num_speculative_tokens),
+            "recover_ssm_enabled": encode(self.recover_ssm_enabled),
+            "rejection_sampler_mode": encode(self.rejection_sampler_mode),
+            "rollback_slots_expected": encode(self.rollback_slots_expected),
+            "ssm_state_base_version": encode(self.ssm_state_base_version),
+            "ssm_state_published_version": encode(self.ssm_state_published_version),
+            "step_role": encode(self.step_role),
+            "transient_slots_per_req": encode(self.transient_slots_per_req),
+            "verify_width": encode(self.verify_width),
+        }
+
 
 # ---------------------------------------------------------------------------
 # 3. RoutingRealizationContract — MoE End-to-End Conservation Linkage
@@ -162,6 +298,16 @@ class TokenRouteWitness:
     destination_slot: int
     handle: int
 
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "choice_index": encode(self.choice_index),
+            "destination_rank": encode(self.destination_rank),
+            "destination_slot": encode(self.destination_slot),
+            "handle": encode(self.handle),
+            "source_rank": encode(self.source_rank),
+            "token_index": encode(self.token_index),
+        }
+
 
 @dataclass(frozen=True, slots=True)
 class UrmaQueueEntry:
@@ -182,11 +328,29 @@ class UrmaQueueEntry:
         if min(self.peer_rank, self.sq_id, self.wqebb_offset, self.cq_id, self.payload_bytes) < 0:
             raise ValueError("urma_queue_entry_invalid")
 
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "cq_id": encode(self.cq_id),
+            "payload_bytes": encode(self.payload_bytes),
+            "peer_rank": encode(self.peer_rank),
+            "reserved_wqebbs": encode(self.reserved_wqebbs),
+            "sq_id": encode(self.sq_id),
+            "transport": encode(self.transport),
+            "wqebb_count": encode(self.wqebb_count),
+            "wqebb_offset": encode(self.wqebb_offset),
+        }
+
 
 @dataclass(frozen=True, slots=True)
 class UrmaQueueTrace:
     submissions: tuple[UrmaQueueEntry, ...]
     completion_drains: tuple[tuple[int, int], ...] = ()  # (CQ id, completion count)
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "completion_drains": encode(self.completion_drains),
+            "submissions": encode(self.submissions),
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -217,10 +381,17 @@ class RoutingRealizationContract:
     token_shards: int = 1
     is_draft_layer: bool = False
     verify_width: int = 1
-    speculative: SpeculativeStepContract | None = None
+    speculative: Slot[SpeculativeStepContract] = field(default_factory=Slot.empty)
     ordered_routes: tuple[TokenRouteWitness, ...] = ()
+    valid_tokens: int = 0  # Global source tokens before top-k fan-out.
+    uniform_source_assignments: tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
+        assignments = self.uniform_source_assignments
+        if assignments and (len(assignments) != self.ep_world_size or self.top_k < 1
+                            or any(type(count) is not int or count < 0 for count in assignments)
+                            or sum(assignments) != self.global_routed_tokens):
+            raise ValueError("routing_uniform_source_assignments_invalid")
         if any(not 0 <= route.source_rank < self.ep_world_size
                or not 0 <= route.destination_rank < self.ep_world_size
                or not 0 <= route.choice_index < self.top_k
@@ -262,10 +433,118 @@ class RoutingRealizationContract:
         # verify_width so they never inherit SP-only target bindings (vllm_ascend_sp_mc2).
         if self.token_shards < 1:
             raise ValueError(f"routing_token_shards_invalid:{self.token_shards}")
-        if self.speculative is not None and self.verify_width != self.speculative.verify_width:
+        if self.speculative.present and self.verify_width != self.speculative.value.verify_width:
             raise ValueError(
-                f"routing_spec_verify_width_mismatch:{self.verify_width}!={self.speculative.verify_width}"
+                f"routing_spec_verify_width_mismatch:{self.verify_width}!={self.speculative.value.verify_width}"
             )
+
+    def uniform_rank_traffic(
+        self, rank: int, *, deduplicate: bool = False,
+    ) -> tuple[tuple[int, ...], tuple[int, ...], int]:
+        """Return outgoing and incoming pair counts (including self) and combine reductions."""
+        peers, top_k = self.ep_world_size, self.top_k
+        assignments = self.uniform_source_assignments
+        if not assignments or not 0 <= rank < peers:
+            raise ValueError("routing_uniform_rank_required")
+        if not deduplicate:
+            pairs = tuple(divmod(count, peers) for count in assignments)
+            base, remainder = pairs[rank]
+            outgoing = tuple(base + ((dst - rank) % peers < remainder) for dst in range(peers))
+            incoming = tuple(base + ((rank - src) % peers < remainder)
+                             for src, (base, remainder) in enumerate(pairs))
+            return outgoing, incoming, 0
+
+        # A token visits at most one full circle of distinct peers. Its start
+        # phase repeats every peers/gcd(top_k, peers) tokens.
+        period = peers // gcd(top_k, peers)
+        unique = min(top_k, peers)
+        outgoing_counts = [0] * peers
+        incoming_counts = [0] * peers
+        reductions = 0
+        for src, count in enumerate(assignments):
+            full, tail = divmod(count, top_k)
+            cycles, remainder = divmod(full, period)
+            for phase in range(period):
+                weight = cycles + (phase < remainder)
+                start = (src + phase * top_k) % peers
+                if (rank - start) % peers < unique:
+                    incoming_counts[src] += weight
+                if src == rank:
+                    for offset in range(unique):
+                        outgoing_counts[(start + offset) % peers] += weight
+            start = (src + full * top_k) % peers
+            tail_unique = min(tail, peers)
+            if (rank - start) % peers < tail_unique:
+                incoming_counts[src] += 1
+            if src == rank:
+                for offset in range(tail_unique):
+                    outgoing_counts[(start + offset) % peers] += 1
+                reductions += full * (unique - 1) + max(0, tail_unique - 1)
+            base, extra = divmod(count, peers)
+            reductions += base + ((rank - src) % peers < extra) - incoming_counts[src]
+        return tuple(outgoing_counts), tuple(incoming_counts), reductions
+
+    def local_token_groups(self) -> Counter[int]:
+        """Count source tokens by the number of expert results to expand or reduce."""
+        if not self.ordered_routes and self.uniform_source_assignments:
+            # Explicit witnesses share the source-local token index across ranks.
+            # The number of choices for an index changes only at each source's tail.
+            changes: Counter[int] = Counter()
+            for count in self.uniform_source_assignments:
+                full, tail = divmod(count, self.top_k)
+                changes[0] += self.top_k
+                changes[full] -= self.top_k - tail
+                if tail:
+                    changes[full + 1] -= tail
+            result: Counter[int] = Counter()
+            choices = previous = 0
+            for index, delta in sorted(changes.items()):
+                if index > previous:
+                    result[choices] += index - previous
+                choices += delta
+                previous = index
+            return result
+        if len(self.ordered_routes) == self.global_routed_tokens:
+            return Counter(Counter(route.token_index for route in self.ordered_routes).values())
+        expanded = min(self.local_received_tokens, self.local_input_tokens * self.top_k)
+        tokens = min(self.local_input_tokens, expanded)
+        if not tokens:
+            return Counter()
+        minimum, extra = divmod(expanded, tokens)
+        # Use the exact top-k when every input choice is live. For a partial
+        # aggregate, distribute its live expert rows over the input tokens.
+        return Counter({minimum: tokens - extra, minimum + 1: extra})
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        fields = {
+            "active_experts_per_rank": encode(self.active_experts_per_rank),
+            "contract_id": encode(self.contract_id),
+            "dispatch_capacity_rows": encode(self.dispatch_capacity_rows),
+            "drop_pad_mode": encode(self.drop_pad_mode),
+            "ep_world_size": encode(self.ep_world_size),
+            "global_routed_tokens": encode(self.global_routed_tokens),
+            "is_draft_layer": encode(self.is_draft_layer),
+            "local_input_tokens": encode(self.local_input_tokens),
+            "local_received_tokens": encode(self.local_received_tokens),
+            "max_rank_received_tokens": encode(self.max_rank_received_tokens),
+            "mean_rank_received_tokens": encode(self.mean_rank_received_tokens),
+            "num_logical_experts": encode(self.num_logical_experts),
+            "num_physical_experts": encode(self.num_physical_experts),
+            "ordered_routes": encode(self.ordered_routes),
+            "per_expert_token_counts": encode(self.per_expert_token_counts),
+            "redundant_slots": encode(self.redundant_slots),
+            "routing_policy": encode(self.routing_policy),
+            "routing_sp_enabled": encode(self.routing_sp_enabled),
+            "speculative": encode(self.speculative),
+            "straggler_rank_token_counts": encode(self.straggler_rank_token_counts),
+            "straggler_skew_ratio": encode(self.straggler_skew_ratio),
+            "token_shards": encode(self.token_shards),
+            "top_k": encode(self.top_k),
+            "valid_tokens": encode(self.valid_tokens),
+            "verify_width": encode(self.verify_width),
+            "uniform_source_assignments": encode(self.uniform_source_assignments),
+        }
+        return fields
 
 
 # ---------------------------------------------------------------------------
@@ -306,12 +585,34 @@ class CacheTransferContract:
     blocking_ttft_us: float = 0.0
     requires_cast_before_send: bool = False
 
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "blocking_ttft_us": encode(self.blocking_ttft_us),
+            "byte_ranges": encode(self.byte_ranges),
+            "decode_dtype": encode(self.decode_dtype),
+            "decode_layout": encode(self.decode_layout),
+            "direction": encode(self.direction),
+            "dst_ranks": encode(self.dst_ranks),
+            "is_blocking_ttft": encode(self.is_blocking_ttft),
+            "payload_bytes": encode(self.payload_bytes),
+            "prefill_dtype": encode(self.prefill_dtype),
+            "prefill_layout": encode(self.prefill_layout),
+            "requires_cast_before_send": encode(self.requires_cast_before_send),
+            "scale_bytes": encode(self.scale_bytes),
+            "src_ranks": encode(self.src_ranks),
+            "state_plane": encode(self.state_plane),
+            "transfer_id": encode(self.transfer_id),
+            "transport": encode(self.transport),
+            "wire_bytes": encode(self.wire_bytes),
+        }
+
 
 # ---------------------------------------------------------------------------
 # 5. StreamOverlapContract — Compute-Comm & Multi-Stream Linkage
 # ---------------------------------------------------------------------------
 
 StreamDomain = Literal[
+    "compute",  # Legacy unpartitioned shared-KV stream.
     "compute_main",
     "compute_shared_expert",
     "comm_hccl_tp_sp",
@@ -338,6 +639,15 @@ class StreamEventHandle:
     producer_domain: StreamDomain
     signal_stage: str = ""
 
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "event_id": encode(self.event_id),
+            "producer_domain": encode(self.producer_domain),
+            "producer_op_id": encode(self.producer_op_id),
+            "producer_stream_id": encode(self.producer_stream_id),
+            "signal_stage": encode(self.signal_stage),
+        }
+
 
 @dataclass(frozen=True, slots=True)
 class StreamWaitHandle:
@@ -348,6 +658,15 @@ class StreamWaitHandle:
     consumer_domain: StreamDomain
     wait_stage: str = ""
     wait_kind: StreamWaitKind = "stream_event"
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "consumer_domain": encode(self.consumer_domain),
+            "consumer_stream_id": encode(self.consumer_stream_id),
+            "event_id": encode(self.event_id),
+            "wait_kind": encode(self.wait_kind),
+            "wait_stage": encode(self.wait_stage),
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -361,10 +680,21 @@ class StreamOverlapContract:
     stream_id: int
     stream_domain: StreamDomain
     overlap_group_id: str = ""
-    aic_core_partition: tuple[int, ...] = ()
-    aiv_core_partition: tuple[int, ...] = ()
+    aic_core_partition: tuple[int, ...] = field(default_factory=tuple)
+    aiv_core_partition: tuple[int, ...] = field(default_factory=tuple)
     wait_events: tuple[StreamWaitHandle, ...] = ()
     signal_events: tuple[StreamEventHandle, ...] = ()
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "aic_core_partition": encode(self.aic_core_partition),
+            "aiv_core_partition": encode(self.aiv_core_partition),
+            "overlap_group_id": encode(self.overlap_group_id),
+            "signal_events": encode(self.signal_events),
+            "stream_domain": encode(self.stream_domain),
+            "stream_id": encode(self.stream_id),
+            "wait_events": encode(self.wait_events),
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -390,9 +720,9 @@ class CaptureEligibility:
     host_launch_boundary: HostLaunchBoundary
     eager_host_launch_us: float = 0.0
     captured_replay_launch_us: float = 0.0
-    aicpu_fallback_reason: str | None = None
+    aicpu_fallback_reason: str = ""
     requires_d2h_sync: bool = False
-    blocker_reason: str | None = None
+    blocker_reason: str = ""
     mutates_host_visible_state: bool = False
     requires_mutable_task_update: bool = False
 
@@ -406,6 +736,29 @@ class CaptureEligibility:
             )
         if self.requires_d2h_sync and self.graph_capturable:
             raise ValueError("d2h_sync_incompatible_with_graph_capture")
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "aicpu_fallback_reason": encode(self.aicpu_fallback_reason),
+            "blocker_reason": encode(self.blocker_reason),
+            "captured_replay_launch_us": encode(self.captured_replay_launch_us),
+            "eager_host_launch_us": encode(self.eager_host_launch_us),
+            "effective_capture_mode": encode(self.effective_capture_mode),
+            "graph_capturable": encode(self.graph_capturable),
+            "host_launch_boundary": encode(self.host_launch_boundary),
+            "mutates_host_visible_state": encode(self.mutates_host_visible_state),
+            "requires_d2h_sync": encode(self.requires_d2h_sync),
+            "requires_mutable_task_update": encode(self.requires_mutable_task_update),
+        }
+
+    def canonical_slots(self, wire: CanonicalBytesEncoder) -> tuple[bytes, ...]:
+        return (
+            wire(self.aicpu_fallback_reason), wire(self.blocker_reason),
+            wire(self.captured_replay_launch_us), wire(self.eager_host_launch_us),
+            wire(self.effective_capture_mode), wire(self.graph_capturable),
+            wire(self.host_launch_boundary), wire(self.mutates_host_visible_state),
+            wire(self.requires_d2h_sync), wire(self.requires_mutable_task_update),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -432,6 +785,22 @@ class TheoreticalLowerBound:
         if abs(self.l_star_us - expected) > 1e-9:
             raise ValueError(f"theoretical_l_star_mismatch:{self.l_star_us}!={expected}")
 
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "compute_floor_us": encode(self.compute_floor_us),
+            "hbm_floor_us": encode(self.hbm_floor_us),
+            "l2_hit_adjusted": encode(self.l2_hit_adjusted),
+            "l_star_us": encode(self.l_star_us),
+            "launch_floor_us": encode(self.launch_floor_us),
+            "link_floor_us": encode(self.link_floor_us),
+        }
+
+    def canonical_slots(self, wire: CanonicalBytesEncoder) -> tuple[bytes, ...]:
+        return (
+            wire(self.compute_floor_us), wire(self.hbm_floor_us), wire(self.l2_hit_adjusted),
+            wire(self.l_star_us), wire(self.launch_floor_us), wire(self.link_floor_us),
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class CaptureAndCalibrationLineage:
@@ -449,3 +818,25 @@ class CaptureAndCalibrationLineage:
     theoretical_bound: TheoreticalLowerBound
     primitive_manifest_sha256: str = ""
     upstream_source_ref: str = ""
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "aclnn_symbol": encode(self.aclnn_symbol),
+            "capture": encode(self.capture),
+            "core_type": encode(self.core_type),
+            "family": encode(self.family),
+            "implementation_id": encode(self.implementation_id),
+            "occurrence_key": encode(self.occurrence_key),
+            "primitive_manifest_sha256": encode(self.primitive_manifest_sha256),
+            "source_logical_ids": encode(self.source_logical_ids),
+            "theoretical_bound": encode(self.theoretical_bound),
+            "upstream_source_ref": encode(self.upstream_source_ref),
+        }
+
+    def canonical_slots(self, wire: CanonicalBytesEncoder) -> tuple[bytes, ...]:
+        return (
+            wire(self.aclnn_symbol), wire(self.capture), wire(self.core_type),
+            wire(self.family), wire(self.implementation_id), wire(self.occurrence_key),
+            wire(self.primitive_manifest_sha256), wire(self.source_logical_ids),
+            wire(self.theoretical_bound), wire(self.upstream_source_ref),
+        )

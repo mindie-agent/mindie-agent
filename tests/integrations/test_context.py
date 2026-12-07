@@ -10,6 +10,7 @@
 
 """Exercise engine resource guards and static launch ingress."""
 
+import ast
 from pathlib import Path
 
 import pytest
@@ -21,6 +22,7 @@ from mindie_agent.integrations.context import (
     parse_launch_script,
     placement_target,
 )
+from mindie_agent.sim.schema.common import ModelingError
 
 pytestmark = pytest.mark.tier0
 
@@ -78,12 +80,25 @@ def test_placement_target_rejects_invalid_flags(host: str, force_local: bool) ->
     assert rejected.value.error_code == "INVALID_ARGUMENTS"
 
 
-def test_launch_script_expands_shell_values_and_preserves_runtime_settings() -> None:
-    ingress = parse_launch_script(
+def test_context_has_no_direct_vllm_ascend_imports() -> None:
+    source = Path(__file__).resolve().parents[2] / "mindie_agent" / "integrations" / "context.py"
+    tree = ast.parse(source.read_text(encoding="utf-8"), filename=str(source))
+    imports = [ast.unparse(node) for node in ast.walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom))]
+    assert not [statement for statement in imports if "vllm_ascend" in statement]
+
+
+@pytest.mark.parametrize("from_file", [False, pytest.param(True, marks=pytest.mark.tier1)])
+def test_launch_script_expands_shell_values_and_preserves_runtime_settings(tmp_path: Path, from_file: bool) -> None:
+    script = (
         "TP=2\n"
         "export HCCL_OP_EXPANSION_MODE=CCU_SCHED\n"
         'vllm serve qwen3-32b -tp "$TP" --max-model-len 4096\n'
     )
+    source: str | Path = script
+    if from_file:
+        source = tmp_path / "launch.sh"
+        source.write_text(script, encoding="utf-8")
+    ingress = parse_launch_script(source)
     assert ingress.model_ref == "qwen3-32b"
     assert ingress.parallel.tp == 2
     assert dict(ingress.runtime_limits)["max_model_len"] == 4096
@@ -91,6 +106,12 @@ def test_launch_script_expands_shell_values_and_preserves_runtime_settings() -> 
     assert env["HCCL_OP_EXPANSION_MODE"] == "CCU_SCHED"
 
 
-@pytest.mark.parametrize(("arch", "mode"), [("A3", "AIV"), ("A5", "CCU_SCHED")])
+@pytest.mark.parametrize(("arch", "mode"), [("A2", "AIV"), ("A3", "AIV"), ("A5", "CCU_SCHED")])
 def test_default_hccl_expansion_mode_matches_hardware_family(arch: str, mode: str) -> None:
     assert default_hccl_expansion_mode(arch) == mode
+    assert default_hccl_expansion_mode(f" {arch.lower()} ") == mode
+
+
+def test_default_hccl_expansion_mode_rejects_unknown_hardware() -> None:
+    with pytest.raises(ModelingError, match="hccl_expansion_mode_unavailable:.*:unknown"):
+        default_hccl_expansion_mode("unknown")

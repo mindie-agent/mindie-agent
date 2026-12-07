@@ -25,14 +25,19 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
+import shlex
 import sys
 from collections.abc import Mapping, Sequence
-from pathlib import Path
+from dataclasses import replace
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from ...contracts.digest import canonical_sha256
-from ...core.io import sha256_file
+from ...contracts.wire import SIM_CASE
+from ...core.io import atomic_write_text, sha256_file
 from ..analyze.segment import RankSource, discover_rank_sources, resolve_ranks
+from ..sources.capture_bundle import kernel_csv_candidates
 from ..sources.events import ProfilerError, ProfilerUsageError, remote_guide_hint
 from ..sources.profiler_configs import (
     DEFAULT_SIM_BRIDGE_POLICY as DEFAULT_SIM_BRIDGE_POLICY,
@@ -48,7 +53,6 @@ from .sim_bridge_catalog import (
     BRIDGE_SCHEMA,
     _case_request_gaps,
     _decode_metadata_json,
-    _diagnostic_filled_values,
     _empty_bundle,
     _extract_facts,
     _mapping,
@@ -167,10 +171,13 @@ from .sim_bridge_observed import (
     NATIVE_OBSERVATION_SCHEMA,
     _build_case,
     _bundle_from_mapping,
+    _declared_profile_step,
     _extract_observed,
     _find_case_record,
     _is_c7_report,
     _production_gaps,
+    _profile_step_gaps,
+    _require_measured_lineage,
     _source_observed_profile,
 )
 from .sim_bridge_observed import (
@@ -737,10 +744,35 @@ def _attach_rank_selection(case: dict[str, Any], bundle: Mapping[str, Any]) -> N
         provenance["db_observed_error"] = error
 
 
+_NUMBERED_KERNEL = re.compile(r"kernel_details_rank(\d+)\.csv(?:\.gz)?", re.IGNORECASE)
+_CAPTURE_DECLARATIONS = ("capture_meta.json", "capture_manifest.json")
+
+
+def _numbered_rank(path: Path) -> int | None:
+    match = _NUMBERED_KERNEL.fullmatch(path.name)
+    return int(match[1]) if match else None
+
+
 def select_case_rank(root: str | Path, rank: str | int = "auto") -> tuple[RankSource, dict[str, Any]]:
-    """Select one Case measurement rank without changing native-export strictness."""
+    """Select one Case measurement rank from either archive or canonical sources."""
     path = Path(root).expanduser()
-    if path.is_file() and path.name.lower().startswith("trace_view") and path.suffix.lower() == ".json":
+    if path.is_dir():
+        candidates = kernel_csv_candidates(path)
+        flat = [item for item in candidates if _numbered_rank(item) is not None]
+    else:
+        flat = [path] if _numbered_rank(path) is not None else []
+    if (path.is_dir() and str(rank) == "auto" and candidates
+            and candidates[0].name in {"kernel_details.csv", "kernel_details.csv.gz"}):
+        sources = discover_rank_sources(candidates[0], source="csv")
+    elif flat:
+        sources = []
+        for item in flat:
+            source, = discover_rank_sources(item, source="csv")
+            index = _numbered_rank(item)
+            sources.append(replace(source, rank_id=f"rank{index}", rank_index=index))
+        if len({source.rank_index for source in sources}) != len(sources):
+            raise ProfilerUsageError(f"duplicate numbered kernel CSVs under {path}; select a file explicitly")
+    elif path.is_file() and path.name.lower().startswith("trace_view") and path.suffix.lower() == ".json":
         sources = discover_rank_sources(path, source="trace")
     else:
         try:
@@ -766,13 +798,13 @@ def select_case_rank(root: str | Path, rank: str | int = "auto") -> tuple[RankSo
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="mindie-profiler export-sim-case", description="Export a measured capture/report as a mindie-sim Case with observed profile metadata.", allow_abbrev=False)
+    parser = argparse.ArgumentParser(prog="mindie profiler export-sim-case", description="Export a measured capture/report as a mindie sim Case with observed profile metadata.", allow_abbrev=False)
     parser.add_argument("input_path", nargs="?", default=None, help="capture directory, report JSON, or metadata JSON")
     parser.add_argument("--capture-dir", "--input", "--root", "--remote-root", dest="input_option", default=None, help="capture directory or JSON input")
     parser.add_argument("--chip", "--hardware", dest="chip", default=None, help="explicit Ascend SKU override (e.g. Ascend910B4, Ascend910_9392)")
     for flag in ("tp", "dp", "ep", "pp"):
         parser.add_argument(f"--{flag}", type=int, default=None, help=f"explicit {flag.upper()} parallelism degree override")
-    for flags, dest, label in ((("--batch-size", "--concurrency"), "batch_size", "batch size / concurrency"), (("--seq-len", "--prompt-tokens"), "seq_len", "input sequence / prompt token length"), (("--decode-steps", "--output-tokens"), "decode_steps", "decode step / output token count")):
+    for flags, dest, label in ((("--batch", "--batch-size", "--concurrency"), "batch_size", "batch size / concurrency"), (("--prompt-len", "--seq-len", "--prompt-tokens"), "seq_len", "input sequence / prompt token length"), (("--output-len", "--decode-steps", "--output-tokens"), "decode_steps", "decode step / output token count")):
         parser.add_argument(*flags, dest=dest, type=int, default=None, help=f"explicit {label} override")
     for flag in ("model", "phase", "quant", "graph-mode", "hccl-expansion-mode"):
         parser.add_argument(f"--{flag}", default=None, help=f"explicit {flag.replace('-', ' ')} override")
@@ -791,12 +823,14 @@ def _parser() -> argparse.ArgumentParser:
                         default=None, help="runtime.async_scheduling")
     parser.add_argument("--kv-cache-dtype", default=None, help="KV cache storage dtype override (e.g. bf16, int8, fp8_e4m3)")
     parser.add_argument("--draft-max-model-len", type=int, default=None, help="runtime.metadata.draft_max_model_len")
-    parser.add_argument("--cp", type=int, default=None, help="context-parallel degree override")
+    parser.add_argument("--cp", "--dcp", type=int, default=None, help="decode context-parallel degree override")
+    parser.add_argument("--sp", action=argparse.BooleanOptionalAction, default=None,
+                        help="sequence parallelism override")
     parser.add_argument("--pcp", type=int, default=None, help="prefill-context-parallel degree override")
     parser.add_argument("--model-config", dest="model_config", default=None, help="explicit model config.json path (HuggingFace config)")
     parser.add_argument("--diagnostic", action="store_true",
-                        help="legacy descriptive export; fills defaults only when explicitly requested")
-    parser.add_argument("--output", "-o", default=None, help="write exported mindie-sim Case JSON to path (prints summary receipt)")
+                        help="mark a complete export as diagnostic")
+    parser.add_argument("--output", "-o", default=None, help="write exported mindie sim Case JSON to path (prints summary receipt)")
     return parser
 
 def _iter_files(root: Path, max_depth: int = 4, max_files: int = 4096) -> list[Path]:
@@ -806,8 +840,8 @@ def _iter_files(root: Path, max_depth: int = 4, max_files: int = 4096) -> list[P
         dirs[:] = sorted(d for d in dirs if d not in _SKIP_DIRS and depth < max_depth)
         for name in sorted(names):
             found.append(Path(current) / name)
-            if len(found) >= max_files:
-                return found
+            if len(found) > max_files:
+                raise ProfilerUsageError(f"capture metadata discovery exceeded {max_files} files under {root}")
     return sorted(found, key=lambda item: (len(item.relative_to(root).parts), str(item)))
 
 def _report_matches_source(report: Mapping[str, Any], rank_id: str, path: str) -> bool:
@@ -835,7 +869,7 @@ def _observe_selected_source(
 ) -> None:
     bundle["rank_selection"] = selection
     bundle["selected_rank"] = selected.rank_id
-    if selected.kind not in {"csv", "db", "trace"} or (diagnostic and bundle["report"] is not None):
+    if selected.kind not in {"csv", "db", "trace"}:
         return
     try:
         bundle["source_observed"] = _source_observed_profile(selected)
@@ -859,9 +893,91 @@ def _select_summary(path: Path, rank: str | int) -> tuple[RankSource, dict[str, 
     return selected, {**selection, "selection_basis": "explicit_summary_csv"}
 
 
+_REQUEST_LOG = re.compile(r"(?:bench(?:mark)?|profiled|request)(?:[_-](?:results?|requests?|log))?s?\.jsonl$")
+_LAUNCH_LOG = re.compile(r"(?i)(?:^|\s)(?:(?:[^\s]+/)?vllm\s+serve|"
+                         r"python\S*\s+-m\s+(?:vllm\.entrypoints\.openai\.api_server|sglang\.launch_server)|"
+                         r"(?:[^\s]+/)?mindie(?:-service|service_daemon|serv_daemon|\s+serve))(?=\s|$)")
+
+
 def _bundle_from_dir(root: Path, *, rank: str | int = "auto", diagnostic: bool = False,
-                     observation_csv: Path | None = None) -> dict[str, Any]:
-    bundle = {**_empty_bundle(root), "source_path": str(root)}
+                     observation_csv: Path | None = None,
+                     selected_file: Path | None = None, rank_root: Path | None = None,
+                     manifest_path: Path | None = None) -> dict[str, Any]:
+    bundle = {**_empty_bundle(root), "source_path": str(selected_file or rank_root or root)}
+    if manifest_path is None and selected_file is None:
+        csvs = kernel_csv_candidates(rank_root or root)
+        if len(csvs) == 1:
+            manifest_path = _subcapture_manifest(csvs[0])
+    files = _iter_files(root)
+    reports = []
+    deferred = []
+    metadata_bytes = 0
+    for path in files:
+        name = path.name.lower()
+        if name in _CSV_NAMES or name == "profiler_metadata.json" or _JSON_NAMES.get(name) == "report":
+            deferred.append(path)
+            continue
+        key = "capture_archive" if path == manifest_path else _JSON_NAMES.get(name)
+        if key == "capture_archive" and path != manifest_path and (manifest_path is not None or path.parent != root):
+            continue
+        request_log = _REQUEST_LOG.fullmatch(name)
+        launch_log = name in {"server.log", "launch.log", "launch.sh", "serve.sh"}
+        if not key and not request_log and not launch_log and name not in {"meta.env", "cmd.sh"}:
+            continue
+        if key in bundle["json"] and key != "capture_archive":
+            continue
+        raw = _read_metadata(path, root=root, limit=_METADATA_BYTES - metadata_bytes, kind="capture")
+        metadata_bytes += len(raw)
+        if key:
+            payload = _decode_metadata_json(raw, path)
+            if key == "capture_archive":
+                if isinstance(payload, list):
+                    payload = {"kernel_csvs": payload}
+                prior = _mapping(bundle["json"].get(key))
+                current = _mapping(payload)
+                if name == "capture_meta.json":
+                    current, prior = prior, current
+                bundle["json"][key] = {
+                    **current, **prior,
+                    "result": {**_mapping(current.get("result")), **_mapping(prior.get("result"))},
+                }
+            else:
+                bundle["json"][key] = payload
+        elif request_log:
+            rows = [_decode_metadata_json(line, path) for line in raw.splitlines() if line.strip()]
+            if any(not isinstance(row, Mapping) for row in rows):
+                raise ProfilerUsageError(f"{path.name}: expected request records")
+            bundle.setdefault("request_log", []).extend(rows)
+        elif launch_log:
+            if not bundle["cmd"]:
+                for line in raw.decode("utf-8").splitlines():
+                    if match := _LAUNCH_LOG.search(line):
+                        bundle["cmd"] = line[match.start():].strip()
+                        break
+        elif name == "meta.env":
+            bundle["env"].update(_parse_env(raw.decode("utf-8")))
+        elif not bundle["cmd"]:
+            bundle["cmd"] = raw.decode("utf-8")
+
+    run_meta = _mapping(bundle["json"].get("run_meta"))
+    archive = _mapping(bundle["json"].get("capture_archive"))
+    selected_file, archive = _select_archived_measurement(root, selected_file, archive)
+    if archive:
+        bundle["json"]["capture_archive"] = archive
+    saved = {**run_meta, **archive, **_mapping(archive.get("result"))}
+    bundle["env"] = {**{key: str(value) for key, value in _mapping(saved.get("env")).items()
+                       if value is not None}, **bundle["env"]}
+    argv = saved.get("serve_argv") or saved.get("argv") or saved.get("launch_argv")
+    if argv and not bundle["cmd"]:
+        if not isinstance(argv, list) or not all(isinstance(arg, str) for arg in argv):
+            raise ProfilerUsageError("capture launch argv must be an array of strings")
+        bundle["cmd"] = shlex.join(argv)
+
+    if not bundle["cmd"]:
+        command = _first_string(saved.get("launch_command"), saved.get("command"))
+        if command:
+            bundle["cmd"] = command
+
     selected = None
     selection = None
     if observation_csv is not None:
@@ -870,92 +986,158 @@ def _bundle_from_dir(root: Path, *, rank: str | int = "auto", diagnostic: bool =
             raise ProfilerUsageError(f"summary CSV must be within the capture: {summary}")
         selected, selection = _select_summary(summary, rank)
         bundle["summary_csv"] = summary
-    elif root.is_dir():
-        try:
-            selected, selection = select_case_rank(root, rank)
-        except ProfilerUsageError as exc:
-            if str(rank) != "auto" or not str(exc).startswith("no "):
-                raise
-            selected, selection = None, None
-    if selected is not None:
-        measurement_root = Path(selected.rank_dir).resolve()
-        source_path = selected.path
+    elif selected_file is not None and selected_file.name in _SUMMARY_CSV_NAMES:
+        selected, selection = _select_summary(selected_file, rank)
+        bundle["summary_csv"] = selected_file
     else:
-        measurement_root = root.resolve()
-        source_path = None
-    files = _iter_files(root)
-    metadata_bytes = 0
-    metadata_limit = _METADATA_BYTES
-    for path in files:
+        try:
+            selected, selection = select_case_rank(selected_file or rank_root or root, rank)
+        except ProfilerUsageError as exc:
+            if selected_file is not None or str(rank) != "auto" or not str(exc).startswith("no "):
+                raise
+
+    measurement_root = Path(selected.rank_dir).resolve() if selected else root
+    for path in deferred:
         name = path.name.lower()
-        resolved = path.resolve()
-        measurement_file = (
-            name in _CSV_NAMES
-            or (name.startswith(("ascend_pytorch_profiler", "msprof")) and name.endswith(".db"))
-            or (name.startswith("trace_view") and name.endswith(".json"))
-        )
-        if measurement_file and measurement_root not in resolved.parents and resolved != measurement_root:
+        if path.parent != root and not path.resolve().is_relative_to(measurement_root):
             continue
-        if name in _JSON_NAMES:
-            key = _JSON_NAMES[name]
-            if key == "report" and bundle["report"] is not None:
-                continue
-            if key != "report" and key in bundle["json"]:
-                continue
-            file_size = path.stat().st_size
-            if metadata_bytes + file_size > metadata_limit:
-                if key == "report" and selected is not None:
-                    continue
-                raise ProfilerUsageError(f"sim capture metadata exceeds 16 MiB: {path}")
-            raw = _read_metadata(path, root=root, limit=metadata_limit - metadata_bytes, kind="JSON")
-            metadata_bytes += len(raw)
-            payload = _decode_metadata_json(raw, path)
-            if key != "report" and key not in bundle["json"]:
-                bundle["json"][key] = payload
-            if _is_c7_report(payload) and bundle["report"] is None and (
-                selected is None or (source_path is not None
-                                     and _report_matches_source(payload, selected.rank_id, source_path))
-            ):
-                bundle["report"] = payload
-            if key == "run_meta" and isinstance(payload, Mapping) and isinstance(payload.get("env"), Mapping):
-                bundle["env"].update({str(k): str(v) for k, v in payload["env"].items()})
-        elif name == "profiler_metadata.json" and "profiler_metadata" not in bundle["json"]:
-            if resolved.parent != root and measurement_root not in resolved.parents:
-                continue
-            file_size = path.stat().st_size
-            if metadata_bytes + file_size > metadata_limit:
-                raise ProfilerUsageError(f"sim capture metadata exceeds 16 MiB: {path}")
-            raw = _read_metadata(path, root=root, limit=metadata_limit - metadata_bytes, kind="JSON")
-            metadata_bytes += len(raw)
-            payload = _decode_metadata_json(raw, path)
+        if name in _CSV_NAMES:
+            bundle["csv"].setdefault(name, path)
+            continue
+        if name == "profiler_metadata.json" and "profiler_metadata" in bundle["json"]:
+            continue
+        if _JSON_NAMES.get(name) == "report" and selected and path.stat().st_size > _METADATA_BYTES - metadata_bytes:
+            continue
+        raw = _read_metadata(path, root=root, limit=_METADATA_BYTES - metadata_bytes, kind="JSON")
+        metadata_bytes += len(raw)
+        payload = _decode_metadata_json(raw, path)
+        if name == "profiler_metadata.json":
             bundle["json"]["profiler_metadata"] = payload
-            if isinstance(payload, Mapping) and isinstance(payload.get("ENV_VARIABLES"), Mapping):
-                for ek, ev in payload["ENV_VARIABLES"].items():
-                    if isinstance(ev, str) and ev.strip():
-                        bundle["env"].setdefault(str(ek), ev.strip())
-        elif name in {"meta.env", "cmd.sh"}:
-            file_size = path.stat().st_size
-            if metadata_bytes + file_size > metadata_limit:
-                raise ProfilerUsageError(f"sim capture metadata exceeds 16 MiB: {path}")
-            raw = _read_metadata(path, root=root, limit=metadata_limit - metadata_bytes, kind="text")
-            metadata_bytes += len(raw)
-            text = raw.decode("utf-8", errors="replace")
-            if name == "meta.env":
-                bundle["env"].update(_parse_env(text))
-            elif not bundle["cmd"]:
-                bundle["cmd"] = text
-        elif name in _CSV_NAMES and name not in bundle["csv"]:
-            bundle["csv"][name] = path
-    if observation_csv is not None:
+            for key, value in _mapping(_mapping(payload).get("ENV_VARIABLES")).items():
+                if isinstance(value, str) and value.strip():
+                    bundle["env"].setdefault(key, value.strip())
+        elif _is_c7_report(payload):
+            reports.append(payload)
+    bundle["report"] = next((report for report in reports if selected is None or (
+        selected.path is not None and _report_matches_source(report, selected.rank_id, selected.path)
+    )), None)
+    if bundle["report"] is not None:
+        _require_measured_lineage(bundle["report"])
+
+    if bundle.get("summary_csv") is not None:
         bundle["rank_selection"] = selection
         bundle["selected_rank"] = selected.rank_id
     elif selected is not None:
         _observe_selected_source(bundle, selected, selection, diagnostic=diagnostic)
-    has_wave = bool({"run_meta", "benchmark_summary", "client_cell"} & bundle["json"].keys() or bundle["env"] or bundle["cmd"] or {"op_statistic.csv", "step_trace_time.csv", "api_statistic.csv"} & bundle["csv"].keys())
-    has_prof = selected is not None or bool({"capture", "provenance"} & bundle["json"].keys() or "kernel_details.csv" in bundle["csv"] or any(("ascend_pytorch_profiler" in p.name and p.suffix == ".db") or any(part.startswith("rank_") for part in p.parts) for p in files))
-    bundle["source_kind"] = ("capture_directory" if (has_wave and has_prof) else "wave5_capture" if has_wave else "profiler_capture" if has_prof else "directory")
+        _verify_archive_rank(selected, archive, _mapping(bundle.get("source_observed")), root=root)
+    from ..analyze.analyze import _capture_provenance
+
+    bundle["capture_provenance"] = _capture_provenance(root, (selected,) if selected is not None else ())
+    bundle["source_kind"] = "capture_directory" if selected or archive else "directory"
     bundle["case_record"] = _find_case_record(bundle)
     return bundle
+
+
+def _select_archived_measurement(
+    root: Path, selected_file: Path | None, archive: dict[str, Any],
+) -> tuple[Path | None, dict[str, Any]]:
+    """Bind a multi-arm manifest to one explicit measurement before rank resolution."""
+    arms = {row["kernel_csv"]: row for raw in archive.get("subcaptures", ())
+            if (row := _mapping(raw)).get("kernel_csv") and row.get("status") == "ok"}
+    if not arms:
+        return selected_file, archive
+    if selected_file is None:
+        if len(arms) != 1:
+            raise ProfilerUsageError(
+                "capture has multiple measurement arms; pass one of the kernel CSVs explicitly: "
+                + ", ".join(sorted(arms))
+            )
+        selected_file = root / next(iter(arms))
+    if selected_file.name not in arms:
+        raise ProfilerUsageError(f"{selected_file.name}: file not declared in capture measurement arms")
+    resolved = selected_file.resolve()
+    if not resolved.is_relative_to(root):
+        raise ProfilerUsageError(f"{selected_file.name}: kernel CSV is outside the capture directory")
+    return resolved, {**archive, **arms[selected_file.name]}
+
+
+def _verify_archive_rank(
+    source: RankSource, archive: Mapping[str, Any], observed: Mapping[str, Any], *, root: Path,
+) -> None:
+    if not archive or source.csv_path is None:
+        return
+    path = Path(source.csv_path)
+    resolved_root, resolved_path = root.resolve(), path.resolve()
+    rel = resolved_path.relative_to(resolved_root).as_posix() if resolved_path.is_relative_to(resolved_root) else path.name
+    saved = {**archive, **_mapping(archive.get("result"))}
+    rows_by_field_and_path: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    for field in ("kernel_csvs", "exported_rank_coordinates"):
+        rows = saved.get(field, ())
+        field_entries: list[dict[str, Any]] = []
+        match rows:
+            case Mapping():
+                field_entries.extend({**_mapping(value), "file": key} for key, value in rows.items())
+            case str() | bytes():
+                continue
+            case Sequence():
+                field_entries.extend({"file": row} if isinstance(row, str) else dict(row)
+                                     for row in rows if isinstance(row, (str, Mapping)))
+        by_path = rows_by_field_and_path.setdefault(field, {})
+        for row in field_entries:
+            norm = PurePosixPath(str(row.get("file") or row.get("relative_path") or "")).as_posix()
+            normalized = {**row, "file": norm}
+            matches = by_path.setdefault(norm, [])
+            if normalized not in matches:
+                matches.append(normalized)
+    matched: list[dict[str, Any]] = []
+    for by_path in rows_by_field_and_path.values():
+        matched.extend(by_path.get(rel, ()))
+    if not matched:
+        for by_path in rows_by_field_and_path.values():
+            flat = by_path.get(path.name, ())
+            if len(flat) > 1:
+                raise ProfilerUsageError(f"{path.name}: ambiguous rank entry in capture metadata")
+            matched.extend(flat)
+
+    expected_ids: set[str] | None = None
+    digest = None
+    for row in matched:
+        ids = row.get("physical_device_ids")
+        if ids is not None:
+            declared_ids = set(map(str, ids))
+            if expected_ids is not None and expected_ids != declared_ids:
+                raise ProfilerUsageError(f"{path.name}: conflicting physical_device_ids in capture metadata")
+            expected_ids = declared_ids
+        for key in ("sha256", "source_sha256"):
+            value = row.get(key)
+            if value is not None:
+                if digest is not None and value != digest:
+                    raise ProfilerUsageError(f"{path.name}: conflicting sha256 in capture metadata")
+                digest = value
+    if expected_ids:
+        actual_ids = set(observed.get("device_ids", ()))
+        if difference := actual_ids - expected_ids:
+            raise ProfilerUsageError(f"{path.name}: CSV device IDs {sorted(difference)} disagree with capture metadata")
+    if digest is not None and sha256_file(path) != digest:
+        raise ProfilerUsageError(f"{path.name}: kernel CSV digest disagrees with capture metadata")
+
+
+def _subcapture_manifest(path: Path) -> Path | None:
+    match = re.fullmatch(r"kernel_details_(.+)\.csv(?:\.gz)?", path.name)
+    if match is None:
+        return None
+    candidate = path.with_name(f"sub_{match[1]}_manifest.json")
+    return candidate if candidate.is_file() else None
+
+
+def _capture_root(path: Path) -> Path:
+    """Find nearby capture declarations for a rank directory or direct source."""
+    directory = path if path.is_dir() else path.parent
+    candidates = (directory, *directory.parents[:4])
+    return next((parent for parent in candidates
+                 if any((parent / name).is_file() for name in _CAPTURE_DECLARATIONS)
+                 or any((parent / name).is_file() for name in ("run_meta.json", "capture.json"))), directory)
+
 
 def _load_input(source: str | Path | Mapping[str, Any], *, rank: str | int = "auto",
                 diagnostic: bool = False, observation_csv: Path | None = None) -> dict[str, Any]:
@@ -970,28 +1152,22 @@ def _load_input(source: str | Path | Mapping[str, Any], *, rank: str | int = "au
     except OSError as exc:
         raise ProfilerUsageError(f"cannot resolve input: {exc}") from exc
     if path.is_dir():
-        return _bundle_from_dir(path, rank=rank, diagnostic=diagnostic, observation_csv=observation_csv)
+        root = _capture_root(path)
+        return _bundle_from_dir(root, rank=rank, diagnostic=diagnostic,
+                                observation_csv=observation_csv, rank_root=path)
     if observation_csv is not None:
         raise ProfilerUsageError("observation_csv requires a capture directory")
     if not path.is_file():
         raise ProfilerUsageError(f"input does not exist: {path}")
     suffix = path.suffix.lower()
     is_trace = suffix == ".json" and path.name.lower().startswith("trace_view")
+    if path.name in _CAPTURE_DECLARATIONS:
+        return _bundle_from_dir(path.parent, rank=rank, diagnostic=diagnostic)
     if suffix == ".json" and not is_trace:
         return _bundle_from_mapping(_read_json(path), path)
-    if is_trace or suffix in {".db", ".csv", ".gz"}:
-        bundle = {**_empty_bundle(path.parent), "source_path": str(path),
-                  "source_kind": "profiler_capture"}
-        is_csv = suffix in {".csv", ".gz"}
-        if is_csv:
-            bundle["csv"][path.name] = path
-        if path.name in _SUMMARY_CSV_NAMES:
-            selected, selection = _select_summary(path, rank)
-            bundle.update(summary_csv=path, selected_rank=selected.rank_id, rank_selection=selection)
-        if not is_csv or path.name.startswith(("kernel_details.", "op_summary_", "task_time")):
-            selected, selection = select_case_rank(path, rank)
-            _observe_selected_source(bundle, selected, selection, diagnostic=diagnostic)
-        return bundle
+    if is_trace or suffix in {".db", ".sqlite", ".csv", ".gz"}:
+        return _bundle_from_dir(_capture_root(path), rank=rank, diagnostic=diagnostic,
+                                selected_file=path, manifest_path=_subcapture_manifest(path))
     if suffix in {".env", ".sh", ".txt"}:
         text, bundle = _read_text(path), {**_empty_bundle(path.parent), "source_kind": "metadata_file"}
         if suffix == ".env":
@@ -1001,15 +1177,52 @@ def _load_input(source: str | Path | Mapping[str, Any], *, rank: str | int = "au
         return bundle
     raise ProfilerUsageError(f"unsupported input file type: {path.suffix or path.name}")
 
-def export_sim_case(input_path: str | Path | Mapping[str, Any], *, chip: str | None = None, model: str | None = None, tp: int | None = None, dp: int | None = None, ep: int | None = None, pp: int | None = None, cp: int | None = None, pcp: int | None = None, batch_size: int | None = None, seq_len: int | None = None, prefix_len: int | None = None, decode_steps: int | None = None, phase: str | None = None, quant: str | None = None, graph_mode: str | None = None, hccl_expansion_mode: str | None = None, rank: str | int = "auto", observation_csv: str | Path | None = None, runtime_overrides: Mapping[str, Any] | None = None, model_config: str | Path | Mapping[str, Any] | None = None, output: str | Path | None = None, diagnostic: bool = False) -> dict[str, Any]:
-    """Export a production simulation Case only from complete request facts.
+_OVERRIDE_FLAGS = {
+    "machine.hardware": "--hardware",
+    "model.missing": "--model",
+    "model.generic_geometry": "--model-config",
+    "workload.batch_size": "--batch",
+    "workload.seq_len": "--prompt-len",
+    "workload.decode_steps": "--output-len",
+    "workload.decode_steps.aggregate_only": "--output-len",
+    "workload.prefix_len": "--prefix-len",
+    "workload.phase": "--phase",
+    "runtime.graph_capture_mode": "--graph-mode",
+    "runtime.sequence_parallel": "--sp",
+    **{f"runtime.parallel.{axis}": f"--{axis}" for axis in ("tp", "dp", "ep", "pp", "cp", "pcp")},
+    **{f"runtime.{key}": f"--{key.replace('_', '-')}" for key in _RUNTIME_FACT_KEYS},
+    "runtime.kv_cache_dtype": "--kv-cache-dtype",
+}
 
-    ``diagnostic=True`` is the explicit legacy/descriptive mode: it preserves
-    the old defaulted Case, lists every filled default and sets
-    ``production_prediction=false``.  The ordinary path raises a concrete gap
-    instead of emitting a schema-valid guess.
-    """
-    overrides = {"chip": chip, "model": model, "tp": tp, "dp": dp, "ep": ep, "pp": pp, "cp": cp, "pcp": pcp, "batch_size": batch_size, "seq_len": seq_len, "prefix_len": prefix_len, "decode_steps": decode_steps, "phase": phase, "quant": quant, "graph_mode": graph_mode, "hccl_expansion_mode": hccl_expansion_mode}
+
+class _IncompleteExport(ProfilerUsageError):
+    def __init__(self, missing_fields: list[str]) -> None:
+        self.export_status = "incomplete"
+        self.missing_fields = self.gaps = missing_fields
+        self.override_flags = {}
+        for field in missing_fields:
+            request_field = re.sub(r"workload\.requests\[\d+\]\.", "", field)
+            flag = _OVERRIDE_FLAGS.get(field) or {
+                "prompt_tokens": "--prompt-len",
+                "output_tokens": "--output-len",
+                "prefix_tokens": "--prefix-len",
+            }.get(request_field)
+            if flag:
+                self.override_flags[field] = flag
+        super().__init__("sim_case_incomplete:" + ";".join(missing_fields))
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "export_status": self.export_status,
+            "missing_fields": self.missing_fields,
+            "override_flags": self.override_flags,
+            "message": str(self),
+        }
+
+
+def export_sim_case(input_path: str | Path | Mapping[str, Any], *, chip: str | None = None, model: str | None = None, tp: int | None = None, dp: int | None = None, ep: int | None = None, pp: int | None = None, cp: int | None = None, pcp: int | None = None, sp: bool | None = None, batch_size: int | None = None, seq_len: int | None = None, prefix_len: int | None = None, decode_steps: int | None = None, phase: str | None = None, quant: str | None = None, graph_mode: str | None = None, hccl_expansion_mode: str | None = None, rank: str | int = "auto", observation_csv: str | Path | None = None, runtime_overrides: Mapping[str, Any] | None = None, model_config: str | Path | Mapping[str, Any] | None = None, output: str | Path | None = None, diagnostic: bool = False) -> dict[str, Any]:
+    """Export a simulation Case from declared or measured capture facts."""
+    overrides = {"chip": chip, "model": model, "tp": tp, "dp": dp, "ep": ep, "pp": pp, "cp": cp, "pcp": pcp, "sp": sp, "batch_size": batch_size, "seq_len": seq_len, "prefix_len": prefix_len, "decode_steps": decode_steps, "phase": phase, "quant": quant, "graph_mode": graph_mode, "hccl_expansion_mode": hccl_expansion_mode}
     from .sim_bridge_observed import _RUNTIME_OVERRIDE_KEYS
 
     runtime_values = {
@@ -1025,6 +1238,7 @@ def export_sim_case(input_path: str | Path | Mapping[str, Any], *, chip: str | N
         if isinstance(cfg_obj, Mapping):
             bundle.setdefault("json", {})["model_config"] = dict(cfg_obj)
             overrides["explicit_model_config"] = True
+            applied.append("model_config")
     explicit = bundle.get("explicit_case")
     precomposed = isinstance(explicit, Mapping) and not applied and model_config is None
     if precomposed:
@@ -1032,34 +1246,72 @@ def export_sim_case(input_path: str | Path | Mapping[str, Any], *, chip: str | N
     else:
         candidate = bundle.get("explicit_case_candidate")
         candidate_gaps = _case_request_gaps(candidate) if isinstance(candidate, Mapping) else []
-        if candidate_gaps and not diagnostic:
-            error = ProfilerUsageError("sim_case_incomplete:" + ";".join(candidate_gaps))
-            error.gaps = candidate_gaps
-            raise error
-        facts = _extract_facts(bundle, overrides, diagnostic=diagnostic)
-        facts["runtime_facts"].update(runtime_values)
+        if candidate_gaps:
+            raise _IncompleteExport(candidate_gaps)
+        facts = _extract_facts(bundle, overrides, diagnostic=diagnostic, runtime_overrides=runtime_values)
         gaps = _production_gaps(facts)
-        if gaps and not diagnostic:
-            error = ProfilerUsageError("sim_case_incomplete:" + ";".join(gaps))
-            error.gaps = gaps
-            raise error
+        # Scalar workloads and existing Cases can declare multi-DP without captured routing.
+        if (
+            facts["profile_step"] is not None or facts["parallel"].get("dp") == 1
+            or (explicit is None and facts["workload"]["_requests"])
+        ):
+            if facts["profile_step"] is None or {"phase", "batch_size", "seq_len", "prefix_len", "decode_steps"} & set(applied):
+                facts["profile_step"] = _declared_profile_step(facts)
+            step_gaps = _profile_step_gaps(facts)
+            if not gaps or step_gaps != ["runtime.metadata.profile_step"]:
+                gaps.extend(step_gaps)
+        if gaps:
+            raise _IncompleteExport(list(dict.fromkeys(gaps)))
         observed = _extract_observed(bundle, facts, diagnostic=diagnostic)
-        case = _build_case(facts, observed, applied, diagnostic=diagnostic)
+        case = _build_case(facts, observed, applied)
+        case["runtime"]["metadata"]["production_prediction"] = not diagnostic
         if diagnostic:
-            metadata = case["runtime"].setdefault("metadata", {})
-            metadata.update(
-                production_prediction=False, diagnostic_mode=True, diagnostic_gaps=list(gaps),
-                diagnostic_filled_values=_diagnostic_filled_values(facts, case, gaps),
-            )
-            aggregate = _mapping(_mapping(facts.get("workload")).get("_aggregate"))
-            if aggregate.get("out_tokens") is not None or aggregate.get("n_ok") is not None:
-                metadata["diagnostic_aggregate"] = dict(aggregate)
+            case["runtime"]["metadata"]["diagnostic_mode"] = True
+    if precomposed and diagnostic:
+        case["runtime"].setdefault("metadata", {}).update(
+            production_prediction=False, diagnostic_mode=True,
+        )
     _validate_case(case, precomposed=precomposed, diagnostic=diagnostic)
     _attach_rank_selection(case, bundle)
     if output is not None:
-        from ..analyze.report import write_report
-        write_report(case, output)
+        from ..sources.assets import guard_packaged_resource_write
+
+        atomic_write_text(guard_packaged_resource_write(output), _case_json(case))
     return case
+
+
+def _case_json(case: Mapping[str, Any]) -> str:
+    case = {key: case[key] for key in ("machine", "model", "runtime", "slo", "workload")}
+    metadata = _mapping(case["runtime"].get("metadata"))
+    if observed := _mapping(metadata.get("observed_profile")):
+        metadata["observed_profile"] = {
+            key: value for key, value in observed.items()
+            if key not in {"advisor_findings", "anomaly_summary", "pmu_summary", "summary_steps"}
+        }
+        case = {**case, "runtime": {**case["runtime"], "metadata": metadata}}
+    payload = json.dumps(case, ensure_ascii=False, separators=(",", ":"), sort_keys=True) + "\n"
+    if len(payload.encode("utf-8")) >= SIM_CASE.max_bytes:
+        observed = _mapping(metadata.get("observed_profile"))
+        dvfs = _mapping(observed.get("dvfs"))
+        if "samples" in dvfs:
+            dvfs.pop("samples")
+            observed["dvfs"] = dvfs
+            metadata["observed_profile"] = observed
+            case["runtime"] = {**case["runtime"], "metadata": metadata}
+            payload = json.dumps(case, ensure_ascii=False, separators=(",", ":"), sort_keys=True) + "\n"
+    if len(payload.encode("utf-8")) >= SIM_CASE.max_bytes:
+        # These diagnostic copies are available in the capture and do not
+        # supply execution geometry or the measured timing totals.
+        metadata.pop("capture_model_config", None)
+        if observed := _mapping(metadata.get("observed_profile")):
+            observed.pop("top_operators", None)
+            metadata["observed_profile"] = observed
+        case["runtime"] = {**case["runtime"], "metadata": metadata}
+        payload = json.dumps(case, ensure_ascii=False, separators=(",", ":"), sort_keys=True) + "\n"
+    if len(payload.encode("utf-8")) >= SIM_CASE.max_bytes:
+        raise ProfilerUsageError(f"Sim Case must be smaller than {SIM_CASE.max_bytes} bytes")
+    return payload
+
 
 def main(argv: Sequence[str] | None = None) -> int:
     raw = list(sys.argv[1:] if argv is None else argv)
@@ -1078,7 +1330,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         "draft_max_model_len": args.draft_max_model_len,
     }
     try:
-        case = export_sim_case(source, chip=args.chip, model=args.model, tp=args.tp, dp=args.dp, ep=args.ep, pp=args.pp, cp=args.cp, pcp=args.pcp, batch_size=args.batch_size, seq_len=args.seq_len, prefix_len=args.prefix_len, decode_steps=args.decode_steps, phase=args.phase, quant=args.quant, graph_mode=args.graph_mode, hccl_expansion_mode=args.hccl_expansion_mode, rank=args.rank, observation_csv=args.observation_csv, runtime_overrides=runtime_overrides, model_config=args.model_config, output=args.output, diagnostic=args.diagnostic)
+        case = export_sim_case(source, chip=args.chip, model=args.model, tp=args.tp, dp=args.dp, ep=args.ep, pp=args.pp, cp=args.cp, pcp=args.pcp, sp=args.sp, batch_size=args.batch_size, seq_len=args.seq_len, prefix_len=args.prefix_len, decode_steps=args.decode_steps, phase=args.phase, quant=args.quant, graph_mode=args.graph_mode, hccl_expansion_mode=args.hccl_expansion_mode, rank=args.rank, observation_csv=args.observation_csv, runtime_overrides=runtime_overrides, model_config=args.model_config, output=args.output, diagnostic=args.diagnostic)
+        if not args.output:
+            sys.stdout.write(_case_json(case))
+            return 0
+    except _IncompleteExport as exc:
+        print(json.dumps(exc.as_dict(), sort_keys=True), file=sys.stderr)
+        return 2
     except TimeoutError:
         raise
     except (ProfilerError, OSError, ValueError) as exc:
@@ -1090,9 +1348,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                "source_kind": prov.get("source_kind"), "cell_tag": prov.get("cell_tag"),
                "hardware": prov.get("extracted_hardware"), "model": prov.get("extracted_model"),
                "production_prediction": metadata.get("production_prediction", True)}
-    if metadata.get("diagnostic_gaps"):
-        summary["diagnostic_gaps"] = metadata["diagnostic_gaps"]
-    print(json.dumps(summary if args.output else case, ensure_ascii=False, indent=None if args.output else 2, sort_keys=True))
+    print(json.dumps(summary, ensure_ascii=False, sort_keys=True))
     return 0
 
 if __name__ == "__main__":

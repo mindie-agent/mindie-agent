@@ -13,9 +13,10 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any
+
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, Slot
 
 QUANT_RULE_FOLLOW_PRESET = "FollowPreset"
 
@@ -52,6 +53,8 @@ class WeightLedgerRow:
     quant_rule: str = QUANT_RULE_FOLLOW_PRESET
     is_vision: bool = False
     peak_stage_repeats: int = 0
+    hbm_resident_bytes: int = 0
+    host_offload_bytes: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,6 +92,11 @@ class StageBudgetRow:
     headroom_bytes: float
     fits_hbm: bool
     per_request_cache_bytes: float = 0.0
+    comm_buffer_bytes: int = 0
+    allocator_fragmentation_bytes: int = 0
+    load_peak_hbm_bytes: int = 0
+    offload_ssd_bytes: int = 0
+    recurrent_snapshot_hbm_bytes: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,16 +165,16 @@ class ResidentGrantEntry:
     billed_once_bytes: int = 0
     reclaimable: bool = False
     release_event: str = ""
-    replica: int | None = None
-    stage: int | None = None
-    rank: int | None = None
-    die_id: int | None = None
+    replica: Slot[int] = EMPTY_SLOT
+    stage: Slot[int] = EMPTY_SLOT
+    rank: Slot[int] = EMPTY_SLOT
+    die_id: Slot[int] = EMPTY_SLOT
     physical_unit_ids: tuple[int, ...] = ()
-    acquire_ns: int | None = None
-    release_ns: int | None = None
+    acquire_ns: Slot[int] = EMPTY_SLOT
+    release_ns: Slot[int] = EMPTY_SLOT
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
+    def to_dict(self) -> JsonObject:
+        payload: JsonObject = {
             "grant_id": self.grant_id,
             "category": self.category,
             "physical_backing_id": self.physical_backing_id,
@@ -181,14 +189,16 @@ class ResidentGrantEntry:
             "billed_once_bytes": int(self.billed_once_bytes),
             "reclaimable": bool(self.reclaimable),
             "release_event": str(self.release_event),
-            **({"replica": int(self.replica)} if self.replica is not None else {}),
-            **({"stage": int(self.stage)} if self.stage is not None else {}),
-            **({"rank": int(self.rank)} if self.rank is not None else {}),
-            **({"die_id": int(self.die_id)} if self.die_id is not None else {}),
-            **({"physical_unit_ids": [int(u) for u in self.physical_unit_ids]} if self.physical_unit_ids else {}),
-            **({"acquire_ns": int(self.acquire_ns)} if self.acquire_ns is not None else {}),
-            **({"release_ns": int(self.release_ns)} if self.release_ns is not None else {}),
         }
+        for key, slot in (
+            ("replica", self.replica), ("stage", self.stage), ("rank", self.rank), ("die_id", self.die_id),
+            ("acquire_ns", self.acquire_ns), ("release_ns", self.release_ns),
+        ):
+            if slot.present:
+                payload[key] = int(slot.value)
+        if self.physical_unit_ids:
+            payload["physical_unit_ids"] = [int(unit) for unit in self.physical_unit_ids]
+        return payload
 
 
 
@@ -255,7 +265,7 @@ class DieResidentReceipt:
     def historical_free_hbm_headroom_bytes(self) -> int:
         return int(self.usable_hbm_bytes - self.simultaneous_peak_hbm_bytes)
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> JsonObject:
         return {
             "replica": int(self.replica),
             "stage": int(self.stage),
@@ -343,7 +353,7 @@ class ResidentMemoryReceipt:
                 return die
         raise KeyError((replica, stage, rank))
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> JsonObject:
         return {
             "scenario": self.scenario,
             "phase": self.phase,
@@ -380,7 +390,7 @@ class CacheLedgerProjection:
     cache_kind_by_component: dict[str, str]
     fixed_per_die_components: frozenset[str]
     normalized_block_size: int
-    hybrid_pool_receipt: Any = None
+    uses_hybrid_pool: bool = False
 
 
 
@@ -390,7 +400,10 @@ def compute_resident_memory_digest(
 ) -> str:
     """Compute a deterministic SHA-256 over per-die allocations, scratch, lifetimes, and placements."""
     del occurrence  # provenance metadata, not physical allocation content
-    ordered = sorted(dies, key=lambda d: (int(d.replica), int(d.stage), int(d.rank), int(d.die_id)))
+    placement_key: Callable[[DieResidentReceipt], tuple[int, int, int, int]] = (
+        lambda row: (int(row.replica), int(row.stage), int(row.rank), int(row.die_id))
+    )
+    ordered = sorted(dies, key=placement_key)
     payload = {
         "scenario": str(scenario), "phase": str(phase),
         "vision_accounting": str(vision_accounting),

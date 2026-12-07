@@ -258,6 +258,9 @@ def check_repo(root: Path) -> list[str]:
     plugins_dir = root / "plugins"
     if plugins_dir.is_dir():
         violations.extend(_scan_plugins(plugins_dir, root))
+    packages_dir = root / "packages"
+    if packages_dir.is_dir():
+        violations.extend(_scan_plugins(packages_dir, root))
     return violations
 
 

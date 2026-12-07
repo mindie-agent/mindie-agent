@@ -41,7 +41,7 @@ from mindie_agent.core.cli_kit import (
     resolve_subparser,
     scan_cli_modes,
 )
-from mindie_agent.core.observability import generate_op_id
+from mindie_agent.core.observability import generate_op_id, get_active_trace, register_trace_sink
 from mindie_agent.core.outcome import (
     Deadline,
     EffectState,
@@ -63,18 +63,19 @@ def _ok_result(
     message: str | None = None,
     receipt_unconfirmed: bool = False,
     receipt_warning: str | None = None,
+    applied: bool = True,
 ) -> ToolResult[Any]:
     return ToolResult(
         outcome=OutcomeState.SUCCEEDED,
         op_id=generate_op_id(),
-        submission=SubmissionState.COMMITTED,
+        submission=SubmissionState.COMMITTED if applied else SubmissionState.NOT_SENT,
         is_error=False,
         exit_code=ExitCode.OK,
         payload=payload,
         message=message,
         receipt_unconfirmed=receipt_unconfirmed,
         receipt_warning=receipt_warning,
-        effect_state=EffectState.COMPLETED,
+        effect_state=EffectState.COMPLETED if applied else EffectState.NOT_APPLIED,
     )
 
 
@@ -119,6 +120,61 @@ def _parse_json_mapping(raw: str | Mapping[str, Any] | None, *, flag: str = "--c
     return parsed
 
 
+_KB_PREVIEW_ARRAYS = (
+    "revision_mismatches", "unresolved", "cards", "reference_cards", "top_events",
+    "foundation_cards", "units", "requires", "stripped_l3_ids", "conditional_avoid",
+    "known_ref_hits", "budget_excluded", "relocated_refs", "stale_ancestors",
+)
+
+
+def _kb_spill_preview(payload: Mapping[str, Any]) -> dict[str, Any]:
+    preview = dict(payload)
+    counts: dict[str, int] = {}
+    preview["preview_counts"] = counts
+    for key in _KB_PREVIEW_ARRAYS:
+        if key in payload:
+            counts[key] = len(payload[key])
+            preview[key] = []
+    for key in _KB_PREVIEW_ARRAYS[:5]:
+        if key not in counts:
+            continue
+        for item in payload[key][:3]:
+            preview[key].append(item)
+            size = len(json.dumps(preview, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+            if size > 8 * 1024:
+                preview[key].pop()
+                break
+    return preview
+
+
+def _emit_read_response(response: Any, *, as_json: bool, message: str | None = None) -> int:
+    if not response.budget_met and response.admitted_count == 0:
+        return emit_tool_result(
+            _fail_result(
+                response,
+                exit_code=ExitCode.USAGE_ERROR,
+                error_code="KB_TOKEN_BUDGET_TOO_SMALL",
+                message=f"Retry with at least {response.minimum_tokens} tokens.",
+            ),
+            as_json=as_json,
+            summary_builder=_kb_spill_preview,
+        )
+    return emit_tool_result(
+        _ok_result(response, message=message, applied=False),
+        as_json=as_json,
+        summary_builder=_kb_spill_preview,
+    )
+
+
+def _known_refs(args: argparse.Namespace) -> tuple[str, ...]:
+    refs = args.known_refs
+    if refs is None:
+        return ()
+    if not isinstance(refs, list) or not all(isinstance(ref, str) and ref.strip() for ref in refs):
+        raise ValueError("known_refs must be an array of non-empty reference strings")
+    return tuple(refs)
+
+
 def _cmd_query(args: argparse.Namespace, leaf_parser: argparse.ArgumentParser, argv: Sequence[str], as_json: bool) -> int:
     from mindie_agent.knowledge.api import KbQueryRequest
     from mindie_agent.knowledge.query_engine import create_read_engine
@@ -133,13 +189,7 @@ def _cmd_query(args: argparse.Namespace, leaf_parser: argparse.ArgumentParser, a
         feeds_root=args.feeds_root,
         local_root=args.local_root,
     )
-    nav_only: bool | None
-    if args.full:
-        nav_only = False
-    elif args.navigation_only:
-        nav_only = True
-    else:
-        nav_only = None
+    nav_only = False if args.full else args.navigation_only
 
     req = KbQueryRequest(
         query=str(args.query),
@@ -148,11 +198,11 @@ def _cmd_query(args: argparse.Namespace, leaf_parser: argparse.ArgumentParser, a
         intent=args.intent,
         mode=args.mode,
         navigation_only=nav_only,
-        known_refs=tuple(args.known_ref or ()),
+        known_refs=_known_refs(args),
         token_budget=args.token_budget,
     )
     resp = engine.kb_query(req)
-    return emit_tool_result(_ok_result(resp, message=resp.remediation), as_json=as_json)
+    return _emit_read_response(resp, message=resp.remediation, as_json=as_json)
 
 
 def _cmd_explain(args: argparse.Namespace, leaf_parser: argparse.ArgumentParser, argv: Sequence[str], as_json: bool) -> int:
@@ -174,11 +224,11 @@ def _cmd_explain(args: argparse.Namespace, leaf_parser: argparse.ArgumentParser,
         refs=raw_refs,
         conditions=_parse_json_mapping(args.conditions),
         intent=args.intent,
-        known_refs=tuple(args.known_ref or ()),
+        known_refs=_known_refs(args),
         token_budget=args.token_budget,
     )
     resp = engine.kb_explain(req)
-    return emit_tool_result(_ok_result(resp), as_json=as_json)
+    return _emit_read_response(resp, as_json=as_json)
 
 
 def _cmd_distill(args: argparse.Namespace, _leaf_parser: argparse.ArgumentParser, _argv: Sequence[str], as_json: bool) -> int:
@@ -249,7 +299,10 @@ def _cmd_distill(args: argparse.Namespace, _leaf_parser: argparse.ArgumentParser
         deadline=Deadline.from_timeout(args.timeout),
     )
     if receipt.ok:
-        return emit_tool_result(_ok_result(receipt, message=receipt.reason), as_json=as_json)
+        return emit_tool_result(
+            _ok_result(receipt, message=receipt.reason, applied=receipt.action == "written"),
+            as_json=as_json,
+        )
 
     if receipt.reason.startswith("consent_denied:"):
         hint = InputRepairHint(
@@ -329,6 +382,8 @@ def _cmd_sync(args: argparse.Namespace, _leaf_parser: argparse.ArgumentParser, _
 def _cmd_publish(args: argparse.Namespace, _leaf_parser: argparse.ArgumentParser, _argv: Sequence[str], as_json: bool) -> int:
     from mindie_agent.knowledge.publish import reconcile_intents, run_publish
 
+    if args.reconcile and args.dry_run:
+        raise ValueError("--dry-run cannot be combined with --reconcile")
     if args.reconcile:
         entries = reconcile_intents(
             kb_root=args.kb_root,
@@ -352,6 +407,7 @@ def _cmd_publish(args: argparse.Namespace, _leaf_parser: argparse.ArgumentParser
         config_home=args.config_home,
         project_path=project_path,
         gitleaks_bin=args.gitleaks_bin,
+        dry_run=args.dry_run,
         deadline=Deadline.from_timeout(args.timeout),
     )
     if receipt.ok:
@@ -361,6 +417,7 @@ def _cmd_publish(args: argparse.Namespace, _leaf_parser: argparse.ArgumentParser
                 message=receipt.message,
                 receipt_unconfirmed=receipt.receipt_unconfirmed,
                 receipt_warning=receipt.receipt_warning,
+                applied=receipt.state != "dry_run",
             ),
             as_json=as_json,
         )
@@ -371,7 +428,7 @@ def _cmd_publish(args: argparse.Namespace, _leaf_parser: argparse.ArgumentParser
             _fail_result(
                 receipt,
                 exit_code=ExitCode.PRECONDITION_DENIED,
-                error_code=code.upper(),
+                error_code="SHARING_SCOPE_REQUIRED" if code == "consent_denied" else code.upper(),
                 message=receipt.message,
             ),
             as_json=as_json,
@@ -436,7 +493,7 @@ def _cmd_redact(args: argparse.Namespace, _leaf_parser: argparse.ArgumentParser,
     from mindie_agent.knowledge.maintenance import run_redact_check
 
     repo_root = args.repo_root.resolve()
-    report = run_redact_check(repo_root=repo_root, paths=args.paths or None)
+    report = run_redact_check(repo_root=repo_root, paths=args.paths)
     if report.ok:
         return emit_tool_result(_ok_result(report), as_json=as_json)
     return emit_tool_result(
@@ -507,6 +564,9 @@ def _cmd_publication_check(
 def _cmd_doctor(args: argparse.Namespace, _leaf_parser: argparse.ArgumentParser, _argv: Sequence[str], as_json: bool) -> int:
     from mindie_agent.knowledge.maintenance import run_doctor
 
+    trace = get_active_trace()
+    if trace is not None and trace.surface == "cli" and trace.command_or_tool == "kb":
+        register_trace_sink(None)
     report = run_doctor(
         kb_root=args.kb_root,
         config_home=args.config_home,
@@ -633,9 +693,10 @@ def build_parser() -> AgentArgumentParser:
     nav_grp.add_argument(
         "--navigation-only",
         action="store_true",
+        default=None,
         help="Return lightweight navigation cards only (disable adaptive inline expansion).",
     )
-    p_q.add_argument("--known-ref", action="append", default=None, help="Known ref[@rev] to deduplicate.")
+    p_q.add_argument("--known-ref", dest="known_refs", action="append", default=None, help="Known ref[@rev] to deduplicate.")
     p_q.add_argument("--token-budget", type=int, default=None)
     p_q.add_argument("--feeds-root", type=Path, default=None)
     p_q.add_argument("--local-root", type=Path, default=None)
@@ -648,7 +709,7 @@ def build_parser() -> AgentArgumentParser:
     p_e.add_argument("--input-file", default=None, help="JSON input file or '-' for flag defaults.")
     p_e.add_argument("--conditions", default=None, help="JSON object of observed conditions.")
     p_e.add_argument("--intent", choices=("apply", "reference"), default="apply")
-    p_e.add_argument("--known-ref", action="append", default=None)
+    p_e.add_argument("--known-ref", dest="known_refs", action="append", default=None)
     p_e.add_argument("--token-budget", type=int, default=None)
     p_e.add_argument("--feeds-root", type=Path, default=None)
     p_e.add_argument("--local-root", type=Path, default=None)
@@ -697,6 +758,7 @@ def build_parser() -> AgentArgumentParser:
     p_p.add_argument("--unit-id", action="append", default=None)
     p_p.add_argument("--workspace-root", "--project-path", dest="workspace_root", default=None)
     p_p.add_argument("--gitleaks-bin", type=Path, default=None)
+    p_p.add_argument("--dry-run", action="store_true", help="Validate a publication without submitting it.")
     p_p.add_argument("--reconcile", action="store_true")
     p_p.add_argument("--batch", default=None)
     p_p.add_argument("--mark-resolved", action="store_true")
@@ -768,7 +830,41 @@ def main(argv: Sequence[str] | None = None) -> int:
         return args
 
     effective_json = bool(getattr(args, "json", False)) or as_json
+    from mindie_agent.core.outcome import DrvFSUnsupportedError
+    from mindie_agent.core.platform import is_wsl_drvfs
+    from mindie_agent.knowledge.budget import KnowledgeBudgetError
+    from mindie_agent.knowledge.snapshot import resolve_kb_root
+
     try:
+        arg_map = vars(args)
+        subcmd = arg_map.get("subcommand")
+        if subcmd in ("query", "explain", "distill", "sync", "publish", "doctor", "index"):
+            raw_kb_root = arg_map.get("kb_root")
+            kb_root = (
+                Path(raw_kb_root).expanduser()
+                if raw_kb_root is not None
+                else resolve_kb_root()
+            )
+            for cand in (
+                kb_root,
+                arg_map.get("feeds_root"),
+                arg_map.get("local_root"),
+                arg_map.get("snapshots_dir"),
+            ):
+                if cand is not None:
+                    p = Path(cand).expanduser()
+                    if is_wsl_drvfs(p):
+                        raise DrvFSUnsupportedError(p, "drvfs")
         return int(args.handler(args, leaf_parser, raw_argv, effective_json))
+    except KnowledgeBudgetError as exc:
+        return emit_tool_result(
+            _fail_result(
+                {"budget_met": False, "minimum_tokens": exc.minimum_tokens},
+                exit_code=ExitCode.USAGE_ERROR,
+                error_code="KB_TOKEN_BUDGET_TOO_SMALL",
+                message=str(exc),
+            ),
+            as_json=effective_json,
+        )
     except BaseException as exc:
         return emit_error_result(exc, as_json=effective_json)

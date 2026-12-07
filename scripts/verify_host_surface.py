@@ -408,7 +408,8 @@ def _check_wheel_install(
     staging_wh = _prepare_staging_wheelhouse(
         cfg.wheel, root / "wheelhouse", wheelhouse_dir=cfg.wheelhouse_dir
     )
-    uv_bin = shutil.which("uv")
+    # Avoid unsigned `uv venv` Rust trampolines blocked by Windows 11 Smart App Control (WinError 4551).
+    uv_bin = None if sys.platform == "win32" else shutil.which("uv")
     if uv_bin is not None:
         r_venv = run_cmd([uv_bin, "venv", "--python", sys.executable, str(venv_dir)], env=env, timeout=60.0)
         if r_venv.returncode != 0:

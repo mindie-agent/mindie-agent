@@ -19,13 +19,27 @@
 
 from __future__ import annotations
 
+import builtins
 import math
 import time
 from collections import deque
 from collections.abc import Collection, Iterator, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
-from enum import IntEnum, StrEnum
+from enum import Enum, IntEnum
 from pathlib import Path
+from typing import cast
+
+try:
+    from enum import StrEnum
+except ImportError:
+
+    class StrEnum(str, Enum):  # type: ignore[no-redef]  # noqa: UP042
+        """Python 3.8-3.10 compatibility shim for enum.StrEnum (used in remote zipapps)."""
+
+        def __str__(self) -> str:
+            value: object = self.value
+            return str(value)
 
 __all__ = (
     "Deadline",
@@ -94,13 +108,16 @@ def normalize_exit_code(
 
 def iter_causal_chain(error: BaseException) -> Iterator[BaseException]:
     """Visit causes and contexts breadth first, once per exception identity."""
+    base_exception_group: type[BaseExceptionGroup[BaseException]] | tuple[()] = ()
+    with suppress(AttributeError):  # BaseExceptionGroup is unavailable in older remote runtimes.
+        base_exception_group = cast("type[BaseExceptionGroup[BaseException]]", builtins.BaseExceptionGroup)
     pending = deque([error])
     seen = {id(error)}
     while pending:
         current = pending.popleft()
         yield current
-        related = (current.__cause__, current.__context__)
-        if isinstance(current, BaseExceptionGroup):
+        related: tuple[BaseException | None, ...] = (current.__cause__, current.__context__)
+        if base_exception_group and isinstance(current, base_exception_group):
             related += current.exceptions
         for underlying in related:
             if underlying is not None and id(underlying) not in seen:
@@ -277,7 +294,7 @@ class Deadline:
         """Coerce an absolute deadline without reserving cleanup time."""
         if isinstance(value, cls):
             return value
-        timestamp = float(value)
+        timestamp = float(cast(float, value))
         if not math.isfinite(timestamp):
             raise ValueError(f"deadline_monotonic must be finite, got {value!r}")
         return cls(timestamp, cleanup_grace_s=0.0)

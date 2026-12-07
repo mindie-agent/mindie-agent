@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import re
+import sys
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -96,10 +97,13 @@ _POWER_THROTTLE_FLOOR_W: dict[ChipFamily, float] = {
     "310P": 35.0,
     "unknown": 150.0,
 }
-_UNHEALTHY_TOKENS: frozenset[str] = frozenset({"warning", "alarm", "critical", "fault", "error"})
+_UNHEALTHY_TOKENS: frozenset[str] = frozenset({"warning", "alarm", "critical", "fault", "error", "offline", "fail"})
 
 
-@dataclass(frozen=True, slots=True)
+_DC_SLOTS: dict[str, bool] = {"slots": True} if sys.version_info >= (3, 10) else {}
+
+
+@dataclass(frozen=True, **_DC_SLOTS)
 class ProcInspectInfo:
     """Parsed /proc/<pid> liveness, D-state wchan, and container ID metadata."""
 
@@ -112,7 +116,7 @@ class ProcInspectInfo:
     user: str | None = None
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, **_DC_SLOTS)
 class HbmFallbackSample:
     """Result of an embedded `npu-smi info -t usages -i <npu_id>` fallback probe."""
 

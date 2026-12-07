@@ -36,17 +36,27 @@ and extended architecture presets.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from copy import deepcopy
 from dataclasses import replace
-from typing import Any
+from functools import lru_cache
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Protocol, TypeAlias, TypedDict, TypeGuard, TypeVar, Unpack
 
+from mindie_agent.sim.catalog.checkpoint_models import CHECKPOINT_MODELS
 from mindie_agent.sim.catalog.context_parallel import validate_parallel
-from mindie_agent.sim.catalog.loading import (
+from mindie_agent.sim.catalog.fleet import (
     ARCHITECTURE_PRESET_ALIASES,
     ARCHITECTURE_PRESET_CATALOG,
-    CATALOG,
+)
+from mindie_agent.sim.catalog.fleet import (
+    CORE_CATALOG_ENTRIES as CATALOG,
+)
+from mindie_agent.sim.catalog.fleet import (
+    CORE_MODEL_ALIASES as MODEL_ALIASES,
+)
+from mindie_agent.sim.catalog.loading import (
     CONFIG_DIR,
-    MODEL_ALIASES,
     load_model,
     normalize_model,
 )
@@ -64,22 +74,97 @@ from mindie_agent.sim.catalog.weights import (
     sharded_weight_bytes as _sharded,
 )
 from mindie_agent.sim.coverage import model_coverage
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, Slot
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
-from mindie_agent.sim.schema.model_types import QuantSpec
+from mindie_agent.sim.schema.json_wire import normalize_json_object, project_json
+from mindie_agent.sim.schema.model import LayerPlan as LayerPlan
+from mindie_agent.sim.schema.model import ModelSpec
+from mindie_agent.sim.schema.model_types import (
+    DraftSpec,
+    LayerSequence,
+    QuantSpec,
+    layer_overrides_from_mapping,
+)
 from mindie_agent.sim.schema.parallel import ParallelSpec
+
+if TYPE_CHECKING:
+    from mindie_agent.sim.ir.total_values import JsonObject, JsonValue
+    from mindie_agent.sim.schema.json_codec import FrozenJsonValue
+    from mindie_agent.sim.schema.model_types import (
+        AuxiliarySpec,
+        EngramSpec,
+        ExpertOverrides,
+        OverrideFields,
+    )
+
+    _LayerQuantValue: TypeAlias = (
+        JsonNull | bool | int | float | str | QuantSpec
+        | Mapping[str, "_LayerQuantValue"] | Sequence["_LayerQuantValue"]
+    )
+    _ModelMetadata: TypeAlias = tuple[tuple[str, _LayerQuantValue], ...]
 
 _RECURRENT_KINDS = {"gdn", "kda", "mamba"}
 _TOKEN_KV_KINDS = {"gqa", "mla", "gqa_sparse_indexer"}
 _DIT_ACTIVE_CACHE_METHODS = {"teacache", "fbcache", "taylorseer"}
 _DIT_ACTIVE_SPARSE_METHODS = {"topk", "svg"}
 
+CATALOG_MODEL_KEYS = tuple({key: None for key in (*CATALOG, *CHECKPOINT_MODELS)})
+BUILTIN_MODEL_KEYS = tuple({key: None for key in (*CATALOG_MODEL_KEYS, *ARCHITECTURE_PRESET_CATALOG)})
 
-def build_model_spec(key: str, config: dict[str, Any]) -> ModelSpec:
+
+def build_model_spec(key: str, config: dict[str, JsonValue]) -> ModelSpec:
     return _build_model_spec(key, config)
 
 
-def _counts(values: Any) -> dict[str, int]:
+_T = TypeVar("_T")
+
+
+class _CacheOnce(Protocol):
+    def __call__(self, load: Callable[[], _T], /) -> Callable[[], _T]: ...
+
+
+_cache_once: _CacheOnce = lru_cache(maxsize=1)
+
+
+@_cache_once
+def qwen3_standalone_draft() -> DraftSpec:
+    """Qwen/Qwen3-0.6B, the standalone Qwen3 draft documented by vLLM-Ascend."""
+    repo = "Qwen/Qwen3-0.6B"
+    max_context = 40960
+    draft = _build_model_spec(repo, {
+        "architectures": ["Qwen3ForCausalLM"],
+        "model_type": "qwen3",
+        "num_hidden_layers": 28,
+        "hidden_size": 1024,
+        "intermediate_size": 3072,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 8,
+        "head_dim": 128,
+        "vocab_size": 151936,
+        "max_position_embeddings": max_context,
+        "tie_word_embeddings": True,
+        "torch_dtype": "bfloat16",
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 1_000_000,
+        "hidden_act": "silu",
+        "use_qk_norm": True,
+    })
+    plans = tuple(replace(plan, scope="draft", native_layer_id=plan.index) for plan in draft.layer_plans)
+    return DraftSpec(
+        kind="draft_model", layers=draft.layers, hidden_size=draft.hidden_size,
+        intermediate_size=draft.intermediate_size, num_heads=draft.num_heads,
+        num_kv_heads=draft.num_kv_heads, head_dim=draft.head_dim,
+        q_width=draft.num_heads * draft.head_dim, kv_width=draft.num_kv_heads * draft.head_dim,
+        kv_cache_elements=plans[0].kv_cache_elements,
+        activation_dtype=draft.activation_dtype, qk_norm=True, vocab_size=draft.vocab_size,
+        max_position_embeddings=max_context,
+        independent_context=True, base_logits=True, input_count=0,
+        embedding_owned=True, embedding_count=1, output_head_owned=True,
+        layer_plans=plans, source=(("checkpoint_repo", repo),),
+    )
+
+
+def _counts(values: Iterable[str]) -> dict[str, int]:
     result: dict[str, int] = {}
     for value in values:
         key = str(value)
@@ -88,9 +173,9 @@ def _counts(values: Any) -> dict[str, int]:
 
 
 def _prune_expert_overrides(
-    overrides: tuple[tuple[tuple[int, ...], tuple[tuple[str, Any], ...]], ...],
+    overrides: ExpertOverrides,
     num_experts: int,
-) -> tuple[tuple[tuple[int, ...], tuple[tuple[str, Any], ...]], ...]:
+) -> ExpertOverrides:
     kept = []
     for indices, fields in overrides:
         filtered = tuple(int(idx) for idx in indices if 0 <= int(idx) < num_experts)
@@ -99,16 +184,31 @@ def _prune_expert_overrides(
     return tuple(kept)
 
 
-def _prune_override_fields(
-    fields: tuple[tuple[str, Any], ...], num_experts: int,
-) -> tuple[tuple[str, Any], ...]:
+def _expert_index(value: FrozenJsonValue | _LayerQuantValue) -> int:
+    if isinstance(value, (int, float, str)):
+        return int(value)
+    raise TypeError(f"invalid expert index of type {type(value).__name__}")
+
+
+def _prune_override_fields(fields: OverrideFields, num_experts: int) -> OverrideFields:
     mapping = dict(fields)
     if "expert_quant_overrides" not in mapping and "expert_quant_count" not in mapping:
         return fields
     raw = mapping.get("expert_quant_overrides") or ()
-    pruned = _prune_expert_overrides(raw, num_experts)
+    if not isinstance(raw, tuple):
+        raise TypeError("frozen expert overrides must be a tuple")
+    pruned: list[FrozenJsonValue] = []
+    for entry in raw:
+        if not isinstance(entry, tuple):
+            raise TypeError("frozen expert override entry must be a tuple")
+        indices, entry_fields = entry
+        if not isinstance(indices, tuple):
+            raise TypeError("frozen expert indices must be a tuple")
+        kept = tuple(index for value in indices if 0 <= (index := _expert_index(value)) < num_experts)
+        if kept:
+            pruned.append((kept, entry_fields))
     if pruned:
-        mapping["expert_quant_overrides"] = pruned
+        mapping["expert_quant_overrides"] = tuple(pruned)
         mapping["expert_quant_count"] = int(num_experts)
     else:
         mapping.pop("expert_quant_overrides", None)
@@ -116,28 +216,39 @@ def _prune_override_fields(
     return tuple(sorted(mapping.items()))
 
 
-def _prune_raw_expert_overrides(raw: Any, num_experts: int) -> Any:
+def _is_quant_array(value: _LayerQuantValue) -> TypeGuard[Sequence[_LayerQuantValue]]:
+    return isinstance(value, (list, tuple))
+
+
+def _prune_raw_expert_indices(raw: _LayerQuantValue, num_experts: int) -> tuple[int, ...]:
+    if not isinstance(raw, (Mapping, str)) and not _is_quant_array(raw):
+        raise TypeError("expert indices must be iterable")
+    return tuple(index for value in raw if 0 <= (index := _expert_index(value)) < num_experts)
+
+
+def _prune_raw_expert_overrides(raw: _LayerQuantValue, num_experts: int) -> _LayerQuantValue:
     if isinstance(raw, Mapping):
-        return {k: v for k, v in raw.items() if 0 <= int(k) < num_experts}
-    kept = []
+        return {key: value for key, value in raw.items() if 0 <= int(key) < num_experts}
+    if not isinstance(raw, str) and not _is_quant_array(raw):
+        raise TypeError("expert overrides must be iterable")
+    kept: list[_LayerQuantValue] = []
     for item in raw:
         if isinstance(item, Mapping):
-            ids = [int(i) for i in (item.get("expert_indices") or ()) if 0 <= int(i) < num_experts]
+            ids = list(_prune_raw_expert_indices(item.get("expert_indices") or (), num_experts))
             if ids:
                 kept.append({**item, "expert_indices": ids})
-        elif isinstance(item, (list, tuple)) and len(item) == 2:
-            ids = tuple(int(i) for i in item[0] if 0 <= int(i) < num_experts)
-            if ids:
-                kept.append((ids, item[1]))
+        elif _is_quant_array(item) and len(item) == 2:
+            pair_ids = _prune_raw_expert_indices(item[0], num_experts)
+            if pair_ids:
+                kept.append((pair_ids, item[1]))
     return kept
 
 
-def _prune_layer_quant_value(value: Any, num_experts: int) -> Any:
-
+def _prune_layer_quant_value(value: _LayerQuantValue, num_experts: int) -> _LayerQuantValue:
     if isinstance(value, QuantSpec):
         return _prune_quant_experts(value, num_experts)
     if isinstance(value, Mapping):
-        updated = {k: _prune_layer_quant_value(v, num_experts) for k, v in value.items()}
+        updated = {key: _prune_layer_quant_value(item, num_experts) for key, item in value.items()}
         if "expert_quant_overrides" in updated or "expert_quant_count" in updated:
             pruned = _prune_raw_expert_overrides(updated.get("expert_quant_overrides") or (), num_experts)
             if pruned:
@@ -147,14 +258,15 @@ def _prune_layer_quant_value(value: Any, num_experts: int) -> Any:
                 updated.pop("expert_quant_overrides", None)
                 updated.pop("expert_quant_count", None)
         return updated
-    if isinstance(value, list):
-        return [_prune_layer_quant_value(v, num_experts) for v in value]
-    if isinstance(value, tuple):
-        return tuple(_prune_layer_quant_value(v, num_experts) for v in value)
+    match value:
+        case tuple():
+            return tuple(_prune_layer_quant_value(item, num_experts) for item in value)
+        case list():
+            return [_prune_layer_quant_value(item, num_experts) for item in value]
     return value
 
 
-def _prune_metadata_layer_quant(metadata: tuple[tuple[str, Any], ...], num_experts: int) -> tuple[tuple[str, Any], ...]:
+def _prune_metadata_layer_quant(metadata: _ModelMetadata, num_experts: int) -> _ModelMetadata:
     if not metadata:
         return metadata
     return tuple(
@@ -163,12 +275,10 @@ def _prune_metadata_layer_quant(metadata: tuple[tuple[str, Any], ...], num_exper
     )
 
 
-def _prune_quant_experts(quant: Any, num_experts: int) -> Any:
+def _prune_quant_experts(quant: QuantSpec, num_experts: int) -> QuantSpec:
     """Drop per-expert quant overrides targeting removed experts ``>= num_experts``."""
     from dataclasses import replace
 
-    if quant is None:
-        return quant
     pruned_top = _prune_expert_overrides(quant.expert_quant_overrides, num_experts)
     top_count = int(num_experts) if pruned_top else 0
     cat_ov = tuple(
@@ -176,7 +286,9 @@ def _prune_quant_experts(quant: Any, num_experts: int) -> Any:
         for cat, fields in quant.category_overrides
     )
     layer_ov = (
-        _prune_layer_quant_value(quant.layer_quant_overrides_dict(), num_experts)
+        layer_overrides_from_mapping(normalize_json_object(
+            _prune_layer_quant_value(quant.layer_quant_overrides_dict(), num_experts),
+        ))
         if quant.layer_quant_overrides
         else ()
     )
@@ -209,16 +321,25 @@ def _prune_moe_plan(
     )
 
 
+class _DraftUpdates(TypedDict, total=False):
+    target_layer_ids: tuple[int, ...]
+    num_experts: int
+    top_k: int
+    expert_intermediate_size: int
+    layer_plans: LayerSequence[LayerPlan]
+
+
 def _prune_draft_spec(
-    draft: Any, *, e: int | None, k: int | None,
+    draft_slot: Slot[DraftSpec], *, e: int | None, k: int | None,
     moe_intermediate_size: int | None = None,
     body_layers: int | None = None,
-) -> Any:
+) -> Slot[DraftSpec]:
     from dataclasses import replace
 
-    if draft is None:
-        return None
-    updates: dict[str, Any] = {}
+    if not draft_slot.present:
+        return EMPTY_SLOT
+    draft = draft_slot.value
+    updates: _DraftUpdates = {}
     if body_layers is not None:
         t_len = len(draft.target_layer_ids)
         if t_len:
@@ -235,11 +356,11 @@ def _prune_draft_spec(
             if moe_intermediate_size is not None:
                 updates["expert_intermediate_size"] = moe_intermediate_size
         if draft.layer_plans:
-            updates["layer_plans"] = tuple(
+            updates["layer_plans"] = LayerSequence.from_layers(
                 _prune_moe_plan(p, e, k, moe_intermediate_size=moe_intermediate_size)
                 for p in draft.layer_plans
             )
-    return replace(draft, **updates) if updates else draft
+    return Slot.of(replace(draft, **updates)) if updates else draft_slot
 
 
 def _refresh_catalog_facts(
@@ -262,13 +383,13 @@ def _refresh_catalog_facts(
         facts["full_model_compress_ratios"] = (
             facts["compress_ratios"]
             if "compress_ratios" in facts
-            else tuple(int(p.compress_ratio) for p in full_plans)
+            else [int(p.compress_ratio) for p in full_plans]
         )
     if "full_model_attention_types" not in facts:
         facts["full_model_attention_types"] = (
             facts["attention_types"]
             if "attention_types" in facts
-            else _counts(p.architecture or p.attention for p in full_plans)
+            else project_json(_counts(p.architecture or p.attention for p in full_plans))
         )
     facts.update({
         "body_layers": len(plans),
@@ -276,17 +397,15 @@ def _refresh_catalog_facts(
         "resident_weight_bytes_body": weights,
         "parameter_count_optional_draft": draft_p,
         "optional_draft_weight_bytes": draft_w,
-        "cache_row_bytes_by_layer": row_bytes,
-        "attention_types": _counts(p.architecture or p.attention for p in plans),
-        "ffn_types": _counts(p.ffn for p in plans),
-        "kv_owner_layers": tuple(int(idx) for idx, b in row_bytes if float(b) > 0.0),
+        "cache_row_bytes_by_layer": project_json(row_bytes),
+        "attention_types": project_json(_counts(p.architecture or p.attention for p in plans)),
+        "ffn_types": project_json(_counts(p.ffn for p in plans)),
+        "kv_owner_layers": [int(idx) for idx, b in row_bytes if float(b) > 0.0],
     })
-    active_dspark = (
-        spec.auxiliary.dspark
-        if spec.auxiliary and spec.auxiliary.dspark is not None
-        else (spec.auxiliary.mtp if spec.auxiliary else None)
-    )
-    optional_updates: dict[str, Any] = {
+    mtp = spec.auxiliary.value.mtp if spec.auxiliary.present else EMPTY_SLOT
+    dspark = spec.auxiliary.value.dspark if spec.auxiliary.present else EMPTY_SLOT
+    active_dspark = dspark if dspark.present else mtp
+    optional_updates: JsonObject = {
         "mla_layers": sum(1 for p in plans if p.attention == "mla"),
         "gqa_layers": sum(1 for p in plans if p.attention == "gqa"),
         "kda_layers": sum(1 for p in plans if p.attention == "kda"),
@@ -298,7 +417,7 @@ def _refresh_catalog_facts(
         "indexer_layers": sum(1 for p in plans if p.indexer),
         "indexer_full_layers": sum(1 for p in plans if p.indexer and p.indexer_type in {"full", "c4"}),
         "indexer_shared_layers": sum(1 for p in plans if p.indexer_type == "shared"),
-        "compress_ratios": tuple(int(p.compress_ratio) for p in plans),
+        "compress_ratios": [int(p.compress_ratio) for p in plans],
         "hc_mult": max((p.hc_mult for p in plans), default=0),
         "hc_lowrank": max((p.hc_lowrank for p in plans), default=0),
         "hc_sinkhorn_iters": max((p.hc_sinkhorn_iters for p in plans), default=0),
@@ -307,27 +426,27 @@ def _refresh_catalog_facts(
         "sliding_window": max((p.window for p in plans), default=0),
         "o_groups": max((p.o_groups for p in plans), default=0),
         "o_lora_rank": max((p.o_lora_rank for p in plans), default=0),
-        "engram_layer_ids": tuple(t.layer_id for t in (spec.engram.tables if spec.engram else ())),
-        "engram_tables": len(spec.engram.tables) if spec.engram else 0,
+        "engram_layer_ids": [t.layer_id for t in (spec.engram.value.tables if spec.engram.present else ())],
+        "engram_tables": len(spec.engram.value.tables) if spec.engram.present else 0,
         "state_bytes_per_request_unsharded": spec.state_bytes_per_request,
-        "mtp_layers": spec.auxiliary.mtp.layers if spec.auxiliary and spec.auxiliary.mtp else 0,
-        "dspark_layers": spec.auxiliary.dspark.layers if spec.auxiliary and spec.auxiliary.dspark else 0,
+        "mtp_layers": mtp.value.layers if mtp.present else 0,
+        "dspark_layers": dspark.value.layers if dspark.present else 0,
         "dspark_target_layer_ids": (
-            tuple(active_dspark.target_layer_ids) if active_dspark is not None else ()
+            [idx for idx in active_dspark.value.target_layer_ids] if active_dspark.present else []
         ),
         "dspark_n_routed_experts": (
-            int(active_dspark.num_experts) if active_dspark is not None else 0
+            int(active_dspark.value.num_experts) if active_dspark.present else 0
         ),
         "dspark_num_experts_per_tok": (
-            int(active_dspark.top_k) if active_dspark is not None else 0
+            int(active_dspark.value.top_k) if active_dspark.present else 0
         ),
-        "auxiliary": spec.auxiliary.to_dict() if spec.auxiliary else None,
-        "quantization": spec.quant.to_dict() if spec.quant is not None else None,
-        "gemma4_k_eq_v_layers": tuple(p.index for p in plans if p.k_eq_v),
+        "auxiliary": spec.auxiliary.value.to_dict() if spec.auxiliary.present else JsonNull.NULL,
+        "quantization": spec.quant.value.to_dict() if spec.quant.present else JsonNull.NULL,
+        "gemma4_k_eq_v_layers": [p.index for p in plans if p.k_eq_v],
         "gemma4_num_kv_shared_layers": sum(
             1 for p in plans if not p.owns_long_kv and p.kv_owner_layer_id != p.index
         ),
-        "attention_schedule": tuple("global" if p.window == 0 else "local" for p in plans),
+        "attention_schedule": ["global" if p.window == 0 else "local" for p in plans],
     }
     for key, value in optional_updates.items():
         if key in facts:
@@ -339,6 +458,33 @@ def _refresh_catalog_facts(
     if "external_shared_weight_bytes" in facts:
         facts["external_shared_weight_bytes"] = external_shared_weight_bytes(spec, ParallelSpec())
     return with_catalog_facts(spec, list(facts.items()))
+
+
+class _ModelChanges(TypedDict, total=False):
+    name: str
+    layers: int
+    body_layers: int
+    layer_plans: LayerSequence[LayerPlan]
+    ffn: str
+    num_experts: int
+    top_k: int
+    moe_intermediate_size: int
+    quant: Slot[QuantSpec]
+    metadata: _ModelMetadata
+    expert_routing: tuple[float, ...]
+    expert_routing_source: str
+    auxiliary: Slot[AuxiliarySpec]
+    engram: Slot[EngramSpec]
+    state_bytes_per_request: float
+
+
+class _ReplaceModel(Protocol):
+    def __call__(self, model: ModelSpec, /, **changes: Unpack[_ModelChanges]) -> ModelSpec: ...
+
+
+# The constructor stores legacy metadata values as supplied. Preserve Python
+# tuples and quant specs during pruning so callers see the same representations.
+_replace_model: _ReplaceModel = replace
 
 
 def derive_expert_pruned(
@@ -361,35 +507,75 @@ def derive_expert_pruned(
         raise ModelingError(f"derive_expert_pruned_invalid:E={e}:K={k}:inter={m_inter}")
 
     plans = tuple(_prune_moe_plan(plan, e, k, moe_intermediate_size=override_inter) for plan in base.layer_plans)
-    aux = base.auxiliary
-    if aux is not None:
-        aux = replace(
+    auxiliary = base.auxiliary
+    if auxiliary.present:
+        aux = auxiliary.value
+        auxiliary = Slot.of(replace(
             aux,
             mtp=_prune_draft_spec(aux.mtp, e=e, k=k, moe_intermediate_size=override_inter),
             dspark=_prune_draft_spec(aux.dspark, e=e, k=k, moe_intermediate_size=override_inter),
-        )
+        ))
     keep = len(base.expert_routing) == e
-    spec = replace(
+    spec = _replace_model(
         base, name=str(model_id) if model_id is not None else base.name,
-        layer_plans=plans, num_experts=e, top_k=k, moe_intermediate_size=m_inter,
-        quant=_prune_quant_experts(base.quant, e),
+        layer_plans=LayerSequence.from_layers(plans), num_experts=e, top_k=k, moe_intermediate_size=m_inter,
+        quant=Slot.of(_prune_quant_experts(base.quant.value, e)) if base.quant.present else EMPTY_SLOT,
         metadata=_prune_metadata_layer_quant(base.metadata, e),
         expert_routing=base.expert_routing if keep else (),
-        expert_routing_source=base.expert_routing_source if keep else "uniform", auxiliary=aux,
+        expert_routing_source=base.expert_routing_source if keep else "uniform", auxiliary=auxiliary,
     )
     return _refresh_catalog_facts(spec, source_plans=base.layer_plans)
 
 
+def _with_ffn_geometry(plan: LayerPlan, donor: LayerPlan) -> LayerPlan:
+    """Change the FFN while retaining the layer's attention and state ownership."""
+    return replace(
+        plan, ffn=donor.ffn, intermediate_size=donor.intermediate_size,
+        num_experts=donor.num_experts, top_k=donor.top_k,
+        moe_intermediate_size=donor.moe_intermediate_size, num_shared_experts=donor.num_shared_experts,
+        shared_intermediate_size=donor.shared_intermediate_size, shared_expert_gate=donor.shared_expert_gate,
+        expert_latent_size=donor.expert_latent_size, expert_latent_norm_position=donor.expert_latent_norm_position,
+        router_input_size=donor.router_input_size, router_mode=donor.router_mode, router_dtype=donor.router_dtype,
+        router_output_dtype=donor.router_output_dtype, router_precast_weight_copy=donor.router_precast_weight_copy,
+        router_norm_topk=donor.router_norm_topk, router_groups=donor.router_groups,
+        router_group_topk=donor.router_group_topk, router_noaux_tc=donor.router_noaux_tc,
+        routed_scaling_factor=donor.routed_scaling_factor, zero_expert_num=donor.zero_expert_num,
+        ffn_activation=donor.ffn_activation, swiglu_limit=donor.swiglu_limit,
+        swiglu_shared_limit=donor.swiglu_shared_limit, swiglu_alpha=donor.swiglu_alpha, swiglu_beta=donor.swiglu_beta,
+        activation_situ_beta=donor.activation_situ_beta, activation_situ_linear_beta=donor.activation_situ_linear_beta,
+    )
+
+
+def _with_dense_prefix(
+    plans: list[LayerPlan], source: Sequence[LayerPlan], dense_layers: int,
+) -> list[LayerPlan]:
+    if type(dense_layers) is not int or not 0 <= dense_layers <= len(plans):
+        raise ModelingError(f"customize_model_spec_first_k_dense_replace_invalid:{dense_layers}:layers={len(plans)}")
+    dense = next((plan for plan in source if plan.ffn == "dense"), None)
+    moe = next((plan for plan in source if plan.ffn == "moe"), None)
+    updated = []
+    for index, plan in enumerate(plans):
+        ffn = "dense" if index < dense_layers else "moe"
+        if plan.ffn != ffn:
+            donor = dense if ffn == "dense" else moe
+            if donor is None:
+                raise ModelingError(f"customize_model_spec_missing_ffn_geometry:{ffn}")
+            plan = _with_ffn_geometry(plan, donor)
+        updated.append(plan)
+    return updated
+
+
 def customize_model_spec(
-    model: str | Mapping[str, Any] | ModelSpec, *,
+    model: str | Mapping[str, JsonValue] | ModelSpec, *,
     layers: int | None = None,
+    first_k_dense_replace: int | None = None,
     n_routed_experts: int | None = None,
     num_experts_per_tok: int | None = None,
     promote_dense_to_moe: bool = False,
 ) -> ModelSpec:
-    """Deterministically scale body layer count and MoE expert geometry."""
+    """Deterministically scale the body layer count, dense prefix and MoE geometry."""
     base = (model if isinstance(model, ModelSpec)
-            else parse_model_spec(model) if isinstance(model, Mapping)
+            else parse_model_spec(dict(model)) if isinstance(model, Mapping)
             else load_model(str(model)))
     base = normalize_model(base)
     plans = list(base.layer_plans)
@@ -415,6 +601,9 @@ def customize_model_spec(
             for idx, p in enumerate(plans)
         ]
 
+    if first_k_dense_replace is not None:
+        plans = _with_dense_prefix(plans, base.layer_plans, first_k_dense_replace)
+
     e = int(n_routed_experts) if n_routed_experts is not None else int(base.num_experts)
     k = int(num_experts_per_tok) if num_experts_per_tok is not None else int(base.top_k)
     # A runtime MoE override on a dense preset promotes the FFN layers once.
@@ -424,6 +613,7 @@ def customize_model_spec(
         and n_routed_experts is not None
         and num_experts_per_tok is not None
         and e > 1 and k > 0
+        and first_k_dense_replace is None
         and not any(p.ffn == "moe" for p in plans)
     )
     if promoted:
@@ -447,9 +637,10 @@ def customize_model_spec(
         plans = [_prune_moe_plan(p, e, k) for p in plans]
 
     n_l = len(plans)
-    aux = base.auxiliary
-    if aux is not None:
-        aux = replace(
+    auxiliary = base.auxiliary
+    if auxiliary.present:
+        aux = auxiliary.value
+        auxiliary = Slot.of(replace(
             aux,
             mtp=_prune_draft_spec(
                 aux.mtp, e=e if moe_updated else None, k=k if moe_updated else None, body_layers=n_l,
@@ -457,19 +648,24 @@ def customize_model_spec(
             dspark=_prune_draft_spec(
                 aux.dspark, e=e if moe_updated else None, k=k if moe_updated else None, body_layers=n_l,
             ),
-        )
+        ))
     engram = base.engram
-    if engram is not None and layers is not None:
-        tables = tuple(t for t in engram.tables if t.layer_id < n_l)
-        engram = replace(engram, tables=tables) if tables else None
-        plans = [replace(p, engram=any(t.layer_id == p.index for t in (engram.tables if engram else ()))) for p in plans]
+    if engram.present and layers is not None:
+        tables = tuple(t for t in engram.value.tables if t.layer_id < n_l)
+        engram = Slot.of(replace(engram.value, tables=tables)) if tables else EMPTY_SLOT
+        plans = [replace(p, engram=any(t.layer_id == p.index for t in tables)) for p in plans]
     keep_routing = len(base.expert_routing) == e
     has_moe = any(p.ffn == "moe" for p in plans)
-    quant = _prune_quant_experts(base.quant, e) if (moe_updated and e > 0) else base.quant
+    ffn = "moe" if promoted else base.ffn
+    if first_k_dense_replace is not None:
+        ffn = "moe" if has_moe else "dense"
+    quant = base.quant
+    if moe_updated and e > 0 and quant.present:
+        quant = Slot.of(_prune_quant_experts(quant.value, e))
     meta = _prune_metadata_layer_quant(base.metadata, e) if (moe_updated and e > 0) else base.metadata
-    spec = replace(
-        base, layers=n_l, body_layers=n_l, layer_plans=tuple(plans),
-        ffn="moe" if promoted else base.ffn,
+    spec = _replace_model(
+        base, layers=n_l, body_layers=n_l, layer_plans=LayerSequence.from_layers(plans),
+        ffn=ffn,
         moe_intermediate_size=(
             plans[0].moe_intermediate_size
             if promoted else base.moe_intermediate_size
@@ -480,7 +676,7 @@ def customize_model_spec(
         expert_routing=base.expert_routing if keep_routing else (),
         expert_routing_source=base.expert_routing_source if keep_routing else "uniform",
         state_bytes_per_request=float(sum(p.state_bytes_total for p in plans)),
-        auxiliary=aux, engram=engram,
+        auxiliary=auxiliary, engram=engram,
     )
     return _refresh_catalog_facts(spec, source_plans=base.layer_plans)
 
@@ -495,29 +691,34 @@ def sharded_weight_bytes(
     return _sharded(normalize_model(model), parallel, node_ranks, include_draft=include_draft, include_engram=include_engram)
 
 
-def model_weight_detail(model: ModelSpec, parallel: ParallelSpec, node_ranks: int = 1) -> dict[str, Any]:
+def model_weight_detail(
+    model: ModelSpec, parallel: ParallelSpec, node_ranks: int = 1,
+) -> dict[str, int | float | list[float] | dict[str, float]]:
     from mindie_agent.sim.catalog.weights import _has_expert_quant_overrides
 
     normalized = normalize_model(model)
     slot_plans = _default_slot_plans(normalized, parallel)
-    ep = max(1, int(getattr(parallel, "ep", 1) or 1))
-    if slot_plans and ep > 1 and _has_expert_quant_overrides(normalized):
+    ep = max(1, int(parallel.ep or 1))
+    if slot_plans.value_or({}) and ep > 1 and _has_expert_quant_overrides(normalized):
         per_rank = [
-            stage_weight_bytes(normalized, parallel, node_ranks, slot_plans=slot_plans, ep_rank=rank)
+            stage_weight_bytes(normalized, parallel, node_ranks, slot_plans=slot_plans, ep_rank=Slot.of(rank))
             for rank in range(ep)
         ]
         per_rank_draft = [
             stage_weight_bytes(
-                normalized, parallel, node_ranks, include_draft=True, slot_plans=slot_plans, ep_rank=rank,
+                normalized, parallel, node_ranks, include_draft=True, slot_plans=slot_plans, ep_rank=Slot.of(rank),
             )
             for rank in range(ep)
         ]
         n_stages = len(per_rank[0]) if per_rank else 0
         stages = [max(row[idx] for row in per_rank) for idx in range(n_stages)]
         stages_draft = [max(row[idx] for row in per_rank_draft) for idx in range(n_stages)]
-        peak_rank = max(range(ep), key=lambda r: max(per_rank[r], default=0.0))
+        def peak_stage(rank: int) -> float:
+            return max(per_rank[rank], default=0.0)
+
+        peak_rank = max(range(ep), key=peak_stage)
         category_bytes = weight_breakdown(
-            normalized, parallel, node_ranks, slot_plans=slot_plans, ep_rank=peak_rank,
+            normalized, parallel, node_ranks, slot_plans=slot_plans, ep_rank=Slot.of(peak_rank),
         )
     else:
         stages = stage_weight_bytes(normalized, parallel, node_ranks, slot_plans=slot_plans)
@@ -525,31 +726,44 @@ def model_weight_detail(model: ModelSpec, parallel: ParallelSpec, node_ranks: in
             normalized, parallel, node_ranks, include_draft=True, slot_plans=slot_plans,
         )
         category_bytes = weight_breakdown(normalized, parallel, node_ranks, slot_plans=slot_plans)
+    def stage_bytes(stage: int) -> float:
+        return stages[stage]
+
     return {
         "stage_bytes": stages, "stage_bytes_with_optional_draft": stages_draft,
         "largest_stage_bytes": max(stages) if stages else 0.0,
         "largest_stage_with_draft_bytes": max(stages_draft) if stages_draft else 0.0,
-        "largest_stage": max(range(len(stages)), key=lambda i: stages[i]) if stages else 0,
+        "largest_stage": max(range(len(stages)), key=stage_bytes) if stages else 0,
         "category_bytes": category_bytes,
         "logical_body_parameters": body_parameter_count(normalized),
         "logical_body_weight_bytes": body_weight_bytes(normalized), "node_ranks": node_ranks,
     }
 
 
-def list_models() -> list[dict[str, Any]]:
-    rows = []
-    for key in {**CATALOG, **ARCHITECTURE_PRESET_CATALOG}:
+@_cache_once
+def _cached_model_rows() -> tuple[Mapping[str, JsonValue | Sequence[JsonValue]], ...]:
+    rows: list[Mapping[str, JsonValue | Sequence[JsonValue]]] = []
+    for key in BUILTIN_MODEL_KEYS:
         model = load_model(key)
         facts = dict(model.catalog_facts)
-        rows.append({
+        coverage = model_coverage(model)
+        rows.append(MappingProxyType({
             "key": key, "name": model.name, "layers": model.layers, "body_layers": model.body_layers,
             "hidden_size": model.hidden_size, "heads": model.num_heads, "experts": model.num_experts, "top_k": model.top_k,
             "parameter_count": body_parameter_count(normalize_model(model)), "resident_weight_bytes": body_weight_bytes(model),
             "attention_types": facts.get("attention_types", {}), "ffn_types": facts.get("ffn_types", {}),
-            "has_optional_draft": model.has_optional_draft, "has_vision": model.vision is not None,
-            "engram_tables": facts.get("engram_tables", 0), "facts": facts, **model_coverage(model),
-        })
-    return rows
+            "has_optional_draft": model.has_optional_draft, "has_vision": model.vision.present,
+            "engram_tables": facts.get("engram_tables", 0), "facts": facts,
+            "model_coverage": coverage["model_coverage"],
+            "unmodeled_features": coverage["unmodeled_features"],
+            "degraded_submodules": coverage["degraded_submodules"],
+            "prediction_scope": coverage["prediction_scope"],
+        }))
+    return tuple(rows)
+
+
+def list_models() -> list[dict[str, JsonValue | Sequence[JsonValue]]]:
+    return [deepcopy(dict(row)) for row in _cached_model_rows()]
 
 
 __all__ = [

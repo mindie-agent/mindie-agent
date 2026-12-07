@@ -63,30 +63,30 @@ def test_profiler_magic_number_gate_semantic_constants_and_antitautology(tmp_pat
 
 
 @pytest.mark.tier0
-def test_sim_observed_contracts_passes_profiler_magic_gate() -> None:
-    'Clean mindie_agent/sim/observed_contracts/*.py passes profiler magic-number gate with 0 violations.'
-    obs_dir = REPO_ROOT / "mindie_agent" / "sim" / "observed_contracts"
+def test_canonical_observed_contracts_single_owner_and_magic_gate() -> None:
+    """Duplicated observed_contracts mirrors stay retired and canonical contract modules pass magic gate."""
+    assert not (REPO_ROOT / "mindie_agent" / "sim" / "observed_contracts").exists()
+    assert not (REPO_ROOT / "mindie_agent" / "profiler" / "observed_contracts").exists()
+    canonical_modules = (
+        REPO_ROOT / "mindie_agent" / "contracts" / "attention.py",
+        REPO_ROOT / "mindie_agent" / "contracts" / "fusion.py",
+        REPO_ROOT / "mindie_agent" / "contracts" / "matrix.py",
+        REPO_ROOT / "mindie_agent" / "contracts" / "moe.py",
+        REPO_ROOT / "mindie_agent" / "contracts" / "signatures.py",
+        REPO_ROOT / "mindie_agent" / "contracts" / "vocabulary.py",
+    )
+    cmd = [sys.executable, "-B", str(PROFILER_MAGIC_GATE)]
+    for path in canonical_modules:
+        assert path.is_file(), f"Missing canonical contract module: {path}"
+        cmd.extend(["--root", f"{path.stem}={path}"])
     proc = subprocess.run(
-        [sys.executable, "-B", str(PROFILER_MAGIC_GATE), "--root", f"sim_obs={obs_dir}"],
+        cmd,
         capture_output=True,
         text=True,
         timeout=30,
         check=False,
     )
-    assert proc.returncode == 0, f"Magic-number gate failed on sim observed_contracts:\n{proc.stdout}\n{proc.stderr}"
-
-
-@pytest.mark.tier0
-def test_observed_contracts_parity_zero_violations() -> None:
-    """Repository observed_contracts mirrors match identically after strip_license_header."""
-    proc = subprocess.run(
-        [sys.executable, "-B", str(PARITY_GATE), "--root", str(REPO_ROOT)],
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-    assert proc.returncode == 0, f"observed_contracts parity gate failed:\n{proc.stdout}\n{proc.stderr}"
+    assert proc.returncode == 0, f"Magic-number gate failed on canonical contracts:\n{proc.stdout}\n{proc.stderr}"
 
 
 @pytest.mark.tier1

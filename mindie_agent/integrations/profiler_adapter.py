@@ -18,10 +18,13 @@ import json
 import time
 import urllib.parse
 import uuid
+from argparse import Namespace
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
+from mindie_agent.contracts.capture_evidence import CaptureModeProvenance, DvfsEvidence
+from mindie_agent.core.observability import record_degraded
 from mindie_agent.core.outcome import Deadline, OutcomeState, PreconditionError
 
 from .api import (
@@ -39,7 +42,8 @@ def resolve_hardware_sku(sku: str) -> str | None:
 
     try:
         return resolve(sku)
-    except ProfilerUsageError:
+    except ProfilerUsageError as exc:
+        record_degraded("profiler_hardware_sku_unresolved", str(exc), component="integrations.profiler")
         return None
 
 
@@ -69,11 +73,17 @@ def describe_hardware(sku: str) -> ProfilerHardware:
 
 def run_cli(argv: Sequence[str]) -> int:
     from mindie_agent.profiler.cli.main import run_cli as profiler_cli
+    from mindie_agent.profiler.cli.reconcile import use_sim_reconcile_bridge
     from mindie_agent.profiler.sim_export import use_sim_export_services
 
     from .context import guard_resource_write
 
-    with use_sim_export_services(_sim_export_services()):
+    def reconcile(args: Namespace) -> dict[str, object]:
+        from .reconciliation_bridge import reconcile_case_from_cli_args
+
+        return reconcile_case_from_cli_args(args)
+
+    with use_sim_export_services(_sim_export_services()), use_sim_reconcile_bridge(reconcile):
         return profiler_cli(argv, guard_write=guard_resource_write, run_remote=run_remote_fabric_probe)
 
 
@@ -141,7 +151,8 @@ def _valid_fabric_probe_result(argv: Sequence[str], payload: Mapping[str, Any]) 
             return False
         try:
             return verify_seal(payload, "campaign_sha256")
-        except ProfilerUsageError:
+        except ProfilerUsageError as exc:
+            record_degraded("fabric_probe_seal_invalid", str(exc), component="integrations.profiler")
             return False
     return (
         schema == PLAN_SCHEMA and payload.get("status") in ("admitted", "unmeasured")
@@ -751,6 +762,53 @@ def launch_single_host_hccl_probe(
     return 0, err_tail
 
 
+def extract_capture_provenance(
+    capture_root: str | Path,
+    *,
+    trace_paths: Sequence[Path] = (),
+    db_paths: Sequence[Path] = (),
+    csv_paths: Sequence[Path] = (),
+) -> tuple[DvfsEvidence, CaptureModeProvenance, bool]:
+    """Lazily resolve typed DVFS, capture-mode, and PipeUtilization provenance for a capture."""
+    from mindie_agent.profiler.analyze.dvfs_provenance import (
+        detect_pipe_utilization_present,
+        extract_capture_mode_provenance,
+        extract_dvfs_evidence,
+    )
+    from mindie_agent.profiler.sources.capture_bundle import read_capture_evidence
+    from mindie_agent.profiler.sources.errors import ProfilerSchemaError
+
+    root = Path(capture_root).expanduser().resolve()
+    directory = root.parent if root.is_file() else root
+    evidence = None
+    if root.exists():
+        try:
+            evidence = read_capture_evidence(root)
+        except TimeoutError:
+            raise
+        except (ProfilerSchemaError, OSError) as exc:
+            record_degraded("adapter_capture_evidence_unreadable", str(exc), component="integrations.profiler")
+    resolved_db_paths = list(db_paths)
+    if not resolved_db_paths:
+        for parent in (directory, directory / "ASCEND_PROFILER_OUTPUT"):
+            if (db_candidate := parent / "ascend_pytorch_profiler.db").is_file():
+                resolved_db_paths.append(db_candidate)
+    dvfs = extract_dvfs_evidence(
+        directory, evidence=evidence, trace_paths=trace_paths, db_paths=resolved_db_paths,
+    )
+    mode = extract_capture_mode_provenance(directory, evidence=evidence)
+    return dvfs, mode, detect_pipe_utilization_present(csv_paths)
+
+
+def report_capture_provenance(
+    report: Mapping[str, Any],
+) -> tuple[DvfsEvidence, CaptureModeProvenance, bool | None]:
+    """Project typed DVFS and capture-mode contracts from a C7 profile summary report."""
+    from mindie_agent.profiler.sim_export.sim_bridge_catalog import _report_capture_provenance
+
+    return _report_capture_provenance(report)
+
+
 def analyze_trace_for_calibration(
     trace_target: str | Path,
     *,
@@ -758,6 +816,7 @@ def analyze_trace_for_calibration(
     selection: Literal["auto_step", "full_range"] = "auto_step",
 ) -> dict[str, Any]:
     from mindie_agent.profiler.analyze.analyze import analyze_profile
+    from mindie_agent.profiler.analyze.dvfs_provenance import capture_mode_to_dict, dvfs_to_dict
     from mindie_agent.profiler.sources.events import ProfilerUsageError
 
     if selection not in ("auto_step", "full_range"):
@@ -773,6 +832,12 @@ def analyze_trace_for_calibration(
     )
     if selection == "auto_step" and report.get("aggregate_only") is True:
         raise ProfilerUsageError("Aggregate captures require explicit full-range calibration")
+    dvfs, mode, pipe = report_capture_provenance(report)
+    report["dvfs"] = dvfs_to_dict(dvfs)
+    report["observed_aicore_freq_mhz"] = dvfs.observed_aicore_freq_mhz
+    report["capture_mode"] = capture_mode_to_dict(mode)
+    if pipe is not None:
+        report["pipe_utilization_present"] = pipe
     report["calibration_window_selection"] = selection
     return report
 
@@ -787,35 +852,36 @@ def calibration_chip_topology(sku: str):
         raise ValueError(str(exc)) from exc
 
 
-def _sim_export_services():
-    from functools import cache
+def model_catalog() -> dict[str, Any]:
+    """Return canonical Sim model and preset keys with their aliases."""
+    from mindie_agent.sim.model_catalog import (
+        ARCHITECTURE_PRESET_ALIASES,
+        ARCHITECTURE_PRESET_CATALOG,
+        CATALOG_MODEL_KEYS,
+        MODEL_ALIASES,
+    )
 
+    return {
+        "catalog_keys": sorted(CATALOG_MODEL_KEYS),
+        "preset_keys": sorted(ARCHITECTURE_PRESET_CATALOG),
+        "aliases": {**ARCHITECTURE_PRESET_ALIASES, **MODEL_ALIASES},
+    }
+
+
+def _sim_export_services():
     from mindie_agent.profiler.sim_export import SimExportServices
 
     from .context import parse_launch_script
-
-    @cache
-    def model_catalog():
-        from mindie_agent.sim.model_catalog import (
-            ARCHITECTURE_PRESET_ALIASES,
-            ARCHITECTURE_PRESET_CATALOG,
-            CATALOG,
-            MODEL_ALIASES,
-        )
-
-        return {
-            "catalog_keys": sorted(str(k) for k in CATALOG),
-            "preset_keys": sorted(str(k) for k in ARCHITECTURE_PRESET_CATALOG),
-            "aliases": {
-                **{str(k): str(v) for k, v in ARCHITECTURE_PRESET_ALIASES.items()},
-                **{str(k): str(v) for k, v in MODEL_ALIASES.items()},
-            },
-        }
 
     def compose_case(*args, **kwargs):
         from mindie_agent.sim.compose import compose_case
 
         return compose_case(*args, **kwargs)
+
+    def validate_case(case: Mapping[str, Any]) -> None:
+        from mindie_agent.sim.prediction.structure import parse_case
+
+        parse_case(case)
 
     def export_structure(*args, **kwargs):
         from mindie_agent.sim.public import api as _api  # noqa: F401 - initialize Sim SDK
@@ -853,6 +919,7 @@ def _sim_export_services():
         op_spec=op_spec,
         simulate_native_call=simulate_native_call,
         parse_launch=parse_launch_script,
+        validate_case=validate_case,
     )
 
 

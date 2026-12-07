@@ -23,12 +23,14 @@
 """
 from __future__ import annotations
 
+from dataclasses import replace
+
+from mindie_agent.sim.ir.total_values import Slot, EMPTY_SLOT
 from mindie_agent.sim.backends import parse_hardware
 from mindie_agent.sim.backends.ascend import profiles
-from mindie_agent.sim.prediction.graph_analysis import graph_costs
+from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.prediction.mechanism import Work
-from mindie_agent.sim.prediction.operators.recipe_book import build_recipe_book
-from mindie_agent.sim.prediction.program import KernelProgram, RecipeBook, Stage
+from mindie_agent.sim.prediction.program import KernelProgram, Stage
 from mindie_agent.sim.prediction.structure import parse_case
 from mindie_agent.sim.schema.case import Case
 from mindie_agent.sim.schema.hardware import Hardware
@@ -120,12 +122,15 @@ def op(name: str, recipe: str, stream: str = "main") -> OpSpec:
 
 
 def run(case, ops, recipes, *, primitive_table=None, **kwargs) -> dict:
-    book = build_recipe_book(recipes)
+    programs = CanonicalOriginSpine.replay_recipes(overrides=recipes)
     if primitive_table is not None and "evaluation" not in kwargs:
-        from mindie_agent.sim.prediction.evaluation import EvaluationContext
-        kwargs["evaluation"] = EvaluationContext.create(case, book, primitive_table=primitive_table)
-    result = graph_costs(case, tuple(ops), recipes=book,
-                         isolated=False, trace_limit=200, **kwargs)
+        context = CanonicalOriginSpine.replay_context(case, primitive_table=Slot.of(primitive_table) if primitive_table is not None else EMPTY_SLOT)
+        kwargs["evaluation"] = replace(
+            context, bindings=context.bindings.with_recipes(programs), recipe_origin="caller",
+        )
+    result = CanonicalOriginSpine.evaluate_graph_costs(
+        case, tuple(ops), recipes=programs, isolated=False, trace_limit=200, **kwargs,
+    )
     assert result["execution"]["live_tasks"] == 0
     assert result["execution"]["live_programs"] == 0
     assert not any(result["execution"]["live_allocated"].values())

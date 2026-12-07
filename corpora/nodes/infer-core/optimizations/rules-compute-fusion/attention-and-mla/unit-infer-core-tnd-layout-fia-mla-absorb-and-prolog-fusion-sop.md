@@ -6,7 +6,6 @@ conditions:
   - Atlas_A2
   - Atlas_A3
   - Ascend_950
-  - Ascend_310P
 domain_path: infer-core/optimizations/rules-compute-fusion/attention-and-mla
 evidence_strength: software_contract
 id: unit-infer-core-tnd-layout-fia-mla-absorb-and-prolog-fusion-sop
@@ -28,7 +27,7 @@ provenance:
   source_locator: cann/cannbot-knowledge@be5882ef29fa9943305085652d2025a038ba491c:knowledge/model/inference/optimizations/experience/rules/tnd_packed_sequence_standard_and_bsnd_shim.md
   source_type: cannbot_optimization_rule_distillation
   supersedes: []
-revision: 1
+revision: 2
 schema: mindie-graded-unit/1
 tier: L2
 title: 'Inference optimization rules Part 1A (Attention & MLA Fusion): TND packed

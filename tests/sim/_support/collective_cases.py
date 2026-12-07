@@ -26,6 +26,9 @@ from dataclasses import replace
 from itertools import combinations
 
 from mindie_agent.sim import target_graphs
+from mindie_agent.sim.ir.domain_types import AxisName
+from mindie_agent.sim.ir.op_contracts import EMPTY_OP_SHARDING_CONTRACT
+from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.structure import parse_case
 from mindie_agent.sim.prediction.topology import Topology
 from mindie_agent.sim.schema.operators import OpSpec
@@ -54,10 +57,10 @@ def case(*, dp=1, tp=1, pp=1, ep=1, prompt=4, output=3, requests=None):
     }
 
 
-def exchange(volume, *, family="alltoall", axis="tp", stage=0, metadata=()):
+def exchange(volume, *, family="alltoall", axis="tp", stage=0, sharding=EMPTY_OP_SHARDING_CONTRACT):
     """One explicit collective of ``volume`` per-rank link bytes on ``axis``."""
     return OpSpec("exchange", family, "prefill", stage, 0, (), (1,), (1,), (1,), (1,),
-                  link_bytes=volume, metadata=(("group_axis", axis),) + metadata)
+                  link_bytes=volume, sharding=replace(sharding, group_axis=Slot.of(AxisName(axis))))
 
 
 def topology(raw):
@@ -120,11 +123,13 @@ def declared(expansion="AIV", template="mesh_oneshot", *, ranks=2, blocks=64):
 
 
 def isolated_calls(raw):
-    """Decode body ops carrying ``hccl_source_group``, deps restricted to the kept set."""
+    """Decode body ops with a bound HCCL protocol, deps restricted to the kept set."""
     graphs = target_graphs(raw, phase="decode", tokens=1, context=16, scope="body")
     selected = {}
     for rank, ops in graphs.items():
-        keep = [op for op in ops if "hccl_source_group" in dict(op.metadata)]
+        keep = [op for op in ops if op.execution.transport.present
+                and op.execution.transport.value.collective.present
+                and op.execution.transport.value.collective.value.protocol.present]
         ids = {op.op_id for op in keep}
         selected[rank] = tuple(replace(op, deps=tuple(d for d in op.deps if d in ids))
                                for op in keep)

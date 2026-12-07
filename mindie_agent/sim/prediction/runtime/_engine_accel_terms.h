@@ -108,8 +108,8 @@ typedef struct {
     uint64_t fifo_owner_seq;
 } msim_capacity_row;
 
-#define MSIM_TERMS_ABI_VERSION 4u
-#define MSIM_TERMS_ABI_PROBE_CELLS 16u
+#define MSIM_TERMS_ABI_VERSION 5u
+#define MSIM_TERMS_ABI_PROBE_CELLS 28u
 
 typedef struct {
     uint64_t occurrence;
@@ -137,7 +137,7 @@ static uint64_t msim_ms_to_ns_even(double t_ms)
 {
     double scaled = t_ms * 1000000.0;
     double fl, frac, rounded;
-    if (!isfinite(scaled) || scaled <= 0.0) return 0u;
+    if (isnan(scaled) || scaled <= 0.0) return 0u;
     if (scaled >= 18446744073709551616.0) return UINT64_MAX;
     fl = floor(scaled);
     frac = scaled - fl;
@@ -148,26 +148,67 @@ static uint64_t msim_ms_to_ns_even(double t_ms)
     return (uint64_t)rounded;
 }
 
-static bool msim_emit_obs_service(
+static void msim_emit_obs_service(
     msim_ctx *c, double t0_ms, double t1_ms, uint64_t task_seq,
     uint32_t pipe_id, uint32_t owner_id, double used)
 {
-    msim_obs *rec;
-    if (c->obs_buf == NULL) return true;
-    if (c->obs_count >= c->obs_cap) {
-        c->obs_overflow++;
-        return false;
+    msim_obs rec = {
+        .t_start_ns = msim_ms_to_ns_even(t0_ms),
+        .t_end_ns = msim_ms_to_ns_even(t1_ms),
+        .task_id = task_seq,
+        .occ_id = task_seq,
+        .pred_task_id = UINT64_MAX,
+        .work_done = used,
+        .pipe_id = pipe_id,
+        .owner_id = owner_id,
+        .kind = MSIM_OBS_SERVICE,
+        .sync_kind = MSIM_SYNC_NONE,
+    };
+    msim_obs_clock clock = {t0_ms, t1_ms};
+    if (c->obs_emitted >= c->obs_budget) { c->obs_overflow++; return; }
+    if (c->obs_count < c->obs_cap) {
+        c->obs_buf[c->obs_count] = rec;
+        c->obs_clocks[c->obs_count++] = clock;
+    } else {
+        if (!msim_grow(&c->obs_pending, &c->obs_pending_cap,
+                       (int32_t)c->obs_pending_count + 1, sizeof(msim_obs_pending))) {
+            c->obs_overflow++;
+            return;
+        }
+        c->obs_pending[c->obs_pending_count++] = (msim_obs_pending){rec, clock};
     }
-    rec = &c->obs_buf[c->obs_count++];
-    rec->t_start_ns = msim_ms_to_ns_even(t0_ms);
-    rec->t_end_ns = msim_ms_to_ns_even(t1_ms);
-    rec->task_id = task_seq;
-    rec->pipe_id = pipe_id;
-    rec->owner_id = owner_id;
-    rec->kind = MSIM_OBS_SERVICE;
-    rec->reason_code = 0;
-    rec->work_done = used;
+    c->obs_emitted++;
+}
+
+static bool msim_flush_obs_pending(msim_ctx *c)
+{
+    while (c->obs_cursor < c->obs_pending_count && c->obs_count < c->obs_cap) {
+        const msim_obs_pending *pending = &c->obs_pending[c->obs_cursor++];
+        c->obs_buf[c->obs_count] = pending->rec;
+        c->obs_clocks[c->obs_count++] = pending->clock;
+    }
+    if (c->obs_cursor < c->obs_pending_count) return false;
+    c->obs_cursor = c->obs_pending_count = 0;
     return true;
+}
+
+static void msim_emit_link_service(msim_ctx *c, const msim_link *l,
+                                   double now, double next_time, double used)
+{
+    uint64_t seq = c->task[l->task].seq;
+    int32_t n = unit_len(c, l), u;
+    double prev = 0.0;
+    if (c->obs_mode == MSIM_OBS_ARCHETYPE_REP) {
+        msim_emit_obs_service(c, now, next_time, seq, (uint32_t)l->res,
+                              (uint32_t)unit_at(c, l, 0), used);
+        return;
+    }
+    for (u = 0; u < n; u++) {
+        double cumulative = u + 1 == n ? used : used * ((double)(u + 1) / (double)n);
+        msim_emit_obs_service(c, now, next_time, seq, (uint32_t)l->res,
+                              (uint32_t)unit_at(c, l, u), cumulative - prev);
+        prev = cumulative;
+    }
 }
 
 /* When embedded by the sanitizer harness under renamed symbols, omit exported
@@ -200,6 +241,18 @@ MSIM_EXPORT int32_t msim_terms_abi_probe(uint64_t *out, size_t nout)
     out[13] = (uint64_t)sizeof(msim_slot_gen);
     out[14] = (uint64_t)offsetof(msim_slot_gen, consumer_count);
     out[15] = (uint64_t)sizeof(msim_dep);
+    out[16] = offsetof(msim_obs, t_start_ns);
+    out[17] = offsetof(msim_obs, t_end_ns);
+    out[18] = offsetof(msim_obs, task_id);
+    out[19] = offsetof(msim_obs, occ_id);
+    out[20] = offsetof(msim_obs, pred_task_id);
+    out[21] = offsetof(msim_obs, pipe_id);
+    out[22] = offsetof(msim_obs, owner_id);
+    out[23] = offsetof(msim_obs, kind);
+    out[24] = offsetof(msim_obs, reason_code);
+    out[25] = offsetof(msim_obs, stage_id);
+    out[26] = offsetof(msim_obs, phase_and_slot);
+    out[27] = offsetof(msim_obs, sync_kind);
     return 0;
 }
 
@@ -277,20 +330,49 @@ MSIM_EXPORT int32_t msim_validate_access(const msim_access *acc)
     return 0;
 }
 
-/* Attach or detach caller-owned observation buffer on ``msim_ctx``. */
-MSIM_EXPORT int32_t msim_set_obs_buffer(void *ctx, msim_obs *buf, uint32_t cap)
+/* The caller owns the wire buffer. The context owns the exact clock sidecar
+ * for legacy observers and any outstanding records of the current interval. */
+MSIM_EXPORT int32_t msim_configure_obs(void *ctx, msim_obs *buf, uint32_t cap,
+                                      uint32_t mode, size_t byte_budget)
 {
     msim_ctx *c = (msim_ctx *)ctx;
+    msim_obs_clock *clocks = NULL;
     if (!ctx_ok(c)) return MSIM_E_STATE;
-    if (buf == NULL && cap > 0) return MSIM_E_RANGE;
-    c->obs_buf = buf;
-    c->obs_cap = cap;
-    c->obs_count = 0;
-    c->obs_overflow = 0;
+    if (mode > MSIM_OBS_ALL || cap > MSIM_OBS_MAX_RECORDS
+        || byte_budget / sizeof(msim_obs) > MSIM_OBS_MAX_RECORDS
+        || (mode != MSIM_OBS_OFF && (buf == NULL || cap == 0))) return MSIM_E_RANGE;
+    if (mode != MSIM_OBS_OFF) {
+        clocks = msim_zalloc(cap, sizeof(msim_obs_clock));
+        if (clocks == NULL) return MSIM_E_ARITH;
+    }
+    free(c->obs_clocks);
+    free(c->obs_pending);
+    c->obs_pending = NULL;
+    c->obs_pending_cap = 0;
+    c->obs_clocks = clocks;
+    c->obs_buf = clocks != NULL ? buf : NULL;
+    c->obs_cap = clocks != NULL ? cap : 0;
+    c->obs_mode = (uint8_t)mode;
+    c->obs_budget = byte_budget / sizeof(msim_obs);
+    c->obs_count = c->obs_emitted = c->obs_overflow = 0;
+    c->obs_pending_count = c->obs_cursor = 0;
     return 0;
 }
 
-/* Return filled observation count and reset write cursor & overflow counter. */
+MSIM_EXPORT int32_t msim_set_obs_buffer(void *ctx, msim_obs *buf, uint32_t cap)
+{
+    if (buf == NULL && cap > 0) return MSIM_E_RANGE;
+    return msim_configure_obs(ctx, buf, cap, cap ? MSIM_OBS_ALL : MSIM_OBS_OFF,
+                              MSIM_OBS_MAX_RECORDS * sizeof(msim_obs));
+}
+
+MSIM_EXPORT const msim_obs_clock *msim_obs_clock_data(void *ctx)
+{
+    msim_ctx *c = (msim_ctx *)ctx;
+    return ctx_ok(c) ? c->obs_clocks : NULL;
+}
+
+/* Return the readable ring prefix. Pending emission is resumed by run. */
 MSIM_EXPORT uint32_t msim_drain_obs(void *ctx, uint32_t *out_overflow)
 {
     msim_ctx *c = (msim_ctx *)ctx;
@@ -299,10 +381,10 @@ MSIM_EXPORT uint32_t msim_drain_obs(void *ctx, uint32_t *out_overflow)
         if (out_overflow != NULL) *out_overflow = 0;
         return 0;
     }
-    n = c->obs_count;
-    if (out_overflow != NULL) *out_overflow = c->obs_overflow;
-    c->obs_count = 0;
-    c->obs_overflow = 0;
+    n = (uint32_t)c->obs_count;
+    if (out_overflow != NULL)
+        *out_overflow = c->obs_overflow > UINT32_MAX ? UINT32_MAX : (uint32_t)c->obs_overflow;
+    c->obs_count = c->obs_overflow = 0;
     return n;
 }
 
@@ -321,7 +403,7 @@ MSIM_EXPORT int32_t msim_config_rows(
         if (!isfinite(rows[i].capacity) || rows[i].capacity < 0.0)
             return MSIM_E_VALUE;
     }
-    if (nrows > 0 && !msim_grow((void **)&c->pt_rows, &c->pt_row_cap,
+    if (nrows > 0 && !msim_grow(&c->pt_rows, &c->pt_row_cap,
                                 (int32_t)nrows, sizeof(msim_capacity_row)))
         return MSIM_E_RANGE;
     if (nrows > 0) memcpy(c->pt_rows, rows, (size_t)nrows * sizeof(msim_capacity_row));
@@ -378,16 +460,16 @@ MSIM_EXPORT int32_t msim_prepare_terms(
         if (!isfinite(dels[i].work_per_z) || dels[i].work_per_z < 0.0)
             return MSIM_E_VALUE;
     }
-    if (nprogs > 0 && !msim_grow((void **)&c->pt_progs, &c->pt_prog_cap,
+    if (nprogs > 0 && !msim_grow(&c->pt_progs, &c->pt_prog_cap,
                                  (int32_t)nprogs, sizeof(msim_progress)))
         return MSIM_E_RANGE;
-    if (nterms > 0 && !msim_grow((void **)&c->pt_terms, &c->pt_term_cap,
+    if (nterms > 0 && !msim_grow(&c->pt_terms, &c->pt_term_cap,
                                  (int32_t)nterms, sizeof(msim_term)))
         return MSIM_E_RANGE;
-    if (ndels > 0 && !msim_grow((void **)&c->pt_dels, &c->pt_del_cap,
+    if (ndels > 0 && !msim_grow(&c->pt_dels, &c->pt_del_cap,
                                 (int32_t)ndels, sizeof(msim_delivery)))
         return MSIM_E_RANGE;
-    if (ncounters > 0 && !msim_grow((void **)&c->pt_ctrs, &c->pt_ctr_cap,
+    if (ncounters > 0 && !msim_grow(&c->pt_ctrs, &c->pt_ctr_cap,
                                     (int32_t)ncounters, sizeof(double)))
         return MSIM_E_RANGE;
     if (nprogs > 0) memcpy(c->pt_progs, progs, (size_t)nprogs * sizeof(msim_progress));

@@ -17,7 +17,6 @@ from pathlib import Path
 import pytest
 from mindie_agent.contracts.abi_derivation import CaptureContext
 from mindie_agent.core.sqlite import SqlitePolicy, open_database
-from mindie_agent.profiler.abi import abi_enrichment
 from mindie_agent.profiler.abi.abi_enrichment import (
     capture_context_from_mapping,
     derive_row_abi_invocation,
@@ -55,7 +54,7 @@ def _square_matmul() -> Event:
 
 
 @pytest.mark.tier0
-def test_enrich_events_deduplicates_exact_signatures(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_enrich_events_deduplicates_exact_signatures() -> None:
     event = _square_matmul()
     assert event.abi_invocation is None
     later = replace(event, start_ns=30, end_ns=40, task_id="3")
@@ -64,14 +63,6 @@ def test_enrich_events_deduplicates_exact_signatures(monkeypatch: pytest.MonkeyP
     existing_spec = derive_row_abi_invocation({"op_type": "MatMul", "attrs": {"transpose_b": True}})
     prior = replace(event, abi_invocation=existing_spec)
 
-    calls = []
-    derive = abi_enrichment.derive_captured_abi_invocation
-
-    def tracked_derivation(**kwargs):
-        calls.append(kwargs)
-        return derive(**kwargs)
-
-    monkeypatch.setattr(abi_enrichment, "derive_captured_abi_invocation", tracked_derivation)
     source = (prior, event, later, alias, db_event)
     enriched = enrich_events_abi(source)
     assert all(result is original for result, original in zip(enriched, source, strict=True))
@@ -87,10 +78,11 @@ def test_enrich_events_deduplicates_exact_signatures(monkeypatch: pytest.MonkeyP
     assert spec.attr_map()["transpose_b"].provenance == "unobserved"
     assert spec.attr_map()["transpose_b"].value is None
     assert spec.missing_required_attrs == ("transpose_b",)
-    assert len(calls) == 3
+    assert len({id(item.abi_invocation) for item in enriched[1:]}) == 3
 
-    enrich_events_abi(enriched)
-    assert len(calls) == 3
+    invocations = tuple(item.abi_invocation for item in enriched)
+    assert all(item.abi_invocation is spec_before for item, spec_before in
+               zip(enrich_events_abi(enriched), invocations, strict=True))
     override = replace(event, abi_invocation=None)
     enrich_events_abi([override], source_origin="captured_json")
     assert override.abi_invocation.source_origin == "captured_json"

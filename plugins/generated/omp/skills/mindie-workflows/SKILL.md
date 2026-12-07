@@ -11,6 +11,7 @@ description: On-demand resumable Ascend NPU workflows (profile-capture, calibrat
 
 1. **Profiling Capture (`profile-capture`)**
    - Offline `msprof`, `framework_torch_npu`, CANN 9.x `cann9_mspti_fast` / `cann9_aclprof_deep`, and `online_http` (`/start_profile`..`/stop_profile`) sweeps with monotone OOM-dominance pruning, campaign/attempt-isolated trace directories, and Zero-Raw-Pull post-capture anomaly analysis.
+   - For a one-shot capture, use `mindie profiler capture`.
    - Mode-specific inputs (`--command` for `msprof`/`framework_torch_npu`, `--endpoint` for `online_http`) are validated upfront, including under `--dry-run`.
    - Example:
      `mindie workflow profile-capture --mode msprof --target <alias> --command "<cmd>" --shapes "1x1024,4x2048" --max-failures 3 --json`
@@ -37,6 +38,7 @@ description: On-demand resumable Ascend NPU workflows (profile-capture, calibrat
    - Harmonized flags across advisor & ceiling: `--num-devices`/`--num-cards`, `--kv-cache-dtype`/`--kv-dtype`, `--analytical-preview`/`--analytical-only`, `--out`/`--output`, `--campaign-id`/`--campaign`.
    - Example:
      `mindie workflow model-ceiling --model <model_dir|blueprint.json|catalog_id> --skus Ascend910B4,Ascend910_9392 --out ./ceiling --json`
+   - Read the structured `tiered_optimization_ladder` from L1 through L5, `codesign_opportunities`, `kernel_actions` in `agent_brief.json`, and `ceiling_report.v1.json` when available. Synthesize a recommendation from the measured or modeled latency deltas, critical-path exposure, HBM traffic, launch count, SRAM proofs, and SLA and capacity limits. Explain which changes compose, which assumptions still need verification, and what measurement would resolve them.
    - Cross-SKU bundle mismatches fail closed with exit `2` (`CALIBRATION_SKU_MISMATCH`) unless `--allow-cross-sku-overlay` is passed (stamping `user-calibrated-bundle-cross-sku-warning`). Pass explicit `--analytical-preview` / `--analytical-only` for fast analytical roofline lower bounds without full causal simulation.
 
 ## 2. Surfaces: CLI-First Primary & Opt-In MCP (`--surface workflow`)

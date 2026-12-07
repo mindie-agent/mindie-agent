@@ -21,42 +21,45 @@
 from __future__ import annotations
 
 import ast
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
-from functools import partial
-from importlib import import_module
-from inspect import unwrap
+import gc
 import json
-from math import isfinite
-from pathlib import Path, PurePosixPath
 import re
 import sys
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from functools import lru_cache, partial
+from importlib import import_module
+from inspect import unwrap
+from math import isfinite
+from pathlib import Path, PurePosixPath
+from threading import RLock
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from mindie_agent.sim.hub.leaf_registry import DefaultLeafFamilyRegistry
+    from mindie_agent.sim.hub.spine import ResolvedStepEnvironment
+    from mindie_agent.sim.ir.leaf_program import LeafExecutionProgram
+    from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
     from mindie_agent.sim.prediction.runtime.memory_physics import MemoryAccessPattern
 
-_STRICT_OWNED_RECIPE_MODULES = frozenset({
-    'mindie_agent.sim.prediction.operators.sparse_indexer.bf16_lightning',
-    'mindie_agent.sim.prediction.operators.linear_attention.gdn_decode',
-})
 _OWNER_MODULE_PREFIXES = ('mindie_agent.sim.prediction.operators.', 'mindie_agent.sim.prediction.sharding.')
+# Specialized leaf families can share an operator package.
+_LEAF_FAMILY_PACKAGES = {
+    "aicpu_comm": "collectives",
+    "paired_mla_attention_analytic": "mla",
+    "pcp_sparse_mla_prefill": "mla",
+}
 _NON_DEVICE_INFRA_RECIPES = frozenset({
-    ('mindie_agent.sim.prediction.physical_recipe_registry', "ControlSyncRecipe"),
     ('mindie_agent.sim.prediction.program.binding', "TransferRecipe"),
     ('mindie_agent.sim.prediction.program.recipes', "HostStaging"),
     ('mindie_agent.sim.prediction.program.recipes', "RecurrentScan"),
-    # Transport-only programs and a single-resource service adapter.
     ('mindie_agent.sim.prediction.collectives.ring_pairwise', "OneShotCollective"),
     ('mindie_agent.sim.prediction.collectives.ring_pairwise', "PairwiseCollective"),
     ('mindie_agent.sim.prediction.collectives.ring_pairwise', "RingCollective"),
 })
-_RECIPE_BOOK_PATH = PurePosixPath("mindie_agent/sim/prediction/program/recipes.py")
-_OPERATOR_RECIPE_BOOK_PATH = PurePosixPath("mindie_agent/sim/prediction/operators/recipe_book.py")
-_PHYSICAL_REGISTRY_PATH = PurePosixPath("mindie_agent/sim/prediction/physical_recipe_registry.py")
-_IMPLEMENTATION_PATH = PurePosixPath("mindie_agent/sim/prediction/program/implementation_registry.py")
-_SHIPPED_RECIPE_CASE = PurePosixPath("tests/sim/fixtures/qwen38-a5.json")
-_LEGACY_SHIPPED_RECIPE_CASE = PurePosixPath("examples/cases/qwen38-a5.json")
+_LEAF_REGISTRY_PATH = PurePosixPath("mindie_agent/sim/hub/leaf_registry.py")
+_SPINE_PATH = PurePosixPath("mindie_agent/sim/hub/spine.py")
+_SHIPPED_CASE = PurePosixPath("tests/sim/fixtures/qwen38-a5.json")
 _GATE_PATH = PurePosixPath("scripts/ci/sim/check_arch_governance.py")
 
 
@@ -93,12 +96,12 @@ HEURISTIC_IDENTIFIER_RE = re.compile(
 CAMEL_CASE_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 
 #: Lock B downward ratchet on flat top-level ``mindie_agent/sim/prediction/*.py`` files
-#: (+25% headroom over post-Wave-7 count of 38; any uncontrolled sprawl fails AG008).
+#: (+25% headroom over baseline count of 38; any uncontrolled sprawl fails AG008).
 MAX_FLAT_PREDICTION_MODULES = 48
 #: Bounded package directory fan-out ceiling for governed ``operators/<family>/``
 #: packages (+25% evolution headroom over 20; unlimited new operator families).
 MAX_OPERATOR_PACKAGE_FILES = 25
-#: Top-level ``mindie_agent/sim/*.py`` ceiling (+25% evolution headroom over post-Wave-7 count of 20).
+#: Top-level ``mindie_agent/sim/*.py`` ceiling (+25% evolution headroom over baseline count of 20).
 MAX_TOPLEVEL_MODULES = 25
 #: Bounded ``mindie_agent/sim/onboarding/**/*.py`` footprint (+25% headroom over 6 / 4,127).
 MAX_ONBOARDING_FILES = 8
@@ -211,17 +214,16 @@ def _assert_zero_upward_waivers() -> None:
 
 _assert_zero_upward_waivers()
 _AG011_DISPATCH_ROOTS = frozenset({
+    'mindie_agent.sim.hub.spine',
+    'mindie_agent.sim.hub.leaf_registry',
+    'mindie_agent.sim.hub.abi_resolver',
     'mindie_agent.sim.prediction.spine',
     'mindie_agent.sim.prediction.frontend',
     'mindie_agent.sim.prediction.frontend.body',
     'mindie_agent.sim.prediction.frontend.iteration',
     'mindie_agent.sim.prediction.program.recipes',
-    'mindie_agent.sim.prediction.operators.recipe_book',
-    'mindie_agent.sim.prediction.physical_recipe_registry',
-    'mindie_agent.sim.prediction.program.implementation_registry',
     'mindie_agent.sim.prediction.body_defaults',
     'mindie_agent.sim.prediction.call_builders',
-    'mindie_agent.sim.prediction.operators.registry',
     'mindie_agent.sim.prediction.operators',
     'mindie_agent.sim.prediction.runtime.engine',
     'mindie_agent.sim.compose.operator_defaults',
@@ -248,20 +250,156 @@ def _is_governed_family_path(rel: PurePosixPath) -> tuple[bool, str | None, str]
     return False, None, rel.name
 
 
+@lru_cache(maxsize=1024)
+def _parse_module(key: tuple[str, int, int] | None, text: str) -> ast.Module | None:
+    try:
+        return ast.parse(text)
+    except SyntaxError:
+        return None
+
+
+def parse_cached_module(path: Path, text: str | None = None) -> ast.Module | None:
+    """Return a shared read-only AST. Only source-derived indices may be attached."""
+    try:
+        resolved = path.resolve()
+        stat = resolved.stat()
+    except TimeoutError:
+        raise
+    except (OSError, RuntimeError):
+        key = None
+    else:
+        key = (str(resolved), stat.st_size, stat.st_mtime_ns)
+    if text is None:
+        text = path.read_text(encoding="utf-8")
+    # Include the exact source to handle revision blobs and same-stat edits.
+    return _parse_module(key, text)
+
+
+_PARSE_BATCH_LOCK = RLock()
+
+
+def parse_cached_modules(sources: Sequence[tuple[Path, str]]) -> list[ast.Module | None]:
+    """Avoid collecting the growing, reachable AST graph during bulk parsing."""
+    with _PARSE_BATCH_LOCK:
+        enabled = gc.isenabled()
+        if not enabled:
+            return [parse_cached_module(path, text) for path, text in sources]
+        misses = _parse_module.cache_info().misses
+        gc.disable()
+        try:
+            trees = [parse_cached_module(path, text) for path, text in sources]
+            # Promote a large cold batch together before allocating rule
+            # indices. Warm scans reuse the trees already in old generations.
+            if _parse_module.cache_info().misses - misses > 100:
+                gc.collect()
+            return trees
+        finally:
+            gc.enable()
+
+
+def _breadth_first(root: ast.AST) -> list[ast.AST]:
+    """Collect nodes in ast.walk order with one pass over their fields."""
+    nodes = [root]
+    append = nodes.append
+    for node in nodes:
+        for field in node._fields:
+            value = getattr(node, field, None)
+            if isinstance(value, ast.AST):
+                append(value)
+            elif isinstance(value, list):
+                for item in value:
+                    if isinstance(item, ast.AST):
+                        append(item)
+    return nodes
+
+
+def _walk_nodes(tree: ast.Module) -> tuple[ast.AST, ...]:
+    """Reuse breadth-first descendants for the lifetime of a read-only parsed module."""
+    nodes = getattr(tree, "_governance_walk_nodes", None)
+    if nodes is None:
+        walk = _breadth_first(tree)
+        del walk[0]  # Exclude the module itself to avoid a reference cycle.
+        tree._governance_walk_nodes = nodes = tuple(walk)
+    return nodes
+
+
+_DEFINITION_TYPES = (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+_IMPORT_TYPES = (ast.Import, ast.ImportFrom)
+_IMPORT_CALL_TYPES = (*_IMPORT_TYPES, ast.Call)
+_ASSIGN_TYPES = (ast.Assign, ast.AnnAssign, getattr(ast, "TypeAlias", None))
+AG002_NODE_TYPES = (*_IMPORT_CALL_TYPES, ast.Attribute)
+AG020_A_NODE_TYPES = (*AG002_NODE_TYPES, *_DEFINITION_TYPES, *_ASSIGN_TYPES)
+_AG009_NODE_TYPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Call, ast.Assign, ast.AnnAssign, ast.BoolOp)
+
+
+_INDEXED_GROUPS = (
+    _DEFINITION_TYPES, _IMPORT_TYPES, _IMPORT_CALL_TYPES, (*_IMPORT_TYPES, ast.Constant), AG002_NODE_TYPES,
+    AG020_A_NODE_TYPES, _AG009_NODE_TYPES, (ast.Call,), (ast.Attribute, ast.Constant),
+    (ast.Constant,), (ast.If, ast.IfExp),
+)
+_GROUPS_BY_TYPE = {
+    kind: tuple(i for i, kinds in enumerate(_INDEXED_GROUPS) if kind in kinds)
+    for kind in {kind for kinds in _INDEXED_GROUPS for kind in kinds}
+}
+
+
+def _nodes_of_types(tree: ast.Module, kinds: tuple) -> tuple:
+    """Return selected descendants in the same order as _walk_nodes."""
+    index = getattr(tree, "_governance_node_index", None)
+    if index is None:
+        buckets: list[list[ast.AST]] = [[] for _ in _INDEXED_GROUPS]
+        groups_for = _GROUPS_BY_TYPE.get
+        for node in _walk_nodes(tree):
+            for bucket in groups_for(type(node), ()):
+                buckets[bucket].append(node)
+        index = dict(zip(_INDEXED_GROUPS, map(tuple, buckets), strict=True))
+        tree._governance_node_index = index
+    return index[kinds]
+
+
+def _call_nodes(tree: ast.Module) -> tuple[ast.Call, ...]:
+    index = getattr(tree, "_governance_node_index", None)
+    if index is not None:
+        return index[ast.Call,]
+    calls = getattr(tree, "_governance_call_nodes", None)
+    if calls is None:
+        tree._governance_call_nodes = calls = tuple(
+            node for node in _breadth_first(tree) if type(node) is ast.Call
+        )
+    return calls
+
+
+def _definition_nodes(tree: ast.Module) -> tuple[ast.AST, ...]:
+    return _nodes_of_types(tree, _DEFINITION_TYPES)
+
+
+def _import_nodes(tree: ast.Module) -> tuple[ast.AST, ...]:
+    return _nodes_of_types(tree, _IMPORT_TYPES)
+
+
+@lru_cache(maxsize=4096)
+def _is_heuristic_identifier(value: str) -> bool:
+    return bool(HEURISTIC_IDENTIFIER_RE.search(CAMEL_CASE_BOUNDARY_RE.sub("_", value)))
+
+
+@lru_cache(maxsize=128)
+def _identifier_fields(kind: type[ast.AST]) -> tuple[str, ...]:
+    fields = {"id", "name", "asname", "attr", "arg", "rest", "value"}
+    return tuple(field for field in kind._fields if field in fields)
+
+
 def _check_ag007(rel: PurePosixPath, tree: ast.Module) -> list[Violation]:
     if not _is_governed_family_path(rel)[0]:
         return []
     violations = []
     seen = set()
-    for node in ast.walk(tree):
-        for field, value in ast.iter_fields(node):
-            if field not in {"id", "name", "asname", "attr", "arg", "rest", "value"}:
-                continue
+    for node in _walk_nodes(tree):
+        for field in _identifier_fields(type(node)):
+            value = getattr(node, field, None)
             if not isinstance(value, str) or not value.isidentifier():
                 continue
             key = (node.lineno, value)
-            spelling = CAMEL_CASE_BOUNDARY_RE.sub("_", value)
-            if key not in seen and HEURISTIC_IDENTIFIER_RE.search(spelling):
+            if key not in seen and _is_heuristic_identifier(value):
                 seen.add(key)
                 violations.append(Violation(
                     "AG007", rel, node.lineno, f"AG007:{rel.as_posix()}:{value}",
@@ -298,7 +436,7 @@ def _check_ag006_flat_prediction(rel: PurePosixPath, tree: ast.Module) -> list[V
                         f"flat prediction module must not subclass {bname} ({stmt.name}); "
                         "move into mindie_agent/sim/prediction/operators/<family>/",
                     ))
-    for node in ast.walk(tree):
+    for node in _nodes_of_types(tree, (ast.Call,)):
         if isinstance(node, ast.Call):
             fname = node.func.id if isinstance(node.func, ast.Name) else (
                 node.func.attr if isinstance(node.func, ast.Attribute) else ""
@@ -322,17 +460,30 @@ _NESTING_STMTS = (ast.For, ast.AsyncFor, ast.While, ast.Try, ast.TryStar, ast.Wi
 
 
 def _declarative_extra_lines(node: ast.AST) -> int:
+    if not node._fields:
+        return 0
+    # An expression or non-definition statement on one line cannot enclose a
+    # multiline table. Definitions may have decorators outside their span.
+    if (
+        isinstance(node, (ast.expr, ast.stmt))
+        and not isinstance(node, _DEFINITION_TYPES)
+        and node.lineno == node.end_lineno
+    ):
+        return 0
     if isinstance(node, (ast.Dict, ast.List, ast.Tuple, ast.Set)) and node.lineno and node.end_lineno:
         span = node.end_lineno - node.lineno + 1
         if span > 1 and not any(isinstance(sub, _NON_DECLARATIVE_EXPR) for sub in ast.walk(node)):
             return span - 1
-    return sum(
-        _declarative_extra_lines(child) for child in ast.iter_child_nodes(node)
-        if not isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
-    )
+    extra = 0
+    for child in ast.iter_child_nodes(node):
+        if not isinstance(child, _DEFINITION_TYPES):
+            extra += _declarative_extra_lines(child)
+    return extra
 
 
 def _max_nesting_depth(node: ast.AST, depth: int = 0) -> int:
+    if isinstance(node, ast.expr) or not node._fields:
+        return depth
     if isinstance(node, ast.If):
         best = depth + 1
         for stmt in node.body:
@@ -367,7 +518,7 @@ def _check_cohesive_readability(rel: PurePosixPath, text: str, tree: ast.Module)
             "AG008", rel, 1, f"AG008:cohesive_role:{pos}",
             f"cohesive module ({line_count}L > {COHESIVE_SOFT_MAX_LINES}L) requires top-{DOCSTRING_HEADER_MAX_LINE} [Role] header",
         ))
-    for node in ast.walk(tree):
+    for node in _definition_nodes(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             end_line = node.end_lineno or node.lineno
             eff = max(1, (end_line - node.lineno + 1) - _declarative_extra_lines(node))
@@ -413,7 +564,7 @@ def _check_ag008_module(
             f"private overflow shard {rel.name!r} is banned; keep cohesive domain logic in its owning module",
         ))
 
-    for node in ast.walk(tree):
+    for node in _definition_nodes(tree):
         if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
             owners = concept_owners.get(node.name)
             if owners is not None and pos not in owners:
@@ -527,7 +678,7 @@ def _check_ag009_silent_physical_defaults(rel: PurePosixPath, tree: ast.Module) 
         return []
     pos = rel.as_posix()
     violations: list[Violation] = []
-    for node in ast.walk(tree):
+    for node in _nodes_of_types(tree, _AG009_NODE_TYPES):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             if node.name in _AG009_FALLBACK_FNS:
                 violations.append(Violation(
@@ -535,14 +686,14 @@ def _check_ag009_silent_physical_defaults(rel: PurePosixPath, tree: ast.Module) 
                     f"silent hardware fallback function {node.name!r} is banned; require explicit machine/die profile",
                 ))
             pos_args = (*node.args.posonlyargs, *node.args.args)
-            for arg, default in zip(pos_args[len(pos_args) - len(node.args.defaults):], node.args.defaults):
+            for arg, default in zip(pos_args[len(pos_args) - len(node.args.defaults):], node.args.defaults, strict=True):
                 if _AG009_PARAM_RE.match(arg.arg) and _is_forbidden_phys_default(default):
                     violations.append(Violation(
                         "AG009", rel, node.lineno, f"AG009:param_default:{pos}:{node.name}:{arg.arg}",
                         f"silent physical default {arg.arg}={ast.unparse(default)} in {node.name}(); "
                         "require explicit hardware parameter or None",
                     ))
-            for arg, default in zip(node.args.kwonlyargs, node.args.kw_defaults):
+            for arg, default in zip(node.args.kwonlyargs, node.args.kw_defaults, strict=True):
                 if default is not None and _AG009_PARAM_RE.match(arg.arg) and _is_forbidden_phys_default(default):
                     violations.append(Violation(
                         "AG009", rel, node.lineno, f"AG009:param_default:{pos}:{node.name}:{arg.arg}",
@@ -725,6 +876,14 @@ def _iter_runtime_import_nodes(stmts: Sequence[ast.stmt]):
                         yield from _iter_runtime_import_nodes(item.body)
 
 
+def _runtime_import_nodes(tree: ast.Module) -> tuple[ast.Import | ast.ImportFrom, ...]:
+    nodes = getattr(tree, "_governance_runtime_import_nodes", None)
+    if nodes is None:
+        nodes = tuple(_iter_runtime_import_nodes(tree.body))
+        tree._governance_runtime_import_nodes = nodes
+    return nodes
+
+
 def _check_ag010_layer_dag(rel: PurePosixPath, tree: ast.Module) -> list[Violation]:
     """Enforce unidirectional L0->L1->L2->L3->L4:stacks->L5:product layer DAG (AG010)."""
     _assert_zero_upward_waivers()
@@ -736,7 +895,7 @@ def _check_ag010_layer_dag(rel: PurePosixPath, tree: ast.Module) -> list[Violati
     pos = rel.as_posix()
     seen: set[str] = set()
     violations: list[Violation] = []
-    for node in _iter_runtime_import_nodes(tree.body):
+    for node in _runtime_import_nodes(tree):
         targets: list[tuple[str, ...]] = []
         if isinstance(node, ast.Import):
             targets.extend(tuple(alias.name.split(".")) for alias in node.names)
@@ -798,7 +957,7 @@ def _check_ag010_package_sccs(
         parts = rel.with_suffix("").parts
         src_layer = _ag010_layer(parts)
         src_pkg = _ag010_scc_package(parts) if src_layer is not None else None
-        for node in _iter_runtime_import_nodes(tree.body):
+        for node in _runtime_import_nodes(tree):
             targets: list[tuple[str, ...]] = []
             if isinstance(node, ast.Import):
                 targets.extend(tuple(alias.name.split(".")) for alias in node.names)
@@ -875,7 +1034,7 @@ def _check_ag011_operator_reachability(
     for mod, tree in mod_to_tree.items():
         rel = mod_to_rel[mod]
         deps: set[str] = set()
-        for node in ast.walk(tree):
+        for node in _nodes_of_types(tree, (*_IMPORT_TYPES, ast.Constant)):
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     parts = alias.name.split(".")
@@ -895,9 +1054,11 @@ def _check_ag011_operator_reachability(
                             cand = ".".join((*base, alias.name))
                             if cand in mod_to_tree:
                                 deps.add(cand)
-            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-                if node.value.startswith('mindie_agent.sim.prediction.operators.') and node.value in mod_to_tree:
-                    deps.add(node.value)
+            elif (
+                isinstance(node, ast.Constant) and isinstance(node.value, str)
+                and node.value.startswith('mindie_agent.sim.prediction.operators.') and node.value in mod_to_tree
+            ):
+                deps.add(node.value)
         edges[mod] = deps
     visited = set(present_roots)
     stack = list(present_roots)
@@ -914,7 +1075,7 @@ def _check_ag011_operator_reachability(
             continue
         violations.append(Violation(
             "AG011", rel, 1, f"AG011:unreachable_operator:{rel.as_posix()}",
-            f"operator module {rel.as_posix()!r} is unreachable from governed IMPLEMENTATIONS/Engine dispatch graph",
+            f"operator module {rel.as_posix()!r} is unreachable from governed leaf/Engine dispatch graph",
         ))
     return violations
 
@@ -947,7 +1108,7 @@ def _is_ag013_model_literal(value: str) -> bool:
 
 
 def _ag013_test_exprs(tree: ast.Module):
-    for node in ast.walk(tree):
+    for node in _nodes_of_types(tree, (ast.If, ast.IfExp)):
         if isinstance(node, (ast.If, ast.IfExp)):
             yield node.test
 
@@ -1015,22 +1176,20 @@ def _check_ag013_anti_hardcoding(rel: PurePosixPath, tree: ast.Module) -> list[V
         if top in {"solve", "sweep", "rewrite", "optimization"}:
             for test in _ag013_test_exprs(tree):
                 for sub in ast.walk(test):
-                    if isinstance(sub, ast.Compare) and any(
-                        isinstance(op, (ast.In, ast.NotIn)) for op in sub.ops
+                    if (
+                        isinstance(sub, ast.Compare)
+                        and any(isinstance(op, (ast.In, ast.NotIn)) for op in sub.ops)
+                        and isinstance(sub.left, ast.Constant) and isinstance(sub.left.value, str)
+                        and _AG013_SUBMODULE_SUFFIX_RE.match(sub.left.value)
                     ):
-                        if (
-                            isinstance(sub.left, ast.Constant)
-                            and isinstance(sub.left.value, str)
-                            and _AG013_SUBMODULE_SUFFIX_RE.match(sub.left.value)
-                        ):
-                            key = (getattr(sub, "lineno", 1), f"suf:{sub.left.value.lower()}")
-                            if key not in seen:
-                                seen.add(key)
-                                violations.append(Violation(
-                                    "AG013", rel, key[0],
-                                    f"AG013:suffix_branch:{pos}:{sub.left.value.lower()}",
-                                    f"ad-hoc op-suffix substring check {sub.left.value!r} is forbidden in {top}; use typed traits",
-                                ))
+                        key = (getattr(sub, "lineno", 1), f"suf:{sub.left.value.lower()}")
+                        if key not in seen:
+                            seen.add(key)
+                            violations.append(Violation(
+                                "AG013", rel, key[0],
+                                f"AG013:suffix_branch:{pos}:{sub.left.value.lower()}",
+                                f"ad-hoc op-suffix substring check {sub.left.value!r} is forbidden in {top}; use typed traits",
+                            ))
     return violations
 
 
@@ -1108,33 +1267,6 @@ def _ag014_match_token(raw: str, *, allow_native_abi: bool = False) -> str | Non
     return token.lower()
 
 
-def _ag014_docstring_ids(tree: ast.Module) -> set[int]:
-    ids: set[int] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
-            if (
-                node.body
-                and isinstance(node.body[0], ast.Expr)
-                and isinstance(node.body[0].value, ast.Constant)
-                and isinstance(node.body[0].value.value, str)
-            ):
-                ids.add(id(node.body[0].value))
-    return ids
-
-
-def _ag014_in_source_ref(node: ast.AST, parents: Mapping[ast.AST, ast.AST]) -> bool:
-    cur: ast.AST | None = node
-    while cur is not None:
-        if isinstance(cur, ast.Call):
-            fn = cur.func.id if isinstance(cur.func, ast.Name) else (
-                cur.func.attr if isinstance(cur.func, ast.Attribute) else ""
-            )
-            if fn in {"SourceRef", "TemplateSourceRef"}:
-                return True
-        cur = parents.get(cur)
-    return False
-
-
 def _ag014_fold_str(node: ast.AST, str_consts: Mapping[str, str]) -> str | None:
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return node.value
@@ -1205,16 +1337,6 @@ def _ag014_extract_any_str_literals(node: ast.AST, str_consts: Mapping[str, str]
     return set()
 
 
-def _ag014_collect_model_spec_aliases(tree: ast.Module) -> frozenset[str]:
-    aliases: set[str] = {"ModelSpec"}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom):
-            for alias in node.names:
-                if alias.name == "ModelSpec":
-                    aliases.add(alias.asname or alias.name)
-    return frozenset(aliases)
-
-
 def _ag014_annotation_is_model_spec(
     ann: ast.AST | None,
     spec_names: frozenset[str] = frozenset({"ModelSpec"}),
@@ -1226,9 +1348,10 @@ def _ag014_annotation_is_model_spec(
             return True
         if isinstance(sub, ast.Attribute) and sub.attr == "ModelSpec":
             return True
-        if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
-            if any(re.search(rf"\b{re.escape(name)}\b", sub.value) for name in spec_names):
-                return True
+        if isinstance(sub, ast.Constant) and isinstance(sub.value, str) and any(
+            re.search(rf"\b{re.escape(name)}\b", sub.value) for name in spec_names
+        ):
+            return True
     return False
 
 
@@ -1305,18 +1428,50 @@ def _ag014_call_is_identity(
     return False
 
 
-def _ag014_scope_stmts(body: Sequence[ast.stmt]):
-    stack: list[ast.AST] = list(reversed(body))
+def _ag014_collect_scopes(
+    tree: ast.Module,
+) -> tuple[list[ast.AST], list[tuple[ast.arguments, list[ast.AST]]], frozenset[str]]:
+    """Collect dispatch candidates and assignment inputs in source traversal order."""
+    module_nodes: list[ast.AST] = []
+    functions: list[tuple[ast.arguments, list[ast.AST]]] = []
+    aliases = {"ModelSpec"}
+    candidate_types = {ast.Assign, ast.AnnAssign, ast.Compare, ast.Call, ast.Match, ast.Subscript}
+    function_types = {ast.FunctionDef, ast.AsyncFunctionDef}
+    ignored_children = {ast.Name, ast.Constant}
+    stack: list[tuple[ast.AST, list[ast.AST] | None]] = [
+        (stmt, module_nodes) for stmt in reversed(tree.body)
+    ]
     while stack:
-        node = stack.pop()
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        node, scope = stack.pop()
+        kind = type(node)
+        if kind in function_types:
+            scope = []
+            functions.append((node.args, scope))
+            stack.extend((stmt, scope) for stmt in reversed(node.body))
             continue
-        yield node
-        children = [
-            c for c in ast.iter_child_nodes(node)
-            if not isinstance(c, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
-        ]
-        stack.extend(reversed(children))
+        if kind is ast.ClassDef:
+            # Class bodies are outside the module scope. Walk them to find methods and aliases.
+            stack.extend((stmt, None) for stmt in reversed(node.body))
+            continue
+        if kind is ast.ImportFrom:
+            aliases.update(alias.asname or alias.name for alias in node.names if alias.name == "ModelSpec")
+            continue
+        if kind is ast.Call:
+            fn = node.func
+            name = fn.id if isinstance(fn, ast.Name) else fn.attr if isinstance(fn, ast.Attribute) else ""
+            if name in {"SourceRef", "TemplateSourceRef"}:
+                continue
+        if scope is not None and kind in candidate_types:
+            scope.append(node)
+        for field in reversed(node._fields):
+            child = getattr(node, field)
+            if isinstance(child, ast.AST) and child._fields and type(child) not in ignored_children:
+                stack.append((child, scope))
+            elif isinstance(child, list):
+                for item in reversed(child):
+                    if isinstance(item, ast.AST) and item._fields and type(item) not in ignored_children:
+                        stack.append((item, scope))
+    return module_nodes, functions, frozenset(aliases)
 
 
 def _ag014_extract_compiled_regex(
@@ -1572,25 +1727,20 @@ def _ag014_check_call(
 
 def _ag014_scan_scope(
     rel: PurePosixPath,
-    body: Sequence[ast.stmt],
+    nodes: Sequence[ast.AST],
     init_tainted: set[str],
     init_var_owners: frozenset[str],
     base_strs: Mapping[str, str],
     base_tables: Mapping[str, frozenset[str]],
     base_str_sets: Mapping[str, frozenset[str]],
     base_regexes: Mapping[str, str],
-    docs: set[int],
-    parents: Mapping[ast.AST, ast.AST],
     emit: Callable[[int, str, str, str], None],
 ) -> None:
-    nodes = list(_ag014_scope_stmts(body))
     str_consts, tables, str_sets, regex_pats = _ag014_collect_tables(
         nodes, base_strs, base_tables, base_str_sets, base_regexes,
     )
     tainted, var_owners = _ag014_collect_taint(nodes, init_tainted, init_var_owners)
     for node in nodes:
-        if id(node) in docs or _ag014_in_source_ref(node, parents):
-            continue
         lineno = int(getattr(node, "lineno", 1))
         if isinstance(node, ast.Compare):
             operands = (node.left, *node.comparators)
@@ -1628,11 +1778,9 @@ def _check_ag014_zero_model_name_branches(rel: PurePosixPath, tree: ast.Module) 
         or pos.startswith(_AG014_CONFIG_EXEMPT_PREFIXES)
     ):
         return []
-    docs = _ag014_docstring_ids(tree)
-    parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
-    spec_names = _ag014_collect_model_spec_aliases(tree)
+    module_nodes, functions, spec_names = _ag014_collect_scopes(tree)
     mod_strs, mod_tables, mod_str_sets, mod_regexes = _ag014_collect_tables(
-        list(_ag014_scope_stmts(tree.body)), {}, {}, {}, {},
+        module_nodes, {}, {}, {}, {},
     )
     violations: list[Violation] = []
     seen: set[tuple[int, str, str]] = set()
@@ -1644,25 +1792,24 @@ def _check_ag014_zero_model_name_branches(rel: PurePosixPath, tree: ast.Module) 
             violations.append(Violation("AG014", rel, line, f"AG014:{kind}:{pos}:{key[2]}", detail))
 
     _ag014_scan_scope(
-        rel, tree.body, set(), frozenset(),
-        mod_strs, mod_tables, mod_str_sets, mod_regexes, docs, parents, _emit,
+        rel, module_nodes, set(), frozenset(),
+        mod_strs, mod_tables, mod_str_sets, mod_regexes, _emit,
     )
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            all_args = (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)
-            arg_names = {a.arg for a in all_args if a.arg in _AG014_IDENTITY_NAMES}
-            arg_var_owners = frozenset(
-                a.arg for a in all_args if _ag014_annotation_is_model_spec(a.annotation, spec_names)
-            )
-            _ag014_scan_scope(
-                rel, node.body, arg_names, arg_var_owners,
-                mod_strs, mod_tables, mod_str_sets, mod_regexes, docs, parents, _emit,
-            )
+    for args, nodes in functions:
+        all_args = (*args.posonlyargs, *args.args, *args.kwonlyargs)
+        arg_names = {a.arg for a in all_args if a.arg in _AG014_IDENTITY_NAMES}
+        arg_var_owners = frozenset(
+            a.arg for a in all_args if _ag014_annotation_is_model_spec(a.annotation, spec_names)
+        )
+        _ag014_scan_scope(
+            rel, nodes, arg_names, arg_var_owners,
+            mod_strs, mod_tables, mod_str_sets, mod_regexes, _emit,
+        )
     return violations
 
 
 def check_ag014_manifest(root: Path, *, manifest_text: str | None = None) -> list[Violation]:
-    """Flag any model allowlist/denylist in ``stacks/vllm_ascend/manifest.json``."""
+    """Flag any model allowlist/denylist in the vLLM Ascend stack manifest."""
     if manifest_text is None:
         disk = resolve_sim_source_path(root, _AG014_MANIFEST_REL)
         if not disk.is_file():
@@ -1743,241 +1890,239 @@ def _is_governed_module(module: str) -> bool:
             if prefix != _OWNER_MODULE_PREFIXES[0]:
                 return True
             name = module.removeprefix(prefix)
-            # Registry-generated recipes dispatch through the family resolver audited
-            # below. Other flat modules directly under operators/ have no family.
-            return "." in name or name == "registry" or hasattr(sys.modules.get(module), "__path__")
+            return "." in name or hasattr(sys.modules.get(module), "__path__")
     return False
 
 
-def _is_shared_transport_lowering(binding, module: str) -> bool:
-    from mindie_agent.sim.prediction.collectives import PairwiseCollective
+def _leaf_owner_package(family: str) -> str:
+    return _OWNER_MODULE_PREFIXES[0] + _LEAF_FAMILY_PACKAGES.get(family, family)
 
-    cls = binding if isinstance(binding, type) else type(binding)
-    return (
-        module == PairwiseCollective.__module__ and _is_governed_module(cls.__module__)
-        and getattr(cls, "lower", None) is PairwiseCollective.lower
-    )
+
+def _belongs_to_family(module: str, family: str) -> bool:
+    owner = _leaf_owner_package(family)
+    return _is_governed_module(module) and (module == owner or module.startswith(f"{owner}."))
+
+
+def _check_leaf_ownership(registry: DefaultLeafFamilyRegistry) -> list[Violation]:
+    from mindie_agent.sim.ir.bindings import assert_non_composite_implementation_id
+
+    violations = []
+    for descriptor in registry.descriptors():
+        family = descriptor.family_name
+        kernel = descriptor.kernel
+        builder = _binding_module(kernel.build_program)
+        owner = type(kernel).__module__
+        if not (_belongs_to_family(owner, family) and _belongs_to_family(builder, family)):
+            violations.append(Violation(
+                "AG006", _LEAF_REGISTRY_PATH, 1, f"AG006:family:{family}:builder",
+                f"leaf {family!r} has a foreign kernel owner or builder: {owner}, {builder}",
+            ))
+        if not descriptor.owned_implementation_ids:
+            violations.append(Violation(
+                "AG006", _LEAF_REGISTRY_PATH, 1, f"AG006:family:{family}:implementations",
+                f"leaf {family!r} must publish implementation IDs",
+            ))
+        for name in sorted(descriptor.owned_implementation_ids):
+            try:
+                assert_non_composite_implementation_id(name)
+            except ValueError as exc:
+                violations.append(Violation(
+                    "AG006", _LEAF_REGISTRY_PATH, 1, f"AG006:implementation:{name}",
+                    f"leaf {family!r} owns an invalid implementation ID: {exc}",
+                ))
+    return violations
 
 
 def verify_ag006_ownership(root: Path | None = None) -> tuple[Violation, ...]:
-    """Check 100% of active recipe bindings, IMPLEMENTATIONS, RecipeBook, and live dispatch."""
-    from mindie_agent.sim.prediction.program.implementation_registry import IMPLEMENTATIONS
-    from mindie_agent.sim.prediction.operators import mc2
-    from mindie_agent.sim.prediction.operators.linear_attention import gdn_decode
-    from mindie_agent.sim.prediction.operators.recipe_book import (
-        build_recipe_book,
-        mapping_factories,
-        recipe_book_from_mapping,
-    )
-    from mindie_agent.sim.prediction.operators.registry import builtin_family_registry
-    from mindie_agent.sim.prediction.physical_recipe_registry import (
-        physical_family_bindings,
-        physical_recipe_bindings,
-    )
-    from mindie_agent.sim.prediction.program import RecipeBook
+    """Check all registered implementation owners, dispatch callbacks, and live leaf routing."""
+    from mindie_agent.sim.hub.leaf_registry import DefaultLeafFamilyRegistry
+    registry = DefaultLeafFamilyRegistry()
+    violations = _check_leaf_ownership(registry)
 
-    specs = builtin_family_registry().specs()
-    owned = {recipe_id for spec in specs for recipe_id in spec.owned_recipe_ids}
-    book = recipe_book_from_mapping({})
-    violations = []
-
-    def check(binding, path, fingerprint, description, *, allow_infra: bool = False):
-        module = _binding_module(binding)
-        cls = binding if isinstance(binding, type) else type(binding)
-        infra = (cls.__module__, cls.__name__) in _NON_DEVICE_INFRA_RECIPES
-        if allow_infra and infra and module == cls.__module__:
-            return
-        if not _is_governed_module(module) and not _is_shared_transport_lowering(binding, module):
-            violations.append(Violation(
-                "AG006", path, 1, f"AG006:{fingerprint}",
-                f"{description} uses builder outside governed packages: {module}",
-            ))
-        expand = getattr(binding, "kernels", None)
-        if callable(expand):
-            check(expand, path, f"{fingerprint}:kernels", f"{description} kernel expander")
-
-    def check_book(candidate, path, label, *, skip_recipes=()):
-        for table in ("recipes", "families", "programs"):
-            for name, binding in sorted(getattr(candidate, table).items()):
-                if table == "recipes" and name in skip_recipes:
-                    continue
-                check(binding, path, f"{label}:{table}:{name}",
-                      f"{label} {table} entry {name!r}", allow_infra=True)
-        if candidate.default is not None:
-            check(candidate.default, path, f"{label}:default", f"{label} default", allow_infra=True)
-
-    checked_book_recipes: set[str] = set()
-    for spec in specs:
-        owner = import_module(_OWNER_MODULE_PREFIXES[0] + spec.name)
-        path = PurePosixPath(*owner.__name__.split("."), "__init__.py")
-        check(spec.resolve, path, f"resolver:{spec.name}", f"{spec.name} resolver")
-        if hasattr(owner, "build"):
-            check(owner.build, path, f"builder:{spec.name}", f"{spec.name} builder")
-        for table_name in ("_STRATEGIES", "STRATEGIES", "_BUILDERS"):
-            for key, binding in sorted(getattr(owner, table_name, {}).items()):
-                check(binding, path, f"dispatcher:{spec.name}:{table_name}:{key}",
-                      f"{spec.name} dispatcher entry {key!r}")
-        for recipe_id in sorted(spec.owned_recipe_ids & book.recipes.keys()):
-            checked_book_recipes.add(recipe_id)
-            check(book.recipes[recipe_id], _RECIPE_BOOK_PATH, f"recipe:{recipe_id}",
-                  f"{spec.name} recipe {recipe_id!r}")
-
-    path = PurePosixPath(*gdn_decode.__name__.split(".")).with_suffix(".py")
-    for recipe_id, builder in sorted(gdn_decode._BUILDERS.items()):
-        check(builder, path, f"dispatcher:gdn_decode:{recipe_id}",
-              f"GDN decode dispatcher entry {recipe_id!r}")
-
-    check_book(book, _OPERATOR_RECIPE_BOOK_PATH, "mapping_book", skip_recipes=checked_book_recipes)
-    check_book(build_recipe_book(), _OPERATOR_RECIPE_BOOK_PATH, "default_book")
-    check_book(RecipeBook(), _RECIPE_BOOK_PATH, "l2_default_book")
-    for name, factory in sorted(mapping_factories().items()):
-        check(factory, _OPERATOR_RECIPE_BOOK_PATH, f"factory:{name}",
-              f"RecipeBook factory {name!r}", allow_infra=True)
-    for fam_id, binding in sorted(physical_family_bindings().items()):
-        check(binding, _PHYSICAL_REGISTRY_PATH, f"physical_family:{fam_id}",
-              f"physical_recipe_registry family {fam_id!r}", allow_infra=True)
-    for rec_id, binding in sorted(physical_recipe_bindings().items()):
-        check(binding, _PHYSICAL_REGISTRY_PATH, f"physical_recipe:{rec_id}",
-              f"physical_recipe_registry recipe {rec_id!r}", allow_infra=True)
-
-    # Full-table Lock A: enforce 100% of IMPLEMENTATIONS (zero selector loophole!).
-    checked_modules: dict[str, dict] = {}
-    for name, implementation in sorted(IMPLEMENTATIONS.items()):
-        module = implementation.module
-        if not module.startswith(_OWNER_MODULE_PREFIXES):
-            violations.append(Violation(
-                "AG006", _IMPLEMENTATION_PATH, 1, f"AG006:implementation:{name}",
-                f"implementation {name!r} points outside governed packages: {module}",
-            ))
-            continue
-        if module not in checked_modules:
-            try:
-                owner = import_module(module)
-                if not _is_governed_module(module):
-                    violations.append(Violation(
-                        "AG006", _IMPLEMENTATION_PATH, 1, f"AG006:implementation:{name}",
-                        f"implementation {name!r} has no governed family: {module}",
-                    ))
-                    continue
-                checked_modules[module] = owner.recipes()
-            except (ImportError, AttributeError) as exc:
-                violations.append(Violation(
-                    "AG006", _IMPLEMENTATION_PATH, 1, f"AG006:implementation:{name}:recipes",
-                    f"implementation {name!r} cannot expose its recipes: {exc}",
-                ))
-                continue
-        recipes = checked_modules[module]
-        strict_owned = module in _STRICT_OWNED_RECIPE_MODULES
-        for recipe_id, recipe in sorted(recipes.items()):
-            fingerprint = f"implementation:{name}:{recipe_id}"
-            description = f"implementation {name!r} recipe {recipe_id!r}"
-            if strict_owned and recipe_id not in owned:
-                violations.append(Violation(
-                    "AG006", _IMPLEMENTATION_PATH, 1, f"AG006:{fingerprint}",
-                    f"migrated implementation {name!r} exposes unowned recipe {recipe_id!r}",
-                ))
-            check(recipe, _IMPLEMENTATION_PATH, f"{fingerprint}:builder", description, allow_infra=True)
-    if not violations:
-        # These registries only publish transport recipes for declared protocols.
-        for kind in sorted(mc2._NATIVE_PROTOCOLS):
-            protocol = {"kind": kind, "dispatch_quant": "per_token_int8", "max_inflight_per_rank": 1}
-            candidate = recipe_book_from_mapping({
-                "hccl": {"allgather": {}},
-                "native_moe_protocol": protocol,
-            })
-            check_book(candidate, _OPERATOR_RECIPE_BOOK_PATH, f"protocol_book:{kind}")
-        violations.extend(_verify_live_dispatch(book))
-        _check_shipped_case(root or Path(__file__).resolve().parents[3], check, check_book)
+    violations.extend(_verify_live_dispatch(registry))
+    violations.extend(_check_shipped_case(root or Path(__file__).resolve().parents[3], registry))
     return tuple(violations)
 
 
-def _check_shipped_case(root: Path, check, check_book) -> None:
-    from mindie_agent.sim import target_graphs
-    from mindie_agent.sim.prediction.operators.recipe_book import recipe_book_from_mapping
+def _check_shipped_case(root: Path, registry: DefaultLeafFamilyRegistry) -> list[Violation]:
+    from mindie_agent.sim.hub.abi_resolver import DefaultAbiCapabilityResolver
+    from mindie_agent.sim.hub.evaluator import leaf_occurrence
+    from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+    from mindie_agent.sim.ir.total_values import Slot
+    from mindie_agent.sim.prediction.structure import parse_case
+    from mindie_agent.sim.schema.common import ModelingError
+    from mindie_agent.sim.schema.step import StepRequest
 
-    case_rel = _SHIPPED_RECIPE_CASE
-    case_path = root / case_rel
-    if not case_path.is_file():
-        case_rel = _LEGACY_SHIPPED_RECIPE_CASE
-        case_path = root / case_rel
-    raw = json.loads(case_path.read_text(encoding="utf-8"))
+    raw = json.loads((root / _SHIPPED_CASE).read_text(encoding="utf-8"))
+    spine = CanonicalOriginSpine(parse_case(raw), leaf_registry=Slot.of(registry))
+    resolver = Slot.of(DefaultAbiCapabilityResolver())
+    violations = []
     for phase in ("prefill", "decode"):
-        graphs = target_graphs(
-            raw, scope="model", phase=phase, tokens=1, context=1024, sequences=1,
-        )
-        for replica, graph in graphs.items():
-            book = recipe_book_from_mapping(graph.effective_kernels)
-            label = f"case:{phase}:{replica}"
-            check_book(book, case_rel, label)
-            call_sites = {id(op): op for op in (*graph, *book.expand(graph))}
-            for op in call_sites.values():
-                check(book.select(op), case_rel, f"{label}:{op.op_id}",
-                      f"{phase} selection {op.op_id!r}", allow_infra=True)
+        request = StepRequest(phase, tokens=1, context=1024, sequences=1, scope="model")
+        try:
+            environment = spine.resolve_environment(request)
+            invocation = spine.resolve_invocation(request, environment=environment)
+            plan = spine.compile_physical_plan(invocation.program, invocation, resolver)
+            if not any(kernels for _, kernels in plan.kernels_by_rank):
+                raise ModelingError("shipped case has no executable kernels")
+            for _, kernels in plan.kernels_by_rank:
+                for op in kernels:
+                    op.validate_executable_abi()
+                    descriptor = registry.lookup(leaf_occurrence(op, registry))
+                    if not _belongs_to_family(_binding_module(descriptor.kernel.build_program), descriptor.family_name):
+                        raise ModelingError(f"foreign leaf builder for {op.occurrence_key}")
+        except ValueError as exc:
+            violations.append(Violation(
+                "AG006", _SHIPPED_CASE, 1, f"AG006:case:{phase}", f"{phase} typed binding failed: {exc}",
+            ))
+    return violations
 
 
-def _dispatched_builder_modules(book, op, geometry, dispatcher) -> tuple[str, ...]:
-    """Observe the callbacks that return the prepared plan to the dispatcher."""
+def _observe_leaf_program(spine, op, hardware) -> tuple[LeafExecutionProgram, tuple[str, ...]]:
+    """Observe every callback returning the program used by typed lowering."""
     previous = sys.getprofile()
     returns = []
 
     def observe(frame, event, result):
-        caller = frame.f_back
-        if event == "return" and caller is not None and caller.f_code is dispatcher.__code__:
+        if event == "return" and frame.f_code.co_name != "lower_kernel":
             returns.append((result, frame.f_globals["__name__"]))
 
     try:
         sys.setprofile(observe)
-        _, plan = book.prepare(op, geometry)
+        lowered = spine.lower_kernel(op, hardware)
     finally:
         if previous is None or callable(previous):
             sys.setprofile(previous)
         else:
             previous.enable()
-    return tuple(module for result, module in returns if result is plan)
+    return lowered.source, tuple(module for result, module in returns if result is lowered.source)
 
 
-def _gdn_decode_probe():
+def _gdn_decode_probe(registry: DefaultLeafFamilyRegistry):
     from mindie_agent.sim import compose_case, target_graphs
-    from mindie_agent.sim.prediction.mechanism import Geometry
-    from mindie_agent.sim.prediction.operators.recipe_book import recipe_book_from_mapping
+    from mindie_agent.sim.hub.lowering import _kernel_spec, _produced, logical_nodes
+    from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+    from mindie_agent.sim.ir.total_values import Slot
+    from mindie_agent.sim.prediction.frontend.recurrent_linear_geometry import (
+        CONV,
+        GATING,
+        GDN_RECURRENT_RECIPE,
+    )
     from mindie_agent.sim.prediction.structure import parse_case
+    from mindie_agent.sim.schema.step import StepRequest
 
-    case = compose_case("qwen3.5-35b-a3b", "a5", layers=1, concurrency=1,
-                        prompt_tokens=1, output_tokens=1)
-    graph = target_graphs(case, scope="body", phase="decode", tokens=1, context=1024, sequences=1)[0]
-    geometry = Geometry.from_devices(parse_case(case).machine.dies)
-    return recipe_book_from_mapping(graph.effective_kernels), graph, geometry
+    raw = compose_case("qwen3.5-35b-a3b", "a5", layers=1, concurrency=1,
+                       prompt_tokens=1, output_tokens=1)
+    case = parse_case(raw)
+    spine = CanonicalOriginSpine(case, resource_fusion=False, leaf_registry=Slot.of(registry))
+    request = StepRequest("decode", tokens=1, context=1024, sequences=1, scope="body")
+    environment = spine.resolve_environment(request)
+    graph = spine.build_logical_graph(request, environment)
+    ops = target_graphs(case, scope="body", phase="decode", tokens=1, context=1024, sequences=1)[0]
+    by_id = {op.op_id: op for op in ops}
+    nodes = {node.op_id: node for node in logical_nodes(ops, "decode", environment.checkpoint_quant.cache_state_abi)}
+    kernels = []
+    for op in ops:
+        if op.recipe not in {GATING, CONV, GDN_RECURRENT_RECIPE}:
+            continue
+        node = nodes[op.op_id]
+        abi = _resolve_probe_abi(environment, node, op.layout)
+        spec = _kernel_spec(op, graph, abi, _produced(op, by_id), Slot.of(spine.case),
+                            feature_plan=Slot.of(environment.feature_plan))
+        kernels.append((op.recipe, _probe_occurrence(op, spec, abi)))
+    return spine, environment, tuple(kernels)
 
 
-def _verify_live_dispatch(default_book) -> tuple[Violation, ...]:
-    from mindie_agent.sim.prediction.mechanism import Geometry
-    from mindie_agent.sim.prediction.operators import sparse_indexer
-    from mindie_agent.sim.prediction.operators.linear_attention import gdn_decode, gdn_recurrent
+def _resolve_probe_abi(environment: ResolvedStepEnvironment, node, layout):
+    from mindie_agent.sim.hub.abi_resolver import DefaultAbiCapabilityResolver
+    from mindie_agent.sim.ir.total_values import Slot
 
-    gdn_book, graph, gdn_geometry = _gdn_decode_probe()
-    gdn_ops = {op.recipe: op for op in graph}
-    indexer_op = sparse_indexer.bf16_lightning.make_op(query_rows=1, context=1024, phase="decode")
-    probes = [
-        (recipe_id, gdn_book, gdn_ops.get(recipe_id), gdn_geometry, gdn_decode.build)
-        for recipe_id in (gdn_decode.GATING, gdn_decode.CONV, gdn_recurrent.IMPLEMENTATION)
-    ]
-    probes.append((indexer_op.recipe, default_book, indexer_op,
-                   Geometry(1, {"vector": 2}), sparse_indexer.build))
+    return DefaultAbiCapabilityResolver().resolve_abi(
+        logical_op=node, hw=environment.hardware, cann_abi_snapshot=environment.abi_snapshot,
+        stack_policy=environment.stack_policy, quant_binding=environment.checkpoint_quant.layer_bindings[node.layer_idx],
+        requested_layout=layout, feature_plan=Slot.of(environment.feature_plan),
+    )
+
+
+def _probe_occurrence(op, spec, abi) -> PhysicalKernelOp:
+    from mindie_agent.sim.hub.lowering import _declared_work
+    from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
+    from mindie_agent.sim.ir.total_values import Slot
+
+    return PhysicalKernelOp(
+        (0, op.stage, 0, op.op_id), (op.op_id,), op.family, abi, (), (), spec,
+        0, Slot.empty(), 0, "eager", (), (), declared_work=_declared_work(op),
+    )
+
+
+def _indexer_occurrence(environment: ResolvedStepEnvironment, query_tokens: int, context_tokens: int) -> PhysicalKernelOp:
+    from mindie_agent.sim.hub.lowering import logical_nodes
+    from mindie_agent.sim.prediction.frontend.sparse_builders import make_bf16_lightning_op
+
+    op = make_bf16_lightning_op(query_rows=query_tokens, context=context_tokens, phase="decode")
+    node, = logical_nodes((op,), "decode", environment.checkpoint_quant.cache_state_abi)
+    symbol = "aclnnLightningIndexer"
+    spec = op.execution.kernels.value.sparse_indexer.value
+    abi = _resolve_probe_abi(environment, replace(node, semantic_kind=symbol), op.layout)
+    return _probe_occurrence(op, spec, abi)
+
+
+def _verify_live_dispatch(registry: DefaultLeafFamilyRegistry) -> list[Violation]:
+    from mindie_agent.sim.ir.leaf_program import LeafExecutionProgram
+    from mindie_agent.sim.prediction.frontend.recurrent_linear_geometry import (
+        CONV,
+        GATING,
+        GDN_RECURRENT_RECIPE,
+    )
+    from mindie_agent.sim.prediction.frontend.sparse_builders import BF16_V2_RECIPE
+
+    spine, environment, kernels = _gdn_decode_probe(registry)
+    expected = {
+        GATING: ("vector", "fused_gdn_gating_kernel"),
+        CONV: ("causal_conv", CONV),
+        GDN_RECURRENT_RECIPE: ("linear_attention", "ascend_gdn_decode"),
+        BF16_V2_RECIPE: ("sparse_indexer", "aclnnLightningIndexer"),
+    }
+    indexer = _indexer_occurrence(environment, 1, 1024)
+    probes = (*kernels, (BF16_V2_RECIPE, indexer))
     violations = []
-    for recipe_id, book, op, geometry, dispatcher in probes:
-        modules = () if op is None else _dispatched_builder_modules(book, op, geometry, dispatcher)
-        if not modules or any(not _is_governed_module(module) for module in modules):
+    for recipe_id, (family, implementation) in expected.items():
+        matches = tuple(op for recipe, op in probes if recipe == recipe_id)
+        if len(matches) != 1:
             violations.append(Violation(
-                "AG006", _RECIPE_BOOK_PATH, 1, f"AG006:dispatch:{recipe_id}",
-                f"live recipe {recipe_id!r} must dispatch to a governed builder; observed {modules}",
+                "AG006", _SPINE_PATH, 1, f"AG006:dispatch:{recipe_id}",
+                f"expected one live occurrence for {recipe_id!r}, found {len(matches)}",
             ))
-    return tuple(violations)
+            continue
+        op, = matches
+        abi = op.validate_executable_abi()
+        program, modules = _observe_leaf_program(spine, op, environment.hardware)
+        if (
+            abi.abi_available is not True or type(program) is not LeafExecutionProgram
+            or (program.family, program.implementation_id) != (family, implementation)
+            or program.lineage.aclnn_symbol != abi.aclnn_symbol or not program.stages
+            or not modules or any(not _belongs_to_family(module, family) for module in modules)
+        ):
+            violations.append(Violation(
+                "AG006", _SPINE_PATH, 1, f"AG006:dispatch:{recipe_id}",
+                f"live recipe {recipe_id!r} must dispatch to {family}/{implementation}; observed {modules}",
+            ))
+    return violations
 
 
 def _cache_ledgers(pattern: MemoryAccessPattern | None):
-    from mindie_agent.sim.prediction.runtime.l2_residency import AdmissionMemoryView, bind_memory_access
+    from mindie_agent.sim.ir.total_values import Slot
+    from mindie_agent.sim.prediction.runtime.l2_residency import (
+        AdmissionMemoryView,
+        bind_memory_access,
+    )
     from mindie_agent.sim.prediction.runtime.memory_physics import (
-        DEFAULT_SECTOR_BYTES, AddressRun, AddressRunPlan, HbmBusSpec, MemoryAccessPattern, ReuseKey,
+        DEFAULT_SECTOR_BYTES,
+        AddressRun,
+        AddressRunPlan,
+        HbmBusSpec,
+        MemoryAccessPattern,
+        ReuseKey,
     )
 
     if pattern is None:
@@ -1986,10 +2131,10 @@ def _cache_ledgers(pattern: MemoryAccessPattern | None):
         pattern = MemoryAccessPattern(
             tensor, 0, 0, 0, "read", "mte2_aic", logical,
             AddressRunPlan((AddressRun(0, 1, logical, logical),)),
-            ReuseKey(0, tensor, 0),
+            Slot.of(ReuseKey(0, tensor, 0)),
         )
     capacity = 2 * pattern.runs.aligned_copy_bytes()
-    view = AdmissionMemoryView({pattern.die: capacity}, granule_bytes=DEFAULT_SECTOR_BYTES)
+    view = Slot.of(AdmissionMemoryView({pattern.die: capacity}, granule_bytes=Slot.of(DEFAULT_SECTOR_BYTES)))
     bus = HbmBusSpec(pattern.die, 1.0, 1.0, 0.0)
 
     def bind(*, commit):
@@ -2003,28 +2148,32 @@ def _cache_ledgers(pattern: MemoryAccessPattern | None):
 
 
 def _indexer_query_probe() -> Callable[[int, int], float]:
-    from mindie_agent.sim.prediction.mechanism import Geometry
-    from mindie_agent.sim.prediction.operators.recipe_book import recipe_book_from_mapping
-    from mindie_agent.sim.prediction.operators.sparse_indexer.bf16_lightning import make_op
+    from mindie_agent.sim import compose_case
+    from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+    from mindie_agent.sim.prediction.structure import parse_case
+    from mindie_agent.sim.schema.step import StepRequest
 
-    book = recipe_book_from_mapping({})
-    geometry = Geometry(1, {"vector": 2})
+    case = parse_case(compose_case("qwen3-32b", "a5", layers=1))
+    spine = CanonicalOriginSpine(case)
+    environment = spine.resolve_environment(StepRequest("decode", context=1024, scope="body"))
 
     def physical_flops(query_tokens: int, context_tokens: int) -> float:
-        op = make_op(query_rows=query_tokens, context=context_tokens, phase="decode")
-        _, plan = book.prepare(op, geometry)
-        return sum(plan.work.matrix.values())
+        op = _indexer_occurrence(environment, query_tokens, context_tokens)
+        program = spine.lower_kernel(op, environment.hardware).source
+        if program.useful_flops.status != "present":
+            raise ValueError("sparse indexer must publish useful QK work")
+        return sum(flops for _, flops in program.useful_flops.value)
 
     return physical_flops
 
 
 def _expected_indexer_qk_flops(query_tokens: int, context_tokens: int) -> int:
-    from mindie_agent.sim.prediction.operators.sparse_indexer import bf16_lightning
+    from mindie_agent.sim.prediction.frontend import sparse_builders
 
     # Each query sees complete compressed key groups through its own token.
-    pairs = sum((context_tokens + row + 1) // bf16_lightning._DEFAULT_COMPRESSION
+    pairs = sum((context_tokens + row + 1) // sparse_builders._DEFAULT_COMPRESSION
                 for row in range(query_tokens))
-    return 2 * pairs * bf16_lightning._DEFAULT_QUERY_HEADS * bf16_lightning._DEFAULT_HEAD_DIM
+    return 2 * pairs * sparse_builders._DEFAULT_QUERY_HEADS * sparse_builders._DEFAULT_HEAD_DIM
 
 
 def verify_ag007_discrimination(
@@ -2072,39 +2221,48 @@ def verify_ag007_discrimination(
 
 
 def verify_ag011_engine_reachability() -> tuple[Violation, ...]:
-    """Verify governed recipes execute through runtime.Engine and registries stay wired."""
-    from mindie_agent.sim.prediction.program.implementation_registry import IMPLEMENTATIONS
-    from mindie_agent.sim.prediction.operators.registry import builtin_family_registry
-    from mindie_agent.sim.prediction.runtime.engine import Engine
-    from mindie_agent.sim.prediction.runtime.engine_types import Resource
+    """Verify registered leaf modules stay wired and a typed program executes through Engine."""
+    from mindie_agent.sim.hub.evaluator import _typed_engine
+    from mindie_agent.sim.hub.leaf_registry import DefaultLeafFamilyRegistry
+    from mindie_agent.sim.prediction.frontend.recurrent_linear_geometry import GDN_RECURRENT_RECIPE
+    from mindie_agent.sim.schema.common import ModelingError
 
+    registry = DefaultLeafFamilyRegistry()
     violations: list[Violation] = []
-    for name, impl in sorted(IMPLEMENTATIONS.items()):
+    for descriptor in registry.descriptors():
+        module = type(descriptor.kernel).__module__
+        family = descriptor.family_name
         try:
-            import_module(impl.module)
+            import_module(module)
+            import_module(_leaf_owner_package(family))
         except Exception as exc:
             violations.append(Violation(
-                "AG011", _IMPLEMENTATION_PATH, 1, f"AG011:impl_import:{name}",
-                f"registered implementation {name!r} ({impl.module}) failed import: {exc}",
+                "AG011", _LEAF_REGISTRY_PATH, 1, f"AG011:leaf_import:{family}",
+                f"registered leaf {family!r} ({module}) failed import: {exc}",
             ))
-    for spec in builtin_family_registry().specs():
-        mod_name = _OWNER_MODULE_PREFIXES[0] + spec.name
-        try:
-            import_module(mod_name)
-        except Exception as exc:
-            violations.append(Violation(
-                "AG011", _GATE_PATH, 1, f"AG011:family_import:{spec.name}",
-                f"registered family {spec.name!r} failed import: {exc}",
-            ))
-    engine = Engine([Resource("vector", 1.0, units=1)])
-    engine.submit("ag011_probe", work={"vector": 1.0})
-    engine.advance()
-    elapsed = engine.now
-    if not (isfinite(elapsed) and elapsed > 0.0):
+    try:
+        spine, environment, kernels = _gdn_decode_probe(registry)
+        op, = (op for recipe, op in kernels if recipe == GDN_RECURRENT_RECIPE)
+        abi = op.validate_executable_abi()
+        lowered = spine.lower_kernel(op, environment.hardware)
+        if (
+            abi.abi_available is not True
+            or lowered.source.family != "linear_attention"
+            or lowered.source.implementation_id != "ascend_gdn_decode"
+        ):
+            raise ModelingError("engine probe must lower a native GDN recurrence")
+        engine = _typed_engine(environment.hardware, (op,))
+        ready = engine.submit("ag011_probe:ready")
+        done = lowered.start(engine, "ag011_probe", ready, owner="ag011_probe", stream_events={})
+        engine.advance(until=(done,))
+        elapsed = done.time
+        if elapsed is None or not isfinite(elapsed) or elapsed <= 0.0:
+            raise ModelingError(f"runtime.Engine returned invalid duration {elapsed!r}")
+    except ValueError as exc:
         violations.append(Violation(
             "AG011", PurePosixPath("mindie_agent/sim/prediction/runtime/engine.py"), 1,
             "AG011:engine_smoke_failed",
-            f"runtime.Engine reachability smoke returned invalid duration {elapsed!r}",
+            f"runtime.Engine reachability smoke failed: {exc}",
         ))
     return tuple(violations)
 

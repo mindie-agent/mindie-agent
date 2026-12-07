@@ -17,13 +17,13 @@ conversion, evidence path normalization and pinned-source resolution.
 """
 from __future__ import annotations
 
+import cProfile
 import importlib
 import json
+import shutil
 import subprocess
-import sys
 from pathlib import Path
 from pathlib import Path as _ArchivePath
-from types import SimpleNamespace
 
 import pytest
 import pytest as _archive_pytest
@@ -56,51 +56,8 @@ def _plan(x1, x2, out, *, attrs=None, version=None):
     return plan
 
 
-# --------------------------------------------------------------- finding 1
-@_archive_pytest.mark.archive_integration
-@_archive_pytest.mark.skipif(not (_ArchivePath(__file__).resolve().parents[2] / "examples" / "structure").exists(), reason='stripped Tier-3 archive fixture: examples/structure')
-def test_efficiency_report_uses_the_retained_sla_sizing_symbol():
-    source = (STRUCT / "efficiency_report.py").read_text(encoding="utf-8")
-    assert "solve_hardware_sla_throughput" not in source
-    assert "sweep_topology_grid" not in source
-    assert "fit_efficiency_targets" not in source
-    assert "solve_sla_sizing" in source
-
-    sys.path.insert(0, str(STRUCT))
-    try:
-        module = importlib.import_module("efficiency_report")
-        assert callable(module.analyze_network_efficiency)
-        assert callable(module.solve_sla_sizing)
-        assert module._fmt_gain(None).strip() == "—"
-        assert module._fmt_gain(1.5).strip() == "1.50x"
-        case_path = STRUCT / "cases" / "a3-qwen35-tp4-long-context-source.json"
-        sla = module.solve_sla_sizing(
-            module._load_case(case_path), sla_ms=1e-6, context=4096, max_sequences_per_dp=2,
-        )
-        ids = [sc["scenario_id"] for sc in sla["scenarios"]]
-        assert all("0.8x" not in sid and sid != "target_0.8x_mbu" for sid in ids), ids
-    finally:
-        sys.path.remove(str(STRUCT))
-        sys.modules.pop("efficiency_report", None)
 
 
-# --------------------------------------------------------------- finding 2
-@_archive_pytest.mark.archive_integration
-@_archive_pytest.mark.skipif(not (_ArchivePath(__file__).resolve().parents[2] / "examples" / "structure").exists(), reason='stripped Tier-3 archive fixture: examples/structure')
-def test_load_json_propagates_a_deadline(monkeypatch):
-    sys.path.insert(0, str(STRUCT))
-    try:
-        module = importlib.import_module("zero_shot_source_binding")
-    finally:
-        sys.path.remove(str(STRUCT))
-        sys.modules.pop("zero_shot_source_binding", None)
-
-    def _deadline(self, *args, **kwargs):
-        raise TimeoutError("deadline exceeded")
-
-    monkeypatch.setattr(Path, "read_text", _deadline)
-    with pytest.raises(TimeoutError):
-        module._load_json("unused.json")
 
 
 # --------------------------------------------------------------- finding 3
@@ -116,15 +73,13 @@ def test_incomplete_tensor_descriptors_never_become_zero_work(tensor):
     assert reason.startswith("t12_invocation_unavailable:tensor_descriptor_incomplete:")
 
 
-def test_missing_descriptor_does_not_construct_an_opspec(monkeypatch):
+def test_missing_descriptor_does_not_construct_an_opspec():
     invocation = _invocation([2, 4], [4, 8], [2, 8])
     invocation["tensors"]["x1"] = {"role": "input", "dtype": "bf16", "layout": "ND"}
 
-    def _forbidden(**_kwargs):
-        pytest.fail("OpSpec constructed for an incomplete descriptor")
-
-    monkeypatch.setattr(abi, "_op_spec", _forbidden)
-    plan, reason = build_plan(invocation)
+    profile = cProfile.Profile()
+    plan, reason = profile.runcall(build_plan, invocation)
+    assert all(entry.code != abi._op_spec.__code__ for entry in profile.getstats())
     assert plan is None
     assert reason.endswith("tensor_descriptor_incomplete:inputs:x1")
 
@@ -347,42 +302,20 @@ def test_equal_element_counts_do_not_certify_a_different_abi():
     assert mismatch["abi"]["digest"] == actual["digest"]
 
 
-# --------------------------------------------------------------- finding 9
-@_archive_pytest.mark.archive_integration
-@_archive_pytest.mark.skipif(not (_ArchivePath(__file__).resolve().parents[2] / "examples" / "structure").exists(), reason='stripped Tier-3 archive fixture: examples/structure')
-def test_raw_case_for_cell_applies_workload_and_parallel_axes(monkeypatch, tmp_path):
-    cells = _structure_module(monkeypatch, "hf_benchmark_cells")
-    CellSpec, raw_case_for_cell = cells.CellSpec, cells.raw_case_for_cell
-
-    template = {
-        "runtime": {"parallel": {"tp": 8, "dp": 1, "ep": 1, "pp": 1},
-                    "max_num_seqs": 1},
-        "workload": {"num_requests": 1, "prompt_tokens": 8, "output_tokens": 1},
-    }
-    case = tmp_path / "template.json"
-    case.write_text(json.dumps(template), encoding="utf-8")
-    spec = CellSpec(model_case=case, concurrency=16, prompt_tokens=65536,
-                    max_tokens=8, tp=2, dp=4, ep=8, pp=1,
-                    graph_buckets=(1, 2, 4))
-    raw = raw_case_for_cell(spec)
-    assert raw["runtime"]["parallel"] == {"tp": 2, "dp": 4, "ep": 8, "pp": 1}
-    assert raw["runtime"]["graph_buckets"] == [1, 2, 4]
-    assert raw["workload"] == {
-        "num_requests": 16, "prompt_tokens": 65536, "output_tokens": 8,
-        "arrival_interval_ms": 0, "synthetic": True,
-    }
 
 
 # --------------------------------------------------------------- finding 10
 @_archive_pytest.mark.archive_integration
 @_archive_pytest.mark.skipif(not (_ArchivePath(__file__).resolve().parents[2] / "data" / "observations").exists(), reason='stripped Tier-3 archive fixture: data/observations')
+@pytest.mark.skipif(
+    shutil.which("git") is None or not (ROOT / ".git").exists(), reason="git checkout required",
+)
 def test_tracked_evidence_has_no_developer_local_path():
     forbidden = ("/" + "Volumes/", "/" + "Users/")
     tracked = subprocess.run(
         ["git", "ls-files", "-z", "data/observations"], cwd=ROOT,
         capture_output=True, text=True)
-    if tracked.returncode != 0:
-        pytest.skip("git checkout unavailable")
+    assert tracked.returncode == 0, tracked.stderr
     for name in filter(None, tracked.stdout.split("\0")):
         path = ROOT / name
         text = path.read_text(encoding="utf-8")
@@ -401,87 +334,23 @@ def test_tracked_evidence_has_no_developer_local_path():
     assert document["path_normalization"]["schema"] == "mindie-path-normalization/1"
 
 
+@pytest.mark.skipif(
+    shutil.which("git") is None or not (ROOT / ".git").exists(), reason="git checkout required",
+)
 def test_repository_has_no_tracked_developer_paths():
     pattern = "|".join(("/" + "Volumes/", "/" + "Users/"))
     result = subprocess.run(
         ["git", "grep", "-l", "-E", pattern, "--", 'mindie_agent/profiler', "tests/profiler", "scripts/ci/profiler"],
         cwd=ROOT,
         capture_output=True, text=True)
-    if result.returncode not in (0, 1):
-        pytest.skip("git checkout unavailable")
+    assert result.returncode == 1, result.stderr
     assert result.stdout.strip() == ""
-
-
-# --------------------------------------------------------------- finding 11
-def test_pinned_source_path_requires_an_enrolled_checkout(tmp_path, monkeypatch):
-    import test_op_abi_repro as repro
-
-    source = {"repo": "vllm-ascend", "rel_path": "csrc/example.h",
-              "path": "repository://vllm-ascend/csrc/example.h"}
-    (tmp_path / "csrc").mkdir()
-    pinned = tmp_path / "csrc" / "example.h"
-    pinned.write_text("// pinned\n", encoding="utf-8")
-
-    monkeypatch.setenv("MINDIE_ABI_SOURCE_ROOTS",
-                       json.dumps({"vllm-ascend": str(tmp_path)}))
-    assert repro._pinned_source_path(source) == pinned
-
-    source_missing = {**source, "rel_path": "csrc/absent.h"}
-    with pytest.raises(AssertionError, match="pinned source missing"):
-        repro._pinned_source_path(source_missing)
-
-    monkeypatch.setenv("MINDIE_ABI_SOURCE_ROOTS", "{}")
-    with pytest.raises(pytest.skip.Exception):
-        repro._pinned_source_path(source)
 
 
 # ------------------------------------------------------------ Round-2 P1 #1
 def _structure_module(monkeypatch, name):
     monkeypatch.syspath_prepend(str(STRUCT))
     return importlib.import_module(name)
-
-
-@_archive_pytest.mark.archive_integration
-@_archive_pytest.mark.skipif(not (_ArchivePath(__file__).resolve().parents[2] / "examples" / "structure").exists(), reason='stripped Tier-3 archive fixture: examples/structure')
-def test_localize_evidence_resolves_capture_and_repository_uris(
-        monkeypatch, tmp_path):
-    capture = tmp_path / "captures"
-    workstreams = tmp_path / "workstreams"
-    monkeypatch.setenv("MINDIE_SIM_DATA_ROOT", str(capture))
-    monkeypatch.setenv("MINDIE_WORKSTREAM_ROOT", str(workstreams))
-    evidence_roots = _structure_module(monkeypatch, "evidence_roots")
-
-    capture_uri = "capture://mindie-sim-data/a3/heldout/kernel_details.csv"
-    capture_path = capture / "a3" / "heldout" / "kernel_details.csv"
-    repository_uri = (
-        "repository://mindie-agent/profiler/examples/structure/cases.json")
-    repository_path = STRUCT / "cases.json"
-    workstream_uri = "repository://mindie-agent/.workstreams/runs/run.json"
-    workstream_path = workstreams / "runs" / "run.json"
-
-    assert evidence_roots.localize_evidence(capture_uri) == str(
-        capture_path.resolve())
-    assert evidence_roots.localize_evidence(
-        "capture:/mindie-sim-data/a3/heldout/kernel_details.csv") == str(
-            capture_path.resolve())
-    assert evidence_roots.localize_evidence(repository_uri) == str(
-        repository_path.resolve())
-    assert evidence_roots.localize_evidence(workstream_uri) == str(
-        workstream_path.resolve())
-    assert evidence_roots.localize_evidence("relative/case.json") == (
-        "relative/case.json")
-    assert evidence_roots.localize_evidence(42) == 42
-
-    localized = evidence_roots.localize_evidence(
-        {"sources": [capture_uri], "pins": (repository_uri,)})
-    assert localized == {
-        "sources": [str(capture_path.resolve())],
-        "pins": (str(repository_path.resolve()),),
-    }
-    override = evidence_roots.localize_evidence(
-        capture_uri, capture_base=tmp_path / "override")
-    assert override == str(
-        (tmp_path / "override/a3/heldout/kernel_details.csv").resolve())
 
 
 @_archive_pytest.mark.archive_integration
@@ -510,29 +379,3 @@ def test_localize_evidence_restores_registered_dsh_classification(
         assert source.is_relative_to(capture.resolve())
         assert dsh.inventory_capture(source, reg_by_path) == (
             "registered", None)
-
-
-# ------------------------------------------------------------ Round-2 P1 #2
-@_archive_pytest.mark.archive_integration
-@_archive_pytest.mark.skipif(not (_ArchivePath(__file__).resolve().parents[2] / "examples" / "structure").exists(), reason='stripped Tier-3 archive fixture: examples/structure')
-def test_raw_case_re_raises_the_original_timeout(monkeypatch, tmp_path):
-    consumer = _structure_module(monkeypatch, "zero_shot_public_consumer")
-    cells = _structure_module(monkeypatch, "hf_benchmark_cells")
-    case = tmp_path / "case.json"
-    case.write_text("{}", encoding="utf-8")
-    spec = SimpleNamespace(model_case=case)
-    deadline = TimeoutError("deadline exceeded")
-
-    def _deadline(_spec):
-        raise deadline
-
-    monkeypatch.setattr(cells, "raw_case_for_cell", _deadline)
-    with pytest.raises(TimeoutError) as caught:
-        consumer._raw_case(spec)
-    assert caught.value is deadline
-
-    def _invalid(_spec):
-        raise ValueError("invalid template")
-
-    monkeypatch.setattr(cells, "raw_case_for_cell", _invalid)
-    assert consumer._raw_case(spec) == {}

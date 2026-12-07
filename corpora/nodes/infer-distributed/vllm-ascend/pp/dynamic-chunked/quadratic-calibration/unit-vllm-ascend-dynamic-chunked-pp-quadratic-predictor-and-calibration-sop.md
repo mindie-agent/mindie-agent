@@ -17,7 +17,7 @@ provenance:
   source_locator: vllm-project/vllm-ascend@175ef4d49c2072f9233619636f0309f4f88b4e2c:docs/source/developer_guide/Design_Documents/dynamic_chunked_pipeline_parallel.md
   source_type: source_contract
   supersedes: []
-revision: 1
+revision: 2
 schema: mindie-graded-unit/1
 status: active
 tier: L2
@@ -62,24 +62,11 @@ Apply this SOP when enabling or tuning **Dynamic Chunked Pipeline Parallelism (D
      - $d$: Linear FFN / projection coefficient ($\text{ms} / \text{token}$).
      - $e$: Per-stage constant launch & P2P communication overhead ($\text{ms}$).
    - Run the DCPP profiling/calibration benchmark across representative `(chunk_size, context_len)` grid points (`c_i \in [256, 512, 1024, 2048, 4096]`, `s_i \in [0, 4096, 8192, 16384, 32768]`) and fit $(a, b, d, e)$ via non-negative least squares (`scipy.optimize.nnls`).
-2. **Enable DCPP in `--additional-config`**:
-   - Pass the calibrated predictor parameters and token bounds to `vllm serve` via `--additional-config`:
-     ```json
-     {
-       "dynamic_chunked_config": {
-         "enable_dynamic_chunked": true,
-         "Reference_latency_ms": 50.0,
-         "min_chunk_tokens": 128,
-         "max_chunk_tokens": 8192,
-         "quad_coeff_a": 1.2e-6,
-         "cross_coeff_b": 2.4e-6,
-         "linear_coeff_d": 0.015,
-         "const_coeff_e": 1.8
-       }
-     }
-     ```
-   - **Boundary Clamping Invariant**: Always set `min_chunk_tokens >= 128` (aligned to Ascend Cube fractal tile size `16` or `64`) and `max_chunk_tokens <= max_num_batched_tokens` so extreme quadratic roots at very long contexts ($s_i > 64\text{K}$) never degenerate into tiny unaligned micro-chunks that starve Cube utilization.
+2. **Configuration Status Across Revisions**:
+   - **Current upstream `vllm-ascend`:** Dynamic chunked PP (`scheduler_config.profiling_chunk_config` and its legacy top-level alias) was removed (see release note fragment `21310.yaml`). Use standard chunked prefill with `--pipeline-parallel-size` and `--max-num-batched-tokens`.
+   - **Historical revisions that still support DCPP:** Enable it via `--additional-config '{"scheduler_config": {"profiling_chunk_config": {"enabled": true}}}'` (with `--no-async-scheduling`; `ProfilingChunkPredictor` profiles quadratic coefficients automatically rather than accepting a manual `dynamic_chunked_config` payload).
+   - **Boundary Clamping Invariant (when running a historical DCPP revision or custom scheduler):** Keep minimum chunk tokens `>= 128` (aligned to Ascend Cube fractal tile size `16` or `64`) and maximum chunk tokens `<= max_num_batched_tokens` so extreme quadratic roots at very long contexts ($s_i > 64\text{K}$) never degenerate into tiny unaligned micro-chunks that starve Cube utilization.
 
 ## Verification
 
-- Compare `vllm serve` TTFT and total throughput on 16K–64K input prompts with `enable_dynamic_chunked: true` vs. static `--max-num-batched-tokens`, and verify stage forward durations in Ascend profiler traces remain uniform across chunks $c_1 \dots c_K$.
+- On current upstream `vllm-ascend`, benchmark standard chunked prefill (`--pipeline-parallel-size` + `--max-num-batched-tokens`) on 16K–64K prompts. On a pinned historical revision supporting `profiling_chunk_config`, compare TTFT and stage durations in Ascend profiler traces with `profiling_chunk_config.enabled: true` vs. static chunking.

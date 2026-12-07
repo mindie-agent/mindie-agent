@@ -22,25 +22,43 @@ from __future__ import annotations
 
 import math
 from bisect import bisect_left
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field, fields, replace
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from functools import partial
 from graphlib import TopologicalSorter
-from typing import Any, Literal
+from types import MappingProxyType
+from typing import (
+    TYPE_CHECKING,
+    Literal,
+    Never,
+    Protocol,
+    Required,
+    TypeAlias,
+    TypedDict,
+    TypeGuard,
+    Unpack,
+    overload,
+    runtime_checkable,
+)
 from weakref import WeakKeyDictionary
 
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, JsonValue, Slot
+from mindie_agent.sim.ir.total_values import JsonNull as JsonNull
 from mindie_agent.sim.prediction.collectives.ports import RootComplexKey
 from mindie_agent.sim.prediction.collectives.protocol import (
     frame_wire_bytes as _protocol_frame_wire_bytes,
 )
 from mindie_agent.sim.prediction.collectives.transport import DEFAULT_MAX_PHYSICAL_CHUNKS
 from mindie_agent.sim.prediction.program.binding import RecipeContext, _burst_rule
+from mindie_agent.sim.prediction.program.catalog import submit_pipeline_catalog
 from mindie_agent.sim.prediction.program.stages import (
     PIPELINE_UNROLL_LIMIT,
     KernelProgram,
+    Program,
     Stage,
     scope_allocations,
 )
-from mindie_agent.sim.prediction.runtime.engine import Engine, Resource
+from mindie_agent.sim.prediction.runtime.engine import Engine, Event, Resource
 from mindie_agent.sim.prediction.runtime.l2_residency import AdmissionMemoryView, bind_memory_access
 from mindie_agent.sim.prediction.runtime.memory_physics import (
     CACHE_POLICY_DISABLE,
@@ -50,6 +68,9 @@ from mindie_agent.sim.prediction.runtime.memory_physics import (
     AddressRun,
     AddressRunPlan,
     BoundAccess,
+    BurstTurnRule,
+    ByteLedger,
+    CachePolicy,
     ConstraintTerm,
     CounterTerm,
     HbmBusSpec,
@@ -62,7 +83,12 @@ from mindie_agent.sim.prediction.runtime.prepared_terms import (
     VectorInstructionGroup,
     bind_vector_groups,
 )
-from mindie_agent.sim.prediction.runtime.ring_buffer import RingBuffer, lower_generation
+from mindie_agent.sim.prediction.runtime.ring_buffer import (
+    GenerationEvents,
+    RingBuffer,
+    lower_generation,
+)
+from mindie_agent.sim.prediction.runtime.state import _AccessState
 from mindie_agent.sim.prediction.runtime.tile_solver import DEFAULT_INST_BLOCK_DIM
 from mindie_agent.sim.prediction.streams import apply_stream_owners_to_program, bind_stream_owners
 from mindie_agent.sim.primitives.loader import (
@@ -74,16 +100,33 @@ from mindie_agent.sim.primitives.loader import (
 from mindie_agent.sim.primitives.loader import (
     _nonnegative_int as _int,
 )
-from mindie_agent.sim.primitives.schema import PRIMITIVE_IDS, PrimitiveTable
+from mindie_agent.sim.primitives.schema import (
+    PRIMITIVE_IDS,
+    PrimitiveCell,
+    PrimitiveModeValue,
+    PrimitiveTable,
+)
 from mindie_agent.sim.schema.common import (
     ModelingError,
     UnmodeledCapabilityError,
     align_up,
     dtype_bytes,
 )
-from mindie_agent.sim.schema.datapath import GENERIC_ARCH_ID, DatapathCapabilitySpec
-from mindie_agent.sim.schema.device_input import MemoryAccessSpec, StarsSpec
+from mindie_agent.sim.schema.datapath import (
+    GENERIC_ARCH_ID,
+    DatapathCapabilitySpec,
+    KernelBufferUse,
+    OwnerSelection,
+    TileSelection,
+)
+from mindie_agent.sim.schema.device_input import (
+    MemoryAccessBurstPenalty,
+    MemoryAccessSpec,
+    StarsSpec,
+)
 from mindie_agent.sim.schema.hardware_links import CollectiveBandSpec
+from mindie_agent.sim.schema.json_codec import FrozenJsonMapping, FrozenJsonValue
+from mindie_agent.sim.schema.physical_mechanisms import StreamPlan
 
 from ..runtime.host_submission import StarsDescriptorQueue, resolve_stars_launch_eligibility
 
@@ -138,11 +181,142 @@ _ROW_FALLBACKS = {
     "vbitsort32": ("vbitsort32", "vector"), "vmrgsort4": ("vmrgsort4", "vector"),
     "vhist256": ("vhist256", "vector"), "simt": ("simt", "vector"),
 }
-_ENGINE_STARS_QUEUES: WeakKeyDictionary[Any, dict[tuple[str, str], Any]] = WeakKeyDictionary()
+_Dependencies: tuple[str, ...] = ()
+_ReadyEvents: tuple[Event, ...] = ()
+_StageValue = bool | int | float | str
+_LiveAccess = tuple[str, MemoryAccessPattern, HbmBusSpec]
+_RequiredResources = tuple[tuple[str, float, str, int], ...]
+_AccessPattern = MemoryAccessPattern | Callable[[], MemoryAccessPattern]
+_AccessMemory = AdmissionMemoryView | _AccessState
+
+
+@dataclass(frozen=True, slots=True)
+class _StarsWork:
+    resource: str
+    amount: float
+
+
+@dataclass(frozen=True, slots=True)
+class _StarsDescriptor:
+    replay_id: int
+    stream_id: str
+    host_submit_ms: float
+    work: tuple[_StarsWork, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class _StarsPlan:
+    die: int
+    namespace: str
+    descriptors: tuple[_StarsDescriptor, ...]
+
+
+class _SubmitBoundAccess(Protocol):
+    def __call__(
+        self, name: str, bound: BoundAccess, *, after: Sequence[Event],
+        memory_state: _AccessMemory | None, pattern: _AccessPattern | None,
+    ) -> Event: ...
+_Direction = Literal["read", "write"]
+_CopyPipe = Literal["mte2_aic", "mte2_aiv", "mte3", "fixpipe"]
+_VectorPipe = Literal["vec_alu", "vec_sfu", "vec_reduce"]
+_JsonInput = JsonValue | FrozenJsonMapping | tuple["FrozenJsonValue", ...]
+_ENGINE_STARS_QUEUES: WeakKeyDictionary[Engine, dict[tuple[str, str], StarsDescriptorQueue]] = WeakKeyDictionary()
+
+
+class _AddressRunFields(TypedDict, total=False):
+    base_byte: Required[int]
+    rows: Required[int]
+    row_bytes: Required[int]
+    stride_bytes: Required[int]
+    layout: str
+    proven_alias_group: Slot[str]
+
+
+class _ReuseKeyFields(TypedDict, total=False):
+    die: Required[int]
+    backing_allocation: Required[str]
+    tensor_version: Required[int]
+    reuse_stream: str
+
+
+class _VisibilityFields(TypedDict, total=False):
+    producer_event: str
+    scope: Literal["owner", "die", "device", "host"]
+    live_out: bool
+    private_workspace: bool
+    proven_alias: bool
+
+
+class _VectorGroupFields(TypedDict, total=False):
+    group_id: Required[str]
+    pipe: Required[_VectorPipe]
+    count: Required[int]
+    issue_slots: int
+    initiation_cycles: int
+    result_latency_cycles: int
+    dependencies: tuple[str, ...]
+    owner: int
+    last_issue_mark: bool
+
+
+class _MutexEntry(TypedDict, total=False):
+    addr: _JsonInput
+    coord: _JsonInput
+    work: Mapping[str, float]
+    duration_ms: int | float | str
+
+
+class _DescriptorFields(TypedDict, total=False):
+    replay: int | float | str
+    stream: _JsonInput
+    host_submit_ns: int | float | str
+    work: Mapping[str, float]
+
+
+_RunInput = AddressRunPlan | Sequence[AddressRun | _AddressRunFields]
+_GroupInput = Sequence[VectorInstructionGroup | _VectorGroupFields]
+_PeerPayloads = Mapping[int | str, float]
+_WorkingSetSweep = Mapping[int | str, float]
+_BurstRuleInput = BurstTurnRule | MemoryAccessBurstPenalty | _JsonInput
+_BurstRules = Sequence[_BurstRuleInput]
+_BurstRuleRecord: TypeAlias = "BurstTurnRule | MemoryAccessBurstPenalty | Mapping[str, JsonValue | FrozenJsonValue]"
+_PrimitiveParameter: TypeAlias = (
+    _JsonInput | _RunInput | _GroupInput | _ReuseKeyFields | _VisibilityFields | ReuseKey
+    | VisibilityContract | MemoryAccessPattern | Sequence[_PeerPayloads] | _PeerPayloads
+    | Sequence[Mapping[str, _MutexEntry]] | Sequence[_DescriptorFields] | Program | StreamPlan
+    | OwnerSelection | _BurstRules | Mapping[int | str, str] | Mapping[str, str]
+    | Sequence[tuple[int | str, int | str]]
+)
+
+
+class _MemoryBindOptions(TypedDict):
+    hbm_bus: HbmBusSpec
+    burst_rules: tuple[BurstTurnRule, ...]
+    copy_hit_bytes_per_ms: float
+    copy_miss_bytes_per_ms: float
+    l2_bytes_per_ms: float
+
+
+def _primitive_integer(value: _PrimitiveParameter | PrimitiveModeValue | None, label: str, minimum: int = 0) -> int:
+    if type(value) is not int:
+        raise ModelingError(f"primitive_integer_invalid:{label}")
+    return _int(value, label, minimum)
+
+
+def _primitive_mode(cell: PrimitiveCell, mode: _PrimitiveParameter | None) -> Slot[str]:
+    return _declared_mode(cell, mode) if isinstance(mode, str) else EMPTY_SLOT
 
 
 def _ceil(value: int, unit: int) -> int:
     return (value + unit - 1) // unit
+
+
+class _WireBandParser(Protocol):
+    def __call__(self, raw: Mapping[str, _PrimitiveParameter | None], /) -> CollectiveBandSpec: ...
+
+
+class _WireBandFactory(Protocol):
+    def __call__(self, **fields: _PrimitiveParameter | None) -> _FramedCollectiveBand: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,9 +329,13 @@ class _FramedCollectiveBand(CollectiveBandSpec):
             raise ModelingError("primitive_short_frame_policy_invalid")
 
     @classmethod
-    def from_mapping(cls, raw: Mapping[str, Any]) -> _FramedCollectiveBand:
-        base = CollectiveBandSpec.from_mapping(raw)
-        return cls(**{
+    def from_mapping(cls, raw: Mapping[str, _PrimitiveParameter | None]) -> _FramedCollectiveBand:
+        # CollectiveBandSpec reads its scalar fields from this shared wire mapping.
+        parse_band: _WireBandParser = partial(CollectiveBandSpec.from_mapping)
+        base = parse_band(raw)
+        # Keep the primitive's wire-field forwarding and the inherited validation order.
+        build: _WireBandFactory = cls.__call__
+        return build(**{
             **base.to_dict(),
             "short_final_frame_policy": raw.get("short_final_frame_policy", "exact_plus_header"),
         })
@@ -173,7 +351,7 @@ class _FramedCollectiveBand(CollectiveBandSpec):
         frames, wire_total = _protocol_frame_wire_bytes(payload_bytes, self)
         return int(round(wire_total)), int(frames)
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> JsonObject:
         return {**CollectiveBandSpec.to_dict(self), "short_final_frame_policy": self.short_final_frame_policy}
 
 
@@ -197,9 +375,11 @@ def frame_wire_bytes(
     return int(round(wire_total)), int(frames)
 
 
-def _submit_stars_plan(engine, stars_spec, stars_plan, after, name):
+def _submit_stars_plan(
+    engine: Engine, stars_spec: StarsSpec, stars_plan: _StarsPlan, after: Sequence[Event], name: str,
+) -> Event:
     """Submit a descriptor sequence through production ``StarsDescriptorQueue``."""
-    die, ns, desc_rows = stars_plan
+    die, ns = stars_plan.die, stars_plan.namespace
     scope_key = f"die{int(die)}" if stars_spec.queue_scope == "die" else str(stars_spec.queue_scope)
     queue_key = (str(ns), scope_key)
     per_engine = _ENGINE_STARS_QUEUES.setdefault(engine, {})
@@ -217,25 +397,57 @@ def _submit_stars_plan(engine, stars_spec, stars_plan, after, name):
     queue.ensure_engine_resources(engine)
     prev_host, done_events = tuple(after), []
     base_occ = queue.descriptor_count
-    for occ, (replay_id, stream_id, host_ms, work) in enumerate(desc_rows):
-        ready = engine.submit(f"{name}:host_submit:{occ}", after=prev_host, latency=host_ms)
+    for occ, descriptor in enumerate(stars_plan.descriptors):
+        ready = engine.submit(f"{name}:host_submit:{occ}", after=prev_host, latency=descriptor.host_submit_ms)
         prev_host = (ready,)
         k_done, _ = queue.submit_kernel(
-            engine, replay=replay_id, stream=stream_id, kernel_occurrence=base_occ + occ,
-            descriptor_ready=ready, work=work, owner=name, die=die,
+            engine, replay=descriptor.replay_id, stream=descriptor.stream_id, kernel_occurrence=base_occ + occ,
+            descriptor_ready=ready, work={row.resource: row.amount for row in descriptor.work},
+            owner=name, die=Slot.of(die),
         )
         done_events.append(k_done)
     return done_events[-1] if len(done_events) == 1 else engine.boundary(f"{name}:complete", after=tuple(done_events))
 
 
-def _scratch_resources(rows, ctx, caps=None, max_owner=None):
-    role_by_row = {v: k for k, v in getattr(ctx, "resource_names", {}).items()} if ctx is not None else {}
-    rates = getattr(ctx, "rates", {}) if ctx is not None else {}
-    units_map = getattr(ctx, "resource_units", {}) if ctx is not None else {}
+@runtime_checkable
+class _ResourceNames(Protocol):
+    @property
+    def resource_names(self) -> Mapping[str, str]: ...
+
+
+@runtime_checkable
+class _ResourceRates(Protocol):
+    @property
+    def rates(self) -> Mapping[str, float]: ...
+
+
+@runtime_checkable
+class _ResourceUnits(Protocol):
+    @property
+    def resource_units(self) -> Mapping[str, int]: ...
+
+
+_ScratchContext = _ResourceNames | _ResourceRates | _ResourceUnits
+
+
+def _scratch_rates(
+    ctx: _ScratchContext | _PoolNames | _PoolCapacities | _PoolUnits | None,
+) -> Mapping[str, float]:
+    return ctx.rates if isinstance(ctx, _ResourceRates) else {}
+
+
+def _scratch_resources(
+    rows: Sequence[str], ctx: _ScratchContext | _PoolNames | _PoolCapacities | _PoolUnits | None,
+    caps: Mapping[str, float] | None = None, max_owner: Mapping[str, int] | None = None,
+) -> list[Resource]:
+    role_by_row = {v: k for k, v in ctx.resource_names.items()} if isinstance(ctx, _ResourceNames) else {}
+    rates = _scratch_rates(ctx)
+    units_map = ctx.resource_units if isinstance(ctx, _ResourceUnits) else {}
     caps = caps or {}
     owners_map = max_owner or {}
     out = []
-    for row in dict.fromkeys(rows):
+    distinct_rows: dict[str, None] = dict.fromkeys(rows)
+    for row in distinct_rows:
         if row in rates:
             role = role_by_row.get(row, row)
             units = int(units_map.get(row, units_map.get(role, 1)))
@@ -250,22 +462,79 @@ def _scratch_resources(rows, ctx, caps=None, max_owner=None):
     return out
 
 
-def _stars_plan_span_ms(stars_spec, stars_plan, *, ctx=None) -> float:
-    needed = [row for _, _, _, work in stars_plan[2] for row in work]
-    scratch = Engine(_scratch_resources(needed, ctx), backend="python")
+def _stars_plan_span_ms(
+    stars_spec: StarsSpec, stars_plan: _StarsPlan, *, ctx: RecipeContext | None = None,
+) -> float:
+    needed = [row.resource for descriptor in stars_plan.descriptors for row in descriptor.work]
+    scratch = Engine(
+        _scratch_resources(needed, ctx), backend=Slot.of("python"),
+        pipeline_catalog_submitter=Slot.of(submit_pipeline_catalog),
+    )
     done = _submit_stars_plan(scratch, stars_spec, stars_plan, (), "stars")
     scratch.advance(until=(done,))
+    if TYPE_CHECKING:
+        assert done.time is not None  # Advancing until done resolves its timestamp.
     return float(done.time)
 
 
+@runtime_checkable
+class _AllocationPool(Protocol):
+    @property
+    def pool(self) -> str: ...
+
+
+@runtime_checkable
+class _PoolAllocation(_AllocationPool, Protocol):
+    @property
+    def size(self) -> float: ...
+
+
+@runtime_checkable
+class _PlacedAllocation(Protocol):
+    @property
+    def units(self) -> Sequence[int]: ...
+
+
+@runtime_checkable
+class _ProgramGroup(Protocol):
+    @property
+    def programs(self) -> Sequence[Program]: ...
+
+
+@runtime_checkable
+class _ProgramBranches(Protocol):
+    @property
+    def branches(self) -> Sequence[Program]: ...
+
+
+@runtime_checkable
+class _ProgramWrapper(Protocol):
+    @property
+    def program(self) -> Program | None: ...
+
+
+@runtime_checkable
+class _ProgramTiles(Protocol):
+    @property
+    def count(self) -> int: ...
+    @property
+    def tile(self) -> Callable[[int], Sequence[Stage]]: ...
+
+
+@runtime_checkable
+class _ProgramStages(Protocol):
+    @property
+    def stages(self) -> Sequence[Stage]: ...
+
+
 def _collect_stage_resources(
-    stages: Sequence[Any],
+    stages: Sequence[Stage],
     rows: list[str],
     caps: dict[str, float],
     max_owner: dict[str, int],
     pools: dict[str, float],
     pool_units: dict[str, int],
-    walk_fn: Any,
+    walk_fn: Callable[[Program], None],
 ) -> None:
     for st in stages:
         for row in st.work:
@@ -275,22 +544,53 @@ def _collect_stage_resources(
             owners = st.placement.get(row, ())
             if owners:
                 max_owner[row] = max(max_owner.get(row, 0), max(owners))
-        for alloc in getattr(st, "acquire", ()):
-            pool, sz = (alloc.pool, alloc.size) if hasattr(alloc, "pool") else alloc
+        acquisitions: Sequence[_PoolAllocation | tuple[str, float]] = st.acquire
+        for acquire in acquisitions:
+            if isinstance(acquire, _AllocationPool):
+                if TYPE_CHECKING:
+                    match acquire:
+                        case _PoolAllocation():
+                            pass
+                        case _:
+                            raise AssertionError
+                pool, sz = acquire.pool, acquire.size
+            else:
+                pool, sz = acquire
             pools[pool] = pools.get(pool, 0.0) + float(sz)
-            units = getattr(alloc, "units", ())
+            units: Sequence[int] = acquire.units if isinstance(acquire, _PlacedAllocation) else ()
             if units:
                 pool_units[pool] = max(pool_units.get(pool, 1), max(int(u) for u in units) + 1)
-        for alloc in getattr(st, "free", ()):
-            if hasattr(alloc, "pool"):
-                units = getattr(alloc, "units", ())
+        releases: Sequence[_PoolAllocation | tuple[str, float]] = st.free
+        for free in releases:
+            if isinstance(free, _AllocationPool):
+                units = free.units if isinstance(free, _PlacedAllocation) else ()
                 if units:
-                    pool_units[alloc.pool] = max(pool_units.get(alloc.pool, 1), max(int(u) for u in units) + 1)
-        if st.program is not None:
-            walk_fn(st.program)
+                    pool_units[free.pool] = max(pool_units.get(free.pool, 1), max(int(u) for u in units) + 1)
+        if st.program.present:
+            walk_fn(st.program.value)
 
 
-def _program_span_ms(program: KernelProgram, ctx: Any) -> float:
+@runtime_checkable
+class _PoolNames(Protocol):
+    @property
+    def pool_names(self) -> Mapping[str, str]: ...
+
+
+@runtime_checkable
+class _PoolCapacities(Protocol):
+    @property
+    def pool_capacities(self) -> Mapping[str, float]: ...
+
+
+@runtime_checkable
+class _PoolUnits(Protocol):
+    @property
+    def pool_units(self) -> Mapping[str, int]: ...
+
+
+def _program_span_ms(
+    program: Program, ctx: _ScratchContext | _PoolNames | _PoolCapacities | _PoolUnits | None,
+) -> float:
     """Derive exact isolated span of a nested ``KernelProgram`` via ``Engine``."""
     rows: list[str] = []
     caps: dict[str, float] = {}
@@ -298,49 +598,94 @@ def _program_span_ms(program: KernelProgram, ctx: Any) -> float:
     pools: dict[str, float] = {}
     pool_units: dict[str, int] = {}
 
-    def _walk(prog: Any) -> None:
-        if hasattr(prog, "programs"):
-            for child in prog.programs:
-                _walk(child)
-            return
-        if hasattr(prog, "branches"):
-            for branch in prog.branches:
-                _walk(branch)
-            return
-        if hasattr(prog, "program") and prog.program is not None:
-            _walk(prog.program)
-            return
-        if hasattr(prog, "tile") and hasattr(prog, "count"):
-            for idx in range(int(prog.count)):
-                _collect_stage_resources(
-                    tuple(prog.tile(idx)), rows, caps, max_owner, pools, pool_units, _walk,
-                )
-            return
-        _collect_stage_resources(
-            getattr(prog, "stages", ()), rows, caps, max_owner, pools, pool_units, _walk,
-        )
+    def _walk(prog: Program) -> None:
+        match prog:
+            case _ProgramGroup():
+                for child in prog.programs:
+                    _walk(child)
+            case _ProgramBranches():
+                for branch in prog.branches:
+                    _walk(branch)
+            case _ProgramWrapper() if prog.program is not None:
+                _walk(prog.program)
+            case _ProgramTiles():
+                for idx in range(int(prog.count)):
+                    _collect_stage_resources(
+                        tuple(prog.tile(idx)), rows, caps, max_owner, pools, pool_units, _walk,
+                    )
+            case _ProgramStages():
+                _collect_stage_resources(prog.stages, rows, caps, max_owner, pools, pool_units, _walk)
 
     _walk(program)
     if ctx is not None:
-        pnames = getattr(ctx, "pool_names", None) or {}
-        if getattr(ctx, "pool_capacities", None):
+        match ctx:
+            case _PoolNames(pool_names=pnames):
+                pnames = pnames or {}
+            case _:
+                pnames = {}
+        if isinstance(ctx, _PoolCapacities) and ctx.pool_capacities:
             for role, cap in ctx.pool_capacities.items():
                 pname = pnames.get(role)
                 if pname:
                     pools[pname] = float(cap)
-        if getattr(ctx, "pool_units", None):
+        if isinstance(ctx, _PoolUnits) and ctx.pool_units:
             for role, count in ctx.pool_units.items():
                 pname = pnames.get(role, role)
                 pool_units[pname] = max(pool_units.get(pname, 1), int(count))
     scratch = Engine(
         _scratch_resources(rows, ctx, caps, max_owner),
-        backend="python",
-        pools=pools or None,
-        pool_units=pool_units or None,
+        backend=Slot.of("python"),
+        pools=pools,
+        pool_units=pool_units,
+        pipeline_catalog_submitter=Slot.of(submit_pipeline_catalog),
     )
     done = program.start(scratch, "span", scratch.submit("span:start"))
     scratch.advance(until=(done,))
+    if TYPE_CHECKING:
+        assert done.time is not None  # Advancing until done resolves its timestamp.
     return float(done.time)
+
+
+@dataclass(frozen=True, slots=True)
+class PrimitiveLoweringFacts:
+    logical_bytes: Slot[int] = EMPTY_SLOT
+    aligned_transfer_bytes: Slot[int] = EMPTY_SLOT
+    dram_sector_bytes: Slot[int] = EMPTY_SLOT
+    dram_service_bytes: Slot[float] = EMPTY_SLOT
+    l0a_bytes: Slot[int] = EMPTY_SLOT
+    l0b_bytes: Slot[int] = EMPTY_SLOT
+    n_eff: Slot[int] = EMPTY_SLOT
+    output_bytes: Slot[int] = EMPTY_SLOT
+    input_l0c_bytes: Slot[int] = EMPTY_SLOT
+    effective_l2_bytes: Slot[int] = EMPTY_SLOT
+    cache_bypass: Slot[bool] = EMPTY_SLOT
+    l2_hit_bytes: Slot[int] = EMPTY_SLOT
+    issued_flops: Slot[int] = EMPTY_SLOT
+    logical_flops: Slot[int] = EMPTY_SLOT
+    a3_sub_32b_aligned: Slot[bool] = EMPTY_SLOT
+    active_warps: Slot[int] = EMPTY_SLOT
+    warp_schedulers: Slot[int] = EMPTY_SLOT
+    registers_per_thread_limit: Slot[int] = EMPTY_SLOT
+    simt_ub_carveout_bytes: Slot[int] = EMPTY_SLOT
+    wire_bytes: Slot[float] = EMPTY_SLOT
+    frames: Slot[int] = EMPTY_SLOT
+    short_final_frame_policy: Slot[str] = EMPTY_SLOT
+    token_wire_bytes: Slot[int] = EMPTY_SLOT
+    transport: Slot[str] = EMPTY_SLOT
+    direction: Slot[str] = EMPTY_SLOT
+    startup_metric: Slot[str] = EMPTY_SLOT
+    event_id: Slot[int] = EMPTY_SLOT
+    unit_flag: Slot[bool] = EMPTY_SLOT
+    src_pipe: Slot[str] = EMPTY_SLOT
+    dst_pipe: Slot[str] = EMPTY_SLOT
+    reverse_depth: Slot[int] = EMPTY_SLOT
+    mutex_ids: Slot[int] = EMPTY_SLOT
+    l1_reuse_hits: Slot[int] = EMPTY_SLOT
+    aic_owners: Slot[tuple[int, ...]] = EMPTY_SLOT
+    aiv_owners: Slot[tuple[int, ...]] = EMPTY_SLOT
+    aic_limit: Slot[int] = EMPTY_SLOT
+    aiv_limit: Slot[int] = EMPTY_SLOT
+    isolation: Slot[str] = EMPTY_SLOT
 
 
 @dataclass(frozen=True, slots=True)
@@ -356,18 +701,15 @@ class PrimitiveLoweringResult:
     collective_band: CollectiveBandSpec | None = None
     sort_plan: Sort32MrgSort4Plan | None = None
     warnings: tuple[str, ...] = ()
-    metadata: tuple[tuple[str, Any], ...] = ()
-    _live_access: tuple[str, MemoryAccessPattern, AdmissionMemoryView | None, HbmBusSpec] | None = field(
-        default=None, init=False, repr=False, compare=False,
-    )
-    _stars_plan: tuple[int, str, tuple[tuple[int, str, float, dict[str, float]], ...]] | None = field(
-        default=None, init=False, repr=False, compare=False,
-    )
-    _required_resources: tuple[tuple[str, float, str, int], ...] = field(
-        default=(), init=False, repr=False, compare=False,
-    )
+    facts: PrimitiveLoweringFacts = PrimitiveLoweringFacts()
+    _live_access: _LiveAccess | None = field(default=None, kw_only=True, repr=False)
+    _stars_plan: _StarsPlan | None = field(default=None, kw_only=True, repr=False)
+    _required_resources: _RequiredResources = field(default=(), kw_only=True, repr=False)
 
-    def _start_lowered(self, engine, after, memory_state, pattern, name_prefix):
+    def _start_lowered(
+        self, engine: Engine, after: Sequence[Event], memory_state: _AccessMemory | None,
+        pattern: _AccessPattern | None, name_prefix: str,
+    ) -> Event:
         """Submit the lowered DAG with live admission or STARS descriptor queue."""
         name = name_prefix or self.primitive_id
         missing = [
@@ -381,22 +723,24 @@ class PrimitiveLoweringResult:
             return _submit_stars_plan(engine, self.stars_spec, self._stars_plan, after, name)
         if self.bound_access is None:
             return self.program.start(engine, name, engine.boundary(f"{name}:ready", after=after))
+        # The engine treats an explicit None like an omitted access option.
+        submit_access: _SubmitBoundAccess = partial(engine.submit_bound_access)
         if self._live_access is None:
-            return engine.submit_bound_access(name, self.bound_access, after=after,
+            return submit_access(name, self.bound_access, after=after,
                                               memory_state=memory_state, pattern=pattern)
-        access_name, built_pattern, built_state, bus = self._live_access
+        access_name, built_pattern, bus = self._live_access
         pattern = built_pattern if pattern is None else pattern
-        memory_state = built_state if memory_state is None else memory_state
         missing_bus = [Resource(row, 1.0, "progress") for row in (bus.row_r, bus.row_w) if row not in engine.resources]
         if missing_bus:
             engine.extend(missing_bus)
-        events, consumed = {}, set()
+        events: dict[str, Event] = {}
+        consumed: set[str] = set()
         for stage in self.stages:
             consumed.update(stage.after)
             ready = tuple(events[key] for key in stage.after) if stage.after else tuple(after)
             stage_name = f"{name}:{stage.name}"
             if stage.name == access_name:
-                events[stage.name] = engine.submit_bound_access(
+                events[stage.name] = submit_access(
                     stage_name, self.bound_access, after=ready, memory_state=memory_state, pattern=pattern,
                 )
             else:
@@ -405,78 +749,212 @@ class PrimitiveLoweringResult:
         return sinks[0] if len(sinks) == 1 else engine.boundary(f"{name}:complete", after=sinks)
 
 
-def _address_plan(values, integer, size=None, *, sector_bytes=None):
-    runs = values("runs")
+def _address_plan(
+    values: _Lowering, size: int | None = None, *, sector_bytes: int | None = None,
+) -> AddressRunPlan:
+    integer = values.integer
+    values_for = values.get
+    runs = values_for("runs")
     if isinstance(runs, AddressRunPlan):
-        if sector_bytes is not None and runs._default_sector:
-            return AddressRunPlan(**{
-                item.name: getattr(runs, item.name) for item in fields(AddressRunPlan) if item.init
-            } | {"sector_bytes": sector_bytes})
+        if sector_bytes is not None and not runs.sector_bytes.present:
+            return replace(runs, sector_bytes=Slot.of(sector_bytes))
         return runs
     if runs is None:
-        row = integer("row_bytes", size if size is not None else values("payload_bytes", values("bytes", 0)))
+        row = integer("row_bytes", size if size is not None else values_for("payload_bytes", values_for("bytes", 0)))
         runs = (AddressRun(integer("base_byte"), integer("rows", 1), row, integer("stride_bytes", row)),)
     return AddressRunPlan(
         tuple(run if isinstance(run, AddressRun) else AddressRun(**run) for run in runs),
         integer("alignment_bytes", DEFAULT_SECTOR_BYTES, 1), integer("scale_bytes"),
-        sector_bytes,
+        Slot.of(sector_bytes) if sector_bytes is not None else EMPTY_SLOT,
     )
 
 
-def submit_lowered_primitive(engine, result, *, after=(), memory_state=None, pattern=None, name_prefix=""):
-    """Submit the lowered DAG with live admission at its memory stage."""
+def submit_lowered_primitive(
+    engine: Engine, result: PrimitiveLoweringResult, *, after: Sequence[Event] = _ReadyEvents,
+    memory_state: _AccessMemory | None = None, pattern: _AccessPattern | None = None,
+    name_prefix: str = "",
+) -> Event:
+    """Submit the lowered DAG, using the supplied memory state for live admission."""
     return result._start_lowered(engine, after, memory_state, pattern, name_prefix)
 
 
+class _SpeedOptions(TypedDict, total=False):
+    default: float | None
+    mode: str | None
+    pid: str | None
+
+
 class _Lowering:
-    def __init__(self, primitive_id, params, table, datapath, context, memory_state, role, allow):
+    def __init__(
+        self, primitive_id: str, params: Mapping[str, _PrimitiveParameter | None], table: PrimitiveTable,
+        datapath: DatapathCapabilitySpec | None, context: RecipeContext | None,
+        memory_state: AdmissionMemoryView | None, role: RateRole, allow: bool,
+    ) -> None:
         self.pid, self.p, self.table = primitive_id, params, table
         self.dp, self.ctx, self.state, self.role, self.allow = datapath, context, memory_state, role, allow
         self.cell = table.cell(primitive_id)
-        self.stages, self.times, self.meta, self.extra = [], {}, {}, {}
-        self.warnings, self.live, self.stars_plan = list(table.warnings), None, None
+        self.stages: list[Stage] = []
+        self.times: dict[str, float] = {}
+        self.facts = PrimitiveLoweringFacts()
+        self.bound_access: BoundAccess | None = None
+        self.bound_vector: BoundVectorOp | None = None
+        self.ring_buffers: tuple[RingBuffer, ...] = ()
+        self.stars_spec: StarsSpec | None = None
+        self.collective_band: CollectiveBandSpec | None = None
+        self.sort_plan: Sort32MrgSort4Plan | None = None
+        self.warnings = list(table.warnings)
+        self.live: _LiveAccess | None = None
+        self.stars_plan: _StarsPlan | None = None
         self.selected_mode: str | None = None
         self.req_res: dict[str, tuple[str, float, str, int]] = {}
 
-    def gap(self, code):
+    def gap(self, code: str) -> Never:
         raise UnmodeledCapabilityError(capability=self.pid, entry="lower_primitive", code=code, message=f"{self.pid} requires {code}")
 
     @property
-    def arch35(self):
+    def arch35(self) -> bool:
         arch = self.dp.arch_id if self.dp is not None else GENERIC_ARCH_ID
         return (self.table.arch_preset if arch == GENERIC_ARCH_ID else arch) == "npu_arch_3510"
 
-    def get(self, key, default=None): return self.p.get(key, self.cell.parameters.get(key, default))
+    # Keep the parameter/table precedence, including explicit None values. The
+    # overloads describe the shapes consumed by the individual primitive recipes.
+    @overload
+    def get(self, key: Literal["runs"], default: None = None) -> _RunInput | None: ...
+    @overload
+    def get(self, key: Literal["groups"], default: None = None) -> _GroupInput | None: ...
+    @overload
+    def get(self, key: Literal["reuse_key"], default: None = None) -> ReuseKey | _ReuseKeyFields | None: ...
+    @overload
+    def get(
+        self, key: Literal["visibility"], default: VisibilityContract,
+    ) -> VisibilityContract | _VisibilityFields: ...
+    @overload
+    def get(self, key: Literal["pattern"], default: None = None) -> MemoryAccessPattern | None: ...
+    @overload
+    def get(
+        self, key: Literal["ws_sweep_bytes_per_s"], default: _WorkingSetSweep,
+    ) -> _WorkingSetSweep: ...
+    @overload
+    def get(
+        self, key: Literal["reuse_distance_bytes", "aiv_subblock", "clock_hz", "k0", "lanes"], default: None = None,
+    ) -> int | None: ...
+    @overload
+    def get(
+        self, key: Literal["kappa_trans", "transpose_factor", "l2_effective_fraction", "copy_miss_bytes_per_ms"],
+        default: float,
+    ) -> float: ...
+    @overload
+    def get(self, key: Literal["owner_group"], default: int) -> OwnerSelection | None: ...
+    @overload
+    def get(self, key: Literal["tile"], default: None = None) -> TileSelection | None: ...
+    @overload
+    def get(self, key: Literal["direction"], default: _Direction) -> _Direction: ...
+    @overload
+    def get(self, key: Literal["cache_policy"], default: CachePolicy) -> CachePolicy: ...
+    @overload
+    def get(
+        self, key: Literal["short_final_frame_policy"], default: ShortFramePolicy,
+    ) -> ShortFramePolicy: ...
+    @overload
+    def get(self, key: Literal["core_kind"], default: Literal["aic", "aiv"]) -> Literal["aic", "aiv"]: ...
+    @overload
+    def get(
+        self, key: Literal["src", "dst", "mode", "edge", "src_pipe", "dst_pipe"], default: None = None,
+    ) -> str | None: ...
+    @overload
+    def get(
+        self, key: Literal[
+            "operand", "owner_kind", "mode", "dst", "rep", "pipe", "tensor_id", "native_mode",
+            "split_mode", "prologue", "frontend", "namespace", "root_complex_id", "peer_resource",
+            "endpoint_resource", "queue_scope", "release_policy", "stream_id", "transport",
+        ],
+        default: str,
+    ) -> str: ...
+    @overload
+    def get(self, key: Literal["last_issue_mark"], default: bool) -> bool: ...
+    @overload
+    def get(self, key: Literal["lane_addresses", "thread_block_dim"], default: None = None) -> Sequence[_JsonInput] | None: ...
+    @overload
+    def get(self, key: Literal["token_payload_bytes"], default: Sequence[_JsonInput]) -> Sequence[_JsonInput]: ...
+    @overload
+    def get(self, key: Literal["peer_edges"], default: None = None) -> Sequence[tuple[int | str, int | str]] | None: ...
+    @overload
+    def get(self, key: Literal["phases"], default: Sequence[_PeerPayloads]) -> Sequence[_PeerPayloads]: ...
+    @overload
+    def get(self, key: Literal["peer_payloads"], default: _PeerPayloads) -> _PeerPayloads: ...
+    @overload
+    def get(self, key: Literal["peer_resources"], default: Mapping[int | str, str]) -> Mapping[int | str, str]: ...
+    @overload
+    def get(self, key: Literal["steps"], default: None = None) -> Sequence[Mapping[str, _MutexEntry]] | None: ...
+    @overload
+    def get(
+        self, key: Literal["descriptors"], default: int,
+    ) -> int | Sequence[_DescriptorFields]: ...
+    @overload
+    def get(self, key: Literal["stream_plan"], default: None = None) -> StreamPlan | None: ...
+    @overload
+    def get(self, key: Literal["program"], default: None = None) -> Program | None: ...
+    @overload
+    def get(self, key: Literal["quota_resources"], default: None = None) -> Mapping[str, str] | None: ...
+    @overload
+    def get(
+        self, key: str, default: _PrimitiveParameter | PrimitiveModeValue | None = None,
+    ) -> _PrimitiveParameter | PrimitiveModeValue | None: ...
+    def get(
+        self, key: str, default: _PrimitiveParameter | PrimitiveModeValue | None = None,
+    ) -> _PrimitiveParameter | PrimitiveModeValue | None:
+        return self.p.get(key, self.cell.parameters.get(key, default))
 
-    def integer(self, key, default=0, minimum=0): return _int(self.get(key, default), key, minimum)
+    def integer(self, key: str, default: _PrimitiveParameter | PrimitiveModeValue | None = 0, minimum: int = 0) -> int:
+        return _primitive_integer(self.get(key, default), key, minimum)
 
-    def address_plan(self, size=None):
+    def require_format(self, *keys: str) -> str:
+        for key in keys:
+            value = self.get(key)
+            if value is None or value == "":
+                continue
+            if not isinstance(value, str) or not value.strip():
+                raise ModelingError(f"primitive_format_invalid:{self.pid}:{key}")
+            return value.strip().lower()
+        raise ModelingError(f"primitive_format_required:{self.pid}:{'/'.join(keys)}")
+
+    def address_plan(self, size: int | None = None) -> AddressRunPlan:
         # The primitive table's DMA granule does not declare the access's DRAM sectors.
         sector = self.p.get("sector_bytes")
         if sector is not None:
-            sector = _int(sector, "sector_bytes", 1)
-        return _address_plan(self.get, self.integer, size, sector_bytes=sector)
+            sector = _primitive_integer(sector, "sector_bytes", 1)
+        return _address_plan(self, size, sector_bytes=sector)
 
-    def value(self, metric, default=None, *, mode=None, pid=None):
+    def value(
+        self, metric: str, default: float | None = None, *,
+        mode: str | None = None, pid: str | None = None,
+    ) -> float:
         if mode is None and (pid is None or pid == self.pid):
-            mode = self.selected_mode if self.selected_mode is not None else _declared_mode(self.cell, self.p.get("mode"))
-        value, warnings = _optional_rate(self.table, pid or self.pid, metric, mode, self.role, self.allow, default)
+            mode = self.selected_mode if self.selected_mode is not None else (declared_mode_entry.value if (declared_mode_entry := _primitive_mode(self.cell, self.p.get("mode", ""))).present else None)
+        value, warnings = _optional_rate(
+            self.table, pid or self.pid, metric, Slot.of(mode) if mode is not None else EMPTY_SLOT,
+            self.role, self.allow, Slot.of(default) if default is not None else EMPTY_SLOT,
+        )
         self.warnings.extend(warnings)
         return value
 
-    def speed(self, metric, **kwargs):
+    def speed(self, metric: str, **kwargs: Unpack[_SpeedOptions]) -> float:
         rate = self.value(metric, **kwargs) * BYTES_PER_S_TO_MS
         if rate <= 0:
             self.gap(f"positive_rate_required:{metric}")
         return rate
 
-    def owner(self, kind):
+    def owner_count(self, kind: Literal["aic", "aiv"]) -> int:
+        device = self.dp or self.table.provenance.silicon_fingerprint
+        return device.aic_count if kind == "aic" else device.aiv_count
+
+    def owner(self, kind: Literal["aic", "aiv"]) -> int:
         owner = self.integer(f"{kind}_id", self.get("owner", 0))
-        if owner >= getattr(self.dp or self.table.provenance.silicon_fingerprint, f"{kind}_count"):
+        if owner >= self.owner_count(kind):
             raise ModelingError(f"primitive_owner_out_of_range:{kind}:{owner}")
         return owner
 
-    def _resolve_row(self, key):
+    def _resolve_row(self, key: str) -> tuple[str, str]:
         if self.ctx is None:
             return key, key
         for cand in _ROW_FALLBACKS.get(key, (key,)):
@@ -484,7 +962,8 @@ class _Lowering:
                 return cand, self.ctx.resource_names[cand]
         return key, key
 
-    def row(self, key): return self._resolve_row(key)[1]
+    def row(self, key: str) -> str:
+        return self._resolve_row(key)[1]
 
     def _ctx_owner_rate(self, role: str, row: str, owner: int | None) -> float | None:
         if self.ctx is None or row not in self.ctx.rates:
@@ -493,17 +972,29 @@ class _Lowering:
         units = self.ctx.resource_units.get(row, self.ctx.resource_units.get(phys, self.ctx.resource_units.get(role, 1)))
         return float(self.ctx.rates[row]) / float(units if owner is not None else 1)
 
-    def append(self, stage, duration=None):
+    def append(self, stage: Stage, duration: float | None = None) -> str:
         ready = max((self.times[key] for key in stage.after), default=0.0)
         self.times[stage.name] = ready + (stage.latency if duration is None else duration)
         self.stages.append(stage)
         return stage.name
 
-    def delay(self, name, metric=None, after=(), *, ms=None, metadata=None, mode=None):
-        duration = self.value(metric, 0, mode=mode) * NS_TO_MS if ms is None else ms
+    def delay(
+        self, name: str, metric: str | None = None, after: Sequence[str] = _Dependencies, *,
+        ms: float | None = None, metadata: Mapping[str, _StageValue] | None = None, mode: str | None = None,
+    ) -> str:
+        if ms is None:
+            if TYPE_CHECKING:
+                assert metric is not None
+            duration = self.value(metric, 0, mode=mode) * NS_TO_MS
+        else:
+            duration = ms
         return self.append(Stage(name, after=after, latency=duration, keep_empty=True, metadata=metadata or {}))
 
-    def work(self, name, rows, after=(), *, owner=None, metadata=None, scale_pipe=True, deliveries=()):
+    def work(
+        self, name: str, rows: Sequence[tuple[str, float, float]], after: Sequence[str] = _Dependencies, *,
+        owner: int | None = None, metadata: Mapping[str, _StageValue] | None = None,
+        scale_pipe: bool = True, deliveries: Sequence[tuple[str, float]] = (),
+    ) -> str:
         """Emit work in production row units while preserving native counters."""
         work_map: dict[str, float] = {}
         caps_map: dict[str, float] = {}
@@ -536,9 +1027,15 @@ class _Lowering:
             deliveries=tuple(delivs), metadata=metadata or {},
         ), dur)
 
-    def route(self, src, dst, owner, *, flag=None):
+    def route(self, src: str, dst: str, owner: int, *, flag: str | None = None) -> None:
         if self.dp is not None:
-            self.dp.route(src, dst, self.get("rep", ""), self.get("owner_group", owner), self.get("tile"))
+            selected_owner = self.get("owner_group", owner)
+            tile = self.get("tile")
+            self.dp.route(
+                src, dst, self.get("rep", ""),
+                Slot.of(selected_owner) if selected_owner is not None else Slot(),
+                Slot.of(tile) if tile is not None else Slot(),
+            )
         elif flag is not None and not self.cell.parameters.get(flag, False):
             self.gap(f"datapath_route_unsupported:{src}->{dst}")
 
@@ -575,15 +1072,15 @@ class _Lowering:
         return False
 
     def _engine_span_ms(self, program: KernelProgram) -> float | None:
-        ctx_rates = getattr(self.ctx, "rates", {}) if self.ctx is not None else {}
+        ctx_rates = _scratch_rates(self.ctx)
         for stage in self.stages:
-            if stage.program is not None or any(
+            if stage.program.present or any(
                 row not in ctx_rates and row not in stage.caps for row in stage.work
             ):
                 return None
         return _program_span_ms(program, self.ctx)
 
-    def finish(self):
+    def finish(self) -> PrimitiveLoweringResult:
         stages = tuple(self.stages)
         program = KernelProgram(stages)
         span_ms = (
@@ -591,19 +1088,18 @@ class _Lowering:
         )
         if span_ms is None:
             span_ms = max(self.times.values(), default=0.0)
-        elif "bound_vector" in self.extra:
-            self.extra["bound_vector"] = replace(self.extra["bound_vector"], span_ms=span_ms)
-        result = PrimitiveLoweringResult(
-            self.pid, stages, program, span_ms,
-            warnings=tuple(dict.fromkeys(self.warnings)), metadata=tuple(self.meta.items()), **self.extra,
+        elif self.bound_vector is not None:
+            self.bound_vector = replace(self.bound_vector, span_ms=span_ms)
+        distinct_warnings: dict[str, None] = dict.fromkeys(self.warnings)
+        return PrimitiveLoweringResult(
+            self.pid, stages, program, span_ms, self.bound_access, self.bound_vector,
+            self.ring_buffers, self.stars_spec, self.collective_band, self.sort_plan,
+            tuple(distinct_warnings), self.facts,
+            _live_access=self.live, _stars_plan=self.stars_plan, _required_resources=tuple(self.req_res.values()),
         )
-        object.__setattr__(result, "_live_access", self.live)
-        object.__setattr__(result, "_stars_plan", self.stars_plan)
-        object.__setattr__(result, "_required_resources", tuple(self.req_res.values()))
-        return result
 
 
-def _pos_param_int(mapping: Mapping[str, Any], key: str) -> int | None:
+def _pos_param_int(mapping: Mapping[str, _JsonInput], key: str) -> int | None:
     value = mapping.get(key)
     if type(value) is int and value > 0:
         return value
@@ -620,7 +1116,7 @@ def _table_memory_access(table: PrimitiveTable) -> MemoryAccessSpec | None:
     )
     if not has_geom:
         return None
-    raw: dict[str, Any] = {}
+    raw: JsonObject = {}
     sector = _pos_param_int(p01, "sector_bytes")
     if sector is not None:
         raw["sector_bytes"] = sector
@@ -640,8 +1136,28 @@ def _table_memory_access(table: PrimitiveTable) -> MemoryAccessSpec | None:
     return MemoryAccessSpec.from_mapping(raw)
 
 
-def _memory(b, name, pipe, direction, owner, plan, copy_rate, after=(), *,
-            atomic_rate=None, logical_size=None, pipe_units=1):
+class _AtomicAccessReplace(Protocol):
+    def __call__(
+        self, bound: BoundAccess, /, *, constraints: tuple[ConstraintTerm, ...],
+        deliveries: tuple[CounterTerm, ...], bind_config: None, ledger: ByteLedger,
+    ) -> BoundAccess: ...
+
+
+if TYPE_CHECKING:
+    def _is_copy_pipe(pipe: str) -> TypeGuard[_CopyPipe]:
+        return pipe in ("mte2_aic", "mte2_aiv", "mte3", "fixpipe")
+
+    def _is_burst_rules(rules: _PrimitiveParameter | None) -> TypeGuard[Sequence[_BurstRuleRecord]]:
+        return isinstance(rules, Sequence) and all(
+            isinstance(rule, (BurstTurnRule, MemoryAccessBurstPenalty, Mapping)) for rule in rules
+        )
+
+
+def _memory(
+    b: _Lowering, name: str, pipe: str, direction: _Direction, owner: int,
+    plan: AddressRunPlan, copy_rate: float, after: tuple[str, ...] = _Dependencies, *,
+    atomic_rate: float | None = None, logical_size: int | None = None, pipe_units: int = 1,
+) -> None:
     die, version = b.integer("die"), b.integer("version")
     reuse = b.get("reuse_key")
     if isinstance(reuse, Mapping):
@@ -655,9 +1171,11 @@ def _memory(b, name, pipe, direction, owner, plan, copy_rate, after=(), *,
     # Admission uses its existing copy classes; the actual engine row can
     # be a separate instruction owner such as the DCache or AIC MTE3.
     access_pipe = {"dcache": "mte2_aiv" if direction == "read" else "mte3", "mte3_aic": "mte3"}.get(pipe, pipe)
+    if TYPE_CHECKING:
+        assert _is_copy_pipe(access_pipe)
     pattern = MemoryAccessPattern(
         b.get("tensor_id", name), version, die, owner, direction, access_pipe, logical, plan,
-        reuse, b.get("reuse_distance_bytes"), visibility, policy,
+        Slot.of(reuse) if reuse is not None else EMPTY_SLOT, Slot.of(distance) if (distance := b.get("reuse_distance_bytes")) is not None else EMPTY_SLOT, visibility, policy,
     )
     read = b.speed("hbm_read_bytes_per_s", pid="P01_datacopy")
     write = b.speed("hbm_write_bytes_per_s", pid="P01_datacopy")
@@ -665,17 +1183,19 @@ def _memory(b, name, pipe, direction, owner, plan, copy_rate, after=(), *,
     if atomic_rate is not None:
         read, write, alpha = min(read, atomic_rate), min(write, atomic_rate), 1.0
     hbm = b.row("hbm")
-    mem_access = getattr(b.dp, "memory_access", None)
+    mem_access = b.dp.memory_access.value if b.dp is not None and b.dp.memory_access.present else None
     if mem_access is None:
         mem_access = _table_memory_access(b.table)
     bus = HbmBusSpec(die, read, write, alpha, *((
         f"{hbm}:r", f"{hbm}:w", f"{hbm}:ctr_r", f"{hbm}:ctr_w",
-    ) if hbm != "hbm" else ()), memory_access=mem_access)
+    ) if hbm != "hbm" else ()), memory_access=Slot.of(mem_access) if mem_access is not None else EMPTY_SLOT)
     l2 = b.speed("l2_die_bytes_per_s", pid="P05_l2_residency_reuse")
-    profile_rules = getattr(bus.memory_access, "burst_turn_penalty", ())
-    rules = b.p.get("burst_turn_penalty", profile_rules or b.table.cell("P01_datacopy").parameters.get("burst_turn_penalty", ()))
-    rules = () if b.role == "dual" else tuple(map(_burst_rule, rules))
-    config = dict(hbm_bus=bus, burst_rules=rules, copy_hit_bytes_per_ms=copy_rate,
+    profile_rules = bus.memory_access.value.burst_turn_penalty if bus.memory_access.present else ()
+    raw_rules = b.p.get("burst_turn_penalty", profile_rules or b.table.cell("P01_datacopy").parameters.get("burst_turn_penalty", ()))
+    if TYPE_CHECKING:
+        assert _is_burst_rules(raw_rules)
+    rules = () if b.role == "dual" else tuple(map(_burst_rule, raw_rules))
+    config: _MemoryBindOptions = dict(hbm_bus=bus, burst_rules=rules, copy_hit_bytes_per_ms=copy_rate,
                   copy_miss_bytes_per_ms=b.get("copy_miss_bytes_per_ms", copy_rate), l2_bytes_per_ms=l2)
     if b.ctx is not None and pipe == access_pipe:
         bound = b.ctx.bind_access(pattern, b.state, **config)
@@ -684,8 +1204,8 @@ def _memory(b, name, pipe, direction, owner, plan, copy_rate, after=(), *,
     else:
         pipe_row, l2_row = b.row(pipe), b.row("l2")
         nominal = b._ctx_owner_rate(pipe, pipe_row, owner)
-        bound = bind_memory_access(pattern, b.state, **config, pipe_row_id=pipe_row, l2_row_id=l2_row,
-                                   nominal_pipe_bytes_per_ms=nominal)
+        bound = bind_memory_access(pattern, Slot.of(b.state) if b.state is not None else EMPTY_SLOT, **config, pipe_row_id=pipe_row, l2_row_id=l2_row,
+                                   nominal_pipe_bytes_per_ms=Slot.of(nominal) if nominal is not None else EMPTY_SLOT)
         if b.ctx is not None:
             if nominal is None:
                 b.req_res[pipe_row] = (pipe_row, copy_rate * pipe_units, "bytes", pipe_units)
@@ -698,20 +1218,24 @@ def _memory(b, name, pipe, direction, owner, plan, copy_rate, after=(), *,
         terms = tuple(ConstraintTerm(term.row_id, term.ms_per_progress + next(
             (extra.ms_per_progress for extra in read_terms if extra.row_id == term.row_id), 0,
         )) for term in bound.constraints)
-        bound = replace(bound, constraints=terms, deliveries=(*bound.deliveries, CounterTerm(bus.ctr_r, float(ledger.dram_sector_bytes))),
+        replace_atomic: _AtomicAccessReplace = replace
+        bound = replace_atomic(bound, constraints=terms, deliveries=(*bound.deliveries, CounterTerm(bus.ctr_r, float(ledger.dram_sector_bytes))),
                         bind_config=None, ledger=replace(ledger, dram_sector_bytes=2 * ledger.dram_sector_bytes,
                                                        dram_bus_transaction_bytes=2 * service))
     # External visibility is resolved by the caller's ready events.
     b.append(replace(bound.to_stage(name), after=after),
              max((term.ms_per_progress for term in bound.constraints), default=0.0))
-    b.live = (name, pattern, b.state, bus)
-    b.extra["bound_access"] = bound
-    b.meta.update(logical_bytes=logical, aligned_transfer_bytes=bound.ledger.aligned_transfer_bytes,
-                  dram_sector_bytes=bound.ledger.dram_sector_bytes,
-                  dram_service_bytes=bound.ledger.dram_bus_transaction_bytes)
+    b.live = (name, pattern, bus)
+    b.bound_access = bound
+    b.facts = PrimitiveLoweringFacts(
+        logical_bytes=Slot.of(logical),
+        aligned_transfer_bytes=Slot.of(bound.ledger.aligned_transfer_bytes),
+        dram_sector_bytes=Slot.of(bound.ledger.dram_sector_bytes),
+        dram_service_bytes=Slot.of(bound.ledger.dram_bus_transaction_bytes),
+    )
 
 
-def _datacopy(b):
+def _datacopy(b: _Lowering) -> None:
     direction = b.get("direction", "write" if b.get("dst") == "gm" else "read")
     src, dst = b.get("src"), b.get("dst")
     direct_aic = (src in (None, "gm") and dst in {"l1", "l0a", "l0b"}) or (src == "l1" and dst in (None, "gm"))
@@ -727,33 +1251,37 @@ def _datacopy(b):
     else:
         pipe = b.get("pipe", "mte3")
         rate = b.speed("mte3_store_bytes_per_s_per_aiv", pid="P04_mte3_store")
-    owner_kind = "aic" if pipe in {"mte2_aic", "mte3_aic", "fixpipe"} else "aiv"
-    owner = b.owner(owner_kind)
+    core_kind: Literal["aic", "aiv"] = "aic" if pipe in {"mte2_aic", "mte3_aic", "fixpipe"} else "aiv"
+    owner = b.owner(core_kind)
     if src is not None and dst is not None:
         b.route(src, dst, owner)
     _memory(b, "datacopy", pipe, direction, owner, b.address_plan(), rate,
-            pipe_units=getattr(b.dp or b.table.provenance.silicon_fingerprint, f"{owner_kind}_count"))
+            pipe_units=b.owner_count(core_kind))
 
 
-def _load_data_clock_hz(b):
+def _load_data_clock_hz(b: _Lowering) -> float:
     # The A-side certified 256 B/cycle route supplies the table's clock basis.
     bandwidth = b.table.cell("P02_load_data").band("l1_to_l0a_bytes_per_s_per_aic").certified_upper_capacity
     return bandwidth / LOAD_DATA_BYTES_PER_CYCLE
 
 
-def _mx_scale_rate(b):
+def _mx_scale_rate(b: _Lowering) -> float:
     return _load_data_clock_hz(b) * MX_SCALE_BYTES_PER_CYCLE * BYTES_PER_S_TO_MS
 
 
-def _load_data(b):
+def _load_data(b: _Lowering) -> None:
     owner, k = b.owner("aic"), b.integer("k", minimum=1)
-    k0 = b.integer("k0", int(DEFAULT_SECTOR_BYTES / dtype_bytes(b.get("dtype", "bf16"))), 1)
+    k0 = b.get("k0")
+    if k0 is None:
+        k0 = int(DEFAULT_SECTOR_BYTES / dtype_bytes(b.require_format("dtype")))
+    k0 = _int(k0, "k0", 1)
     transposed = b.get("ifTranspose", b.get("transpose", False))
     transpose = b.get("kappa_trans", b.get("transpose_factor", 1)) if transposed else 1
     if not math.isfinite(transpose) or transpose <= 0:
         raise ModelingError("primitive_load_data_transpose_factor_invalid")
     eff_transpose = max(1.0, float(transpose))
-    target, after = b.get("operand", "both").lower(), ()
+    target = b.get("operand", "both").lower()
+    after: tuple[str, ...] = _Dependencies
     if target not in {"a", "b", "both", "l0a", "l0b"}:
         raise ModelingError("primitive_load_data_operand_invalid")
     for operand, dimension in (("a", "m"), ("b", "n")):
@@ -776,16 +1304,19 @@ def _load_data(b):
         if scale_bytes:
             after = (b.work(f"load_{operand}:scales", (("mte1", scale_bytes, _mx_scale_rate(b)),), after,
                             owner=owner, metadata={"mx_scale_bytes": scale_bytes}),)
-        b.meta[f"l0{operand}_bytes"] = amount
+        if operand == "a":
+            b.facts = replace(b.facts, l0a_bytes=Slot.of(amount))
+        else:
+            b.facts = replace(b.facts, l0b_bytes=Slot.of(amount))
 
 
-def _fixpipe(b):
+def _fixpipe(b: _Lowering) -> None:
     dst, owner = b.get("dst", "gm"), b.owner("aic")
     m, n = b.integer("m", minimum=1), b.integer("n", minimum=1)
     if dst not in {"gm", "ub", "l1"}:
         raise ModelingError("primitive_fixpipe_destination_invalid")
     b.route("l0c", dst, owner, flag=None if dst == "gm" else f"has_l0c_to_{dst}")
-    width = dtype_bytes(b.get("dst_dtype", b.get("dtype", "bf16")))
+    width = dtype_bytes(b.require_format("dst_dtype", "dtype"))
     split = b.get("split_mode", "NO_SPLIT")
     dual = dst == "ub" and split in {"SPLIT_M", "SPLIT_N"}
     if split != "NO_SPLIT" and not (b.arch35 and dual):
@@ -809,7 +1340,9 @@ def _fixpipe(b):
     stride = b.integer("srcNzC0Stride", b.get("src_nz_c0_stride", 1), 1)
     if conversion == "NZ2DN" and stride > 1:
         out_rate /= FIXPIPE_NZ2DN_STRIDED_DIVISOR
-    b.meta.update(n_eff=n_eff, output_bytes=out, input_l0c_bytes=inp)
+    b.facts = PrimitiveLoweringFacts(
+        n_eff=Slot.of(n_eff), output_bytes=Slot.of(out), input_l0c_bytes=Slot.of(inp),
+    )
     after = (b.delay("fixpipe:setup", "setup_ns"),)
     if dst == "gm":
         plan = b.address_plan(out)
@@ -819,7 +1352,7 @@ def _fixpipe(b):
         b.work("fixpipe", (("fixpipe", out, min(out_rate, out * in_rate / inp)),), after, owner=owner)
 
 
-def _mte3(b):
+def _mte3(b: _Lowering) -> None:
     dst, owner = b.get("dst", "gm"), b.owner("aiv")
     plan = b.address_plan()
     rate = b.speed("mte3_store_bytes_per_s_per_aiv")
@@ -837,13 +1370,13 @@ def _mte3(b):
         b.gap(f"mte3_destination_unsupported:{dst}")
 
 
-def _l2(b):
+def _l2(b: _Lowering) -> None:
     die = b.integer("die")
     capacity = (b.dp.usable_bytes("l2") if b.dp is not None and "l2" in dict(b.dp.buffers) else
                 b.integer("l2_bytes", b.table.provenance.silicon_fingerprint.l2_bytes))
     granule = b.integer("granule_bytes", DEFAULT_L2_GRANULE_BYTES, 1)
-    metric = "l2_effective_fraction"
-    measured = b.role == "sim" and metric in b.cell.metrics and b.cell.band(metric).p50 is not None
+    metric: Literal["l2_effective_fraction"] = "l2_effective_fraction"
+    measured = b.role == "sim" and metric in b.cell.metrics and b.cell.band(metric).p50.present
     fraction = b.get(metric, b.value(metric) if measured else 1) if b.role == "sim" else 1
     if not math.isfinite(fraction) or not 0 < fraction <= 1:
         raise ModelingError("primitive_l2_effective_fraction_invalid")
@@ -858,16 +1391,24 @@ def _l2(b):
     if bypass:
         hit = 0
     elif pattern is not None and b.state is not None:
-        hit, _ = b.state.preview_access(pattern, pattern.runs.aligned_copy_bytes())
+        hit, _ = b.state.preview_access(pattern, Slot.of(pattern.runs.aligned_copy_bytes()))
     else:
         hits = b.integer("hit_bytes")
         residency = AdmissionMemoryView({die: capacity}, ws_sweep=samples)
         hit = round(hits * residency._hit_fraction(work, knee, die=die))
-    b.meta.update(effective_l2_bytes=knee, cache_bypass=bypass, l2_hit_bytes=hit)
+    b.facts = PrimitiveLoweringFacts(
+        effective_l2_bytes=Slot.of(knee), cache_bypass=Slot.of(bypass), l2_hit_bytes=Slot.of(hit),
+    )
     b.work("l2_reuse", (("l2", hit, b.speed("l2_die_bytes_per_s")),))
     if samples and not bypass and work:
-        points = sorted((int(key[:-len("MiB")]) * MIB if str(key).endswith("MiB") else int(key),
-                         float(value)) for key, value in samples.items())
+        def sweep_point(key: int | str, value: float) -> tuple[int, float]:
+            if str(key).endswith("MiB"):
+                if TYPE_CHECKING:
+                    assert isinstance(key, str)
+                return int(key[:-len("MiB")]) * MIB, float(value)
+            return int(key), float(value)
+
+        points = sorted(sweep_point(key, value) for key, value in samples.items())
         pos = bisect_left(points, (work,))
         rate = None
         if pos < len(points) and points[pos][0] == work:
@@ -881,16 +1422,16 @@ def _l2(b):
             b.delay("working_set_sweep", ms=work / rate)
 
 
-def _mmad(b):
-    requested = b.get("mode", b.get("dtype", "bf16"))
+def _mmad(b: _Lowering) -> None:
+    requested = b.require_format("mode", "dtype")
     conversions = {"w4a8": "int8", "a8w4_mx": "mxfp8"}
     native_mode = conversions.get(requested, requested)
     mode = requested if requested in b.cell.modes else native_mode
-    b.warnings.extend(_simulation_warnings(b.cell, mode, b.role, b.allow))
+    b.warnings.extend(_simulation_warnings(b.cell, Slot.of(mode) if mode is not None else EMPTY_SLOT, b.role, b.allow))
     m, n, k = dims = tuple(b.integer(axis, minimum=1) for axis in ("m", "n", "k"))
     data = b.cell.modes[mode]
     wave = next((item for item in b.dp.subtile_wave if item.native_mode == mode), None) if b.dp is not None else None
-    declared = b.dp.compute_arch.declared if b.dp is not None else None
+    declared = (declared_entry.value if (declared_entry := b.dp.compute_arch.declared).present else None) if b.dp is not None else None
     native = b.get("native_mode", native_mode)
     if declared is not None and not declared.supports_native("matrix", native):
         b.gap(f"native_matrix_mode_required:{native}")
@@ -899,10 +1440,13 @@ def _mmad(b):
         wave.tile_n if wave else data.get("n_iss", data.get("tile_n", FRACTAL_DIM)),
         wave.tile_k if wave else data.get("k_iss", data.get("tile_k", FRACTAL_DIM)),
     )
-    issued = 2 * math.prod(align_up(dim, b.integer(key, default, 1))
-                           for dim, key, default in zip(dims, ("m_iss", "n_iss", "k_iss"), defaults, strict=True))
-    b.meta.update(issued_flops=issued, logical_flops=2 * m * n * k)
-    after = ()
+    issued_elements: int = math.prod(align_up(dim, b.integer(key, default, 1))
+                                     for dim, key, default in zip(dims, ("m_iss", "n_iss", "k_iss"), defaults, strict=True))
+    issued = 2 * issued_elements
+    b.facts = PrimitiveLoweringFacts(
+        issued_flops=Slot.of(issued), logical_flops=Slot.of(2 * m * n * k),
+    )
+    after: tuple[str, ...] = _Dependencies
     prologue = b.get("prologue", requested if requested in {"w4a8", "a8w4_mx"} else "")
     if prologue == "w4a8":
         owner = b.owner("aiv")
@@ -933,11 +1477,27 @@ def _mmad(b):
         b.delay("PipeBarrier<PIPE_M>", "pipe_m_barrier_ns", (cube,))
 
 
-def _vector(b):
-    pipes = {"P07_vec_alu": "vec_alu", "P08_vec_sfu": "vec_sfu", "P09_vec_reduce_cast": "vec_reduce"}
+class _CalibratedVectorGroup(Protocol):
+    def __call__(
+        self, name: str, pipe: _VectorPipe, count: int, issue_slots: int,
+        initiation_cycles: int, cycles: float, dependencies: tuple[str, ...],
+        owner: int, last_issue_mark: bool, /,
+    ) -> VectorInstructionGroup: ...
+
+
+def _vector_group_fields(owner: int, fields: _VectorGroupFields) -> _VectorGroupFields:
+    return {"owner": owner, **fields}
+
+
+def _vector(b: _Lowering) -> None:
+    pipes: dict[str, _VectorPipe] = {"P07_vec_alu": "vec_alu", "P08_vec_sfu": "vec_sfu", "P09_vec_reduce_cast": "vec_reduce"}
     pipe = pipes[b.pid]
-    dtype, owner = b.get("dtype", "bf16"), b.owner("aiv")
-    lanes = b.integer("lanes", int(b.integer("vector_width_bytes", VECTOR_WIDTH_BYTES, 1) / dtype_bytes(dtype)), 1)
+    owner = b.owner("aiv")
+    lanes = b.get("lanes")
+    if lanes is None:
+        vector_width = b.integer("vector_width_bytes", VECTOR_WIDTH_BYTES, 1)
+        lanes = int(vector_width / dtype_bytes(b.require_format("dtype")))
+    lanes = _int(lanes, "lanes", 1)
     elems, rows = b.integer("elements", b.get("n", 0)), b.integer("rows", 1)
     ops_per_elem = b.integer("ops_per_element", 1, 1)
     width = b.integer("reduction_dim", b.get("d", elems))
@@ -946,9 +1506,9 @@ def _vector(b):
         depth = min(width, lanes, MX_SCALE_GROUP if b.get("mx_dynamic_quant") else lanes)
         raw += b.value("tree_base_cycles", 0) + b.value("tree_step_cycles", 0) * (depth - 1).bit_length()
     repeats = rows * (_ceil(width, lanes) if pipe == "vec_reduce" else ops_per_elem * _ceil(elems, lanes))
-    groups = b.get("groups")
-    if groups is None:
-        graph = [(pipe, pipe, repeats, raw)]
+    declared_groups = b.get("groups")
+    if declared_groups is None:
+        graph: list[tuple[str, _VectorPipe, int, float]] = [(pipe, pipe, repeats, raw)]
         if b.get("mx_dynamic_quant", False):
             if pipe != "vec_reduce" or not b.cell.parameters.get("mx_dynamic_quant_supported", False):
                 b.gap("mx_dynamic_quant_required")
@@ -958,28 +1518,35 @@ def _vector(b):
                      ("vcast_pack", "vec_alu", repeats, 0)]
         elif pipe == "vec_reduce" and b.get("cast", False):
             graph.append(("vcast_pack", "vec_alu", repeats, 0))
-        groups = tuple(VectorInstructionGroup(
+        # Primitive rate bands supply floating-point cycles and the group stores them verbatim.
+        build_group: _CalibratedVectorGroup = VectorInstructionGroup.__call__
+        groups = tuple(build_group(
             name, subpipe, count, b.integer("issue_slots", 1, 1), b.integer("initiation_cycles", 1, 1),
             cycles, (graph[index - 1][0],) if index else (), owner, b.get("last_issue_mark", True),
         ) for index, (name, subpipe, count, cycles) in enumerate(graph))
     else:
         groups = tuple(group if isinstance(group, VectorInstructionGroup) else
-                       VectorInstructionGroup(**{"owner": owner, **group}) for group in groups)
+                       VectorInstructionGroup(**_vector_group_fields(owner, group))
+                       for group in declared_groups)
     groups = tuple(replace(group, result_latency_cycles=0) if not group.count else group for group in groups)
-    rates = {}
+    rates: dict[str, float] = {}
     for subpipe in {group.pipe for group in groups}:
         fallback = b.value(f"{subpipe}_cycles_per_s", 0)
         if not fallback and subpipe == "vec_alu" and pipe == "vec_reduce":
-            cast_w = (dtype_bytes(b.get("src_dtype", dtype)) + dtype_bytes(b.get("dst_dtype", dtype))
-                      if ("src_dtype" in b.p or "dst_dtype" in b.p) else dtype_bytes(dtype))
+            cast_w = (
+                dtype_bytes(b.require_format("src_dtype", "dtype"))
+                + dtype_bytes(b.require_format("dst_dtype", "dtype"))
+                if ("src_dtype" in b.p or "dst_dtype" in b.p)
+                else dtype_bytes(b.require_format("dtype"))
+            )
             fallback = b.value("cast_bytes_per_s_per_aiv") / (lanes * cast_w)
         if not fallback:
             fallback = b.value(f"{subpipe}_ops_per_s_per_aiv") / lanes
         rates[subpipe] = fallback * BYTES_PER_S_TO_MS
     issue = b.value("vec_issue_cycles_per_s", b.value("issue_cycles_per_s", 0)) * BYTES_PER_S_TO_MS
-    declared = b.dp.compute_arch.declared if b.dp is not None else None
-    clock = b.get("clock_hz") or next((s.clock_hz for s in getattr(declared, "instruction_services", ())
-                                     if s.name == "vec_issue" and s.clock_hz), None)
+    declared = (declared_entry.value if (declared_entry := b.dp.compute_arch.declared).present else None) if b.dp is not None else None
+    clock = b.get("clock_hz") or next((s.clock_hz.value for s in (declared.instruction_services if declared is not None else ())
+                                     if s.name == "vec_issue" and s.clock_hz.present), None)
     if clock is None and any(group.result_latency_cycles for group in groups):
         b.gap("vector_clock_required")
     issue = issue or (clock * BYTES_PER_S_TO_MS if clock else max(rates.values(), default=1))
@@ -988,7 +1555,10 @@ def _vector(b):
     orig_rates = {**rates, "vec_issue": issue}
     mapped_stages = []
     for stage in bound.stages:
-        work_map, caps_map, place_map, delivs = {}, {}, {}, list(stage.deliveries)
+        work_map: dict[str, float] = {}
+        caps_map: dict[str, float] = {}
+        place_map: dict[str, tuple[int, ...]] = {}
+        delivs = list(stage.deliveries)
         for key, amount in stage.work.items():
             row = b.row(key)
             r_own = b._ctx_owner_rate(key, row, owner)
@@ -1010,7 +1580,7 @@ def _vector(b):
     stages = tuple(mapped_stages)
     b.stages.extend(stages)
     b.times["vector"] = bound.span_ms
-    b.extra["bound_vector"] = replace(bound, stages=stages)
+    b.bound_vector = replace(bound, stages=stages)
 
 
 def _resolve_sort_selection(b: _Lowering) -> tuple[str, str | None]:
@@ -1022,6 +1592,7 @@ def _resolve_sort_selection(b: _Lowering) -> tuple[str, str | None]:
         and explicit_alg != explicit_mode
     ):
         raise ModelingError(f"primitive_sort_mode_algorithm_mismatch:{explicit_mode}:{explicit_alg}")
+    algorithm: _PrimitiveParameter | None
     if explicit_alg is not None:
         algorithm = explicit_alg
     elif isinstance(explicit_mode, str) and explicit_mode in _SORT_ALGORITHMS:
@@ -1038,7 +1609,7 @@ def _resolve_sort_selection(b: _Lowering) -> tuple[str, str | None]:
     if b.cell.modes:
         mode = requested_mode if isinstance(requested_mode, str) else None
     else:
-        mode = _declared_mode(b.cell, requested_mode)
+        mode = (declared_mode_entry.value if (declared_mode_entry := _primitive_mode(b.cell, requested_mode)).present else None)
     return str(algorithm), mode
 
 
@@ -1101,12 +1672,14 @@ def plan_sort32_mrgsort4(n: int, *, elem_bytes: int | None = None) -> Sort32MrgS
     )
 
 
-def _sort(b):
+def _sort(b: _Lowering) -> None:
     n, owner = b.integer("n"), b.owner("aiv")
     algorithm, _ = _resolve_sort_selection(b)
     metric = "sort_elems_per_s_per_aiv"
     mode_entry = b.cell.modes.get(b.selected_mode, {}) if b.selected_mode is not None else {}
     mode_nested = mode_entry.get("metrics", {}) if isinstance(mode_entry.get("metrics"), Mapping) else {}
+    if TYPE_CHECKING:
+        assert isinstance(mode_nested, Mapping)
     if metric not in b.cell.metrics and metric not in mode_entry and metric not in mode_nested:
         metric = "sort_elems_per_s"
     aggregate = b.speed(metric)
@@ -1123,18 +1696,26 @@ def _sort(b):
         else:
             elem_b = None
         plan = plan_sort32_mrgsort4(n, elem_bytes=elem_b)
-        after: tuple[str, ...] = ()
+        after: tuple[str, ...] = _Dependencies
         include_dma = bool(plan.aligned_row_bytes is not None and b.get("include_aligned_dma", False))
-        dma_bytes = plan.aligned_row_bytes * b.integer("rows", 1, 1) if include_dma else 0
+        aligned_row_bytes = plan.aligned_row_bytes
         if include_dma:
+            if TYPE_CHECKING:
+                assert aligned_row_bytes is not None
+            dma_bytes = aligned_row_bytes * b.integer("rows", 1, 1)
+        else:
+            dma_bytes = 0
+        if include_dma:
+            if TYPE_CHECKING:
+                assert aligned_row_bytes is not None
             after = (b.work(
                 "sort_dma_read",
                 (("hbm", dma_bytes, b.speed("hbm_read_bytes_per_s", pid="P01_datacopy")),),
                 after,
-                metadata={"sub_32b_aligned": plan.sub_32b_aligned, "aligned_row_bytes": plan.aligned_row_bytes},
+                metadata={"sub_32b_aligned": plan.sub_32b_aligned, "aligned_row_bytes": aligned_row_bytes},
                 scale_pipe=False,
             ),)
-        steps: list[tuple[str, str, int, float, dict[str, Any]]] = [(
+        steps: list[tuple[str, str, int, float, dict[str, _StageValue]]] = [(
             "Sort32",
             "vbitsort32",
             plan.sort32_blocks,
@@ -1158,37 +1739,27 @@ def _sort(b):
             ))
         if plan.needs_copyback:
             steps.append(("copyback", "vec_alu", plan.padded_n, 1.0, {"padded_elems": plan.padded_n}))
-        for name, pipe, count, width, meta in steps:
+        for name, pipe, count, width, annotations in steps:
             rate = b.speed(f"{pipe}_per_s", default=aggregate * MS_PER_SECOND / width)
-            done = b.work(name, ((pipe, count, rate),), after, owner=owner, metadata=meta)
+            done = b.work(name, ((pipe, count, rate),), after, owner=owner, metadata=annotations)
             after = (b.delay(f"{name}:PipeBarrier<PIPE_V>", "pipe_v_barrier_ns", (done,)),)
         if include_dma:
+            if TYPE_CHECKING:
+                assert aligned_row_bytes is not None
             b.work(
                 "sort_dma_write",
                 (("hbm", dma_bytes, b.speed("hbm_write_bytes_per_s", pid="P01_datacopy")),),
                 after,
-                metadata={"sub_32b_aligned": plan.sub_32b_aligned, "aligned_row_bytes": plan.aligned_row_bytes},
+                metadata={"sub_32b_aligned": plan.sub_32b_aligned, "aligned_row_bytes": aligned_row_bytes},
                 scale_pipe=False,
             )
-        b.extra["sort_plan"] = plan
-        b.meta.update(
-            raw_n=plan.raw_n,
-            padded_n=plan.padded_n,
-            sort32_blocks=plan.sort32_blocks,
-            merge_passes=plan.merge_passes,
-            mrgsort4_beats=plan.mrgsort4_beats,
-            needs_copyback=plan.needs_copyback,
-            tail_passes=plan.tail_passes,
-            sub_32b_aligned=plan.sub_32b_aligned,
-        )
+        b.sort_plan = plan
         if plan.aligned_row_bytes is not None:
-            b.meta.update(
-                raw_row_bytes=plan.raw_row_bytes,
-                aligned_row_bytes=plan.aligned_row_bytes,
-                a3_sub_32b_aligned=bool(plan.sub_32b_aligned and not b.arch35),
+            b.facts = PrimitiveLoweringFacts(
+                a3_sub_32b_aligned=Slot.of(plan.sub_32b_aligned and not b.arch35),
             )
         return
-    after = ()
+    after = _Dependencies
     for start in range(0, n, HISTOGRAM_TRUNK_ELEMS):
         width = min(n - start, HISTOGRAM_TRUNK_ELEMS)
         for phase, elems in (("high_histogram", width), ("threshold", HISTOGRAM_BINS),
@@ -1219,7 +1790,7 @@ def _sort(b):
         b.work("split_merge", (("vhist256", splits * k, aggregate),), (read,), owner=owner)
 
 
-def _simt(b):
+def _simt(b: _Lowering) -> None:
     if b.dp is None or not b.dp.simt_ub_carveout_bytes or b.cell.parameters.get("supported") is False:
         b.gap("simt_ub_carveout_required")
     frontend = b.get("frontend", "tla_dsl")
@@ -1235,10 +1806,12 @@ def _simt(b):
     register_cap = min(SIMT_REGISTER_LIMIT, SIMT_REGISTER_FILE_BYTES // (thread_tier * SIMT_REGISTER_BYTES))
     if b.integer("registers_per_thread") > register_cap:
         raise ModelingError("primitive_simt_register_limit")
-    if "ub" in dict(b.dp.buffers) and b.integer("ub_bytes") > b.dp.usable_bytes("ub", owner, kernel="simt"):
+    if "ub" in dict(b.dp.buffers) and b.integer("ub_bytes") > b.dp.usable_bytes("ub", kernel=KernelBufferUse(simt=True)):
         b.gap("simt_ub_capacity_exceeded")
-    b.meta.update(active_warps=warps, warp_schedulers=SIMT_WARP_SCHEDULERS,
-                  registers_per_thread_limit=register_cap, simt_ub_carveout_bytes=b.dp.simt_ub_carveout_bytes)
+    b.facts = PrimitiveLoweringFacts(
+        active_warps=Slot.of(warps), warp_schedulers=Slot.of(SIMT_WARP_SCHEDULERS),
+        registers_per_thread_limit=Slot.of(register_cap), simt_ub_carveout_bytes=Slot.of(b.dp.simt_ub_carveout_bytes),
+    )
     after = (b.delay("simt_launch", "simt_launch_ns"),)
     addresses = b.get("lane_addresses")
     if addresses is not None:
@@ -1246,7 +1819,7 @@ def _simt(b):
         mask = b.integer("active_lane_mask", (1 << len(addresses)) - 1)
         plan = AddressRunPlan(tuple(AddressRun(_int(addr, "lane_address"), 1, width, width)
                                     for lane, addr in enumerate(addresses) if mask & (1 << lane)),
-                              sector_bytes=SIMT_DCACHE_SECTOR_BYTES)
+                              sector_bytes=Slot.of(SIMT_DCACHE_SECTOR_BYTES))
         # Canonical sector intervals deduplicate arbitrary coalesced lane accesses.
         sectors = replace(plan, runs=tuple(AddressRun(lo, 1, hi - lo, hi - lo)
                                           for lo, hi in plan.sector_intervals()),
@@ -1260,8 +1833,8 @@ def _simt(b):
         _memory(b, "simt_memory", "dcache", direction, owner, sectors, rate, after,
                 logical_size=len(plan.runs) * width, pipe_units=b.dp.aiv_count)
         after = ("simt_memory",)
-    arch = b.dp.compute_arch.declared
-    aiv_clock = next((item.clock_hz for item in arch.instruction_services
+    arch = (declared_entry.value if (declared_entry := b.dp.compute_arch.declared).present else None)
+    aiv_clock = next(((clock_hz_entry.value if (clock_hz_entry := item.clock_hz).present else None) for item in arch.instruction_services
                       if item.name == "pipe_s_issue"), None) if arch is not None else None
     # The legacy SIMT rate copied the vector lane ceiling. This is warp issue.
     warp_rate = b.speed("simt_warp_instructions_per_s_per_aiv",
@@ -1272,26 +1845,26 @@ def _simt(b):
     b.delay("sync_threads", "syncthreads_ns", (done,))
 
 
-def _aicpu(b):
+def _aicpu(b: _Lowering) -> None:
     host = b.delay("host_select", "host_select_ns")
     mode = b.get("mode")
     kernel_ns = b.value("aicpu_base_ns", mode=mode) + b.integer("batch", 1) * (
         b.value("aicpu_per_batch_ns", 0, mode=mode)
         + b.integer("candidates") * b.value("aicpu_per_candidate_ns", 0, mode=mode))
-    kernel = b.delay("aicpu_kernel", after=(host,), ms=kernel_ns * NS_TO_MS)
+    kernel = b.work("aicpu_kernel", (("aicpu", kernel_ns * NS_TO_MS, 1.0),), (host,), scale_pipe=False)
     pub = b.delay("gm_pub", "gm_pub_ns", (kernel,))
     if b.get("eager_readback", True) and not b.get("aclgraph_cached", False):
         b.delay("eager_readback", "eager_d2h_sync_ns", (pub,))
 
 
-def _collective(b):
+def _collective(b: _Lowering) -> None:
     stack = str(b.get("stack", "eager") or "eager").strip().lower()
     if stack not in {"eager", "blocked", "default"}:
         raise ModelingError(f"primitive_collective_stack_invalid:{stack}")
     blk_band = b.cell.metrics.get("startup_blocked_ns")
     startup_metric = (
         "startup_blocked_ns"
-        if stack == "blocked" and blk_band is not None and blk_band.p50 is not None
+        if stack == "blocked" and blk_band is not None and blk_band.p50.present
         else "startup_ns"
     )
     startup = b.value(startup_metric) * NS_TO_MS
@@ -1303,16 +1876,16 @@ def _collective(b):
         params.pop("wire_bytes_per_frame")
     band = _FramedCollectiveBand.from_mapping({**params, **b.p, "startup_us": startup / US_TO_MS,
                                              "evidence_id": b.cell.evidence_id or "undeclared"})
-    b.extra["collective_band"] = band
+    b.collective_band = band
     rate = b.speed("link_bytes_per_s")
     payload = b.integer("payload_bytes", b.get("bytes", 0))
     if not band.matches_payload(payload) or not band.group_min <= b.integer("group_size", band.group_min, 1) <= band.group_max:
         b.gap("collective_outside_band")
-    after = (b.delay("collective_startup", ms=startup),) if band.startup_scope == "collective" else ()
+    after: tuple[str, ...] = (b.delay("collective_startup", ms=startup),) if band.startup_scope == "collective" else ()
     wire_total = frames_total = 0
     for phase, peers in enumerate(b.get("phases", (b.get("peer_payloads", {"link": payload}),))):
         ready = (b.delay(f"phase:{phase}:startup", ms=startup, after=after),) if band.startup_scope == "phase" else after
-        done = []
+        done: list[str] = []
         for peer, amount in peers.items():
             name = f"phase:{phase}:peer:{peer}"
             dep = (b.delay(f"{name}:startup", ms=startup, after=ready),) if band.startup_scope == "hop" else ready
@@ -1325,11 +1898,15 @@ def _collective(b):
             for chunk, start in enumerate(range(0, wire, credit)):
                 dep = (b.work(f"{name}:{chunk}", ((row, min(credit, wire - start), rate),), dep),)
             done.extend(dep)
-        after = tuple(dict.fromkeys(done)) or ready
-    b.meta.update(wire_bytes=wire_total, frames=frames_total, short_final_frame_policy=band.short_final_frame_policy)
+        distinct_done: dict[str, None] = dict.fromkeys(done)
+        after = tuple(distinct_done) or ready
+    b.facts = PrimitiveLoweringFacts(
+        wire_bytes=Slot.of(wire_total), frames=Slot.of(frames_total),
+        short_final_frame_policy=Slot.of(band.short_final_frame_policy),
+    )
 
 
-def _peer(b):
+def _peer(b: _Lowering) -> None:
     tokens = tuple(_int(size, "token_payload_bytes") for size in b.get("token_payload_bytes", ()))
     rank, target = b.integer("die"), b.integer("peer", 1)
     if target == rank:
@@ -1345,6 +1922,8 @@ def _peer(b):
         b.gap("direct_peer_edge_required")
     transport = b.p.get("transport", b.get("transport", "a5_ub_shmem_mte") if b.arch35 else
                         "a3_sio_hccs" if b.table.sku.startswith("Ascend910_") else "a2_hccs")
+    if TYPE_CHECKING:
+        assert isinstance(transport, str)
     if b.arch35 and transport == "a5_ub_shmem_mte":
         payload_frame = b.integer("token_payload_bytes_per_frame", TOKEN_FRAME_PAYLOAD_BYTES, 1)
         wire_frame = b.integer("token_wire_bytes_per_frame", TOKEN_FRAME_WIRE_BYTES, 1)
@@ -1356,8 +1935,11 @@ def _peer(b):
         wire = sum(tokens)
     status = b.integer("status_bytes")
 
-    def token_delay(name, metric, after=(), **kwargs):
-        return b.delay(name, after=after, ms=len(tokens) * b.value(metric, 0) * NS_TO_MS, **kwargs)
+    def token_delay(
+        name: str, metric: str, after: Sequence[str] = _Dependencies, *,
+        metadata: Mapping[str, _StageValue] | None = None,
+    ) -> str:
+        return b.delay(name, after=after, ms=len(tokens) * b.value(metric, 0) * NS_TO_MS, metadata=metadata)
 
     frame = token_delay("per_token_frame", "frame_ns", (token_delay("pack", "pack_ns"),),
                         metadata={"wire_bytes": wire})
@@ -1367,10 +1949,12 @@ def _peer(b):
     transfer = b.work("transfer", ((rows[0], wire, rate), (rows[1], wire, endpoint_rate)), (frame,))
     sent = b.work("status", ((rows[0], status, rate), (rows[1], status, endpoint_rate)), (transfer,))
     token_delay("unpack", "unpack_ns", (token_delay("status_sync", "status_sync_ns", (sent,)),))
-    b.meta.update(wire_bytes=wire + status, token_wire_bytes=wire, transport=transport)
+    b.facts = PrimitiveLoweringFacts(
+        wire_bytes=Slot.of(wire + status), token_wire_bytes=Slot.of(wire), transport=Slot.of(transport),
+    )
 
 
-def _dma(b):
+def _dma(b: _Lowering) -> None:
     direction = str(b.get("direction", "d2h")).strip().lower()
     if direction not in {"h2d", "d2h"}:
         raise ModelingError(f"primitive_dma_direction_invalid:{direction}")
@@ -1386,7 +1970,7 @@ def _dma(b):
     gen_band = b.cell.metrics.get(generic_metric)
     startup_metric = (
         dir_metric
-        if (dir_band is not None and (dir_band.p50 is not None or gen_band is None or gen_band.p50 is None))
+        if (dir_band is not None and (dir_band.p50.present or gen_band is None or not gen_band.p50.present))
         else generic_metric
     )
     setup = b.delay("dma_startup", startup_metric)
@@ -1395,15 +1979,15 @@ def _dma(b):
                           (root.resource_name(namespace), amount, shared)), (setup,))
     if direction == "d2h" and b.get("eager_readback", False):
         b.delay("eager_d2h_sync", "eager_d2h_sync_ns", (done,))
-    b.meta.update(direction=direction, startup_metric=startup_metric)
+    b.facts = PrimitiveLoweringFacts(direction=Slot.of(direction), startup_metric=Slot.of(startup_metric))
 
 
-def _single_l0c(b):
+def _single_l0c(b: _Lowering) -> None:
     if b.get("enable_unit_flag", False) and b.integer("l0c_stages", b.get("l0c", 1), 1) != 1:
         raise ModelingError("primitive_unit_flag_requires_single_l0c_stage")
 
 
-def _intracore(b):
+def _intracore(b: _Lowering) -> None:
     _single_l0c(b)
     event = b.integer("event_id")
     if event >= INTRACORE_EVENT_IDS:
@@ -1414,19 +1998,25 @@ def _intracore(b):
     src_pipe, dst_pipe = b.get("src_pipe"), b.get("dst_pipe")
     if (src_pipe is None) != (dst_pipe is None):
         raise ModelingError("primitive_intracore_requires_both_pipes")
-    meta = {"event_id": event, "unit_flag": bool(unitflag)}
+    annotations: dict[str, _StageValue] = {"event_id": event, "unit_flag": bool(unitflag)}
     if src_pipe is not None:
-        meta.update(src_pipe=src_pipe, dst_pipe=dst_pipe)
-    b.meta.update(meta)
+        if TYPE_CHECKING:
+            assert dst_pipe is not None
+        annotations.update(src_pipe=src_pipe, dst_pipe=dst_pipe)
+    b.facts = PrimitiveLoweringFacts(
+        event_id=Slot.of(event), unit_flag=Slot.of(bool(unitflag)),
+        src_pipe=Slot.of(src_pipe) if src_pipe is not None else EMPTY_SLOT,
+        dst_pipe=Slot.of(dst_pipe) if dst_pipe is not None else EMPTY_SLOT,
+    )
     metric_base = "unitflag" if unitflag else "flag"
     edge = b.get("edge")
     if edge and edge not in b.cell.modes and f"{metric_base}_{edge}_ns" in b.cell.metrics:
-        b.delay(metric_base, f"{metric_base}_{edge}_ns", metadata=meta)
+        b.delay(metric_base, f"{metric_base}_{edge}_ns", metadata=annotations)
     else:
-        b.delay(metric_base, f"{metric_base}_ns", mode=edge, metadata=meta)
+        b.delay(metric_base, f"{metric_base}_ns", mode=edge, metadata=annotations)
 
 
-def _crosscore(b):
+def _crosscore(b: _Lowering) -> None:
     mode = b.integer("mode", 2)
     kind = b.get("core_kind", "aiv" if mode == 1 else "aic")
     if mode not in (0, 1, 2, INTRA_BLOCK_MODE) or kind not in INTER_BLOCK_IDS or (mode == 1 and kind == "aic"):
@@ -1437,7 +2027,7 @@ def _crosscore(b):
         1: "mode1_subblock", 2: "mode2_paired", INTRA_BLOCK_MODE: "mode4_intra_block",
     }[mode]
     count = b.integer("core_count", 1, 1)
-    if mode == 0 and count > getattr(b.dp or b.table.provenance.silicon_fingerprint, f"{kind}_count"):
+    if mode == 0 and count > b.owner_count(kind):
         raise ModelingError("primitive_crosscore_count_invalid")
     metric = f"{key}_{count}_ns" if mode == 0 and f"{key}_{count}_ns" in b.cell.metrics else f"{key}_ns"
     subblock = b.get("aiv_subblock")
@@ -1463,29 +2053,32 @@ def _crosscore(b):
     latency = b.value(metric)
     if mode == INTRA_BLOCK_MODE and b.role == "sim" and latency <= 0:
         b.gap(f"positive_latency_required:{metric}")
-    previous, credit = (), {}
+    previous: tuple[str, ...] = _Dependencies
+    credit: dict[int, str] = {}
     for index in range(first, first + b.integer("notifications", 1, 1)):
         group = max(0, index // REVERSE_DEPTH - 1)
         deps = previous + ((credit[group],) if reverse and index >= REVERSE_DEPTH and group in credit else ())
-        meta = {"mode": mode, "scope": kind if mode == 0 else key, "core_count": count, "event_id": event}
+        annotations: dict[str, _StageValue] = {"mode": mode, "scope": kind if mode == 0 else key, "core_count": count, "event_id": event}
         if mode == INTRA_BLOCK_MODE:
-            meta.update(core_kind=kind, local_event_id=event % PAIRED_EVENT_IDS,
+            annotations.update(core_kind=kind, local_event_id=event % PAIRED_EVENT_IDS,
                         pipe=b.get("pipe", "PIPE_S"))
             if subblock is not None:
-                meta["aiv_subblock"] = subblock
-        previous = (b.delay(f"crosscore:{index}", after=deps, metadata=meta,
+                annotations["aiv_subblock"] = subblock
+        previous = (b.delay(f"crosscore:{index}", after=deps, metadata=annotations,
                             ms=latency * NS_TO_MS),)
         if reverse and (index + 1) % REVERSE_DEPTH == 0:
-            reverse_meta = {**meta, "event_id": reverse_id}
+            reverse_meta = {**annotations, "event_id": reverse_id}
             if mode == INTRA_BLOCK_MODE:
                 reverse_meta["local_event_id"] = reverse_id % PAIRED_EVENT_IDS
             credit[index // REVERSE_DEPTH] = b.delay(f"reverse_credit:{index}", after=previous,
                                                      ms=b.value("reverse_ns", latency) * NS_TO_MS,
                                                      metadata=reverse_meta)
-    b.meta.update(event_id=event, reverse_depth=REVERSE_DEPTH if reverse else 0)
+    b.facts = PrimitiveLoweringFacts(
+        event_id=Slot.of(event), reverse_depth=Slot.of(REVERSE_DEPTH if reverse else 0),
+    )
 
 
-def _mutex_write_duration_ms(b, work, owner: int) -> float:
+def _mutex_write_duration_ms(b: _Lowering, work: Mapping[str, float], owner: int) -> float:
     """Resolve isolated producer work duration when ``duration_ms`` is omitted."""
     if not work:
         return 0.0
@@ -1506,7 +2099,7 @@ def _mutex_write_duration_ms(b, work, owner: int) -> float:
     return duration
 
 
-def _mutex(b):
+def _mutex(b: _Lowering) -> None:
     if not b.arch35:
         b.gap("async_mutex_requires_dav_3510")
     _single_l0c(b)
@@ -1527,10 +2120,12 @@ def _mutex(b):
     count = len(steps) if steps is not None else b.integer("k_steps", 1, 1)
     if count > PIPELINE_UNROLL_LIMIT:
         raise ModelingError("primitive_mutex_window_too_large")
-    tau, resident, hits = b.value("mutex_overhead_ns") * NS_TO_MS, {}, 0
+    tau = b.value("mutex_overhead_ns") * NS_TO_MS
+    resident: dict[tuple[str, int], tuple[_JsonInput | None, _JsonInput | None]] = {}
+    hits = 0
     durations = {}
     for index, step in enumerate(steps if steps is not None else ({},) * count):
-        events = {}
+        events: dict[str, GenerationEvents] = {}
         for name, ring in rings.items():
             entry = step.get(name, {})
             slot = (name, ring.slot(index))
@@ -1558,30 +2153,32 @@ def _mutex(b):
     nodes = {stage.name: stage for ring in rings.values() for stage in ring.to_stages()}
     for name in TopologicalSorter({name: stage.after for name, stage in nodes.items()}).static_order():
         b.append(nodes[name], durations.get(name))
-    b.extra["ring_buffers"] = tuple(rings.values())
-    b.meta.update(mutex_ids=total, l1_reuse_hits=hits)
+    b.ring_buffers = tuple(rings.values())
+    b.facts = PrimitiveLoweringFacts(mutex_ids=Slot.of(total), l1_reuse_hits=Slot.of(hits))
 
 
-def _stars(b):
-    declared = b.dp.stars_spec if b.dp is not None else None
+def _stars(b: _Lowering) -> None:
+    declared = (stars_spec_entry.value if (stars_spec_entry := b.dp.stars_spec).present else None) if b.dp is not None else None
     owner_kind = str(b.get("owner_kind", "aic") or "aic").strip().lower()
     die, ns = b.integer("die"), str(b.get("namespace", ""))
     default_host_ms = b.value("host_submit_ns", 0) * NS_TO_MS
     raw_descs = b.get("descriptors", 1)
     descs = (
-        tuple((0, str(b.get("stream", "main")), default_host_ms, {}) for _ in range(max(1, raw_descs)))
+        (_StarsDescriptor(0, str(b.get("stream", "main")), default_host_ms),) * max(1, raw_descs)
         if isinstance(raw_descs, int) else
-        tuple((int(d.get("replay", 0)), str(d.get("stream", "main")),
-               float(d.get("host_submit_ns", default_host_ms / NS_TO_MS)) * NS_TO_MS,
-               dict(d.get("work", {}))) for d in raw_descs)
+        tuple(_StarsDescriptor(
+            int(d.get("replay", 0)), str(d.get("stream", "main")),
+            float(d.get("host_submit_ns", default_host_ms / NS_TO_MS)) * NS_TO_MS,
+            tuple(_StarsWork(resource, amount) for resource, amount in sorted(d.get("work", {}).items())),
+        ) for d in raw_descs)
     )
-    has_kernel_work = any(bool(work) for _, _, _, work in descs)
+    has_kernel_work = any(descriptor.work for descriptor in descs)
     elig = resolve_stars_launch_eligibility(
-        b.table,
+        Slot.of(b.table),
         owner_kind=owner_kind,
         has_kernel_work=has_kernel_work,
-        declared_spec=declared,
-        metric_reader=b.value,
+        declared_spec=EMPTY_SLOT if declared is None else Slot.of(declared),
+        metric_reader=Slot.of(b.value),
     )
     interval = elig.issue_interval_ns
     first_extra = elig.first_issue_extra_ns
@@ -1591,29 +2188,33 @@ def _stars(b):
                      interval * NS_TO_MS / US_TO_MS, first_extra * NS_TO_MS / US_TO_MS,
                      b.get("release_policy", declared.release_policy if declared else "descriptor_ready"),
                      b.cell.evidence_id or (declared.evidence_id if declared else "undeclared"))
-    b.extra["stars_spec"] = spec
-    b.stars_plan = (die, ns, descs)
-    for _, _, _, work in descs:
-        for row in work:
+    b.stars_spec = spec
+    b.stars_plan = _StarsPlan(die, ns, descs)
+    for descriptor in descs:
+        for term in descriptor.work:
+            row = term.resource
             if b.ctx is None or row not in b.ctx.rates:
                 b.req_res.setdefault(row, (row, 1.0, "work", 1))
     b.delay("descriptor_issue", ms=_stars_plan_span_ms(spec, b.stars_plan, ctx=b.ctx))
 
 
-def _streams(b):
+def _streams(b: _Lowering) -> None:
     mode = b.get("mode", "disjoint")
     if mode not in {"disjoint", "shared_cap"}:
         raise ModelingError("primitive_stream_isolation_invalid")
     plan, program = b.get("stream_plan"), b.get("program")
     need_limit = b.get("set_limit", plan is not None or (
-        "set_limit_ns" in b.cell.metrics and (b.role == "dual" or b.cell.band("set_limit_ns").p50 is not None)))
+        "set_limit_ns" in b.cell.metrics and (b.role == "dual" or b.cell.band("set_limit_ns").p50.present)))
     setup = (b.delay("set_limit", "set_limit_ns", metadata={"isolation": mode}),) if need_limit else ()
     after = (b.delay("stream_event", "stream_event_ns", setup),)
     if plan is not None:
         if b.dp is None:
             b.gap("stream_datapath_required")
         owners = bind_stream_owners(plan, b.dp)[b.get("stream_id", "main")]
-        b.meta.update(aic_owners=owners.aic, aiv_owners=owners.aiv, aic_limit=owners.aic_limit, aiv_limit=owners.aiv_limit)
+        b.facts = PrimitiveLoweringFacts(
+            aic_owners=Slot.of(owners.aic), aiv_owners=Slot.of(owners.aiv),
+            aic_limit=Slot.of(owners.aic_limit), aiv_limit=Slot.of(owners.aiv_limit),
+        )
         if program is not None:
             ctx = b.ctx
             if ctx is None:
@@ -1625,18 +2226,30 @@ def _streams(b):
             )
     if program is not None:
         span_ms = b.p["work_ms"] if "work_ms" in b.p else _program_span_ms(program, b.ctx)
-        b.append(Stage("stream_work", after=after, program=program), span_ms)
-    b.meta["isolation"] = mode
+        if TYPE_CHECKING:
+            assert span_ms is None or isinstance(span_ms, (int, float))
+        b.append(Stage("stream_work", after=after, program=Slot.of(program) if program is not None else EMPTY_SLOT), span_ms)
+    b.facts = replace(b.facts, isolation=Slot.of(mode))
 
 
-_LOWERERS = dict(zip(PRIMITIVE_IDS, (
+_LOWERERS: Mapping[str, Callable[[_Lowering], None]] = MappingProxyType(dict(zip(PRIMITIVE_IDS, (
     _datacopy, _load_data, _fixpipe, _mte3, _l2, _mmad, _vector, _vector, _vector, _sort, _simt,
     _intracore, _crosscore, _mutex, _stars, _streams, _aicpu, _collective, _peer, _dma,
-), strict=True))
+), strict=True)))
+
+
+@runtime_checkable
+class _ContextDatapath(Protocol):
+    @property
+    def datapath(self) -> DatapathCapabilitySpec | None: ...
+
+
+def _context_datapath(ctx: _ContextDatapath | _ResourceRates | None) -> DatapathCapabilitySpec | None:
+    return ctx.datapath if isinstance(ctx, _ContextDatapath) else None
 
 
 def lower_primitive(
-    primitive_id: str, params: Mapping[str, Any], table: PrimitiveTable, *,
+    primitive_id: str, params: Mapping[str, _PrimitiveParameter | None], table: PrimitiveTable, *,
     datapath: DatapathCapabilitySpec | None = None, context: RecipeContext | None = None,
     memory_state: AdmissionMemoryView | None = None, role: RateRole = "sim",
     allow_uncalibrated_declaration: bool = False,
@@ -1644,17 +2257,17 @@ def lower_primitive(
     """Lower a primitive and return executable stages plus their isolated span."""
     if role not in {"sim", "dual"} or not isinstance(params, Mapping):
         raise ModelingError("primitive_lowering_input_invalid")
-    datapath = datapath if datapath is not None else getattr(context, "datapath", None)
+    datapath = datapath if datapath is not None else _context_datapath(context)
     lowering = _Lowering(primitive_id, params, table, datapath, context, memory_state, role,
                          allow_uncalibrated_declaration)
     if primitive_id == "P10_sort_topk":
         _, selected = _resolve_sort_selection(lowering)
         lowering.selected_mode = selected
-        lowering.warnings.extend(_simulation_warnings(lowering.cell, selected, role, allow_uncalibrated_declaration))
+        lowering.warnings.extend(_simulation_warnings(lowering.cell, Slot.of(selected) if selected is not None else EMPTY_SLOT, role, allow_uncalibrated_declaration))
     elif primitive_id != "P06_mmad":
-        selected = _declared_mode(lowering.cell, params.get("mode"))
+        selected = (declared_mode_entry.value if (declared_mode_entry := _primitive_mode(lowering.cell, params.get("mode", ""))).present else None)
         lowering.selected_mode = selected
-        lowering.warnings.extend(_simulation_warnings(lowering.cell, selected, role, allow_uncalibrated_declaration))
+        lowering.warnings.extend(_simulation_warnings(lowering.cell, Slot.of(selected) if selected is not None else EMPTY_SLOT, role, allow_uncalibrated_declaration))
     _LOWERERS[primitive_id](lowering)
     return lowering.finish()
 

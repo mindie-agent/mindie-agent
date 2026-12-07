@@ -13,6 +13,8 @@
 from __future__ import annotations
 
 import json
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -97,25 +99,26 @@ def _unknown_long_event(index: int) -> Event:
 
 
 def test_missing_window_error_uses_mindie_profiler_command_in_both_branches(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     fallback_msg = analyze_windows.format_missing_window_error(tmp_path)
     assert "mindie-profiler analyze" not in fallback_msg
     assert "mindie profiler analyze" in fallback_msg
     assert fallback_msg.count("mindie profiler analyze") == 2
 
-    monkeypatch.setattr(
-        analyze_windows,
-        "_discovered_steps",
-        lambda path, ranks, timeout_s: (
-            [1, 2],
-            {1: {"start_ns": 100, "end_ns": 200}, 2: {"start_ns": 300, "end_ns": 400}},
-            path,
-        ),
-    )
+    rank = tmp_path / "rank_0"
+    rank.mkdir()
+    db = rank / "ascend_pytorch_profiler_0.db"
+    with closing(sqlite3.connect(db)) as connection:
+        connection.executescript("""
+            CREATE TABLE STEP_TIME(id INTEGER, startNs INTEGER, endNs INTEGER);
+            INSERT INTO STEP_TIME VALUES (1, 100, 200), (2, 300, 400);
+        """)
     discovered_msg = analyze_windows.format_missing_window_error(tmp_path)
     assert "mindie-profiler analyze" not in discovered_msg
     assert discovered_msg.count("mindie profiler analyze") == 3
+    assert "Discovered 2 native steps (1..2;" in discovered_msg
+    assert "--step-window 2=300:400 --unit ns" in discovered_msg
 
 
 @pytest.mark.parametrize(

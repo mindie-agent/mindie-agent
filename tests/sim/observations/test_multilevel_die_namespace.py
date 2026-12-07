@@ -1,0 +1,189 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
+# MindIE is licensed under Mulan PSL v2.
+# You can use this software according to the terms and conditions of the Mulan PSL v2.
+# You may obtain a copy of Mulan PSL v2 at:
+#          http://license.coscl.org.cn/MulanPSL2
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+# See the Mulan PSL v2 for more details.
+
+"""Resource attribution across canonical die and legacy resource names."""
+
+import pytest
+from _support.collective_cases import case as declared_case
+from mindie_agent.sim.cohort_accuracy import _normalize_serviced_resources, _predict
+from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.observations.multilevel import (
+    _demand_ranks,
+    _is_host_resource,
+    _rank_clock_metrics_ns,
+    _replica_stage_maps,
+)
+from mindie_agent.sim.prediction.runtime.engine import Engine, Resource
+from mindie_agent.sim.prediction.structure import parse_case
+
+pytestmark = pytest.mark.tier0
+
+
+@pytest.mark.parametrize(
+    ("name", "is_host"),
+    [
+        ("die:0:host_dispatch", True),
+        ("host_dispatch", True),
+        ("die:1:framework_dispatch", True),
+        ("die:1:framework_dispatch@0", True),
+        ("die:0:host_dispatch@1", True),
+        ("host@r0:s0", True),
+        ("die:0:cube", False),
+        ("die:0:hbm_read", False),
+        ("die:0:aicpu", False),
+        ("die:0:mte2_aic", False),
+    ],
+)
+def test_host_resource_classification(name: str, is_host: bool) -> None:
+    assert _is_host_resource(name) is is_host
+
+
+@pytest.mark.parametrize(
+    ("demand", "expected"),
+    [
+        ({"die:0:cube": 1.0}, {0}),
+        ({"die:1:vector": 1.0}, {1}),
+        ({"die:0:hbm_read": 1.0, "die:2:hbm_write": 2.0}, {0, 2}),
+        ({"iteration:die:1:aicpu": 1.0, "die:3:mte2_aic": 0.0}, {1}),
+        ({"die:4:mte2_aic": 1.0}, set()),
+    ],
+)
+def test_die_demands_are_scoped_to_their_participating_ranks(
+    demand: dict[str, float], expected: set[int],
+) -> None:
+    participating = (0, 1, 2, 3)
+    stage_map, replica_map, tagged = _replica_stage_maps(demand, set(), participating)
+    assert tagged
+    assert stage_map == replica_map == {}
+    for tagged_only in (False, True):
+        assert _demand_ranks(
+            demand, set(), stage_map, replica_map, tagged, set(participating),
+            tagged_only=tagged_only,
+        ) == expected
+
+
+def test_host_dispatch_is_excluded_from_rank_attribution() -> None:
+    host_resources = {"die:0:host_dispatch"}
+    participating = (0, 1, 2)
+    host_demand = {"die:0:host_dispatch": 1.0}
+    stage_map, replica_map, tagged = _replica_stage_maps(host_demand, host_resources, participating)
+    assert not tagged
+    assert not _demand_ranks(host_demand, host_resources, stage_map, replica_map, tagged, set(participating))
+    assert _demand_ranks(
+        {**host_demand, "die:2:vector": 1.0}, host_resources, stage_map, replica_map, True,
+        set(participating),
+    ) == {2}
+
+
+@pytest.mark.parametrize(
+    ("resource", "expected"),
+    [
+        ("matrix@r0:s0", {0}),
+        ("memory@d1", {1}),
+        ("link:pair0->1", {0, 1}),
+        ("memory@r0.p0.d2", {2}),
+        ("vector@die2", {2}),
+        ("vector@rank2", {2}),
+        ("link:die2", {2}),
+        ("link:port2", {2}),
+        ("vector@r1:s0:d1", {1}),
+        ("vector@r2", {2}),
+    ],
+)
+def test_legacy_rank_tags_still_resolve(resource: str, expected: set[int]) -> None:
+    participating = (0, 1, 2)
+    stage_map, replica_map, tagged = _replica_stage_maps(
+        ("matrix@r0:s0", "matrix@r1:s0", "matrix@r2:s0", resource), set(), participating,
+    )
+    assert tagged
+    assert _demand_ranks(
+        {resource: 1.0}, set(), stage_map, replica_map, tagged, set(participating),
+        tagged_only=True,
+    ) == expected
+
+
+def test_rank_clock_metrics_use_per_die_boundaries_and_exclude_host_dispatch() -> None:
+    engine = Engine(
+        tuple(Resource(name, 1.0) for name in ("die:0:cube", "die:1:vector", "die:1:host_dispatch")),
+        backend=Slot.of("python"), trace_limit=8,
+    )
+    try:
+        first = engine.submit("rank0", {"die:0:cube": 2.0})
+        dispatch = engine.submit("host", {"die:1:host_dispatch": 5.0}, after=(first,))
+        engine.submit("rank1", {"die:1:vector": 3.0}, after=(dispatch,))
+        engine.advance()
+
+        assert _rank_clock_metrics_ns(
+            engine, 0.0, 10.0, (0, 1), start_event_name="rank0:start", end_event_name="rank1",
+        ) == (3_000_000, 3_000_000)
+    finally:
+        engine.close()
+
+
+def test_cohort_normalization_preserves_service_and_respects_physical_placement() -> None:
+    stages = {(1, 2): (7,), (2, 0): (9, 4)}
+
+    def stage_ranks(replica: int, stage: int) -> tuple[int, ...]:
+        return stages[replica, stage]
+
+    service = {
+        "matrix@r1:s2": 1.0,
+        "host@r1:s2": 2.0,
+        "memory@d1": 3.0,
+        "die:1:hbm_read": 4.0,
+        "die:7:mte2_aic": 5.0,
+        "matrix@r2:s0": 6.0,
+        "link:pair0->1": 7.0,
+        "offload_ssd@r1:s2": 8.0,
+    }
+    expected = {
+        "die:7:cube": 1.0,
+        "die:7:host_dispatch": 2.0,
+        "die:1:hbm": 3.0,
+        "die:1:hbm_read": 4.0,
+        "die:7:mte2_aic": 5.0,
+        "matrix@r2:s0": 6.0,
+        "link:pair0->1": 7.0,
+        "offload_ssd@r1:s2": 8.0,
+    }
+    normalized = _normalize_serviced_resources(service.items(), stage_ranks)
+    assert normalized == expected
+    assert _normalize_serviced_resources(normalized.items(), stage_ranks) == expected
+
+
+def test_cohort_normalization_rejects_colliding_resource_keys() -> None:
+    with pytest.raises(ValueError, match="^cohort_duplicate_serviced_resource:die:2:cube$"):
+        _normalize_serviced_resources(
+            (("matrix@r0:s0", 1.0), ("die:2:cube", 2.0)), lambda _replica, _stage: (2,),
+        )
+
+
+@pytest.mark.parametrize("kind", ["node", "subgraph"])
+@pytest.mark.parametrize("replica", [0, 1])
+def test_cohort_prediction_reports_normalized_resources_from_both_replay_paths(kind: str, replica: int) -> None:
+    declaration = declared_case(dp=2)
+    declaration["machine"] = {"backend": "ascend", "sku": "Ascend950DT_9581", "num_devices": 2}
+    declaration["runtime"]["submission"] = {"device_only": True}
+    case = parse_case(declaration)
+    graphs = CanonicalOriginSpine.lower_target_graphs(case, phase="prefill", tokens=4, selected_replica=replica)
+    case = CanonicalOriginSpine.consume_target_declaration(case, graphs)
+    placement = case.machine.validate_placement(case.runtime.parallel)
+    ops = CanonicalOriginSpine.replay_recipes(Slot.of(case.runtime.kernels)).expand(graphs[replica])
+    op = next(op for op in ops if op.family == "qkv_projection")
+    identifier = f"rank:{replica}/{op.op_id}"
+    target = {
+        "node_id": identifier, "subgraph_id": f"rank:{replica}/subgraph", "node_ids": [identifier],
+        "replica": replica, "physical_work": {"launches": 1},
+    }
+    prediction = _predict(case, target, kind, {identifier: op}, stage_ranks=placement.stage_ranks)
+    assert prediction["per_call_ms"] > 0
+    assert prediction["serviced"][f"die:{replica}:cube"] > 0
+    assert f"matrix@r{replica}:s0" not in prediction["serviced"]

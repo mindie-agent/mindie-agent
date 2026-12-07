@@ -21,14 +21,113 @@
 """
 from __future__ import annotations
 
-from typing import Any, Iterable, Mapping, Sequence
+import math
+from collections import defaultdict
+from collections.abc import Iterable, Mapping, Sequence
+from typing import Any
+
 from mindie_agent.profiler.analyze.classify import EVENT_BLOCKS
-from .compare_metric import metric as _metric, num as _num
 
 from .compare_clock import (
-    COMPARISON_SCHEMA, _P50_REL_TOL, _block_row_evidence, _dedupe, _layer_identity,
-    _lim, _row_map, _structure_parts,
+    _P50_REL_TOL,
+    COMPARISON_SCHEMA,
+    _block_row_evidence,
+    _dedupe,
+    _layer_identity,
+    _lim,
+    _row_map,
+    _structure_parts,
 )
+from .compare_metric import metric as _metric
+from .compare_metric import num as _num
+
+_ACCOUNTING_TOLERANCE_MS = 1e-6
+_ACCOUNTING_PAIRS = (
+    ("device_busy_union_ms", "observed_event_span_ms"),
+    ("busy_union_ms", "wall_ms"),
+)
+
+
+def _validate_accounting_conservation(report: Mapping[str, Any], side: str) -> list[dict[str, Any]]:
+    violations: list[dict[str, Any]] = []
+
+    def check(row: Mapping[str, Any], scope: str, rank_id: Any, step: Any, suffix: str) -> None:
+        exposed_field = f"exposed_comm_ms{suffix}"
+        exposed = row.get(exposed_field)
+
+        def record(kind: str, field: str, busy: Any, span: Any) -> None:
+            violations.append(_lim(
+                "accounting_invariant_violated",
+                f"{side} {scope} (rank={rank_id}, step={step}): {field} {kind}",
+                details={"side": side, "scope": scope, "rank_id": rank_id, "step": step,
+                         "busy_ms": busy, "span_ms": span, "exposed_comm_ms": exposed,
+                         "violation": kind},
+            ))
+
+        def measurement(value: Any, field: str, busy: Any, span: Any) -> int | float | None:
+            if type(value) not in (int, float):
+                return None
+            if type(value) is float and not math.isfinite(value):
+                record("non_finite", field, busy, span)
+                return None
+            if value < 0:
+                record("negative", field, busy, span)
+                return None
+            return value
+
+        primary = tuple(row.get(f"{field}{suffix}") for field in _ACCOUNTING_PAIRS[0])
+        legacy = tuple(row.get(f"{field}{suffix}") for field in _ACCOUNTING_PAIRS[1])
+        exposed_value = measurement(exposed, exposed_field, *(primary if primary[0] is not None else legacy))
+        for (busy_key, span_key), (busy, span) in zip(_ACCOUNTING_PAIRS, (primary, legacy), strict=True):
+            busy_field, span_field = f"{busy_key}{suffix}", f"{span_key}{suffix}"
+            busy_value = measurement(busy, busy_field, busy, span)
+            span_value = measurement(span, span_field, busy, span)
+            if busy_value is None:
+                continue
+            if span_value is not None and busy_value > span_value + _ACCOUNTING_TOLERANCE_MS:
+                record("busy_exceeds_span", busy_field, busy, span)
+            if exposed_value is not None and exposed_value > busy_value + _ACCOUNTING_TOLERANCE_MS:
+                record("exposed_comm_exceeds_busy", exposed_field, busy, span)
+
+    accounting = report.get("step_accounting")
+    if isinstance(accounting, Mapping):
+        check(accounting, "step_accounting", None, None, "_p50")
+        by_rank = accounting.get("by_rank")
+        rank_rows: Iterable[tuple[Any, Any]]
+        match by_rank:
+            case Mapping():
+                rank_rows = by_rank.items()
+            case str() | bytes():
+                rank_rows = ()
+            case Sequence():
+                rank_rows = ((row.get("rank_id"), row) for row in by_rank if isinstance(row, Mapping))
+            case _:
+                rank_rows = ()
+        for rank_id, rank_row in rank_rows:
+            if isinstance(rank_row, Mapping):
+                for suffix in ("_p50", ""):
+                    check(rank_row, "step_accounting.by_rank", rank_id, rank_row.get("step"), suffix)
+
+    windows = report.get("window_accounting")
+    window_rows: Sequence[Any]
+    match windows:
+        case Mapping():
+            window_rows = (windows,)
+        case str() | bytes():
+            window_rows = ()
+        case Sequence():
+            window_rows = windows
+        case _:
+            window_rows = ()
+    for row in window_rows:
+        if isinstance(row, Mapping):
+            rank_id, step = row.get("rank_id"), row.get("step")
+            check(row, "window_accounting", rank_id, step, "")
+            projected = row.get("projected_accounting")
+            if isinstance(projected, Mapping):
+                check(projected, "window_accounting.projected_accounting", rank_id, step, "")
+    return violations
+
 
 def _block_share_evidence(
     rows: Mapping[tuple[int, str], Mapping[str, Any]],
@@ -136,7 +235,6 @@ def _observation_draft(
 
     step_set, rank_set = set(common_steps), set(common_ranks)
     expected = {(step, rank) for step in step_set for rank in rank_set}
-    missing_set = set(missing)
     records: list[dict[str, Any]] = []
     for side, rows, peer in (
         ("baseline", b_rows, c_rows),
@@ -292,3 +390,79 @@ def _hierarchy(baseline: Mapping[str, Any], candidate: Mapping[str, Any],
         "candidate_source_content": reuse.get("candidate_source_content"),
         "limitations": limits,
     }
+
+
+def window_basis(report: Mapping[str, Any]) -> str | None:
+    declared = report.get("comparison_window_basis")
+    if declared in ("whole_capture", "explicit_steps"):
+        return declared
+    provenance = report.get("window_provenance")
+    if isinstance(provenance, Mapping) and (basis := auto_window_basis(provenance)):
+        return basis
+    rows = report.get("window_accounting")
+    if isinstance(rows, list) and rows and all(isinstance(row, Mapping) and row.get("step") is None for row in rows):
+        return "whole_capture"
+    return None
+
+
+def auto_window_basis(provenance: Mapping[str, Any]) -> str | None:
+    basis = provenance.get("selection_basis")
+    source = provenance.get("source_table")
+    if basis in ("inferred_cadence", "measured_forward", "mixed_rank_local_windows"):
+        return "mixed_rank_local_windows" if provenance.get("missing_forward_ranks") else basis
+    if basis in ("full_range", "whole_capture"):
+        return "whole_capture"
+    if str(basis).startswith("kernel_cadence") or str(source).startswith("kernel_cadence"):
+        return "inferred_cadence"
+    if basis == "native_steps" or str(basis).startswith("native_step_auto_") or source in (
+        "STEP_TIME", "ProfilerStep#", "step_trace_time.csv",
+    ):
+        return "native_steps"
+    return None
+
+
+def observed_quantities(report: Mapping[str, Any]) -> dict[str, Any]:
+    """Return independently measured device-window and request distributions."""
+    from .compare_metric import observed_distribution
+
+    evidence = report.get("capture_evidence")
+    archive = evidence if isinstance(evidence, Mapping) else {}
+    requests = archive.get("requests", [])
+    rows = report.get("window_accounting")
+    basis = window_basis(report)
+    spans = defaultdict(list)
+    for row in rows if isinstance(rows, list) else ():
+        if isinstance(row, Mapping):
+            span = row.get("observed_event_span_ms", row.get("wall_ms"))
+            spans[str(row.get("rank_id"))].append(span)
+    return {
+        "device_window_basis": basis,
+        "device_window_span_ms": observed_distribution(
+            span for samples in spans.values() for span in samples
+        ) if basis != "whole_capture" else None,
+        "device_window_span_ms_by_rank": {
+            rank: observed_distribution(samples) for rank, samples in sorted(spans.items())
+        } if basis != "whole_capture" else {},
+        "whole_capture_device_span_ms_by_rank": {
+            rank: observed_distribution(samples) for rank, samples in sorted(spans.items())
+        } if basis == "whole_capture" else {},
+        "request_tpot_ms": observed_distribution(_profiled_tpot(requests)),
+        "capture_elapsed_s": archive.get("elapsed_s"),
+        "layer_attribution": "unmeasured" if report.get("structure") is None else "structure_present",
+    }
+
+
+
+def _profiled_tpot(batches: object) -> Iterable[object]:
+    if not isinstance(batches, (tuple, list)):
+        raise ValueError("capture_evidence.requests must be an array of batches")
+    for batch in batches:
+        if not isinstance(batch, Mapping):
+            raise ValueError("capture_evidence request batch must be an object")
+        requests = batch.get("requests")
+        if not isinstance(requests, (tuple, list)):
+            raise ValueError("capture_evidence batch requests must be an array")
+        for request in requests:
+            if not isinstance(request, Mapping):
+                raise ValueError("capture_evidence request must be an object")
+            yield request.get("tpot_ms")

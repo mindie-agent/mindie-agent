@@ -19,24 +19,90 @@ from __future__ import annotations
 
 import math
 from collections import OrderedDict, deque
-from typing import Any, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+from collections.abc import Set as AbstractSet
+from dataclasses import dataclass, replace
+from typing import Literal, Protocol, runtime_checkable
 
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonValue, Slot
 from mindie_agent.sim.schema.operators import ProgramFragment, StateEffect
 
 from ..engine import Allocation, Engine, Event
-from .allocations import _AllocationPlan, _plan_allocations
+from ..runtime.engine_types import (
+    EventCallback,
+    TaskSubmissionFields,
+    _MemoryBindings,
+    _MemoryField,
+    _MemoryTracker,
+    _SubmissionOptions,
+    _SubmissionValue,
+)
+from ..runtime.state_ledger import StateLedger, StateSnapshot
+from .allocations import _AllocationPlan, _MemoryRanges, _plan_allocations, _wire_ranges
 from .state import (
     _DEFAULT_STATE_VERSION_LIMIT,
-    _MISSING,
     _STATE_ACTIONS_WRITE,
     FragmentContractError,
     UnsupportedFragmentSemantics,
+    _ledger_restart_state,
     _nonnegative_int,
 )
-from .submission import FragmentHandle, _LiveRecord, _submit_fragment
+from .submission import (
+    FragmentHandle,
+    _event_state,
+    _EventInput,
+    _LiveRecord,
+    _OutputSource,
+    _PortInput,
+    _ReadyPort,
+    _RecordedPort,
+    _submit_fragment,
+)
 
 _DEFAULT_FRAGMENT_CACHE_LIMIT = 64
 _DEFAULT_FRAGMENT_EVENT_LIMIT = 4096
+
+
+@runtime_checkable
+class _AsyncMemory(_MemoryTracker, Protocol):
+    def hold_for_async_consumer(
+        self, replica: int, request: str, consumer: str, *, storage: str | None,
+        ranges: _MemoryRanges | None, generation: int | None, event: Event | str | None,
+    ) -> bool: ...
+
+    def release_async_consumer(self, replica: int, request: str, consumer: str) -> bool: ...
+
+
+_SummaryValue = JsonValue | None | StateSnapshot | Sequence["_SummaryValue"] | Mapping[str, "_SummaryValue"]
+
+
+@dataclass(frozen=True, slots=True)
+class _Aggregate:
+    count: int = 0
+    repeats: int = 0
+    batched: int = 0
+    first_ms: float | None = None
+    last_ms: float | None = None
+    min_span_ms: float | None = None
+    max_span_ms: float | None = None
+
+    def observe(self, repeats: int, batched: bool, start: float | None,
+                end: float | None) -> _Aggregate:
+        low, high = self.min_span_ms, self.max_span_ms
+        if start is not None and end is not None:
+            span = end - start
+            low = span if low is None else min(span, low)
+            high = span if high is None else max(span, high)
+        return replace(self, count=self.count + 1, repeats=self.repeats + repeats,
+                       batched=self.batched + int(batched), last_ms=end,
+                       min_span_ms=low, max_span_ms=high)
+
+    def to_dict(self) -> dict[str, _SummaryValue]:
+        return {
+            "count": self.count, "repeats": self.repeats, "batched": self.batched,
+            "first_ms": self.first_ms, "last_ms": self.last_ms,
+            "min_span_ms": self.min_span_ms, "max_span_ms": self.max_span_ms,
+        }
 
 
 class FragmentConductor:
@@ -47,22 +113,24 @@ class FragmentConductor:
         resource_bindings: Mapping[str, str] | None = None,
         pool_bindings: Mapping[str, str] | None = None,
         unit_conversions: Mapping[tuple[str, str], float] | None = None,
-        state: Mapping[str, int] | None = None,
+        state: Mapping[str, int] | StateLedger | None = None,
         state_version_limit: int = _DEFAULT_STATE_VERSION_LIMIT,
         detail: bool = False, cache_limit: int = _DEFAULT_FRAGMENT_CACHE_LIMIT,
         repeat_limit: int = 1_000_000, stream_limit: int = 1024,
         event_limit: int = _DEFAULT_FRAGMENT_EVENT_LIMIT, prefix: str = "fragment:",
-        memory=None, memory_replica: int = 0, memory_stage: int = 0,
+        memory: _MemoryTracker | None = None, memory_replica: int = 0, memory_stage: int = 0,
         memory_pools: Sequence[str] = ("hbm",),
-        memory_owner=None, memory_storage=None, memory_ranges=None,
-        memory_generation=None, memory_event=None, memory_host_bytes: float = 0.0,
+        memory_owner: str | None = None, memory_storage: str | None = None,
+        memory_ranges: _MemoryRanges | None = None,
+        memory_generation: int | None = None, memory_event: Event | str | None = None,
+        memory_host_bytes: float = 0.0,
         memory_unit: str | None = None,
-        memory_bindings: Mapping[str, Mapping[str, Any]] | None = None,
-    ):
+        memory_bindings: _MemoryBindings | None = None,
+    ) -> None:
         if not isinstance(engine, Engine):
             raise FragmentContractError("fragment_conductor_requires_engine")
         self.engine = engine
-        self.memory = memory if memory is not None else engine.memory
+        self.memory = memory if memory is not None else (engine.memory.value if engine.memory.present else None)
         self.memory_replica = int(memory_replica)
         self.memory_stage = int(memory_stage)
         self.memory_pools = frozenset(str(item) for item in memory_pools)
@@ -73,13 +141,13 @@ class FragmentConductor:
         self.memory_event = memory_event
         self.memory_host_bytes = float(memory_host_bytes)
         self.memory_unit = memory_unit
-        if memory is not None and engine.memory is not None and engine.memory is not memory:
+        if memory is not None and engine.memory.present and engine.memory.value is not memory:
             # PD endpoints can share one Engine with different ledgers. Each
             # task carries its own ledger; a second conductor must not rewrite
             # the first endpoint's default pool set.
             pass
         elif memory is not None:
-            engine.bind_memory(memory, pools=self.memory_pools)
+            engine.bind_memory(memory, pools=tuple(sorted(self.memory_pools)))
         self.memory_bindings = {
             str(name): dict(binding)
             for name, binding in dict(memory_bindings or {}).items()}
@@ -103,7 +171,7 @@ class FragmentConductor:
         # an initial-version seed for that one runtime-owned ledger. A
         # conductor never owns a second, independent version map.
         self.state = engine.ensure_state_ledger(
-            state, version_limit=state_version_limit)
+            {} if state is None else state, version_limit=state_version_limit)
         self.detail = bool(detail)
         self.cache_limit = max(1, _nonnegative_int("fragment_cache_limit", cache_limit))
         self.repeat_limit = max(1, _nonnegative_int("fragment_repeat_limit", repeat_limit))
@@ -117,10 +185,10 @@ class FragmentConductor:
         self._event_history_ambiguous = False
         self._generations: dict[str, int] = {}
         self._live: OrderedDict[int, _LiveRecord] = OrderedDict()
-        self._recent: deque[dict[str, Any]] | None = (
+        self._recent: deque[dict[str, _SummaryValue]] | None = (
             deque() if self.detail else None)
         self._recent_dropped = 0
-        self._aggregates: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._aggregates: OrderedDict[str, _Aggregate] = OrderedDict()
         self._aggregates_evicted = 0
         self._unsupported: OrderedDict[str, int] = OrderedDict()
         self._unsupported_overflow = 0
@@ -132,7 +200,7 @@ class FragmentConductor:
         self._total_service: dict[str, float] = {}
 
     # -- public surface -------------------------------------------------
-    def check(self, fragment: ProgramFragment, *, holds: Mapping[str, Any] | None = None
+    def check(self, fragment: ProgramFragment, *, holds: Mapping[str, _EventInput] | None = None
               ) -> tuple[str, ...]:
         """Return unsupported executable-semantics reasons without submitting."""
         if not isinstance(fragment, ProgramFragment):
@@ -148,14 +216,14 @@ class FragmentConductor:
         if fragment.repeats > 1 and holds:
             reasons.append("repeat_external_holds_unsupported")
         used = set(fragment.service_work)
-        priorities = {policy.priority for resource, policy in fragment.policies
-                      if resource in used and policy.priority}
+        priorities = {entry.policy.priority for entry in fragment.policies
+                      if entry.resource in used and entry.policy.priority}
         if len(priorities) > 1:
             reasons.append("fragment_priority_ambiguous")
         elif priorities and fragment.priority and fragment.priority not in priorities:
             reasons.append(
                 f"fragment_priority_conflict:{fragment.priority}:{sorted(priorities)}")
-        reasons = list(dict.fromkeys(reasons))
+        reasons = list({reason: None for reason in reasons})
         for reason in reasons:
             self._record_unsupported(reason)
         return tuple(reasons)
@@ -173,7 +241,7 @@ class FragmentConductor:
         return factor
 
     def _validate_binding(self, fragment: ProgramFragment) -> None:
-        declared = {name: policy for name, policy in fragment.policies}
+        declared = {entry.resource: entry.policy for entry in fragment.policies}
         for item in fragment.work.items:
             physical = self._resource(item.resource)
             resource = self.engine.resources[physical]
@@ -185,7 +253,7 @@ class FragmentConductor:
             self._unit_factor(item.unit, physical, item.resource)
 
     def _batchable(self, fragment: ProgramFragment,
-                   holds: Mapping[str, Any]) -> bool:
+                   holds: Mapping[str, _EventInput]) -> bool:
         if (fragment.repeats <= 1 or fragment.allocations
                 or fragment.state_effects or holds):
             return False
@@ -204,10 +272,10 @@ class FragmentConductor:
 
     def submit(
         self, fragment: ProgramFragment, *,
-        after: Sequence[Event] = (), inputs: Mapping[str, Any] | None = None,
+        after: Sequence[Event] = (), inputs: Mapping[str, _PortInput] | None = None,
         conditions: Mapping[str, bool] | None = None,
-        holds: Mapping[str, Any] | None = None,
-        event_bindings: Mapping[str, Any] | None = None,
+        holds: Mapping[str, _EventInput] | None = None,
+        event_bindings: Mapping[str, _EventInput] | None = None,
         owner: str = "",
     ) -> FragmentHandle:
         """Admit one fragment. Work advances only through ``engine.advance``."""
@@ -224,7 +292,9 @@ class FragmentConductor:
             until = tuple(record.handle.event for record in self._live.values()
                           if record.handle is not None)
         return self.engine.advance(
-            until=until, horizon=horizon, first=first, max_steps=max_steps)
+            until=until, horizon=horizon, first=first,
+            max_steps=EMPTY_SLOT if max_steps is None else Slot.of(max_steps),
+        )
 
     def event(self, name: str, generation: int | None = None) -> Event:
         """Look up one recorded event without guessing across generations."""
@@ -249,7 +319,8 @@ class FragmentConductor:
         if not isinstance(event, Event):
             raise FragmentContractError(f"fragment_event_record_invalid:{name}")
         if generation is None:
-            generation = self._generations.get(name, -1) + 1
+            prior = self._generations.get(name)
+            generation = prior + 1 if prior is not None else 0
         generation = _nonnegative_int("fragment_event_generation", generation)
         key = str(name), generation
         if key in self._events:
@@ -272,20 +343,20 @@ class FragmentConductor:
                 self._event_evicted_names.clear()
                 self._event_history_ambiguous = True
         self._events[key] = event
-        self._generations[str(name)] = max(
-            generation, self._generations.get(str(name), 0))
+        prior = self._generations.get(name)
+        self._generations[name] = generation if prior is None else max(generation, prior)
         return generation
 
-    def summary(self, detail: bool | None = None) -> dict[str, Any]:
+    def summary(self, detail: bool | None = None) -> dict[str, _SummaryValue]:
         """Bounded aggregate; ``detail`` only retains recent observations."""
         if detail is None:
             detail = self.detail
-        result = {
+        result: dict[str, _SummaryValue] = {
             "engine": self.engine.summary(),
             "live_fragments": len(self._live),
             "totals": dict(self._totals),
             "service_work": dict(sorted(self._total_service.items())),
-            "fragments": {name: dict(value)
+            "fragments": {name: value.to_dict()
                           for name, value in self._aggregates.items()},
             "aggregates_evicted": self._aggregates_evicted,
             "unsupported": dict(self._unsupported),
@@ -301,6 +372,17 @@ class FragmentConductor:
             result["recent"] = list(self._recent)
             result["recent_dropped"] = self._recent_dropped
         return result
+
+    def _restart_state(self) -> str:
+        return repr((
+            self.summary(detail=True), _ledger_restart_state(self.state),
+            self._sequence, tuple(self._generations.items()),
+            tuple((name, _event_state(event)) for name, event in self._streams.items()),
+            tuple((key, _event_state(event)) for key, event in self._events.items()),
+            tuple((key, record.sequence, record.started_ms) for key, record in self._live.items()),
+            tuple(sorted(self._event_evicted_names)),
+            self.memory.budget_version if self.memory is not None else None,
+        ))
 
     # -- lowering -------------------------------------------------------
     def _resource(self, declared: str) -> str:
@@ -318,8 +400,8 @@ class FragmentConductor:
 
     def _priority(self, fragment: ProgramFragment) -> int:
         used = set(fragment.service_work)
-        priorities = {policy.priority for resource, policy in fragment.policies
-                      if resource in used and policy.priority}
+        priorities = {entry.policy.priority for entry in fragment.policies
+                      if entry.resource in used and entry.policy.priority}
         if len(priorities) > 1:
             raise UnsupportedFragmentSemantics(
                 f"fragment_priority_ambiguous:{fragment.name}")
@@ -362,7 +444,7 @@ class FragmentConductor:
 
     def _active_effects(self, fragment: ProgramFragment,
                         conditions: Mapping[str, bool],
-                        actions: set[str]) -> tuple[StateEffect, ...]:
+                        actions: AbstractSet[str]) -> tuple[StateEffect, ...]:
         result = []
         for effect in fragment.state_effects:
             if effect.action not in actions:
@@ -371,82 +453,75 @@ class FragmentConductor:
                 result.append(effect)
         return tuple(result)
 
-    def _as_event(self, value: Any, label: str) -> Event:
+    def _as_event(self, value: _PortInput, label: str) -> Event:
         if isinstance(value, FragmentHandle):
             return value.event
         if isinstance(value, Event):
             return value
         raise FragmentContractError(f"fragment_event_binding_invalid:{label}")
 
-    def _as_events(self, value: Any, label: str) -> tuple[Event, ...]:
+    def _as_events(self, value: _PortInput, label: str) -> tuple[Event, ...]:
         if isinstance(value, (FragmentHandle, Event)):
             return (self._as_event(value, label),)
         if isinstance(value, (tuple, list)):
             return tuple(self._as_event(item, label) for item in value)
         raise FragmentContractError(f"fragment_event_binding_invalid:{label}")
 
-    def _port_events(self, value: Any, label: str) -> tuple[Event, ...]:
-        if isinstance(value, (FragmentHandle, Event)):
-            return (self._as_event(value, label),)
-        ready = getattr(value, "ready", None)
-        if isinstance(ready, (FragmentHandle, Event)):
-            return (self._as_event(ready, label),)
-        if isinstance(value, (tuple, list)):
-            collected: list[Event] = []
-            for item in value:
-                item_events = self._port_events(item, label)
-                if item_events:
-                    collected.extend(item_events)
-            return tuple(dict.fromkeys(collected))
-        if isinstance(value, Mapping):
-            if value.get("event") is not None:
-                return self._as_events(value["event"], label)
-            raw_ready = value.get("ready")
-            if isinstance(raw_ready, (FragmentHandle, Event)):
-                return (self._as_event(raw_ready, label),)
-            if isinstance(raw_ready, (tuple, list)):
-                ready_events = self._port_events(raw_ready, label)
-                if ready_events:
-                    return ready_events
-        binding = getattr(value, "binding", "")
-        binding_name = getattr(value, "binding_name", "")
-        if binding == "event" and isinstance(binding_name, str) and binding_name:
-            recorded = self._find_event(binding_name, None)
-            if recorded is None:
-                raise FragmentContractError(
-                    f"fragment_event_unbound:{binding_name}")
-            return (recorded,)
+    def _port_events(self, value: _PortInput, label: str) -> tuple[Event, ...]:
+        match value:
+            case FragmentHandle(event=event) | (Event() as event):
+                return (event,)
+            case _ReadyPort(ready=(FragmentHandle() | Event()) as ready):
+                return (self._as_event(ready, label),)
+            case tuple() | list() as items:
+                return tuple({event: None for item in items for event in self._port_events(item, label)})
+            case Mapping() as fields:
+                if fields.get("event") is not None:
+                    return self._as_events(fields["event"], label)
+                ready_value = fields.get("ready")
+                match ready_value:
+                    case FragmentHandle() | Event() | tuple() | list():
+                        ready_events = self._port_events(ready_value, label)
+                        if ready_events:
+                            return ready_events
+        if isinstance(value, _RecordedPort) and value.binding == "event" and value.binding_name:
+            return (self.event(value.binding_name),)
         return ()
 
     def _base_dependencies(self, fragment: ProgramFragment,
                            after: Sequence[Event],
-                           inputs: Mapping[str, Any] | None) -> tuple[Event, ...]:
+                           inputs: Mapping[str, _PortInput] | None) -> tuple[Event, ...]:
         provided = dict(inputs or {})
         events: list[Event] = [self._as_event(item, "after") for item in after]
-        stream = fragment.occurrence.stream if fragment.occurrence else ""
+        stream = fragment.occurrence.value.stream if fragment.occurrence.present else ""
         if stream and stream in self._streams:
             events.append(self._streams[stream])
-        for group in ("tensor_in", "state_in", "event_in"):
-            for port in getattr(fragment.ports, group):
-                value = provided.get(port.name, _MISSING)
-                if value is _MISSING:
-                    if group == "event_in":
-                        recorded = self._find_event(port.name, port.generation)
-                        if recorded is not None:
-                            events.append(recorded)
-                            continue
-                    if getattr(port, "optional", False):
-                        continue
-                    raise FragmentContractError(
-                        f"fragment_input_unbound:{port.name}")
-                if value is None:
-                    raise FragmentContractError(
-                        f"fragment_input_unbound:{port.name}")
-                if group == "event_in":
-                    events.extend(self._as_events(value, port.name))
-                else:
-                    events.extend(self._port_events(value, port.name))
-        return tuple(dict.fromkeys(events))
+        ports = fragment.ports
+        data_ports = (
+            *((port.name, port.optional) for port in ports.tensor_in),
+            *((port.name, False) for port in ports.state_in),
+        )
+        for name, optional in data_ports:
+            if optional and name not in provided:
+                continue
+            value = provided.get(name)
+            if value is None:
+                raise FragmentContractError(f"fragment_input_unbound:{name}")
+            events.extend(self._port_events(value, name))
+        for port in ports.event_in:
+            if port.name not in provided:
+                generation = port.generation.value if port.generation.present else None
+                recorded = self._find_event(port.name, generation)
+                if recorded is not None:
+                    events.append(recorded)
+                    continue
+                if port.optional:
+                    continue
+            value = provided.get(port.name)
+            if value is None:
+                raise FragmentContractError(f"fragment_input_unbound:{port.name}")
+            events.extend(self._as_events(value, port.name))
+        return tuple({event: None for event in events})
 
     def _find_event(self, name: str, generation: int | None) -> Event | None:
         if generation is not None:
@@ -462,10 +537,10 @@ class FragmentConductor:
         return matches[0] if matches else None
 
     def hold_async_reader(self, request: str, consumer: str, *,
-                          storage=None, ranges=None, generation=None,
-                          event=None) -> bool:
+                          storage: str | None = None, ranges: _MemoryRanges | None = None,
+                          generation: int | None = None, event: Event | str | None = None) -> bool:
         """Bind a real async reader before its submit; no synthetic hold."""
-        if self.memory is None:
+        if not isinstance(self.memory, _AsyncMemory):
             raise FragmentContractError("fragment_memory_not_attached")
         return self.memory.hold_for_async_consumer(
             self.memory_replica, str(request), str(consumer),
@@ -476,22 +551,23 @@ class FragmentConductor:
             event=event if event is not None else self.memory_event)
 
     def release_async_reader(self, request: str, consumer: str) -> bool:
-        if self.memory is None:
+        if not isinstance(self.memory, _AsyncMemory):
             raise FragmentContractError("fragment_memory_not_attached")
         return self.memory.release_async_consumer(
             self.memory_replica, str(request), str(consumer))
 
     def _plan_allocations(self, fragment: ProgramFragment,
                           conditions: Mapping[str, bool],
-                          holds: Mapping[str, Any],
+                          holds: Mapping[str, _EventInput],
                           sequence: int) -> _AllocationPlan:
-        return _plan_allocations(self, fragment, conditions, holds, sequence)
+        ready = {str(name): self._as_event(event, f"hold:{name}") for name, event in holds.items()}
+        return _plan_allocations(self, fragment, conditions, ready, sequence)
 
-    def _allocation_binding(self, name: str) -> dict | None:
+    def _allocation_binding(self, name: str) -> dict[str, _MemoryField]:
         """Merge the conductor default with one real allocation identity."""
-        defaults = {
+        defaults: dict[str, _MemoryField | None] = {
             "owner": self.memory_owner, "storage": self.memory_storage,
-            "ranges": self.memory_ranges,
+            "ranges": _wire_ranges(self.memory_ranges) if self.memory_ranges is not None else None,
             "generation": self.memory_generation, "event": self.memory_event,
             "host_bytes": self.memory_host_bytes, "stage": self.memory_stage,
         }
@@ -515,51 +591,58 @@ class FragmentConductor:
             result.update({str(key): value
                            for key, value in dict(override).items()
                            if value is not None})
-        return result or None
+        return result
 
     def _submit_task(
         self, name: str, work: Mapping[str, float], after: Sequence[Event],
         acquire: Sequence[Allocation], free: Sequence[Allocation],
-        priority: int, coupled: bool, on_start, on_complete, owner: str,
-        memory_bindings: Mapping[str, Mapping] | None = None,
+        priority: int, coupled: bool, on_start: EventCallback | None,
+        on_complete: EventCallback | None, owner: str,
+        memory_bindings: _MemoryBindings | None = None,
     ) -> Event:
-        metadata = {"memory_replica": self.memory_replica,
+        annotations: dict[str, _SubmissionValue | None] = {"memory_replica": self.memory_replica,
                     "memory_stage": self.memory_stage,
                     "memory_owner": self.memory_owner,
                     "memory_storage": self.memory_storage,
-                    "memory_ranges": self.memory_ranges,
+                    "memory_ranges": _wire_ranges(self.memory_ranges) if self.memory_ranges is not None else None,
                     "memory_generation": self.memory_generation,
                     "memory_event": self.memory_event,
                     "memory_host_bytes": self.memory_host_bytes,
                     "memory_unit": self.memory_unit}
         predecessors = tuple(after)
-        wrapped_start = None
+        options: _SubmissionOptions = {
+            "after": predecessors, "owner": owner, "memory_pools": self.memory_pools,
+            "metadata": TaskSubmissionFields({key: value for key, value in annotations.items()
+                                              if value is not None}),
+        }
         if on_start is not None:
+            start = on_start
+
             def wrapped_start(event: Event) -> None:
-                self.state._run_read_scope(event.sequence, on_start, event)
-        wrapped_complete = None
+                self.state._run_read_scope(event.sequence, start, event)
+
+            options["on_start"] = wrapped_start
         if on_complete is not None:
+            complete = on_complete
+
             def wrapped_complete(event: Event) -> None:
                 at = event.time if event.time is not None else self.engine.now
                 ancestors = self.state._collect_causal_ancestors(predecessors, at=at)
-                emitted = self.state._run_causal_scope(
-                    ancestors, on_complete, event, at=at,
-                )
-                self.state._record_event_commits(
-                    event.sequence, ancestors | emitted, at=at,
-                )
+                emitted = self.state._run_causal_scope(ancestors, complete, event, at=at)
+                self.state._record_event_commits(event.sequence, ancestors | emitted, at=at)
+
+            options["on_complete"] = wrapped_complete
+        if self.memory is not None:
+            options["memory"] = self.memory
+        if memory_bindings is not None:
+            options["memory_bindings"] = memory_bindings
         return self.engine.submit(
-            name, work, after=predecessors, acquire=tuple(acquire),
-            free=tuple(free), priority=priority, coupled=coupled,
-            on_start=wrapped_start, on_complete=wrapped_complete, owner=owner,
-            metadata={key: value for key, value in metadata.items()
-                      if value is not None},
-            memory=self.memory, memory_pools=self.memory_pools,
-            memory_bindings=memory_bindings)
+            name, work, acquire=tuple(acquire), free=tuple(free), priority=priority,
+            coupled=coupled, **options)
 
     def _preflight_event_publication(
         self, fragment: ProgramFragment,
-        event_bindings: Mapping[str, Any],
+        event_bindings: Mapping[str, _EventInput],
     ) -> dict[str, int]:
         """Validate the whole event_out batch without touching the registry.
 
@@ -583,9 +666,10 @@ class FragmentConductor:
         proposed_keys: set[tuple[str, int]] = set()
         result: dict[str, int] = {}
         for port in ports:
-            generation = port.generation
+            generation = port.generation.value if port.generation.present else None
             if generation is None:
-                generation = self._generations.get(port.name, -1) + 1
+                prior = self._generations.get(port.name)
+                generation = prior + 1 if prior is not None else 0
             key = port.name, generation
             if key in existing_keys or key in proposed_keys:
                 raise FragmentContractError(
@@ -598,8 +682,8 @@ class FragmentConductor:
             proposed_keys.add(key)
         return result
 
-    def _unique_allocation_event(self, kind: str, port_name: str,
-                                 table: Mapping[str, int]) -> tuple[str, str]:
+    def _unique_allocation_event(self, kind: Literal["grant", "release"], port_name: str,
+                                 table: Mapping[str, int]) -> _OutputSource:
         if not table:
             raise UnsupportedFragmentSemantics(
                 f"fragment_event_port_unbound:{kind}:{port_name}")
@@ -618,8 +702,8 @@ class FragmentConductor:
     def _plan_event_outputs(
         self, fragment: ProgramFragment, plan: _AllocationPlan,
         conditions: Mapping[str, bool],
-        event_bindings: Mapping[str, Any],
-    ) -> dict[str, tuple[str, ...]]:
+        event_bindings: Mapping[str, _EventInput],
+    ) -> dict[str, _OutputSource]:
         output_names = {port.name for port in fragment.ports.event_out}
         unknown = set(event_bindings) - output_names
         if unknown:
@@ -636,7 +720,7 @@ class FragmentConductor:
                 releases[planned.name] = 1
             elif planned.local_release:
                 releases[planned.name] = fragment.repeats
-        result: dict[str, tuple[str, ...]] = {}
+        result: dict[str, _OutputSource] = {}
         for port in fragment.ports.event_out:
             if port.name in event_bindings:
                 self._as_event(event_bindings[port.name],
@@ -648,10 +732,10 @@ class FragmentConductor:
                 result[port.name] = ("work",)
             elif kind == "grant":
                 result[port.name] = self._unique_allocation_event(
-                    kind, port.name, grants)
+                    "grant", port.name, grants)
             elif kind == "release":
                 result[port.name] = self._unique_allocation_event(
-                    kind, port.name, releases)
+                    "release", port.name, releases)
             elif kind == "commit":
                 if not any(
                         effect.action == "commit"
@@ -668,10 +752,10 @@ class FragmentConductor:
         return result
 
     def _resolve_output_events(
-        self, fragment: ProgramFragment, plan: Mapping[str, tuple[str, ...]],
+        self, fragment: ProgramFragment, plan: Mapping[str, _OutputSource],
         work_complete: Event, grant_by_name: Mapping[str, Event],
         release_by_name: Mapping[str, Event],
-        event_bindings: Mapping[str, Any],
+        event_bindings: Mapping[str, _EventInput],
     ) -> dict[str, Event]:
         result: dict[str, Event] = {}
         for port in fragment.ports.event_out:
@@ -730,7 +814,7 @@ class FragmentConductor:
         service_work = self._work(fragment, fragment.repeats)
         useful_work = self._work(fragment, fragment.repeats, kind="useful")
         start_ms = record.started_ms if record.started_ms is not None else event.started
-        observation = {
+        observation: dict[str, _SummaryValue] = {
             "name": fragment.name,
             "sequence": record.sequence,
             "completion_ms": completion_event.time,
@@ -760,22 +844,9 @@ class FragmentConductor:
             self._recent.append(observation)
         aggregate = self._aggregates.pop(fragment.name, None)
         if aggregate is None:
-            aggregate = {
-                "count": 0, "repeats": 0, "batched": 0,
-                "first_ms": start_ms, "last_ms": completion_event.time,
-                "min_span_ms": None, "max_span_ms": None,
-            }
-        aggregate["count"] += 1
-        aggregate["repeats"] += fragment.repeats
-        aggregate["batched"] += int(bool(handle and handle.batched))
-        aggregate["last_ms"] = completion_event.time
-        if start_ms is not None and completion_event.time is not None:
-            span = completion_event.time - start_ms
-            previous = aggregate["min_span_ms"]
-            aggregate["min_span_ms"] = span if previous is None else min(previous, span)
-            previous = aggregate["max_span_ms"]
-            aggregate["max_span_ms"] = span if previous is None else max(previous, span)
-        self._aggregates[fragment.name] = aggregate
+            aggregate = _Aggregate(first_ms=start_ms)
+        self._aggregates[fragment.name] = aggregate.observe(
+            fragment.repeats, bool(handle and handle.batched), start_ms, completion_event.time)
         while len(self._aggregates) > self.cache_limit:
             self._aggregates.popitem(last=False)
             self._aggregates_evicted += 1

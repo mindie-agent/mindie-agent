@@ -1,0 +1,2203 @@
+{
+  "schema": "mindie-sim.closure-manifest/2",
+  "baseline_git_sha": "11a9b9464555a62fc0eddf33648b0bb7f3e3d4ce",
+  "manifest_state": "measured",
+  "spec_revision": 12,
+  "active_closed_waves": ["5A", "5B1", "5B2", "5C1", "5R0", "5R1", "5R2a", "5R2b", "5C2", "5D1", "5D2"],
+  "invariants": [
+    {
+      "inv_id": "INV-SCALE-SPAN",
+      "rc_id": "RC-6.scale",
+      "closes_in": "5B2",
+      "lean_file": "formal/MindIESimSpec/ClosureInvariants.lean",
+      "lean_theorems": [
+        "MindIESimSpec.ClosureInvariants.quotient_image_interval",
+        "MindIESimSpec.ClosureInvariants.scale_group_enumeration",
+        "MindIESimSpec.ClosureInvariants.scale_group_cardinality",
+        "MindIESimSpec.ClosureInvariants.globalScaleGroups_empty",
+        "MindIESimSpec.ClosureInvariants.scale_group_translation",
+        "MindIESimSpec.ClosureInvariants.unaligned_translation_changes_count"
+      ],
+      "spec_zh": "docs/architecture/mindie-sim-closure-spec.md#inv-scale-span",
+      "spec_en": "docs/architecture/mindie-sim-closure-spec.en.md#inv-scale-span",
+      "owner_module": "mindie_agent.sim.ir.linear_sharding",
+      "owner_symbol": "derive_reshard",
+      "oracle_symbol": "oracle_global_scale_groups",
+      "test_node_id": "tests/sim/spec_oracle/test_closure_oracles.py::test_inv_scale_span",
+      "input_description": "int8 1x12, TP extents 3/4/1/4, global scale per four K elements, ranks 1 and 3 exchange",
+      "input_digest": "670e08b9e3283be6ec39f742cdf875b32a3e2d115f180eacd2946200d9ab25ed",
+      "expected_oracle_value": {
+        "wire_bytes_1_to_3": 6
+      },
+      "baseline_prod_value": {
+        "wire_bytes_1_to_3": 5
+      },
+      "baseline_status": "red_reproduced"
+    },
+    {
+      "inv_id": "INV-POINTWISE-GATE",
+      "rc_id": "RC-1.gate",
+      "closes_in": "5A",
+      "lean_file": "formal/MindIESimSpec/ClosureInvariants.lean",
+      "lean_theorems": [
+        "MindIESimSpec.ClosureInvariants.pointwise_implies_sum_bound",
+        "MindIESimSpec.ClosureInvariants.aggregate_converse_fails"
+      ],
+      "spec_zh": "docs/architecture/mindie-sim-closure-spec.md#inv-pointwise-gate",
+      "spec_en": "docs/architecture/mindie-sim-closure-spec.en.md#inv-pointwise-gate",
+      "owner_module": "mindie_agent.profiler.reconcile.law5_and_waterfall",
+      "owner_symbol": "grade_accuracy",
+      "oracle_symbol": "oracle_pointwise_gate",
+      "test_node_id": "tests/sim/spec_oracle/test_closure_oracles.py::test_inv_pointwise_gate",
+      "input_description": "Tier 2 limit 6%, nine 100/100 points and one 107/100 point, zero/zero band B",
+      "input_digest": "72265a3b141d9e8d106355f2a5261af4ea7ec65de2832da3d8e0cfd257cec619",
+      "expected_oracle_value": {
+        "passed": false,
+        "zero_ape_pct": [
+          0.0,
+          0.0
+        ]
+      },
+      "baseline_prod_value": {
+        "passed": true,
+        "zero_ape_pct": []
+      },
+      "baseline_status": "red_reproduced"
+    },
+    {
+      "inv_id": "INV-WINDOW-GROUP",
+      "rc_id": "RC-1.window",
+      "closes_in": "5A",
+      "lean_file": "formal/MindIESimSpec/ClosureInvariants.lean",
+      "lean_theorems": [
+        "MindIESimSpec.ClosureInvariants.prefix_count_le_full",
+        "MindIESimSpec.ClosureInvariants.prefix_count_strict_iff_reappearance",
+        "MindIESimSpec.ClosureInvariants.window_complete_iff"
+      ],
+      "spec_zh": "docs/architecture/mindie-sim-closure-spec.md#inv-window-group",
+      "spec_en": "docs/architecture/mindie-sim-closure-spec.en.md#inv-window-group",
+      "owner_module": "mindie_agent.profiler.reconcile.layers",
+      "owner_symbol": "select_scoped_window",
+      "oracle_symbol": "oracle_select_window",
+      "test_node_id": "tests/sim/spec_oracle/test_closure_oracles.py::test_inv_window_group",
+      "input_description": "Complete windows A1 B1 A2, then A1 with capture ID but empty step metadata",
+      "input_digest": "e315499c7069d85f96c09cd8b5ddef4ca30462409b5c47a24d14be90efd6091e",
+      "expected_oracle_value": {
+        "len": 2,
+        "names": [
+          "k1",
+          "k3"
+        ],
+        "evidence": "complete",
+        "empty": "partial"
+      },
+      "baseline_prod_value": {
+        "len": 1,
+        "names": [
+          "k1"
+        ],
+        "evidence": "complete",
+        "empty": "complete"
+      },
+      "baseline_status": "red_reproduced"
+    },
+    {
+      "inv_id": "INV-PLAN-IDENTITY",
+      "rc_id": "RC-2.identity",
+      "closes_in": "5A",
+      "lean_file": "formal/MindIESimSpec/ClosureInvariants.lean",
+      "lean_theorems": [
+        "MindIESimSpec.ClosureInvariants.layer_indexed_injectivity",
+        "MindIESimSpec.ClosureInvariants.moving_layer_obligation_changes_ledger"
+      ],
+      "spec_zh": "docs/architecture/mindie-sim-closure-spec.md#inv-plan-identity",
+      "spec_en": "docs/architecture/mindie-sim-closure-spec.en.md#inv-plan-identity",
+      "owner_module": "mindie_agent.sim.catalog.checkpoint_reader",
+      "owner_symbol": "read_modelslim_description_mapping",
+      "oracle_symbol": "oracle_layer_obligation_ledger",
+      "test_node_id": "tests/sim/spec_oracle/test_closure_oracles.py::test_inv_plan_identity",
+      "input_description": "Two W8A8 q_proj weights, input_layernorm.bias moved from layer 0 to layer 1",
+      "input_digest": "72212f7e663613a53441db3fe3d00471f8565e085f7ab615ae7156c21da63116",
+      "expected_oracle_value": {
+        "bias_layer0_eq_layer1": false
+      },
+      "baseline_prod_value": {
+        "bias_layer0_eq_layer1": true
+      },
+      "baseline_status": "red_reproduced"
+    },
+    {
+      "inv_id": "INV-CONSERVATION-PHANTOM",
+      "rc_id": "R1+R2.conservation",
+      "closes_in": "5B2",
+      "lean_file": "formal/MindIESimSpec/ClosureInvariants.lean",
+      "lean_theorems": [
+        "MindIESimSpec.ClosureInvariants.producer_port_closure",
+        "MindIESimSpec.ClosureInvariants.phantom_port_rejected",
+        "MindIESimSpec.ClosureInvariants.conservation_iff_permutation",
+        "MindIESimSpec.ClosureInvariants.phantom_obligation_rejected"
+      ],
+      "spec_zh": "docs/architecture/mindie-sim-closure-spec.md#inv-conservation-phantom",
+      "spec_en": "docs/architecture/mindie-sim-closure-spec.en.md#inv-conservation-phantom",
+      "owner_module": "mindie_agent.sim.ir.physical_plan",
+      "owner_symbol": "PhysicalKernelPlan.validate_executable_abis",
+      "oracle_symbol": "oracle_conservation_phantom",
+      "test_node_id": "tests/sim/spec_oracle/test_closure_oracles.py::test_inv_conservation_phantom",
+      "input_description": "Qwen3-32B A5 9582 BF16 TP2 one layer vllm_ascend decode 1 context 128, nonexistent_producer_op named input",
+      "input_digest": "2a953a7bf65038db007910d8754222cfd157164139ad4430ccf5921af394e58b",
+      "expected_oracle_value": {
+        "persistent_buffers_present": true,
+        "embedding_inputs": 2,
+        "cache_store_inputs": 5,
+        "rms_norm_has_gamma": true,
+        "dangling_port_validates": false,
+        "dangling_port_evaluates": false
+      },
+      "baseline_prod_value": {
+        "persistent_buffers_present": false,
+        "embedding_inputs": 0,
+        "cache_store_inputs": 1,
+        "rms_norm_has_gamma": false,
+        "dangling_port_validates": true,
+        "dangling_port_evaluates": true
+      },
+      "baseline_status": "red_reproduced"
+    },
+    {
+      "inv_id": "INV-PURE-BYTES-REPLAY",
+      "rc_id": "R3+RC-2.bytes",
+      "closes_in": "5B2",
+      "lean_file": "formal/MindIESimSpec/ClosureInvariants.lean",
+      "lean_theorems": [
+        "MindIESimSpec.ClosureInvariants.canonical_bytes_determine_receipt",
+        "MindIESimSpec.ClosureInvariants.distinct_receipts_require_distinct_bytes"
+      ],
+      "spec_zh": "docs/architecture/mindie-sim-closure-spec.md#inv-pure-bytes-replay",
+      "spec_en": "docs/architecture/mindie-sim-closure-spec.en.md#inv-pure-bytes-replay",
+      "owner_module": "mindie_agent.sim.hub.spine",
+      "owner_symbol": "CanonicalOriginSpine.evaluate",
+      "oracle_symbol": "oracle_pure_bytes_replay",
+      "test_node_id": "tests/sim/spec_oracle/test_closure_oracles.py::test_inv_pure_bytes_replay",
+      "input_description": "Same Qwen3-32B case, base PhysicalKernelPlan reconstructed from declared fields, then remove replica requests",
+      "input_digest": "656cc90613e73d9bc2bec37792187892ab891f19c8fb5de9ff17f3d4f32c2608",
+      "expected_oracle_value": {
+        "raw_replay": "identical_receipt",
+        "request_removal_changes_plan_sha": true,
+        "request_removal_changes_receipt_sha": true,
+        "original_goodput_positive": true,
+        "empty_goodput_zero": true
+      },
+      "baseline_prod_value": {
+        "raw_replay": "physical_plan_replay_bindings_required",
+        "request_removal_changes_plan_sha": false,
+        "request_removal_changes_receipt_sha": true,
+        "original_goodput_positive": true,
+        "empty_goodput_zero": true
+      },
+      "baseline_status": "red_reproduced"
+    },
+    {
+      "inv_id": "INV-SINGLE-RECEIPT-SURFACE",
+      "rc_id": "R4+R5.surface",
+      "closes_in": "5C1",
+      "lean_file": "formal/MindIESimSpec/ClosureInvariants.lean",
+      "lean_theorems": [
+        "MindIESimSpec.ClosureInvariants.surface_projection_consistency"
+      ],
+      "spec_zh": "docs/architecture/mindie-sim-closure-spec.md#inv-single-receipt-surface",
+      "spec_en": "docs/architecture/mindie-sim-closure-spec.en.md#inv-single-receipt-surface",
+      "owner_module": "mindie_agent.sim.prediction.network.analysis",
+      "owner_symbol": "analyze_network_efficiency",
+      "oracle_symbol": "oracle_single_receipt_surface",
+      "test_node_id": "tests/sim/spec_oracle/test_closure_oracles.py::test_inv_single_receipt_surface",
+      "input_description": "Same Qwen3-32B case through public SDK efficiency and canonical spine",
+      "input_digest": "b1d7136fd8e5fe4d6f09a71ed898e6f61f43172bd98f6fc66191d14b5c987c84",
+      "expected_oracle_value": {
+        "sdk_outcome": "ok",
+        "sdk_minus_spine_ns": 0
+      },
+      "baseline_prod_value": {
+        "sdk_outcome": "ModelingError:unmodeled_operator_mechanism:embedding:embedding",
+        "sdk_minus_spine_ns": -1
+      },
+      "baseline_status": "red_reproduced"
+    },
+    {
+      "inv_id": "INV-OBS-INVARIANCE",
+      "rc_id": "R6+RC-2.obs",
+      "closes_in": "5A",
+      "lean_file": "formal/MindIESimSpec/ClosureInvariants.lean",
+      "lean_theorems": [
+        "MindIESimSpec.ClosureInvariants.nominal_observation_independence"
+      ],
+      "spec_zh": "docs/architecture/mindie-sim-closure-spec.md#inv-obs-invariance",
+      "spec_en": "docs/architecture/mindie-sim-closure-spec.en.md#inv-obs-invariance",
+      "owner_module": "mindie_agent.sim.reconciliation.ruler",
+      "owner_symbol": "compile_reconciliation_step",
+      "oracle_symbol": "oracle_observation_invariance",
+      "test_node_id": "tests/sim/spec_oracle/test_closure_oracles.py::test_inv_obs_invariance",
+      "input_description": "DeepSeek-v3.2 A2 Ascend910B4 TP2 DCP2 one layer BF16 decode 1 context 128, empty / aclnnIndexSelect / _remap_sort",
+      "input_digest": "f9dd0a19b82fe6dabc9c5543f54f3ffc8ae95bc6d2843af5e2485fbd7562f6fe",
+      "expected_oracle_value": {
+        "index_select_op_delta": 0,
+        "remap_op_delta": 0,
+        "index_select_changes_ops": false,
+        "remap_changes_ops": false,
+        "index_select_changes_abi_outcome": false,
+        "remap_changes_abi_outcome": false
+      },
+      "baseline_prod_value": {
+        "index_select_op_delta": 0,
+        "remap_op_delta": -9,
+        "index_select_changes_ops": false,
+        "remap_changes_ops": true,
+        "index_select_changes_abi_outcome": false,
+        "remap_changes_abi_outcome": true
+      },
+      "baseline_status": "red_reproduced"
+    },
+    {
+      "inv_id": "INV-CERT-PUBLISHED-FIELD",
+      "rc_id": "RC-3.cert",
+      "closes_in": "5C1",
+      "lean_file": "formal/MindIESimSpec/ClosureInvariants.lean",
+      "lean_theorems": [
+        "MindIESimSpec.ClosureInvariants.published_field_sound"
+      ],
+      "spec_zh": "docs/architecture/mindie-sim-closure-spec.md#inv-cert-published-field",
+      "spec_en": "docs/architecture/mindie-sim-closure-spec.en.md#inv-cert-published-field",
+      "owner_module": "mindie_agent.sim.rewrite.dual_cert",
+      "owner_symbol": "check_optimality_certificate",
+      "oracle_symbol": "oracle_certificate_published_field",
+      "test_node_id": "tests/sim/spec_oracle/test_closure_oracles.py::test_inv_cert_published_field",
+      "input_description": "10 ns Farkas certificate, published 10 or 1000 ns, compulsory cut on fully warm 1024 B read",
+      "input_digest": "de281604d7b420e303f1a63ce317c652774a45bac3d0e0f80cb1b64491bab65e",
+      "expected_oracle_value": {
+        "valid_10": true,
+        "tampered_1000": false,
+        "warm_compulsory_hbm_bytes": 0
+      },
+      "baseline_prod_value": {
+        "valid_10": true,
+        "tampered_1000": true,
+        "warm_compulsory_hbm_bytes": 1024
+      },
+      "baseline_status": "red_reproduced"
+    },
+    {
+      "inv_id": "INV-ROOFLINE-UPPER-SUPPLY",
+      "rc_id": "RC-3.roofline",
+      "closes_in": "5D1",
+      "lean_file": "formal/MindIESimSpec/ClosureInvariants.lean",
+      "lean_theorems": [
+        "MindIESimSpec.ClosureInvariants.effective_rate_inflates_lower_bound",
+        "MindIESimSpec.ClosureInvariants.compulsory_work_division_monotone",
+        "MindIESimSpec.ClosureInvariants.compulsory_cut_monotone"
+      ],
+      "spec_zh": "docs/architecture/mindie-sim-closure-spec.md#inv-roofline-upper-supply",
+      "spec_en": "docs/architecture/mindie-sim-closure-spec.en.md#inv-roofline-upper-supply",
+      "owner_module": "mindie_agent.sim.hub.roofline",
+      "owner_symbol": "kernel_roofline",
+      "oracle_symbol": "oracle_roofline_upper_supply",
+      "test_node_id": "tests/sim/spec_oracle/test_closure_oracles.py::test_inv_roofline_upper_supply",
+      "input_description": "1000 B FIXPIPE under 50 GB/s replay overlay, 5530 GB/s reference and A5 9582 SKU physical peaks, 10 ns execution",
+      "input_digest": "9611e1e3a074cac6a905fd50349d1a54c71532167ba0e2a6ba90efbf98b71019",
+      "expected_oracle_value": {
+        "spec_5530": {
+          "fixpipe_floor_ps": 181,
+          "legal_10ns_accepted": true
+        },
+        "sku_9582": {
+          "fixpipe_floor_ps": 148,
+          "legal_10ns_accepted": true
+        }
+      },
+      "baseline_prod_value": {
+        "spec_5530": {
+          "fixpipe_floor_ps": 20000,
+          "legal_10ns_accepted": false
+        },
+        "sku_9582": {
+          "fixpipe_floor_ps": 20000,
+          "legal_10ns_accepted": false
+        }
+      },
+      "baseline_status": "red_reproduced"
+    },
+    {
+      "inv_id": "INV-L2-IDENTITY",
+      "rc_id": "RC-4.l2",
+      "closes_in": "5D1",
+      "lean_file": "formal/MindIESimSpec/ClosureInvariants.lean",
+      "lean_theorems": [
+        "MindIESimSpec.ClosureInvariants.exact_l2_key_iff",
+        "MindIESimSpec.ClosureInvariants.different_key_rejects_hit",
+        "MindIESimSpec.ClosureInvariants.alignUp_subadditive",
+        "MindIESimSpec.ClosureInvariants.serial_half_bursts_double"
+      ],
+      "spec_zh": "docs/architecture/mindie-sim-closure-spec.md#inv-l2-identity",
+      "spec_en": "docs/architecture/mindie-sim-closure-spec.en.md#inv-l2-identity",
+      "owner_module": "mindie_agent.sim.hub.evaluator",
+      "owner_symbol": "_bind_l2_reads",
+      "oracle_symbol": "oracle_l2_access_sequence",
+      "test_node_id": "tests/sim/spec_oracle/test_closure_oracles.py::test_inv_l2_identity",
+      "input_description": "Two resident 1024 B inputs, unrelated 1024 B scratch, 64 B warm plus 64 B cold serial burst",
+      "input_digest": "d654c45f40354c09262a5b6c70d8f47c84627e726e38b8261306919c10411d5b",
+      "expected_oracle_value": {
+        "two_resident": [
+          2048,
+          0
+        ],
+        "unrelated_scratch": [
+          0,
+          1024
+        ],
+        "serial_halves": [
+          64,
+          64
+        ],
+        "serial_hit_by_stage": [
+          64,
+          0
+        ]
+      },
+      "baseline_prod_value": {
+        "two_resident": [
+          0,
+          2048
+        ],
+        "unrelated_scratch": [
+          1024,
+          0
+        ],
+        "serial_halves": [
+          64,
+          128
+        ],
+        "serial_hit_by_stage": [
+          32,
+          32
+        ]
+      },
+      "baseline_status": "red_reproduced"
+    },
+    {
+      "inv_id": "INV-FOLD-FIXEDPOINT",
+      "rc_id": "RC-5.fold",
+      "closes_in": "5B2",
+      "lean_file": "formal/MindIESimSpec/ClosureInvariants.lean",
+      "lean_theorems": [
+        "MindIESimSpec.ClosureInvariants.simulation_preserves_duration",
+        "MindIESimSpec.ClosureInvariants.runBlocks_suffix_composition",
+        "MindIESimSpec.ClosureInvariants.witnessed_affine_suffix",
+        "MindIESimSpec.ClosureInvariants.three_points_do_not_identify_future"
+      ],
+      "spec_zh": "docs/architecture/mindie-sim-closure-spec.md#inv-fold-fixedpoint",
+      "spec_en": "docs/architecture/mindie-sim-closure-spec.en.md#inv-fold-fixedpoint",
+      "owner_module": "mindie_agent.sim.hub.spine",
+      "owner_symbol": "CanonicalOriginSpine",
+      "oracle_symbol": "oracle_fold_fixedpoint",
+      "test_node_id": "tests/sim/spec_oracle/test_closure_oracles.py::test_inv_fold_fixedpoint",
+      "input_description": "Qwen3-32B BF16 TP1 PP2 14 layers, five middle blocks per stage, compare full 14-layer replay",
+      "input_digest": "97ec1e5c26810303932d4fb6055796d5bb7e32858db0ad9021de9eb102cd4bf2",
+      "expected_oracle_value": {
+        "fold_minus_full_ns": 0,
+        "admitted_from_short_samples_alone": false
+      },
+      "baseline_prod_value": {
+        "fold_minus_full_ns": 0,
+        "admitted_from_short_samples_alone": true
+      },
+      "baseline_status": "red_reproduced"
+    },
+    {
+      "inv_id": "INV-COMM-ALGEBRA",
+      "rc_id": "RC-6.comm",
+      "closes_in": "5D2",
+      "lean_file": "formal/MindIESimSpec/ClosureInvariants.lean",
+      "lean_theorems": [
+        "MindIESimSpec.ClosureInvariants.allreduce_reduction_work_positive",
+        "MindIESimSpec.ClosureInvariants.directed_payload_partition",
+        "MindIESimSpec.ClosureInvariants.nonaliased_diagonal_read_write"
+      ],
+      "spec_zh": "docs/architecture/mindie-sim-closure-spec.md#inv-comm-algebra",
+      "spec_en": "docs/architecture/mindie-sim-closure-spec.en.md#inv-comm-algebra",
+      "owner_module": "mindie_agent.sim.prediction.operators.collectives.leaf",
+      "owner_symbol": "CollectiveLeaf.build_program",
+      "oracle_symbol": "oracle_collective_work",
+      "test_node_id": "tests/sim/spec_oracle/test_closure_oracles.py::test_inv_comm_algebra",
+      "input_description": "BF16 64 B per rank, two-rank matrix AllReduce and disjoint-buffer one/two-rank AllToAll",
+      "input_digest": "89b084dabf44eb38b8d6f01c9355f1c6a8616afc20137d113f323cb61b275ee2",
+      "expected_oracle_value": {
+        "ar_reduction_ops": 32,
+        "alltoall_1": {
+          "wire_bytes": 0,
+          "read_bytes": 64,
+          "write_bytes": 64
+        },
+        "alltoall_2": {
+          "wire_bytes": 32,
+          "read_bytes": 64,
+          "write_bytes": 64
+        }
+      },
+      "baseline_prod_value": {
+        "ar_reduction_ops": 0.0,
+        "alltoall_1": {
+          "wire_bytes": 0,
+          "read_bytes": 0,
+          "write_bytes": 0
+        },
+        "alltoall_2": {
+          "wire_bytes": 32,
+          "read_bytes": 32,
+          "write_bytes": 32
+        }
+      },
+      "baseline_status": "red_reproduced"
+    },
+    {
+      "inv_id": "INV-PD-RESOURCE",
+      "rc_id": "RC-7.pd",
+      "closes_in": "5C2",
+      "lean_file": "formal/MindIESimSpec/ClosureInvariants.lean",
+      "lean_theorems": [
+        "MindIESimSpec.ClosureInvariants.finite_max_upper_bound",
+        "MindIESimSpec.ClosureInvariants.max_of_sums_le_sum_of_max",
+        "MindIESimSpec.ClosureInvariants.shared_die_contention_strict",
+        "MindIESimSpec.ClosureInvariants.single_die_peak_le_total",
+        "MindIESimSpec.ClosureInvariants.single_die_peak_strict"
+      ],
+      "spec_zh": "docs/architecture/mindie-sim-closure-spec.md#inv-pd-resource",
+      "spec_en": "docs/architecture/mindie-sim-closure-spec.en.md#inv-pd-resource",
+      "owner_module": "mindie_agent.sim.prediction.disaggregated.serving",
+      "owner_symbol": "_handoff_memory_work",
+      "oracle_symbol": "oracle_pd_resource",
+      "test_node_id": "tests/sim/spec_oracle/test_closure_oracles.py::test_inv_pd_resource",
+      "input_description": "Two 100 B transfers on shared or disjoint dies, simultaneous real decode origins and compulsory DRAM read cut",
+      "input_digest": "43c1d028a2290e3277923c0ec45de7b65a8377e5d42f8c2b2615615fb2daf92e",
+      "expected_oracle_value": {
+        "shared": {
+          "read_cut_shortfall_ns": 0,
+          "source_resource_count": 1,
+          "destination_resource_count": 1,
+          "flow_source_bytes": [
+            100,
+            100
+          ],
+          "flow_destination_bytes": [
+            100,
+            100
+          ]
+        },
+        "disjoint": {
+          "read_cut_shortfall_ns": 0,
+          "source_resource_count": 2,
+          "destination_resource_count": 2,
+          "flow_source_bytes": [
+            100,
+            100
+          ],
+          "flow_destination_bytes": [
+            100,
+            100
+          ]
+        }
+      },
+      "baseline_prod_value": {
+        "shared": {
+          "read_cut_shortfall_ns": 344922,
+          "source_resource_count": 1,
+          "destination_resource_count": 1,
+          "flow_source_bytes": [
+            100.0,
+            100.0
+          ],
+          "flow_destination_bytes": [
+            100.0,
+            100.0
+          ]
+        },
+        "disjoint": {
+          "read_cut_shortfall_ns": 0,
+          "source_resource_count": 1,
+          "destination_resource_count": 1,
+          "flow_source_bytes": [
+            50.0,
+            50.0
+          ],
+          "flow_destination_bytes": [
+            50.0,
+            50.0
+          ]
+        }
+      },
+      "baseline_status": "red_reproduced"
+    },
+    {
+      "inv_id": "INV-PD-DECODE-SUM",
+      "rc_id": "RC-7.decode",
+      "closes_in": "5C2",
+      "lean_file": "formal/MindIESimSpec/ClosureInvariants.lean",
+      "lean_theorems": [
+        "MindIESimSpec.ClosureInvariants.endpoint_sum_strict",
+        "MindIESimSpec.ClosureInvariants.equal_endpoints_different_sums"
+      ],
+      "spec_zh": "docs/architecture/mindie-sim-closure-spec.md#inv-pd-decode-sum",
+      "spec_en": "docs/architecture/mindie-sim-closure-spec.en.md#inv-pd-decode-sum",
+      "owner_module": "mindie_agent.sim.sweep.pd",
+      "owner_symbol": "_isolated_decode_evaluator",
+      "oracle_symbol": "oracle_pd_decode_sum",
+      "test_node_id": "tests/sim/spec_oracle/test_closure_oracles.py::test_inv_pd_decode_sum",
+      "input_description": "Qwen3-8B A5 one layer TP1, contexts 4095 through 4128, prefill commits token one of 35",
+      "input_digest": "5760b7e6b06706da8ecbb1dfc4159f7f27aa175b7459b491a5d6710d81308b80",
+      "expected_oracle_value": {
+        "decode_34_step_sum_ns": 18340279
+      },
+      "baseline_prod_value": {
+        "decode_34_step_sum_ns": 16297430
+      },
+      "baseline_status": "red_reproduced"
+    },
+    {
+      "inv_id": "INV-CAUSAL-DVFS-WATERFALL",
+      "rc_id": "RC-8.dvfs",
+      "closes_in": "5A",
+      "lean_file": "formal/MindIESimSpec/ClosureInvariants.lean",
+      "lean_theorems": [
+        "MindIESimSpec.ClosureInvariants.ordered_program_composition",
+        "MindIESimSpec.ClosureInvariants.crossing_frequency_breakpoint",
+        "MindIESimSpec.ClosureInvariants.fixed_sensitive_order_changes_finish",
+        "MindIESimSpec.ClosureInvariants.uniform_ratio_overstates_fixed_then_sensitive",
+        "MindIESimSpec.ClosureInvariants.independent_frontier_stable",
+        "MindIESimSpec.ClosureInvariants.independent_dag_timestamps",
+        "MindIESimSpec.ClosureInvariants.waterfall_unmatched_precedes_service_class"
+      ],
+      "spec_zh": "docs/architecture/mindie-sim-closure-spec.md#inv-causal-dvfs-waterfall",
+      "spec_en": "docs/architecture/mindie-sim-closure-spec.en.md#inv-causal-dvfs-waterfall",
+      "owner_module": "mindie_agent.profiler.reconcile.dvfs",
+      "owner_symbol": "integrate_clock_work_ratio",
+      "oracle_symbol": "oracle_causal_dvfs_and_waterfall",
+      "test_node_id": "tests/sim/spec_oracle/test_closure_oracles.py::test_inv_causal_dvfs_waterfall",
+      "input_description": "10 ns fixed then 10 ns sensitive, frequency halves then recovers. Independent B at [12,14), unmatched HCCL",
+      "input_digest": "5b4a42ae2218a452ab33361bb00b372a076fc202f575177169cb843cbd4ed18c",
+      "expected_oracle_value": {
+        "dvfs_ns": 20.0,
+        "independent_interval_ns": [
+          12.0,
+          14.0
+        ],
+        "extra_hccl_bucket": "extra"
+      },
+      "baseline_prod_value": {
+        "dvfs_ns": 25.0,
+        "independent_interval_ns": [
+          22,
+          24
+        ],
+        "extra_hccl_bucket": "communication"
+      },
+      "baseline_status": "red_reproduced"
+    },
+    {
+      "inv_id": "INV-SUPERKERNEL-FEASIBILITY",
+      "rc_id": "RC-9.superkernel",
+      "closes_in": "5C2",
+      "lean_file": "formal/MindIESimSpec/ClosureInvariants.lean",
+      "lean_theorems": [
+        "MindIESimSpec.ClosureInvariants.feasible_min_monotone",
+        "MindIESimSpec.ClosureInvariants.feasible_min_strict_iff",
+        "MindIESimSpec.ClosureInvariants.fold_min_lower_iff",
+        "MindIESimSpec.ClosureInvariants.fold_min_inclusion",
+        "MindIESimSpec.ClosureInvariants.fold_min_extension_strict"
+      ],
+      "spec_zh": "docs/architecture/mindie-sim-closure-spec.md#inv-superkernel-feasibility",
+      "spec_en": "docs/architecture/mindie-sim-closure-spec.en.md#inv-superkernel-feasibility",
+      "owner_module": "mindie_agent.profiler.reconcile.engine",
+      "owner_symbol": "_guard_superkernel",
+      "oracle_symbol": "oracle_superkernel_min",
+      "test_node_id": "tests/sim/spec_oracle/test_closure_oracles.py::test_inv_superkernel_feasibility",
+      "input_description": "Observed MixSuperKernel_op with SuperKernel type and MIX core; legal fused candidate 60 ns, unfused 100 ns",
+      "input_digest": "3a6dfbfdbfa466822bfa40f2b8a3d8ab8912cba801cbb298a82cff219270b758",
+      "expected_oracle_value": {
+        "superkernel_outcome": "admitted"
+      },
+      "baseline_prod_value": {
+        "superkernel_outcome": "ReconciliationCapabilityGap:reconciliation_superkernel_unmodeled"
+      },
+      "baseline_status": "red_reproduced"
+    },
+    {
+      "inv_id": "INV-SEMANTIC-FACTORIZATION",
+      "rc_id": "R6.semantics",
+      "closes_in": "5R2a",
+      "lean_file": "formal/MindIESimSpec/ClosureInvariants.lean",
+      "lean_theorems": [
+        "MindIESimSpec.ClosureInvariants.op_algebraic_semantics_factorizes_obs",
+        "MindIESimSpec.ClosureInvariants.semantic_field_flip_changes_projection"
+      ],
+      "spec_zh": "docs/architecture/mindie-sim-closure-spec.md#inv-semantic-factorization",
+      "spec_en": "docs/architecture/mindie-sim-closure-spec.en.md#inv-semantic-factorization",
+      "owner_module": "mindie_agent.sim.schema.operators",
+      "owner_symbol": "OpSpec",
+      "oracle_symbol": "oracle_semantic_factorization",
+      "test_node_id": "tests/sim/spec_oracle/test_closure_oracles.py::test_inv_semantic_factorization",
+      "input_description": "OpSpec linear transpose_b true/false, RMSNorm gamma_offset 0/1, and an independent capture provenance edit",
+      "input_digest": "b138d0bc5bcf63e11791f286b6f15fdc84fd1a5b0b350cc8e4edf6377f58dc29",
+      "expected_oracle_value": {
+        "same_semantics_same_digest": true,
+        "transpose_flip_changes_digest": true,
+        "gamma_offset_flip_changes_digest": true,
+        "metadata_bypass_count": 0
+      },
+      "baseline_prod_value": {
+        "same_semantics_same_digest": false,
+        "transpose_flip_changes_digest": true,
+        "gamma_offset_flip_changes_digest": true,
+        "metadata_bypass_count": 2
+      },
+      "baseline_status": "red_reproduced"
+    },
+    {
+      "inv_id": "INV-POSITIVE-LAG-CREDIT-CUT",
+      "rc_id": "positive-lag.credit-cut",
+      "closes_in": "5R0",
+      "lean_file": "formal/MindIESimSpec/ClosureInvariants.lean",
+      "lean_theorems": [
+        "MindIESimSpec.ClosureInvariants.positive_lag_credit_and_window_cut_sound",
+        "MindIESimSpec.ClosureInvariants.naive_credit_lag_overwrites_seed"
+      ],
+      "spec_zh": "docs/architecture/mindie-sim-closure-spec.md#inv-positive-lag-credit-cut",
+      "spec_en": "docs/architecture/mindie-sim-closure-spec.en.md#inv-positive-lag-credit-cut",
+      "owner_module": "mindie_agent.sim.ir.window_lag",
+      "owner_symbol": "validate_positive_lag_window",
+      "oracle_symbol": "oracle_positive_lag_credit_cut",
+      "test_node_id": "tests/sim/spec_oracle/test_closure_oracles.py::test_inv_positive_lag_credit_cut",
+      "input_description": "One-slot lag-1 overwrite and a one-step three-slot cut with reader lags 1 and 3, including a second-window splice",
+      "input_digest": "c6ca888cbb80c1dd0754f1620d43c86d5f2c33f43679679957b7ab6c8e392717",
+      "expected_oracle_value": {
+        "max_lag": 3,
+        "capacity_ok": true,
+        "credit_lags": [
+          2,
+          0
+        ],
+        "entry_seed_counts": [
+          1,
+          3
+        ],
+        "live_carry_offsets": [
+          -3,
+          -2,
+          -1
+        ],
+        "next_slot_phase": 1,
+        "two_window_splice_exact": true,
+        "naive_lag_b_rejected": true,
+        "clamped_carry_rejected": true
+      },
+      "baseline_prod_value": {
+        "max_lag": null,
+        "capacity_ok": null,
+        "credit_lags": [],
+        "entry_seed_counts": [
+          0,
+          0
+        ],
+        "live_carry_offsets": [],
+        "next_slot_phase": null,
+        "two_window_splice_exact": null,
+        "naive_lag_b_rejected": false,
+        "clamped_carry_rejected": null
+      },
+      "baseline_status": "red_reproduced",
+      "baseline_git_sha": "05b138f48c5ffdb6109fe5fac57dbe6efae8a194",
+      "baseline_notes": "The legacy ring emitted initial-credit -> writer -> publish -> reader, and the finite run emitted no entry seeds or carry manifest. Null fields denote outputs absent from that interface."
+    },
+    {
+      "inv_id": "INV-LEDGER-PORT-BIJECTION",
+      "rc_id": "CE-2b",
+      "closes_in": "5R1",
+      "lean_file": "formal/MindIESimSpec/ClosureInvariants.lean",
+      "lean_theorems": [
+        "MindIESimSpec.ClosureInvariants.admitted_graph_port_obligations_bijective"
+      ],
+      "spec_zh": "docs/architecture/mindie-sim-closure-spec.md#inv-ledger-port-bijection",
+      "spec_en": "docs/architecture/mindie-sim-closure-spec.en.md#inv-ledger-port-bijection",
+      "owner_module": "mindie_agent.sim.ir.conservation",
+      "owner_symbol": "admit_logical_graph",
+      "oracle_symbol": "oracle_ledger_port_bijection",
+      "test_node_id": "tests/sim/spec_oracle/test_closure_oracles.py::test_inv_ledger_port_bijection",
+      "input_description": "Qwen3 TP2 decode cache store with a phantom output port, swapped BF16 K/V cache sources, and an unreferenced occurrence",
+      "input_digest": "6056f3cb1fc520cb0a0320ed2305554f3b334cf882f9eceba8751d1d27227789",
+      "expected_oracle_value": {
+        "valid_plan_admitted": true,
+        "phantom_port_rejected": true,
+        "kv_port_swap_rejected": true,
+        "dead_node_rejected": true
+      },
+      "baseline_prod_value": {
+        "valid_plan_admitted": true,
+        "phantom_port_rejected": true,
+        "kv_port_swap_rejected": false,
+        "dead_node_rejected": false
+      },
+      "baseline_status": "red_reproduced"
+    },
+    {
+      "inv_id": "INV-AFFINE-BIT-LEGALIZATION",
+      "rc_id": "affine-bit.view",
+      "closes_in": "5R2b",
+      "lean_file": "formal/MindIESimSpec/ClosureInvariants.lean",
+      "lean_theorems": [
+        "MindIESimSpec.ClosureInvariants.affine_bit_view_legalization_sound",
+        "MindIESimSpec.ClosureInvariants.strided_bit_view_requires_materialization"
+      ],
+      "spec_zh": "docs/architecture/mindie-sim-closure-spec.md#inv-affine-bit-legalization",
+      "spec_en": "docs/architecture/mindie-sim-closure-spec.en.md#inv-affine-bit-legalization",
+      "owner_module": "mindie_agent.sim.prediction.execution.submission",
+      "owner_symbol": "is_zero_kernel_view",
+      "oracle_symbol": "oracle_affine_bit_legalization",
+      "test_node_id": "tests/sim/spec_oracle/test_closure_oracles.py::test_inv_affine_bit_legalization",
+      "input_description": "BF16 slice view of extent 2 at base 0 bits, stride 32 bits, authorization [0, 64) and 16-bit alignment",
+      "input_digest": "02f39f973c301584b159c5ee139b84bb9c34bda3acc2e86ae7ee6ae42b2cde23",
+      "expected_oracle_value": {
+        "is_dense": false,
+        "requires_slice": true,
+        "span_contained": true,
+        "aligned": true
+      },
+      "baseline_prod_value": {
+        "is_dense": true,
+        "requires_slice": false,
+        "span_contained": true,
+        "aligned": true
+      },
+      "baseline_status": "red_reproduced"
+    },
+    {
+      "inv_id": "INV-ANCHORED-ALIGNMENT-ENTAILMENT",
+      "rc_id": "anchored-alignment.entailment",
+      "closes_in": "5R2b",
+      "lean_file": "formal/MindIESimSpec/ClosureInvariants.lean",
+      "lean_theorems": [
+        "MindIESimSpec.ClosureInvariants.anchor_certified_iff_entailed_all_histories",
+        "MindIESimSpec.ClosureInvariants.empty_histories_certify_no_anchor",
+        "MindIESimSpec.ClosureInvariants.disagreeing_histories_uncertified"
+      ],
+      "spec_zh": "docs/architecture/mindie-sim-closure-spec.md#inv-anchored-alignment-entailment",
+      "spec_en": "docs/architecture/mindie-sim-closure-spec.en.md#inv-anchored-alignment-entailment",
+      "owner_module": "mindie_agent.profiler.reconcile.engine",
+      "owner_symbol": "reconcile_four_layer",
+      "oracle_symbol": "oracle_anchored_alignment_entailment",
+      "test_node_id": "tests/sim/spec_oracle/test_closure_oracles.py::test_inv_anchored_alignment_entailment",
+      "input_description": "One predicted RMSNorm with two ABI-compatible observed calls and no anchors",
+      "input_digest": "15a5f68e54ae2d165e6550e0dfa7e7b4086fcab5203c0968d53baad619e25418",
+      "expected_oracle_value": {
+        "inconsistent": false,
+        "anchor_certified": false
+      },
+      "baseline_prod_value": {
+        "inconsistent": false,
+        "anchor_certified": true
+      },
+      "baseline_status": "red_reproduced"
+    },
+    {
+      "inv_id": "INV-CASE-FREE-REPLAY",
+      "rc_id": "CE-1",
+      "closes_in": "5R1",
+      "lean_file": "formal/MindIESimSpec/ClosureInvariants.lean",
+      "lean_theorems": [
+        "MindIESimSpec.ClosureInvariants.evaluate_physical_plan_ambient_case_free",
+        "MindIESimSpec.ClosureInvariants.ambient_receipt_difference_refutes_case_free_replay"
+      ],
+      "spec_zh": "docs/architecture/mindie-sim-closure-spec.md#inv-case-free-replay",
+      "spec_en": "docs/architecture/mindie-sim-closure-spec.en.md#inv-case-free-replay",
+      "owner_module": "mindie_agent.sim.hub.spine",
+      "owner_symbol": "CanonicalOriginSpine.evaluate",
+      "oracle_symbol": "oracle_case_free_replay",
+      "test_node_id": "tests/sim/spec_oracle/test_closure_oracles.py::test_inv_case_free_replay",
+      "input_description": "Fixed Qwen3 TP2 decode plan replayed under its original case and with ambient gpu_memory_utilization set to 0.5",
+      "input_digest": "411f58689a8c443513e63df23696cb3bc6eb8c418ee302bfb9ac029825bb9961",
+      "expected_oracle_value": {
+        "ambient_case_mutation_changes_receipt": false,
+        "ambient_case_mutation_changes_plan_sha": false
+      },
+      "baseline_prod_value": {
+        "ambient_case_mutation_changes_receipt": true,
+        "ambient_case_mutation_changes_plan_sha": false
+      },
+      "baseline_status": "red_reproduced"
+    },
+    {
+      "inv_id": "INV-CANONICAL-WIRE-BIJECTION",
+      "rc_id": "canonical-wire.bijection",
+      "closes_in": "5R0",
+      "lean_file": "formal/MindIESimSpec/ClosureInvariants.lean",
+      "lean_theorems": [
+        "MindIESimSpec.ClosureInvariants.canonical_wire_v2_injective",
+        "MindIESimSpec.ClosureInvariants.slot_empty_ne_nested_slot_wire"
+      ],
+      "spec_zh": "docs/architecture/mindie-sim-closure-spec.md#inv-canonical-wire-bijection",
+      "spec_en": "docs/architecture/mindie-sim-closure-spec.en.md#inv-canonical-wire-bijection",
+      "owner_module": "mindie_agent.sim.ir.bindings",
+      "owner_symbol": "canonical_json_value",
+      "oracle_symbol": "oracle_canonical_wire_bijection",
+      "test_node_id": "tests/sim/spec_oracle/test_closure_oracles.py::test_inv_canonical_wire_bijection",
+      "input_description": "Empty and nested slots, signed zeros, scalar and sequence tags, and a Qwen3 TP2 plan with its AICPU transfer changed from 64 to 128 bytes",
+      "input_digest": "28ded47df8f4e66bffde09e6a7d55894e8b1bedd07eef200e2d278506f2af918",
+      "expected_oracle_value": {
+        "wire_version": "sim.canonical_wire/2",
+        "empty_slot_ne_nested_slot": true,
+        "neg_zero_eq_pos_zero": true,
+        "int_ne_float": true,
+        "bool_ne_int": true,
+        "tuple_ne_list": true,
+        "aicpu_transfers_mutation_changes_plan_sha": true
+      },
+      "baseline_prod_value": {
+        "wire_version": null,
+        "empty_slot_ne_nested_slot": false,
+        "neg_zero_eq_pos_zero": false,
+        "int_ne_float": true,
+        "bool_ne_int": true,
+        "tuple_ne_list": false,
+        "aicpu_transfers_mutation_changes_plan_sha": false
+      },
+      "baseline_status": "red_reproduced",
+      "baseline_git_sha": "05b138f48c5ffdb6109fe5fac57dbe6efae8a194",
+      "baseline_notes": "The baseline encoder exposed no canonical wire version constant."
+    },
+    {
+      "inv_id": "INV-TOTAL-STRUCTURAL-EQ",
+      "rc_id": "CE-6",
+      "closes_in": "5R1",
+      "lean_file": "formal/MindIESimSpec/ClosureInvariants.lean",
+      "lean_theorems": [
+        "MindIESimSpec.ClosureInvariants.sim_value_structural_equality_extensional",
+        "MindIESimSpec.ClosureInvariants.distinct_observations_refute_structural_extensionality"
+      ],
+      "spec_zh": "docs/architecture/mindie-sim-closure-spec.md#inv-total-structural-eq",
+      "spec_en": "docs/architecture/mindie-sim-closure-spec.en.md#inv-total-structural-eq",
+      "owner_module": "mindie_agent.sim.prediction.runtime.memory_physics",
+      "owner_symbol": "SectorCoverage",
+      "oracle_symbol": "oracle_total_structural_eq",
+      "test_node_id": "tests/sim/spec_oracle/test_closure_oracles.py::test_inv_total_structural_eq",
+      "input_description": "Sim field(compare=False) call count and equal SectorCoverage values for overlapping intervals [0, 64) and [32, 96)",
+      "input_digest": "3c1ebabbc1a0baba9c55eec54bcbabcd1df03dedde717567fa576d44099e3f3e",
+      "expected_oracle_value": {
+        "sim_compare_false_count": 0,
+        "equal_sector_coverage_equal_bytes": true
+      },
+      "baseline_prod_value": {
+        "sim_compare_false_count": 65,
+        "equal_sector_coverage_equal_bytes": false
+      },
+      "baseline_status": "red_reproduced"
+    },
+    {
+      "inv_id": "INV-SOUND-GLOBAL-BOUND-AND-SURFACE",
+      "rc_id": "CE-3a+CE-7a",
+      "closes_in": "5R1",
+      "lean_file": "formal/MindIESimSpec/ClosureInvariants.lean",
+      "lean_theorems": [
+        "MindIESimSpec.ClosureInvariants.global_bound_and_surface_projection_sound",
+        "MindIESimSpec.ClosureInvariants.feasible_counterexample_refutes_global_bound"
+      ],
+      "spec_zh": "docs/architecture/mindie-sim-closure-spec.md#inv-sound-global-bound-and-surface",
+      "spec_en": "docs/architecture/mindie-sim-closure-spec.en.md#inv-sound-global-bound-and-surface",
+      "owner_module": "mindie_agent.sim.rewrite.dual_cert",
+      "owner_symbol": "solve_dual_lower_bound",
+      "oracle_symbol": "oracle_sound_global_bound_and_surface",
+      "test_node_id": "tests/sim/spec_oracle/test_closure_oracles.py::test_inv_sound_global_bound_and_surface",
+      "input_description": "A 10 ns local bound with a feasible 6 ns alternative, a tampered per-die throughput scalar, and a slower sealed winner",
+      "input_digest": "33fedae9042f2e7c09defa0fc93b5fac1f7d38a500a9931dedb41373a5e566be",
+      "expected_oracle_value": {
+        "global_bound_sound": true,
+        "local_or_optional_bound_rejected": true,
+        "tampered_surface_scalar_rejected": true,
+        "tampered_winner_rejected": true
+      },
+      "baseline_prod_value": {
+        "global_bound_sound": false,
+        "local_or_optional_bound_rejected": false,
+        "tampered_surface_scalar_rejected": false,
+        "tampered_winner_rejected": false
+      },
+      "baseline_status": "red_reproduced"
+    },
+    {
+      "inv_id": "INV-STRUCT-FEATURE-COMP",
+      "rc_id": "INV-27",
+      "closes_in": "5C2",
+      "spec_revision": 12,
+      "lean_file": "formal/MindIESimSpec/Wave5C2Invariants.lean",
+      "lean_theorems": [
+        "MindIESimSpec.Wave5C2.delivery_bijection",
+        "MindIESimSpec.Wave5C2.recurrence",
+        "MindIESimSpec.Wave5C2.path_increases",
+        "MindIESimSpec.Wave5C2.unrolled_dag",
+        "MindIESimSpec.Wave5C2.unroll_complete",
+        "MindIESimSpec.Wave5C2.packed_serial",
+        "MindIESimSpec.Wave5C2.stale_byte_rejected",
+        "MindIESimSpec.Wave5C2.event_predecessor_iff",
+        "MindIESimSpec.Wave5C2.attainable_tick",
+        "MindIESimSpec.Wave5C2.rational_to_scaled",
+        "MindIESimSpec.Wave5C2.rational_chain",
+        "MindIESimSpec.Wave5C2.negative_gain_rejected",
+        "MindIESimSpec.Wave5C2.admitted_gain_conversion",
+        "MindIESimSpec.Wave5C2.negative_gain_counterexample",
+        "MindIESimSpec.Wave5C2.unscaled_fraction_control",
+        "MindIESimSpec.Wave5C2.zero_unit_rejected",
+        "MindIESimSpec.Wave5C2.journal_comp",
+        "MindIESimSpec.Wave5C2.diagnostic_order",
+        "MindIESimSpec.Wave5C2.combined_failure"
+      ],
+      "spec_zh": "docs/architecture/mindie-sim-closure-spec.md#inv-struct-feature-comp",
+      "spec_en": "docs/architecture/mindie-sim-closure-spec.en.md#inv-struct-feature-comp",
+      "owner_module": "mindie_agent.sim.hub.feature_resolver",
+      "owner_symbol": "FeatureMechanismResolver.resolve",
+      "oracle_symbol": "oracle_struct_feature_comp",
+      "test_node_id": "tests/sim/spec_oracle/test_closure_oracles.py::test_inv_struct_feature_comp",
+      "input_description": "Initial error 1/3, grid 3, gains 1/2 and 2/3 with second addend 1/3, two deliveries, lagged credit, two nibble writes and MX-03/MX-06 diagnostics",
+      "input_digest": "1ee97fc46eb3a63a0723767637e50a473cf3ade9f1145281b5f2e8dcb77b192b",
+      "expected_oracle_value": {
+        "bound": [
+          8,
+          18
+        ],
+        "packed": 33,
+        "diagnostics": [
+          [
+            0,
+            "MX-03"
+          ],
+          [
+            1,
+            "MX-06"
+          ]
+        ]
+      },
+      "baseline_prod_value": {
+        "bound": [
+          8,
+          18
+        ],
+        "packed": 33,
+        "diagnostics": [
+          [
+            0,
+            "MX-03"
+          ],
+          [
+            1,
+            "MX-06"
+          ]
+        ]
+      },
+      "baseline_status": "green"
+    },
+    {
+      "inv_id": "INV-REDUCED-HOMOMORPHISM",
+      "rc_id": "INV-28",
+      "closes_in": "5C2",
+      "spec_revision": 12,
+      "lean_file": "formal/MindIESimSpec/Wave5C2Invariants.lean",
+      "lean_theorems": [
+        "MindIESimSpec.Wave5C2.seam_endpoints",
+        "MindIESimSpec.Wave5C2.seam_embedding",
+        "MindIESimSpec.Wave5C2.duplicate_index_rejected",
+        "MindIESimSpec.Wave5C2.phantom_seam_rejected",
+        "MindIESimSpec.Wave5C2.emitted_pairs",
+        "MindIESimSpec.Wave5C2.compiled_seams",
+        "MindIESimSpec.Wave5C2.seam_refinement",
+        "MindIESimSpec.Wave5C2.physical_refinement",
+        "MindIESimSpec.Wave5C2.repeated_vertex_rejected",
+        "MindIESimSpec.Wave5C2.seam_source",
+        "MindIESimSpec.Wave5C2.model_words",
+        "MindIESimSpec.Wave5C2.qwen_pp2_edge_coverage",
+        "MindIESimSpec.Wave5C2.qwen_pp2_seam_counts",
+        "MindIESimSpec.Wave5C2.qwen_pp2_eight_rejected",
+        "MindIESimSpec.Wave5C2.shape_controls"
+      ],
+      "spec_zh": "docs/architecture/mindie-sim-closure-spec.md#inv-reduced-homomorphism",
+      "spec_en": "docs/architecture/mindie-sim-closure-spec.en.md#inv-reduced-homomorphism",
+      "owner_module": "mindie_agent.sim.catalog.obligation_deriver",
+      "owner_symbol": "verify_catalog_reduction",
+      "oracle_symbol": "oracle_reduced_homomorphism",
+      "test_node_id": "tests/sim/spec_oracle/test_closure_oracles.py::test_inv_reduced_homomorphism",
+      "input_description": "Five frozen DeepSeek V3.2, Qwen3.5 PP1/PP2, GLM 5.3 Flash and Qwen3 MoE reduced words with typed stage seams, port tiles and retained routing receipts",
+      "input_digest": "5ee3df26f8da24d302df68299b6d5745e6255ed8d623ab90e6008d09d2991041",
+      "expected_oracle_value": {
+        "deepseek-v3.2-pp1": {
+          "layers": 61,
+          "retained": 6,
+          "seam_types": 3,
+          "ports": 24,
+          "edges": 23
+        },
+        "qwen3.5-35b-a3b-pp1": {
+          "layers": 40,
+          "retained": 8,
+          "seam_types": 3,
+          "ports": 32,
+          "edges": 31
+        },
+        "qwen3.5-35b-a3b-pp2": {
+          "layers": 40,
+          "retained": 16,
+          "seam_types": 7,
+          "ports": 64,
+          "edges": 63
+        },
+        "glm-5.3-flash-pp1": {
+          "layers": 45,
+          "retained": 9,
+          "seam_types": 5,
+          "ports": 36,
+          "edges": 35
+        },
+        "qwen3-30b-a3b-pp1": {
+          "layers": 48,
+          "retained": 4,
+          "seam_types": 1,
+          "ports": 16,
+          "edges": 15
+        }
+      },
+      "baseline_prod_value": {
+        "deepseek-v3.2-pp1": {
+          "layers": 61,
+          "retained": 6,
+          "seam_types": 3,
+          "ports": 24,
+          "edges": 23
+        },
+        "qwen3.5-35b-a3b-pp1": {
+          "layers": 40,
+          "retained": 8,
+          "seam_types": 3,
+          "ports": 32,
+          "edges": 31
+        },
+        "qwen3.5-35b-a3b-pp2": {
+          "layers": 40,
+          "retained": 16,
+          "seam_types": 7,
+          "ports": 64,
+          "edges": 63
+        },
+        "glm-5.3-flash-pp1": {
+          "layers": 45,
+          "retained": 9,
+          "seam_types": 5,
+          "ports": 36,
+          "edges": 35
+        },
+        "qwen3-30b-a3b-pp1": {
+          "layers": 48,
+          "retained": 4,
+          "seam_types": 1,
+          "ports": 16,
+          "edges": 15
+        }
+      },
+      "baseline_status": "green"
+    },
+    {
+      "inv_id": "INV-FUSION-EQUIV",
+      "rc_id": "INV-29",
+      "closes_in": "5C2",
+      "spec_revision": 12,
+      "lean_file": "formal/MindIESimSpec/Wave5C2Invariants.lean",
+      "lean_theorems": [
+        "MindIESimSpec.Wave5C2.convex_dag",
+        "MindIESimSpec.Wave5C2.nonconvex_rejected",
+        "MindIESimSpec.Wave5C2.finiteReadSupport_imp_readDetermined",
+        "MindIESimSpec.Wave5C2.readsPortFor_iff_readsPort",
+        "MindIESimSpec.Wave5C2.fusion_internal_order",
+        "MindIESimSpec.Wave5C2.occursBefore_swap_back",
+        "MindIESimSpec.Wave5C2.occursBefore_map",
+        "MindIESimSpec.Wave5C2.occursBefore_mem_left",
+        "MindIESimSpec.Wave5C2.occursBefore_mem_right",
+        "MindIESimSpec.Wave5C2.indexOf_lt_of_occursBefore",
+        "MindIESimSpec.Wave5C2.invCount_perm_filter_eq",
+        "MindIESimSpec.Wave5C2.invCount_swap_lt",
+        "MindIESimSpec.Wave5C2.exists_adj_inv",
+        "MindIESimSpec.Wave5C2.pairwise_lt_perm_eq",
+        "MindIESimSpec.Wave5C2.invCount_zero_pairwise_lt",
+        "MindIESimSpec.Wave5C2.range_pairwise_lt",
+        "MindIESimSpec.Wave5C2.stateBeforeOrigin_append",
+        "MindIESimSpec.Wave5C2.stateAfterOrigin_append",
+        "MindIESimSpec.Wave5C2.take_succ_getElem",
+        "MindIESimSpec.Wave5C2.nodup_count_of_mem",
+        "MindIESimSpec.Wave5C2.adjacent_bernstein_swap",
+        "MindIESimSpec.Wave5C2.bernstein_sort_equiv",
+        "MindIESimSpec.Wave5C2.origBody_origins",
+        "MindIESimSpec.Wave5C2.prefix_orig_equiv",
+        "MindIESimSpec.Wave5C2.fusion_zero_budget_exact",
+        "MindIESimSpec.Wave5C2.fusion_trace_and_elimination",
+        "MindIESimSpec.Wave5C2.fusion_equiv",
+        "MindIESimSpec.Wave5C2.empty_fusion_rejected",
+        "MindIESimSpec.Wave5C2.wrong_kernel",
+        "MindIESimSpec.Wave5C2.fusion_positive",
+        "MindIESimSpec.Wave5C2.intermediate_glitch_rejected",
+        "MindIESimSpec.Wave5C2.swapped_effects_rejected",
+        "MindIESimSpec.Wave5C2.missing_witness_41_rejected",
+        "MindIESimSpec.Wave5C2.reversed_internal_dep_rejected",
+        "MindIESimSpec.Wave5C2.delayed_internal_write_rejected",
+        "MindIESimSpec.Wave5C2.corrupted_consumer_operand_rejected",
+        "MindIESimSpec.Wave5C2.clobbered_internal_operand_rejected",
+        "MindIESimSpec.Wave5C2.ordered_internal_dep_positive",
+        "MindIESimSpec.Wave5C2.discharged_independent_reorder_positive",
+        "MindIESimSpec.Wave5C2.discharged_sibling_clobber_rejected",
+        "MindIESimSpec.Wave5C2.discharged_sibling_keep5_clobber_rejected",
+        "MindIESimSpec.Wave5C2.honest_independent_interleave_positive",
+        "MindIESimSpec.Wave5C2.war_initial_guard_reorder_rejected",
+        "MindIESimSpec.Wave5C2.outgoing_edge_clobber_rejected",
+        "MindIESimSpec.Wave5C2.two_port_guard_reads_self",
+        "MindIESimSpec.Wave5C2.infinite_tail_not_read_determined",
+        "MindIESimSpec.Wave5C2.infinite_read_set_not_finitary",
+        "MindIESimSpec.Wave5C2.constant_fold_positive",
+        "MindIESimSpec.Wave5C2.unwitnessed_fold_rejected",
+        "MindIESimSpec.Wave5C2.wrong_operand_positive_budget_rejected",
+        "MindIESimSpec.Wave5C2.unwitnessed_alias_zero_budget_rejected",
+        "MindIESimSpec.Wave5C2.wrong_version_alias_rejected",
+        "MindIESimSpec.Wave5C2.witnessed_alias_positive",
+        "MindIESimSpec.Wave5C2.swapped_live_operands_rejected",
+        "MindIESimSpec.Wave5C2.missing_orig_edge_alias_and_fold_rejected",
+        "MindIESimSpec.Wave5C2.stale_producer_across_overwrite_rejected",
+        "MindIESimSpec.Wave5C2.reaching_producer_alias_positive",
+        "MindIESimSpec.Wave5C2.wrong_fold_literal_rejected"
+      ],
+      "spec_zh": "docs/architecture/mindie-sim-closure-spec.md#inv-fusion-equiv",
+      "spec_en": "docs/architecture/mindie-sim-closure-spec.en.md#inv-fusion-equiv",
+      "owner_module": "mindie_agent.sim.optimization.fusion_witness",
+      "owner_symbol": "verify_fusion_equivalence",
+      "oracle_symbol": "oracle_fusion_equiv",
+      "test_node_id": "tests/sim/spec_oracle/test_closure_oracles.py::test_inv_fusion_equiv",
+      "input_description": "Two checkpoints fold literal 7 into output port 2 with a live producer edge, eliminate 16-byte transaction 41, retain 8-byte write and add a 4-byte spill with DCCI",
+      "input_digest": "1fa5325f5a08cd9b4a7a5c083ff5ac24574b00320e61a72beb8764b7fb87a1a6",
+      "expected_oracle_value": {
+        "write_bytes": 8,
+        "spill_bytes": 4,
+        "fences": [],
+        "dcci": 1,
+        "exposed_launches": 1
+      },
+      "baseline_prod_value": {
+        "write_bytes": 8,
+        "spill_bytes": 4,
+        "fences": [],
+        "dcci": 1,
+        "exposed_launches": 1
+      },
+      "baseline_status": "green"
+    },
+    {
+      "inv_id": "INV-KHOP-OFFLOAD-CONSERVATION",
+      "rc_id": "INV-30",
+      "closes_in": "5C2",
+      "spec_revision": 12,
+      "lean_file": "formal/MindIESimSpec/Wave5C2Invariants.lean",
+      "lean_theorems": [
+        "MindIESimSpec.Wave5C2.tiled_volume",
+        "MindIESimSpec.Wave5C2.khop",
+        "MindIESimSpec.Wave5C2.forward_causal",
+        "MindIESimSpec.Wave5C2.absent_producer",
+        "MindIESimSpec.Wave5C2.wrong_hop_version",
+        "MindIESimSpec.Wave5C2.attempt_sent_eq_interval_width",
+        "MindIESimSpec.Wave5C2.attempt_uniqueness",
+        "MindIESimSpec.Wave5C2.attempt_accounting",
+        "MindIESimSpec.Wave5C2.sum_perm",
+        "MindIESimSpec.Wave5C2.hop_volume",
+        "MindIESimSpec.Wave5C2.linked_implies_successful_follows",
+        "MindIESimSpec.Wave5C2.list_sum",
+        "MindIESimSpec.Wave5C2.nat_sum_append",
+        "MindIESimSpec.Wave5C2.hop_endpoints",
+        "MindIESimSpec.Wave5C2.hop_service",
+        "MindIESimSpec.Wave5C2.rechunk",
+        "MindIESimSpec.Wave5C2.routed_publication_destination",
+        "MindIESimSpec.Wave5C2.reassembled_publication_bijection",
+        "MindIESimSpec.Wave5C2.publication_bijection",
+        "MindIESimSpec.Wave5C2.first_hop_ok",
+        "MindIESimSpec.Wave5C2.final_hop_ok",
+        "MindIESimSpec.Wave5C2.one_rechunked_publication",
+        "MindIESimSpec.Wave5C2.mismatched_route_destination_rejected",
+        "MindIESimSpec.Wave5C2.premature_failed_retry_rejected",
+        "MindIESimSpec.Wave5C2.causal_failed_retry_linked",
+        "MindIESimSpec.Wave5C2.inflated_failed_bytes_rejected",
+        "MindIESimSpec.Wave5C2.foreign_upstream_key_rejected",
+        "MindIESimSpec.Wave5C2.incomplete_producer_coverage_rejected",
+        "MindIESimSpec.Wave5C2.duplicate_retry_rejected",
+        "MindIESimSpec.Wave5C2.distinct_retry_control",
+        "MindIESimSpec.Wave5C2.incomplete_reassembly_rejected",
+        "MindIESimSpec.Wave5C2.premature_forward_rejected",
+        "MindIESimSpec.Wave5C2.foreign_delivery_rejected",
+        "MindIESimSpec.Wave5C2.missing_ddr_endpoints_rejected",
+        "MindIESimSpec.Wave5C2.lease_collision",
+        "MindIESimSpec.Wave5C2.reload",
+        "MindIESimSpec.Wave5C2.lease_peak",
+        "MindIESimSpec.Wave5C2.lease_full_lifetime",
+        "MindIESimSpec.Wave5C2.leased_use",
+        "MindIESimSpec.Wave5C2.joined_mem",
+        "MindIESimSpec.Wave5C2.sup_le",
+        "MindIESimSpec.Wave5C2.member_le",
+        "MindIESimSpec.Wave5C2.potential_finite",
+        "MindIESimSpec.Wave5C2.periodic_iff",
+        "MindIESimSpec.Wave5C2.positive_cycle",
+        "MindIESimSpec.Wave5C2.affine_period",
+        "MindIESimSpec.Wave5C2.positive_self_loop",
+        "MindIESimSpec.Wave5C2.cut_roundtrip",
+        "MindIESimSpec.Wave5C2.splice",
+        "MindIESimSpec.Wave5C2.lossy_cut",
+        "MindIESimSpec.Wave5C2.seeded_restart",
+        "MindIESimSpec.Wave5C2.lossy_suffix"
+      ],
+      "spec_zh": "docs/architecture/mindie-sim-closure-spec.md#inv-khop-offload-conservation",
+      "spec_en": "docs/architecture/mindie-sim-closure-spec.en.md#inv-khop-offload-conservation",
+      "owner_module": "mindie_agent.sim.prediction.offload.policy",
+      "owner_symbol": "_validate_offload_route",
+      "oracle_symbol": "oracle_khop_offload_conservation",
+      "test_node_id": "tests/sim/spec_oracle/test_closure_oracles.py::test_inv_khop_offload_conservation",
+      "input_description": "Four bytes from SSD through DDR and CXL to HBM, two upstream chunks, one failed two-byte retry before a complete middle hop, two terminal chunks and a single publication",
+      "input_digest": "6ae3cf16812f7206b28245006f3ef6667191751962b9bac1776c165e7bfb90ce",
+      "expected_oracle_value": {
+        "1": {
+          "hop_bytes": [
+            4
+          ],
+          "publication": [
+            "up-left",
+            "up-right"
+          ]
+        },
+        "2": {
+          "hop_bytes": [
+            4,
+            6
+          ],
+          "publication": [
+            "middle"
+          ]
+        },
+        "3": {
+          "hop_bytes": [
+            4,
+            6,
+            4
+          ],
+          "publication": [
+            "left",
+            "right"
+          ]
+        }
+      },
+      "baseline_prod_value": {
+        "1": {
+          "hop_bytes": [
+            4
+          ],
+          "publication": [
+            "up-left",
+            "up-right"
+          ]
+        },
+        "2": {
+          "hop_bytes": [
+            4,
+            6
+          ],
+          "publication": [
+            "middle"
+          ]
+        },
+        "3": {
+          "hop_bytes": [
+            4,
+            6,
+            4
+          ],
+          "publication": [
+            "left",
+            "right"
+          ]
+        }
+      },
+      "baseline_status": "green"
+    },
+    {
+      "inv_id": "INV-DISAGG-RESOURCE-CONSERVATION",
+      "rc_id": "INV-31",
+      "closes_in": "5C2",
+      "spec_revision": 12,
+      "lean_file": "formal/MindIESimSpec/Wave5C2Invariants.lean",
+      "lean_theorems": [
+        "MindIESimSpec.Wave5C2.kernel_live",
+        "MindIESimSpec.Wave5C2.sum_swap",
+        "MindIESimSpec.Wave5C2.missing_port_rejected",
+        "MindIESimSpec.Wave5C2.common_peak",
+        "MindIESimSpec.Wave5C2.exclusive_replay",
+        "MindIESimSpec.Wave5C2.independent_attainment",
+        "MindIESimSpec.Wave5C2.serial_handoff",
+        "MindIESimSpec.Wave5C2.shared_rc",
+        "MindIESimSpec.Wave5C2.disagg_resource_conservation",
+        "MindIESimSpec.Wave5C2.duplicate_resource_rejected",
+        "MindIESimSpec.Wave5C2.registry_both",
+        "MindIESimSpec.Wave5C2.exclusive_control"
+      ],
+      "spec_zh": "docs/architecture/mindie-sim-closure-spec.md#inv-disagg-resource-conservation",
+      "spec_en": "docs/architecture/mindie-sim-closure-spec.en.md#inv-disagg-resource-conservation",
+      "owner_module": "mindie_agent.sim.prediction.disaggregated.serving",
+      "owner_symbol": "_handoff_memory_work",
+      "oracle_symbol": "oracle_disagg_resource_conservation",
+      "test_node_id": "tests/sim/spec_oracle/test_closure_oracles.py::test_inv_disagg_resource_conservation",
+      "input_description": "Two simultaneous 100-byte TP2 handoff flows on disjoint prefill/decode dies with unit-rate HBM ports, and missing and duplicate physical port mutations",
+      "input_digest": "21e4cfd471d3ab36675fa221b61523f873395de47da69a6898334e5c0ce77b50",
+      "expected_oracle_value": {
+        "port_bytes": {
+          "prefill:die0:hbm": 100,
+          "decode:die0:hbm": 100,
+          "prefill:die1:hbm": 100,
+          "decode:die1:hbm": 100
+        },
+        "concurrent_span": 100
+      },
+      "baseline_prod_value": {
+        "port_bytes": {
+          "prefill:die0:hbm": 100,
+          "decode:die0:hbm": 100,
+          "prefill:die1:hbm": 100,
+          "decode:die1:hbm": 100
+        },
+        "concurrent_span": 100
+      },
+      "baseline_status": "green"
+    },
+    {
+      "inv_id": "INV-PD-DECODE-SUM-STATEFUL",
+      "rc_id": "INV-32",
+      "closes_in": "5C2",
+      "spec_revision": 12,
+      "lean_file": "formal/MindIESimSpec/Wave5C2Invariants.lean",
+      "lean_theorems": [
+        "MindIESimSpec.Wave5C2.decode_stateful",
+        "MindIESimSpec.Wave5C2.horizons",
+        "MindIESimSpec.Wave5C2.twice_tri",
+        "MindIESimSpec.Wave5C2.affine_succ",
+        "MindIESimSpec.Wave5C2.affine_prefix_iff",
+        "MindIESimSpec.Wave5C2.affine_reducer",
+        "MindIESimSpec.Wave5C2.resident_suffix"
+      ],
+      "spec_zh": "docs/architecture/mindie-sim-closure-spec.md#inv-pd-decode-sum-stateful",
+      "spec_en": "docs/architecture/mindie-sim-closure-spec.en.md#inv-pd-decode-sum-stateful",
+      "owner_module": "mindie_agent.sim.sweep.pd",
+      "owner_symbol": "_isolated_decode_evaluator",
+      "oracle_symbol": "oracle_pd_decode_sum_stateful",
+      "test_node_id": "tests/sim/spec_oracle/test_closure_oracles.py::test_inv_pd_decode_sum_stateful",
+      "input_description": "Prompt 512 at output horizons 0, 1, 128, 512; unit-context HBM and two cube work units per step, first latency 10, resident/cold suffix latencies 1/4, regime boundary at 576",
+      "input_digest": "426e4915e0389b39162194a166fb90d1f057350a08efff6d5808f0d2db0b5ccc",
+      "expected_oracle_value": {
+        "0-resident": [
+          512,
+          0,
+          true,
+          0,
+          0,
+          0
+        ],
+        "1-resident": [
+          512,
+          0,
+          true,
+          0,
+          0,
+          0
+        ],
+        "128-resident": [
+          639,
+          127,
+          true,
+          73025,
+          254,
+          136
+        ],
+        "512-resident": [
+          1023,
+          511,
+          true,
+          391937,
+          1022,
+          520
+        ],
+        "128-cold": [
+          639,
+          127,
+          false,
+          73025,
+          254,
+          514
+        ]
+      },
+      "baseline_prod_value": {
+        "0-resident": [
+          512,
+          0,
+          true,
+          0,
+          0,
+          0
+        ],
+        "1-resident": [
+          512,
+          0,
+          true,
+          0,
+          0,
+          0
+        ],
+        "128-resident": [
+          639,
+          127,
+          true,
+          73025,
+          254,
+          136
+        ],
+        "512-resident": [
+          1023,
+          511,
+          true,
+          391937,
+          1022,
+          520
+        ],
+        "128-cold": [
+          639,
+          127,
+          false,
+          73025,
+          254,
+          514
+        ]
+      },
+      "baseline_status": "green"
+    },
+    {
+      "inv_id": "INV-DVFS-CAUSAL-WATERFALL",
+      "rc_id": "INV-33",
+      "closes_in": "5C2",
+      "spec_revision": 12,
+      "lean_file": "formal/MindIESimSpec/Wave5C2Invariants.lean",
+      "lean_theorems": [
+        "MindIESimSpec.Wave5C2.service_domination",
+        "MindIESimSpec.Wave5C2.finish_frequency_monotone",
+        "MindIESimSpec.Wave5C2.release_controls",
+        "MindIESimSpec.Wave5C2.owner_valid",
+        "MindIESimSpec.Wave5C2.tick_partition",
+        "MindIESimSpec.Wave5C2.decodeIntervals_preserves",
+        "MindIESimSpec.Wave5C2.endpoints_preserved",
+        "MindIESimSpec.Wave5C2.reversed_rejected",
+        "MindIESimSpec.Wave5C2.negative_raw_end_rejected",
+        "MindIESimSpec.Wave5C2.unknown_owner_rejected",
+        "MindIESimSpec.Wave5C2.negative_owner_rejected",
+        "MindIESimSpec.Wave5C2.valid_aicpu_owner_control",
+        "MindIESimSpec.Wave5C2.idle_rejected",
+        "MindIESimSpec.Wave5C2.signed_span",
+        "MindIESimSpec.Wave5C2.waterfall",
+        "MindIESimSpec.Wave5C2.sub_tick"
+      ],
+      "spec_zh": "docs/architecture/mindie-sim-closure-spec.md#inv-dvfs-causal-waterfall",
+      "spec_en": "docs/architecture/mindie-sim-closure-spec.en.md#inv-dvfs-causal-waterfall",
+      "owner_module": "mindie_agent.profiler.reconcile.dvfs",
+      "owner_symbol": "_retime_kernels",
+      "oracle_symbol": "oracle_dvfs_causal_waterfall",
+      "test_node_id": "tests/sim/spec_oracle/test_closure_oracles.py::test_inv_dvfs_causal_waterfall",
+      "input_description": "Quarter calibrated clock, 400 ns producer and 200 ns consumer released at 1000 ns, 500 ns compute versus 1000 ns HBM, one-tick probe and signed owner intervals on [0,9)",
+      "input_digest": "da8addf4962860e60a266e69ca6405164f72e8733f6b31f20814c55d215bfd9a",
+      "expected_oracle_value": {
+        "intervals": {
+          "release": [
+            0,
+            1600
+          ],
+          "consumer": [
+            1600,
+            2400
+          ],
+          "crossover": [
+            0,
+            2000
+          ],
+          "tick": [
+            0,
+            4
+          ]
+        },
+        "waterfall": {
+          "comm": 3,
+          "aicpu": 1,
+          "cube": 0,
+          "vector": 0,
+          "hbm": 2,
+          "host_bubble": 1,
+          "idle_or_wait": 2
+        }
+      },
+      "baseline_prod_value": {
+        "intervals": {
+          "release": [
+            0,
+            1600
+          ],
+          "consumer": [
+            1600,
+            2400
+          ],
+          "crossover": [
+            0,
+            2000
+          ],
+          "tick": [
+            0,
+            4
+          ]
+        },
+        "waterfall": {
+          "comm": 3,
+          "aicpu": 1,
+          "cube": 0,
+          "vector": 0,
+          "hbm": 2,
+          "host_bubble": 1,
+          "idle_or_wait": 2
+        }
+      },
+      "baseline_status": "green"
+    },
+    {
+      "inv_id": "INV-FORCE-EPLB-AND-SPEC-COMMIT",
+      "rc_id": "INV-34",
+      "closes_in": "5C2",
+      "spec_revision": 12,
+      "lean_file": "formal/MindIESimSpec/Wave5C2Invariants.lean",
+      "lean_theorems": [
+        "MindIESimSpec.Wave5C2.force_bijection",
+        "MindIESimSpec.Wave5C2.occurrence_index",
+        "MindIESimSpec.Wave5C2.rotated_class",
+        "MindIESimSpec.Wave5C2.unrotate",
+        "MindIESimSpec.Wave5C2.occurrence_offset_iff",
+        "MindIESimSpec.Wave5C2.peak_class_load",
+        "MindIESimSpec.Wave5C2.route_membership",
+        "MindIESimSpec.Wave5C2.source_peak",
+        "MindIESimSpec.Wave5C2.zero_width_live_rejected",
+        "MindIESimSpec.Wave5C2.collision",
+        "MindIESimSpec.Wave5C2.padded_load",
+        "MindIESimSpec.Wave5C2.full_load",
+        "MindIESimSpec.Wave5C2.small_pgf",
+        "MindIESimSpec.Wave5C2.rotate_back",
+        "MindIESimSpec.Wave5C2.destination_row",
+        "MindIESimSpec.Wave5C2.gather_perm",
+        "MindIESimSpec.Wave5C2.resolve_member",
+        "MindIESimSpec.Wave5C2.selected_owners",
+        "MindIESimSpec.Wave5C2.parent_links",
+        "MindIESimSpec.Wave5C2.pair_left",
+        "MindIESimSpec.Wave5C2.scope_partition",
+        "MindIESimSpec.Wave5C2.tree_commit",
+        "MindIESimSpec.Wave5C2.two_roots",
+        "MindIESimSpec.Wave5C2.branch_controls",
+        "MindIESimSpec.Wave5C2.actual_gather",
+        "MindIESimSpec.Wave5C2.foreign_rest_rejected",
+        "MindIESimSpec.Wave5C2.other_tree_rest_rejected",
+        "MindIESimSpec.Wave5C2.forest_control",
+        "MindIESimSpec.Wave5C2.empty_active_commit_rejected",
+        "MindIESimSpec.Wave5C2.active_commit_preserves_anchor",
+        "MindIESimSpec.Wave5C2.explicit_retire_tree_control"
+      ],
+      "spec_zh": "docs/architecture/mindie-sim-closure-spec.md#inv-force-eplb-and-spec-commit",
+      "spec_en": "docs/architecture/mindie-sim-closure-spec.en.md#inv-force-eplb-and-spec-commit",
+      "owner_module": "mindie_agent.sim.prediction.sharding.routing",
+      "owner_symbol": "select_realization",
+      "oracle_symbol": "oracle_force_eplb_and_spec_commit",
+      "test_node_id": "tests/sim/spec_oracle/test_closure_oracles.py::test_inv_force_eplb_and_spec_commit",
+      "input_description": "Four experts, two ranks, top-k one with allocated/valid rows (1,1)/(1,1), (1,2)/(1,1), (1,2)/(1,2), and active or retired tree with four foreign slots",
+      "input_digest": "5ff3f741d2a5120abd710ed2eb5bc4635c95204b6ebda048a0c701253c70d5c1",
+      "expected_oracle_value": {
+        "(1, 1)-(1, 1)-activeCommit": {
+          "assignments": [
+            [
+              0,
+              [
+                0
+              ]
+            ],
+            [
+              1,
+              [
+                1
+              ]
+            ]
+          ],
+          "expert_rows": [
+            1,
+            1,
+            0,
+            0
+          ],
+          "peer_rows": [
+            [
+              1,
+              0
+            ],
+            [
+              1,
+              0
+            ]
+          ],
+          "gather": [
+            1,
+            2
+          ],
+          "retired": [
+            10
+          ],
+          "live": [
+            53,
+            55,
+            11,
+            56,
+            12,
+            54
+          ]
+        },
+        "(1, 1)-(1, 1)-retireTree": {
+          "assignments": [
+            [
+              0,
+              [
+                0
+              ]
+            ],
+            [
+              1,
+              [
+                1
+              ]
+            ]
+          ],
+          "expert_rows": [
+            1,
+            1,
+            0,
+            0
+          ],
+          "peer_rows": [
+            [
+              1,
+              0
+            ],
+            [
+              1,
+              0
+            ]
+          ],
+          "gather": [],
+          "retired": [
+            10,
+            11,
+            12
+          ],
+          "live": [
+            53,
+            55,
+            56,
+            54
+          ]
+        },
+        "(1, 2)-(1, 1)-activeCommit": {
+          "assignments": [
+            [
+              0,
+              [
+                0
+              ]
+            ],
+            [
+              1,
+              [
+                3
+              ]
+            ]
+          ],
+          "expert_rows": [
+            1,
+            0,
+            0,
+            1
+          ],
+          "peer_rows": [
+            [
+              1,
+              0
+            ],
+            [
+              0,
+              1
+            ]
+          ],
+          "gather": [
+            1,
+            2
+          ],
+          "retired": [
+            10
+          ],
+          "live": [
+            53,
+            55,
+            11,
+            56,
+            12,
+            54
+          ]
+        },
+        "(1, 2)-(1, 1)-retireTree": {
+          "assignments": [
+            [
+              0,
+              [
+                0
+              ]
+            ],
+            [
+              1,
+              [
+                3
+              ]
+            ]
+          ],
+          "expert_rows": [
+            1,
+            0,
+            0,
+            1
+          ],
+          "peer_rows": [
+            [
+              1,
+              0
+            ],
+            [
+              0,
+              1
+            ]
+          ],
+          "gather": [],
+          "retired": [
+            10,
+            11,
+            12
+          ],
+          "live": [
+            53,
+            55,
+            56,
+            54
+          ]
+        },
+        "(1, 2)-(1, 2)-activeCommit": {
+          "assignments": [
+            [
+              0,
+              [
+                0
+              ]
+            ],
+            [
+              1,
+              [
+                3
+              ]
+            ],
+            [
+              1,
+              [
+                0
+              ]
+            ]
+          ],
+          "expert_rows": [
+            2,
+            0,
+            0,
+            1
+          ],
+          "peer_rows": [
+            [
+              1,
+              0
+            ],
+            [
+              1,
+              1
+            ]
+          ],
+          "gather": [
+            1,
+            2
+          ],
+          "retired": [
+            10
+          ],
+          "live": [
+            53,
+            55,
+            11,
+            56,
+            12,
+            54
+          ]
+        },
+        "(1, 2)-(1, 2)-retireTree": {
+          "assignments": [
+            [
+              0,
+              [
+                0
+              ]
+            ],
+            [
+              1,
+              [
+                3
+              ]
+            ],
+            [
+              1,
+              [
+                0
+              ]
+            ]
+          ],
+          "expert_rows": [
+            2,
+            0,
+            0,
+            1
+          ],
+          "peer_rows": [
+            [
+              1,
+              0
+            ],
+            [
+              1,
+              1
+            ]
+          ],
+          "gather": [],
+          "retired": [
+            10,
+            11,
+            12
+          ],
+          "live": [
+            53,
+            55,
+            56,
+            54
+          ]
+        }
+      },
+      "baseline_prod_value": {
+        "(1, 1)-(1, 1)-activeCommit": {
+          "assignments": [
+            [
+              0,
+              [
+                0
+              ]
+            ],
+            [
+              1,
+              [
+                1
+              ]
+            ]
+          ],
+          "expert_rows": [
+            1,
+            1,
+            0,
+            0
+          ],
+          "peer_rows": [
+            [
+              1,
+              0
+            ],
+            [
+              1,
+              0
+            ]
+          ],
+          "gather": [
+            1,
+            2
+          ],
+          "retired": [
+            10
+          ],
+          "live": [
+            53,
+            55,
+            11,
+            56,
+            12,
+            54
+          ]
+        },
+        "(1, 1)-(1, 1)-retireTree": {
+          "assignments": [
+            [
+              0,
+              [
+                0
+              ]
+            ],
+            [
+              1,
+              [
+                1
+              ]
+            ]
+          ],
+          "expert_rows": [
+            1,
+            1,
+            0,
+            0
+          ],
+          "peer_rows": [
+            [
+              1,
+              0
+            ],
+            [
+              1,
+              0
+            ]
+          ],
+          "gather": [],
+          "retired": [
+            10,
+            11,
+            12
+          ],
+          "live": [
+            53,
+            55,
+            56,
+            54
+          ]
+        },
+        "(1, 2)-(1, 1)-activeCommit": {
+          "assignments": [
+            [
+              0,
+              [
+                0
+              ]
+            ],
+            [
+              1,
+              [
+                3
+              ]
+            ]
+          ],
+          "expert_rows": [
+            1,
+            0,
+            0,
+            1
+          ],
+          "peer_rows": [
+            [
+              1,
+              0
+            ],
+            [
+              0,
+              1
+            ]
+          ],
+          "gather": [
+            1,
+            2
+          ],
+          "retired": [
+            10
+          ],
+          "live": [
+            53,
+            55,
+            11,
+            56,
+            12,
+            54
+          ]
+        },
+        "(1, 2)-(1, 1)-retireTree": {
+          "assignments": [
+            [
+              0,
+              [
+                0
+              ]
+            ],
+            [
+              1,
+              [
+                3
+              ]
+            ]
+          ],
+          "expert_rows": [
+            1,
+            0,
+            0,
+            1
+          ],
+          "peer_rows": [
+            [
+              1,
+              0
+            ],
+            [
+              0,
+              1
+            ]
+          ],
+          "gather": [],
+          "retired": [
+            10,
+            11,
+            12
+          ],
+          "live": [
+            53,
+            55,
+            56,
+            54
+          ]
+        },
+        "(1, 2)-(1, 2)-activeCommit": {
+          "assignments": [
+            [
+              0,
+              [
+                0
+              ]
+            ],
+            [
+              1,
+              [
+                3
+              ]
+            ],
+            [
+              1,
+              [
+                0
+              ]
+            ]
+          ],
+          "expert_rows": [
+            2,
+            0,
+            0,
+            1
+          ],
+          "peer_rows": [
+            [
+              1,
+              0
+            ],
+            [
+              1,
+              1
+            ]
+          ],
+          "gather": [
+            1,
+            2
+          ],
+          "retired": [
+            10
+          ],
+          "live": [
+            53,
+            55,
+            11,
+            56,
+            12,
+            54
+          ]
+        },
+        "(1, 2)-(1, 2)-retireTree": {
+          "assignments": [
+            [
+              0,
+              [
+                0
+              ]
+            ],
+            [
+              1,
+              [
+                3
+              ]
+            ],
+            [
+              1,
+              [
+                0
+              ]
+            ]
+          ],
+          "expert_rows": [
+            2,
+            0,
+            0,
+            1
+          ],
+          "peer_rows": [
+            [
+              1,
+              0
+            ],
+            [
+              1,
+              1
+            ]
+          ],
+          "gather": [],
+          "retired": [
+            10,
+            11,
+            12
+          ],
+          "live": [
+            53,
+            55,
+            56,
+            54
+          ]
+        }
+      },
+      "baseline_status": "green"
+    }
+  ]
+}

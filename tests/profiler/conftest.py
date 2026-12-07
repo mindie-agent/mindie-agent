@@ -66,12 +66,17 @@ def _short_root_base(tmp_path: Path) -> str:
 
 
 @pytest.fixture(autouse=True)
-def isolated_runtime(tmp_path, monkeypatch, _session_sim_cache_home):
+def isolated_runtime(request, tmp_path, monkeypatch, _session_sim_cache_home):
     # Tests must not use a developer's real contribution or GitHub settings.
     # Setting (rather than deleting) also restores env changes made directly by
     # runner-under-test code, even when the original variable did not exist.
     for key in ('GH_TOKEN', 'GITHUB_TOKEN', 'MINDIE_COMMUNITY_POLICY'):
         monkeypatch.setenv(key, '')
+    # CPU-only unit tests must not inherit the farm container's empty
+    # ASCEND_RT_VISIBLE_DEVICES="" quarantine mask (which validate_capture_mask
+    # treats as zero physical dies); live_npu tests keep their real die mask.
+    if request.node.get_closest_marker('live_npu') is None:
+        monkeypatch.delenv('ASCEND_RT_VISIBLE_DEVICES', raising=False)
     root = tmp_path.resolve()
     for key, name in (
         ('HOME', 'home'),
@@ -88,6 +93,8 @@ def isolated_runtime(tmp_path, monkeypatch, _session_sim_cache_home):
         monkeypatch.setenv('MINDIE_CACHE_HOME', _session_sim_cache_home)
     monkeypatch.setenv('MINDIE_DIAGNOSTICS_ROOT', str(root / 'isolated-diagnostics'))
     monkeypatch.setenv('MINDIE_DIAGNOSTICS_CONFIG', str(root / 'reporting.json'))
+    monkeypatch.setenv('TORCHINDUCTOR_CACHE_DIR', str(root / 'torchinductor-cache'))
+    monkeypatch.setenv('TRITON_CACHE_DIR', str(root / 'triton-cache'))
     short_root = make_temp_workspace('mpr_', base=_short_root_base(tmp_path))
     monkeypatch.setenv('MINDIE_REPRO_SHORT_ROOT', str(short_root))
     try:

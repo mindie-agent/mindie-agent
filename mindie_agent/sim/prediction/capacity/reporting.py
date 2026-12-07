@@ -18,72 +18,143 @@
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
+from math import ceil, isfinite
+from typing import TYPE_CHECKING, Protocol, TypeVar
+
 from mindie_agent.sim.catalog.cache_pages import Allocation, AllocationPlan
+from mindie_agent.sim.catalog.weights import mandatory_checkpoint_hbm_bytes
+from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.schema.case import Case
+from mindie_agent.sim.schema.hardware import PhysicalRankMap
+from mindie_agent.sim.schema.json_wire import (
+    PlainJsonValue,
+    normalize_json_object,
+    plain_json_value,
+    project_json,
+    wire_array,
+    wire_mapping,
+)
+from mindie_agent.sim.schema.memory import DieResidentReceipt, ResidentMemoryReceipt
+from mindie_agent.sim.schema.parallel import RankCoord
+
+from .cache import _MemoryCacheMixin
+from .residency import _wire_int
+from .selections import (
+    _MemorySelectionsMixin,
+    _onchip_report,
+    _shared_report,
+    _shared_report_sort_key,
+)
+
+if TYPE_CHECKING:
+    from ..evaluation import Report, ReportValue
+
+# The fresh dictionary defaults to plain JSON and can also serve callers
+# that type the result as a prediction Report.
+_ReportItem = TypeVar("_ReportItem", PlainJsonValue, "ReportValue")
 
 
-class _MemoryReportingMixin:
-    def _stage_dies(self, replica: int, stage: int):
-        p = self.case.runtime.parallel
-        if not 0 <= replica < p.dp or not 0 <= stage < p.pp:
-            raise ValueError("memory_rank_plan_index_out_of_range")
-        width = p.tp * p.pcp
-        first = (replica * p.pp + stage) * width
-        return self.case.machine.dies[first:first + width]
+@dataclass(frozen=True, slots=True)
+class FleetWeightCapacityReceipt:
+    single_copy_required_bytes: int
+    role_copies: int
+    installed_hbm_bytes_per_die: int
+    usable_hbm_bytes_per_die: int
+    min_required_dies_lower_bound: int
+    lower_bound_basis: str
+    allocated_dies: int
 
-    def _rank_coord(self, replica: int, stage: int, local_rank: int):
-        from mindie_agent.sim.schema.common import ModelingError
+    @property
+    def single_role_min_required_dies(self) -> int:
+        return self.min_required_dies_lower_bound // self.role_copies
+
+    @property
+    def excludes_fleet(self) -> bool:
+        return self.min_required_dies_lower_bound > self.allocated_dies
+
+
+def fleet_weight_capacity(case: Case, *, allocated_dies: int, role_copies: int) -> FleetWeightCapacityReceipt | None:
+    """Prove a homogeneous allocation floor without creating a rank or step graph."""
+    from .contracts import MemoryPolicy
+    from .residency import _resolve_offload_ratios
+
+    if not case.machine.homogeneous:
+        return None
+    offload = _resolve_offload_ratios(case, MemoryPolicy())
+    required, basis = mandatory_checkpoint_hbm_bytes(
+        case.model, expert_offload_ratio=offload["expert_ddr_ratio"],
+        engram_offloaded=case.runtime.engram_cpu_offload,
+    )
+    installed = int(case.machine.dies[0].memory_bytes)
+    usable = int(installed * case.runtime.gpu_memory_utilization)
+    return FleetWeightCapacityReceipt(
+        required, role_copies, installed, usable, role_copies * ceil(required / usable),
+        basis, allocated_dies,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class RankCapacityFailure:
+    role: str
+    rank: int
+    required_bytes: int
+    usable_bytes: int
+    limiting_component: str
+
+
+def rank_capacity_failure(receipt: ResidentMemoryReceipt, *, role: str) -> RankCapacityFailure | None:
+    """Project the largest load or resident capacity deficit in the admitted role."""
+    def deficit(die: DieResidentReceipt) -> int:
+        return max(die.load_peak_hbm_bytes, die.simultaneous_peak_hbm_bytes) - die.usable_hbm_bytes
+
+    worst = max(receipt.dies, key=deficit)
+    required = max(worst.load_peak_hbm_bytes, worst.simultaneous_peak_hbm_bytes)
+    if required <= worst.usable_hbm_bytes:
+        return None
+    return RankCapacityFailure(
+        role, worst.rank, required, worst.usable_hbm_bytes,
+        "load_peak" if worst.load_peak_hbm_bytes >= worst.simultaneous_peak_hbm_bytes else "resident_peak",
+    )
+
+
+class _MemoryReportingMixin(_MemoryCacheMixin, _MemorySelectionsMixin, Protocol):
+    _cached_placement: PhysicalRankMap | None
+
+    def _rank_coord(self, replica: int, stage: int, local_rank: int) -> RankCoord:
         from mindie_agent.sim.schema.parallel import ReplicaLocalRank
 
-        placement = getattr(self, "_cached_placement", None)
+        placement = self._cached_placement
         if placement is None:
-            try:
-                placement = self.case.machine.validate_placement(self.case.runtime.parallel)
-            except ModelingError:
-                placement = False
+            placement = self.case.machine.validate_placement(self.case.runtime.parallel)
             self._cached_placement = placement
-        if placement:
-            try:
-                return placement.coord_for(
-                    int(replica), int(stage), ReplicaLocalRank(int(local_rank)),
-                )
-            except ModelingError:
-                return None
-        return None
+        return placement.coord_for(replica, stage, ReplicaLocalRank(local_rank))
 
     def _physical_cache_rank(self, replica: int, stage: int, local_rank: int) -> int:
         p = self.case.runtime.parallel
         coord = self._rank_coord(replica, stage, local_rank)
-        eff_rep = coord.replica if coord is not None else int(replica)
-        eff_local = int(coord.local_rank) if coord is not None else int(local_rank)
         if self.rank_token_owners is not None:
-            return eff_local
-        dp_width = max(1, int(getattr(p, "dcp_dp_width", 1) or 1))
-        spans_dp = bool(getattr(p, "cp_spans_dp", False)) and dp_width > 1
-        if spans_dp:
-            return ((eff_rep % dp_width) * int(p.pp)) * self.width + eff_local
-        if (
-            getattr(p, "cp_plan", "") == "dsa_cp"
-            and int(getattr(p, "cp", 1) or 1) > 1
-            and int(getattr(p, "pcp", 1) or 1) == 1
-            and coord is not None
-        ):
+            return int(coord.local_rank)
+        if p.cp_spans_dp and p.dcp_dp_width > 1:
+            return ((coord.replica % p.dcp_dp_width) * p.pp) * self.width + int(coord.local_rank)
+        if p.cp_plan == "dsa_cp" and p.cp > 1 and p.pcp == 1:
             return int(coord.dcp_lane)
-        return eff_local
+        return int(coord.local_rank)
 
     def _rank_allocations(
         self, replica: int, stage: int, *, tokens: int | None, include_cache: bool,
         rank: int | None = None,
     ) -> tuple[Allocation, ...]:
         if rank is None:
-            best_rk = max(
-                range(self.width),
-                key=lambda rk: (
-                    self.selected_rank[replica][stage][rk]
-                    + self.shared_rank[replica][stage][rk]
-                    + self.granted_rank[replica][stage][rk]
-                    + self.reader_rank[replica][stage][rk]
-                ),
-            )
+            def rank_used(rank: int) -> float:
+                return (
+                    self.selected_rank[replica][stage][rank]
+                    + self.shared_rank[replica][stage][rank]
+                    + self.granted_rank[replica][stage][rank]
+                    + self.reader_rank[replica][stage][rank]
+                )
+
+            best_rk = max(range(self.width), key=rank_used)
             selected = self.selected_rank[replica][stage][best_rk]
             shared = self.shared_rank[replica][stage][best_rk]
             granted = self.granted_rank[replica][stage][best_rk]
@@ -100,12 +171,12 @@ class _MemoryReportingMixin:
             workspace_bytes = self.rank_workspace[replica][stage][rk_idx]
         prep_persist = float(
             self._prepared_persistent_by_stage[stage]
-            if stage < len(getattr(self, "_prepared_persistent_by_stage", ()))
+            if stage < len(self._prepared_persistent_by_stage)
             else 0.0
         )
         c8_static = float(
             self.c8_static_channel_scale_by_stage[stage]
-            if stage < len(getattr(self, "c8_static_channel_scale_by_stage", ()))
+            if stage < len(self.c8_static_channel_scale_by_stage)
             else 0.0
         )
         allocations = [
@@ -196,7 +267,7 @@ class _MemoryReportingMixin:
         return AllocationPlan(
             self._rank_allocations(replica, stage, tokens=tokens,
                                    include_cache=include_cache, rank=rank),
-            capacity_bytes=mounted, basis=basis)
+            capacity_bytes=Slot.of(mounted), basis=basis)
 
     def rank_capacity_plans(
         self, replica: int, stage: int, *, tokens: int | None = None,
@@ -209,7 +280,7 @@ class _MemoryReportingMixin:
             for index in range(len(self._stage_dies(replica, stage)))
         )
 
-    def allocation_report(self, tokens: int | None = None) -> dict:
+    def allocation_report(self, tokens: int | None = None) -> Report:
         """Public explainable allocation view for one token span."""
         case, p = self.case, self.case.runtime.parallel
         tokens = case.runtime.max_model_len if tokens is None else int(tokens)
@@ -218,7 +289,6 @@ class _MemoryReportingMixin:
         cache = self.cache_allocation(tokens)
         gross_kv, resident_kv, staging_kv = self._kv_residency(tokens)
         hbm_live, _host_live = self._state_usage()
-        width = p.tp * p.pcp
         mounted = [
             [
                 min(d.hbm_bytes * case.runtime.gpu_memory_utilization
@@ -227,7 +297,7 @@ class _MemoryReportingMixin:
             ]
             for replica in range(p.dp)
         ]
-        rank_divergent = self.rank_token_owners is not None or int(getattr(p, "cp", 1) or 1) > 1
+        rank_divergent = self.rank_token_owners is not None or int(p.cp or 1) > 1
         persistent: list[list[float]] = []
         headroom: list[list[float]] = []
         for replica in range(p.dp):
@@ -237,12 +307,12 @@ class _MemoryReportingMixin:
                 stage_dies = self._stage_dies(replica, stage)
                 prep_persist = float(
                     self._prepared_persistent_by_stage[stage]
-                    if stage < len(getattr(self, "_prepared_persistent_by_stage", ()))
+                    if stage < len(self._prepared_persistent_by_stage)
                     else 0.0
                 )
                 c8_static = float(
                     self.c8_static_channel_scale_by_stage[stage]
-                    if stage < len(getattr(self, "c8_static_channel_scale_by_stage", ()))
+                    if stage < len(self.c8_static_channel_scale_by_stage)
                     else 0.0
                 )
                 fixed_common = (
@@ -326,16 +396,16 @@ class _MemoryReportingMixin:
                 "bytes_per_stage_rank": list(self.temporary_dequant),
                 "basis": "explicitly declared transient representation",
             },
-            "cache": cache,
+            "cache": project_json(cache),
             "grants_bytes_per_replica_stage": self.granted,
             "peak_combined_bytes_per_replica_stage": self.peak_combined,
             "budget_version": self.budget_version,
             "grant_bindings": [
                 {"replica": replica, "name": name, **self._binding_report(binding)}
-                for (replica, name), binding in sorted(self.grant_bindings.items())
+                for (replica, name), binding in sorted(self._grant_bindings.items())
             ],
             "onchip_effects": [
-                {"replica": replica, "stage": stage, "name": name, **binding}
+                {"replica": replica, "stage": stage, "name": name, **_onchip_report(binding)}
                 for (replica, stage, name), binding in sorted(self.onchip_effects.items())
             ],
             "selected_plan_bytes_per_replica_stage": self.selected_reserved,
@@ -362,13 +432,13 @@ class _MemoryReportingMixin:
                 [
                     [cap - float(used) for cap, used in zip(
                         self.rank_capacity[replica][stage],
-                        hbm_live[replica][stage])]
+                        hbm_live[replica][stage], strict=True)]
                     for stage in range(p.pp)
                 ]
                 for replica in range(p.dp)
             ],
             "physical_rank_cache_allocation": (
-                [list(self.rank_cache_allocation(tokens))]
+                [project_json(self.rank_cache_allocation(tokens))]
                 if self.rank_token_owners is not None else []
             ),
             "rank_token_owners": list(self.rank_token_owners or ()),
@@ -376,12 +446,12 @@ class _MemoryReportingMixin:
             "fallback": "none",
         }
 
-    def _max_model_len_report(self) -> dict:
+    def _max_model_len_report(self) -> Report:
         max_tokens = self.case.runtime.max_model_len
         cache_allocation = self.cache_allocation(max_tokens, include_components=False)
         gross_kv, resident_kv, staging_kv = self._kv_residency(max_tokens)
-        section = {
-            "cache_allocation_at_max_model_len": cache_allocation,
+        section: Report = {
+            "cache_allocation_at_max_model_len": project_json(cache_allocation),
             "kv_offload_at_max_model_len": {
                 "kvc_hbm_ratio": self.kvc_hbm_ratio,
                 "gross_kv_bytes_per_stage_rank": gross_kv,
@@ -405,19 +475,19 @@ class _MemoryReportingMixin:
                 "resident_bytes_per_stage_rank": [
                     weight
                     + (float(self._prepared_persistent_by_stage[idx])
-                       if idx < len(getattr(self, "_prepared_persistent_by_stage", ()))
+                       if idx < len(self._prepared_persistent_by_stage)
                        else 0.0)
                     + (float(self.c8_static_channel_scale_by_stage[idx])
-                       if idx < len(getattr(self, "c8_static_channel_scale_by_stage", ()))
+                       if idx < len(self.c8_static_channel_scale_by_stage)
                        else 0.0)
                     + self.policy.reserved + workspace + temporary + resident + staging
                     for idx, (weight, workspace, temporary, resident, staging) in enumerate(zip(
                         self.weights, self.workspace, self.temporary_dequant,
-                        resident_kv, staging_kv))
+                        resident_kv, staging_kv, strict=True))
                 ],
             },
         }
-        engram_host = list(getattr(self, "engram_host_dram_bytes", ()))
+        engram_host = list(self.engram_host_dram_bytes)
         if any(value > 0.0 for value in engram_host):
             section["engram_host_dram_bytes_per_stage_rank"] = engram_host
         if any(value > 0.0 for value in self.offload.values()):
@@ -432,25 +502,25 @@ class _MemoryReportingMixin:
             }
         if self.sparse_offload:
             p = self.case.runtime.parallel
-            block_size = int(self.sparse_offload["block_size"])
-            options = self.sparse_offload.get("options") or {}
+            block_size = _wire_int(self.sparse_offload["block_size"])
+            options = wire_mapping(self.sparse_offload.get("options", {}), "memory_sparse_offload_options")
             keep_device_kv = bool(options.get("keep_device_kv_cache", False))
             if keep_device_kv or self.pages.groups:
                 _gross_blk, res_blk, _stg_blk = self._kv_residency(block_size)
                 stage_per_block_list = [float(v) for v in res_blk]
             else:
-                idx_row_bytes = int(self.sparse_offload["index_row_bytes"])
-                kv_row_bytes = int(self.sparse_offload.get("kv_row_bytes", 0))
-                row_by_layer = self.sparse_offload.get("kv_row_bytes_by_layer") or {}
-                offload_seq = tuple(int(lid) for lid in self.sparse_offload.get("offload_layers", ()))
+                idx_row_bytes = _wire_int(self.sparse_offload["index_row_bytes"])
+                kv_row_bytes = _wire_int(self.sparse_offload.get("kv_row_bytes", 0))
+                row_by_layer = wire_mapping(self.sparse_offload.get("kv_row_bytes_by_layer", {}), "memory_sparse_offload_rows")
+                offload_seq = tuple(_wire_int(lid) for lid in wire_array(self.sparse_offload.get("offload_layers", []), "memory_sparse_offload_layers"))
                 layerwise = bool(options.get("layerwise_kv_offload", False))
-                num_shared = max(0, int(options.get("num_shared_layers", 0) or 0))
+                num_shared = max(0, _wire_int(options.get("num_shared_layers", 0)))
                 if layerwise:
                     raw_stage_groups = self.sparse_offload.get("offload_layers_by_stage")
                     if raw_stage_groups:
                         stage_groups = tuple(
-                            tuple(int(lid) for lid in stage_lids)
-                            for stage_lids in raw_stage_groups
+                            tuple(_wire_int(lid) for lid in wire_array(stage_lids, "memory_sparse_offload_stage"))
+                            for stage_lids in wire_array(raw_stage_groups, "memory_sparse_offload_stages")
                         )
                     else:
                         grouped: list[list[int]] = [[] for _ in range(p.pp)]
@@ -461,23 +531,18 @@ class _MemoryReportingMixin:
                             )
                             grouped[st].append(lid)
                         stage_groups = tuple(tuple(stage_lids) for stage_lids in grouped)
+                    def layer_priority(layer: int) -> tuple[int, int]:
+                        return -_wire_int(row_by_layer.get(str(layer), kv_row_bytes)), layer
+
                     zero_layers = {
-                        lid
-                        for stage_lids in stage_groups
-                        for lid in sorted(
-                            stage_lids,
-                            key=lambda item: (
-                                -int(row_by_layer.get(
-                                    item, row_by_layer.get(str(item), kv_row_bytes),
-                                )),
-                                item,
-                            ),
-                        )[num_shared:]
+                        lid for stage_lids in stage_groups
+                        for lid in sorted(stage_lids, key=layer_priority)[num_shared:]
                     }
                 else:
                     zero_layers = set(offload_seq)
                 stage_per_block_list = [0.0] * p.pp
-                for lid in self.sparse_offload["full_indexer_layers"]:
+                for index in wire_array(self.sparse_offload["full_indexer_layers"], "memory_sparse_offload_indexer_layers"):
+                    lid = _wire_int(index)
                     st = (
                         self.layer_stage[int(lid)]
                         if 0 <= int(lid) < len(self.layer_stage) else p.pp - 1
@@ -492,7 +557,7 @@ class _MemoryReportingMixin:
                                 self.layer_stage[int(plan.index)]
                                 if 0 <= int(plan.index) < len(self.layer_stage) else p.pp - 1
                             )
-                            row_b = int(row_by_layer.get(int(plan.index), row_by_layer.get(str(plan.index), kv_row_bytes)))
+                            row_b = _wire_int(row_by_layer.get(str(plan.index), kv_row_bytes))
                             stage_per_block_list[st] += float(block_size * row_b)
                 stage_per_block_list = [v * self.kvc_hbm_ratio for v in stage_per_block_list]
             npu_limits = [
@@ -501,8 +566,8 @@ class _MemoryReportingMixin:
                 if per_blk > 0.0
             ]
             npu_limit_blocks = min(npu_limits) if npu_limits else 0
-            dram_limit_blocks = int(self.sparse_offload["dram_limit_blocks"])
-            workload_limit_blocks = int(self.sparse_offload["workload_limit_blocks"])
+            dram_limit_blocks = _wire_int(self.sparse_offload["dram_limit_blocks"])
+            workload_limit_blocks = _wire_int(self.sparse_offload["workload_limit_blocks"])
             limits = {
                 "npu_hbm": npu_limit_blocks,
                 "host_dram": dram_limit_blocks,
@@ -522,9 +587,10 @@ class _MemoryReportingMixin:
             }
         return section
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, _ReportItem]:
+        """Return a plain JSON snapshot suitable for the CLI result envelope."""
         hbm_live, _host_live = self._state_usage()
-        result = {
+        result: Report = {
             "status": ("feasible" if all(value >= 0 for row in self.capacity for value in row)
                        else "oom"),
             "basis": "declared_geometry_and_live_allocations",
@@ -561,10 +627,10 @@ class _MemoryReportingMixin:
             "budget_version": self.budget_version,
             "grant_bindings": [
                 {"replica": replica, "name": name, **self._binding_report(binding)}
-                for (replica, name), binding in sorted(self.grant_bindings.items())
+                for (replica, name), binding in sorted(self._grant_bindings.items())
             ],
             "onchip_effects": [
-                {"replica": replica, "stage": stage, "name": name, **binding}
+                {"replica": replica, "stage": stage, "name": name, **_onchip_report(binding)}
                 for (replica, stage, name), binding in sorted(self.onchip_effects.items())
             ],
             "physical_rank_capacity_bytes_per_replica_stage": [
@@ -583,7 +649,7 @@ class _MemoryReportingMixin:
                 [
                     [cap - float(used) for cap, used in zip(
                         self.rank_capacity[replica][stage],
-                        hbm_live[replica][stage])]
+                        hbm_live[replica][stage], strict=True)]
                     for stage in range(self.case.runtime.parallel.pp)
                 ]
                 for replica in range(self.case.runtime.parallel.dp)
@@ -594,24 +660,24 @@ class _MemoryReportingMixin:
             "selected_plan_bytes_per_replica_stage": self.selected_reserved,
             "shared_page_bytes_per_replica_stage": self.shared_reserved,
             "shared_page_owners": [
-                {"replica": key[0], "owner": key[1], **record}
+                {"replica": key[0], "owner": key[1], **_shared_report(record)}
                 for key, record in sorted(
                     self.shared_pages.items(),
-                    key=lambda item: (item[0][0], item[0][1], len(item[0]), item[0]),
+                    key=_shared_report_sort_key,
                 )
             ],
             "peak_resident_bytes_per_replica_stage": [
                 [weight
                  + (float(self._prepared_persistent_by_stage[index])
-                    if index < len(getattr(self, "_prepared_persistent_by_stage", ()))
+                    if index < len(self._prepared_persistent_by_stage)
                     else 0.0)
                  + (float(self.c8_static_channel_scale_by_stage[index])
-                    if index < len(getattr(self, "c8_static_channel_scale_by_stage", ()))
+                    if index < len(self.c8_static_channel_scale_by_stage)
                     else 0.0)
                  + self.policy.reserved + workspace + temporary
                  + self.peak_combined[replica][index]
                  for index, (weight, workspace, temporary) in enumerate(zip(
-                     self.weights, self.workspace, self.temporary_dequant))]
+                     self.weights, self.workspace, self.temporary_dequant, strict=True))]
                 for replica in range(self.case.runtime.parallel.dp)
             ],
             "layer_partition": self.layers,
@@ -620,4 +686,16 @@ class _MemoryReportingMixin:
             "fallback": "none",
         }
         result.update(self._max_model_len_report())
-        return result
+        if self._storage_pool_config or self._bounce_peaks or all(self._memfabric_host_rows):
+            result["storage_pool_residency"] = [
+                {
+                    "pool": row.pool.value, "replica": row.replica,
+                    "stage": row.stage, "rank": row.rank,
+                    "capacity_bytes": row.capacity_bytes if isfinite(row.capacity_bytes) else None,
+                    "alignment_bytes": row.alignment_bytes, "resident_bytes": row.resident_bytes,
+                    "bounce_peak_bytes": row.bounce_peak_bytes,
+                }
+                for row in self.storage_pool_residency()
+            ]
+        normalized = normalize_json_object(result)
+        return {key: plain_json_value(value) for key, value in normalized.items()}

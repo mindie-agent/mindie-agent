@@ -119,41 +119,23 @@ def _build_pure_mindie_wheel(
     return wheel_path
 
 
-def _install_omp_cli_fixture(bin_dir: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+def _install_host_cli_fixture(
+    bin_dir: Path, name: str, script_body: str, monkeypatch: pytest.MonkeyPatch,
+) -> Path:
     bin_dir.mkdir()
-    script = bin_dir / "omp_fixture.py"
-    script.write_text(
-        """import json
-import os
-import sys
-from pathlib import Path
-
-args = sys.argv[1:]
-if len(args) != 3 or args[:2] != ["plugin", "link"]:
-    raise SystemExit(f"Unexpected OMP arguments: {args!r}")
-plugins_dir = Path(os.environ["OMP_HOME"]) / "plugins"
-plugins_dir.mkdir(parents=True, exist_ok=True)
-plugins = {} if os.environ["OMP_FIXTURE_MODE"] == "corrupt_readback" else {
-    "mindie-agent": {"path": args[2]},
-}
-registry = plugins_dir / "omp-plugins.lock.json"
-registry.write_text(json.dumps({"plugins": plugins}), encoding="utf-8", newline="\\n")
-""",
-        encoding="utf-8",
-        newline="\n",
-    )
-    monkeypatch.setenv("OMP_FIXTURE_MODE", "ok")
+    script = bin_dir / f"{name}_fixture.py"
+    script.write_text(script_body, encoding="utf-8", newline="\n")
     if sys.platform == "win32":
-        launcher = bin_dir / "omp.cmd"
-        monkeypatch.setenv("MINDIE_TEST_OMP_PYTHON", sys.executable)
+        launcher = bin_dir / f"{name}.cmd"
+        monkeypatch.setenv("MINDIE_TEST_HOST_PYTHON", sys.executable)
         launcher.write_text(
-            '@echo off\n"%MINDIE_TEST_OMP_PYTHON%" -I -B -X utf8 "%~dp0omp_fixture.py" %*\n',
+            f'@echo off\n"%MINDIE_TEST_HOST_PYTHON%" -I -B -X utf8 "%~dp0{script.name}" %*\n',
             encoding="ascii",
-            newline="\n",
+            newline="\r\n",
         )
         monkeypatch.setenv("PATHEXT", ".COM;.EXE;.BAT;.CMD")
     else:
-        launcher = bin_dir / "omp"
+        launcher = bin_dir / name
         launcher.write_text(
             f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -I -B -X utf8 "
             f'{shlex.quote(str(script))} "$@"\n',
@@ -163,6 +145,94 @@ registry.write_text(json.dumps({"plugins": plugins}), encoding="utf-8", newline=
         launcher.chmod(0o755)
     monkeypatch.setenv("PATH", str(bin_dir), prepend=os.pathsep)
     return launcher
+
+
+def _install_claude_cli_fixture(bin_dir: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    return _install_host_cli_fixture(
+        bin_dir,
+        "claude",
+        """import json
+import os
+import shutil
+import sys
+from pathlib import Path
+
+config = Path(os.environ["CLAUDE_CONFIG_DIR"])
+registry = config / "plugins"
+known = registry / "known_marketplaces.json"
+installed = registry / "installed_plugins.json"
+settings = config / "settings.json"
+marketplace = "mindie-agent-marketplace"
+plugin_id = "mindie-agent@" + marketplace
+
+def read(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+def write(path, document):
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+match sys.argv[1:]:
+    case ["plugin", "validate", bundle]:
+        manifest = Path(bundle) / ".claude-plugin"
+        assert read(manifest / "marketplace.json")["name"] == marketplace
+        assert read(manifest / "plugin.json")["name"] == "mindie-agent"
+    case ["plugin", "marketplace", "add", bundle]:
+        registry.mkdir(exist_ok=True)
+        write(known, {marketplace: {"source": {"source": "directory", "path": bundle}}})
+    case ["plugin", "install", "--scope", "user", name] if name == plugin_id:
+        bundle = Path(read(known)[marketplace]["source"]["path"])
+        version = read(bundle / ".claude-plugin" / "plugin.json")["version"]
+        cache = registry / "cache" / marketplace / "mindie-agent" / version
+        shutil.copytree(bundle, cache)
+        record = {"scope": "user", "version": version, "installPath": str(cache)}
+        write(installed, {"version": 2, "plugins": {plugin_id: [record]}})
+        write(settings, {"enabledPlugins": {plugin_id: True}})
+    case ["plugin", "list", "--json"]:
+        records = read(installed)["plugins"][plugin_id]
+        enabled = read(settings)["enabledPlugins"][plugin_id]
+        print(json.dumps([dict(record, id=plugin_id, enabled=enabled) for record in records]))
+    case args:
+        raise SystemExit(f"Unexpected Claude arguments: {args!r}")
+""",
+        monkeypatch,
+    )
+
+
+def _install_omp_cli_fixture(bin_dir: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setenv("OMP_FIXTURE_MODE", "ok")
+    return _install_host_cli_fixture(
+        bin_dir,
+        "omp",
+        """import json
+import os
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+if len(args) != 3 or args[:2] != ["plugin", "link"]:
+    raise SystemExit(f"Unexpected OMP arguments: {args!r}")
+plugin_dir = Path(args[2]).resolve(strict=True)
+assert plugin_dir == Path.cwd().resolve()
+plugins_dir = Path(os.environ["PI_CODING_AGENT_DIR"]) / "plugins"
+plugins_dir.mkdir(parents=True, exist_ok=True)
+lock_path = plugins_dir / "omp-plugins.lock.json"
+plugins = {}
+if os.environ["OMP_FIXTURE_MODE"] != "corrupt_readback":
+    package = json.loads((plugin_dir / "package.json").read_text(encoding="utf-8"))
+    assert package["name"] == "@mindie-agent/omp-plugin"
+    plugins[package["name"]] = {"path": str(plugin_dir), "version": package["version"], "enabled": True}
+    link = plugins_dir / "node_modules" / package["name"]
+    link.parent.mkdir(parents=True, exist_ok=True)
+    if sys.platform == "win32":
+        import _winapi
+
+        _winapi.CreateJunction(str(plugin_dir), str(link))
+    else:
+        link.symlink_to(plugin_dir, target_is_directory=True)
+lock_path.write_text(json.dumps({"plugins": plugins}), encoding="utf-8", newline="\\n")
+""",
+        monkeypatch,
+    )
 
 
 def _run_shim_version(
@@ -557,7 +627,7 @@ def test_8hosts_ssot_plugins_and_omp_g1_g4_gates_e2e(
     assert det.binary_path == omp_executable
     plan = omp_drv.plan(det, shim_path=shim_res.shim_path, signed_python=shim_res.signed_python)
     ok_rcpt = omp_drv.apply(plan, deadline=Deadline.from_timeout(15.0))
-    assert ok_rcpt.outcome is OutcomeState.SUCCEEDED and ok_rcpt.verified is True
+    assert ok_rcpt.outcome is OutcomeState.SUCCEEDED and ok_rcpt.verified is True, ok_rcpt.message
     assert omp_drv.verify_readonly(det).status == "healthy"
 
     # Deployed OMP plugin outside the repository must be self-contained: zero workspace:* (and runnable in Node when installed).
@@ -610,6 +680,7 @@ console.log(JSON.stringify({{ metadata: MINDIE_OMP_PLUGIN, runtime }}));
     monkeypatch.setenv("OMP_FIXTURE_MODE", "corrupt_readback")
     fail_rcpt = omp_drv.apply(plan, deadline=Deadline.from_timeout(15.0))
     assert fail_rcpt.outcome is OutcomeState.FAILED
+    assert "OMP lock row missing or disagrees with the active link" in fail_rcpt.message
     assert reg_path.read_text(encoding="utf-8") == prior_doc
 
 
@@ -640,7 +711,10 @@ def test_one_step_install_all_8_hosts_closed_loop_e2e(
     (host_homes["WORKBUDDY_HOME"] / "accounts" / "acct-alpha").mkdir(parents=True, exist_ok=True)
     (host_homes["WORKBUDDY_HOME"] / "accounts" / "acct-beta").mkdir(parents=True, exist_ok=True)
 
-    omp_executable = _install_omp_cli_fixture(tmp_path / "bin", monkeypatch)
+    fixture_binaries = {
+        "cc": _install_claude_cli_fixture(tmp_path / "claude_bin", monkeypatch),
+        "omp": _install_omp_cli_fixture(tmp_path / "omp_bin", monkeypatch),
+    }
 
     # Poison HTTP_PROXY/HTTPS_PROXY to prove Kimi loopback registration bypasses proxies cleanly.
     monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
@@ -695,8 +769,8 @@ def test_one_step_install_all_8_hosts_closed_loop_e2e(
         drv = drivers[hid]
         det = drv.detect()
         assert det.installed is True, f"Expected {hid} to be detected"
-        if hid == "omp":
-            assert det.binary_path == omp_executable
+        if hid in fixture_binaries:
+            assert det.binary_path == fixture_binaries[hid]
         health = drv.verify_readonly(det)
         assert health.status == "healthy", f"Host {hid} unhealthy: {health.details}"
 

@@ -33,40 +33,42 @@ from __future__ import annotations
 import sqlite3
 import threading
 import time
+from collections.abc import Iterator, Mapping
 from pathlib import Path
-from typing import Any, Iterator, Mapping
+from typing import Any
 
 # The profiler's reviewed SQL ``IN (...)`` chunk size (400 IDs); reused here so
 # small PMU ID filters stay well inside SQLite's bound-variable limit.
 from mindie_agent.profiler.analyze.collective_readiness_db import _CHUNK_SIZE as _PMU_IN_CLAUSE_MAX
+
 from .events import Event, ProfilerQueryError, ProfilerSchemaError, QueryStats, Window
 from .sources_db_comm import read_communication_events
 from .sources_db_schema import (
-    MAPPING_PATH,
-    DbSchema,
-    _IDENTIFIER,
     _PMU_BUDGET_FACTOR,
     _PMU_BUDGET_MAX,
     _PMU_BUDGET_MIN,
-    _TASK_NS_CLOCK,
+    DbSchema,
     _as_int,
     _as_optional_int,
     _as_text,
     _capture_id_for_file,
     _columns,
     _connect,
-    _first_present,
-    _missing_columns,
-    _resolve_strings,
     _source_id_for_file,
-    _table_names,
     _task_clock,
-    _timing_span,
     _text,
-    load_mapping,
-    probe_db,
-    sha256_file,
+    _timing_span,
 )
+from .sources_db_schema import (
+    load_mapping as load_mapping,
+)
+from .sources_db_schema import (
+    probe_db as probe_db,
+)
+from .sources_db_schema import (
+    sha256_file as sha256_file,
+)
+
 #: Per-batch globalTaskId bound for PMU loading: 8**4 * 2 = 8,192.
 _PMU_BIND_CHUNK = _PMU_BUDGET_FACTOR * _PMU_BUDGET_FACTOR * _PMU_BUDGET_FACTOR * _PMU_BUDGET_FACTOR * 2
 #: Raw rows retained for one window's priming pass.  A larger window streams
@@ -497,7 +499,7 @@ class DbSource:
                 try:
                     deadline = time.perf_counter() + scaled
                     con.set_progress_handler(
-                        lambda: 1 if time.perf_counter() > deadline else 0, 20_000)
+                        lambda _deadline=deadline: 1 if time.perf_counter() > _deadline else 0, 20_000)
                     self._task_occurrence_counts(con)
                     self._prime_pmu_cache(con, [window], max_rows=max_rows)
                 finally:

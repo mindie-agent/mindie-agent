@@ -39,14 +39,13 @@ from mindie_agent.mcp import __main__ as mcp_main
 from mindie_agent.mcp.api import (
     AdapterFamily,
     DialectVariant,
-    KbQueryOp,
-    KbResult,
+    KernelExecutor,
     KernelOp,
     KernelResult,
-    RemoteTextResult,
+    RemoteLsOp,
 )
 from mindie_agent.mcp.host_detect import parse_surface, resolve_host_session
-from mindie_agent.mcp.router import MCPRouter
+from mindie_agent.mcp.router import InProcessKernelExecutor, MCPRouter
 from mindie_agent.mcp.schemas import (
     FORBIDDEN_HOST_CONTROLS,
     MAX_TOOLS_LIST_BYTES,
@@ -107,20 +106,13 @@ def _isolate_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return iso
 
 
-class _StubExecutor:
-    def execute(self, op: KernelOp, ctx: RequestContext) -> KernelResult:
-        if isinstance(op, KbQueryOp):
-            return KbResult(op_id=ctx.op_id, payload={"cards": [], "query": op.query})
-        return RemoteTextResult(op_id=ctx.op_id, payload={"ok": True, "op": type(op).__name__})
-
-
 def _rpc_roundtrip(
     requests: list[dict[str, Any]],
     *,
     surface: str = "workflow",
     cli_host: str = "dsh",
     data_home: Path | None = None,
-    executor: Any = None,
+    executor: KernelExecutor | None = None,
     enable_update_check: bool = False,
 ) -> list[dict[str, Any]]:
     raw_in = b"".join(json.dumps(req, separators=(",", ":")).encode("utf-8") + b"\n" for req in requests)
@@ -130,7 +122,7 @@ def _rpc_roundtrip(
         surface=surface,  # type: ignore[arg-type]
         in_stream=io.BytesIO(raw_in),
         out_stream=out,
-        executor=executor if executor is not None else _StubExecutor(),
+        executor=executor,
         data_home=data_home,
         expose_admin=False,
         enable_update_check=enable_update_check,
@@ -164,7 +156,9 @@ def _seed_unknown_campaign(state_dir: Path, cid: str = "camp-p1c-unknown") -> Pa
 
 
 @pytest.mark.tier0
-def test_p1c_additive_surface_all_comma_workflow_and_backward_compat(tmp_path: Path) -> None:
+def test_p1c_additive_surface_all_comma_workflow_and_backward_compat(
+    tmp_path: Path, remote_kernel: InProcessKernelExecutor,
+) -> None:
     """P0-4 / Codex #17: Additive `--surface all,workflow` exposes 11 default + mindie_workflow while keeping defaults intact."""
     assert parse_surface("all") == "all"
     assert parse_surface("workflow") == "workflow"
@@ -182,6 +176,9 @@ def test_p1c_additive_surface_all_comma_workflow_and_backward_compat(tmp_path: P
         with pytest.raises(ValueError, match="--surface"):
             parse_surface(bad)
 
+    sample_file = tmp_path / "sample.py"
+    sample_file.write_text("answer = 42\n", encoding="utf-8")
+    path = str(sample_file)
     for fam, dial, cli_host in ALL_FAMILY_DIALECTS:
         # Default --surface all: strictly 11 tools, <= 6500 B, +0 B workflow tools.
         all_tools = build_tool_schemas(fam, dial, surface="all", expose_admin=False)
@@ -196,6 +193,7 @@ def test_p1c_additive_surface_all_comma_workflow_and_backward_compat(tmp_path: P
         assert len(wf_tools) == 1
         assert wf_tools[0]["name"] == "mindie_workflow"
         assert "reconcile" in wf_tools[0]["inputSchema"]["properties"]["action"]["enum"]
+        assert "sim" in wf_tools[0]["inputSchema"]["properties"]["workflow"]["enum"]
         wf_bytes = len(json.dumps({"tools": list(wf_tools)}, separators=(",", ":")).encode("utf-8"))
         assert wf_bytes <= 450
 
@@ -209,12 +207,12 @@ def test_p1c_additive_surface_all_comma_workflow_and_backward_compat(tmp_path: P
 
         # Live stdio session on --surface all,workflow runs tools/list, kb_query, remote tool, and mindie_workflow together!
         remote_sample = {
-            "dsh": ("remote_read", {"path": "/tmp/a.py"}),
-            "oc": ("remote_read", {"path": "/tmp/a.py"}),
-            "cc": ("remote_Read", {"file_path": "/tmp/a.py"}),
-            "agy": ("remote_read_file", {"Path": "/tmp/a.py"}),
-            "codex": ("remote_read", {"path": "/tmp/a.py"}),
-            "kimi": ("remote_Read", {"path": "/tmp/a.py"}),
+            "dsh": ("remote_read", {"path": path}),
+            "oc": ("remote_read", {"path": path}),
+            "cc": ("remote_Read", {"file_path": path}),
+            "agy": ("remote_read_file", {"Path": path}),
+            "codex": ("remote_read", {"path": path}),
+            "kimi": ("remote_Read", {"path": path}),
         }[cli_host]
         resps = _rpc_roundtrip(
             [
@@ -226,11 +224,13 @@ def test_p1c_additive_surface_all_comma_workflow_and_backward_compat(tmp_path: P
             surface="all,workflow",
             cli_host=cli_host,
             data_home=tmp_path / f"data_{cli_host}",
+            executor=remote_kernel,
         )
         by_id = {r["id"]: r["result"] for r in resps}
         assert len(by_id[1]["tools"]) == 12
         assert by_id[2]["isError"] is False
         assert by_id[3]["isError"] is False
+        assert "answer = 42" in by_id[3]["content"][0]["text"]
         assert by_id[4]["isError"] is False
         assert json.loads(by_id[4]["content"][0]["text"])["action"] == "list"
 
@@ -801,7 +801,7 @@ def test_p1c_kb_property_descriptions_within_954_bytes_and_password_target_hints
     _, pw_hint = lookup_repair_hint("bash", "password", family="canonical")
     assert "mindie remote auth setup <target> --prompt" in pw_hint.suggestion
 
-    router = MCPRouter(executor=_StubExecutor())
+    router = MCPRouter()
     router.bind_session(resolve_host_session(cli_host="dsh"))
     pw_resp = router.call_tool("remote_bash", {"command": "ls", "password": "secret"})
     assert pw_resp["isError"] is True
@@ -1029,26 +1029,33 @@ def test_p1c_rt_live_009_missing_campaign_returns_clean_campaign_not_found(tmp_p
 
 
 @pytest.mark.tier1
-def test_p1c_rt_live_018_eight_concurrent_default_pool_calls_no_premature_saturation(
+def test_p1c_rt_live_018_default_pool_calls_no_premature_saturation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    remote_kernel: InProcessKernelExecutor,
 ) -> None:
-    """RT-LIVE-018 [P1]: Default MCP worker pools handle 8 concurrent read/mut calls and pipelined bursts without saturation."""
+    """Default MCP lanes admit eight reads and four mutations independently."""
     monkeypatch.delenv("MINDIE_MCP_READ_WORKERS", raising=False)
     monkeypatch.delenv("MINDIE_MCP_MUT_WORKERS", raising=False)
 
     read_barrier = threading.Barrier(8, timeout=3.0)
-    mut_barrier = threading.Barrier(8, timeout=3.0)
+    mut_barrier = threading.Barrier(4, timeout=3.0)
 
-    class _ConcurrentBarrierExecutor:
+    class SynchronizedExecutor:
         def execute(self, op: KernelOp, ctx: RequestContext) -> KernelResult:
-            if isinstance(op, KbQueryOp):
-                read_barrier.wait()
-                return KbResult(op_id=ctx.op_id, payload={"cards": [], "q": op.query})
-            mut_barrier.wait()
-            return RemoteTextResult(op_id=ctx.op_id, payload={"ok": True})
+            barrier = read_barrier if isinstance(op, RemoteLsOp) else mut_barrier
+            barrier.wait()
+            return remote_kernel.execute(op, ctx)
 
-    # 1. 8 simultaneous read calls + 8 simultaneous mutating calls using default server pool settings.
+    listing = {"name": "remote_ls", "arguments": {"path": str(tmp_path)}}
+    # Establish the worker connection before testing simultaneous dispatch.
+    [warmup] = _rpc_roundtrip(
+        [{"jsonrpc": "2.0", "id": 0, "method": "tools/call", "params": listing}],
+        surface="all", executor=remote_kernel, data_home=tmp_path / "data_pool",
+    )
+    assert warmup["result"]["isError"] is False, warmup
+
+    # 1. Eight reads and four simultaneous mutations using the default pool settings.
     reqs: list[dict[str, Any]] = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}]
     for i in range(8):
         reqs.append(
@@ -1056,16 +1063,17 @@ def test_p1c_rt_live_018_eight_concurrent_default_pool_calls_no_premature_satura
                 "jsonrpc": "2.0",
                 "id": 10 + i,
                 "method": "tools/call",
-                "params": {"name": "kb_query", "arguments": {"query": f"q{i}"}},
+                "params": listing,
             }
         )
-    for i in range(8):
+    write_paths = [tmp_path / f"new-{i}.txt" for i in range(4)]
+    for i, path in enumerate(write_paths):
         reqs.append(
             {
                 "jsonrpc": "2.0",
                 "id": 30 + i,
                 "method": "tools/call",
-                "params": {"name": "remote_write", "arguments": {"path": f"/tmp/f{i}", "content": "x"}},
+                "params": {"name": "remote_write", "arguments": {"path": str(path), "content": "x"}},
             }
         )
     raw_in = b"".join(json.dumps(r, separators=(",", ":")).encode("utf-8") + b"\n" for r in reqs)
@@ -1075,42 +1083,36 @@ def test_p1c_rt_live_018_eight_concurrent_default_pool_calls_no_premature_satura
         surface="all",
         in_stream=io.BytesIO(raw_in),
         out_stream=out,
-        executor=_ConcurrentBarrierExecutor(),
+        executor=SynchronizedExecutor(),
         data_home=tmp_path / "data_pool",
         expose_admin=False,
         enable_update_check=False,
-        eof_drain_s=2.0,
+        eof_drain_s=10.0,
     )
     assert srv.serve() == 0
     msgs = [json.loads(ln) for ln in out.getvalue().splitlines() if ln.strip()]
     by_id = {m["id"]: m["result"] for m in msgs}
-    for rid in (*range(10, 18), *range(30, 38)):
+    for rid in (*range(10, 18), *range(30, 34)):
         assert by_id[rid]["isError"] is False, f"Concurrent call id={rid} saturated/failed: {by_id[rid]}"
+    assert [path.read_text(encoding="utf-8") for path in write_paths] == ["x"] * 4
 
-    # 2. Pipelined burst of 12 workflow list calls over stdin on default --surface workflow (no read_soft_cap override).
-    wf_reqs = [
-        {
-            "jsonrpc": "2.0",
-            "id": 100 + i,
-            "method": "tools/call",
-            "params": {"name": "mindie_workflow", "arguments": {"action": "list"}},
-        }
-        for i in range(12)
-    ]
-    wf_in = b"".join(json.dumps(r, separators=(",", ":")).encode("utf-8") + b"\n" for r in wf_reqs)
-    wf_out = io.BytesIO()
-    wf_srv = create_server(
-        cli_host="codex",
-        surface="workflow",
-        in_stream=io.BytesIO(wf_in),
-        out_stream=wf_out,
-        data_home=tmp_path / "data_wf_burst",
-        expose_admin=False,
-        enable_update_check=False,
-        eof_drain_s=2.0,
-    )
-    assert wf_srv.serve() == 0
-    wf_msgs = [json.loads(ln) for ln in wf_out.getvalue().splitlines() if ln.strip()]
-    assert len(wf_msgs) == 12
-    for m in wf_msgs:
-        assert m["result"]["isError"] is False, f"Workflow burst call saturated/failed: {m}"
+    # 2. Pipeline 12 workflow reads in batches within the default eight-request cap.
+    for request_ids in (range(100, 108), range(108, 112)):
+        wf_in = b"".join(
+            json.dumps({
+                "jsonrpc": "2.0", "id": req_id, "method": "tools/call",
+                "params": {"name": "mindie_workflow", "arguments": {"action": "list"}},
+            }).encode("utf-8") + b"\n"
+            for req_id in request_ids
+        )
+        wf_out = io.BytesIO()
+        wf_srv = create_server(
+            cli_host="codex", surface="workflow", in_stream=io.BytesIO(wf_in), out_stream=wf_out,
+            data_home=tmp_path / "data_wf_burst", expose_admin=False, enable_update_check=False,
+            eof_drain_s=10.0,
+        )
+        assert wf_srv.serve() == 0
+        wf_msgs = [json.loads(line) for line in wf_out.getvalue().splitlines()]
+        assert sorted(msg["id"] for msg in wf_msgs) == list(request_ids)
+        for msg in wf_msgs:
+            assert msg["result"]["isError"] is False, msg

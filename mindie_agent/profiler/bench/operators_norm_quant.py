@@ -48,11 +48,13 @@ from .operators_common import (
     cold_ring_slot_count,
     device_of,
     dim_int,
+    dims_2d,
     element_bytes,
     ensure_vllm_ascend_custom_ops,
     ones,
     raise_unmodeled,
     record_actual_shape,
+    require_declared_dtype,
     require_kernel,
     require_npu_surface,
     resolve_case_dtype,
@@ -62,7 +64,6 @@ from .operators_common import (
     resolved_kernel_name,
     shape_of,
     slice_ring_tensors,
-    torch_dtype,
     upstream_2d_input,
     upstream_inputs,
     view_upstream_operand,
@@ -113,6 +114,7 @@ def _norm_builder(
 ) -> Callable[[Any, Mapping[str, Any], Mapping[str, Any]], Callable[[], Any]]:
     def build(torch: Any, case: Mapping[str, Any], context: Mapping[str, Any]) -> Callable[[], Any]:
         dynamic_add = None
+        resolved_add = None
         if builder == "add_rms_norm_quant":
             for candidate in candidates:
                 found = resolve_op(
@@ -121,13 +123,23 @@ def _norm_builder(
                 if callable(found):
                     if "dynamic" in candidate:
                         dynamic_add = found
+                        resolved_add = candidate
                     break
         effective_candidates = candidates
+        effective_modules = extra_modules
         soc_arch = str((context or {}).get("soc_arch") or (context or {}).get("arch") or "").strip().upper()
-        if builder == "rms_norm_quant" and soc_arch == "A5" and "npu_rms_norm_quant" in candidates:
-            effective_candidates = ("npu_rms_norm_quant", *(c for c in candidates if c != "npu_rms_norm_quant"))
-        elif builder == "rms_norm_quant" and soc_arch != "A5":
-            ensure_vllm_ascend_custom_ops(torch, context)
+        if builder == "rms_norm_quant":
+            if soc_arch == "A5":
+                if case.get("op") == "npu_rms_norm_quant":
+                    effective_candidates = ("npu_rms_norm_quant",)
+                else:
+                    # The legacy _C_ascend binding passes the older, multi-output
+                    # argument list to ACLNN. cann_ops_nn allocates y and scale
+                    # for the A5 single-output quantization ABI.
+                    effective_candidates = ("rms_norm_dynamic_quant",)
+                    effective_modules = ("cann_ops_nn",)
+            else:
+                ensure_vllm_ascend_custom_ops(torch, context)
         op = dynamic_add if callable(dynamic_add) else require_kernel(
             torch,
             case,
@@ -135,12 +147,12 @@ def _norm_builder(
             effective_candidates,
             builder=builder,
             upstream_abi=upstream_abi,
-            extra_modules=extra_modules,
+            extra_modules=effective_modules,
         )
         resolved = next((
             name for name in effective_candidates
             if resolve_op(
-                torch, name, context=context, extra_modules=extra_modules, allow_torch_attr=False
+                torch, name, context=context, extra_modules=effective_modules, allow_torch_attr=False
             ) is op
         ), str(getattr(op, "__name__", "") or ""))
         dynamic = "dynamic" in resolved or "dynamic" in str(getattr(op, "__name__", "") or "")
@@ -163,12 +175,12 @@ def _norm_builder(
         record_actual_shape(context, **actual_meta)
         eps = float(case.get("epsilon", OP_CFG["rms_norm_epsilon"]))
         dtype = resolve_case_dtype(torch, case)
-        eb = element_bytes(case.get("dtype", "bf16"))
+        eb = element_bytes(require_declared_dtype(case))
         io_tensors = int(OP_CFG["binary_io_tensor_count"]) if (add or gated) else 2
         slots = cold_ring_slot_count(case, context, total_elems * eb * io_tensors)
         x_ring = slice_ring_tensors(
             torch, context, num_slots=slots, dims=tensor_dims, dtype=dtype,
-            dtype_name=str(case.get("dtype", "bf16")), device=device,
+            dtype_name=require_declared_dtype(case), device=device,
         )
         w_ring = slice_ring_tensors(
             torch,
@@ -176,7 +188,7 @@ def _norm_builder(
             num_slots=slots,
             dims=(last_dim,),
             dtype=dtype,
-            dtype_name=str(case.get("dtype", "bf16")),
+            dtype_name=require_declared_dtype(case),
             device=device,
             fill_ones=True,
         )
@@ -187,7 +199,7 @@ def _norm_builder(
                 num_slots=slots,
                 dims=tensor_dims,
                 dtype=dtype,
-                dtype_name=str(case.get("dtype", "bf16")),
+                dtype_name=require_declared_dtype(case),
                 device=device,
             )
             if (add or gated)
@@ -244,9 +256,12 @@ def _norm_builder(
             return wrap_ring_step(slots, gated_step, retain_outputs=True)
         if add and quant:
             if callable(dynamic_add):
+                options: dict[str, Any] = {"epsilon": eps}
+                if soc_arch == "A5" and resolved_add == "npu_add_rms_norm_dynamic_quant":
+                    options["output_mask"] = [True, False]
                 return wrap_ring_step(
                     slots,
-                    lambda s: op(*norm_inputs(s), w_ring[s], epsilon=eps),
+                    lambda s: op(*norm_inputs(s), w_ring[s], **options),
                     retain_outputs=True,
                 )
             scales1 = ones(torch, last_dim, dtype=getattr(torch, FLOAT32, dtype), device=device)
@@ -309,7 +324,7 @@ def build_layer_norm(
     tensor_dims, actual_meta = resolve_nd_shape(case, context)
     last_dim = tensor_dims[-1]
     total_elems = math.prod(tensor_dims)
-    dtype_name = str(case.get("dtype") or "bf16").strip() or "bf16"
+    dtype_name = require_declared_dtype(case)
     record_actual_shape(context, dtype=dtype_name, **actual_meta)
     eps = float(case.get("epsilon", OP_CFG["rms_norm_epsilon"]))
     dtype = resolve_case_dtype(torch, case)
@@ -317,11 +332,11 @@ def build_layer_norm(
     slots = cold_ring_slot_count(case, context, total_elems * eb * 2)
     x_ring = slice_ring_tensors(
         torch, context, num_slots=slots, dims=tensor_dims, dtype=dtype,
-        dtype_name=str(case.get("dtype", "bf16")), device=device,
+        dtype_name=require_declared_dtype(case), device=device,
     )
     w_ring = slice_ring_tensors(
         torch, context, num_slots=slots, dims=(last_dim,), dtype=dtype,
-        dtype_name=str(case.get("dtype", "bf16")), device=device, fill_ones=True,
+        dtype_name=require_declared_dtype(case), device=device, fill_ones=True,
     )
     return wrap_ring_step(
         slots, lambda s: op(x_ring[s], (last_dim,), w_ring[s], None, eps), retain_outputs=True
@@ -340,7 +355,7 @@ def _gated_act_builder(
         in_dims = (*tensor_dims[:-1], tensor_dims[-1] * 2)
         total_elems = math.prod(tensor_dims)
         dtype = resolve_case_dtype(torch, case)
-        dtype_name = str(case.get("dtype") or "bf16").strip() or "bf16"
+        dtype_name = require_declared_dtype(case)
         record_actual_shape(
             context, dtype=dtype_name, **{**actual_meta, "actual_executed_shape": list(in_dims)}
         )
@@ -386,14 +401,14 @@ def _unary_act_builder(
         device = device_of(context)
         tensor_dims, actual_meta = resolve_nd_shape(case, context)
         total_elems = math.prod(tensor_dims)
-        dtype_name = str(case.get("dtype") or "bf16").strip() or "bf16"
+        dtype_name = require_declared_dtype(case)
         record_actual_shape(context, dtype=dtype_name, **actual_meta)
         dtype = resolve_case_dtype(torch, case)
         eb = element_bytes(dtype_name)
         slots = cold_ring_slot_count(case, context, total_elems * eb * 2)
         x_ring = slice_ring_tensors(
             torch, context, num_slots=slots, dims=tensor_dims, dtype=dtype,
-            dtype_name=str(case.get("dtype", "bf16")), device=device,
+            dtype_name=require_declared_dtype(case), device=device,
         )
         if pass_dim:
             return wrap_ring_step(slots, lambda s: op(x_ring[s], -1), retain_outputs=True)
@@ -406,7 +421,7 @@ def _quant_act_builder(
     *, builder: str, upstream_abi: str, candidates: Sequence[str], dequant: bool, dual: bool
 ) -> Callable[[Any, Mapping[str, Any], Mapping[str, Any]], Callable[[], Any]]:
     def build(torch: Any, case: Mapping[str, Any], context: Mapping[str, Any]) -> Callable[[], Any]:
-        raw_dt = str(case.get("dtype") or "bf16").strip().lower() or "bf16"
+        raw_dt = require_declared_dtype(case).lower()
         is_dyn_quant = (not dequant) and (not dual) and builder == "dynamic_quant"
         is_mxfp4 = is_dyn_quant and raw_dt == "mxfp4"
         is_mxfp8 = is_dyn_quant and raw_dt == "mxfp8"
@@ -458,21 +473,71 @@ def _quant_act_builder(
         last_dim = tensor_dims[-1]
         cols = last_dim * 2 if dual else last_dim
         in_dims = (*tensor_dims[:-1], cols)
-        in_name = INT32 if dequant else (BFLOAT16 if is_quant_target else str(case.get("dtype", "bf16")))
+        rows = math.prod(tensor_dims[:-1])
+        soc_arch = str(context.get("soc_arch") or context.get("arch") or "").strip().upper()
+        native_dequant_swiglu = dequant and builder == "dequant_swiglu_quant" and soc_arch == "A5"
+        native_dequant_situ = dequant and builder == "dequant_situ_quant"
+        float_inputs = {"bf16", BFLOAT16, "fp16", "float16", "fp32", FLOAT32}
+        if dequant and raw_dt in {INT32, INT8, "bf16", BFLOAT16}:
+            # The fused dequant kernel reads INT32 accumulators. Some cases label
+            # the INT8 result or the BF16 benchmark family in the dtype field.
+            in_name = INT32
+        elif is_quant_target:
+            # Dynamic-quant cases can declare the destination format as dtype.
+            dtypes = case.get("dtypes") or {}
+            declared = case.get("input_dtype") or shape_of(case).get("input_dtype") or dtypes.get("input")
+            if declared is None:
+                in_name = BFLOAT16
+            else:
+                in_name = str(declared).strip().lower()
+                if in_name not in float_inputs:
+                    raise ProfilerUsageError(f"bench_quant_activation_dtype_unsupported: {builder}: {in_name}")
+        elif not dequant and raw_dt in float_inputs:
+            in_name = raw_dt
+        else:
+            raise ProfilerUsageError(f"bench_quant_activation_dtype_unsupported: {builder}: {raw_dt}")
         record_actual_shape(
             context,
-            dtype=str(case.get("dtype", "bf16")),
+            dtype=raw_dt,
+            input_dtype=in_name,
             **{**actual_meta, "actual_executed_shape": list(in_dims)},
         )
-        in_dtype = (
-            getattr(torch, INT32, None) if dequant
-            else (torch_dtype(torch, BFLOAT16) if is_quant_target else resolve_case_dtype(torch, case))
-        )
+        in_dtype = resolve_case_dtype(torch, {"dtype": in_name})
         slots = cold_ring_slot_count(case, context, math.prod(in_dims) * element_bytes(in_name) * 2)
         x_ring = slice_ring_tensors(
             torch, context, num_slots=slots, dims=in_dims, dtype=in_dtype,
             dtype_name=in_name, device=device,
         )
+        if native_dequant_swiglu:
+            fp32_dt = resolve_case_dtype(torch, {"dtype": FLOAT32})
+            int8_dt = resolve_case_dtype(torch, {"dtype": INT8})
+            w_scale = ones(torch, cols, dtype=fp32_dt, device=device)
+            a_scale = ones(torch, rows, 1, dtype=fp32_dt, device=device)
+            q_scale = ones(torch, 1, last_dim, dtype=fp32_dt, device=device)
+            return wrap_ring_step(
+                slots,
+                lambda s: op(
+                    x_ring[s].reshape(rows, cols) if len(in_dims) > 2 else x_ring[s],
+                    weight_scale=w_scale, activation_scale=a_scale,
+                    quant_scale=q_scale, activate_left=True,
+                    # CANN 9.3 accepts an offset only in static quantization.
+                    quant_mode=1, dst_type=int8_dt,
+                ),
+                retain_outputs=True,
+            )
+        if native_dequant_situ:
+            fp32_dt = resolve_case_dtype(torch, {"dtype": FLOAT32})
+            w_scale = ones(torch, cols, dtype=fp32_dt, device=device)
+            a_scale = ones(torch, rows, dtype=fp32_dt, device=device)
+            return wrap_ring_step(
+                slots,
+                lambda s: op(
+                    x_ring[s].reshape(rows, cols) if len(in_dims) > 2 else x_ring[s],
+                    weight_scale=w_scale, activation_scale=a_scale,
+                    activate_left=True, quant_mode="dynamic",
+                ),
+                retain_outputs=True,
+            )
         if dequant:
             w_scale = ones(torch, cols, dtype=getattr(torch, FLOAT32, None), device=device)
             a_scale = ones(torch, *tensor_dims[:-1], dtype=getattr(torch, FLOAT32, None), device=device)
@@ -534,7 +599,7 @@ def build_situ_activation(
     tensor_dims, actual_meta = resolve_nd_shape(case, context)
     in_dims = (*tensor_dims[:-1], tensor_dims[-1] * 2)
     dtype = resolve_case_dtype(torch, case)
-    dtype_name = str(case.get("dtype") or "bf16").strip() or "bf16"
+    dtype_name = require_declared_dtype(case)
     record_actual_shape(
         context, dtype=dtype_name, **{**actual_meta, "actual_executed_shape": list(in_dims)}
     )
@@ -583,7 +648,7 @@ def build_silu_mul(
     tensor_dims, actual_meta = resolve_nd_shape(case, context)
     cols = tensor_dims[-1] * 2 if (fused is not None and shape.get("gated")) else tensor_dims[-1]
     in_dims = (*tensor_dims[:-1], cols)
-    dtype_name = str(case.get("dtype") or "bf16").strip() or "bf16"
+    dtype_name = require_declared_dtype(case)
     record_actual_shape(
         context, dtype=dtype_name, **{**actual_meta, "actual_executed_shape": list(in_dims)}
     )
@@ -593,7 +658,7 @@ def build_silu_mul(
     )
     x_ring = slice_ring_tensors(
         torch, context, num_slots=slots, dims=in_dims, dtype=dtype,
-        dtype_name=str(case.get("dtype", "bf16")), device=device,
+        dtype_name=require_declared_dtype(case), device=device,
     )
     return wrap_ring_step(slots, lambda s: silu_fn(x_ring[s]), retain_outputs=True)
 
@@ -617,7 +682,7 @@ def build_tensor_slice(
         dim_int(shape, "src_width", dim_int(shape, "input_width", default_src)),
     )
     src_dims = (*out_dims[:-1], src_last)
-    dtype_name = str(case.get("dtype") or "bf16").strip() or "bf16"
+    dtype_name = require_declared_dtype(case)
     dtype = resolve_case_dtype(torch, case)
     eb = element_bytes(dtype_name)
     record_actual_shape(
@@ -633,13 +698,18 @@ def build_tensor_slice(
         dtype_name=dtype_name, device=device,
     )
     last_axis = len(out_dims) - 1
-    npu_slice_fn = resolve_op(torch, "npu_slice", context=context, allow_torch_attr=False)
-    if callable(npu_slice_fn):
-        offsets = [0] * last_axis + [offset]
-        sizes = list(out_dims)
-        return wrap_ring_step(
-            slots, lambda s: npu_slice_fn(src_ring[s], offsets, sizes), retain_outputs=True
-        )
+    soc_arch = str((context or {}).get("soc_arch") or (context or {}).get("arch") or "").strip().upper()
+    # On Ascend 950 (A5), torch_npu.npu_slice is deprecated aclop-only and fails with ERR00007;
+    # dispatch directly to aclnn slice_copy (aclnnSliceV2) on A5.
+    is_a5 = soc_arch.startswith("A5") or "950" in soc_arch
+    if not is_a5:
+        npu_slice_fn = resolve_op(torch, "npu_slice", context=context, allow_torch_attr=False)
+        if callable(npu_slice_fn):
+            offsets = [0] * last_axis + [offset]
+            sizes = list(out_dims)
+            return wrap_ring_step(
+                slots, lambda s: npu_slice_fn(src_ring[s], offsets, sizes), retain_outputs=True
+            )
     slice_copy_fn = resolve_op(torch, "slice_copy", context=context, allow_torch_attr=True)
     if callable(slice_copy_fn):
         end = offset + out_last
@@ -853,3 +923,40 @@ NORM_QUANT_BUILDERS: dict[str, Callable[..., Callable[[], Any]]] = {
 }
 
 __all__ = ["NORM_QUANT_BUILDERS"]
+
+
+def build_dynamic_mx_quant(
+    torch: Any, case: Mapping[str, Any], context: Mapping[str, Any],
+) -> Callable[[], Any]:
+    op = require_kernel(
+        torch, case, context, ("npu_dynamic_mx_quant",),
+        builder="dynamic_mx_quant", upstream_abi="aclnnDynamicMxQuant",
+    )
+    if case["output_dtype"] != "mxfp8":
+        raise ProfilerUsageError("profiled dynamic MX quant requires explicit mxfp8 output")
+    tokens, width = dims_2d(case)
+    x = torch.ones((tokens, width), dtype=resolve_case_dtype(torch, case), device=device_of(context))
+    dst = resolve_npu_dtype(torch, context, "float8_e4m3fn")
+    if dst is None:
+        raise ProfilerUsageError("dynamic MX quant requires the native float8_e4m3fn dtype")
+    return lambda: op(x, dst_type=dst)
+
+
+def build_rmsnorm_matmul(
+    torch: Any, case: Mapping[str, Any], context: Mapping[str, Any],
+) -> Callable[[], Any]:
+    op = require_kernel(
+        torch, case, context, ("npu_rms_norm",),
+        builder="rmsnorm_matmul", upstream_abi="aclnnRmsNorm",
+    )
+    tokens, width = dims_2d(case)
+    dtype, device = resolve_case_dtype(torch, case), device_of(context)
+    x = torch.ones((tokens, width), dtype=dtype, device=device)
+    gamma = torch.ones((width,), dtype=dtype, device=device)
+    weight = torch.ones((width, width), dtype=dtype, device=device)
+
+    def enqueue() -> Any:
+        normalized, _ = op(x, gamma, epsilon=1e-6)
+        return torch.mm(normalized, weight)
+
+    return enqueue

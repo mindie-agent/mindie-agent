@@ -25,26 +25,34 @@
 """
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Hashable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, NewType
+from typing import NewType, TypeAlias
+
+from mindie_agent.sim.ir.bindings import CanonicalValueEncoder
+from mindie_agent.sim.ir.op_domain_contracts import DeclarationSource
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 
 from .common import ModelingError, UnmodeledCapabilityError
-from .compute_arch import ComputeArchSpec, DataPath, canonical_format
+from .compute_arch import ComputeArchSpec, DataPath
 from .compute_arch_presets import preset_datapath_parts
-from .compute_peak_aliases import matrix_peak
+from .compute_peak_aliases import canonical_format, matrix_peak
 from .device_input import (
-    DeviceInput,
     DispatchSyncSpec,
     MemoryAccessSpec,
     StarsSpec,
     SubtileWaveSpec,
+    TransferChannels,
 )
-from .hardware import Device, Link
-from .hardware_links import CollectiveBandSpec, validate_protocol_bands
+from .hardware import ChannelRecords, Device, transfer_channel_records
+from .hardware_links import CollectiveBandSpec, Link, validate_protocol_bands
+from .invocation import InvocationTiming
+from .json_wire import JsonObject, JsonValue
 
 ArchId = NewType("ArchId", str)
 DieSpec = Device
+OwnerSelection: TypeAlias = int | tuple[int, ...] | list[int] | Mapping[str, int]
+TileSelection: TypeAlias = int | tuple[int, ...] | list[int]
 
 GENERIC_ARCH_ID = ArchId("generic")
 L0C_TO_UB_OUTPUT_PATH = "l0c_to_ub"
@@ -57,12 +65,18 @@ DAV_2201_FUSED_L1_RESERVE_BYTES = 256
 
 @dataclass(frozen=True, slots=True)
 class SourceRef:
-    """Verified upstream source file provenance for a modeled mechanism."""
+    """An upstream source reference. Governed operator pins require a revision and digest."""
 
     repository: str
     revision: str
     relative_path: str
     source_sha256: str
+
+    def to_declaration(self, name: str) -> DeclarationSource:
+        return DeclarationSource(
+            name=name, repository=self.repository, revision=self.revision,
+            path=self.relative_path, sha256=self.source_sha256,
+        )
 
     def to_dict(self) -> dict[str, str]:
         return {
@@ -72,13 +86,24 @@ class SourceRef:
             "source_sha256": self.source_sha256,
         }
 
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "relative_path": encode(self.relative_path),
+            "repository": encode(self.repository),
+            "revision": encode(self.revision),
+            "source_sha256": encode(self.source_sha256),
+        }
+
 
 @dataclass(frozen=True, slots=True)
 class ComputeArchIdentity:
     """Explicit compute architecture identity bound to its declared spec."""
 
     arch_id: ArchId
-    declared: ComputeArchSpec | None
+    declared: Slot[ComputeArchSpec]
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {"arch_id": encode(self.arch_id), "declared": encode(self.declared)}
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,6 +114,13 @@ class StarsQueueSpec:
     slots_per_die: int
     descriptor_path: DataPath
 
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "descriptor_path": encode(self.descriptor_path),
+            "resource": encode(self.resource),
+            "slots_per_die": encode(self.slots_per_die),
+        }
+
 
 @dataclass(frozen=True, slots=True)
 class RoutePlan:
@@ -98,8 +130,14 @@ class RoutePlan:
     destination: str
     path: DataPath
     representation: str = ""
-    owner_group: Any = None
-    tile: Any = None
+    owner_group: Slot[OwnerSelection] = EMPTY_SLOT
+    tile: Slot[TileSelection] = EMPTY_SLOT
+
+
+@dataclass(frozen=True, slots=True)
+class KernelBufferUse:
+    simt: bool = False
+    fused: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,26 +151,66 @@ class DatapathCapabilitySpec:
     usable_paths: tuple[DataPath, ...]
     matrix_output_paths: frozenset[str]
     ub_peer_edges: tuple[tuple[int, int], ...]
-    stars: StarsQueueSpec | None
+    stars: Slot[StarsQueueSpec] = EMPTY_SLOT
     simt_ub_carveout_bytes: int = 0
     subtile_wave: tuple[SubtileWaveSpec, ...] = ()
-    dispatch_sync: DispatchSyncSpec | None = None
+    dispatch_sync: Slot[DispatchSyncSpec] = EMPTY_SLOT
     hbm_rw_alpha: float = 0.0
-    hbm_read_bytes_per_s: float = 0.0
-    hbm_write_bytes_per_s: float = 0.0
-    memory_access: MemoryAccessSpec | None = None
+    hbm_read_bytes_per_s: Slot[float] = EMPTY_SLOT
+    hbm_write_bytes_per_s: Slot[float] = EMPTY_SLOT
+    memory_access: Slot[MemoryAccessSpec] = EMPTY_SLOT
     buffers: tuple[tuple[str, int], ...] = ()
     compute_peaks: tuple[tuple[str, float], ...] = ()
     compute_peak_aliases: tuple[tuple[str, str], ...] = ()
+    sku: str = ""
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "aic_aiv_pairs": encode(self.aic_aiv_pairs),
+            "aic_count": encode(self.aic_count),
+            "aiv_count": encode(self.aiv_count),
+            "buffers": encode(self.buffers),
+            "compute_arch": encode(self.compute_arch),
+            "compute_peak_aliases": encode(self.compute_peak_aliases),
+            "compute_peaks": encode(self.compute_peaks),
+            "dispatch_sync": encode(self.dispatch_sync),
+            "hbm_read_bytes_per_s": encode(self.hbm_read_bytes_per_s),
+            "hbm_rw_alpha": encode(self.hbm_rw_alpha),
+            "hbm_write_bytes_per_s": encode(self.hbm_write_bytes_per_s),
+            "matrix_output_paths": encode(self.matrix_output_paths),
+            "memory_access": encode(self.memory_access),
+            "simt_ub_carveout_bytes": encode(self.simt_ub_carveout_bytes),
+            "sku": encode(self.sku),
+            "stars": encode(self.stars),
+            "subtile_wave": encode(self.subtile_wave),
+            "ub_peer_edges": encode(self.ub_peer_edges),
+            "usable_paths": encode(self.usable_paths),
+        }
 
     @property
     def arch_id(self) -> ArchId:
         return self.compute_arch.arch_id
 
     @property
-    def clock_hz(self) -> float | None:
+    def clock_hz(self) -> Slot[float]:
         declared = self.compute_arch.declared
-        return declared.clock_hz if declared is not None else None
+        return declared.value.clock_hz if declared.present else EMPTY_SLOT
+
+    def require_clock_hz(self) -> float:
+        clock = self.clock_hz
+        if not clock.present:
+            raise ModelingError(f"datapath_clock_undeclared:{self.arch_id}")
+        return clock.value
+
+    def require_hbm_read_bytes_per_s(self) -> float:
+        if not self.hbm_read_bytes_per_s.present:
+            raise ModelingError(f"datapath_hbm_read_undeclared:{self.arch_id}")
+        return self.hbm_read_bytes_per_s.value
+
+    def require_hbm_write_bytes_per_s(self) -> float:
+        if not self.hbm_write_bytes_per_s.present:
+            raise ModelingError(f"datapath_hbm_write_undeclared:{self.arch_id}")
+        return self.hbm_write_bytes_per_s.value
 
     def cube_peak(self, dtype: str) -> float:
         """Return the declared matrix peak (FLOP/s) for ``dtype`` without profile guessing."""
@@ -165,14 +243,14 @@ class DatapathCapabilitySpec:
             code=code, message=message,
         )
 
-    def _validate_route_owner(self, path: DataPath, src: str, dst: str, owner_group: Any) -> None:
+    def _validate_route_owner(self, path: DataPath, src: str, dst: str, owner_group: OwnerSelection) -> None:
         cross_core = set(path.reach) == {"aic", "aiv"}
         limit = self.aic_count if path.executor == "aic" else self.aiv_count
 
-        def valid(owner: Any, count: int) -> bool:
+        def valid(owner: int, count: int) -> bool:
             return type(owner) is int and 0 <= owner < count
 
-        if type(owner_group) is int:
+        if isinstance(owner_group, int):
             if valid(owner_group, limit) and (
                 not cross_core or any(
                     valid(aic, self.aic_count) and valid(aiv, self.aiv_count)
@@ -184,10 +262,14 @@ class DatapathCapabilitySpec:
         else:
             if isinstance(owner_group, Mapping):
                 named = "aic" in owner_group or "aiv" in owner_group
-                pair = tuple(owner_group.get(key) for key in (("aic", "aiv") if named else ("src", "dst")))
+                keys = ("aic", "aiv") if named else ("src", "dst")
+                pair = tuple(owner_group[key] for key in keys if key in owner_group)
+                if len(pair) != PAIR_ARITY:
+                    raise self._route_err(f"datapath_route_owner_invalid:{src}->{dst}",
+                                          "named routes require two integer owners")
             else:
                 named = False
-                pair = tuple(owner_group) if isinstance(owner_group, (tuple, list)) else ()
+                pair = tuple(owner_group)
             if cross_core:
                 if len(pair) != PAIR_ARITY or any(type(owner) is not int for owner in pair):
                     raise self._route_err(f"datapath_route_owner_invalid:{src}->{dst}",
@@ -209,19 +291,19 @@ class DatapathCapabilitySpec:
         tile: Sequence[int],
         representation: str,
         *,
-        producer_mode: str | None = None,
+        producer_mode: Slot[str] = EMPTY_SLOT,
     ) -> None:
         """Validate an M×N accumulator plane. An optional third extent describes the reduction."""
         if len(tile) not in (PAIR_ARITY, TILE_3D_ARITY):
             raise self._route_err("datapath_route_tile_invalid:l0c",
                                   "an accumulator tile requires M, N and optionally K")
         arch = self.compute_arch.declared
-        if arch is None or not arch.representation_supports(representation, "accumulator"):
+        if not arch.present or not arch.value.representation_supports(representation, "accumulator"):
             raise self._route_err(f"datapath_accumulator_unsupported:{representation}",
                                   "Fixpipe requires an accumulator representation")
-        if producer_mode is not None:
-            operand = canonical_format(producer_mode)
-            arch.native_mode("matrix", operand, representation)
+        if producer_mode.present:
+            operand = canonical_format(producer_mode.value)
+            arch.value.native_mode("matrix", operand, Slot.of(representation))
             wave = next((w for w in self.subtile_wave if w.native_mode == operand), None)
             if wave is None:
                 raise self._route_err(f"datapath_subtile_wave_undeclared:{operand}",
@@ -231,7 +313,7 @@ class DatapathCapabilitySpec:
                                       "accumulator shape violates the producing wave geometry")
 
     def _validate_route_tile(
-        self, path: DataPath, src: str, dst: str, rep: str, elem_bits: int, tile: Any, producer_mode: str | None
+        self, path: DataPath, src: str, dst: str, rep: str, elem_bits: int, tile: TileSelection, producer_mode: Slot[str]
     ) -> None:
         align = max(1, int(path.alignment_bytes or 1))
         if isinstance(tile, int) and not isinstance(tile, bool):
@@ -272,18 +354,20 @@ class DatapathCapabilitySpec:
 
     def route(
         self, src: str, dst: str, representation: str = "",
-        owner_group: Any = None, tile: Any = None, *, producer_mode: str | None = None,
+        owner_group: Slot[OwnerSelection] = EMPTY_SLOT,
+        tile: Slot[TileSelection] = EMPTY_SLOT,
+        *, producer_mode: Slot[str] = EMPTY_SLOT,
     ) -> RoutePlan:
         """Resolve a physical directed path or raise ``UnmodeledCapabilityError``."""
         rep = str(representation or "").strip().lower()
         declared_arch = self.compute_arch.declared
-        registry = ({item.name: item for item in declared_arch.representations}
-                    if declared_arch is not None else {})
+        registry = ({item.name: item for item in declared_arch.value.representations}
+                    if declared_arch.present else {})
         elem_bits = DEFAULT_ELEMENT_BITS
         if rep:
-            if declared_arch is not None and registry and rep not in registry:
+            if declared_arch.present and registry and rep not in registry:
                 try:
-                    rep = declared_arch.representation(rep).name
+                    rep = declared_arch.value.representation(rep).name
                 except ModelingError:
                     raise self._route_err(
                         f"datapath_route_representation_unknown:{rep}",
@@ -292,70 +376,54 @@ class DatapathCapabilitySpec:
             if rep in registry:
                 elem_bits = int(registry[rep].bits)
         candidates = [p for p in self.usable_paths if p.source == src and p.target == dst]
-        failure = None
+        failure: Slot[ModelingError] = EMPTY_SLOT
         for path in candidates:
             if rep and ((registry and not path.supports(rep, registry))
                         or (not registry and path.representations and rep not in path.representations)):
                 continue
             try:
-                if owner_group is not None:
-                    self._validate_route_owner(path, src, dst, owner_group)
-                if tile is not None:
-                    self._validate_route_tile(path, src, dst, rep, elem_bits, tile, producer_mode)
+                if owner_group.present:
+                    self._validate_route_owner(path, src, dst, owner_group.value)
+                if tile.present:
+                    self._validate_route_tile(path, src, dst, rep, elem_bits, tile.value, producer_mode)
             except ModelingError as exc:
-                failure = exc
+                failure = Slot.of(exc)
                 continue
             return RoutePlan(
                 source=src, destination=dst, path=path,
                 representation=rep, owner_group=owner_group, tile=tile,
             )
-        if failure is not None:
-            raise failure
+        if failure.present:
+            raise failure.value
         raise self._route_err(
             f"datapath_route_unsupported:{src}->{dst}",
             f"arch {self.arch_id} does not declare directed route {src}->{dst} (representation={rep or 'any'})",
         )
 
-    def usable_bytes(
-        self,
-        pool: str,
-        owner: Any = None,
-        kernel: Any = None,
-    ) -> int:
+    def usable_bytes(self, pool: str, *, kernel: KernelBufferUse = KernelBufferUse()) -> int:
         """Return per-owner capacity after any kernel ABI reservation."""
-        del owner
-        pool_key = str(pool).strip().lower()
-        capacity = dict(self.buffers).get(pool_key)
-        if capacity is None:
+        pool_key = pool.strip().lower()
+        buffers = dict(self.buffers)
+        if pool_key not in buffers:
             raise ModelingError(f"datapath_buffer_pool_undeclared:{pool_key}")
-        if isinstance(kernel, Mapping):
-            def _flag(key: str) -> Any:
-                return kernel.get(key)
-            abi = str(kernel.get("abi") or kernel.get("mode") or "").lower()
-        else:
-            def _flag(key: str) -> Any:
-                return getattr(kernel, key, False)
-            abi = (kernel if isinstance(kernel, str) else
-                   str(getattr(kernel, "abi", "") or getattr(kernel, "name", ""))).lower()
         reserve = 0
-        if pool_key == "ub" and (kernel is True or _flag("simt") or "simt" in abi):
+        if pool_key == "ub" and kernel.simt:
             reserve = self.simt_ub_carveout_bytes
-        elif (pool_key == "l1" and self.arch_id == "npu_arch_2201"
-              and (_flag("fused") or "fused" in abi)):
+        elif pool_key == "l1" and self.arch_id == "npu_arch_2201" and kernel.fused:
             reserve = DAV_2201_FUSED_L1_RESERVE_BYTES
-        return max(0, int(capacity) - reserve)
+        return max(0, buffers[pool_key] - reserve)
 
     @property
-    def stars_spec(self) -> StarsSpec | None:
-        """Return declared ``StarsSpec`` from ``dispatch_sync`` if present."""
-        return None if self.dispatch_sync is None else self.dispatch_sync.stars
+    def stars_spec(self) -> Slot[StarsSpec]:
+        """Return declared STARS synchronization settings when present."""
+        return Slot.of(self.dispatch_sync.value.stars) if self.dispatch_sync.present else EMPTY_SLOT
 
     @property
-    def signature(self) -> tuple:
+    def signature(self) -> tuple[Hashable, ...]:
         """Hashable structural capability identity for cache keys."""
         return self._signature(self.ub_peer_edges)
 
-    def _signature(self, peer_connectivity: tuple) -> tuple:
+    def _signature(self, peer_connectivity: tuple[Hashable, ...]) -> tuple[Hashable, ...]:
         return (
             self.compute_arch.arch_id,
             self.clock_hz,
@@ -366,9 +434,8 @@ class DatapathCapabilitySpec:
                    p.roles, p.representations, p.reach, p.buffer) for p in self.usable_paths),
             tuple(sorted(self.matrix_output_paths)),
             peer_connectivity,
-            (None if self.stars is None else (
-                self.stars.resource, self.stars.slots_per_die,
-                self.stars.descriptor_path.name)),
+            tuple((stars.resource, stars.slots_per_die, stars.descriptor_path.name)
+                  for stars in self.stars.entries),
             self.simt_ub_carveout_bytes,
             self.subtile_wave,
             self.dispatch_sync,
@@ -382,8 +449,23 @@ class DatapathCapabilitySpec:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class DeviceInput:
+    """Normalized typed device capability and supply summary."""
+
+    compute_arch: ComputeArchSpec
+    datapath: DatapathCapabilitySpec
+    kernel_invocations: tuple[tuple[str, InvocationTiming], ...]
+    transfer_channels: TransferChannels
+    rates: tuple[tuple[str, float], ...] = ()
+    units: tuple[tuple[str, int], ...] = ()
+    buffers: tuple[tuple[str, int], ...] = ()
+    peaks: tuple[tuple[str, float], ...] = ()
+    provenance: tuple[tuple[str, JsonValue], ...] = ()
+
+
 def _arch_identity(spec: ComputeArchSpec) -> ComputeArchIdentity:
-    declared = spec if spec.declared else None
+    declared = Slot.of(spec) if spec.declared else EMPTY_SLOT
     arch_id = ArchId(spec.preset) if spec.preset else GENERIC_ARCH_ID
     return ComputeArchIdentity(arch_id=arch_id, declared=declared)
 
@@ -415,23 +497,25 @@ def _matrix_output_paths(die: Device, usable_paths: tuple[DataPath, ...]) -> fro
     return declared
 
 
-def _stars_queue(die: Device, usable_paths: tuple[DataPath, ...]) -> StarsQueueSpec | None:
+def _stars_queue(die: Device, usable_paths: tuple[DataPath, ...]) -> Slot[StarsQueueSpec]:
     queues = dict(die.store_queues)
     raw = queues.get("stars_descriptor_queue")
     if not raw:
-        return None
+        return EMPTY_SLOT
     mapping = dict(raw)
-    slots = int(mapping.get("slots_per_die", 0))
+    if "slots_per_die" not in mapping:
+        return EMPTY_SLOT
+    slots = int(mapping["slots_per_die"])
     if slots < 1:
-        return None
+        return EMPTY_SLOT
     descriptor = next((p for p in usable_paths if p.sync == "event"), None)
     if descriptor is None:
-        return None
-    return StarsQueueSpec(
+        return EMPTY_SLOT
+    return Slot.of(StarsQueueSpec(
         resource=str(mapping.get("resource", "stars_descriptor_queue")),
         slots_per_die=slots,
         descriptor_path=descriptor,
-    )
+    ))
 
 
 def datapath_for_die(
@@ -447,9 +531,10 @@ def datapath_for_die(
     aiv_count = _aiv_count(die)
     local_paths, waves = preset_datapath_parts(spec.preset, die.subtile_wave)
     usable_paths = (*spec.paths, *local_paths)
-    hbm_rate = float(dict(die.rates).get("hbm", 0.0) or 0.0)
-    hbm_read = float(die.hbm_read_bytes_per_s) if die.hbm_read_bytes_per_s is not None else hbm_rate
-    hbm_write = float(die.hbm_write_bytes_per_s) if die.hbm_write_bytes_per_s is not None else hbm_rate
+    rates = dict(die.rates)
+    hbm_rate = Slot.of(rates["hbm"]) if "hbm" in rates else EMPTY_SLOT
+    hbm_read = die.hbm_read_bytes_per_s if die.hbm_read_bytes_per_s.present else hbm_rate
+    hbm_write = die.hbm_write_bytes_per_s if die.hbm_write_bytes_per_s.present else hbm_rate
     return DatapathCapabilitySpec(
         compute_arch=identity,
         aic_count=aic_count,
@@ -469,6 +554,7 @@ def datapath_for_die(
         buffers=tuple(die.buffers),
         compute_peaks=tuple((str(k), float(v)) for k, v in die.compute_peaks),
         compute_peak_aliases=tuple((str(k), str(v)) for k, v in die.compute_peak_aliases),
+        sku=die.sku,
     )
 
 
@@ -477,16 +563,15 @@ def device_input_for_die(
     /,
     *,
     links: Sequence[Link] = (),
-    transfer_channels: Mapping[str, Any] | Sequence[tuple[str, Any]] = (),
-    provenance: Mapping[str, object] | None = None,
+    transfer_channels: ChannelRecords = (),
+    provenance: Mapping[str, JsonValue] | tuple[()] = (),
 ) -> DeviceInput:
     """Build a typed ``DeviceInput`` normalized view for one physical die."""
     edges = ub_peer_edges_for_rank(die.rank, links, transfer_channels)
     datapath = datapath_for_die(die, ub_peer_edges=edges)
-    entries: tuple[tuple[str, tuple[tuple[str, object], ...]], ...] = (
-        tuple((str(k), tuple(sorted(dict(v).items()))) for k, v in transfer_channels.items())
-        if isinstance(transfer_channels, Mapping)
-        else tuple((str(k), tuple(v)) for k, v in transfer_channels)
+    entries = tuple(
+        (name, tuple(sorted(record.items())))
+        for name, record in transfer_channel_records(transfer_channels).items()
     )
     return DeviceInput(
         compute_arch=die.compute_arch,
@@ -497,29 +582,31 @@ def device_input_for_die(
         units=tuple(die.resource_units),
         buffers=tuple(die.buffers),
         peaks=tuple(die.compute_peaks),
-        provenance=tuple(sorted((str(k), v) for k, v in dict(provenance or {}).items())),
+        provenance=tuple(sorted((str(k), v) for k, v in dict(provenance).items())),
     )
 
 
 def ub_peer_edges_for_rank(
     rank: int,
     links: Sequence[Link] = (),
-    transfer_channels: Mapping[str, Any] | Sequence[tuple[str, Any]] = (),
+    transfer_channels: ChannelRecords = (),
 ) -> tuple[tuple[int, int], ...]:
     """Derive sorted directed UB direct-mesh peer edges ``(rank, peer)`` from ``links``."""
     if not links:
         return ()
     target = int(rank)
-    channels: dict[str, Any] = dict(transfer_channels)
+    channels = transfer_channel_records(transfer_channels)
     edges: set[tuple[int, int]] = set()
     for link in links:
         if target not in link.members:
             continue
         chan_low = str(link.channel).lower()
-        raw_record = channels.get(link.channel, ())
-        record: dict[str, Any] = dict(raw_record) if raw_record else {}
-        protocol = str(link.protocol or record.get("protocol") or "").strip().upper()
-        if link.scope in {"cross_node", "host"} or record.get("scope") in {"cross_node", "host"}:
+        record = channels.get(link.channel, {})
+        declared_protocol = record.get("protocol")
+        protocol = (link.protocol or (declared_protocol if isinstance(declared_protocol, str) else "")).strip().upper()
+        scope = record.get("scope")
+        if ((link.scope.present and link.scope.value in {"cross_node", "host"})
+                or (isinstance(scope, str) and scope in {"cross_node", "host"})):
             continue
         direct = (protocol == "UB" or protocol.startswith("UB_DIRECT")) if protocol else (
             chan_low in {"ub", "ub_mesh"} or chan_low.startswith("ub_direct"))
@@ -532,12 +619,12 @@ def ub_peer_edges_for_rank(
     return tuple(sorted(edges))
 
 
-def _arch_capability_key(spec: ComputeArchSpec) -> tuple:
+def _arch_capability_key(spec: ComputeArchSpec) -> tuple[Hashable, ...]:
     return (
-        spec.preset, spec.clock_hz,
+        spec.preset, spec.clock_hz.entries,
         tuple(
-            (s.name, s.unit, s.owner_axis, s.per_owner_rate, s.scale_with,
-             s.resource, s.clock_hz, s.cycles_per_unit)
+            (s.name, s.unit, s.owner_axis, s.per_owner_rate, s.scale_with.entries,
+             s.resource.entries, s.clock_hz.entries, s.cycles_per_unit.entries)
             for s in spec.instruction_services
         ),
         tuple((r.name, r.bits, r.roles, r.alignment_bytes) for r in spec.representations),
@@ -564,7 +651,7 @@ def _homogeneity_key(
     spec: DatapathCapabilitySpec,
     rank: int,
     stage_ranks: frozenset[int],
-) -> tuple:
+) -> tuple[Hashable, ...]:
     connectivity = _ub_relative_connectivity(rank, spec.ub_peer_edges, stage_ranks)
     return spec._signature(connectivity)
 
@@ -574,7 +661,7 @@ def datapath_for_devices(
     /,
     *,
     links: Sequence[Link] = (),
-    transfer_channels: Mapping[str, Any] | Sequence[tuple[str, Any]] = (),
+    transfer_channels: ChannelRecords = (),
 ) -> tuple[ComputeArchSpec, DatapathCapabilitySpec]:
     """Validate homogeneous ``compute_arch``, owner counts, and datapath across stage dies."""
     dies = tuple(devices)
@@ -611,6 +698,7 @@ __all__ = [
     "DieSpec",
     "DispatchSyncSpec",
     "GENERIC_ARCH_ID",
+    "KernelBufferUse",
     "MemoryAccessSpec",
     "RoutePlan",
     "SourceRef",

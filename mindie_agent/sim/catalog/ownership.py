@@ -28,30 +28,38 @@
 """
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING
 
+from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.model import ModelSpec
+from mindie_agent.sim.schema.model_types import QuantSpec
 from mindie_agent.sim.schema.parallel import ParallelSpec
 
+if TYPE_CHECKING:
+    from mindie_agent.sim.catalog.weight_terms import WeightTerm
 
-def external_shared_weight_terms(model: Any) -> list[Any]:
+
+def external_shared_weight_terms(model: ModelSpec) -> list[WeightTerm]:
     from mindie_agent.sim.catalog.draft_weights import draft_terms
 
-    if not model.is_standalone_draft or model.auxiliary is None:
+    if not model.is_standalone_draft or not model.auxiliary.present:
         return []
+    draft = model.auxiliary.value.dspark
+    if not draft.present:
+        raise ModelingError("standalone_draft_geometry_missing")
     return [
         term for term in draft_terms(
-            model.auxiliary.dspark, model, standalone_heads_only=True,
+            draft.value, model, standalone_heads_only=True,
         ) if not term.source_owned
     ]
 
 
 def external_shared_weight_bytes(
-    model: Any, parallel: ParallelSpec, node_ranks: int = 1,
+    model: ModelSpec, parallel: ParallelSpec, node_ranks: int = 1,
 ) -> float:
     from mindie_agent.sim.catalog.weight_terms import term_bytes
-    from mindie_agent.sim.schema.model_types import QuantSpec
 
-    quant = model.quant or QuantSpec("bf16")
+    quant = model.quant.value if model.quant.present else QuantSpec("bf16")
     return float(sum(
         term_bytes(term, quant, parallel, node_ranks)
         for term in external_shared_weight_terms(model)

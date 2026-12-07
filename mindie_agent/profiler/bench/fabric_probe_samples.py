@@ -376,6 +376,7 @@ def parse_fabric_probe_samples(
 
 # Injected verbatim into the standalone probe script (it owns ``PLAN``).
 SPLIT_HELPERS = r"""_FABRIC_ABI_MAP = {
+    "tensor_copy": "aclnnInplaceCopy",
     "all_reduce": "hcclAllReduce",
     "all_gather": "hcclAllGather",
     "reduce_scatter": "hcclReduceScatter",

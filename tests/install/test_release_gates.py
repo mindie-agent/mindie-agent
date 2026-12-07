@@ -16,6 +16,7 @@ import base64
 import gzip
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -25,8 +26,7 @@ import tarfile
 import time
 import tomllib
 import zipfile
-from pathlib import Path
-from typing import Any
+from pathlib import Path, PurePosixPath
 
 import pytest
 import yaml
@@ -37,6 +37,9 @@ from mindie_agent.install.channel import (
     parse_sha256sums,
 )
 from mindie_agent.install.plugins_gen import load_ssot
+from scripts.release import build_release as build_release_mod
+from scripts.release import check_r3_consumer as r3_mod
+from scripts.release import check_r7_wheel_smoke as r7_mod
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 RELEASE_DIR = REPO_ROOT / "scripts" / "release"
@@ -78,19 +81,11 @@ Minimal synthetic corpus unit for deterministic release-gate testing.
 """
 
 
-def _load_release_module(module_name: str, file_name: str) -> Any:
-    path = RELEASE_DIR / file_name
-    spec = importlib.util.spec_from_file_location(module_name, path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[module_name] = mod
-    spec.loader.exec_module(mod)
-    return mod
-
-
-build_release_mod = _load_release_module("_mindie_build_release", "build_release.py")
-r3_mod = _load_release_module("_mindie_check_r3", "check_r3_consumer.py")
-r7_mod = _load_release_module("_mindie_check_r7", "check_r7_wheel_smoke.py")
+def _stage_release_script(root: Path, script: Path) -> None:
+    for source in (script, SSOT_PATH):
+        staged = root / source.relative_to(REPO_ROOT)
+        staged.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, staged)
 
 
 def _sha256_file(path: Path) -> str:
@@ -104,6 +99,7 @@ def _make_synthetic_wheel(
     requires_dist: tuple[str, ...] = ("PyYAML>=6.0,<7", "packaging>=24.0"),
     extra_files: dict[str, bytes] | None = None,
     compress_type: int = zipfile.ZIP_DEFLATED,
+    bootstrap: str = "builtin = mindie_agent.sim.stacks.registry:register_stack_hooks",
 ) -> Path:
     dest_dir.mkdir(parents=True, exist_ok=True)
     whl_path = dest_dir / f"mindie_agent-{version}-py3-none-any.whl"
@@ -118,6 +114,13 @@ def _make_synthetic_wheel(
     files: dict[str, bytes] = {
         "mindie_agent/__init__.py": f'__version__ = "{version}"\n'.encode(),
         f"{dist_info}/METADATA": ("\n".join(meta_lines) + "\n").encode("utf-8"),
+        f"{dist_info}/entry_points.txt": (
+            "[console_scripts]\n"
+            "mindie = mindie_agent.cli:main\n"
+            "mindie-agent = mindie_agent.cli:main\n"
+            "mindie-askpass = mindie_agent.remote.auth:askpass_main\n"
+            + (f"\n[mindie_agent.sim.bootstrap]\n{bootstrap}\n" if bootstrap else "")
+        ).encode("utf-8"),
         f"{dist_info}/WHEEL": (
             b"Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
         ),
@@ -256,7 +259,7 @@ def test_mindie_host_js_core_line_budget_zero_deps_and_node_test(tmp_path: Path)
         cwd=REPO_ROOT,
         env=env,
         capture_output=True,
-        text=True,
+        encoding="utf-8",
         timeout=30,
         check=False,
     )
@@ -370,10 +373,6 @@ def test_repo_wide_zero_legacy_github_ascend_origin_and_unified_channel_defaults
 @pytest.mark.tier1
 def test_build_release_host_compat_loaded_dynamically_from_ssot(tmp_path: Path) -> None:
     """BLOCKER-03: remove DEFAULT_HOST_COMPAT and load host_compat dynamically from <repo_root>/plugins/ssot.yaml."""
-    assert not hasattr(build_release_mod, "DEFAULT_HOST_COMPAT"), (
-        "Hardcoded DEFAULT_HOST_COMPAT must be physically deleted from build_release.py"
-    )
-
     valid_whl = _make_synthetic_wheel(tmp_path / "whl")
     bundle_path, _, _ = _make_synthetic_corpora_bundle(tmp_path / "corpora_bundle")
 
@@ -409,27 +408,40 @@ def test_build_release_host_compat_loaded_dynamically_from_ssot(tmp_path: Path) 
         host_overrides={"wb": ">=5.1.0,<9.0.0"},
     )
     rel_fake = tmp_path / "rel_fake"
-    build_release_mod.build_release(
-        output_dir=rel_fake,
-        wheel_path=valid_whl,
-        repo_root=fake_repo,
-        corpora_bundle=bundle_path,
+    staged = tmp_path / "staged"
+    _stage_release_script(staged, RELEASE_DIR / "build_release.py")
+    proc = subprocess.run(
+        [
+            sys.executable, "-B", "-c",
+            "import sys; from scripts.release import build_release; "
+            "assert not hasattr(build_release, 'DEFAULT_HOST_COMPAT'); "
+            "raise SystemExit(build_release.main(sys.argv[1:]))",
+            "--wheel", str(valid_whl), "--repo-root", str(fake_repo),
+            "--corpora-bundle", str(bundle_path), "--output-dir", str(rel_fake),
+        ],
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join((str(staged), str(REPO_ROOT)))},
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
     )
+    assert proc.returncode == 0, proc.stderr
     ch_fake = json.loads((rel_fake / "release-channel.json").read_text(encoding="utf-8"))
     assert ch_fake["host_compat"]["wb"] == ">=5.1.0,<9.0.0"
 
 
 @pytest.mark.tier1
 def test_build_release_positive_from_source_and_in_repo_corpora(tmp_path: Path) -> None:
-    """Full source build auto-packs REPO_ROOT/corpora, keeps wheel <1 MiB & corpora-free, and passes R3."""
+    """Full source build packages the release feed, meets the wheel size limit, and passes R3."""
     rel_src = tmp_path / "rel_src"
-    res = build_release_mod.build_release(output_dir=rel_src, repo_root=REPO_ROOT)
+    res = build_release_mod.build_release(output_dir=rel_src, repo_root=REPO_ROOT, single_platform_dev=True)
 
     assert not (REPO_ROOT / "dist").exists(), "build_release must never pollute repo dist/"
     assert not (REPO_ROOT / "build").exists(), "build_release must never pollute repo build/"
     assert res.audit.version == "0.2.0"
     assert res.audit.compressed_bytes < build_release_mod.MAX_WHEEL_BYTES, (
-        f"Layout S1 wheel must remain <12 MiB compressed (corpora physically separated), got {res.audit.compressed_bytes} B"
+        f"Layout S1 wheel must remain <12 MiB compressed, got {res.audit.compressed_bytes} B"
     )
     assert res.audit.unpacked_bytes < build_release_mod.MAX_WHEEL_UNPACKED_BYTES
     assert set(res.audit.core_dependencies) == {"pyyaml", "packaging"}
@@ -437,6 +449,14 @@ def test_build_release_positive_from_source_and_in_repo_corpora(tmp_path: Path) 
     assert res.wheelhouse_archive.is_file()
     assert res.sha256sums_path.is_file()
     assert res.channel_path.is_file()
+    assert {wheel.name.split("-", 1)[0] for wheel in res.wheelhouse_dir.glob("*-py3-none-any.whl")} == {
+        "mindie_agent", "packaging", "pyyaml",
+    }
+    with tarfile.open(res.sdist_archive, "r:gz") as source:
+        members = source.getnames()
+    assert [name for name in members if "/formal/" in name or name.endswith(("/check_lean_no_sorry.py", "/test.mjs"))] == []
+    assert "mindie_agent-0.2.0/scripts/release/build_release.py" in members
+    assert "mindie_agent-0.2.0/mindie_agent/_bundled/corpora.tar.gz" in members
 
     # In-repo ./corpora/ auto-packaged to mindie-corpora-0.2.0.tar.gz with real digest & size.
     expected_corpora_archive = rel_src / "mindie-corpora-0.2.0.tar.gz"
@@ -471,7 +491,7 @@ def test_build_release_positive_from_source_and_in_repo_corpora(tmp_path: Path) 
     }
     assert ch_obj["host_compat"] == load_ssot(SSOT_PATH).host_compat_map()
 
-    # Core wheel contains required bundled host files and ZERO corpora/ or test.mjs members.
+    # Both wheel builders include the required host files and the released corpus feed.
     built_whl = next(res.wheelhouse_dir.glob("mindie_agent-*.whl"))
     assert built_whl.name == "mindie_agent-0.2.0-py3-none-any.whl"
     expected_bundled = {
@@ -484,22 +504,27 @@ def test_build_release_positive_from_source_and_in_repo_corpora(tmp_path: Path) 
         "mindie_agent/install/_bundled/mindie-host-js/index.d.ts",
         "mindie_agent/install/_bundled/skills/mindie-optimize/SKILL.md",
     }
-    with zipfile.ZipFile(built_whl, "r") as zf:
-        members = set(zf.namelist())
-    assert expected_bundled <= members, f"Missing bundled members: {sorted(expected_bundled - members)}"
-    assert not any(m.endswith("test.mjs") for m in members), "test.mjs must never enter wheel"
-    assert not any(
-        m == "corpora" or m.startswith("corpora/") or "/corpora/" in m for m in members
-    ), "corpora/ must never enter mindie_agent wheel"
-
     stdlib_whl = build_release_mod._build_wheel_pure_stdlib(REPO_ROOT, tmp_path / "stdlib_whl")
-    with zipfile.ZipFile(stdlib_whl, "r") as zf:
-        stdlib_members = set(zf.namelist())
-    assert expected_bundled <= stdlib_members
-    assert not any(m.endswith("test.mjs") for m in stdlib_members)
-    assert not any(
-        m == "corpora" or m.startswith("corpora/") or "/corpora/" in m for m in stdlib_members
-    ), "corpora/ must never enter pure-stdlib mindie_agent wheel"
+    assert build_release_mod.validate_wheel(stdlib_whl).version == res.audit.version
+    with tarfile.open(expected_corpora_archive, "r:gz") as archive:
+        release_feed = {}
+        for member in archive:
+            with archive.extractfile(member) as stream:
+                release_feed[member.name] = stream.read()
+
+    for wheel in (built_whl, stdlib_whl):
+        with zipfile.ZipFile(wheel) as archive:
+            members = set(archive.namelist())
+            assert expected_bundled <= members, f"Missing bundled members: {sorted(expected_bundled - members)}"
+            assert not any(m.endswith("test.mjs") for m in members), "test.mjs must never enter wheel"
+            assert not any("corpora" in PurePosixPath(name.lower()).parts for name in members)
+            bundled_feed = archive.read("mindie_agent/_bundled/corpora.tar.gz")
+        with tarfile.open(fileobj=io.BytesIO(bundled_feed), mode="r:gz") as feed:
+            bundled_files = {}
+            for member in feed:
+                with feed.extractfile(member) as stream:
+                    bundled_files[member.name] = stream.read()
+            assert bundled_files == release_feed
 
     # Full R3 consumer gate passes on the built source+corpora release.
     r3_report = r3_mod.check_r3_release(release_dir=rel_src)
@@ -899,8 +924,12 @@ def test_r3_consumer_positive_passes_built_release(tmp_path: Path) -> None:
     assert report.checks["corpora_placeholder_rejected"] is True
     assert report.channel_lines < 30
 
+    staged = tmp_path / "staged"
+    _stage_release_script(staged, RELEASE_DIR / "check_r3_consumer.py")
     cli_ok = subprocess.run(
-        [sys.executable, str(RELEASE_DIR / "check_r3_consumer.py"), "--release-dir", str(rel_dir), "--json"],
+        [sys.executable, "-B", "-m", "scripts.release.check_r3_consumer", "--release-dir", str(rel_dir), "--json"],
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join((str(staged), str(REPO_ROOT)))},
         capture_output=True,
         text=True,
         timeout=30,
@@ -1078,13 +1107,17 @@ def test_r7_wheel_smoke_end_to_end_real_wheel(tmp_path: Path) -> None:
     proc = subprocess.run(
         [
             sys.executable,
+            "-B",
+            "-X",
+            "utf8",
             str(RELEASE_DIR / "check_r7_wheel_smoke.py"),
             "--wheelhouse",
             str(rel.wheelhouse_archive),
             "--json",
         ],
+        env={**os.environ, "PYTHONUTF8": "1"},
         capture_output=True,
-        text=True,
+        encoding="utf-8",
         timeout=120,
         check=False,
     )
@@ -1128,3 +1161,11 @@ def test_r7_wheel_smoke_rejects_corrupt_stdout_wheel(tmp_path: Path) -> None:
         )
         == 1
     )
+
+
+@pytest.mark.tier0
+@pytest.mark.parametrize("bootstrap", ["", "builtin = mindie_agent.sim.stacks.registry:wrong_hook"])
+def test_wheel_audit_rejects_missing_or_wrong_sim_bootstrap(tmp_path: Path, bootstrap: str) -> None:
+    wheel = _make_synthetic_wheel(tmp_path, bootstrap=bootstrap)
+    with pytest.raises(build_release_mod.ReleaseBuildError, match=r"mindie_agent\.sim\.bootstrap"):
+        build_release_mod.validate_wheel(wheel)

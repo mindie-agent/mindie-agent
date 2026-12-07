@@ -39,6 +39,9 @@ import math
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from mindie_agent.profiler.sources import _dfx_trace
+from mindie_agent.profiler.sources.values import bounded_sequence
+
 from .op_abi_numeric import _num, _strict_tokens, numeric_list
 from .op_abi_padding_rules import (
     synthesize_group_list,
@@ -46,7 +49,6 @@ from .op_abi_padding_rules import (
     validate_group_list,
     validate_sequence_lengths,
 )
-from mindie_agent.profiler.sources.values import bounded_sequence
 
 TND_LAYOUTS = frozenset({"TND", "TND_NZ"})
 BATCHED_LAYOUTS = frozenset({"BSH", "BSND", "BNSD", "BSND_NZ"})
@@ -346,7 +348,8 @@ def _sequence_charge(entry, attrs, inputs, layout_rule, bucket, mode, device,
 def _padding_tax(paid: int, logical: int) -> float | None:
     try:
         number = 100.0 * (paid / logical) if logical else 0.0
-    except OverflowError:
+    except OverflowError as exc:
+        _dfx_trace.record_degraded("op_abi_padding_tax_overflow", str(exc))
         return None
     return round(number, 4) if math.isfinite(number) else None
 

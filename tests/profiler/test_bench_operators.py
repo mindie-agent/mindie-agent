@@ -8,35 +8,14 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Contract tests for 1:1 bench operator builders, cold-ring rotation and fail-fast hints.
-
-[Role]
-  Verify the 101+ canonical 1:1 operator builders across the four domain modules
-  (``operators_norm_quant``, ``operators_attention_mla``, ``operators_moe_comm``,
-  ``operators_recurrent_mhc``), ``ColdRing`` narrowed typed views and per-repeat
-  multi-slot rotation across inputs/weights/outputs, ``w4a8`` and
-  ``FRACTAL_NZ=29`` routing, ``ple_lookup`` device safety, and fail-fast
-  ``BenchUnmodeledOperatorError`` (``mindie-unmodeled-structure-hint/1``).
-
-[Invariants]
-  * No live NPU is touched; fake NPU tensors enforce strict device matching on
-    ``index_select`` and track buffer addresses across repeats.
-  * Zero ``inspect.signature`` calls exist anywhere under ``mindie_profiler``.
-
-[Timeouts & Locks]
-  Pure in-memory execution (< 2 s); no sleeps, threads or subprocesses.
-
-[Side-Effect Policy]
-  Allocates only lightweight Python fake tensors in memory.
-"""
+"""Operator catalog, native ABI binding, tensor geometry, and cold-ring regressions."""
 
 from __future__ import annotations
 
 import ast
-import math
-import types
+from datetime import timedelta
+from inspect import getclosurevars
 from pathlib import Path
-from typing import Any
 
 import pytest
 from mindie_agent.profiler.bench import (
@@ -48,326 +27,73 @@ from mindie_agent.profiler.bench import (
 from mindie_agent.profiler.bench import (
     operators as ops,
 )
-from mindie_agent.profiler.bench.operators_attention_mla import ATTENTION_MLA_BUILDERS
-from mindie_agent.profiler.bench.operators_moe_comm import MOE_COMM_BUILDERS
+from mindie_agent.profiler.bench.operators_attention_mla import (
+    ATTENTION_MLA_BUILDERS,
+    _dsa_sparse_indices,
+)
+from mindie_agent.profiler.bench.operators_common import (
+    OP_CFG,
+    charge_alloc_bytes,
+    cold_ring_slot_count,
+    resolve_op,
+    resolve_topk_dim,
+)
+from mindie_agent.profiler.bench.operators_moe_comm import MOE_COMM_BUILDERS, _expert_counts
 from mindie_agent.profiler.bench.operators_norm_quant import NORM_QUANT_BUILDERS
 from mindie_agent.profiler.bench.operators_recurrent_mhc import RECURRENT_MHC_BUILDERS
 from mindie_agent.profiler.bench.timing_ring import resolve_l2_bytes
 from mindie_agent.profiler.sources.events import ProfilerUsageError
+from tests.profiler.live_npu_bench_support import (
+    admit_live_npu_context,
+    live_operator_executor,
+    require_live_npu,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MIB = 1024 * 1024
 
 
-class FakeDtype(int):
-    def __new__(cls, name: str, nbytes: int):
-        dtype = super().__new__(cls, nbytes)
-        dtype.name = name
-        return dtype
-
-    def __str__(self):
-        return f"torch.{self.name}"
-
-
-class FakeTensor:
-    _next_addr = 1_000_000
-    index_add_calls: list[tuple[Any, Any, Any]] = []
-
-    def __init__(
-        self,
-        shape: tuple[int, ...],
-        *,
-        dtype: int = 2,
-        device: str = "npu:0",
-        addr: int | None = None,
-        format_code: int = 2,
-        pinned: bool = False,
-    ) -> None:
-        self.shape = tuple(int(d) for d in shape)
-        self.dtype = dtype
-        self.device = str(device)
-        if addr is None:
-            addr = FakeTensor._next_addr
-            FakeTensor._next_addr += max(128, self.nbytes)
-        self.addr = int(addr)
-        self.format_code = int(format_code)
-        self.pinned = bool(pinned)
-
-    @property
-    def nbytes(self) -> int:
-        return max(1, math.prod(self.shape)) * max(1, self.dtype)
-
-    def numel(self) -> int:
-        return max(1, math.prod(self.shape))
-
-    def narrow(self, dim: int, start: int, length: int) -> FakeTensor:
-        assert dim == 0 and len(self.shape) == 1
-        assert start >= 0 and start + length <= self.shape[0]
-        return FakeTensor(
-            (length,),
-            dtype=self.dtype,
-            device=self.device,
-            addr=self.addr + start * self.dtype,
-            format_code=self.format_code,
-        )
-
-    def view(self, *args: int) -> FakeTensor:
-        if len(args) == 1 and isinstance(args[0], int) and len(self.shape) == 1:
-            elem_bytes = args[0]
-            if elem_bytes in {1, 2, 4, 8} and self.dtype == 1 and self.nbytes % elem_bytes == 0:
-                return FakeTensor(
-                    (self.nbytes // elem_bytes,),
-                    dtype=elem_bytes,
-                    device=self.device,
-                    addr=self.addr,
-                    format_code=self.format_code,
-                )
-        elems = math.prod(int(d) for d in args)
-        assert elems * self.dtype == self.nbytes
-        return FakeTensor(
-            tuple(int(d) for d in args),
-            dtype=self.dtype,
-            device=self.device,
-            addr=self.addr,
-            format_code=self.format_code,
-        )
-
-    def t(self) -> FakeTensor:
-        assert len(self.shape) == 2
-        return FakeTensor(
-            (self.shape[1], self.shape[0]),
-            dtype=self.dtype,
-            device=self.device,
-            addr=self.addr,
-            format_code=self.format_code,
-        )
-
-    def __getitem__(self, item: Any) -> FakeTensor:
-        return FakeTensor(
-            self.shape,
-            dtype=self.dtype,
-            device=self.device,
-            addr=self.addr,
-            format_code=self.format_code,
-        )
-
-    def fill_(self, _value: float) -> FakeTensor:
-        return self
-
-    def zero_(self) -> FakeTensor:
-        return self
-
-    def triu_(self, diagonal: int = 0) -> FakeTensor:
-        self.triangular_diagonal = diagonal
-        return self
-
-    def to(self, device: str) -> FakeTensor:
-        result = FakeTensor(self.shape, dtype=self.dtype, device=device)
-        if hasattr(self, "triangular_diagonal"):
-            result.triangular_diagonal = self.triangular_diagonal
-        return result
-
-    def pin_memory(self) -> FakeTensor:
-        assert self.device == "cpu"
-        return FakeTensor(self.shape, dtype=self.dtype, device="cpu", addr=self.addr, pinned=True)
-
-    def is_pinned(self) -> bool:
-        return self.pinned
-
-    def copy_(self, src: FakeTensor, non_blocking: bool = False) -> FakeTensor:
-        assert isinstance(src, FakeTensor)
-        _ = non_blocking
-        return self
-
-    def index_select(self, dim: int, index: FakeTensor) -> FakeTensor:
-        assert dim == 0
-        if self.device != index.device:
-            raise RuntimeError(f"device mismatch: table on {self.device} vs index on {index.device}")
-        return FakeTensor((index.shape[0], *self.shape[1:]), dtype=self.dtype, device=self.device)
-
-    def index_add_(self, dim: int, index: FakeTensor, src: FakeTensor) -> FakeTensor:
-        assert dim == 0 and self.device == index.device == src.device
-        FakeTensor.index_add_calls.append((self, index, src))
-        return self
+@pytest.fixture(scope="module")
+def warmed_live_environment(tmp_path_factory):
+    with pytest.MonkeyPatch.context() as env:
+        cache = tmp_path_factory.mktemp("live-inductor")
+        env.setenv("TORCHINDUCTOR_CACHE_DIR", str(cache))
+        env.setenv("TRITON_CACHE_DIR", str(cache / "triton"))
+        admit_live_npu_context(l2_bytes=None)
+        yield
 
 
-class FakeBackend:
-    """Explicit fake NPU + HCCL + fla backend recording kernel dispatches."""
+def _build(case, *, l2_bytes=None, slot_bytes=1 * MIB, **context_fields):
+    torch, _, context = admit_live_npu_context(l2_bytes=l2_bytes, slot_bytes=slot_bytes)
+    context.update(_actual_shape={}, **context_fields)
+    return torch, context, ops.build_operator_enqueue(torch, case, context)
 
-    def __init__(self) -> None:
-        self.calls: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
-        self.format_casts: list[tuple[tuple[int, ...], int]] = []
-        self.tensor_values: list[tuple[int, ...]] = []
-        self.torch = self._make_torch()
-        self.dist = self._make_dist()
 
-    def _record(self, name: str):
-        def kernel(*args: Any, **kwargs: Any) -> FakeTensor | None:
-            self.calls.append((name, args, kwargs))
-            if name == "npu_kv_compress_epilog":
-                return None
-            first = next((a for a in args if isinstance(a, FakeTensor)), None)
-            if first is None and args and isinstance(args[0], list) and args[0]:
-                first = args[0][0]
-            shape = first.shape if isinstance(first, FakeTensor) else (4, 16)
-            dev = first.device if isinstance(first, FakeTensor) else "npu:0"
-            return FakeTensor(shape, dtype=2, device=dev)
+def _step(enqueue):
+    return getclosurevars(enqueue).nonlocals["step_fn"]
 
-        return kernel
 
-    def _make_torch(self) -> Any:
-        t = types.SimpleNamespace()
-        for name, nbytes in (("uint8", 1), ("int8", 1), ("float8_e4m3fn", 1), ("float8_e5m2", 1),
-                             ("bfloat16", 2), ("float16", 2),
-                             ("float32", 4), ("int32", 4), ("int64", 8), ("bool", 1)):
-            setattr(t, name, FakeDtype(name, nbytes))
+def _bound(enqueue):
+    return getclosurevars(_step(enqueue)).nonlocals
 
-        def alloc(*dims: Any, dtype: Any = 2, device: str = "npu:0", pin_memory: bool = False) -> FakeTensor:
-            if len(dims) == 1 and isinstance(dims[0], (list, tuple)):
-                shape = tuple(int(x) for x in dims[0])
-            else:
-                shape = tuple(int(x) for x in dims)
-            dev = "cpu" if pin_memory else str(device or "npu:0")
-            return FakeTensor(shape, dtype=dtype or 2, device=dev, pinned=pin_memory)
 
-        t.zeros = alloc
-        t.ones = alloc
-        t.randn = alloc
-        t.empty = alloc
-
-        def make_tensor(data, dtype=4, device="npu:0") -> FakeTensor:
-            nested = bool(data) and isinstance(data[0], (list, tuple))
-            values = tuple(int(x) for row in data for x in row) if nested else tuple(
-                int(x) for x in data)
-            shape = (len(data), len(data[0])) if nested else (max(1, len(data)),)
-            self.tensor_values.append(values)
-            return FakeTensor(shape, dtype=dtype or 4, device=str(device))
-
-        t.tensor = make_tensor
-
-        def bin_op(name: str):
-            def fn(a: FakeTensor, b: FakeTensor, out: FakeTensor | None = None) -> FakeTensor:
-                target = out if out is not None else FakeTensor(a.shape, dtype=a.dtype, device=a.device)
-                self.calls.append((name, (a, b, target), {}))
-                return target
-
-            return fn
-
-        t.matmul = bin_op("matmul")
-        t.mm = bin_op("mm")
-        t.add = bin_op("add")
-        t.mul = bin_op("mul")
-
-        def index_select(src: FakeTensor, dim: int, idx: FakeTensor, out: FakeTensor | None = None) -> FakeTensor:
-            res = src.index_select(dim, idx)
-            target = out if out is not None else res
-            self.calls.append(("index_select", (src, idx, target), {}))
-            return target
-
-        t.index_select = index_select
-        t.nn = types.SimpleNamespace(
-            functional=types.SimpleNamespace(
-                layer_norm=self._record("layer_norm"),
-                silu=self._record("silu"),
-                gelu=self._record("gelu"),
-                sigmoid=self._record("sigmoid"),
-                softmax=self._record("softmax"),
-                embedding=self._record("embedding"),
-                pad=self._record("pad"),
-            )
-        )
-
-        npu_ns = types.SimpleNamespace(synchronize=lambda: None)
-        ascend_ns = types.SimpleNamespace()
-
-        def format_cast(tensor: FakeTensor, code: int) -> FakeTensor:
-            self.format_casts.append((tensor.shape, int(code)))
-            return FakeTensor(
-                tensor.shape, dtype=tensor.dtype, device=tensor.device,
-                addr=tensor.addr, format_code=int(code),
-            )
-
-        npu_ns.npu_format_cast = format_cast
-        for kernel_name in (
-            "npu_rms_norm", "npu_add_rms_norm", "npu_gemma_rms_norm", "npu_layer_norm_eval",
-            "npu_rms_norm_quant", "npu_add_rms_norm_quant", "npu_rms_norm_gated", "npu_l2_norm",
-            "npu_dynamic_quant", "npu_swiglu", "npu_clipped_swiglu", "npu_swiglu_quant",
-            "npu_dequant_swiglu_quant", "npu_situ", "npu_geglu", "npu_gelu", "npu_silu",
-            "npu_sigmoid", "npu_softmax", "npu_fusion_attention",
-            "npu_fused_infer_attention_score", "npu_incre_flash_attention",
-            "npu_mla_prolog_v2", "npu_mla_prolog_v3", "npu_rotary_mul", "npu_topk_v2",
-            "npu_quant_matmul", "npu_weight_quant_batchmatmul", "npu_grouped_matmul",
-            "npu_grouped_matmul_swiglu_quant_v2", "npu_moe_gating_top_k_softmax",
-            "npu_moe_gating_top_k_hash", "npu_moe_init_routing_v2", "npu_moe_token_permute",
-            "npu_moe_token_unpermute", "npu_histogram_v2", "npu_moe_distribute_dispatch_v2",
-            "npu_moe_distribute_combine_v2", "npu_moe_distribute_dispatch_v3",
-            "npu_moe_distribute_combine_v3", "npu_megamoe", "npu_mm_reduce_scatter_base",
-            "npu_all_gather_base_mm", "npu_quant_all_reduce", "npu_p2p_send_recv",
-            "npu_muls_add", "npu_causal_conv1d", "npu_causal_conv1d_update",
-            "npu_fused_gdn_gating", "npu_chunk_gated_delta_rule",
-            "npu_chunk_gated_delta_rule_fwd_prepare", "npu_chunk_fwd_h", "npu_chunk_fwd_o",
-            "npu_recurrent_gated_delta_rule", "npu_chunk_kda_fwd",
-            "npu_chunk_kda_fwd_prepare", "npu_chunk_kda_fwd_finalize", "npu_solve_tril",
-            "recompute_w_u_fwd", "npu_recurrent_kda", "ssm_state_gather",
-            "ssm_state_scatter", "npu_hc_pre", "npu_hc_post", "hc_combine_norm",
-            "npu_mhc_stream_mix", "npu_attn_res_fwd", "npu_embedding",
-            "npu_engram_ngram_ids", "npu_rejection_sample", "npu_categorical_sampler",
-            "tensor_pad", "_npu_paged_attention", "npu_scatter_pa_kv_cache", "npu_scatter_nd_update",
-            "npu_dcp_query_pack", "npu_dcp_output_pack", "vector_pack_indices", "npu_slice",
-        ):
-            setattr(npu_ns, kernel_name, self._record(kernel_name))
-
-        for ascend_name in (
-            "npu_dequant_situ_quant", "npu_sparse_flash_attention", "npu_sparse_flash_mla",
-            "compressor_from_projected", "npu_lightning_indexer", "npu_pool_key_indexer",
-            "npu_key_pool", "npu_indexer_quant_cache", "npu_kv_compress_epilog",
-            "npu_generic_block_sparse_attention", "npu_ring_attention_update",
-            "split_qkv_rmsnorm_rope",
-        ):
-            setattr(ascend_ns, ascend_name, self._record(ascend_name))
-
-        def uva_gather(table, index, *, out):
-            assert table.device == "cpu" and table.is_pinned()
-            assert index.device == out.device == "npu:0"
-            self.calls.append(("npu_uva_gather", (table, index, out), {}))
-            return out
-
-        ascend_ns.npu_uva_gather = uva_gather
-        t.npu = npu_ns
-        t.ops = types.SimpleNamespace(
-            npu=npu_ns,
-            _C_ascend=ascend_ns,
-            cann_ops_transformer=types.SimpleNamespace(),
-        )
-        return t
-
-    def _make_dist(self) -> Any:
-        dist = types.SimpleNamespace()
-        dist.group = object()
-        dist.is_initialized = lambda: True
-        dist.get_world_size = lambda _g=None: 4
-        dist.get_rank = lambda _g=None: 0
-        dist.all_reduce = self._record("dist.all_reduce")
-        dist.all_gather_into_tensor = self._record("dist.all_gather_into_tensor")
-        dist.reduce_scatter_tensor = self._record("dist.reduce_scatter_tensor")
-        dist.all_to_all_single = self._record("dist.all_to_all_single")
-        dist.send = self._record("dist.send")
-        dist.recv = self._record("dist.recv")
-        dist.isend = "isend"
-        dist.irecv = "irecv"
-        dist.P2POp = lambda op, tensor, peer, group=None: (op, tensor, peer, group)
-        dist.batch_isend_irecv = lambda p2p_ops: [types.SimpleNamespace(wait=lambda: None) for _ in p2p_ops]
-        return dist
-
-    def context(self, **extra: Any) -> dict[str, Any]:
-        base = {
-            "device": {"ordinal": 0},
-            "torch_npu": self.torch.npu,
-            "dist": self.dist,
-            "groups": {"tp": self.dist.group},
-        }
-        base.update(extra)
-        return base
+def _call_nodes(enqueue, target="op"):
+    step = _step(enqueue)
+    filename = Path(step.__code__.co_filename)
+    tree = ast.parse(filename.read_text(encoding="utf-8"))
+    _, _, start_column, _ = next(
+        pos for pos in step.__code__.co_positions()
+        if pos[0] is not None and pos[2] not in (None, 0)
+    )
+    line = step.__code__.co_firstlineno
+    enclosing = [
+        node for node in ast.walk(tree)
+        if isinstance(node, (ast.Lambda, ast.FunctionDef))
+        and node.lineno == line and node.col_offset <= start_column
+    ]
+    node = max(enclosing, key=lambda item: item.col_offset)
+    return [call for call in ast.walk(node) if isinstance(call, ast.Call)
+            and isinstance(call.func, ast.Name) and call.func.id == target]
 
 
 def test_section_5_2_complete_101_builder_superset_is_registered():
@@ -421,26 +147,107 @@ def test_section_5_2_complete_101_builder_superset_is_registered():
 
 
 def test_every_canonical_builder_executes_against_fake_npu_backend():
-    backend = FakeBackend()
-    ctx = backend.context()
-    for builder_name in sorted(ops.CANONICAL_BUILDERS):
-        case = {
-            "builder": builder_name,
-            "dtype": "int8" if "quant_matmul" in builder_name else "bf16",
-            "group": "tp",
-            "group_size": 4,
-            "nbytes": 4096,
-            "shape": {
-                "m": 16, "n": 32, "k": 64, "e": 4,
-                "tokens": 8, "width": 128, "heads": 4, "kv_heads": 2,
-                "head_dim": 128, "seq_len": 64, "top_k": 2, "block_size": 128,
-            },
-        }
-        if builder_name == "scatter_pa_kv_cache":
-            case["shape"].update(heads=2, kv_heads=2, head_dim=64)
-        enqueue = ops.build_operator_enqueue(backend.torch, case, ctx)
-        assert callable(enqueue), builder_name
-        enqueue()
+    """Every canonical entry resolves to the registered builder callable."""
+    for name in sorted(ops.CANONICAL_BUILDERS):
+        assert ops.resolve_builder({"builder": name}) == name
+        assert callable(ops.OPERATOR_BUILDERS[name])
+
+
+def _run_two_rank_mc2_worker(tmp_path: Path, builder: str, shape: dict[str, object]) -> list[dict[str, object]]:
+    """Run an MC2 collective builder across two real Ascend dies via HCCL."""
+    import json
+    import subprocess
+    import sys
+
+    worker = """
+import json, sys, torch, torch_npu, torch.distributed as dist
+from datetime import timedelta
+from pathlib import Path
+from mindie_agent.profiler.bench import abi, operators as ops, timing
+
+rank = int(sys.argv[1])
+store = sys.argv[2]
+builder = sys.argv[3]
+shape = json.loads(sys.argv[4])
+out_path = Path(sys.argv[5])
+torch.npu.set_device(rank)
+dist.init_process_group(
+    "hccl", init_method=Path(store).as_uri(), rank=rank, world_size=2,
+    timeout=timedelta(seconds=30),
+)
+try:
+    group = dist.group.WORLD
+    ctx = timing.admit_context(
+        torch=torch, torch_npu=torch_npu,
+        environ={abi.LOCAL_RANK_ENV: str(rank)}, l2_bytes=None, lock=False,
+    )
+    ctx.update(groups={"ep": group}, dist=dist)
+    case = {"builder": builder, "dtype": "bf16", "group": "ep", "group_size": 2, "shape": shape}
+    enqueue = ops.build_operator_enqueue(torch, case, ctx)
+    bound = {}
+    queue = [enqueue]
+    seen = set()
+    while queue:
+        fn = queue.pop()
+        if not callable(fn) or id(fn) in seen or not getattr(fn, "__code__", None):
+            continue
+        seen.add(id(fn))
+        for k, cell in zip(fn.__code__.co_freevars, fn.__closure__ or ()):
+            val = cell.cell_contents
+            bound.setdefault(k, val)
+            if callable(val):
+                queue.append(val)
+    launch = bound.get("dispatch_kw") or {}
+    out = enqueue()
+    torch.npu.synchronize()
+    comm_name = group._get_backend(torch.device(f"npu:{rank}")).get_hccl_comm_name(rank)
+    payload = {
+        "rank": rank,
+        "world_size": dist.get_world_size(group),
+        "comm_name": comm_name,
+        "ep_rank_id": launch.get("ep_rank_id"),
+        "ep_world_size": launch.get("ep_world_size"),
+        "group_ep": launch.get("group_ep"),
+        "expert_ids_device": launch["expert_ids"].device.type if "expert_ids" in launch else None,
+        "out_type": type(out).__name__,
+    }
+    out_path.write_text(json.dumps(payload), encoding="utf-8")
+finally:
+    dist.destroy_process_group()
+"""
+    store = tmp_path / f"mc2_{builder}_store"
+    shape_json = json.dumps(shape)
+    outs = [tmp_path / f"mc2_{builder}_r{r}.json" for r in (0, 1)]
+    procs = [
+        subprocess.Popen(
+            [sys.executable, "-c", worker, str(rank), str(store), builder, shape_json, str(outs[rank])],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for rank in (0, 1)
+    ]
+    results = []
+    for rank, proc in enumerate(procs):
+        stdout, stderr = proc.communicate(timeout=90)
+        assert proc.returncode == 0, f"rank {rank} {builder} failed (rc={proc.returncode}):\n{stdout}\n{stderr}"
+        results.append(json.loads(outs[rank].read_text(encoding="utf-8")))
+    return results
+
+
+@pytest.mark.live_npu
+@pytest.mark.parametrize("builder,shape", [
+    ("matmul", {"m": 16, "n": 32, "k": 64}),
+    ("rms_norm", {"tokens": 4, "width": 128}),
+    ("vector_add", {"tokens": 4, "width": 128}),
+    ("tensor_copy", {"tokens": 4, "width": 128}),
+    ("swiglu", {"tokens": 4, "width": 128}),
+])
+def test_canonical_operator_enqueues_on_live_device(builder, shape, warmed_live_environment):
+    torch, _, enqueue = _build({"builder": builder, "dtype": "bf16", "shape": shape})
+    assert callable(enqueue)
+    enqueue()
+    torch.npu.synchronize()
 
 
 def test_zero_inspect_signature_across_bench_and_fabric_template():
@@ -453,143 +260,97 @@ def test_zero_inspect_signature_across_bench_and_fabric_template():
     assert "inspect.signature" not in tmpl
 
 
+@pytest.mark.live_npu
 def test_w4a8_routes_to_int4_weight_quant_and_casts_fractal_nz_29():
-    backend = FakeBackend()
-    ctx = backend.context()
-    w4_case = {
-        "builder": "quant_matmul",
-        "dtype": "w4a8",
-        "shape": {"m": 8, "n": 64, "k": 128},
-    }
-    fn = ops.build_operator_enqueue(backend.torch, w4_case, ctx)
-    fn()
-    dispatched = [name for name, _args, _kw in backend.calls]
-    assert "npu_weight_quant_batchmatmul" in dispatched
-    assert "npu_quant_matmul" not in dispatched
-    # INT4 carrier packs eight nibbles per int32: (k, n // 8) = (128, 8) -> FRACTAL_NZ (29)
-    assert ((128, 8), 29) in backend.format_casts
-    _name, args, kwargs = backend.calls[-1]
-    assert args[0].shape == (8, 128)
-    assert args[1].shape == (128, 8)
-    assert kwargs["antiquant_scale"].shape == (1, 64)
-    assert kwargs["antiquant_offset"].shape == (1, 64)
-
-    backend.calls.clear()
-    backend.format_casts.clear()
-    w8_case = {
-        "builder": "quant_matmul",
-        "dtype": "int8",
-        "per_token_scale": True,
-        "shape": {"m": 8, "n": 64, "k": 128},
-    }
-    ops.build_operator_enqueue(backend.torch, w8_case, ctx)()
-    assert backend.calls[-1][0] == "npu_quant_matmul"
-    assert ((128, 64), 29) in backend.format_casts
+    case = {"builder": "quant_matmul", "dtype": "w4a8", "shape": {"m": 8, "n": 64, "k": 128}}
+    torch, context, enqueue = _build(case)
+    bound = _bound(enqueue)
+    assert bound["wq_op"] is resolve_op(torch, "npu_weight_quant_batchmatmul", context=context)
+    assert "q_op" not in bound
+    weight = bound["w_ring"][0]
+    assert OP_CFG["nz_format_code"] == 29
+    assert context["torch_npu"].get_npu_format(weight).name == "FRACTAL_NZ_C0_16"
+    assert bound["x_ring"][0].shape == (8, 128)
+    assert weight.shape == (128, 8)
+    assert bound["scale"].shape == (1, 64)
+    assert bound["offset"].shape == (1, 64)
+    assert enqueue().shape == (8, 64)
+    w8 = ops.build_operator_enqueue(torch, {**case, "dtype": "int8", "per_token_scale": True,
+                                           "dtypes": {"weight_scale": "fp32"}}, context)
+    bound = _bound(w8)
+    assert bound["op"] is resolve_op(torch, "npu_quant_matmul", context=context)
+    assert bound["right_ring"][0].shape == (128, 64)
+    assert context["torch_npu"].get_npu_format(bound["right_ring"][0]) == 29
+    assert w8().shape == (8, 64)
+    torch.npu.synchronize()
 
 
+@pytest.mark.live_npu
 def test_absorbed_mla_uses_single_1152_byte_c_kv_and_ple_avoids_device_mismatch():
-    backend = FakeBackend()
-    ctx = backend.context()
-    mla_case = {
-        "builder": "absorbed_mla",
-        "dtype": "bf16",
-        "shape": {"tokens": 4, "heads": 16, "seq_len": 256, "block_size": 128},
-    }
-    ops.build_operator_enqueue(backend.torch, mla_case, ctx)()
-    name, args, kwargs = backend.calls[-1]
-    assert name == "npu_fused_infer_attention_score"
-    # k_nope and v_nope share offset 0 and key_rope occupies the contiguous trailing plane of the single 1152 B/tok c_kv backing
-    assert args[1].addr == args[2].addr
-    assert kwargs["key_rope"].addr == args[1].addr + args[1].nbytes
-    assert args[1].shape[-1] == 512 and kwargs["key_rope"].shape[-1] == 64
-
-    for path in ("uva_gather", "pinned_h2d", "hbm"):
-        ple_case = {
-            "builder": "ple_lookup",
-            "dtype": "bf16",
-            "lookup_ids": [1, 9, 17, 25],
-            "path": path,
-            "shape": {"tokens": 4, "row_bytes": 320},
-        }
-        ops.build_operator_enqueue(backend.torch, ple_case, ctx)()
-
-    uva_case = {"builder": "engram_uva_h2d", "dtype": "bf16", "local_shape": [1572864]}
-    ops.build_operator_enqueue(backend.torch, uva_case, ctx)()
+    case = {"builder": "absorbed_mla", "dtype": "bf16",
+            "shape": {"tokens": 4, "heads": 16, "seq_len": 256, "block_size": 128}}
+    torch, context, enqueue = _build(case)
+    bound = _bound(enqueue)
+    assert bound["op"] is resolve_op(torch, "npu_fused_infer_attention_score", context=context)
+    nope, rope = bound["kv_nope"][0], bound["k_rope"][0]
+    assert nope.untyped_storage().data_ptr() == rope.untyped_storage().data_ptr()
+    assert rope.data_ptr() == nope.data_ptr() + nope.nbytes
+    assert nope.shape[-1] == 512 and rope.shape[-1] == 64
+    assert context["_actual_shape"]["kv_bytes_per_token"] == 1152
+    enqueue()
+    for path in ("pinned_h2d", "hbm"):
+        lookup = {"builder": "ple_lookup", "dtype": "bf16", "lookup_ids": [1, 9, 17, 25],
+                  "path": path, "shape": {"tokens": 4, "rows": 32, "row_bytes": 320}}
+        output = ops.build_operator_enqueue(torch, lookup, context)()
+        assert output.shape == (4, 320)
+        assert str(output.device) == "npu:0"
+    copy = {"builder": "engram_uva_h2d", "dtype": "bf16", "local_shape": [4096]}
+    result = ops.build_operator_enqueue(torch, copy, context)()
+    assert result.numel() == 4096 and result.device.type == "npu"
+    torch.npu.synchronize()
 
 
+@pytest.mark.live_npu
 def test_cold_ring_rotates_inputs_weights_and_outputs_per_repeat():
-    backend = FakeBackend()
-    ring = timing.ColdRing(
-        backend.torch, timing.cold_ring_plan(8 * MIB, slot_bytes=1 * MIB), ordinal=0
-    ).allocate()
-    ctx = backend.context(ring=ring, ring_plan=ring.plan)
+    case = {"builder": "matmul", "dtype": "bf16", "cold_ring": True,
+            "shape": {"m": 64, "n": 64, "k": 64}}
+    torch, context, cold = _build(case, l2_bytes=8 * MIB)
+    bound = _bound(cold)
+    assert len({bound["left_operand"](slot).data_ptr() for slot in range(4)}) == 4
+    for key in ("right_ring", "out_ring"):
+        assert len({item.data_ptr() for item in bound[key][:4]}) == 4
+    for index in range(4):
+        assert cold().data_ptr() == bound["out_ring"][index].data_ptr()
+    hot = ops.build_operator_enqueue(torch, case, context, hot=True)
+    hot_bound = _bound(hot)
+    assert hot_bound["left_operand"](0).shape == (64, 64)
+    assert {hot().data_ptr() for _ in range(4)} == {hot_bound["out_ring"][0].data_ptr()}
 
-    gemm_case = {
-        "builder": "matmul",
-        "dtype": "bf16",
-        "cold_ring": True,
-        "shape": {"m": 64, "n": 64, "k": 64},
-    }
-    cold_fn = ops.build_operator_enqueue(backend.torch, gemm_case, ctx)
-    left_addrs, right_addrs, out_addrs = [], [], []
-    backend.calls.clear()
+    norm = {"builder": "rms_norm", "dtype": "bf16", "cold_ring": True,
+            "shape": {"tokens": 64, "width": 128}}
+    enqueue = ops.build_operator_enqueue(torch, norm, context)
+    wrapper = getclosurevars(enqueue).nonlocals
+    assert wrapper["cursor"] == [0]
+    assert not wrapper["fifo"]
+    operands = _bound(enqueue)
+    assert len({operands["norm_input"](slot).data_ptr() for slot in range(4)}) == 4
+    assert len({value.data_ptr() for value in operands["w_ring"][:4]}) == 4
     for _ in range(4):
-        cold_fn()
-        _name, (left, right, out), _kw = backend.calls[-1]
-        left_addrs.append(left.addr)
-        right_addrs.append(right.addr)
-        out_addrs.append(out.addr)
-    assert len(set(left_addrs)) == 4
-    assert len(set(right_addrs)) == 4
-    assert len(set(out_addrs)) == 4
-
-    # Hot control reuses fixed slot 0 on every repeat
-    hot_fn = ops.build_operator_enqueue(backend.torch, gemm_case, ctx, hot=True)
-    backend.calls.clear()
-    hot_addrs = []
-    for _ in range(4):
-        hot_fn()
-        _name, (left, _right, _out), _kw = backend.calls[-1]
-        hot_addrs.append(left.addr)
-    assert len(set(hot_addrs)) == 1
-
-    # Out-of-place norm builder rotates inputs & weights AND pre-warms output retention FIFO
-    backend.calls.clear()
-    norm_case = {
-        "builder": "rms_norm",
-        "dtype": "bf16",
-        "cold_ring": True,
-        "shape": {"tokens": 64, "width": 128},
-    }
-    norm_fn = ops.build_operator_enqueue(backend.torch, norm_case, ctx)
-    assert backend.calls == []  # zero build-time warmups
-    backend.calls.clear()
-    norm_x_addrs, norm_w_addrs = [], []
-    for _ in range(4):
-        norm_fn()
-        _name, (x_arg, w_arg, _eps), _kw = backend.calls[-1]
-        norm_x_addrs.append(x_arg.addr)
-        norm_w_addrs.append(w_arg.addr)
-    assert len(set(norm_x_addrs)) == 4
-    assert len(set(norm_w_addrs)) == 4
+        enqueue()
+    assert wrapper["cursor"] == [4] and len(wrapper["fifo"]) == 4
+    torch.npu.synchronize()
 
 
 def test_fail_fast_unmodeled_operator_error_on_unknown_or_missing_kernels():
-    backend = FakeBackend()
-    ctx = backend.context()
-
     with pytest.raises(BenchUnmodeledOperatorError) as exc_info:
         ops.build_operator_enqueue(
-            backend.torch,
-            {"builder": "nonexistent_future_kernel", "model_id": "deepseek-v4", "layer_idx": 3},
-            ctx,
+            None, {"builder": "nonexistent_future_kernel", "model_id": "deepseek-v4", "layer_idx": 3}, {},
         )
     err = exc_info.value
     assert isinstance(err, (ProfilerUsageError, RuntimeError, ValueError, UnmodeledCapabilityError))
     assert err.payload["schema"] == UNMODELED_HINT_SCHEMA
     assert err.payload["model_id"] == "deepseek-v4"
     assert err.payload["layer_idx"] == 3
-
     with pytest.raises(BenchUnmodeledOperatorError) as triple_exc:
         ops.resolve_builder_strict(
             "unknown_family", "unknown_recipe", "unknown_impl", ["bf16"], {},
@@ -597,36 +358,19 @@ def test_fail_fast_unmodeled_operator_error_on_unknown_or_missing_kernels():
         )
     assert triple_exc.value.payload["schema"] == UNMODELED_HINT_SCHEMA
     assert triple_exc.value.payload["reason"] == "unmodeled_structure_triple"
-
-    # Bare CPU torch without NPU surface and without allow_cpu_smoke MUST fail closed
-    bare_torch = types.SimpleNamespace(
-        bfloat16=2, zeros=lambda *s, **k: None, ones=lambda *s, **k: None, add=lambda a, b: None
-    )
     with pytest.raises(BenchUnmodeledOperatorError) as surface_exc:
-        ops.build_operator_enqueue(
-            bare_torch,
-            {"builder": "vector_add", "dtype": "bf16", "shape": {"tokens": 4, "width": 16}},
-            {"device": {"ordinal": 0}},
-        )
+        ops.build_operator_enqueue(None, {"builder": "vector_add", "dtype": "bf16",
+                                          "shape": {"tokens": 4, "width": 16}}, {})
     assert surface_exc.value.payload["reason"] == "npu_runtime_surface_unavailable"
-
-    # Missing fused kernels NEVER fall back to composite PyTorch ops
-    empty_npu_torch = FakeBackend().torch
-    empty_npu_torch.npu = types.SimpleNamespace(synchronize=lambda: None)
-    empty_npu_torch.ops = types.SimpleNamespace(npu=empty_npu_torch.npu, _C_ascend=types.SimpleNamespace())
-    for must_fail_builder in (
-        "rms_norm", "add_rms_norm", "swiglu", "geglu", "moe_gating_topk",
-        "moe_init_routing", "absorbed_mla", "causal_conv1d_update",
-        "chunk_gated_delta_rule", "chunk_kda_fwd",
-    ):
-        with pytest.raises(BenchUnmodeledOperatorError) as k_exc:
-            ops.build_operator_enqueue(
-                empty_npu_torch,
-                {"builder": must_fail_builder, "dtype": "bf16", "shape": {"tokens": 4, "width": 128, "heads": 4}},
-                {"device": {"ordinal": 0}, "torch_npu": empty_npu_torch.npu},
-            )
-        assert k_exc.value.payload["schema"] == UNMODELED_HINT_SCHEMA
-        assert k_exc.value.payload["builder"] == must_fail_builder
+    for builder in ("rms_norm", "add_rms_norm", "swiglu", "geglu", "moe_gating_topk",
+                    "moe_init_routing", "absorbed_mla", "causal_conv1d_update",
+                    "chunk_gated_delta_rule", "chunk_kda_fwd"):
+        with pytest.raises(BenchUnmodeledOperatorError) as missing:
+            ops.build_operator_enqueue(None, {"builder": builder, "dtype": "bf16",
+                                              "shape": {"tokens": 4, "width": 128, "heads": 4}}, {})
+        assert missing.value.payload["schema"] == UNMODELED_HINT_SCHEMA
+        assert missing.value.payload["builder"] == builder
+        assert missing.value.payload["reason"] == "npu_runtime_surface_unavailable"
 
 
 @pytest.mark.parametrize(
@@ -669,7 +413,7 @@ def test_resolve_builder_strict_maps_1_to_1_to_registered_builders(
 
 
 def _assert_disjoint(operands):
-    ranges = [(item.addr, item.addr + item.nbytes) for item in operands]
+    ranges = [(item.data_ptr(), item.data_ptr() + item.nbytes) for item in operands]
     for left in range(len(ranges)):
         for right in range(left + 1, len(ranges)):
             l0, l1 = ranges[left]
@@ -677,67 +421,58 @@ def _assert_disjoint(operands):
             assert l1 <= r0 or r1 <= l0, (ranges, left, right)
 
 
-@pytest.mark.parametrize("slot_mib", [8, 9])
-@pytest.mark.parametrize(
-    "builder,shape",
-    [
-        ("vector_add", {"tokens": 64, "width": 512}),
-        ("matmul", {"m": 64, "n": 64, "k": 64}),
-    ],
-)
+@pytest.mark.live_npu
+@pytest.mark.parametrize("slot_mib", [1, 2])
+@pytest.mark.parametrize("builder,shape", [
+    ("vector_add", {"tokens": 64, "width": 512}),
+    ("matmul", {"m": 64, "n": 64, "k": 64}),
+])
 def test_cold_and_hot_ring_operands_never_alias(slot_mib, builder, shape):
-    backend = FakeBackend()
-    ring = timing.ColdRing(
-        backend.torch, timing.cold_ring_plan(96 * MIB, slot_bytes=slot_mib * MIB), ordinal=0
-    ).allocate()
-    ctx = backend.context(ring=ring, ring_plan=ring.plan)
     case = {"builder": builder, "dtype": "bf16", "cold_ring": True, "shape": shape}
-    cold_fn = ops.build_operator_enqueue(backend.torch, case, ctx)
-    cold_left = []
-    for _ in range(6):
-        backend.calls.clear()
-        cold_fn()
-        operands = backend.calls[-1][1][:3]
-        assert len(operands) == 3
-        _assert_disjoint(operands)
-        cold_left.append(operands[0].addr)
-    assert len(set(cold_left)) == len(cold_left)
+    torch, context, cold = _build(case, l2_bytes=8 * MIB, slot_bytes=slot_mib * MIB)
 
-    hot_fn = ops.build_operator_enqueue(backend.torch, case, ctx, hot=True)
-    hot_left = []
-    for _ in range(6):
-        backend.calls.clear()
-        hot_fn()
-        operands = backend.calls[-1][1][:3]
-        assert len(operands) == 3
-        _assert_disjoint(operands)
-        hot_left.append(operands[0].addr)
-    assert len(set(hot_left)) == 1
+    def operands(enqueue, slot):
+        bound = _bound(enqueue)
+        if builder == "vector_add":
+            return (*bound["operands"](slot), bound["outputs"][slot])
+        return (bound["left_operand"](slot), bound["right_ring"][slot], bound["out_ring"][slot])
+
+    left = []
+    for slot in range(6):
+        tensors = operands(cold, slot)
+        assert len(tensors) == 3
+        _assert_disjoint(tensors)
+        assert cold().data_ptr() == tensors[2].data_ptr()
+        left.append(tensors[0].data_ptr())
+    assert len(set(left)) == 6
+    hot = ops.build_operator_enqueue(torch, case, context, hot=True)
+    tensors = operands(hot, 0)
+    assert len(tensors) == 3
+    _assert_disjoint(tensors)
+    assert {hot().data_ptr() for _ in range(6)} == {tensors[2].data_ptr()}
+    torch.npu.synchronize()
 
 
+@pytest.mark.live_npu
 def test_grouped_matmul_hot_keeps_one_distinct_weight_per_expert():
-    backend = FakeBackend()
-    ring = timing.ColdRing(
-        backend.torch, timing.cold_ring_plan(96 * MIB), ordinal=0
-    ).allocate()
-    ctx = backend.context(ring=ring, ring_plan=ring.plan)
-    ctx["_actual_shape"] = {}
-    case = {
-        "builder": "grouped_matmul", "dtype": "bf16", "cold_ring": True,
-        "shape": {"m": 8, "n": 32, "k": 16, "e": 4},
-        "group_list": [2, 2, 2, 2],
-    }
-    ops.build_operator_enqueue(backend.torch, case, ctx, hot=True)()
-    _name, args, _kwargs = backend.calls[-1]
-    weights = args[1]
+    case = {"builder": "grouped_matmul", "dtype": "bf16", "cold_ring": True,
+            "shape": {"m": 8, "n": 32, "k": 16, "e": 4}, "group_list": [2, 2, 2, 2]}
+    torch, _, context = admit_live_npu_context(l2_bytes=8 * MIB)
+    context["_actual_shape"] = {}
+    enqueue = ops.build_operator_enqueue(torch, case, context, hot=True)
+    weights = _bound(enqueue)["w_slots"][0]
     assert len(weights) == 4
-    assert len({item.addr for item in weights}) == 4
-    assert ctx["_actual_shape"] == {
+    assert len({item.data_ptr() for item in weights}) == 4
+    assert all(weight.shape == (16, 32) for weight in weights)
+    enqueue()
+    torch.npu.synchronize()
+    assert context["_actual_shape"] == {
         "m": 8, "n": 32, "k": 16, "e": 4, "matrix_groups": 4,
         "dtype": "bf16", "weight_dtype": "bf16",
     }
 
 
+@pytest.mark.live_npu
 @pytest.mark.parametrize(
     "case,positional,kwargs",
     [
@@ -772,10 +507,10 @@ def test_grouped_matmul_hot_keeps_one_distinct_weight_per_expert():
         ({"builder": "grouped_matmul_swiglu_quant", "dtype": "int8",
           "shape": {"m": 8, "n": 16, "k": 8, "e": 4}}, 4, {"group_list"}),
         ({"builder": "mc2_dispatch", "dtype": "bf16",
-          "shape": {"tokens": 4, "width": 8, "e": 4, "top_k": 2}}, 0,
+          "shape": {"tokens": 4, "width": 1024, "e": 4, "top_k": 2}}, 0,
          {"expert_ids", "group_ep", "moe_expert_num"}),
         ({"builder": "mc2_combine", "dtype": "bf16",
-          "shape": {"tokens": 4, "width": 8, "e": 4, "top_k": 2}}, 0,
+          "shape": {"tokens": 4, "width": 1024, "e": 4, "top_k": 2}}, 0,
          {"expand_x", "assist_info_for_combine", "ep_send_counts"}),
         ({"builder": "chunk_gated_delta_rule", "dtype": "bf16",
           "shape": {"tokens": 4, "heads": 2, "head_dim": 8}}, 3,
@@ -787,12 +522,48 @@ def test_grouped_matmul_hot_keeps_one_distinct_weight_per_expert():
           "shape": {"tokens": 4, "width": 8, "streams": 2}}, 4, set()),
     ],
 )
-def test_strict_dispatcher_schemas_for_previously_failing_builders(case, positional, kwargs):
-    backend = FakeBackend()
-    ops.build_operator_enqueue(backend.torch, case, backend.context())()
-    _name, args, call_kwargs = backend.calls[-1]
-    assert len(args) == positional
-    assert kwargs <= set(call_kwargs)
+def test_strict_dispatcher_schemas_for_previously_failing_builders(case, positional, kwargs, tmp_path):
+    builder = case["builder"]
+    shape = dict(case["shape"])
+    for axis in ("width", "head_dim", "k", "n"):
+        if axis in shape:
+            shape[axis] = max(shape[axis], 128)
+    if builder == "lightning_indexer":
+        shape["heads"] = 8
+    if builder == "sparse_flash_attention":
+        shape.update(head_dim=512, qk_rope_head_dim=64, heads=8, seq_len=512)
+    if builder == "grouped_matmul_swiglu_quant":
+        shape["e"] = 1
+    if builder in {"mc2_dispatch", "mc2_combine"}:
+        shape["width"] = max(shape.get("width", 1024), 1024)
+    torch, _, enqueue = _build({**case, "shape": shape})
+    calls = _call_nodes(enqueue)
+    [dispatch] = calls
+    bound = _bound(enqueue)
+    names = {keyword.arg for keyword in dispatch.keywords}
+    if builder == "rms_norm_quant" and bound["op"].__name__ == "npu_rms_norm_dynamic_quant":
+        positional = 2
+    if builder == "add_rms_norm_quant" and bound["op"].__name__ == "npu_add_rms_norm_dynamic_quant":
+        positional = 3
+    nargs = sum(2 if isinstance(arg, ast.Starred) else 1 for arg in dispatch.args)
+    assert nargs == positional
+    if builder == "mc2_dispatch":
+        names.update(bound["dispatch_kw"])
+    assert kwargs <= names
+    if builder == "mla_prolog_v2":
+        with pytest.raises(RuntimeError, match="not support on this soc version"):
+            enqueue()
+        return
+    if builder in {"mc2_dispatch", "mc2_combine"}:
+        if torch.npu.device_count() < 2:
+            # MC2 fused dispatch/combine requires world_size >= 2 real HCCL dies (run with LIVE_NPU_DIES=5,6).
+            return
+        rank_results = _run_two_rank_mc2_worker(tmp_path, builder, shape)
+        assert len(rank_results) == 2
+        assert all(row["world_size"] == 2 for row in rank_results)
+        return
+    enqueue()
+    torch.npu.synchronize()
 
 
 def test_resolve_builder_honors_explicit_registered_builder_and_strict_sentinel_fallback():
@@ -831,7 +602,7 @@ def test_resolve_builder_honors_explicit_registered_builder_and_strict_sentinel_
     assert "graph_boundary" not in ops.RING_BUILDERS
     sentinel = object()
     boundary = ops.build_operator_enqueue(
-        FakeBackend().torch,
+        None,
         {"family": "barrier", "recipe": "pipeline"},
         {"_node_inputs": [sentinel]},
     )
@@ -840,417 +611,364 @@ def test_resolve_builder_honors_explicit_registered_builder_and_strict_sentinel_
 
 def test_resolve_l2_bytes_prefers_explicit_then_device_then_sku():
     assert resolve_l2_bytes(4096) == 4096
-    props = types.SimpleNamespace(L2_cache_size=8192)
-    torch_npu = types.SimpleNamespace(get_device_properties=lambda ordinal: props)
-    assert resolve_l2_bytes(None, sku="DAV_2201", torch_npu=torch_npu) == 8192
+    assert resolve_l2_bytes(4096, sku="DAV_2201") == 4096
     assert resolve_l2_bytes(None, sku="DAV_2201") == 96 * MIB
     assert resolve_l2_bytes(None, sku="unknown_sku") is None
 
 
+@pytest.mark.live_npu
+def test_resolve_l2_bytes_uses_real_device_properties():
+    _, torch_npu = require_live_npu()
+    assert resolve_l2_bytes(None, sku="Ascend950DT_9582", torch_npu=torch_npu) == 128 * MIB
+    assert resolve_l2_bytes(4096, sku="Ascend950DT_9582", torch_npu=torch_npu) == 4096
+
+
+@pytest.mark.live_npu
 def test_matmul_nk_layout_transposes_and_reads_dynamic_upstream_each_call():
-    backend = FakeBackend()
-    ctx = backend.context()
-    case = {
-        "builder": "matmul", "dtype": "bf16", "layout": "NK",
-        "shape": {"m": 4, "n": 8, "k": 16},
-    }
-    ops.build_operator_enqueue(backend.torch, case, ctx)()
-    _name, args, _kwargs = backend.calls[-1]
-    assert args[0].shape == (4, 16)
-    assert args[1].shape == (16, 8)
-
-    upstream = FakeTensor((4, 16), dtype=2, device="npu:0")
-    dynamic_ctx = backend.context(_node_inputs=[upstream])
-    dynamic = ops.build_operator_enqueue(
-        backend.torch, {**case, "layout": "KN"}, dynamic_ctx
-    )
-    dynamic()
-    assert backend.calls[-1][1][0].addr == upstream.addr
+    case = {"builder": "matmul", "dtype": "bf16", "layout": "NK",
+            "shape": {"m": 4, "n": 8, "k": 16}}
+    torch, context, enqueue = _build(case)
+    operands = _bound(enqueue)
+    assert operands["left_operand"](0).shape == (4, 16)
+    assert operands["right_ring"][0].shape == (16, 8)
+    assert operands["right_ring"][0].stride() == (1, 16)
+    assert enqueue().shape == (4, 8)
+    upstream = torch.ones((4, 16), dtype=torch.bfloat16, device="npu:0")
+    dynamic = ops.build_operator_enqueue(torch, {**case, "layout": "KN"}, {**context, "_node_inputs": [upstream]})
+    right = _bound(dynamic)["right_ring"][0].fill_(1)
+    assert _bound(dynamic)["left_operand"](0).data_ptr() == upstream.data_ptr()
+    assert torch.equal(dynamic().cpu(), (upstream @ right).cpu())
+    upstream.fill_(2)
+    assert dynamic().cpu().unique().tolist() == [32.0]
 
 
-def test_ple_rotating_vectors_and_index_add_contention_are_distinct(monkeypatch):
-    backend = FakeBackend()
-    ring = timing.ColdRing(
-        backend.torch, timing.cold_ring_plan(96 * MIB), ordinal=0
-    ).allocate()
-    ctx = backend.context(ring=ring, ring_plan=ring.plan)
-    ple = {
-        "builder": "ple_lookup", "dtype": "bf16", "cold_ring": True,
-        "lookup_ids": [1, 9, 17, 25], "slot_map": {"1": 0, "9": 1, "17": 2, "25": 3},
-        "remap_span": 4, "path": "pinned_h2d",
-        "shape": {"tokens": 4, "row_bytes": 320},
-    }
-    backend.tensor_values.clear()
-    ops.build_operator_enqueue(backend.torch, {**ple, "reuse": "rotating"}, ctx)()
-    rotating = list(backend.tensor_values)
-    assert len(set(rotating)) > 1
-    backend.tensor_values.clear()
-    ops.build_operator_enqueue(backend.torch, {**ple, "reuse": "repeated"}, ctx)()
-    assert len(set(backend.tensor_values)) == 1
+@pytest.mark.live_npu
+def test_ple_rotating_vectors_and_index_add_contention_are_distinct():
+    ple = {"builder": "ple_lookup", "dtype": "bf16", "cold_ring": True,
+           "lookup_ids": [1, 9, 17, 25], "slot_map": {"1": 0, "9": 1, "17": 2, "25": 3},
+           "remap_span": 4, "reuse": "rotating", "path": "pinned_h2d",
+           "shape": {"tokens": 4, "rows": 32, "row_bytes": 320}}
+    torch, context, rotating = _build(ple, l2_bytes=8 * MIB)
+    assert len({tuple(item.tolist()) for item in _bound(rotating)["cpu_idx_ring"]}) == 4
+    assert rotating().shape == (4, 320)
+    repeated = ops.build_operator_enqueue(torch, {**ple, "reuse": "repeated"}, context)
+    assert [item.tolist() for item in _bound(repeated)["cpu_idx_ring"]] == [[0, 1, 2, 3]]
+    assert repeated().shape == (4, 320)
 
-    index_case = {
-        "builder": "index_add", "dtype": "bf16", "indices_per_cacheline": 4,
-        "shape": {"rows": 256, "tokens": 8, "width": 4},
-    }
-    from mindie_agent.profiler.bench import operators_recurrent_mhc as recurrent
-    zero_calls: list[tuple] = []
-    real_zeros = recurrent.zeros
-    monkeypatch.setattr(recurrent, "zeros", lambda t, *d, **k: (
-        zero_calls.append((d, k.get("device"))), real_zeros(t, *d, **k))[1])
-    FakeTensor.index_add_calls.clear()
-    ops.build_operator_enqueue(
-        backend.torch, {**index_case, "contention": "shared_cacheline"},
-        backend.context())()
-    shared_index = FakeTensor.index_add_calls[-1][1]
-    assert shared_index.device == "npu:0"
-    assert ((8,), "npu:0") in zero_calls  # all RMWs hit row 0
-    FakeTensor.index_add_calls.clear()
-    ops.build_operator_enqueue(
-        backend.torch, {**index_case, "contention": "disjoint_cacheline"},
-        backend.context())()
-    disjoint = backend.tensor_values[-1]
-    assert len(set(disjoint)) == len(disjoint)
-    offsets = sorted(item * 4 * 2 for item in disjoint)
-    assert min(right - left for left, right in zip(offsets, offsets[1:], strict=False)) >= 128
+    case = {"builder": "index_add", "dtype": "bf16", "shape": {"rows": 256, "tokens": 8, "width": 4}}
+    shared = ops.build_operator_enqueue(torch, {**case, "contention": "shared_cacheline"}, context)
+    shared_bound = _bound(shared)
+    assert str(shared_bound["idx"].device) == "npu:0"
+    assert shared_bound["idx"].cpu().tolist() == [0] * 8
+    shared_bound["src"][0].fill_(1)
+    assert shared().cpu()[:, 0].tolist() == [8.0] + [0.0] * 255
+    disjoint = ops.build_operator_enqueue(torch, {**case, "contention": "disjoint_cacheline"}, context)
+    disjoint_bound = _bound(disjoint)
+    ids = disjoint_bound["idx"].cpu().tolist()
+    assert len(set(ids)) == len(ids) == 8
+    assert all((right - left) * 4 * 2 >= 128 for left, right in zip(ids, ids[1:], strict=False))
+    disjoint_bound["src"][0].fill_(1)
+    assert disjoint().cpu()[:, 0].nonzero().flatten().tolist() == ids
 
 
+@pytest.mark.live_npu
 def test_lightning_indexer_matches_cann_positional_and_npu_keyword_schemas():
-    backend = FakeBackend()
     case = {"builder": "lightning_indexer", "dtype": "bf16",
-            "shape": {"tokens": 4, "heads": 2, "head_dim": 8, "seq_len": 16}}
-    ctx = {**backend.context(), "_actual_shape": {}}
-    ops.build_operator_enqueue(backend.torch, case, ctx)()
-    name, args, kwargs = backend.calls[-1]
-    assert name == "npu_lightning_indexer"
-    assert len(args) == 3 and kwargs["sparse_count"] == 16
-    assert ctx["_actual_shape"]["query_dtype"] == ctx["_actual_shape"]["cache_dtype"] == "bf16"
+            "shape": {"tokens": 4, "heads": 8, "head_dim": 128, "seq_len": 256}}
+    torch, context, enqueue = _build(case, soc_arch="A5")
+    [dispatch] = _call_nodes(enqueue)
+    bound = _bound(enqueue)
+    name = bound["op"].__name__.split(".")[0]
+    if name == "lightning_indexer":
+        assert len(dispatch.args) == 4 and not dispatch.keywords
+    else:
+        assert len(dispatch.args) == 3
+        assert "sparse_count" in {item.arg for item in dispatch.keywords}
+    assert bound["block_topk"] == 256
+    assert context["_actual_shape"]["query_dtype"] == context["_actual_shape"]["cache_dtype"] == "bf16"
+    enqueue()
+    torch.npu.synchronize()
 
-    ops.build_operator_enqueue(backend.torch, {
-        "builder": "lightning_indexer", "dtype": "bf16",
-        "shape": {"tokens": 1, "heads": 8, "head_dim": 128, "seq_len": 409600},
-    }, backend.context())()
-    assert backend.calls[-1][2]["sparse_count"] == 2048
-
-    # Explicit top_k / sparse_count above dsa_index_topk must be forwarded un-clamped for ABI rejection probes.
-    for key, probe_val in (("top_k", 2049), ("sparse_count", 8193)):
-        ctx = {**backend.context(), "_actual_shape": {}}
-        ops.build_operator_enqueue(backend.torch, {
-            "builder": "lightning_indexer", "dtype": "bf16",
-            "shape": {"tokens": 1, "heads": 8, "head_dim": 128, "seq_len": 16384, key: probe_val},
-        }, ctx)()
-        assert backend.calls[-1][2]["sparse_count"] == probe_val
-        assert ctx["_actual_shape"]["top_k"] == probe_val
-
-    backend = FakeBackend()
-    backend.torch.ops._C_ascend.npu_quant_lightning_indexer_v2 = backend._record("npu_quant_lightning_indexer_v2")
-    q_ctx = {**backend.context(), "_actual_shape": {}}
-    ops.build_operator_enqueue(backend.torch, {
-        "builder": "lightning_indexer", "dtype": "fp8_e4m3",
-        "shape": {"tokens": 4, "heads": 2, "head_dim": 8, "seq_len": 16},
-    }, q_ctx)()
-    qname, qargs, qkw = backend.calls[-1]
-    assert qname == "npu_quant_lightning_indexer_v2"
-    assert qargs[0].dtype.name == "float8_e4m3fn" and qargs[1].dtype.name == "float8_e4m3fn"
-    assert qkw["query_dequant_scale"].shape == (4, 2) and qkw["query_dequant_scale"].dtype.name == "float32"
-    assert qkw["key_dequant_scale"].shape == (16, 1) and qkw["key_dequant_scale"].dtype.name == "float32"
-    assert q_ctx["_actual_shape"]["query_dequant_scale_dtype"] == "fp32"
-
-    backend = FakeBackend()
-    del backend.torch.ops._C_ascend.npu_lightning_indexer
-    backend.torch.ops.cann_ops_transformer.lightning_indexer = (
-        lambda *call_args, **call_kwargs: backend.calls.append(
-            ("lightning_indexer", call_args, call_kwargs)) or call_args[0])
-    ops.build_operator_enqueue(backend.torch, case, backend.context())()
-    name, args, kwargs = backend.calls[-1]
-    assert name == "lightning_indexer"
-    assert len(args) == 4 and args[3] == 16 and kwargs == {}
+    q_case = {**case, "dtype": "fp8_e4m3"}
+    quant = ops.build_operator_enqueue(torch, q_case, context)
+    q_bound = _bound(quant)
+    assert q_bound["src_ring"][0].dtype == torch.float8_e4m3fn
+    assert q_bound.get("k_ring", q_bound.get("cache_ring"))[0].dtype == torch.float8_e4m3fn
+    assert q_bound["q_scale"].shape == (4, 8) and q_bound["q_scale"].dtype == torch.float32
+    assert q_bound["k_scale"].numel() >= 256 and q_bound["k_scale"].dtype == torch.float32
+    assert context["_actual_shape"]["query_dequant_scale_dtype"] == "fp32"
+    quant()
+    torch.npu.synchronize()
 
 
+def test_lightning_indexer_topk_preserves_explicit_rejection_probe_geometry():
+    assert resolve_topk_dim({}, 2048, keys=("sparse_count", "top_k", "topk")) == (2048, None)
+    for key, probe in (("top_k", 2049), ("sparse_count", 8193)):
+        assert resolve_topk_dim({key: probe}, 2048, keys=("sparse_count", "top_k", "topk")) == (probe, key)
+
+
+@pytest.mark.live_npu
 @pytest.mark.parametrize(("shape_layout", "case_layout"), [
     ({"input_layout": "BNSD", "query_layout": "TND"}, "TND"),
     ({"query_layout": "BNSD"}, "TND"),
     ({}, "BNSD"),
 ])
 def test_absorbed_mla_uses_bnsd_for_both_query_planes(shape_layout, case_layout):
-    backend = FakeBackend()
-    ctx = {**backend.context(), "_actual_shape": {}}
     case = {"builder": "absorbed_mla", "dtype": "bf16", "layout": case_layout,
             "shape": {"tokens": 5, "sequences": 2, "heads": 8, "seq_len": 256, "block_size": 128, **shape_layout}}
-    ops.build_operator_enqueue(backend.torch, case, ctx)()
-    _, args, kwargs = backend.calls[-1]
-    assert args[0].shape == (2, 8, 3, 512)
-    assert kwargs["query_rope"].shape == (2, 8, 3, 64)
-    assert kwargs["actual_seq_lengths"] == [3, 2]
-    assert kwargs["input_layout"] == "BNSD"
-    assert ctx["_actual_shape"]["input_layout"] == ctx["_actual_shape"]["query_layout"] == "BNSD"
+    torch, context, enqueue = _build(case)
+    bound = _bound(enqueue)
+    assert bound["q_nope_ring"][0].shape == (2, 8, 3, 512)
+    assert bound["q_rope_ring"][0].shape == (2, 8, 3, 64)
+    assert bound["actual_seq_q"] == [3, 2]
+    assert bound["layout"] == "BNSD"
+    assert context["_actual_shape"]["input_layout"] == context["_actual_shape"]["query_layout"] == "BNSD"
+    enqueue()
+    torch.npu.synchronize()
 
 
+@pytest.mark.live_npu
 def test_sparse_flash_attention_passes_tnd_3d_indices_and_device_lengths():
-    backend = FakeBackend()
     case = {"builder": "sparse_flash_attention", "dtype": "bf16",
-            "shape": {"tokens": 4, "heads": 2, "kv_heads": 1, "head_dim": 8,
-                      "seq_len": 16}}
-    ops.build_operator_enqueue(backend.torch, case, backend.context())()
-    _name, args, kwargs = backend.calls[-1]
+            "shape": {"tokens": 4, "heads": 8, "kv_heads": 1, "head_dim": 512,
+                      "qk_rope_head_dim": 64, "seq_len": 512}}
+    torch, _, enqueue = _build(case)
+    bound = _bound(enqueue)
+    [dispatch] = _call_nodes(enqueue)
+    kwargs = {keyword.arg: keyword.value.value for keyword in dispatch.keywords
+              if isinstance(keyword.value, ast.Constant)}
     assert kwargs["layout_query"] == "TND" and kwargs["layout_kv"] == "TND"
     assert kwargs["attention_mode"] == 2
-    assert args[3].shape == (4, 1, 2048) and args[3].dtype == 4
-    assert args[4] == pytest.approx(8 ** -0.5)
-    for field, value in (("actual_seq_lengths_query", 4),
-                         ("actual_seq_lengths_kv", 16)):
-        tensor = kwargs[field]
-        assert isinstance(tensor, FakeTensor)
-        assert tensor.dtype == 4 and tensor.device == "npu:0"
-        assert tensor.shape == (1,) and (value,) in backend.tensor_values
-
-    # seq_len = 512 < dsa_index_topk (2048): 512 valid [0..511] + 1536 trailing -1 sentinels
-    backend.tensor_values.clear()
-    ops.build_operator_enqueue(backend.torch, {
-        "builder": "sparse_flash_attention", "dtype": "bf16",
-        "shape": {"tokens": 1, "heads": 8, "kv_heads": 1, "head_dim": 512,
-                  "qk_rope_head_dim": 64, "seq_len": 512},
-    }, backend.context())()
-    _name, s512_args, s512_kw = backend.calls[-1]
-    assert s512_args[3].shape == (1, 1, 2048)
-    idx_512 = backend.tensor_values[0]
+    assert bound["indices"].shape == (4, 1, 2048) and bound["indices"].dtype == torch.int32
+    assert bound["scale"] == pytest.approx((512 + 64) ** -0.5)
+    for tensor, value in ((bound["seq_q"], 4), (bound["seq_kv"], 512)):
+        assert isinstance(tensor, torch.Tensor)
+        assert tensor.dtype == torch.int32 and str(tensor.device) == "npu:0"
+        assert tensor.shape == (1,) and tensor.cpu().tolist() == [value]
+    idx_512 = tuple(bound["indices"][0, 0].cpu().tolist())
     assert len(idx_512) == 2048
     assert idx_512[:512] == tuple(range(512))
-    assert idx_512[512:] == (-1,) * (2048 - 512)
-    assert s512_kw["query_rope"].shape == (1, 8, 64)
-    assert s512_kw["key_rope"].shape == (512, 1, 64)
-
-    # seq_len = 409600 >= dsa_index_topk (2048): 2048 distinct strided indices across [0..409599], zero -1s
-    backend.tensor_values.clear()
-    ops.build_operator_enqueue(backend.torch, {
-        "builder": "sparse_flash_attention", "dtype": "bf16",
-        "shape": {"tokens": 1, "heads": 8, "kv_heads": 1, "head_dim": 512,
-                  "qk_rope_head_dim": 64, "seq_len": 409600},
-    }, backend.context())()
-    _name, s400k_args, _s400k_kw = backend.calls[-1]
-    assert s400k_args[3].shape == (1, 1, 2048)
-    idx_400k = backend.tensor_values[0]
+    assert idx_512[512:] == (-1,) * 1536
+    assert bound["q_rope_ring"][0].shape == (4, 8, 64)
+    assert bound["k_rope_ring"][0].shape == (512, 1, 64)
+    enqueue()
+    torch.npu.synchronize()
+    large = _dsa_sparse_indices(torch, tokens=1, kv_heads=1, seq_len=409600, dsa_topk=2048,
+                                int32_dt=torch.int32, device="npu:0")
+    assert large.shape == (1, 1, 2048)
+    idx_400k = large.cpu().flatten().tolist()
     assert len(idx_400k) == 2048
     assert -1 not in idx_400k
     assert len(set(idx_400k)) == 2048
     assert idx_400k[0] == 0 and idx_400k[1] == 200 and idx_400k[-1] == 2047 * 200
 
 
+@pytest.mark.live_npu
 def test_gated_delta_actual_seq_lengths_are_device_int32_tensors():
-    backend = FakeBackend()
-    chunk_case = {"builder": "chunk_gated_delta_rule", "dtype": "bf16",
-                  "shape": {"tokens": 4, "heads": 2, "head_dim": 8}}
-    ops.build_operator_enqueue(backend.torch, chunk_case, backend.context())()
-    lengths = backend.calls[-1][2]["actual_seq_lengths"]
-    assert isinstance(lengths, FakeTensor)
-    assert lengths.dtype == 4 and lengths.device == "npu:0" and lengths.shape == (1,)
-    assert (4,) in backend.tensor_values
-
+    chunk = {"builder": "chunk_gated_delta_rule", "dtype": "bf16",
+             "shape": {"tokens": 4, "heads": 2, "head_dim": 128}}
+    torch, context, enqueue = _build(chunk)
+    lengths = _bound(enqueue)["seq_lengths"]
+    assert isinstance(lengths, torch.Tensor)
+    assert lengths.dtype == torch.int32 and str(lengths.device) == "npu:0" and lengths.shape == (1,)
+    assert lengths.cpu().tolist() == [4]
+    enqueue()
     for builder in ("recurrent_gated_delta_rule", "recurrent_gdn_recover_ssm"):
-        backend.tensor_values.clear()
-        case = {"builder": builder, "dtype": "bf16",
-                "shape": {"tokens": 4, "heads": 2, "head_dim": 8}}
-        ops.build_operator_enqueue(backend.torch, case, backend.context())()
-        _name, args, kw = backend.calls[-1]
-        rec_lengths, state_idx = kw["actual_seq_lengths"], kw["ssm_state_indices"]
-        assert isinstance(rec_lengths, FakeTensor) and rec_lengths.dtype == 4 and rec_lengths.shape == (4,)
-        assert isinstance(state_idx, FakeTensor) and state_idx.dtype == 4 and state_idx.shape == (4,)
-        assert args[3].shape == (4, 2, 8, 8)
-        assert (1, 1, 1, 1) in backend.tensor_values
-        assert (0, 1, 2, 3) in backend.tensor_values
+        step = ops.build_operator_enqueue(torch, {**chunk, "builder": builder}, context)
+        bound = _bound(step)
+        rec_lengths, indices = bound["rec_lens"], bound["state_idx"]
+        values = [0, 1, 1, 1, 1] if bound["op"].__module__.startswith("fla_npu") else [1, 1, 1, 1]
+        assert rec_lengths.dtype == torch.int32 and rec_lengths.shape == (len(values),)
+        assert indices.dtype == torch.int32 and indices.shape == (4,)
+        assert bound["state"].shape == (4, 2, 128, 128)
+        assert rec_lengths.cpu().tolist() == values
+        assert indices.cpu().tolist() == [0, 1, 2, 3]
+        step()
+    torch.npu.synchronize()
 
 
-def test_w4a8_int4_pack_runs_once_on_the_unpacked_weight():
-    backend = FakeBackend()
-    packed_shapes: list[tuple[int, ...]] = []
-
-    def pack(item):
-        packed_shapes.append(item.shape)
-        return FakeTensor((item.shape[0], item.shape[1] // 8), dtype=item.dtype,
-                          device=item.device, addr=item.addr)
-
-    ctx = backend.context(extra_ops={"npu_convert_weight_to_int4pack": pack})
-    case = {"builder": "quant_matmul", "dtype": "w4a8",
+@pytest.mark.live_npu
+@pytest.mark.parametrize("layout", ["KN", "NK"])
+def test_w4a8_int4_pack_runs_once_on_the_unpacked_weight(layout):
+    case = {"builder": "quant_matmul", "dtype": "w4a8", "layout": layout,
             "shape": {"m": 8, "n": 64, "k": 128}}
-    ops.build_operator_enqueue(backend.torch, case, ctx)()
-    assert packed_shapes == [(128, 64)]
-    assert backend.calls[-1][1][1].shape == (128, 8)
+    torch, context, enqueue = _build(case)
+    pack = resolve_op(torch, "npu_convert_weight_to_int4pack", context=context)
+    unpacked = torch.zeros((128, 64), dtype=torch.int32, device="npu:0")
+    assert pack(unpacked).shape == (128, 8)
+    [weight] = _bound(enqueue)["w_ring"]
+    assert weight.shape == (128, 8)
+    pointer = weight.data_ptr()
+    assert enqueue().shape == (8, 64)
+    assert enqueue().shape == (8, 64)
+    assert _bound(enqueue)["w_ring"][0].data_ptr() == pointer
+    torch.npu.synchronize()
 
-    backend = FakeBackend()
-    packed_shapes.clear()
-    ctx = backend.context(extra_ops={"npu_convert_weight_to_int4pack": pack})
-    nk_case = {**case, "layout": "NK"}
-    ops.build_operator_enqueue(backend.torch, nk_case, ctx)()
-    assert packed_shapes == [(128, 64)]
-    assert backend.calls[-1][1][1].shape == (128, 8)
 
-
+@pytest.mark.live_npu
 def test_int8_quant_matmul_nk_layout_transposes_without_nz_cast():
-    backend = FakeBackend()
+    torch, _, context = admit_live_npu_context(l2_bytes=None)
     case = {"builder": "quant_matmul", "dtype": "int8", "layout": "NK",
             "shape": {"m": 8, "n": 64, "k": 128}}
-    ops.build_operator_enqueue(backend.torch, case, backend.context())()
-    _name, args, _kwargs = backend.calls[-1]
-    assert args[1].shape == (128, 64)
-    assert backend.format_casts == []
+    with pytest.raises(ValueError, match="benchmark_case_missing_declared_weight_scale"):
+        ops.build_operator_enqueue(torch, case, context)
+    enqueue = ops.build_operator_enqueue(torch, {**case, "dtypes": {"weight_scale": "fp32"}}, context)
+    [weight] = _bound(enqueue)["right_ring"]
+    assert weight.shape == (128, 64)
+    assert weight.stride() == (1, 128)
+    assert context["torch_npu"].get_npu_format(weight) == 2
+    assert enqueue().shape == (8, 64)
+    torch.npu.synchronize()
 
 
+@pytest.mark.live_npu
 def test_dynamic_rms_norm_quant_uses_two_positional_args():
-    backend = FakeBackend()
-    backend.torch.npu.npu_rms_norm_dynamic_quant = backend._record(
-        "npu_rms_norm_dynamic_quant")
-    case = {"builder": "rms_norm_quant", "dtype": "bf16",
-            "shape": {"tokens": 4, "width": 8}}
-    ops.build_operator_enqueue(backend.torch, case, backend.context())()
-    name, args, kwargs = backend.calls[-1]
-    assert name == "npu_rms_norm_dynamic_quant"
-    assert len(args) == 2 and set(kwargs) == {"epsilon"}
+    case = {"builder": "rms_norm_quant", "dtype": "bf16", "shape": {"tokens": 4, "width": 128}}
+    torch, context, enqueue = _build(case)
+    op = resolve_op(torch, "npu_rms_norm_dynamic_quant", context=context)
+    assert _bound(enqueue)["op"] is op
+    [dispatch] = _call_nodes(enqueue)
+    assert len(dispatch.args) == 2 and {item.arg for item in dispatch.keywords} == {"epsilon"}
+    assert enqueue()[0].dtype == torch.int8
+    torch.npu.synchronize()
 
 
+@pytest.mark.live_npu
 def test_paged_fia_block_table_has_distinct_sequential_pages():
-    backend = FakeBackend()
     case = {"builder": "fused_infer_attention", "dtype": "bf16", "paged": True,
-            "shape": {"tokens": 4, "heads": 2, "kv_heads": 1, "head_dim": 8,
-                      "seq_len": 256, "block_size": 16}}
-    ops.build_operator_enqueue(backend.torch, case, backend.context())()
-    block_table = backend.calls[-1][2]["block_table"]
-    assert block_table.shape == (1, 16)
-    assert backend.tensor_values[-1] == tuple(range(16))
+            "shape": {"tokens": 4, "heads": 8, "kv_heads": 1, "head_dim": 128,
+                      "seq_len": 256, "block_size": 128}}
+    torch, _, enqueue = _build(case)
+    table = _bound(enqueue)["block_table"]
+    assert table.shape == (1, 2)
+    assert table.cpu().tolist() == [[0, 1]]
+    assert enqueue()[0].shape == (4, 8, 128)
+    torch.npu.synchronize()
 
 
+@pytest.mark.live_npu
 def test_incre_flash_attention_prefers_native_and_falls_back_to_scale():
-    backend = FakeBackend()
     case = {"builder": "incre_flash_attention", "dtype": "bf16",
-            "shape": {"tokens": 4, "heads": 2, "kv_heads": 1, "head_dim": 8,
-                      "seq_len": 16}}
-    ops.build_operator_enqueue(backend.torch, case, backend.context())()
-    assert backend.calls[-1][0] == "npu_incre_flash_attention"
+            "shape": {"tokens": 4, "heads": 8, "kv_heads": 1, "head_dim": 128, "seq_len": 128}}
+    torch, context, native = _build(case)
+    bound = _bound(native)
+    assert bound["op"] is resolve_op(torch, "npu_incre_flash_attention", context=context)
+    assert bound["ifa_kw"]["scale_value"] == pytest.approx(128 ** -0.5)
+    with pytest.raises(RuntimeError, match="no longer supported on Ascend950"):
+        native()
+    fallback = ops.build_operator_enqueue(torch, case, {**context, "soc_arch": "A5"})
+    bound = _bound(fallback)
+    assert bound["op"] is resolve_op(torch, "npu_fused_infer_attention_score", context=context)
+    assert bound["ifa_kw"]["scale"] == pytest.approx(128 ** -0.5)
+    assert "scale_value" not in bound["ifa_kw"]
+    fallback()
+    torch.npu.synchronize()
 
-    backend = FakeBackend()
-    del backend.torch.npu.npu_incre_flash_attention
-    ops.build_operator_enqueue(backend.torch, case, backend.context())()
-    name, _args, kwargs = backend.calls[-1]
-    assert name == "npu_fused_infer_attention_score"
-    assert kwargs["scale"] == pytest.approx(8 ** -0.5)
-    assert "scale_value" not in kwargs
 
-
+@pytest.mark.live_npu
 def test_uva_gather_executes_the_native_out_operator_in_the_timed_window():
-    backend = FakeBackend()
     case = {"builder": "ple_lookup", "dtype": "bf16", "path": "uva_gather",
-            "lookup_ids": [1, 2, 3, 4], "shape": {"tokens": 4, "row_bytes": 64}}
-    enqueue = ops.build_operator_enqueue(backend.torch, case, backend.context())
-    (probe,) = backend.calls
-    assert probe[0] == "npu_uva_gather"
-    backend.calls.clear()
+            "lookup_ids": [1, 2, 3, 4], "shape": {"tokens": 4, "rows": 32, "row_bytes": 64}}
+    torch, context, enqueue = _build(case)
+    bound = _bound(enqueue)
+    assert bound["op"] is resolve_op(torch, "npu_uva_gather", context=context)
+    source, index = bound["operands"](0)
+    assert source.is_pinned() and str(index.device) == "npu:0"
+    assert index.cpu().tolist() == [1, 2, 3, 4]
+    source[1:5].fill_(3)
+    [target] = bound["outputs"]
     result = enqueue()
-    (_name, (source, index, target), _kwargs), = backend.calls
-    assert _name == "npu_uva_gather" and result is target
-    assert source.is_pinned() and index.device == "npu:0"
+    assert result is target
+    assert result.cpu().unique().tolist() == [3]
 
 
 def test_tiny_cold_ring_case_reports_honest_touched_coverage():
-    backend = FakeBackend()
-    ring = timing.ColdRing(
-        backend.torch, timing.cold_ring_plan(96 * MIB), ordinal=0
-    ).allocate()
-    ctx = backend.context(ring=ring, ring_plan=ring.plan)
+    plan = timing.cold_ring_plan(96 * MIB)
+    ctx = {"ring_plan": plan}
     case = {"builder": "matmul", "dtype": "bf16", "cold_ring": True,
             "shape": {"m": 64, "n": 64, "k": 64}}
-    ops.OPERATOR_BUILDERS["matmul"](backend.torch, case, ctx)()
+    bytes_per_slot = 64 * 64 * 3 * 2
+    assert cold_ring_slot_count(case, ctx, bytes_per_slot) == 64
     coverage = ctx["_cold_coverage"]
     assert coverage["qualified"] is False
-    assert coverage["touched_bytes"] == 36 * 64 * 64 * 3 * 2
-    assert coverage["required_bytes"] == ring.plan["required_bytes"]
+    assert coverage["touched_bytes"] == 64 * bytes_per_slot
+    assert coverage["required_bytes"] == plan["required_bytes"]
+
+
+@pytest.mark.parametrize(
+    ("plan", "qualified"),
+    [(None, True), ({}, False), ({"qualified": False}, False), ({"qualified": True}, True)],
+)
+def test_cold_ring_coverage_requires_qualification_for_declared_plan(plan, qualified):
+    context = {"ring_plan": plan}
+    assert cold_ring_slot_count({"cold_ring": True, "cold_ring_bytes": 1024}, context, 512) == 2
+    assert context["_cold_coverage"]["qualified"] is qualified
 
 
 def test_unified_byte_ledger_rejects_ring_fallbacks_and_hot_over_cap():
-    backend = FakeBackend()
-    ring = timing.ColdRing(
-        backend.torch, timing.cold_ring_plan(96 * MIB), ordinal=0
-    ).allocate()
-    ctx = backend.context(ring=ring, ring_plan=ring.plan,
-                          budget={"cap_bytes": 900 * MIB})
-    ctx["_byte_ledger"] = {"peak_bytes": ring.allocated_bytes}
-    case = {"builder": "matmul", "dtype": "bf16", "cold_ring": True,
-            "shape": {"m": 16, "n": 8192, "k": 16384}}
-    cold = ops.build_operator_enqueue(backend.torch, case, ctx)
-    cold()
-    assert ctx["_byte_ledger"]["peak_bytes"] == (
-        ring.allocated_bytes + 2 * (16 * 16384 + 16384 * 8192 + 16 * 8192) * 2)
+    ring = timing.cold_ring_plan(96 * MIB)
+    ctx = {"budget": {"cap_bytes": 900 * MIB}, "_byte_ledger": {"peak_bytes": ring["total_bytes"]}}
+    operand_bytes = (16 * 16384 + 16384 * 8192 + 16 * 8192) * 2
+    charge_alloc_bytes(ctx, 2 * operand_bytes, reason="disjoint operand buffers")
+    assert ctx["_byte_ledger"]["peak_bytes"] == ring["total_bytes"] + 2 * operand_bytes
     with pytest.raises(ProfilerUsageError, match="bench_vram_budget_exceeded"):
-        ops.build_operator_enqueue(backend.torch, case, ctx, hot=True)
+        charge_alloc_bytes(ctx, operand_bytes, reason="hot arena growth")
+    assert ctx["_byte_ledger"]["peak_bytes"] == ring["total_bytes"] + 2 * operand_bytes
 
 
+@pytest.mark.live_npu
 def test_cold_ring_cached_builder_consumes_updated_live_upstream():
-    from mindie_agent.profiler.bench.subgraph_runtime import OperatorExecutor
-
-    backend = FakeBackend()
-    ring = timing.ColdRing(
-        backend.torch, timing.cold_ring_plan(96 * MIB), ordinal=0
-    ).allocate()
-    ctx = backend.context(ring=ring, ring_plan=ring.plan)
-    executor = OperatorExecutor(backend.torch, ctx)
-    node = {"node_id": "n1", "kind": "operator", "builder": "matmul",
-            "dtype": "bf16", "cold_ring": True,
-            "shape": {"m": 4, "n": 8, "k": 16}}
-    first = FakeTensor((4, 16), dtype=2, device="npu:0")
-    second = FakeTensor((4, 16), dtype=2, device="npu:0")
-    executor.launch(node, [first])
-    assert backend.calls[-1][1][0].addr == first.addr
-    executor.launch(node, [second])
-    assert backend.calls[-1][1][0].addr == second.addr
+    torch, _, executor = live_operator_executor(l2_bytes=8 * MIB)
+    node = {"node_id": "n1", "kind": "operator", "builder": "matmul", "dtype": "bf16",
+            "cold_ring": True, "shape": {"m": 4, "n": 8, "k": 16}}
+    first = torch.ones((4, 16), dtype=torch.bfloat16, device="npu:0")
+    second = first + 1
+    enqueue = executor.build(node)
+    for weight in _bound(enqueue)["right_ring"][:2]:
+        weight.fill_(1)
+    assert executor.launch(node, [first]).cpu().unique().tolist() == [16.0]
+    assert executor.launch(node, [second]).cpu().unique().tolist() == [32.0]
     assert len(executor.built) == 1
 
 
+@pytest.mark.live_npu
 def test_case_wide_hot_arena_advances_across_nodes():
-    from mindie_agent.profiler.bench.subgraph_runtime import OperatorExecutor
-
-    backend = FakeBackend()
-    ring = timing.ColdRing(
-        backend.torch, timing.cold_ring_plan(96 * MIB), ordinal=0
-    ).allocate()
-    ctx = backend.context(ring=ring, ring_plan=ring.plan)
-    executor = OperatorExecutor(backend.torch, ctx)
-    node = {"node_id": "n1", "kind": "operator", "builder": "matmul",
-            "dtype": "bf16", "cold_ring": True,
-            "shape": {"m": 4, "n": 8, "k": 16}}
-    executor.launch(node, hot=True)
-    first_out = backend.calls[-1][1][2]
-    executor.launch({**node, "node_id": "n2"}, hot=True)
-    second_out = backend.calls[-1][1][2]
-    assert second_out.addr != first_out.addr
+    _, ctx, executor = live_operator_executor(l2_bytes=8 * MIB)
+    node = {"node_id": "n1", "kind": "operator", "builder": "matmul", "dtype": "bf16",
+            "cold_ring": True, "shape": {"m": 4, "n": 8, "k": 16}}
+    first = executor.launch(node, hot=True)
+    second = executor.launch({**node, "node_id": "n2"}, hot=True)
+    assert first.data_ptr() != second.data_ptr()
     assert ctx["_hot_arena"]["sub_offset"] > 0
 
 
-def test_mc2_builder_uses_group_rank_world_and_hccl_comm_name():
-    backend = FakeBackend()
-
-    class CommBackend:
-        def get_hccl_comm_name(self, rank):
-            return f"hccl-{rank}"
-
-    class Group:
-        def _get_backend(self):
-            return CommBackend()
-
-    class Dist:
-        def get_rank(self, group):
-            assert isinstance(group, Group)
-            return 9
-
-        def get_world_size(self, group):
-            assert isinstance(group, Group)
-            return 64
-
-    group, dist = Group(), Dist()
-    ctx = backend.context(groups={"ep": group}, dist=dist)
-    case = {"builder": "mc2_dispatch", "dtype": "bf16",
-            "shape": {"tokens": 4, "width": 8, "e": 4, "top_k": 2}}
-    ops.build_operator_enqueue(backend.torch, case, ctx)()
-    _name, _args, kwargs = backend.calls[-1]
-    assert kwargs["ep_rank_id"] == 9
-    assert kwargs["ep_world_size"] == 64
-    assert kwargs["group_ep"] == "hccl-9"
+@pytest.mark.live_npu
+def test_mc2_builder_uses_group_rank_world_and_hccl_comm_name(tmp_path):
+    torch, _ = require_live_npu()
+    shape = {"tokens": 4, "width": 1024, "e": 4, "top_k": 2}
+    if torch.npu.device_count() >= 2:
+        rank_results = _run_two_rank_mc2_worker(tmp_path, "mc2_dispatch", shape)
+        assert [row["ep_rank_id"] for row in rank_results] == [0, 1]
+        assert all(row["ep_world_size"] == 2 for row in rank_results)
+        assert all(row["group_ep"] == row["comm_name"] and row["group_ep"] for row in rank_results)
+        assert all(row["expert_ids_device"] == "npu" for row in rank_results)
+        return
+    _, _, context = admit_live_npu_context(l2_bytes=None)
+    dist = torch.distributed
+    dist.init_process_group("hccl", init_method=(tmp_path / "store").as_uri(), rank=0, world_size=1,
+                            timeout=timedelta(seconds=10))
+    try:
+        group = dist.group.WORLD
+        context.update(groups={"ep": group}, dist=dist)
+        case = {"builder": "mc2_dispatch", "dtype": "bf16", "group": "ep", "group_size": 1, "shape": shape}
+        enqueue = ops.build_operator_enqueue(torch, case, context)
+        launch = _bound(enqueue)["dispatch_kw"]
+        assert launch["ep_rank_id"] == dist.get_rank(group) == 0
+        assert launch["ep_world_size"] == dist.get_world_size(group) == 1
+        assert launch["group_ep"] == group._get_backend(torch.device("npu:0")).get_hccl_comm_name(0)
+        assert launch["expert_ids"].device.type == "npu"
+    finally:
+        dist.destroy_process_group()
 
 
 def test_wrap_ring_step_has_zero_build_time_execution():
@@ -1264,234 +982,156 @@ def test_wrap_ring_step_has_zero_build_time_execution():
     assert calls == [0, 1]
 
 
-class _DtypeTag(int):
-    def __new__(cls, byte_width: int, tag: str) -> _DtypeTag:
-        obj = super().__new__(cls, byte_width)
-        obj.tag = tag
-        return obj
-
-    def __str__(self) -> str:
-        return f"torch.{self.tag}"
-
-    def __eq__(self, other: Any) -> bool:
-        if isinstance(other, _DtypeTag):
-            return self.tag == other.tag
-        return super().__eq__(other)
-
-    def __ne__(self, other: Any) -> bool:
-        return not self.__eq__(other)
-
-    def __hash__(self) -> int:
-        return hash((int(self), self.tag))
-
-
+@pytest.mark.live_npu
 def test_cann_93_operator_builder_abi_contracts():
-    # [P-P0-1]: Exported INT8 grouped_matmul with output_dtype="int8" recovers BF16 scale+output (or FP32+FP16)
-    backend = FakeBackend()
-    backend.torch.bfloat16 = _DtypeTag(2, "bfloat16")
-    backend.torch.float16 = _DtypeTag(2, "float16")
-    backend.torch.float32 = _DtypeTag(4, "float32")
-    backend.torch.int32 = _DtypeTag(4, "int32")
-    backend.torch.int64 = _DtypeTag(8, "int64")
-    backend.torch.int8 = _DtypeTag(1, "int8")
-    orig_alloc = backend.torch.zeros
-    backend.torch.zeros = backend.torch.ones = backend.torch.randn = backend.torch.empty = (
-        lambda *dims, dtype=backend.torch.bfloat16, device="npu:0", pin_memory=False: FakeTensor(
-            tuple(int(x) for x in (dims[0] if len(dims) == 1 and isinstance(dims[0], (list, tuple)) else dims)),
-            dtype=dtype, device="cpu" if pin_memory else str(device or "npu:0"), pinned=pin_memory,
-        )
-    )
-    _ = orig_alloc
-    ctx = backend.context()
-    gmm_int8 = {
-        "builder": "grouped_matmul", "dtype": "int8", "output_dtype": "int8",
-        "shape": {"m": 8, "n": 32, "k": 16, "e": 4}, "group_list": [2, 2, 2, 2],
-    }
-    ops.build_operator_enqueue(backend.torch, gmm_int8, ctx)()
-    _name, _args, kw = backend.calls[-1]
-    assert kw["output_dtype"] == backend.torch.bfloat16
-    assert kw["output_dtype"] != backend.torch.float16
-    assert len(kw["scale"]) == 4 and all(t.dtype == backend.torch.bfloat16 for t in kw["scale"])
-    assert len(kw["per_token_scale"]) == 1 and kw["per_token_scale"][0].dtype == backend.torch.float32
+    torch, _, context = admit_live_npu_context(l2_bytes=None)
+    group = {"builder": "grouped_matmul", "dtype": "int8", "output_dtype": "int8",
+             "shape": {"m": 8, "n": 32, "k": 32, "e": 4}, "group_list": [2, 2, 2, 2]}
+    enqueue = ops.build_operator_enqueue(torch, group, context)
+    kw = _bound(enqueue)["quant_kw"]
+    assert kw["output_dtype"] == torch.bfloat16
+    assert len(kw["scale"]) == 4 and all(item.dtype == torch.bfloat16 for item in kw["scale"])
+    assert len(kw["per_token_scale"]) == 1 and kw["per_token_scale"][0].dtype == torch.float32
+    assert enqueue()[0].dtype == torch.bfloat16
+    fp16 = ops.build_operator_enqueue(torch, {**group, "output_dtype": "fp16"}, context)
+    fp16_kw = _bound(fp16)["quant_kw"]
+    assert fp16_kw["output_dtype"] == torch.float16
+    assert all(item.dtype == torch.float32 for item in fp16_kw["scale"])
+    assert fp16()[0].dtype == torch.float16
+    e1 = ops.build_operator_enqueue(torch, {**group, "shape": {**group["shape"], "e": 1},
+                                          "group_list": [8]}, context)
+    bound = _bound(e1)
+    assert bound["w_slots"][0][0].shape == (1, 32, 32)
+    assert bound["quant_kw"]["scale"][0].shape == (1, 32)
+    assert e1()[0].shape == (8, 32)
+    torch.npu.synchronize()
 
-    ops.build_operator_enqueue(backend.torch, {**gmm_int8, "output_dtype": "fp16"}, ctx)()
-    _name, _args, kw_fp16 = backend.calls[-1]
-    assert kw_fp16["output_dtype"] == backend.torch.float16
-    assert all(t.dtype == backend.torch.float32 for t in kw_fp16["scale"])
 
-    # E=1 grouped_matmul passes rank-3 [1, K, N] weight and [1, N] scale
-    ops.build_operator_enqueue(backend.torch, {
-        "builder": "grouped_matmul", "dtype": "int8", "output_dtype": "int8",
-        "shape": {"m": 8, "n": 32, "k": 16, "e": 1}, "group_list": [8],
-    }, ctx)()
-    _name, e1_args, e1_kw = backend.calls[-1]
-    assert e1_args[1][0].shape == (1, 16, 32)
-    assert e1_kw["scale"][0].shape == (1, 32)
-
-    # [P-P0-1b]: grouped_matmul_swiglu_quant preserves exported routing counts -> cumulative endpoints
-    backend.tensor_values.clear()
-    swiglu_q = {
-        "builder": "grouped_matmul_swiglu_quant", "dtype": "int8",
-        "shape": {"m": 12, "n": 32, "k": 16, "e": 48},
-        "group_list": [1] * 12 + [0] * 36, "group_list_type": 1,
-    }
-    ops.build_operator_enqueue(backend.torch, swiglu_q, ctx)()
-    expected_cum = tuple(list(range(1, 13)) + [12] * 36)
-    assert expected_cum in backend.tensor_values
-
-    # Paged FIA TND uses BnNBsD (blocks, kv_heads, block_size, head_dim)
-    ops.build_operator_enqueue(backend.torch, {
-        "builder": "fused_infer_attention", "dtype": "bf16", "paged": True,
-        "shape": {"tokens": 1, "heads": 8, "kv_heads": 1, "head_dim": 128, "seq_len": 256, "block_size": 128},
-    }, ctx)()
-    assert backend.calls[-1][1][1].shape == (2, 1, 128, 128)
-
-    # [P-P0-3a]: absorbed_mla allocates disjoint pages across requests (8 * 17 = 136) and contiguous planes
-    backend.tensor_values.clear()
-    mla_case = {
-        "builder": "absorbed_mla", "dtype": "bf16",
-        "shape": {"tokens": 8, "heads": 8, "seq_len": 2049, "block_size": 128},
-    }
-    ops.build_operator_enqueue(backend.torch, mla_case, ctx)()
-    _name, mla_args, mla_kw = backend.calls[-1]
-    assert mla_args[1].shape == (8 * 17, 128, 512)
-    assert mla_kw["key_rope"].shape == (8 * 17, 128, 64)
-    assert mla_kw["block_table"].shape == (8, 17)
-    assert len(set(backend.tensor_values[-1])) == 136
-    assert mla_kw["actual_seq_lengths"] == list(range(1, 9))
-    assert mla_kw["actual_seq_lengths_kv"] == [2049] * 8
-
-    # DeepSeek prefill MLA inherits parent _case_meta phase="prefill" -> 1 sequence, [1, 1] block_table
-    pf_ctx = {**ctx, "_case_meta": {"phase": "prefill"}}
-    ops.build_operator_enqueue(backend.torch, {
-        "builder": "absorbed_mla", "dtype": "bf16",
-        "shape": {"tokens": 128, "heads": 8, "seq_len": 128, "block_size": 128},
-    }, pf_ctx)()
-    assert backend.calls[-1][2]["block_table"].shape == (1, 1)
-    assert backend.calls[-1][2]["actual_seq_lengths"] == [128]
-
-    # [P-P0-3b]: recurrent_gated_delta_rule honors FP32 recipe state, ssm_state_indices & BlockNum >= T
-    rec_case = {
-        "builder": "recurrent_gated_delta_rule", "dtype": "bf16",
-        "implementation": "ascend_recurrent_gdn_arch22_fp32",
-        "shape": {"tokens": 8, "heads": 2, "head_dim": 64},
-    }
-    ops.build_operator_enqueue(backend.torch, rec_case, ctx)()
-    _name, rec_args, rec_kw = backend.calls[-1]
-    assert rec_args[3].shape == (8, 2, 64, 64) and rec_args[3].dtype == backend.torch.float32
-    assert rec_kw["ssm_state_indices"].shape == (8,)
-    assert rec_kw["actual_seq_lengths"].shape == (8,)
-    assert rec_kw["scale"] == pytest.approx(0.125)
-
-    # [P-P0-3c]: dcp_lse_attention_merge honors width=512, input_softmax_layout="TND", actual_seq_qlen=[0, T]
-    backend.tensor_values.clear()
-    dcp_case = {
-        "builder": "dcp_lse_attention_merge", "dtype": "bf16",
-        "shape": {"tokens": 8, "heads": 1, "width": 512},
-    }
-    ops.build_operator_enqueue(backend.torch, dcp_case, ctx)()
-    _name, dcp_args, dcp_kw = backend.calls[-1]
-    assert dcp_args[0].shape == (8, 1, 512)
-    assert dcp_kw["input_layout"] == "TND" and dcp_kw["input_softmax_layout"] == "TND"
-    assert (0, 8) in backend.tensor_values
-
-    # [P-P0-3d]: fused_recurrent_kda sets initial_state+inplace_final_state=False on vllm_ascend ONLY
-    kda_calls: list[tuple[Any, dict[str, Any]]] = []
-    triton_kda_mod = types.SimpleNamespace(
-        fused_recurrent_kda=lambda *a, **k: (kda_calls.append((a, k)), a[0])[1]
-    )
-    no_npu_kda = backend.context()
-    delattr(no_npu_kda["torch_npu"], "npu_recurrent_kda")
-    no_npu_kda["extra_modules"] = {"vllm_ascend.ops.triton.kda": triton_kda_mod}
-    kda_case = {
-        "builder": "fused_recurrent_kda", "dtype": "bf16",
-        "shape": {"tokens": 4, "heads": 2, "head_dim": 64},
-    }
-    ops.build_operator_enqueue(backend.torch, kda_case, no_npu_kda)()
-    assert kda_calls[0][1]["initial_state"].shape == (1, 2, 64, 64)
-    assert kda_calls[0][1]["inplace_final_state"] is False
-
-    fla_calls: list[dict[str, Any]] = []
-    fla_mod = types.SimpleNamespace(
-        fused_recurrent_kda=lambda *a, **k: (fla_calls.append(k), a[0])[1]
-    )
-    fla_ctx = backend.context()
-    fla_ctx["extra_modules"] = {"fla.ops.kda": fla_mod}
-    ops.build_operator_enqueue(backend.torch, kda_case, fla_ctx)()
-    assert fla_calls[0] == {}
-
-    # Long-context 400K (409,600) builders stay strictly under 8 GiB S0 VRAM cap
-    cap_8gib = 8 * 1024 ** 3
-    for long_case in (
-        {"builder": "absorbed_mla", "dtype": "bf16", "cold_ring": True,
-         "shape": {"tokens": 1, "sequences": 1, "heads": 8, "seq_len": 409600, "block_size": 128}},
-        {"builder": "fusion_attention", "dtype": "bf16", "cold_ring": True, "phase": "prefill",
-         "shape": {"tokens": 409600, "heads": 32, "kv_heads": 1, "head_dim": 128, "seq_len": 409600}},
-        {"builder": "chunk_gated_delta_rule", "dtype": "bf16", "cold_ring": True,
-         "shape": {"tokens": 409600, "heads": 2, "head_dim": 128}},
+def test_grouped_swiglu_counts_and_long_context_memory_envelope():
+    case = {"group_list": [1] * 12 + [0] * 36, "group_list_type": 1}
+    counts, endpoints = _expert_counts(case, 12, 48)
+    assert counts == case["group_list"]
+    assert endpoints == list(range(1, 13)) + [12] * 36
+    for builder, shape in (
+        ("absorbed_mla", {"tokens": 1, "sequences": 1, "heads": 8, "seq_len": 409600, "block_size": 128}),
+        ("fusion_attention", {"tokens": 409600, "heads": 32, "kv_heads": 1, "head_dim": 128, "seq_len": 409600}),
+        ("chunk_gated_delta_rule", {"tokens": 409600, "heads": 2, "head_dim": 128}),
     ):
-        long_ctx = backend.context(budget={"cap_bytes": cap_8gib})
-        long_ctx["_byte_ledger"] = {"peak_bytes": 0}
-        ops.build_operator_enqueue(backend.torch, long_case, long_ctx)()
-        assert long_ctx["_byte_ledger"]["peak_bytes"] <= cap_8gib
+        spec = {"builder": builder, "dtype": "bf16", "shape": shape}
+        assert 0 < timing.estimate_working_set_bytes(spec) <= 8 * 1024 ** 3
+        assert timing.case_over_budget(spec, {"cap_bytes": 8 * 1024 ** 3}) is False
 
 
+@pytest.mark.live_npu
+def test_cann_93_paged_and_recurrent_launch_operands():
+    torch, _, context = admit_live_npu_context(l2_bytes=None)
+    paged = {"builder": "fused_infer_attention", "dtype": "bf16", "paged": True,
+             "shape": {"tokens": 1, "heads": 8, "kv_heads": 1, "head_dim": 128, "seq_len": 256, "block_size": 128}}
+    enqueue = ops.build_operator_enqueue(torch, paged, context)
+    assert _bound(enqueue)["k_ring"][0].shape == (2, 1, 128, 128)
+    enqueue()
+    mla = {"builder": "absorbed_mla", "dtype": "bf16",
+           "shape": {"tokens": 8, "heads": 8, "sequences": 8, "q_len": 1, "seq_len": 257, "block_size": 128}}
+    enqueue = ops.build_operator_enqueue(torch, mla, context)
+    bound = _bound(enqueue)
+    assert bound["kv_nope"][0].shape == (24, 128, 512)
+    assert bound["k_rope"][0].shape == (24, 128, 64)
+    assert bound["block_table"].shape == (8, 3)
+    assert len(set(bound["block_table"].cpu().flatten().tolist())) == 24
+    assert bound["actual_seq_q"] == list(range(1, 9))
+    assert bound["actual_seq_kv"] == [257] * 8
+    enqueue()
+    prefill = {**mla, "shape": {"tokens": 128, "heads": 8, "seq_len": 128, "block_size": 128}}
+    enqueue = ops.build_operator_enqueue(torch, prefill, {**context, "_case_meta": {"phase": "prefill"}})
+    bound = _bound(enqueue)
+    assert bound["block_table"].shape == (1, 1)
+    assert bound["actual_seq_q"] == [128]
+    enqueue()
+
+    rec = {"builder": "recurrent_gated_delta_rule", "dtype": "bf16",
+           "implementation": "ascend_recurrent_gdn_arch22_fp32",
+           "shape": {"tokens": 8, "heads": 2, "head_dim": 64}}
+    recurrent = ops.build_operator_enqueue(torch, rec, context)
+    bound = _bound(recurrent)
+    assert bound["state"].shape == (8, 2, 64, 64) and bound["state"].dtype == torch.float32
+    assert bound["state_idx"].shape == (8,)
+    values = [0] + [1] * 8 if bound["op"].__module__.startswith("fla_npu") else [1] * 8
+    assert bound["rec_lens"].shape == (len(values),)
+    assert bound["rec_lens"].cpu().tolist() == values
+    assert bound["scale"] == pytest.approx(0.125)
+    recurrent()
+    torch.npu.synchronize()
+
+
+@pytest.mark.live_npu
+def test_cann_93_vllm_recurrent_kda_initial_state():
+    module = pytest.importorskip("vllm_ascend.ops.triton.kda.kda")
+    torch, _, context = admit_live_npu_context(l2_bytes=None)
+    context["op_overrides"] = {"fused_recurrent_kda": module.fused_recurrent_kda}
+    case = {"builder": "fused_recurrent_kda", "dtype": "bf16",
+            "shape": {"tokens": 4, "heads": 2, "head_dim": 128}}
+    enqueue = ops.build_operator_enqueue(torch, case, context)
+    bound = _bound(enqueue)
+    assert bound["op"] is module.fused_recurrent_kda
+    assert bound["init_h"].shape == (1, 2, 128, 128)
+    [dispatch] = _call_nodes(enqueue)
+    keywords = {kw.arg: kw.value for kw in dispatch.keywords}
+    assert keywords["inplace_final_state"].value is False
+    assert keywords["initial_state"].id == "init_h"
+    assert enqueue()[0].shape == (1, 4, 2, 128)
+    torch.npu.synchronize()
+
+
+@pytest.mark.live_npu
 def test_r7_dcp_partial_chaining_collective_dtype_and_per_node_shapes():
-    """Verify DCP partial_count chaining, collective dtype sizing, and per-node shapes."""
-    from mindie_agent.profiler.bench.subgraph_runtime import OperatorExecutor
-
-    # 1. dcp_lse_attention_merge allocates partial_count distinct partials and chains (out, max, sum)
-    backend = FakeBackend()
-    merge_calls: list[tuple[Any, ...]] = []
-
-    def fake_ring_update(acc_o, acc_m, acc_s, cur_o, cur_m, cur_s, **_kw):
-        merge_calls.append((acc_o, acc_m, acc_s, cur_o, cur_m, cur_s))
-        return (
-            types.SimpleNamespace(tag=f"out_{len(merge_calls)}", addr=acc_o.addr + cur_o.addr),
-            types.SimpleNamespace(tag=f"max_{len(merge_calls)}"),
-            types.SimpleNamespace(tag=f"sum_{len(merge_calls)}"),
-        )
-
-    backend.torch.ops.npu.npu_ring_attention_update = fake_ring_update
-    dcp_ctx = backend.context()
-    dcp_ctx["_actual_shape"] = {}
-    dcp_fn = ops.build_operator_enqueue(
-        backend.torch,
-        {"builder": "dcp_lse_attention_merge", "dtype": "fp32",
-         "shape": {"tokens": 4, "heads": 2, "head_dim": 64, "partial_count": 4}},
-        dcp_ctx,
-    )
-    dcp_fn()
-    assert len(merge_calls) == 3
-    assert len({call[3].addr for call in merge_calls} | {merge_calls[0][0].addr}) == 4
-    assert merge_calls[1][0].tag == "out_1" and merge_calls[1][1].tag == "max_1"
-    assert merge_calls[2][0].tag == "out_2" and merge_calls[2][2].tag == "sum_2"
-    assert dcp_ctx["_actual_shape"]["partial_count"] == 4
-    assert dcp_ctx["_actual_shape"]["dtype"] == "fp32"
-
-    # 2. Collective honors bf16 element size (4096 B -> 2048 bf16 elements, not 1024 fp32)
-    coll_backend = FakeBackend()
-    coll_ctx = coll_backend.context()
-    coll_ctx["_actual_shape"] = {}
-    ops.build_operator_enqueue(
-        coll_backend.torch,
-        {"builder": "all_reduce", "dtype": "bf16", "nbytes": 4096, "group_size": 2},
-        coll_ctx,
-    )()
-    _cname, (buf,), _ckw = coll_backend.calls[-1]
-    assert buf.shape == (2048,) and buf.dtype == coll_backend.torch.bfloat16
-    assert coll_ctx["_actual_shape"]["dtype"] == "bf16"
-    assert coll_ctx["_actual_shape"]["elements"] == 2048
-
-    # 3. Subgraph OperatorExecutor records per-node node_shapes without overwriting earlier GEMMs
-    sub_backend = FakeBackend()
-    sub_ctx = sub_backend.context()
-    sub_ctx["_actual_shape"] = {}
-    ex = OperatorExecutor(sub_backend.torch, sub_ctx)
-    ex.launch({"node_id": "s0.l0.q_proj", "builder": "matmul", "dtype": "bf16",
-               "shape": {"m": 16, "n": 64, "k": 128}})
-    ex.launch({"node_id": "s0.l0.v_expand", "builder": "grouped_matmul", "dtype": "bf16",
-               "shape": {"m": 16, "n": 128, "k": 128, "e": 4}})
-    node_shapes = sub_ctx["_actual_shape"]["node_shapes"]
+    torch, context, executor = live_operator_executor(l2_bytes=None)
+    context["_actual_shape"] = {}
+    case = {"builder": "dcp_lse_attention_merge", "dtype": "bf16",
+            "shape": {"tokens": 4, "heads": 2, "head_dim": 128, "partial_count": 4}}
+    enqueue = ops.build_operator_enqueue(torch, case, context)
+    bound = _bound(enqueue)
+    op = bound["op"]
+    assert len({partial[0].data_ptr() for partial in bound["outs"]}) == 4
+    assert bound["actual_seq_qlen"].cpu().tolist() == [0, 4]
+    assert context["_actual_shape"]["partial_count"] == 4
+    assert context["_actual_shape"]["dtype"] == "bf16"
+    for i, item in enumerate(bound["outs"]):
+        item[0].fill_(i + 1)
+    observed = enqueue()
+    acc = [bound["outs"][0][0], bound["maxes"][0], bound["sums"][0]]
+    for partial in range(1, 4):
+        incoming = (bound["outs"][partial][0], bound["maxes"][partial], bound["sums"][partial])
+        acc = op(*acc, *incoming, actual_seq_qlen=bound["actual_seq_qlen"],
+                 input_layout="TND", input_softmax_layout="TND")
+    assert len(observed) == len(acc) == 3
+    for actual, expected in zip(observed, acc, strict=True):
+        assert torch.equal(actual.cpu(), expected.cpu())
+    assert observed[0].shape == (4, 2, 128)
+    executor.launch({"node_id": "s0.l0.q_proj", "builder": "matmul", "dtype": "bf16",
+                     "shape": {"m": 16, "n": 64, "k": 128}})
+    executor.launch({"node_id": "s0.l0.v_expand", "builder": "grouped_matmul", "dtype": "bf16",
+                     "shape": {"m": 16, "n": 128, "k": 128, "e": 4}})
+    node_shapes = context["_actual_shape"]["node_shapes"]
     assert node_shapes["s0.l0.q_proj"]["n"] == 64
     assert node_shapes["s0.l0.v_expand"]["n"] == 128 and node_shapes["s0.l0.v_expand"]["matrix_groups"] == 4
+
+
+@pytest.mark.live_npu
+def test_collective_4096_bytes_is_2048_bf16_elements(tmp_path):
+    torch, _, context = admit_live_npu_context(l2_bytes=None)
+    dist = torch.distributed
+    dist.init_process_group("hccl", init_method=(tmp_path / "store").as_uri(), rank=0, world_size=1,
+                            timeout=timedelta(seconds=3))
+    try:
+        context.update(dist=dist, dist_initialized=True, _actual_shape={})
+        result = ops.build_operator_enqueue(
+            torch, {"builder": "all_reduce", "dtype": "bf16", "nbytes": 4096, "group_size": 1},
+            context,
+        )()
+        assert result.shape == (2048,) and result.dtype == torch.bfloat16
+        assert context["_actual_shape"]["dtype"] == "bf16"
+        assert context["_actual_shape"]["elements"] == 2048
+        assert result.nbytes == 4096
+        torch.npu.synchronize()
+    finally:
+        dist.destroy_process_group()

@@ -16,16 +16,18 @@ mindie-sim measured dual-load service path; it consumes a timing-free request
 and never reads the observed duration.  A failing full-grid item is retained as
 a finding, not averaged away.
 """
-import builtins
 import csv
 import json
 import os
 import shutil
+import sys
 from copy import deepcopy
 from functools import lru_cache
 from pathlib import Path
 
 import pytest
+from mindie_agent.core.outcome import Deadline
+from mindie_agent.core.process import ProcessSpec, run_owned
 from mindie_agent.integrations.profiler_adapter import _sim_export_services
 from mindie_agent.profiler.abi.native_tensor_abi import native_abi_from_slots
 from mindie_agent.profiler.compare.compare_acceptance import (
@@ -42,6 +44,12 @@ from mindie_agent.profiler.sim_export.sim_bridge import (
     predict_native_requests,
 )
 from mindie_agent.profiler.sources.events import ProfilerUsageError
+from mindie_agent.sim.ir.bindings import DTypeCode
+from mindie_agent.sim.ir.op_extended_contracts import (
+    MatrixBackingDeclaration,
+    MatrixExecutionDeclaration,
+)
+from mindie_agent.sim.schema.operators import OpSpec
 
 ROOT = Path(__file__).resolve().parents[2]
 _TESTS_DIR = Path(__file__).resolve().parent
@@ -86,26 +94,27 @@ def _capture_variant(tmp_path, changes, name="kernel_details.csv"):
     return path
 
 
-def _sim_supply():
-    bundled = Path(__file__).resolve().parents[1] / "sim"
-    source = os.environ.get("MINDIE_SIM_SOURCE")
-    for root in (bundled, Path(source) / "tests" if source else bundled):
-        supply = root / "fixtures/r64_qbmm_dual_load/supply.json"
-        if supply.is_file():
-            return supply
-    pytest.skip("archived r64 QBMM supply fixture unavailable")
+_BUNDLED_SIM_TESTS = Path(__file__).resolve().parents[1] / "sim"
+_SIM_SOURCE = os.environ.get("MINDIE_SIM_SOURCE")
+_SIM_SUPPLY_ROOTS = (_BUNDLED_SIM_TESTS, Path(_SIM_SOURCE) / "tests") if _SIM_SOURCE else (_BUNDLED_SIM_TESTS,)
+requires_qbmm_supply = pytest.mark.skipif(
+    not any((root / "fixtures/r64_qbmm_dual_load/supply.json").is_file() for root in _SIM_SUPPLY_ROOTS),
+    reason="archived r64 QBMM supply fixture unavailable",
+)
 
 
-def _qbmm_abi_from_op(op):
+def _qbmm_abi_from_op(op: OpSpec):
     """Build the full r64 MXFP8 QBMM ABI from the selected sim operator only."""
-    metadata = dict(op.metadata)
+    matrix = op.execution.matrix.value_or(MatrixExecutionDeclaration())
+    backing = matrix.backing.value_or(MatrixBackingDeclaration())
+    quant = op.quant
     if (op.family != "gemm" or op.recipe != "output"
-            or metadata.get("weight_representation") != "fp8_block1x32_fp8_e8m0"
-            or metadata.get("activation_group_size") != 32
-            or metadata.get("activation_scale_format") != "fp8_e8m0"
-            or metadata.get("weight_format") != "fp8_e4m3"
-            or metadata.get("activation_format") != "fp8_e4m3"
-            or metadata.get("output_format") != "bf16"):
+            or backing.weight_representation.value_or("") != "fp8_block1x32_fp8_e8m0"
+            or quant.activation_group_size.value_or(0) != 32
+            or quant.activation_scale_format.value_or("") != "fp8_e8m0"
+            or quant.weight_format.value_or("") != "fp8_e4m3"
+            or quant.activation_format.value_or(DTypeCode.BF16) != DTypeCode.FP8_E4M3
+            or quant.output_format.value_or("") != "bf16"):
         return None, "selected_operator_is_not_the_declared_mxfp8_qbmm"
     m, n, k = (int(value) for value in op.local_shape)
     if n % 32 or k % 16:
@@ -144,7 +153,6 @@ def _parsed_sim_case(model: str, hardware: str, quant: str):
 @lru_cache(maxsize=16)
 def _sim_predictions_cached(canonical_json: str):
     request_rows = json.loads(canonical_json)
-    _sim_supply()
     from mindie_agent.sim import operator_costs
     from mindie_agent.sim.prediction.operator_analysis import target_operators
 
@@ -280,7 +288,7 @@ def _sim_campaign(exported, predictions):
             "cohort_role": "same_capture_calibration_not_heldout"}
 
 
-def test_export_reads_real_capture_without_importing_sim(monkeypatch, exported):
+def test_export_reads_real_capture_without_importing_sim(exported):
     assert exported["schema"] == NATIVE_OBSERVATION_SCHEMA
     assert exported["counts"] == {
         "events": 2, "confirmed": 2, "candidate": 0, "unidentified": 0,
@@ -302,15 +310,21 @@ def test_export_reads_real_capture_without_importing_sim(monkeypatch, exported):
                == "api_call_not_retained_in_kernel_details_csv"
                for row in exported["observations"])
 
-    real_import = builtins.__import__
-
-    def blocked(name, *args, **kwargs):
-        if name == "mindie_agent.sim" or name.startswith("mindie_agent.sim."):
-            raise AssertionError("native observation export must not import sim")
-        return real_import(name, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "__import__", blocked)
-    again = export_native_observations(CAPTURE, **CONDITIONS)
+    repo = Path(__file__).resolve().parents[2]
+    code = f"""
+import json
+import sys
+sys.path.insert(0, {str(repo)!r})
+from mindie_agent.profiler.sim_export.sim_bridge import export_native_observations
+print(json.dumps(export_native_observations({str(CAPTURE)!r}, **{CONDITIONS!r})))
+assert not any(
+    name == "mindie_agent.sim" or name.startswith("mindie_agent.sim.")
+    for name in sys.modules
+)
+"""
+    child = run_owned(ProcessSpec((sys.executable, "-I", "-c", code), Deadline.from_timeout(10)))
+    assert child.exit_code == 0, child.stderr
+    again = json.loads(child.stdout)
     assert again["counts"] == exported["counts"]
     assert [row["abi"]["digest"] for row in again["observations"]] == [
         row["abi"]["digest"] for row in exported["observations"]]
@@ -329,6 +343,7 @@ def test_requests_are_timing_free_and_content_addressed(requests, exported):
                for row in requests["requests"])
 
 
+@requires_qbmm_supply
 def test_real_native_cohort_keeps_per_item_pass_and_failure(exported, requests):
     predictions = _sim_predictions(requests["requests"])
     report = compare_native_predictions(exported, predictions)
@@ -516,6 +531,7 @@ def test_candidate_and_duplicate_predictions_stay_inconclusive(exported, request
     assert duplicate["status"] == "inconclusive"
 
 
+@requires_qbmm_supply
 def test_sim_descriptive_report_matches_profiler_pair_set(exported, requests):
     from mindie_agent.sim.observations.comparison import native_comparison_report
 
@@ -541,6 +557,7 @@ def test_sim_descriptive_report_matches_profiler_pair_set(exported, requests):
     assert report["fixed_boundary"]["family_average_allowed"] is False
 
 
+@requires_qbmm_supply
 def test_cli_native_mode_and_timing_free_request_output(
         exported, requests, tmp_path, monkeypatch):
     observation_path = tmp_path / "observations.json"
@@ -755,12 +772,10 @@ T03_FIRST_CALL = Path(os.environ.get(
     "A5-T03/out/native/native_first_call.json"))
 
 
+@pytest.mark.skipif(not T03_FIRST_CALL.is_file(), reason="T03 native first-call artifact is unavailable")
 def test_t03_first_call_abi_is_ingestible_but_conditions_are_incomplete():
-    if not T03_FIRST_CALL.is_file():
-        pytest.skip(f"T03 native first call unavailable: {T03_FIRST_CALL}")
     record = json.loads(T03_FIRST_CALL.read_text())
-    if record.get("native_operator_type") != "CausalConv1d":
-        pytest.skip("T03 first-call selection changed; keep the snapshot hash")
+    assert record.get("native_operator_type") == "CausalConv1d"
     abi = native_abi_from_slots(
         record["native_operator_type"],
         record["raw_abi"]["inputs"], record["raw_abi"]["outputs"])
@@ -813,6 +828,7 @@ def _tail_prediction(exported, requests):
     return predictions, predictions[0]
 
 
+@requires_qbmm_supply
 def test_same_m_changed_k_or_layout_is_not_native_bound(exported, requests):
     predictions, _ = _tail_prediction(exported, requests)
     tail_observations = [row for row in exported["observations"]
@@ -856,6 +872,7 @@ def test_request_only_prediction_is_not_independent_native_identity(exported, re
     assert report["unpaired_predictions"][0]["abi_declared"] is False
 
 
+@requires_qbmm_supply
 def test_stale_digest_with_modified_slots_is_recomputed_and_rejected(exported, requests):
     predictions, _ = _tail_prediction(exported, requests)
     prediction = deepcopy(predictions[0])
@@ -900,6 +917,7 @@ def test_scalar_empty_slot_without_explicit_dtype_layout_is_incomplete():
     assert explicit["status"] == "complete"
 
 
+@requires_qbmm_supply
 def test_request_id_cannot_override_device_or_explicit_empty_fusion(exported, requests):
     predictions, _ = _tail_prediction(exported, requests)
     wrong_device = deepcopy(predictions[0])
@@ -935,6 +953,7 @@ def test_request_id_cannot_override_device_or_explicit_empty_fusion(exported, re
                for conflict in rejected["unpaired_predictions"][0]["conflicts"])
 
 
+@requires_qbmm_supply
 def test_formal_tolerance_is_fixed_and_cannot_be_relaxed(exported, requests, tmp_path):
     predictions, _ = _tail_prediction(exported, requests)
     report = compare_native_predictions(
@@ -971,6 +990,7 @@ def test_formal_tolerance_is_fixed_and_cannot_be_relaxed(exported, requests, tmp
     assert json.loads(output_path.read_text())["status"] == "failed"
 
 
+@requires_qbmm_supply
 def test_truncated_observation_window_cannot_pass(exported, requests):
     truncated = export_native_observations(
         CAPTURE, max_events=1, **CONDITIONS)
@@ -1357,6 +1377,7 @@ def test_input_order_swap_keeps_profiler_and_sim_unpaired_ids(exported):
     assert sim["coverage"]["unpaired_predictions"] == 1
 
 
+@requires_qbmm_supply
 def test_deleted_sample_with_full_window_declaration_is_partial(exported, requests, tmp_path):
     tail = deepcopy(exported)
     tail["observations"] = [
@@ -1908,30 +1929,21 @@ def test_equivalent_undefined_slots_share_identity_and_keep_raw():
 
 
 def test_t12_abi_keeps_absent_declared_position():
-    from types import SimpleNamespace
+    from mindie_agent.profiler.abi.native_abi_model import NativeCallPlan
+    from mindie_agent.profiler.sim_export.sim_native_bridge import _canonical_result, _t12_abi
 
-    from mindie_agent.profiler.sim_export.sim_bridge import _t12_abi
-
-    result = SimpleNamespace(
-        invocation={"tensors": {
-            "a": {"shape": [2, 4], "dtype": "bf16", "layout": "ND", "present": True},
-            "absent": {"shape": None, "dtype": None, "layout": None,
-                       "present": False, "optional": False},
-            "b": {"shape": [2, 4], "dtype": "bf16", "layout": "ND", "present": True},
-            "out": {"shape": [2, 4], "dtype": "bf16", "layout": "ND",
-                    "role": "output", "present": True},
-        }},
-        program={"physical": {"tensors": {
+    plan = NativeCallPlan(
+        operator="SyntheticAbsent", family="vector", pipe="vector",
+        api={}, version={}, attrs={}, conditions={}, ops=(), work={},
+        tensors={
             "a": {"shape": [2, 4], "dtype": "bf16", "layout": "ND", "role": "input"},
+            "absent": {"shape": None, "dtype": None, "layout": None, "role": "input",
+                       "present": False, "optional": False},
             "b": {"shape": [2, 4], "dtype": "bf16", "layout": "ND", "role": "input"},
             "out": {"shape": [2, 4], "dtype": "bf16", "layout": "ND", "role": "output"},
-        }}},
-        binding=SimpleNamespace(to_dict=lambda: {
-            "kernels": [{"name": "SyntheticAbsent"}],
-            "typed": {},
-        }),
-        spec={"entry": "SyntheticAbsent"},
+        },
     )
+    result = _canonical_result(plan, None, duration=None, execute=False)
     abi = _t12_abi(result)
     assert abi["status"] == "complete"
     assert len(abi["inputs"]) == 3
@@ -1944,11 +1956,13 @@ T18_CHAIN = Path(os.environ.get(
     "A5-T18/logs/t16-chain"))
 
 
-def test_t18_w8a8_wave8_chain_and_call_id():
+@pytest.mark.skipif(
+    not all((T18_CHAIN / name).is_file() for name in ("requests.json", "observations.json")),
+    reason="T18 wave8 capture requests and observations are unavailable",
+)
+def test_t18_w8a8_wave8_chain_and_call_id(tmp_path):
     requests_path = T18_CHAIN / "requests.json"
     observations_path = T18_CHAIN / "observations.json"
-    if not requests_path.is_file() or not observations_path.is_file():
-        pytest.skip("T18 wave8 requests/observations unavailable")
     requests = json.loads(requests_path.read_text())["requests"]
     observations = json.loads(observations_path.read_text())
     no_version = predict_native_requests(
@@ -1997,24 +2011,20 @@ def test_t18_w8a8_wave8_chain_and_call_id():
     assert report["counts"]["unpaired_observations"] == 0
     assert report["counts"]["unpaired_predictions"] == 0
 
-    import tempfile
-    with tempfile.TemporaryDirectory() as td:
-        root = Path(td)
-        obs_path, pred_path = root / "obs.json", root / "pred.json"
-        out_path = root / "out.json"
-        obs_path.write_text(json.dumps(observations))
-        pred_path.write_text(json.dumps({"predictions": bridge["predictions"]}))
-        code = main(["--native-observations", str(obs_path),
-                     "--predictions", str(pred_path),
-                     "--output", str(out_path)])
-        assert code == 3
-        assert json.loads(out_path.read_text())["status"] == "inconclusive"
+    obs_path, pred_path = tmp_path / "obs.json", tmp_path / "pred.json"
+    out_path = tmp_path / "out.json"
+    obs_path.write_text(json.dumps(observations))
+    pred_path.write_text(json.dumps({"predictions": bridge["predictions"]}))
+    code = main(["--native-observations", str(obs_path),
+                 "--predictions", str(pred_path),
+                 "--output", str(out_path)])
+    assert code == 3
+    assert json.loads(out_path.read_text())["status"] == "inconclusive"
 
 
+@pytest.mark.skipif(not (T18_CHAIN / "requests.json").is_file(), reason="T18 wave8 requests are unavailable")
 def test_t18_explicit_r31_invocation_matches_top_level_version():
     requests_path = T18_CHAIN / "requests.json"
-    if not requests_path.is_file():
-        pytest.skip("T18 wave8 requests unavailable")
     from mindie_agent.profiler.sim_export.sim_native_bridge import _qbmm_w8a8_invocation
 
     requests = json.loads(requests_path.read_text())["requests"]

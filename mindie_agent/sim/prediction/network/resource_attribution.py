@@ -28,8 +28,10 @@
 from __future__ import annotations
 
 import math
+from collections import deque
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Iterable, Mapping, Sequence
+from typing import NotRequired, TypedDict
 
 from mindie_agent.sim.prediction.network.exposed_breakdown import (
     CLOCK_GAP_ABS_FLOOR_MS,
@@ -38,13 +40,622 @@ from mindie_agent.sim.prediction.network.exposed_breakdown import (
     finish_breakdown,
     roofline_clocks,
 )
-from mindie_agent.sim.prediction.network.roofline_graph import (
-    RESOURCES,
-    PhysicalWorkGraph,
-    PhysicalWorkNode,
-    physical_graph_order,
-)
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.json_wire import JsonTree
+
+RESOURCES: tuple[str, ...] = ("cube", "vector", "hbm", "link")
+RESOURCE_FIELDS: Mapping[str, str] = {
+    "cube": "cube_ms",
+    "vector": "vector_ms",
+    "hbm": "hbm_ms",
+    "link": "link_ms",
+}
+OCCURRENCE_ID_KEYS: tuple[str, ...] = ("occurrence_id", "node_id", "id")
+ROW_ID_KEYS: tuple[str, ...] = ("physical_id", "op_id", "layer")
+PREDECESSOR_KEYS: tuple[str, ...] = ("predecessors", "predecessor_ids", "deps")
+SERVICE_ROW_KEYS: Mapping[str, tuple[str, ...]] = {
+    "cube": ("cube_ms", "t_cube_ideal_ms"),
+    "vector": ("vector_ms", "t_vec_ideal_ms"),
+    "hbm": ("hbm_ms", "t_hbm_ideal_ms"),
+    "link": ("link_ms", "t_link_ideal_ms"),
+}
+OCCURRENCE_KEYS: tuple[str, ...] = ("occurrences", "occurrence_count", "count")
+FIXED_KEYS: tuple[str, ...] = ("fixed_ms", "fixed_launch_ms")
+LAUNCH_KEYS: tuple[str, ...] = ("launch_ms",)
+RESOURCE_ID_SUFFIXES: tuple[str, ...] = ("_resource", "_physical_id", "_device")
+_SITE_RESOURCE_PREFIX: Mapping[str, str] = {
+    "cube": "matrix",
+    "vector": "vector",
+    "hbm": "memory",
+    "link": "link",
+}
+
+
+def physical_resource_supply(
+    resource: str, pipe_capacities_per_ms: Mapping[str, float],
+) -> float | None:
+    """Resolve an engine resource to its evidenced die-wide pipe supply.
+
+    Engine site suffixes identify distinct resources. Matrix queues account in
+    peak-ms, so only same-unit pipe declarations may replace a denominator.
+    """
+    pipe = resource.split("@", 1)[0]
+    if pipe == "memory":
+        pipe = "hbm"
+    return pipe_capacities_per_ms.get(pipe)
+
+
+@dataclass(frozen=True)
+class RooflineTargets:
+    cube: float = 1.0
+    vector: float = 1.0
+    hbm: float = 1.0
+    link: float = 1.0
+
+    def __post_init__(self) -> None:
+        if any(not math.isfinite(value) or value <= 0.0
+               or value > 1.0
+               for value in (self.cube, self.vector, self.hbm, self.link)):
+            raise ModelingError("roofline_target_efficiency_must_be_in_unit_interval")
+
+    def for_resource(self, resource: str) -> float:
+        return {
+            "cube": self.cube,
+            "vector": self.vector,
+            "hbm": self.hbm,
+            "link": self.link,
+        }.get(resource, 1.0)
+
+
+@dataclass(frozen=True, slots=True)
+class _ResourceIdentity:
+    resource: str
+    identity: str
+
+
+@dataclass(frozen=True, slots=True)
+class _LinkService:
+    identity: str
+    milliseconds: float
+
+
+@dataclass(frozen=True, slots=True)
+class _PhysicalWorkNodeFields:
+    node_id: str = ""
+    cube_ms: float = 0.0
+    vector_ms: float = 0.0
+    hbm_ms: float = 0.0
+    link_ms: float = 0.0
+    launch_ms: float = 0.0
+    fixed_ms: float = 0.0
+    predecessors: tuple[str, ...] = ()
+    occurrences: int = 1
+    identities: tuple[_ResourceIdentity, ...] = ()
+    services: tuple[_LinkService, ...] = ()
+
+
+class PhysicalWorkNode(_PhysicalWorkNodeFields):
+    """One actual execution occurrence (or an explicit serial multiplicity).
+
+    ``resource_ids`` maps a logical service class (cube/vector/hbm/link) to the
+    physical device identity that serves it.  Absent identities fall back to the
+    logical class name, which is the degenerate single-device case.  The default
+    multiplicity is one; grouped rows that already fold ``N`` identical
+    occurrences may declare ``occurrences=N`` and are then serialized at this
+    DAG position by construction, never deduplicated with other rows.
+    """
+
+    __slots__ = ()
+
+    def __init__(
+        self, node_id: str = "", cube_ms: float = 0.0, vector_ms: float = 0.0,
+        hbm_ms: float = 0.0, link_ms: float = 0.0, launch_ms: float = 0.0,
+        fixed_ms: float = 0.0, predecessors: tuple[str, ...] = (), occurrences: int = 1,
+        resource_ids: tuple[tuple[str, str], ...] = (), link_services: tuple[tuple[str, float], ...] = (),
+    ) -> None:
+        super().__init__(
+            node_id, cube_ms, vector_ms, hbm_ms, link_ms, launch_ms, fixed_ms, predecessors, occurrences,
+            tuple(_ResourceIdentity(*entry) for entry in resource_ids),
+            tuple(_LinkService(*entry) for entry in link_services),
+        )
+        self._validate()
+
+    @property
+    def resource_ids(self) -> tuple[tuple[str, str], ...]:
+        return tuple((entry.resource, entry.identity) for entry in self.identities)
+
+    @property
+    def link_services(self) -> tuple[tuple[str, float], ...]:
+        return tuple((entry.identity, entry.milliseconds) for entry in self.services)
+
+    def _validate(self) -> None:
+        if any(not math.isfinite(value) or value < 0.0
+               for value in (self.cube_ms, self.vector_ms, self.hbm_ms,
+                             self.link_ms, self.launch_ms, self.fixed_ms)):
+            raise ModelingError("physical_work_node_duration_must_be_nonnegative")
+        seen_links: set[str] = set()
+        for entry in self.services:
+            identity, value = entry.identity, entry.milliseconds
+            if not identity:
+                raise ModelingError(
+                    "physical_work_node_resource_identity_must_be_nonempty")
+            if not math.isfinite(value) or value < 0.0:
+                raise ModelingError("physical_work_node_duration_must_be_nonnegative")
+            if identity in seen_links:
+                raise ModelingError(
+                    f"physical_work_node_resource_duplicate:{identity}")
+            seen_links.add(identity)
+        if (isinstance(self.occurrences, bool)
+                or not isinstance(self.occurrences, int)
+                or self.occurrences < 1):
+            raise ModelingError(
+                "physical_work_node_occurrences_must_be_positive_integer")
+        seen: dict[str, str] = {}
+        for identity_entry in self.identities:
+            resource, identity = identity_entry.resource, identity_entry.identity
+            if resource not in RESOURCE_FIELDS:
+                raise ModelingError(
+                    f"physical_work_node_resource_unknown:{resource}")
+            if not identity:
+                raise ModelingError(
+                    "physical_work_node_resource_identity_must_be_nonempty")
+            if resource in seen:
+                raise ModelingError(
+                    f"physical_work_node_resource_duplicate:{resource}")
+            seen[resource] = identity
+
+    def service_ms(self, resource: str) -> float:
+        """Total service of one logical class across this node's occurrences."""
+        if resource not in RESOURCE_FIELDS:
+            raise ModelingError(f"physical_work_node_resource_unknown:{resource}")
+        durations = {"cube": self.cube_ms, "vector": self.vector_ms, "hbm": self.hbm_ms, "link": self.link_ms}
+        return self.occurrences * durations[resource]
+
+    def physical_resource_id(self, resource: str) -> str:
+        """Physical identity serving ``resource`` for this occurrence."""
+        if resource not in RESOURCE_FIELDS:
+            raise ModelingError(f"physical_work_node_resource_unknown:{resource}")
+        for entry in self.identities:
+            if entry.resource == resource:
+                return entry.identity
+        return resource
+
+    @property
+    def ideal_ms(self) -> float:
+        service = max(self.cube_ms, self.vector_ms, self.hbm_ms, self.link_ms)
+        return float(self.occurrences) * max(
+            self.launch_ms, self.fixed_ms + service)
+
+    def target_ms(self, targets: RooflineTargets) -> float:
+        if not isinstance(targets, RooflineTargets):
+            raise ModelingError("physical_work_node_targets_required")
+        service = max(
+            self.cube_ms / targets.cube,
+            self.vector_ms / targets.vector,
+            self.hbm_ms / targets.hbm,
+            self.link_ms / targets.link,
+        )
+        raw = max(self.launch_ms, self.fixed_ms + service)
+        per_occurrence = max(
+            max(self.launch_ms, self.fixed_ms + max(
+                self.cube_ms, self.vector_ms, self.hbm_ms, self.link_ms)),
+            raw)
+        return float(self.occurrences) * per_occurrence
+
+
+@dataclass(frozen=True, slots=True)
+class _WorkEdge:
+    before: str
+    after: str
+
+
+@dataclass(frozen=True, slots=True)
+class _PhysicalWorkGraphFields:
+    nodes: tuple[PhysicalWorkNode, ...] = ()
+    dependencies: tuple[_WorkEdge, ...] = ()
+
+
+class PhysicalWorkGraph(_PhysicalWorkGraphFields):
+    __slots__ = ()
+
+    def __init__(
+        self, nodes: tuple[PhysicalWorkNode, ...] = (), edges: tuple[tuple[str, str], ...] = (),
+    ) -> None:
+        super().__init__(nodes, tuple(_WorkEdge(*edge) for edge in edges))
+        self._validate()
+
+    @property
+    def edges(self) -> tuple[tuple[str, str], ...]:
+        return tuple((edge.before, edge.after) for edge in self.dependencies)
+
+    def _validate(self) -> None:
+        ids = [node.node_id for node in self.nodes]
+        if len(ids) != len(set(ids)):
+            raise ModelingError("physical_work_graph_duplicate_node")
+        known = set(ids)
+        for node in self.nodes:
+            for before in node.predecessors:
+                if before not in known:
+                    raise ModelingError(
+                        "physical_work_graph_edge_unknown_node")
+        for edge in self.dependencies:
+            if edge.before not in known or edge.after not in known:
+                raise ModelingError("physical_work_graph_edge_unknown_node")
+
+    def predecessors(self) -> dict[str, tuple[str, ...]]:
+        result = {node.node_id: tuple(dict.fromkeys(node.predecessors, False))
+                  for node in self.nodes}
+        for edge in self.dependencies:
+            result[edge.after] = tuple(dict.fromkeys((*result[edge.after], edge.before), False))
+        return result
+
+
+@dataclass(frozen=True)
+class RooflineResult:
+    physical_ideal_ms: float
+    target_duration_ms: float
+    critical_path_ideal_ms: float
+    critical_path_target_ms: float
+    resource_totals: Mapping[str, float]
+    resource_cut_bounds: Mapping[str, float]
+    node_ideal_ms: Mapping[str, float]
+    node_target_ms: Mapping[str, float]
+    critical_path_nodes: tuple[str, ...]
+    target_step_basis: str = "dag_critical_path_and_resource_conservation"
+
+    @property
+    def target_step_duration_ms(self) -> float:
+        return self.target_duration_ms
+
+
+def _topological_order(nodes: Mapping[str, PhysicalWorkNode],
+                       predecessors: Mapping[str, tuple[str, ...]]) -> tuple[str, ...]:
+    successors: dict[str, list[str]] = {node_id: [] for node_id in nodes}
+    indegree = {}
+    for node_id in nodes:
+        indegree[node_id] = len(predecessors.get(node_id, ()))
+        for predecessor in predecessors.get(node_id, ()):
+            if predecessor not in nodes:
+                raise ModelingError("physical_work_graph_edge_unknown_node")
+            successors[predecessor].append(node_id)
+    ready = deque(node_id for node_id in nodes if indegree[node_id] == 0)
+    order: list[str] = []
+    while ready:
+        node_id = ready.popleft()
+        order.append(node_id)
+        for successor in successors[node_id]:
+            indegree[successor] -= 1
+            if indegree[successor] == 0:
+                ready.append(successor)
+    if len(order) != len(nodes):
+        raise ModelingError("physical_work_graph_cycle")
+    return tuple(order)
+
+
+def physical_graph_order(graph: PhysicalWorkGraph) -> tuple[str, ...]:
+    """Topological order of a physical work graph; a cycle is an error."""
+    if not isinstance(graph, PhysicalWorkGraph):
+        raise ModelingError("physical_graph_order_requires_physical_graph")
+    nodes = {node.node_id: node for node in graph.nodes}
+    return _topological_order(nodes, graph.predecessors())
+
+
+def _longest_path(nodes: Mapping[str, PhysicalWorkNode],
+                  predecessors: Mapping[str, tuple[str, ...]],
+                  weights: Mapping[str, float]) -> tuple[float, tuple[str, ...]]:
+    order = _topological_order(nodes, predecessors)
+    best: dict[str, float] = {}
+    path: dict[str, tuple[str, ...]] = {}
+    for node_id in order:
+        finish = 0.0
+        chosen: tuple[str, ...] = tuple()
+        for predecessor in predecessors.get(node_id, ()):
+            if best[predecessor] > finish:
+                finish, chosen = best[predecessor], path[predecessor]
+        best[node_id] = weights[node_id] + finish
+        path[node_id] = (*chosen, node_id)
+    maximum = 0.0
+    critical: tuple[str, ...] = tuple()
+    for node_id in order:
+        if best[node_id] > maximum:
+            maximum, critical = best[node_id], path[node_id]
+    return maximum, critical
+
+
+def _resource_totals(
+        nodes: Iterable[PhysicalWorkNode]) -> tuple[dict[str, str], dict[str, float]]:
+    """Per-physical-resource service totals, keyed by physical identity."""
+    nodes = tuple(nodes)
+    explicit = any(node.identities or node.services for node in nodes)
+    logical_by_key: dict[str, str] = {}
+    values_by_key: dict[str, list[float]] = {}
+    for node in nodes:
+        for resource in RESOURCES:
+            if resource == "link" and node.services:
+                for entry in node.services:
+                    key, raw_service = entry.identity, entry.milliseconds
+                    service = float(node.occurrences) * float(raw_service)
+                    if service <= 0.0:
+                        continue
+                    previous = logical_by_key.get(key)
+                    if previous is not None and previous != "link":
+                        raise ModelingError(
+                            f"physical_resource_identity_conflict:{key}")
+                    logical_by_key[key] = "link"
+                    values_by_key.setdefault(key, []).append(service)
+                continue
+            service = node.service_ms(resource)
+            if service <= 0.0:
+                continue
+            key = node.physical_resource_id(resource)
+            previous = logical_by_key.get(key)
+            if previous is not None and previous != resource:
+                raise ModelingError(
+                    f"physical_resource_identity_conflict:{key}")
+            logical_by_key[key] = resource
+            values_by_key.setdefault(key, []).append(service)
+    if not explicit:
+        for resource in RESOURCES:
+            logical_by_key.setdefault(resource, resource)
+            values_by_key.setdefault(resource, [])
+    totals = {key: math.fsum(values)
+              for key, values in values_by_key.items()}
+    return logical_by_key, totals
+
+
+def critical_path_roofline(graph: PhysicalWorkGraph,
+                           targets: RooflineTargets) -> RooflineResult:
+    """Compute dependency and per-physical-resource roofline bounds.
+
+    The graph must already contain the realized occurrence nodes and their
+    data/stream/state/collective-rendezvous predecessors.  This function does
+    not create missing edges, and its bound is only as sound as the supplied
+    graph and pipe rates; the construction is the caller's responsibility.
+    """
+    if not isinstance(graph, PhysicalWorkGraph):
+        raise ModelingError("critical_path_roofline_requires_physical_graph")
+    if not isinstance(targets, RooflineTargets):
+        raise ModelingError("critical_path_roofline_requires_targets")
+    nodes = {node.node_id: node for node in graph.nodes}
+    predecessors = graph.predecessors()
+    ideal_weights = {node_id: node.ideal_ms for node_id, node in nodes.items()}
+    target_weights = {node_id: node.target_ms(targets)
+                      for node_id, node in nodes.items()}
+    cp_ideal, critical = _longest_path(nodes, predecessors, ideal_weights)
+    cp_target, target_critical = _longest_path(nodes, predecessors, target_weights)
+    logical_by_key, resource_totals = _resource_totals(graph.nodes)
+    resource_cut_bounds = {
+        key: (total / targets.for_resource(logical_by_key[key])
+              if total > 0.0 else 0.0)
+        for key, total in resource_totals.items()
+    }
+    physical_ideal = max(cp_ideal, max(resource_totals.values(), default=0.0))
+    target_bound = max(cp_target, max(resource_cut_bounds.values(),
+                                      default=0.0))
+    target_bound = max(physical_ideal, target_bound)
+    return RooflineResult(
+        physical_ideal_ms=physical_ideal,
+        target_duration_ms=target_bound,
+        critical_path_ideal_ms=cp_ideal,
+        critical_path_target_ms=cp_target,
+        resource_totals=resource_totals,
+        resource_cut_bounds=resource_cut_bounds,
+        node_ideal_ms=ideal_weights,
+        node_target_ms=target_weights,
+        critical_path_nodes=(critical if cp_ideal >= cp_target else target_critical),
+    )
+
+
+def _row_value(row: Mapping[str, JsonTree], keys: Iterable[str], default: JsonTree = None) -> JsonTree:
+    for key in keys:
+        if key in row and row[key] is not None:
+            return row[key]
+    return default
+
+
+def _numeric_input(value: JsonTree) -> int | float | str:
+    if isinstance(value, (int, float, str)):
+        return value
+    raise TypeError("numeric service value required")
+
+
+def _nonnegative_float(value: JsonTree, label: str) -> float:
+    try:
+        number = float(_numeric_input(value))
+    except (TypeError, ValueError):
+        raise ModelingError(
+            f"graph_from_occurrences_service_invalid:{label}") from None
+    if not math.isfinite(number) or number < 0.0:
+        raise ModelingError(f"graph_from_occurrences_service_invalid:{label}")
+    return number
+
+
+def _row_ids(value: JsonTree) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        return (value,)
+    if not isinstance(value, Iterable):
+        raise ModelingError("graph_from_occurrences_ids_invalid")
+    return tuple(str(item) for item in value)
+
+
+def _row_pairs(raw: JsonTree, label: str) -> Iterable[tuple[JsonTree, JsonTree]]:
+    match raw:
+        case Mapping():
+            yield from raw.items()
+            return
+        case str():
+            raise ModelingError(f"graph_from_occurrences_pairs_invalid:{label}")
+        case Sequence():
+            pass
+        case _:
+            raise ModelingError(f"graph_from_occurrences_pairs_invalid:{label}")
+    for pair in raw:
+        match pair:
+            case [key, value]:
+                yield key, value
+            case _:
+                raise ModelingError(f"graph_from_occurrences_pairs_invalid:{label}")
+
+
+def _row_resource_ids(
+    row: Mapping[str, JsonTree],
+    supplied: Mapping[str, JsonTree] | None = None,
+) -> tuple[tuple[str, str], ...]:
+    pairs: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for source in (row, supplied):
+        if source is None:
+            continue
+        raw = source.get("resource_ids")
+        if raw:
+            mapping_ids = isinstance(raw, Mapping)
+            for name, identity in _row_pairs(raw, "resource_ids"):
+                key = str(name)
+                if key not in seen or (source is row and not mapping_ids):
+                    pairs.append((key, str(identity)))
+                    seen.add(key)
+        for resource in RESOURCES:
+            if resource in seen:
+                continue
+            for suffix in RESOURCE_ID_SUFFIXES:
+                identity = source.get(f"{resource}{suffix}")
+                if identity:
+                    pairs.append((resource, str(identity)))
+                    seen.add(resource)
+                    break
+    if row.get("replica") is not None or row.get("stage") is not None:
+        replica = int(_numeric_input(row.get("replica") or 0))
+        stage = int(_numeric_input(row.get("stage") or 0))
+        for resource in RESOURCES:
+            if resource not in seen:
+                pairs.append(
+                    (resource, f"{_SITE_RESOURCE_PREFIX[resource]}@r{replica}:s{stage}")
+                )
+    return tuple(pairs)
+
+
+def _row_link_services(
+    row: Mapping[str, JsonTree],
+    supplied: Mapping[str, JsonTree] | None,
+    node_id: str,
+) -> tuple[tuple[str, float], ...]:
+    raw = row.get("link_services")
+    if raw is None and supplied is not None:
+        raw = supplied.get("link_services")
+    if not raw:
+        return ()
+    return tuple(
+        (str(key), _nonnegative_float(val, f"{node_id}:link:{key}"))
+        for key, val in _row_pairs(raw, f"{node_id}:link_services")
+    )
+
+
+def _occurrence_node_id(row: Mapping[str, JsonTree], index: int,
+                        used: set[str]) -> str:
+    explicit = _row_value(row, OCCURRENCE_ID_KEYS, None)
+    if explicit is None:
+        base = str(_row_value(row, ROW_ID_KEYS, f"occurrence{index}"))
+        candidate = f"{base}#{index}"
+        while candidate in used:
+            candidate = f"{candidate}#"
+        used.add(candidate)
+        return candidate
+    base = str(explicit)
+    candidate = base
+    suffix = 1 + 1
+    while candidate in used:
+        candidate = f"{base}#{suffix}"
+        suffix += 1
+    used.add(candidate)
+    return candidate
+
+
+def graph_from_occurrences(
+    rows: Iterable[Mapping[str, JsonTree]],
+    edges: Iterable[tuple[str, str]] = (),
+    *,
+    service_by_id: Mapping[str, Mapping[str, JsonTree]] | None = None,
+) -> PhysicalWorkGraph:
+    """Build a physical work DAG from ACTUAL execution occurrence rows.
+
+    Each row is one execution occurrence.  Service work is read from
+    ``cube_ms``/``t_cube_ideal_ms`` (likewise vector, hbm, link),
+    ``fixed_ms``/``fixed_launch_ms`` and ``launch_ms``; ``occurrences`` is an
+    explicit serial multiplicity and is never used to merge rows.  Duplicate
+    explicit identities receive an occurrence suffix instead of disappearing.
+
+    Dependency identity is read from ``predecessors``/``predecessor_ids``/
+    ``deps``.  When the rows do not carry it, the caller MUST pass ``edges``;
+    this function never invents data, stream, state or rendezvous edges.  Rows
+    that carry both are unioned.  A row predecessor that does not identify
+    another row is an external boundary input and is cut, not fabricated.
+    Rows without an occurrence identity receive an index-qualified identity
+    (``<physical_id>#<row index>``); pass explicit occurrence ids when an edge
+    must name one occurrence.  ``service_by_id`` optionally supplies the
+    service fields for an occurrence identity, which lets a caller join a
+    realized timeline to its priced occurrence rows without collapsing either.
+    ``service_by_id`` keys are occurrence identities; supply unique explicit
+    ids when more than one occurrence shares a physical identity.
+    """
+    materialized = tuple(rows)
+    if not materialized:
+        return PhysicalWorkGraph((), tuple(edges or ()))
+    edge_list = tuple((str(before), str(after)) for before, after in (edges or ()))
+    has_dependency_field = tuple(
+        _row_value(row, PREDECESSOR_KEYS, None) is not None
+        for row in materialized)
+    if len(materialized) > 1 and not edge_list and not all(has_dependency_field):
+        raise ModelingError("graph_from_occurrences_requires_explicit_edges")
+    prepared = []
+    used: set[str] = set()
+    for index, row in enumerate(materialized):
+        node_id = _occurrence_node_id(row, index, used)
+        prepared.append((node_id, row, _row_ids(
+            _row_value(row, PREDECESSOR_KEYS, None))))
+    known = {node_id for node_id, _row, _predecessors in prepared}
+    nodes = []
+    for node_id, row, raw_predecessors in prepared:
+        service = {
+            resource: _row_value(row, SERVICE_ROW_KEYS[resource], 0.0)
+            for resource in RESOURCES
+        }
+        supplied = (
+            service_by_id[node_id]
+            if service_by_id is not None and node_id in service_by_id
+            else None
+        )
+        if supplied is not None:
+            for resource in RESOURCES:
+                value = _row_value(supplied, SERVICE_ROW_KEYS[resource], None)
+                if value is not None:
+                    service[resource] = value
+        count = _row_value(row, OCCURRENCE_KEYS, 1)
+        if (isinstance(count, bool) or not isinstance(count, int)
+                or count < 1):
+            raise ModelingError(
+                f"graph_from_occurrences_occurrences_invalid:{node_id}")
+        nodes.append(PhysicalWorkNode(
+            node_id=node_id,
+            cube_ms=_nonnegative_float(service["cube"], f"{node_id}:cube"),
+            vector_ms=_nonnegative_float(service["vector"], f"{node_id}:vector"),
+            hbm_ms=_nonnegative_float(service["hbm"], f"{node_id}:hbm"),
+            link_ms=_nonnegative_float(service["link"], f"{node_id}:link"),
+            fixed_ms=_nonnegative_float(
+                _row_value(row, FIXED_KEYS, 0.0), f"{node_id}:fixed"),
+            launch_ms=_nonnegative_float(
+                _row_value(row, LAUNCH_KEYS, 0.0), f"{node_id}:launch"),
+            predecessors=tuple(
+                predecessor for predecessor in raw_predecessors
+                if predecessor in known),
+            occurrences=count,
+            resource_ids=_row_resource_ids(row, supplied),
+            link_services=_row_link_services(row, supplied, node_id),
+        ))
+    return PhysicalWorkGraph(tuple(nodes), edge_list)
+
+
 
 EXPOSURE_RECONCILE_FRACTION = 1e-3
 EXPOSURE_RECONCILE_FLOOR_MS = 1e-6
@@ -58,7 +669,7 @@ class ExposedHbm:
     exposed_ms: float
     basis: str
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, float | str]:
         return {
             "memory_ms": self.memory_ms,
             "cube_covered_ms": self.cube_covered_ms,
@@ -140,7 +751,7 @@ def node_local_clocks(node: PhysicalWorkNode) -> ExposedClocks:
 def _clock_order(nodes: Iterable[str],
                  predecessors: Mapping[str, Sequence[str]]) -> tuple[str, ...]:
     keys = tuple(nodes)
-    successors = {node_id: [] for node_id in keys}
+    successors: dict[str, list[str]] = {node_id: [] for node_id in keys}
     indegree = {}
     for node_id in keys:
         indegree[node_id] = len(predecessors.get(node_id, ()))
@@ -207,7 +818,10 @@ def realized_clock_dag(
     return clocks, join_clocks(terminals)
 
 
-def fixed_plan_exposure(plan: PhysicalWorkGraph) -> Mapping[str, object]:
+_Counterfactual = dict[str, float | str | bool]
+
+
+def fixed_plan_exposure(plan: PhysicalWorkGraph) -> _Counterfactual:
     """Same-plan zero-HBM counterfactual under the graph's dependency order."""
     if not isinstance(plan, PhysicalWorkGraph):
         raise ModelingError("fixed_plan_exposure_requires_physical_graph")
@@ -247,7 +861,9 @@ def _boundary_reconciles(first: float, second: float) -> bool:
     return abs(first - second) <= tolerance
 
 
-def exposed_hbm_delta_ms(baseline_ms, zero_hbm_ms) -> float | None:
+def exposed_hbm_delta_ms(
+    baseline_ms: float | str | None, zero_hbm_ms: float | str | None,
+) -> float | None:
     """Return ``T_baseline - T_same_plan_zero_hbm`` or ``None`` if unavailable."""
     numbers = []
     for value in (baseline_ms, zero_hbm_ms):
@@ -268,12 +884,29 @@ def exposed_hbm_delta_ms(baseline_ms, zero_hbm_ms) -> float | None:
     return max(0.0, baseline - zero)
 
 
+class _StageDagAttribution(TypedDict):
+    available: bool
+    boundary: str
+    evidence: str
+    clocks_by_node: dict[str, ExposedClocks]
+    terminal_clocks: ExposedClocks
+    modeled_span_ms: float
+    reported_span_ms: float
+    memory_service_ms: float
+    exposed_hbm_estimate_ms: float | None
+    fixed_plan_counterfactual: _Counterfactual
+    buckets: dict[str, dict[str, JsonTree]] | None
+    basis: str
+    unavailable_reason: NotRequired[str]
+    exposed_hbm_unavailable_reason: NotRequired[str]
+
+
 def attribute_stage_dag(
     plan: PhysicalWorkGraph,
     *,
     boundary: str = "stage_dag",
     duration_ms: float | None = None,
-) -> Mapping[str, object]:
+) -> _StageDagAttribution:
     """Attribute service and exposed time over one realized stage DAG.
 
     ``duration_ms`` is the executed boundary.  When supplied it must reconcile
@@ -286,7 +919,7 @@ def attribute_stage_dag(
     local = {node.node_id: node_local_clocks(node) for node in plan.nodes}
     clocks, terminal = realized_clock_dag(local, plan.predecessors())
     modeled_span = terminal.all_ms
-    counterfactual = dict(fixed_plan_exposure(plan))
+    counterfactual = fixed_plan_exposure(plan)
     if duration_ms is None:
         span, available, evidence = modeled_span, True, "modeled"
     else:
@@ -304,7 +937,7 @@ def attribute_stage_dag(
                 available=False,
                 unavailable_reason="unreconciled_execution_boundary")
     memory_service = math.fsum(node.service_ms("hbm") for node in plan.nodes)
-    result: dict[str, object] = {
+    result: _StageDagAttribution = {
         "available": bool(available),
         "boundary": str(boundary),
         "evidence": evidence,
@@ -323,10 +956,9 @@ def attribute_stage_dag(
         return result
     gap_limit = max(span * CLOCK_GAP_LIMIT_FRACTION, CLOCK_GAP_ABS_FLOOR_MS)
     if abs(span - terminal.all_ms) > gap_limit:
-        result.update(
-            available=False,
-            unavailable_reason="unreconciled_service_clock_boundary",
-            basis="unavailable_service_clock_boundary")
+        result["available"] = False
+        result["unavailable_reason"] = "unreconciled_service_clock_boundary"
+        result["basis"] = "unavailable_service_clock_boundary"
         return result
     control_ms = math.fsum(
         max(0.0,
@@ -364,22 +996,20 @@ def attribute_stage_dag(
             available=True,
             basis="executed_baseline_same_plan_zero_hbm_service")
     result["exposed_hbm_estimate_ms"] = delta
-    result["fixed_plan_counterfactual"] = counterfactual
     if evidence == "executed" and delta is None:
         result["exposed_hbm_unavailable_reason"] = (
             "zero_hbm_counterfactual_not_available")
     return result
 
 
-def attribute_resource_exposure(report: Mapping[str, object],
-                                plan: PhysicalWorkGraph) -> Mapping[str, object]:
+def attribute_resource_exposure(report: Mapping[str, JsonTree],
+                                plan: PhysicalWorkGraph) -> Mapping[str, JsonTree]:
     """Attach four physical buckets and the fixed-plan HBM counterfactual."""
     if not isinstance(plan, PhysicalWorkGraph):
         raise ModelingError("resource_attribution_requires_physical_graph")
-    span_raw = report.get("graph_duration_ms",
-                          report.get("duration_ms", 0.0))
+    span_raw = report["graph_duration_ms"] if "graph_duration_ms" in report else report.get("duration_ms")
     try:
-        span = float(span_raw or 0.0)
+        span = float(_numeric_input(span_raw or 0.0))
     except (TypeError, ValueError):
         raise ModelingError(
             "resource_attribution_duration_invalid") from None
@@ -401,7 +1031,7 @@ def attribute_resource_exposure(report: Mapping[str, object],
         }
     attribution = attribute_stage_dag(
         plan, boundary="device_step", duration_ms=span)
-    counterfactual = dict(attribution["fixed_plan_counterfactual"])
+    counterfactual = attribution["fixed_plan_counterfactual"]
     if not attribution["available"]:
         return {
             "available": False,
@@ -411,12 +1041,13 @@ def attribute_resource_exposure(report: Mapping[str, object],
             "fixed_plan_counterfactual": counterfactual,
             "basis": "unavailable_unreconciled_execution_boundary",
         }
-    logical = float(report.get("logical_hbm_bytes",
-                               report.get("hbm_bytes", 0.0))
-                    or 0.0)
-    physical = float(report.get("hbm_bytes", 0.0) or 0.0)
-    l2_hit = float(report.get("l2_hit_bytes", 0.0) or 0.0)
-    buckets = dict(attribution["buckets"])
+    physical_bytes = report.get("hbm_bytes", 0.0)
+    logical = float(_numeric_input(report.get("logical_hbm_bytes", physical_bytes) or 0.0))
+    physical = float(_numeric_input(physical_bytes or 0.0))
+    l2_hit = float(_numeric_input(report.get("l2_hit_bytes") or 0.0))
+    buckets = attribution["buckets"]
+    if buckets is None:
+        raise ModelingError("resource_attribution_missing_buckets")
     buckets["hbm"] = {
         "logical_bytes": logical,
         "physical_hbm_bytes": physical,

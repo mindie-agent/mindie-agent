@@ -163,6 +163,13 @@
       "sha256": "c97c6e208327a710e839777d8ed77845a6bdcf87ced2d51b61de88eb0747ff2a"
     },
     {
+      "source_commit": "0c85c75b8c68a044dd7320be8740636ea43e71f8",
+      "source_path": "mindie_agent/sim/_data/model_configs/glm-4.5.json",
+      "destination_path": "mindie_agent/sim/_data/model_configs/glm-4.5.json",
+      "byte_length": 784,
+      "sha256": "acb66541818fff102f5a3aa448aff32cc3db3ce4cfca2cb5fde980f7ae072fd1"
+    },
+    {
       "source_commit": "4be5e2e663cb7a36d4264107556b3c7cc3fe0088",
       "source_path": "src/mindie_sim/model_configs/glm-5.1.json",
       "destination_path": "mindie_agent/sim/_data/model_configs/glm-5.1.json",
@@ -254,11 +261,25 @@
       "sha256": "ceb15bb6babc95c3afc948f0887a732b69e8ac126dae36ef7b6aeb1effb2b46f"
     },
     {
+      "source_commit": "0c85c75b8c68a044dd7320be8740636ea43e71f8",
+      "source_path": "mindie_agent/sim/_data/model_configs/llama-3.1-8b.json",
+      "destination_path": "mindie_agent/sim/_data/model_configs/llama-3.1-8b.json",
+      "byte_length": 628,
+      "sha256": "7e7241e422b93edf6706a9f0f0c85dcd3eab7191d06389e6232c709b6c7292d1"
+    },
+    {
       "source_commit": "4be5e2e663cb7a36d4264107556b3c7cc3fe0088",
       "source_path": "src/mindie_sim/model_configs/longcat-flash-lite.json",
       "destination_path": "mindie_agent/sim/_data/model_configs/longcat-flash-lite.json",
       "byte_length": 883,
       "sha256": "41deb1f792879e16dbb765e2ac4b019bc625150c5d2478123c63bfe265e84466"
+    },
+    {
+      "source_commit": "0c85c75b8c68a044dd7320be8740636ea43e71f8",
+      "source_path": "mindie_agent/sim/_data/model_configs/minimax-m2.json",
+      "destination_path": "mindie_agent/sim/_data/model_configs/minimax-m2.json",
+      "byte_length": 692,
+      "sha256": "0195b4467d8121e1441691d1a6e1aa0fae78f3f2c6707b5c33c61b3d29dfb7a3"
     },
     {
       "source_commit": "4be5e2e663cb7a36d4264107556b3c7cc3fe0088",
@@ -455,6 +476,41 @@
       "destination_path": "mindie_agent/sim/_data/stacks/vllm_ascend.json",
       "byte_length": 35398,
       "sha256": "2a4b70225f2f50d47a6b8db4d0c26926a4641a985fe99b607c9270b9da5a31b2"
+    },
+    {
+      "source_commit": "0c85c75b8c68a044dd7320be8740636ea43e71f8",
+      "source_path": "mindie_agent/sim/_data/workloads/agentx.json",
+      "destination_path": "mindie_agent/sim/_data/workloads/agentx.json",
+      "byte_length": 6467,
+      "sha256": "19aeb0cb4358323c234afc058992a45ef64058a991001728c713221edad39dbd"
+    },
+    {
+      "source_commit": "0c85c75b8c68a044dd7320be8740636ea43e71f8",
+      "source_path": "mindie_agent/sim/_data/workloads/code_agent.json",
+      "destination_path": "mindie_agent/sim/_data/workloads/code_agent.json",
+      "byte_length": 5911,
+      "sha256": "9ae8b2754d86e0875351aa629d6f741dbf08dd8ecdd09e878a815d90ce49d272"
+    },
+    {
+      "source_commit": "0c85c75b8c68a044dd7320be8740636ea43e71f8",
+      "source_path": "mindie_agent/sim/_data/workloads/long_context_rag.json",
+      "destination_path": "mindie_agent/sim/_data/workloads/long_context_rag.json",
+      "byte_length": 2208,
+      "sha256": "2dc8a6856271e0c5ca6c9cba76270078547be6bb09e280fe908f105975a4a82f"
+    },
+    {
+      "source_commit": "0c85c75b8c68a044dd7320be8740636ea43e71f8",
+      "source_path": "mindie_agent/sim/_data/workloads/reasoning_r1.json",
+      "destination_path": "mindie_agent/sim/_data/workloads/reasoning_r1.json",
+      "byte_length": 839,
+      "sha256": "15f4cc6072b65f811f1d6643dbfe3c015d738cd0e4fc2152f26366996fe71f4a"
+    },
+    {
+      "source_commit": "0c85c75b8c68a044dd7320be8740636ea43e71f8",
+      "source_path": "mindie_agent/sim/_data/workloads/sharegpt.json",
+      "destination_path": "mindie_agent/sim/_data/workloads/sharegpt.json",
+      "byte_length": 830,
+      "sha256": "cdb340fafbc6b396558f84c8255828480515be08ea1cad4395c5588750e88ee8"
     }
   ]
 }

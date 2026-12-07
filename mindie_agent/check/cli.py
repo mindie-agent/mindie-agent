@@ -8,7 +8,7 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""CLI entrypoints for `mindie-agent check {checkpoint, env, preflight}` on `core/cli_kit.py`.
+"""CLI entrypoints for `mindie-agent check {checkpoint, comm, env, preflight}` on `core/cli_kit.py`.
 
 [Role] Parse command-line options for zero-NPU checkpoint, environment, and combined preflight
 checks and emit canonical `mindie.result/1` JSON envelopes or compact human text.
@@ -32,11 +32,12 @@ from dataclasses import replace
 
 from mindie_agent.check.api import (
     CheckpointPreflightReport,
+    CommCheckReport,
     EnvCheckReport,
     PreflightCombinedReport,
 )
 from mindie_agent.check.checkpoint import check_checkpoint, parse_target_and_path
-from mindie_agent.check.env_check import ENV_VALIDATORS, check_env
+from mindie_agent.check.env_check import ENV_VALIDATORS, check_comm, check_env
 from mindie_agent.check.hccl_shm import DEFAULT_SHM_DIR
 from mindie_agent.core.cli_kit import (
     AgentArgumentParser,
@@ -58,9 +59,11 @@ from mindie_agent.core.outcome import (
     SubmissionState,
 )
 from mindie_agent.core.result import InputRepairHint, ToolResult, build_error_result
+from mindie_agent.remote.api import RemoteError
 
 __all__ = (
     "cmd_checkpoint",
+    "cmd_comm",
     "cmd_env",
     "cmd_preflight",
     "main",
@@ -69,13 +72,17 @@ __all__ = (
 
 def _format_checkpoint_text(report: CheckpointPreflightReport) -> str:
     lines = [
-        f"checkpoint: {report.model_dir} ({'VALID' if report.valid else 'INVALID'})",
+        f"checkpoint: {report.model_dir} ({'VALID' if report.structurally_valid else 'INVALID'})",
+        f"  weight totals {'complete' if report.weight_totals_complete else 'incomplete'}",
         (
             f"  shards={report.shard_count} total={report.total_weight_gib:.2f} GiB "
             f"per_die={report.estimated_per_die_weight_gib:.2f} GiB "
             f"(tp={report.tp_size}, ep={report.ep_size})"
         ),
     ]
+    if report.hbm_weight_limit_bytes is not None:
+        fit = {True: "fits", False: "exceeds", None: "undetermined"}[report.fits_hbm]
+        lines.append(f"  HBM fit {fit} (95% limit {report.hbm_weight_limit_bytes:,} B)")
     if report.head_dim is not None:
         lines.append(
             f"  head_dim={report.head_dim} elem_bytes={report.head_dim_elem_bytes} "
@@ -133,7 +140,7 @@ def _build_checkpoint_parser(
         "--per-die-hbm-gb",
         type=float,
         default=None,
-        help="Per-Die HBM capacity in GB for fit check.",
+        help="Per-die HBM capacity in decimal GB for the fit check.",
     )
     parser.add_argument(
         "--input-file",
@@ -200,6 +207,29 @@ def _build_env_parser(
     return parser
 
 
+def _build_comm_parser(parser: AgentArgumentParser | None = None) -> AgentArgumentParser:
+    if parser is None:
+        parser = AgentArgumentParser(
+            prog="mindie-agent check comm",
+            description="Read-only Ascend communication readiness checks.",
+        )
+    parser.add_argument("--target", help="Optional remote target alias.")
+    parser.add_argument("--pid", type=int, help="Inspect the environment of a live process.")
+    parser.add_argument("--rank", type=int, help="Override RANK.")
+    parser.add_argument("--local-rank", type=int, help="Override LOCAL_RANK.")
+    parser.add_argument("--world-size", type=int, help="Override WORLD_SIZE.")
+    parser.add_argument("--master-addr", help="Override MASTER_ADDR.")
+    parser.add_argument("--master-port", type=int, help="Override MASTER_PORT.")
+    parser.add_argument("--interface", "--nic", help="Override HCCL_SOCKET_IFNAME.")
+    parser.add_argument("--multi-node", action="store_true", help="Require non-loopback communication settings.")
+    parser.add_argument("--input-file", help="JSON input file (or '-') supplying option defaults.")
+    parser.add_argument("--no-shm", action="store_true", help="Skip shared-memory inspection.")
+    parser.add_argument("--shm-dir", default=DEFAULT_SHM_DIR, help="Shared-memory directory to inspect.")
+    parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
+    parser.add_argument("--schema", action="store_true", help="Emit CLI schema JSON and exit.")
+    return parser
+
+
 def _build_preflight_parser(
     parser: AgentArgumentParser | None = None,
 ) -> AgentArgumentParser:
@@ -217,7 +247,7 @@ def _build_preflight_parser(
         "--per-die-hbm-gb",
         type=float,
         default=None,
-        help="Per-Die HBM capacity in GB for fit check.",
+        help="Per-die HBM capacity in decimal GB for the fit check.",
     )
     parser.add_argument(
         "--framework",
@@ -262,13 +292,14 @@ def _build_preflight_parser(
 def _build_root_parser() -> AgentArgumentParser:
     parser = AgentArgumentParser(
         prog="mindie-agent check",
-        description="Zero-NPU Ascend environment, checkpoint, and combined preflight checks.",
+        description="Zero-NPU Ascend checkpoint, environment, and communication readiness checks.",
     )
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
     parser.add_argument("--schema", action="store_true", help="Emit CLI schema JSON and exit.")
     sub = parser.add_subparsers(dest="subcommand")
     _build_checkpoint_parser(sub.add_parser("checkpoint", help="8-byte safetensors header checkpoint preflight.", description="8-byte safetensors header checkpoint preflight."))
     _build_env_parser(sub.add_parser("env", help="Ascend runtime environment & /dev/shm/hccl* preflight.", description="Ascend runtime environment & /dev/shm/hccl* preflight."))
+    _build_comm_parser(sub.add_parser("comm", help="Read-only communication readiness."))
     _build_preflight_parser(sub.add_parser("preflight", help="Combined environment + optional checkpoint preflight.", description="Combined environment + optional checkpoint preflight."))
     return parser
 
@@ -278,6 +309,9 @@ _PRECONNECT_SSH_255_NEEDLES: tuple[str, ...] = (
     "ssh_255_non_pubkey",
     "ssh_connect_refused",
     "ssh_connect_uncertain",
+    "tcp_unreachable",
+    "ssh_name_resolution_failed",
+    "ssh_host_key_verification_failed",
     "connection refused",
     "connection timed out",
     "operation timed out",
@@ -296,8 +330,6 @@ def _emit_check_exception(exc: BaseException, *, as_json: bool) -> int:
     """Emit check CLI exceptions honestly; pre-connect ssh_255 never reports submission='uncertain'."""
     if isinstance(exc, (MindieCoreError, ValueError, OSError, KeyboardInterrupt)):
         return emit_error_result(exc, as_json=as_json)
-
-    from mindie_agent.remote.api import RemoteError
 
     if not isinstance(exc, RemoteError):
         raise exc
@@ -442,7 +474,11 @@ def _check_checkpoint(ns: argparse.Namespace, as_json: bool) -> int:
         is_error=not report.valid,
         exit_code=ExitCode.OK if report.valid else ExitCode.DOMAIN_GATE_3,
         error_code=None if report.valid else "CHECKPOINT_PREFLIGHT_FAILED",
-        message=None if report.valid else f"Checkpoint preflight found {len(report.issues)} issue(s).",
+        message=(
+            None if report.valid else
+            f"Checkpoint preflight found {len(report.issues)} issue(s)." if as_json else
+            _format_checkpoint_text(report).rstrip()
+        ),
         remediation=(
             report.issues[0].remediation
             if (not report.valid and report.issues and report.issues[0].remediation)
@@ -452,6 +488,48 @@ def _check_checkpoint(ns: argparse.Namespace, as_json: bool) -> int:
         effect_state=EffectState.COMPLETED if report.valid else EffectState.FAILED,
     )
     return emit_tool_result(res, as_json=as_json, text_renderer=_format_checkpoint_text)
+
+
+def cmd_comm(argv: Sequence[str] | None = None) -> int:
+    """Execute `mindie-agent check comm`."""
+    return _run_check(_build_comm_parser(), argv, _check_comm)
+
+
+def _format_comm_text(report: CommCheckReport) -> str:
+    lines = [f"comm ({report.target or 'local'}) {report.status.upper()}"]
+    for observation in report.observations:
+        lines.append(f"  {observation.item} [{observation.status}] {' '.join(observation.evidence)}")
+        if observation.issue is not None:
+            lines.append(f"    {observation.issue.detail} {observation.issue.remediation}")
+    return "\n".join(lines)
+
+
+def _check_comm(ns: argparse.Namespace, as_json: bool) -> int:
+    overrides = {
+        key: str(value) for key, value in (
+            ("RANK", ns.rank), ("LOCAL_RANK", ns.local_rank), ("WORLD_SIZE", ns.world_size),
+            ("MASTER_ADDR", ns.master_addr), ("MASTER_PORT", ns.master_port),
+            ("HCCL_SOCKET_IFNAME", ns.interface),
+        ) if value is not None
+    }
+    report = check_comm(
+        target=ns.target, pid=ns.pid, multi_node=ns.multi_node,
+        check_shm=not ns.no_shm, shm_dir=ns.shm_dir, env_overrides=overrides,
+    )
+    invalid = report.status == "invalid"
+    result = ToolResult(
+        outcome=OutcomeState.FAILED if invalid else OutcomeState.SUCCEEDED,
+        op_id=generate_op_id(),
+        payload=report,
+        submission=SubmissionState.COMMITTED,
+        is_error=invalid,
+        exit_code=ExitCode.DOMAIN_GATE_3 if invalid else ExitCode.OK,
+        error_code="COMM_PREFLIGHT_FAILED" if invalid else None,
+        message=(_format_comm_text(report) if not as_json else "Communication preflight found conflicts.") if invalid else None,
+        reportable=False,
+        effect_state=EffectState.FAILED if invalid else EffectState.COMPLETED,
+    )
+    return emit_tool_result(result, as_json=as_json, text_renderer=_format_comm_text, read_only=True)
 
 
 def cmd_env(argv: Sequence[str] | None = None) -> int:
@@ -563,7 +641,9 @@ def _check_preflight(ns: argparse.Namespace, as_json: bool) -> int:
     return emit_tool_result(res, as_json=as_json, text_renderer=_format_preflight_text)
 
 
-_CHECK_HANDLERS = {"checkpoint": _check_checkpoint, "env": _check_env, "preflight": _check_preflight}
+_CHECK_HANDLERS = {
+    "checkpoint": _check_checkpoint, "comm": _check_comm, "env": _check_env, "preflight": _check_preflight,
+}
 
 
 def _run_check(
@@ -590,7 +670,7 @@ def _run_check(
                 parser.print_usage()
                 return 0
             raise InputPayloadError(
-                "Missing check subcommand (expected checkpoint, env, or preflight).",
+                "Missing check subcommand (expected checkpoint, comm, env, or preflight).",
                 error_code="INVALID_ARGUMENTS",
                 remediation="Run 'mindie-agent check --schema'.",
             )
@@ -599,7 +679,7 @@ def _run_check(
         return handler(ns, as_json)
     except TimeoutError:
         raise
-    except (Exception, KeyboardInterrupt) as exc:
+    except (MindieCoreError, RemoteError, ValueError, OSError, KeyboardInterrupt) as exc:
         return _emit_check_exception(exc, as_json=as_json)
 
 

@@ -12,8 +12,8 @@
 
 [Role] Verify that ``scripts/ci/sim/check_arch_governance.py`` and
   ``scripts/ci/sim/_arch_governance_runtime.py`` accurately detect per-model-name
-  branches across executable ``mindie_sim/**/*.py`` and
-  ``mindie_sim/stacks/vllm_ascend/manifest.json``, while exempting structural
+  branches across executable ``mindie_agent/sim/**/*.py`` and
+  ``mindie_agent/sim/_data/stacks/vllm_ascend.json``, while exempting structural
   predicates, fusion-tier constants, docstrings, ``SourceRef`` provenance, and
   narrow config-ingestion adapters.
 [Invariants] Default CLI execution and ``--strict`` enforce AG014
@@ -41,9 +41,9 @@ def _write(path: Path, content: str) -> None:
 
 def test_ag014_catches_direct_aliased_set_dict_match_and_manifest_models(tmp_path: Path) -> None:
     proj = tmp_path / "repo"
-    pred = proj / "mindie_sim" / "prediction"
+    sim = proj / "mindie_agent" / "sim"
     _write(
-        pred / "bad_branches.py",
+        sim / "prediction" / "bad_branches.py",
         'BAD_MODELS = frozenset({"qwen3_next"})\n'
         'MODEL_DISPATCH = {"glm-5.3-flash": 1}\n'
         'def decide(model, model_name: str, model_type: str, token: str) -> int:\n'
@@ -69,7 +69,7 @@ def test_ag014_catches_direct_aliased_set_dict_match_and_manifest_models(tmp_pat
         '            return val\n',
     )
     _write(
-        proj / "mindie_sim" / "stacks" / "vllm_ascend" / "manifest.json",
+        sim / "_data" / "stacks" / "vllm_ascend.json",
         json.dumps(
             {
                 "bindings": [
@@ -104,7 +104,7 @@ def test_ag014_catches_direct_aliased_set_dict_match_and_manifest_models(tmp_pat
         assert item.rule == "AG014"
         by_file.setdefault(item.path.as_posix(), []).append(item)
 
-    py_fps = {v.fingerprint for v in by_file["mindie_sim/prediction/bad_branches.py"]}
+    py_fps = {v.fingerprint for v in by_file["mindie_agent/sim/prediction/bad_branches.py"]}
     assert any("model_name_compare" in fp and "kimi" in fp for fp in py_fps)
     assert any("model_name_compare" in fp and "hunyuan-video-dit" in fp for fp in py_fps)
     assert any("model_name_regex" in fp and "unregistered-model" in fp for fp in py_fps)
@@ -115,7 +115,7 @@ def test_ag014_catches_direct_aliased_set_dict_match_and_manifest_models(tmp_pat
     assert any("model_name_table_lookup" in fp and "MODEL_DISPATCH".lower() in fp for fp in py_fps)
     assert any("model_name_match" in fp and "gemma4" in fp for fp in py_fps)
 
-    manifest_items = by_file["mindie_sim/stacks/vllm_ascend/manifest.json"]
+    manifest_items = by_file["mindie_agent/sim/_data/stacks/vllm_ascend.json"]
     assert len(manifest_items) == 2
     assert {m.fingerprint for m in manifest_items} == {
         "AG014:manifest_models:bad_model_scoped_binding",
@@ -125,12 +125,13 @@ def test_ag014_catches_direct_aliased_set_dict_match_and_manifest_models(tmp_pat
 
 def test_ag014_allows_structural_predicates_docstrings_sourceref_and_config_exemptions(tmp_path: Path) -> None:
     proj = tmp_path / "repo"
+    sim = proj / "mindie_agent" / "sim"
     valid_rev = "a" * 40
     valid_sha = "b" * 64
     _write(
-        proj / "mindie_sim" / "prediction" / "clean_structural.py",
+        sim / "prediction" / "clean_structural.py",
         '"""Structural planner supporting Kimi-K3, DeepSeek-V4.1, and GLM-5.3 via traits."""\n'
-        'from mindie_sim.schema.datapath import SourceRef\n'
+        'from mindie_agent.sim.schema.datapath import SourceRef\n'
         f'REF = SourceRef("vllm-ascend", "{valid_rev}", "vllm_ascend/models/qwen3_next.py", "{valid_sha}")\n'
         'NORM_ABI = "GemmaRmsNorm"\n'
         'def select_policy(plan, tier: str, kind: str = "") -> str:\n'
@@ -146,14 +147,14 @@ def test_ag014_allows_structural_predicates_docstrings_sourceref_and_config_exem
         '    return "default"\n',
     )
     _write(
-        proj / "mindie_sim" / "catalog" / "hf_config.py",
+        sim / "catalog" / "hf_config.py",
         'def parse_hf(model_type: str) -> str:\n'
         '    if model_type == "qwen3_5_text":\n'
         '        return "interleaved"\n'
         '    return "standard"\n',
     )
     _write(
-        proj / "mindie_sim" / "stacks" / "vllm_ascend" / "manifest.json",
+        sim / "_data" / "stacks" / "vllm_ascend.json",
         json.dumps(
             {
                 "bindings": [
@@ -175,8 +176,9 @@ def test_ag014_allows_structural_predicates_docstrings_sourceref_and_config_exem
 
 def test_ag014_cli_default_on_strict_and_compat_flag(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     proj = tmp_path / "repo"
+    flagged = proj / "mindie_agent" / "sim" / "prediction" / "flagged.py"
     _write(
-        proj / "mindie_sim" / "prediction" / "flagged.py",
+        flagged,
         'def pick(model_name: str) -> int:\n'
         '    return 1 if model_name == "minimax-m3" else 0\n',
     )
@@ -196,7 +198,7 @@ def test_ag014_cli_default_on_strict_and_compat_flag(tmp_path: Path, capsys: pyt
     assert "arch governance violations: 1" in out_strict
 
     _write(
-        proj / "mindie_sim" / "prediction" / "flagged.py",
+        flagged,
         'def pick(has_sandwich_norm: bool) -> int:\n'
         '    return 1 if has_sandwich_norm else 0\n',
     )

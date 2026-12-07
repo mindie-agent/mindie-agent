@@ -36,20 +36,50 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import dataclass, field, replace
-from typing import Any, Sequence
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from itertools import groupby
 
-from mindie_agent.sim.catalog.ops import comm_op, gemm_op, vector_op
+from mindie_agent.sim.catalog.config import entry_value
+from mindie_agent.sim.catalog.ops import comm_op, vector_op
+from mindie_agent.sim.catalog.ops import gemm_op as _gemm_op
+from mindie_agent.sim.catalog.projection_roles import tag_parameter_op
+from mindie_agent.sim.catalog.vision import image_patch_grids
+from mindie_agent.sim.ir import op_enums
+from mindie_agent.sim.ir.bindings import DTypeCode, PortName
+from mindie_agent.sim.ir.domain_types import AxisName, DTypeFlops, OpFamilyId
+from mindie_agent.sim.ir.op_contracts import (
+    EMPTY_OP_PORT_CONTRACT,
+    OpPortContract,
+    OpShardingContract,
+)
+from mindie_agent.sim.ir.op_domain_contracts import TensorGeometry
+from mindie_agent.sim.ir.op_execution_contracts import (
+    EMPTY_OP_EXECUTION_CONTRACT,
+    OpAttentionContract,
+    OpExecutionContract,
+    OpFusionContract,
+    OpLoweringContract,
+    OpPointwiseContract,
+    OpTokenWorkContract,
+)
+from mindie_agent.sim.ir.provenance import EMPTY_PROVENANCE, OpaqueProvenance
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.schema.case import Software
+from mindie_agent.sim.schema.common import ModelingError, align_up, dtype_bytes
+from mindie_agent.sim.schema.json_wire import JsonNull, parse_json, wire_integer
+from mindie_agent.sim.schema.model import ModelSpec, WorkloadSpec
 from mindie_agent.sim.schema.model_types import QuantSpec, VisionSpec
-from mindie_agent.sim.schema.model import ModelSpec
 from mindie_agent.sim.schema.operators import OpSpec
-from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.parallel import ParallelSpec
+from mindie_agent.sim.schema.workload import RequestView
 
 VISION_NORM_OPS_PER_ELEMENT = 5.0
+_PIXEL_NORMALIZATION_LUT_ENTRIES = 256
 VISION_SOFTMAX_OPS_PER_ELEMENT = 5.0
 VISION_ACT_OPS_PER_ELEMENT = 4.0
 VISION_QKV_PROJECTIONS = 3
+VISION_FIA_HEAD_ALIGNMENT = 16
 
 
 @dataclass
@@ -60,16 +90,47 @@ class MediaExpansion:
     ops: list[OpSpec] = field(default_factory=list)
     last: str = ""
     notes: tuple[str, ...] = ()
+    image_grid_thw: tuple[tuple[int, int, int], ...] = ()
+
+
+def gemm_op(
+    *, op_id: str, deps: tuple[str, ...], stage: int, layer: int,
+    requests: tuple[str, ...], m: int, n: int, k: int, quant: QuantSpec,
+    category: str, phase: str, family: str, semantic_family: str,
+    semantic_shape: Slot[tuple[int, ...]] = EMPTY_SLOT,
+    ports: OpPortContract = EMPTY_OP_PORT_CONTRACT,
+    execution: OpExecutionContract = EMPTY_OP_EXECUTION_CONTRACT,
+    provenance: OpaqueProvenance = EMPTY_PROVENANCE,
+) -> OpSpec:
+    op = _gemm_op(
+        op_id=op_id, deps=deps, stage=stage, layer=layer, requests=requests,
+        m=m, n=n, k=k, quant=quant, category=category, phase=phase, family=family,
+        semantic_family=semantic_family, semantic_shape=semantic_shape,
+        ports=ports, execution=execution, provenance=provenance,
+    )
+    return tag_parameter_op(op, scope="vision", category=category)
+
+
+def _media_patch_grids(runtime: Software, views: Sequence[RequestView]) -> tuple[tuple[int, int, int], ...]:
+    declared = entry_value(runtime.metadata, "image_grid_thw_by_request").value_or(
+        entry_value(runtime.metadata, "image_grid_thw").value_or(JsonNull.NULL)
+    )
+    if isinstance(declared, str):
+        declared = parse_json(declared)
+    if declared is JsonNull.NULL:
+        return ()
+    if isinstance(declared, dict):
+        return tuple(grid for view in views for grid in image_patch_grids(declared.get(view.request_id, JsonNull.NULL)))
+    return image_patch_grids(declared)
 
 
 def media_geometry(
-    runtime: Any, vision: VisionSpec, media_tokens: int | None = None,
+    runtime: Software, vision: VisionSpec, media_tokens: int = 0,
 ) -> tuple[int, int, int, int]:
     """Return (patch_tokens, grid_h, grid_w, frames) from explicit metadata."""
-    meta = dict(getattr(runtime, "metadata", ()) or ())
-    height = int(meta.get("media_height", 0) or 0)
-    width = int(meta.get("media_width", 0) or 0)
-    frames = max(1, int(meta.get("media_frames", 1) or 1))
+    height = wire_integer(entry_value(runtime.metadata, "media_height").value_or(0) or 0, "media_height")
+    width = wire_integer(entry_value(runtime.metadata, "media_width").value_or(0) or 0, "media_width")
+    frames = max(1, wire_integer(entry_value(runtime.metadata, "media_frames").value_or(1) or 1, "media_frames"))
     patch = max(1, int(vision.patch_size))
     temporal = max(1, int(vision.temporal_patch))
     frame_groups = max(1, math.ceil(frames / temporal))
@@ -77,9 +138,6 @@ def media_geometry(
         grid_h = max(1, height // patch)
         grid_w = max(1, width // patch)
         return grid_h * grid_w * frame_groups, grid_h, grid_w, frames
-    media_tokens = int(
-        getattr(runtime, "media_tokens", 0) if media_tokens is None else media_tokens
-    )
     if not media_tokens:
         return 0, 0, 0, frames
     patch_tokens = vision.patch_tokens_for_media(media_tokens)
@@ -88,21 +146,20 @@ def media_geometry(
     return patch_tokens, 0, 0, frames
 
 
-def _requests(views: Sequence[Any]) -> tuple[str, ...]:
+def _requests(views: Sequence[RequestView]) -> tuple[str, ...]:
     return tuple(view.request_id for view in views)
 
 
-def _vision_tp(runtime: Any, parallel: ParallelSpec, vision: VisionSpec) -> int:
+def _vision_tp(runtime: Software, parallel: ParallelSpec, vision: VisionSpec) -> int:
     """Resolve effective vision encoder TP width.
 
     Falls back to ``1`` (encoder data-parallel / replicated execution) when
     ``mm_encoder_tp_mode == "data"`` or when vision attention heads are not
     divisible by ``parallel.tp`` (matching native MoonViT / ViT TP policy).
     """
-    meta = dict(getattr(runtime, "metadata", ()) or ())
-    if str(meta.get("mm_encoder_tp_mode", "") or "").strip().lower() == "data":
+    if str(entry_value(runtime.metadata, "mm_encoder_tp_mode").value_or("") or "").strip().lower() == "data":
         return 1
-    tp = max(1, int(getattr(parallel, "tp", 1) or 1))
+    tp = max(1, int(parallel.tp or 1))
     if tp > 1 and int(vision.num_heads) % tp != 0:
         return 1
     return tp
@@ -110,9 +167,9 @@ def _vision_tp(runtime: Any, parallel: ParallelSpec, vision: VisionSpec) -> int:
 
 def _op_output_dtype(op: OpSpec, fallback: str) -> str:
     """Actual output dtype written by ``op`` (preserving explicit quant overrides)."""
-    if op.precision_abi is not None and op.precision_abi.output_dtype:
-        return str(op.precision_abi.output_dtype)
-    return str(dict(op.metadata).get("output_format") or fallback)
+    if op.precision_abi.present and op.precision_abi.value.output_dtype:
+        return op.precision_abi.value.output_dtype
+    return op.quant.output_format.text_or(fallback) or fallback
 
 
 def _uses_spatial_temporal_tpool(vision: VisionSpec) -> bool:
@@ -179,16 +236,100 @@ def _vision_allreduce(
 ) -> OpSpec:
     """Row-parallel TP all-reduce closing a vision attention, MLP, or merger block."""
     link_bytes = 2.0 * float(tp - 1) / float(tp) * float(rows * cols) * dtype_bytes(dtype)
-    return replace(
-        comm_op(
-            op_id=op_id, deps=deps, stage=stage, layer=layer, requests=requests,
-            family="allreduce", phase=mode, recipe="ring_allreduce",
-            link_bytes=link_bytes, shape=(rows, cols),
-            metadata=(("group_axis", "tp"), ("steps", 2 * (tp - 1)),
-                      ("semantic_family", semantic_family)),
-        ),
-        dtype=dtype,
+    return comm_op(
+        op_id=op_id, deps=deps, stage=stage, layer=layer, requests=requests,
+        family="allreduce", phase=mode, recipe="ring_allreduce",
+        link_bytes=link_bytes, shape=(rows, cols), dtype=dtype,
+        sharding=OpShardingContract(group_axis=Slot.of(AxisName('tp')), steps=Slot.of(2 * (tp - 1))),
+        execution=OpExecutionContract(lowering=OpLoweringContract(semantic_family=Slot.of(OpFamilyId(semantic_family)))),
     )
+
+
+def _vision_add(
+    *, op_id: str, deps: tuple[str, ...], stage: int, layer: int,
+    requests: tuple[str, ...], shape: tuple[int, int], dtype: str,
+    phase: str, recipe: str, semantic_family: str = "", bias: bool = False,
+) -> OpSpec:
+    rows, width = shape
+    elements = rows * width
+    second_operand = width if bias else elements
+    return vector_op(
+        op_id=op_id, deps=deps, stage=stage, layer=layer, requests=requests,
+        elements=elements, ops_per_element=1.0, dtype=dtype, family="elementwise",
+        phase=phase, recipe=recipe, semantic_family=semantic_family, shape=Slot.of(shape),
+        read_bytes_override=Slot.of((elements + second_operand) * dtype_bytes(dtype)),
+    )
+
+
+def _vision_flash_attention(
+    *, prefix: str, qkv: str, layer: int, stage: int, requests: tuple[str, ...],
+    phase: str, dtype: str, seq_lens: tuple[int, ...], heads: int, head_dim: int,
+) -> tuple[list[OpSpec], tuple[str, ...]]:
+    """Batch equal-length groups in BSND order and keep their output rows contiguous."""
+    padded_dim = align_up(head_dim, VISION_FIA_HEAD_ALIGNMENT)
+    ops: list[OpSpec] = []
+    results: list[str] = []
+    row_start = 0
+    runs = tuple((length, len(tuple(group))) for length, group in groupby(seq_lens))
+    for index, (length, batch) in enumerate(runs):
+        rows = length * batch
+        group_prefix = prefix if len(runs) == 1 else f"{prefix}.group{index}"
+        shape = (batch, length, heads, padded_dim)
+        input_shape = (batch, length, heads, head_dim)
+        elements = rows * heads * head_dim
+        padded_elements = rows * heads * padded_dim
+        item_bytes = dtype_bytes(dtype)
+        inputs = []
+        for lane, name in enumerate(("query", "key", "value")):
+            split = vector_op(
+                op_id=f"{group_prefix}.{name}", deps=(qkv,), stage=stage, layer=layer,
+                requests=requests, elements=padded_elements,
+                ops_per_element=0.0, dtype=dtype, phase=phase,
+                family="pad" if padded_dim != head_dim else "tensor_copy",
+                recipe="catalog_vision_qkv_slice", shape=Slot.of(shape),
+                read_bytes_override=Slot.of(elements * item_bytes),
+                ports=OpPortContract(vision_slice_start=Slot.of((row_start, lane * heads * head_dim)), vision_slice_shape=Slot.of(input_shape)),
+            )
+            ops.append(split)
+            inputs.append(split.op_id)
+        output_shape = (rows, heads * head_dim) if len(runs) == 1 else (rows, heads, head_dim)
+        # Zero-padding Q/K leaves dot products unchanged. Scaling still uses the
+        # original head width, and the padded V columns are dropped before Wo.
+        score_pairs = rows * length
+        # Keep the catalog's QK geometry role for score-pair inspection.
+        # The fused call and its physical leaf own the entire attention block.
+        softmax_scale: float = 1.0 / math.sqrt(head_dim)
+        matrix_flops = 2.0 * score_pairs * heads * (padded_dim + padded_dim)
+        attention = OpSpec(
+            op_id=f"{group_prefix}.attention", family="attention_qk", phase=phase,
+            stage=stage, layer=layer, requests=requests,
+            semantic_shape=(rows, length, heads, head_dim), local_shape=(rows, length, heads, padded_dim),
+            padded_shape=(rows, length, heads, padded_dim), launch_shape=(rows, length, heads, padded_dim),
+            deps=tuple(inputs), recipe="catalog_vision_attention", dtype=dtype,
+            flops=matrix_flops,
+            matrix_flops_typed=(DTypeFlops(DTypeCode(dtype), matrix_flops),),
+            vector_ops=VISION_SOFTMAX_OPS_PER_ELEMENT * score_pairs * heads,
+            hbm_bytes=(len(inputs) + 1) * padded_elements * item_bytes,
+            mte2_bytes=len(inputs) * padded_elements * item_bytes,
+            mte3_bytes=padded_elements * item_bytes,
+            ports=OpPortContract(output_shape=Slot.of(shape if padded_dim != head_dim else output_shape)),
+            execution=OpExecutionContract(fusion=OpFusionContract(fusion_role=Slot.of('attention')), attention=OpAttentionContract(attention_seq_lens=(length,) * batch, attention_score_pairs=Slot.of(score_pairs), softmax_scale=Slot.of(softmax_scale))),
+        )
+        ops.append(attention)
+        result = attention.op_id
+        if padded_dim != head_dim:
+            trim = vector_op(
+                op_id=f"{group_prefix}.attention_trim", deps=(result,), stage=stage, layer=layer,
+                requests=requests, elements=elements, ops_per_element=0.0, dtype=dtype,
+                family="tensor_copy", phase=phase, recipe="catalog_vision_attention_trim",
+                shape=Slot.of(output_shape),
+                ports=OpPortContract(vision_slice_shape=Slot.of(input_shape)),
+            )
+            ops.append(trim)
+            result = trim.op_id
+        results.append(result)
+        row_start += rows
+    return ops, tuple(results)
 
 
 def _lower_vision_layer_attention(
@@ -196,13 +337,11 @@ def _lower_vision_layer_attention(
     seq_lens: tuple[int, ...], head_dim: int, dtype: str, quant: QuantSpec,
     mode: str, requests: tuple[str, ...], stage: int, vision_tp: int,
 ) -> tuple[list[OpSpec], str]:
-    """Lower norm1 + QKV + per-group QK/softmax/PV + Wo (+ TP all-reduce) + residual1."""
+    """Lower norm1 + QKV + per-group FlashAttention + Wo (+ TP all-reduce) + residual1."""
     attn_tp = vision_tp if (vision_tp > 1 and vision.num_heads % vision_tp == 0) else 1
     local_heads = vision.num_heads // attn_tp
     local_query_width = local_heads * head_dim
     local_qkv_width = VISION_QKV_PROJECTIONS * local_query_width
-    score_pairs = sum(length * length for length in seq_lens)
-    attn_k_len = max(seq_lens) if seq_lens else max(1, patch_tokens)
 
     norm1 = vector_op(
         op_id=f"{prefix}.norm1", deps=(last,), stage=stage, layer=layer,
@@ -210,85 +349,47 @@ def _lower_vision_layer_attention(
         ops_per_element=VISION_NORM_OPS_PER_ELEMENT, dtype=dtype,
         family="layernorm" if vision.norm_type == "layernorm" else "rmsnorm",
         phase=mode, recipe="catalog_vision_norm",
-        shape=(patch_tokens, vision.hidden_size),
-        metadata=(("tokens", patch_tokens),
-                  ("reduction_width", vision.hidden_size),
-                  ("norm_type", vision.norm_type),
-                  ("norm_eps", vision.norm_eps)),
+        shape=Slot.of((patch_tokens, vision.hidden_size)),
+        execution=OpExecutionContract(token_work=OpTokenWorkContract(tokens=Slot.of(patch_tokens)), pointwise=OpPointwiseContract(reduction_width=Slot.of(vision.hidden_size), norm_type=Slot.of(op_enums.parse_norm_kind(vision.norm_type)), norm_eps=Slot.of(vision.norm_eps))),
     )
     qkv = gemm_op(
         op_id=f"{prefix}.qkv", deps=(norm1.op_id,), stage=stage, layer=layer,
         requests=requests, m=patch_tokens, n=local_qkv_width,
         k=vision.hidden_size, quant=quant, category="vision", phase=mode,
         family="qkv_projection", semantic_family="vision_qkv_projection",
-        semantic_shape=(patch_tokens, vision.qkv_width, vision.hidden_size),
+        semantic_shape=Slot.of((patch_tokens, vision.qkv_width, vision.hidden_size)),
     )
     ordered: list[OpSpec] = [norm1, qkv]
     qkv_ready = qkv.op_id
     qkv_out_dtype = _op_output_dtype(qkv, dtype)
     if vision.bias:
-        qkv_bias = vector_op(
+        qkv_bias = _vision_add(
             op_id=f"{prefix}.qkv_bias", deps=(qkv.op_id,), stage=stage,
             layer=layer, requests=requests,
-            elements=max(1, patch_tokens * local_qkv_width),
-            ops_per_element=1.0, dtype=qkv_out_dtype, family="elementwise",
-            phase=mode, recipe="catalog_vision_bias",
+            shape=(patch_tokens, local_qkv_width),
+            dtype=qkv_out_dtype,
+            phase=mode, recipe="catalog_vision_bias", bias=True,
             semantic_family="vision_qkv_bias",
         )
         ordered.append(qkv_bias)
         qkv_ready = qkv_bias.op_id
-    q_bytes = float(patch_tokens * local_query_width) * dtype_bytes(dtype)
-    attn_meta = (
-        ("attention_group_count", len(seq_lens)),
-        ("attention_max_seq_len", attn_k_len),
-        ("attention_score_pairs", score_pairs),
-        ("attention_seq_lens", seq_lens),
-        ("attention_score_boundary", "fused_on_chip"),
+    attention, attention_results = _vision_flash_attention(
+        prefix=prefix, qkv=qkv_ready, layer=layer, stage=stage, requests=requests,
+        phase=mode, dtype=qkv_out_dtype, seq_lens=seq_lens, heads=local_heads, head_dim=head_dim,
     )
-    qk = OpSpec(
-        op_id=f"{prefix}.qk", family="attention_qk", phase=mode,
-        stage=stage, layer=layer, requests=requests,
-        semantic_shape=(patch_tokens, attn_k_len, vision.num_heads, head_dim),
-        local_shape=(patch_tokens, attn_k_len, local_heads, head_dim),
-        padded_shape=(patch_tokens, attn_k_len, local_heads, head_dim),
-        launch_shape=(patch_tokens, attn_k_len, local_heads, head_dim),
-        flops=2.0 * float(local_heads * score_pairs * head_dim),
-        hbm_bytes=2.0 * q_bytes,
-        mte2_bytes=2.0 * q_bytes,
-        mte3_bytes=0.0,
-        deps=(qkv_ready,), recipe="catalog_vision_qk", dtype=dtype,
-        metadata=attn_meta,
-    )
-    soft = vector_op(
-        op_id=f"{prefix}.softmax", deps=(qk.op_id,), stage=stage, layer=layer,
-        requests=requests, elements=max(1, score_pairs * local_heads),
-        ops_per_element=VISION_SOFTMAX_OPS_PER_ELEMENT, dtype="fp32",
-        family="attention_softmax", phase=mode, recipe="catalog_vision_softmax",
-        read_bytes_override=0.0, write_bytes_override=0.0, hbm_bytes_override=0.0,
-        metadata=attn_meta,
-    )
-    pv = OpSpec(
-        op_id=f"{prefix}.pv", family="attention_pv", phase=mode,
-        stage=stage, layer=layer, requests=requests,
-        semantic_shape=(patch_tokens, attn_k_len, vision.num_heads, head_dim),
-        local_shape=(patch_tokens, attn_k_len, local_heads, head_dim),
-        padded_shape=(patch_tokens, attn_k_len, local_heads, head_dim),
-        launch_shape=(patch_tokens, attn_k_len, local_heads, head_dim),
-        flops=2.0 * float(local_heads * score_pairs * head_dim),
-        hbm_bytes=2.0 * q_bytes,
-        mte2_bytes=q_bytes,
-        mte3_bytes=q_bytes,
-        deps=(soft.op_id,), recipe="catalog_vision_pv", dtype=dtype,
-        metadata=attn_meta,
-    )
+    ordered.extend(attention)
+    concat = OpPortContract(native_tensor_view=Slot.of(TensorGeometry(
+        PortName("input"), shape=Slot.of((patch_tokens, local_heads, head_dim)),
+    ))) if len(attention_results) > 1 else EMPTY_OP_PORT_CONTRACT
     wo = gemm_op(
-        op_id=f"{prefix}.wo", deps=(pv.op_id,), stage=stage, layer=layer,
+        op_id=f"{prefix}.wo", deps=attention_results, stage=stage, layer=layer,
         requests=requests, m=patch_tokens, n=vision.hidden_size,
         k=local_query_width, quant=quant, category="vision", phase=mode,
         family="o_projection", semantic_family="vision_output_projection",
-        semantic_shape=(patch_tokens, vision.hidden_size, vision.query_width),
+        semantic_shape=Slot.of((patch_tokens, vision.hidden_size, vision.query_width)),
+        ports=concat,
     )
-    ordered.extend([qk, soft, pv, wo])
+    ordered.append(wo)
     wo_ready = wo.op_id
     wo_out_dtype = _op_output_dtype(wo, dtype)
     if attn_tp > 1:
@@ -301,21 +402,21 @@ def _lower_vision_layer_attention(
         ordered.append(wo_ar)
         wo_ready = wo_ar.op_id
     if vision.bias:
-        wo_bias = vector_op(
+        wo_bias = _vision_add(
             op_id=f"{prefix}.wo_bias", deps=(wo_ready,), stage=stage,
             layer=layer, requests=requests,
-            elements=max(1, patch_tokens * vision.hidden_size),
-            ops_per_element=1.0, dtype=wo_out_dtype, family="elementwise",
-            phase=mode, recipe="catalog_vision_bias",
+            shape=(patch_tokens, vision.hidden_size),
+            dtype=wo_out_dtype,
+            phase=mode, recipe="catalog_vision_bias", bias=True,
             semantic_family="vision_wo_bias",
         )
         ordered.append(wo_bias)
         wo_ready = wo_bias.op_id
-    add1 = vector_op(
+    add1 = _vision_add(
         op_id=f"{prefix}.residual1", deps=(wo_ready, last), stage=stage,
         layer=layer, requests=requests,
-        elements=max(1, patch_tokens * vision.hidden_size),
-        ops_per_element=2.0, dtype=dtype, family="elementwise", phase=mode,
+        shape=(patch_tokens, vision.hidden_size),
+        dtype=dtype, phase=mode,
         recipe="catalog_vision_residual",
     )
     ordered.append(add1)
@@ -335,19 +436,16 @@ def _lower_vision_layer(
         dtype=dtype, quant=quant, mode=mode, requests=requests, stage=stage,
         vision_tp=vision_tp,
     )
-    mlp_tp = vision_tp if (vision_tp > 1 and vision.intermediate_size % vision_tp == 0) else 1
-    local_inter = vision.intermediate_size // mlp_tp
+    vision_ffn_width = vision_tp if (vision_tp > 1 and vision.intermediate_size % vision_tp == 0) else 1
+    local_inter = vision.intermediate_size // vision_ffn_width
     norm2 = vector_op(
         op_id=f"{prefix}.norm2", deps=(add1_id,), stage=stage, layer=layer,
         requests=requests, elements=max(1, patch_tokens * vision.hidden_size),
         ops_per_element=VISION_NORM_OPS_PER_ELEMENT, dtype=dtype,
         family="layernorm" if vision.norm_type == "layernorm" else "rmsnorm",
         phase=mode, recipe="catalog_vision_norm",
-        shape=(patch_tokens, vision.hidden_size),
-        metadata=(("tokens", patch_tokens),
-                  ("reduction_width", vision.hidden_size),
-                  ("norm_type", vision.norm_type),
-                  ("norm_eps", vision.norm_eps)),
+        shape=Slot.of((patch_tokens, vision.hidden_size)),
+        execution=OpExecutionContract(token_work=OpTokenWorkContract(tokens=Slot.of(patch_tokens)), pointwise=OpPointwiseContract(reduction_width=Slot.of(vision.hidden_size), norm_type=Slot.of(op_enums.parse_norm_kind(vision.norm_type)), norm_eps=Slot.of(vision.norm_eps))),
     )
     fc0_factor = 2 if vision.gated_mlp else 1
     fc0_width = fc0_factor * vision.intermediate_size
@@ -357,19 +455,19 @@ def _lower_vision_layer(
         requests=requests, m=patch_tokens, n=local_fc0_width,
         k=vision.hidden_size, quant=quant, category="vision", phase=mode,
         family="gate_up_projection", semantic_family="vision_mlp_fc0",
-        semantic_shape=(patch_tokens, fc0_width, vision.hidden_size),
-        metadata=(("gated_mlp", vision.gated_mlp),),
+        semantic_shape=Slot.of((patch_tokens, fc0_width, vision.hidden_size)),
+        provenance=OpaqueProvenance.from_pairs((("gated_mlp", str(vision.gated_mlp)),)),
     )
     ordered.extend([norm2, fc0])
     fc0_ready = fc0.op_id
     fc0_out_dtype = _op_output_dtype(fc0, dtype)
     if vision.bias:
-        fc0_bias = vector_op(
+        fc0_bias = _vision_add(
             op_id=f"{prefix}.fc0_bias", deps=(fc0.op_id,), stage=stage,
             layer=layer, requests=requests,
-            elements=max(1, patch_tokens * local_fc0_width),
-            ops_per_element=1.0, dtype=fc0_out_dtype, family="elementwise",
-            phase=mode, recipe="catalog_vision_bias",
+            shape=(patch_tokens, local_fc0_width),
+            dtype=fc0_out_dtype,
+            phase=mode, recipe="catalog_vision_bias", bias=True,
             semantic_family="vision_fc0_bias",
         )
         ordered.append(fc0_bias)
@@ -382,49 +480,46 @@ def _lower_vision_layer(
         ops_per_element=VISION_ACT_OPS_PER_ELEMENT, dtype=dtype,
         family="swiglu" if vision.gated_mlp else "gelu", phase=mode,
         recipe="catalog_vision_activation",
-        shape=(patch_tokens, local_inter),
-        read_bytes_override=2.0 * act_elements * act_bytes if vision.gated_mlp else None,
-        write_bytes_override=1.0 * act_elements * act_bytes if vision.gated_mlp else None,
-        metadata=(("activation", vision.activation),
-                  ("read_halves", 2 if vision.gated_mlp else 1),
-                  ("write_outputs", 1),
-                  ("packed_gate_input", bool(vision.gated_mlp))),
+        shape=Slot.of((patch_tokens, local_inter)),
+        read_bytes_override=Slot.of(2.0 * act_elements * act_bytes) if vision.gated_mlp else EMPTY_SLOT,
+        write_bytes_override=Slot.of(1.0 * act_elements * act_bytes) if vision.gated_mlp else EMPTY_SLOT,
+        execution=OpExecutionContract(pointwise=OpPointwiseContract(activation=Slot.of(op_enums.parse_activation_kind(vision.activation)))),
     )
     fc1 = gemm_op(
         op_id=f"{prefix}.fc1", deps=(act.op_id,), stage=stage, layer=layer,
         requests=requests, m=patch_tokens, n=vision.hidden_size,
         k=local_inter, quant=quant, category="vision",
         phase=mode, family="down_projection", semantic_family="vision_mlp_fc1",
-        semantic_shape=(patch_tokens, vision.hidden_size, vision.intermediate_size),
+        semantic_shape=Slot.of((patch_tokens, vision.hidden_size, vision.intermediate_size)),
     )
     ordered.extend([act, fc1])
     fc1_ready = fc1.op_id
     fc1_out_dtype = _op_output_dtype(fc1, dtype)
-    if mlp_tp > 1:
+    if vision_ffn_width > 1:
         fc1_ar = _vision_allreduce(
             op_id=f"{prefix}.fc1_allreduce", deps=(fc1_ready,), stage=stage,
             layer=layer, requests=requests, rows=patch_tokens,
-            cols=vision.hidden_size, dtype=fc1_out_dtype, tp=mlp_tp, mode=mode,
+            cols=vision.hidden_size, dtype=fc1_out_dtype, tp=vision_ffn_width, mode=mode,
             semantic_family="vision_mlp_allreduce",
         )
         ordered.append(fc1_ar)
         fc1_ready = fc1_ar.op_id
     if vision.bias:
-        fc1_bias = vector_op(
+        fc1_bias = _vision_add(
             op_id=f"{prefix}.fc1_bias", deps=(fc1_ready,), stage=stage,
             layer=layer, requests=requests,
-            elements=max(1, patch_tokens * vision.hidden_size),
-            ops_per_element=1.0, dtype=fc1_out_dtype, family="elementwise",
-            phase=mode, recipe="catalog_vision_bias",
+            shape=(patch_tokens, vision.hidden_size),
+            dtype=fc1_out_dtype,
+            phase=mode, recipe="catalog_vision_bias", bias=True,
             semantic_family="vision_fc1_bias",
         )
         ordered.append(fc1_bias)
         fc1_ready = fc1_bias.op_id
-    add2 = vector_op(
+    add2 = _vision_add(
         op_id=f"{prefix}.out", deps=(fc1_ready, add1_id), stage=stage,
         layer=layer, requests=requests,
-        elements=max(1, patch_tokens * vision.hidden_size),
-        ops_per_element=2.0, dtype=dtype, family="elementwise", phase=mode,
+        shape=(patch_tokens, vision.hidden_size),
+        dtype=dtype, phase=mode,
         recipe="catalog_vision_residual",
     )
     ordered.append(add2)
@@ -450,11 +545,8 @@ def _lower_biased_aligner_projector(
             ops_per_element=VISION_NORM_OPS_PER_ELEMENT, dtype=dtype,
             family="layernorm" if vision.norm_type == "layernorm" else "rmsnorm",
             phase=mode, recipe="catalog_aligner_norm",
-            shape=(text_positions, vision.aligner_input_width),
-            metadata=(("tokens", text_positions),
-                      ("reduction_width", vision.aligner_input_width),
-                      ("norm_type", vision.norm_type),
-                      ("norm_eps", vision.norm_eps)),
+            shape=Slot.of((text_positions, vision.aligner_input_width)),
+            execution=OpExecutionContract(token_work=OpTokenWorkContract(tokens=Slot.of(text_positions)), pointwise=OpPointwiseContract(reduction_width=Slot.of(vision.aligner_input_width), norm_type=Slot.of(op_enums.parse_norm_kind(vision.norm_type)), norm_eps=Slot.of(vision.norm_eps))),
         )
         proj_ops.append(aligner_norm)
         proj1_dep = aligner_norm.op_id
@@ -464,18 +556,18 @@ def _lower_biased_aligner_projector(
         n=local_mid, k=vision.aligner_input_width,
         quant=quant, category="projector", phase=mode,
         family="vision_projector", semantic_family="aligner_w1",
-        semantic_shape=(text_positions, vision.out_hidden_size, vision.aligner_input_width),
+        semantic_shape=Slot.of((text_positions, vision.out_hidden_size, vision.aligner_input_width)),
     )
     proj_ops.append(proj1)
     proj1_ready = proj1.op_id
     proj1_out_dtype = _op_output_dtype(proj1, dtype)
     if vision.bias:
-        proj1_bias = vector_op(
+        proj1_bias = _vision_add(
             op_id=f"{prefix}projector1_bias", deps=(proj1.op_id,), stage=stage,
             layer=op_layer, requests=requests,
-            elements=max(1, text_positions * local_mid),
-            ops_per_element=1.0, dtype=proj1_out_dtype, family="elementwise",
-            phase=mode, recipe="catalog_aligner_bias",
+            shape=(text_positions, local_mid),
+            dtype=proj1_out_dtype,
+            phase=mode, recipe="catalog_aligner_bias", bias=True,
             semantic_family="aligner_w1_bias",
         )
         proj_ops.append(proj1_bias)
@@ -485,6 +577,7 @@ def _lower_biased_aligner_projector(
         layer=op_layer, requests=requests,
         elements=max(1, text_positions * local_mid),
         ops_per_element=VISION_ACT_OPS_PER_ELEMENT, dtype=dtype,
+        shape=Slot.of((text_positions, local_mid)),
         family="gelu", phase=mode, recipe="catalog_aligner_gelu",
     )
     proj2 = gemm_op(
@@ -493,7 +586,7 @@ def _lower_biased_aligner_projector(
         n=vision.out_hidden_size, k=local_mid,
         quant=quant, category="projector", phase=mode,
         family="vision_projector", semantic_family="aligner_w2",
-        semantic_shape=(text_positions, vision.out_hidden_size, vision.out_hidden_size),
+        semantic_shape=Slot.of((text_positions, vision.out_hidden_size, vision.out_hidden_size)),
     )
     proj_ops.extend([proj1_gelu, proj2])
     proj2_ready = proj2.op_id
@@ -508,12 +601,12 @@ def _lower_biased_aligner_projector(
         )
         proj_ops.append(proj2_ar)
         proj2_ready = proj2_ar.op_id
-    aligner_bias = vector_op(
+    aligner_bias = _vision_add(
         op_id=f"{prefix}projector2_bias", deps=(proj2_ready,), stage=stage,
         layer=op_layer, requests=requests,
-        elements=max(1, text_positions * vision.out_hidden_size),
-        ops_per_element=1.0, dtype=proj2_out_dtype, family="elementwise",
-        phase=mode, recipe="catalog_aligner_bias",
+        shape=(text_positions, vision.out_hidden_size),
+        dtype=proj2_out_dtype,
+        phase=mode, recipe="catalog_aligner_bias", bias=True,
         semantic_family="aligner_w2_bias",
     )
     proj_ops.append(aligner_bias)
@@ -538,6 +631,7 @@ def _lower_unbiased_patch_merger_projector(
         layer=op_layer, requests=requests,
         elements=max(1, text_positions * vision.aligner_hidden_size),
         ops_per_element=VISION_ACT_OPS_PER_ELEMENT, dtype=dtype,
+        shape=Slot.of((text_positions, vision.aligner_hidden_size)),
         family="gelu", phase=mode, recipe="catalog_kimi_projector_gelu",
     )
     proj2 = gemm_op(
@@ -554,11 +648,8 @@ def _lower_unbiased_patch_merger_projector(
         ops_per_element=VISION_NORM_OPS_PER_ELEMENT, dtype=dtype,
         family="rmsnorm", phase=mode,
         recipe="catalog_kimi_projector_post_norm",
-        shape=(text_positions, vision.out_hidden_size),
-        metadata=(("tokens", text_positions),
-                  ("reduction_width", vision.out_hidden_size),
-                  ("norm_type", "rmsnorm"),
-                  ("norm_eps", vision.norm_eps)),
+        shape=Slot.of((text_positions, vision.out_hidden_size)),
+        execution=OpExecutionContract(token_work=OpTokenWorkContract(tokens=Slot.of(text_positions)), pointwise=OpPointwiseContract(reduction_width=Slot.of(vision.out_hidden_size), norm_type=Slot.of('rmsnorm'), norm_eps=Slot.of(vision.norm_eps))),
     )
     return [proj0, proj0_gelu, proj2, post_norm], post_norm.op_id
 
@@ -581,11 +672,8 @@ def _lower_spatial_merger_projector(
             elements=max(1, text_positions * vision.aligner_input_width),
             ops_per_element=VISION_NORM_OPS_PER_ELEMENT, dtype=dtype,
             family="layernorm", phase=mode, recipe="catalog_qwen_merger_norm",
-            shape=(text_positions, vision.aligner_input_width),
-            metadata=(("tokens", text_positions),
-                      ("reduction_width", vision.aligner_input_width),
-                      ("norm_type", "layernorm"),
-                      ("norm_eps", vision.norm_eps)),
+            shape=Slot.of((text_positions, vision.aligner_input_width)),
+            execution=OpExecutionContract(token_work=OpTokenWorkContract(tokens=Slot.of(text_positions)), pointwise=OpPointwiseContract(reduction_width=Slot.of(vision.aligner_input_width), norm_type=Slot.of('layernorm'), norm_eps=Slot.of(vision.norm_eps))),
         )
         proj_ops.append(merger_norm)
         w1_dep = merger_norm.op_id
@@ -595,14 +683,14 @@ def _lower_spatial_merger_projector(
         n=local_mid, k=vision.aligner_input_width,
         quant=quant, category="projector", phase=mode,
         family="vision_projector", semantic_family="qwen_merger_w1",
-        semantic_shape=(text_positions, vision.aligner_input_width, vision.aligner_input_width),
+        semantic_shape=Slot.of((text_positions, vision.aligner_input_width, vision.aligner_input_width)),
     )
-    merger_w1_bias = vector_op(
+    merger_w1_bias = _vision_add(
         op_id=f"{prefix}merger_w1_bias", deps=(merger_w1.op_id,), stage=stage,
         layer=op_layer, requests=requests,
-        elements=max(1, text_positions * local_mid),
-        ops_per_element=1.0, dtype=_op_output_dtype(merger_w1, dtype),
-        family="elementwise", phase=mode, recipe="catalog_qwen_merger_bias",
+        shape=(text_positions, local_mid),
+        dtype=_op_output_dtype(merger_w1, dtype),
+        phase=mode, recipe="catalog_qwen_merger_bias", bias=True,
         semantic_family="qwen_merger_w1_bias",
     )
     merger_gelu = vector_op(
@@ -610,6 +698,7 @@ def _lower_spatial_merger_projector(
         layer=op_layer, requests=requests,
         elements=max(1, text_positions * local_mid),
         ops_per_element=VISION_ACT_OPS_PER_ELEMENT, dtype=dtype,
+        shape=Slot.of((text_positions, local_mid)),
         family="gelu", phase=mode, recipe="catalog_qwen_merger_gelu",
     )
     merger = gemm_op(
@@ -618,7 +707,7 @@ def _lower_spatial_merger_projector(
         n=vision.out_hidden_size, k=local_mid,
         quant=quant, category="projector", phase=mode,
         family="vision_projector", semantic_family="qwen_merger_w2",
-        semantic_shape=(text_positions, vision.out_hidden_size, vision.aligner_input_width),
+        semantic_shape=Slot.of((text_positions, vision.out_hidden_size, vision.aligner_input_width)),
     )
     proj_ops.extend([merger_w1, merger_w1_bias, merger_gelu, merger])
     merger_ready = merger.op_id
@@ -633,12 +722,12 @@ def _lower_spatial_merger_projector(
         )
         proj_ops.append(merger_ar)
         merger_ready = merger_ar.op_id
-    merger_bias = vector_op(
+    merger_bias = _vision_add(
         op_id=f"{prefix}merger_bias", deps=(merger_ready,), stage=stage,
         layer=op_layer, requests=requests,
-        elements=max(1, text_positions * vision.out_hidden_size),
-        ops_per_element=1.0, dtype=merger_out_dtype, family="elementwise",
-        phase=mode, recipe="catalog_qwen_merger_bias",
+        shape=(text_positions, vision.out_hidden_size),
+        dtype=merger_out_dtype,
+        phase=mode, recipe="catalog_qwen_merger_bias", bias=True,
     )
     proj_ops.append(merger_bias)
     return proj_ops, merger_bias.op_id
@@ -648,10 +737,10 @@ def _lower_vision_projector(
     *, merge_id: str, vision: VisionSpec, text_positions: int,
     dtype: str, quant: QuantSpec, mode: str, requests: tuple[str, ...],
     stage: int, vision_tp: int = 1, prefix: str = "vision.",
-    layer: int | None = None, use_postshuffle_norm: bool = False,
+    layer: Slot[int] = EMPTY_SLOT, use_postshuffle_norm: bool = False,
 ) -> tuple[list[OpSpec], str]:
     """Lower the multimodal spatial-merge projector into the language width."""
-    op_layer = vision.layers if layer is None else int(layer)
+    op_layer = layer.value_or(vision.layers)
     if int(vision.aligner_hidden_size) > 0 and bool(vision.bias):
         return _lower_biased_aligner_projector(
             merge_id=merge_id, vision=vision, text_positions=text_positions,
@@ -674,49 +763,61 @@ def _lower_vision_projector(
 
 
 def lower_media(
-    *, model: ModelSpec, runtime: Any, parallel: ParallelSpec,
-    quant: QuantSpec, mode: str, views: Sequence[Any], stage: int = 0,
-    media_tokens_override: int | None = None,
+    *, model: ModelSpec, runtime: Software, parallel: ParallelSpec,
+    quant: QuantSpec, mode: str, views: Sequence[RequestView], stage: int = 0,
+    media_tokens_override: Slot[int] = EMPTY_SLOT,
+    image_grid_thw: Slot[Sequence[Sequence[int]]] = EMPTY_SLOT,
 ) -> MediaExpansion:
-    vision = model.vision
-    media_tokens = int(
-        getattr(runtime, "media_tokens", 0) if media_tokens_override is None
-        else media_tokens_override
-    )
-    if media_tokens <= 0:
+    media_tokens = media_tokens_override.value_or(0)
+    grids = (_media_patch_grids(runtime, views) if not image_grid_thw.present
+             else image_patch_grids([list(grid) for grid in image_grid_thw.value]))
+    if media_tokens <= 0 and not grids:
         return MediaExpansion()
-    view_phases = {str(getattr(view, "semantic_phase", getattr(view, "phase", ""))) for view in views}
+    view_phases = {view.semantic_phase for view in views}
     if view_phases and view_phases <= {"decode"}:
         # Vision work happens when media is ingested (prefill).  Decode reuses
         # already merged embeddings/positions and must not re-run the tower.
         return MediaExpansion(text_positions=0, patch_tokens=0, ops=[], last="")
-    if vision is None:
+    if not model.vision.present:
         raise ModelingError("multimodal_request_without_vision_config")
+    vision = model.vision.value
     vision.validate()
-    patch_tokens, grid_h, grid_w, frames = media_geometry(
-        runtime, vision, media_tokens=media_tokens,
-    )
+    if grids:
+        temporal_patch = vision.temporal_patch
+        patch_tokens = sum(temporal * height * width for temporal, height, width in grids)
+        seq_lens = tuple(
+            length for temporal, height, width in grids
+            for length in _attention_seq_lens(
+                temporal * height * width, height, width, temporal * temporal_patch, vision,
+            )
+        )
+        text_positions = sum(
+            _post_merge_positions(temporal * height * width, height, width, temporal * temporal_patch, vision)
+            for temporal, height, width in grids
+        )
+        _, grid_h, grid_w = grids[0] if len(grids) == 1 else (0, 0, 0)
+        frames = sum(temporal * temporal_patch for temporal, _, _ in grids)
+    else:
+        patch_tokens, grid_h, grid_w, frames = media_geometry(runtime, vision, media_tokens=media_tokens)
+        post_merge = _post_merge_positions(patch_tokens, grid_h, grid_w, frames, vision)
+        text_positions = int(media_tokens) if grid_h == 0 else post_merge
+        seq_lens = _attention_seq_lens(patch_tokens, grid_h, grid_w, frames, vision)
     if patch_tokens <= 0:
         raise ModelingError("media_geometry_empty")
-    post_merge = _post_merge_positions(patch_tokens, grid_h, grid_w, frames, vision)
-    text_positions = int(media_tokens) if grid_h == 0 else post_merge
-    seq_lens = _attention_seq_lens(patch_tokens, grid_h, grid_w, frames, vision)
     vision_tp = _vision_tp(runtime, parallel, vision)
     requests = _requests(views)
     dtype = model.activation_dtype
     ops: list[OpSpec] = []
     patch_deps: tuple[str, ...] = ()
-    if (vision.supports_pixel_normalization_lut and runtime is not None
-            and dict(runtime.metadata).get("mm_device_do_normalize") is True):
+    if (vision.supports_pixel_normalization_lut and entry_value(runtime.metadata, "mm_device_do_normalize").value_or(False) is True):
         pixels = patch_tokens * vision.patch_input_width
         lut = vector_op(
             op_id="vision.pixel_norm_lut", deps=(), stage=stage, layer=0,
             requests=requests, elements=pixels, ops_per_element=1.0,
             dtype="bf16", family="elementwise", phase=mode, recipe="kimi_pixel_norm_lut",
             semantic_family="pixel_normalization_lut",
-            read_bytes_override=pixels + 256 * dtype_bytes("bf16"),
-            write_bytes_override=pixels * dtype_bytes("bf16"),
-            metadata=(("pixel_input_dtype", "uint8"),),
+            read_bytes_override=Slot.of(pixels + _PIXEL_NORMALIZATION_LUT_ENTRIES * dtype_bytes("bf16")),
+            write_bytes_override=Slot.of(pixels * dtype_bytes("bf16")),
         )
         ops.append(lut)
         patch_deps = (lut.op_id,)
@@ -726,23 +827,29 @@ def lower_media(
         k=vision.patch_input_width, quant=quant, category="vision",
         phase=mode, family="vision_patch_embed",
         semantic_family="vision_patch_embedding",
-        metadata=(("patch_tokens", patch_tokens), ("merge_area", vision.merge_area),
-                  ("grid_h", grid_h), ("grid_w", grid_w), ("frames", frames),
-                  ("media_text_positions", text_positions)),
+        provenance=OpaqueProvenance.from_pairs((("merge_area", str(vision.merge_area)),)),
+        execution=OpExecutionContract(token_work=OpTokenWorkContract(frames=Slot.of(frames), patch_embed_kind=Slot.of('conv3d' if vision.temporal_patch > 1 else 'conv2d'))),
     )
     ops.append(patch)
     last = patch.op_id
     if vision.pos_embed_tokens:
+        pos_shape = (patch_tokens, vision.hidden_size)
+        pos_elements = math.prod(pos_shape)
         pos = vector_op(
-            op_id="vision.pos_embed", deps=(last,), stage=stage, layer=0,
-            requests=requests, elements=max(1, patch_tokens * vision.hidden_size),
-            ops_per_element=1.0, dtype=dtype, family="embedding", phase=mode,
-            recipe="catalog_vision_pos_embed",
-            semantic_family="vision_position_embedding",
-            metadata=(("pos_embed_tokens", vision.pos_embed_tokens),),
+            op_id="vision.pos_embed", deps=(), stage=stage, layer=0,
+            requests=requests, elements=pos_elements, ops_per_element=0.0,
+            dtype=dtype, family="embedding", phase=mode, recipe="catalog_vision_pos_embed",
+            semantic_family="vision_position_embedding", shape=Slot.of(pos_shape),
+            read_bytes_override=Slot.of(pos_elements * dtype_bytes(dtype) + patch_tokens * dtype_bytes("int32")),
+            execution=OpExecutionContract(token_work=OpTokenWorkContract(pos_embed_tokens=Slot.of(vision.pos_embed_tokens))),
         )
-        ops.append(pos)
-        last = pos.op_id
+        pos_add = _vision_add(
+            op_id="vision.pos_add", deps=(last, pos.op_id), stage=stage, layer=0,
+            requests=requests, shape=pos_shape, dtype=dtype, phase=mode,
+            recipe="catalog_vision_residual",
+        )
+        ops.extend((tag_parameter_op(pos, scope="vision"), pos_add))
+        last = pos_add.op_id
     head_dim = vision.head_dim
     deepstack_outs: list[str] = []
     for layer in range(vision.layers):
@@ -760,22 +867,18 @@ def lower_media(
                 op_id=f"{tap_prefix}merge", deps=(last,), stage=stage,
                 layer=layer, requests=requests,
                 elements=max(1, text_positions * vision.aligner_input_width),
-                ops_per_element=1.0, dtype=dtype, family="vision_merge",
+                ops_per_element=0.0, dtype=dtype, family="vision_merge",
                 phase=mode, recipe="catalog_vision_merge",
                 semantic_family="spatial_merge_concat",
-                shape=(text_positions, vision.aligner_input_width),
-                metadata=(("merge_area", vision.merge_area),
-                          ("patch_tokens", patch_tokens),
-                          ("post_merge_tokens", text_positions),
-                          ("deepstack_layer", layer),
-                          ("deepstack_index", tap_pos)),
+                shape=Slot.of((text_positions, vision.aligner_input_width)),
+                provenance=OpaqueProvenance.from_pairs((("merge_area", str(vision.merge_area)),)),
             )
             ops.append(tap_merge)
             tap_ops, tap_last = _lower_vision_projector(
                 merge_id=tap_merge.op_id, vision=vision,
                 text_positions=text_positions, dtype=dtype, quant=quant,
                 mode=mode, requests=requests, stage=stage,
-                vision_tp=vision_tp, prefix=tap_prefix, layer=layer,
+                vision_tp=vision_tp, prefix=tap_prefix, layer=Slot.of(layer),
                 use_postshuffle_norm=True,
             )
             ops.extend(tap_ops)
@@ -786,11 +889,8 @@ def lower_media(
         ops_per_element=VISION_NORM_OPS_PER_ELEMENT, dtype=dtype,
         family="layernorm" if vision.norm_type == "layernorm" else "rmsnorm",
         phase=mode, recipe="catalog_vision_final_norm",
-        shape=(patch_tokens, vision.hidden_size),
-        metadata=(("tokens", patch_tokens),
-                  ("reduction_width", vision.hidden_size),
-                  ("norm_type", vision.norm_type),
-                  ("norm_eps", vision.norm_eps)),
+        shape=Slot.of((patch_tokens, vision.hidden_size)),
+        execution=OpExecutionContract(token_work=OpTokenWorkContract(tokens=Slot.of(patch_tokens)), pointwise=OpPointwiseContract(reduction_width=Slot.of(vision.hidden_size), norm_type=Slot.of(op_enums.parse_norm_kind(vision.norm_type)), norm_eps=Slot.of(vision.norm_eps))),
     )
     ops.append(final_norm)
     merge_input = final_norm.op_id
@@ -800,9 +900,8 @@ def lower_media(
             requests=requests, elements=max(1, patch_tokens * vision.hidden_size),
             ops_per_element=VISION_NORM_OPS_PER_ELEMENT, dtype=dtype, family="layernorm",
             phase=mode, recipe="catalog_kimi_projector_pre_norm",
-            shape=(patch_tokens, vision.hidden_size),
-            metadata=(("tokens", patch_tokens), ("reduction_width", vision.hidden_size),
-                      ("norm_type", "layernorm"), ("norm_eps", vision.norm_eps)),
+            shape=Slot.of((patch_tokens, vision.hidden_size)),
+            execution=OpExecutionContract(token_work=OpTokenWorkContract(tokens=Slot.of(patch_tokens)), pointwise=OpPointwiseContract(reduction_width=Slot.of(vision.hidden_size), norm_type=Slot.of('layernorm'), norm_eps=Slot.of(vision.norm_eps))),
         )
         ops.append(pre_norm)
         merge_input = pre_norm.op_id
@@ -810,33 +909,24 @@ def lower_media(
     merge_out_elems = max(1, text_positions * vision.aligner_input_width)
     tpool_reduces = _uses_spatial_temporal_tpool(vision) and merge_in_elems > merge_out_elems
     merge_dtype_bytes = dtype_bytes(dtype)
-    merge_meta: tuple[tuple[str, Any], ...] = (
-        ("merge_area", vision.merge_area),
-        ("patch_tokens", patch_tokens),
-        ("post_merge_tokens", text_positions),
-    )
-    if tpool_reduces:
-        temporal = max(1, int(vision.temporal_patch))
-        tpool_groups = max(1, math.ceil(max(1, int(frames)) / temporal))
-        merge_meta += (("temporal_pool_groups", tpool_groups),)
     merge = vector_op(
         op_id="vision.merge", deps=(merge_input,), stage=stage,
         layer=vision.layers, requests=requests,
         elements=max(merge_in_elems, merge_out_elems) if tpool_reduces else merge_out_elems,
-        ops_per_element=1.0, dtype=dtype, family="vision_merge", phase=mode,
+        ops_per_element=1.0 if tpool_reduces else 0.0, dtype=dtype, family="vision_merge", phase=mode,
         recipe="catalog_vision_merge",
         semantic_family="temporal_pool_spatial_merge" if tpool_reduces else "spatial_merge_concat",
-        shape=(text_positions, vision.aligner_input_width),
-        read_bytes_override=float(merge_in_elems) * merge_dtype_bytes if tpool_reduces else None,
-        write_bytes_override=float(merge_out_elems) * merge_dtype_bytes if tpool_reduces else None,
-        metadata=merge_meta,
+        shape=Slot.of((text_positions, vision.aligner_input_width)),
+        read_bytes_override=Slot.of(float(merge_in_elems) * merge_dtype_bytes) if tpool_reduces else EMPTY_SLOT,
+        write_bytes_override=Slot.of(float(merge_out_elems) * merge_dtype_bytes) if tpool_reduces else EMPTY_SLOT,
+        provenance=OpaqueProvenance.from_diagnostic("merge_area", str(vision.merge_area)),
     )
     ops.append(merge)
     proj_ops, last = _lower_vision_projector(
         merge_id=merge.op_id, vision=vision, text_positions=text_positions,
         dtype=dtype, quant=quant, mode=mode, requests=requests, stage=stage,
         vision_tp=1 if vision.uses_replicated_patch_merger else vision_tp,
-        prefix="vision.", layer=vision.layers,
+        prefix="vision.", layer=Slot.of(vision.layers),
         use_postshuffle_norm=False,
     )
     ops.extend(proj_ops)
@@ -849,24 +939,25 @@ def lower_media(
             ops_per_element=1.0, dtype=dtype, family="vision_merge", phase=mode,
             recipe="catalog_vision_merge",
             semantic_family="deepstack_feature_concat",
-            shape=(text_positions, vision.out_hidden_size * total_streams),
-            metadata=(("deepstack_streams", total_streams),
-                      ("deepstack_visual_indexes", vision.deepstack_visual_indexes)),
+            shape=Slot.of((text_positions, vision.out_hidden_size * total_streams)),
+            provenance=OpaqueProvenance.from_pairs((("deepstack_visual_indexes", str(vision.deepstack_visual_indexes)),)),
+            ports=OpPortContract(materialization_reason=Slot.of('concatenate')),
         )
         ops.append(concat)
         last = concat.op_id
     return MediaExpansion(
         text_positions=text_positions, patch_tokens=patch_tokens,
         grid=(grid_h, grid_w, frames), ops=ops, last=last,
+        image_grid_thw=grids,
         notes=("media_text_positions_expand_text_sequence",
                "raw_pixel_processor_semantics_stay_explicit"),
     )
 
 
-__all__ = ["MediaExpansion", "lower_media", "media_geometry", "media_runtime_metadata"]
+__all__ = ("MediaExpansion", "lower_media", "media_geometry", "media_runtime_metadata")
 
 
-def media_runtime_metadata(workload: Any) -> dict[str, str]:
+def media_runtime_metadata(workload: WorkloadSpec) -> dict[str, str]:
     """Build the explicit runtime metadata core should merge for scheduler use.
 
     RequestSpec expands media positions at parse time; this helper tells graph
@@ -875,18 +966,19 @@ def media_runtime_metadata(workload: Any) -> dict[str, str]:
     """
     mapping: dict[str, int] = {}
     encoded: list[str] = []
-    for request in getattr(workload, "requests", ()):
-        tokens = int(getattr(request, "media_tokens", 0) or 0)
+    for request in workload.requests:
+        tokens = request.media_tokens
         if tokens <= 0:
             continue
-        if bool(getattr(request, "media_encoded", False)):
+        if request.media_encoded:
             encoded.append(request.request_id)
         else:
             mapping[request.request_id] = tokens
-    metadata = {
+    declarations = {
         "media_positions_pre_expanded": "true",
         "media_tokens_by_request": json.dumps(mapping, sort_keys=True),
     }
     if encoded:
-        metadata["media_encoded_requests"] = json.dumps(sorted(encoded))
-    return metadata
+        encoded.sort()
+        declarations["media_encoded_requests"] = json.dumps(encoded)
+    return declarations

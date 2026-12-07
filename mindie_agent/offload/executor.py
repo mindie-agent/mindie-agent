@@ -59,7 +59,6 @@ from mindie_agent.coord.api import (
     STOP_DRAIN_S,
     STOP_GRACE_S,
     LeaseReceipt,
-    LeaseRequest,
 )
 from mindie_agent.coord.fleet_probe import probe_hosts, recommend_capacity
 from mindie_agent.coord.host_queue_client import (
@@ -68,7 +67,6 @@ from mindie_agent.coord.host_queue_client import (
     remote_db_path,
     remote_script_path,
 )
-from mindie_agent.coord.identity import resolve_owner
 from mindie_agent.coord.lease_index import lookup_lease_entry
 from mindie_agent.coord.machines import MachinesRegistry, load_machines
 from mindie_agent.core.api import (
@@ -98,7 +96,9 @@ from mindie_agent.offload.api import (
     WheelSyncReceipt,
     WorkloadTier,
 )
-from mindie_agent.offload.router import require_remote_t3_target, route_workload
+from mindie_agent.offload.lease_execution import execute_with_auto_lease as execute_with_auto_lease
+from mindie_agent.offload.router import require_remote_t3_target
+from mindie_agent.offload.router import route_workload as route_workload
 from mindie_agent.remote.api import (
     JobAction,
     JobLifecycleState,
@@ -186,7 +186,6 @@ PROFILER_SMOKE_MODULES: tuple[str, ...] = (
     'mindie_agent.profiler.bench',
     'mindie_agent.profiler.bench.operators',
     'mindie_agent.profiler.bench.observations',
-    'mindie_agent.profiler.memory.memory_profile',
     'mindie_agent.profiler.abi.op_api_registry',
 )
 
@@ -653,11 +652,10 @@ def submit_t3_background_job(
                 lease_id=lease_id,
             )
 
-        if prepare_fn is not None and go_fn is not None:
-            prepared = prepare_fn(target, spec)
+        prepared = prepare_fn(target, spec) if prepare_fn is not None else prepare_gated_job(target, spec)
+        if go_fn is not None:
             running = go_fn(target, prepared.job_id, spec.extra_env, attachment, (exit_hook,))
         else:
-            prepared = prepare_gated_job(target, spec)
             running = go_gated_job(
                 target,
                 prepared.job_id,
@@ -2412,7 +2410,8 @@ def _read_stage_cache_receipt(
         return None
     try:
         Version(package_version)
-    except ValueError:
+    except ValueError as exc:
+        record_degraded("stage_receipt_invalid", type(exc).__name__)
         return None
     mode = doc.get("mode")
     interpreter = doc["remote_python_bin"]
@@ -2677,10 +2676,10 @@ def _detect_argv_external_module(command_argv: Sequence[str]) -> str | None:
 
 def is_local_external_module_installed(module_name: str) -> bool:
     """Return True if a bundled runtime module (`mindie_sim`/`mindie_profiler`) is findable locally."""
-    try:
-        return importlib.util.find_spec(module_name) is not None
-    except (ImportError, ValueError):
+    parts = module_name.split(".")
+    if not module_name or any(not p for p in parts):
         return False
+    return all(importlib.util.find_spec(".".join(parts[:i])) is not None for i in range(1, len(parts) + 1))
 
 
 def detect_missing_external_package(stderr_text: str) -> str | None:
@@ -3389,132 +3388,3 @@ def _assert_cpu_only_worker(policy: OffloadPolicy, argv: Sequence[str]) -> None:
         raise MindieCoreError(
             "Simulation requires CPU placement", error_code="SIM_NPU_LEASE_FORBIDDEN", exit_code=ExitCode.USAGE_ERROR,
         )
-
-
-def execute_with_auto_lease(
-    policy: OffloadPolicy,
-    command_argv: Sequence[str],
-    *,
-    machines: Any = None,
-    lease_receipt: LeaseReceipt | Mapping[str, Any] | Path | str | None = None,
-    count: int = 1,
-    devices: Sequence[int] = (),
-    per_die_hbm_mb: int = 0,
-    shared: bool = False,
-    cwd: Path | str | None = None,
-    env_overrides: Sequence[tuple[str, str]] = (),
-    stdout_json_path: Path | None = None,
-    require_json_summary: bool = False,
-    wheel_sync: WheelSyncReceipt | None = None,
-    remote_runner: RemoteRunnerFn | None = None,
-    prepare_fn: PrepareGatedFn | None = None,
-    go_fn: GoGatedFn | None = None,
-    acquire_lease_fn: Callable[..., LeaseReceipt] | None = None,
-    release_lease_fn: Callable[[LeaseReceipt], Any] | None = None,
-    host_state_dir: str | None = None,
-    host_queue_client: HostQueueClient | None = None,
-    data_home: Path | None = None,
-) -> OffloadReceipt:
-    """Acquire a T3 NPU lease BEFORE calling pure `route_workload()` (RT-07), then execute."""
-    _assert_cpu_only_worker(policy, command_argv)
-    if policy.tier is WorkloadTier.T3:
-        require_remote_t3_target(policy)
-    acquired: LeaseReceipt | None = lease_receipt if isinstance(lease_receipt, LeaseReceipt) else None
-    auto_acquired = policy.tier is WorkloadTier.T3 and lease_receipt is None
-    hq_client: HostQueueClient | None = host_queue_client
-    eff_host_state_dir = _resolve_effective_host_state_dir(
-        host_state_dir,
-        host_queue_client=host_queue_client,
-        lease_id=acquired.lease_id if acquired is not None else None,
-        data_home=data_home,
-    )
-
-    if auto_acquired:
-        host_alias = _resolve_t3_host_alias(
-            policy, machines, count=count, devices=devices, per_die_hbm_mb=per_die_hbm_mb, shared=shared,
-        )
-        if acquire_lease_fn is not None:
-            acquired = acquire_lease_fn(
-                host_alias=host_alias,
-                count=count,
-                devices=tuple(devices),
-                per_die_hbm_mb=per_die_hbm_mb,
-                shared=shared,
-                host_state_dir=eff_host_state_dir,
-            )
-        else:
-            if hq_client is None:
-                hq_client = HostQueueClient(
-                    registry=machines if isinstance(machines, MachinesRegistry) else None,
-                    host_state_dir=eff_host_state_dir,
-                    data_home=data_home,
-                )
-            req = LeaseRequest(
-                host_alias=host_alias,
-                owner=resolve_owner(None),
-                mode="shared" if shared else "exclusive",
-                requested_count=0 if devices else max(1, int(count)),
-                requested_devices=tuple(int(d) for d in devices),
-                per_die_hbm_mb=max(0, int(per_die_hbm_mb)),
-            )
-            acquired = hq_client.submit_acquire(req)
-    effective_lease = acquired if auto_acquired else lease_receipt
-
-    def _rollback_auto_lease() -> None:
-        if not auto_acquired or acquired is None or not acquired.lease_id:
-            return
-        try:
-            if release_lease_fn is not None:
-                release_lease_fn(acquired)
-            elif hq_client is not None:
-                hq_client.release(
-                    acquired.host_alias,
-                    lease_id=acquired.lease_id,
-                    coordination_epoch=acquired.coordination_epoch,
-                    fence_token=acquired.fence_token,
-                    quiet=True,
-                )
-        except TimeoutError:
-            raise
-        except Exception as exc:
-            record_degraded(
-                "auto_lease_rollback_failed",
-                f"host={acquired.host_alias} lease_id={acquired.lease_id}: {type(exc).__name__}: {exc}",
-            )
-
-    try:
-        decision = route_workload(
-            policy,
-            machines=machines,
-            lease_receipt=effective_lease,
-        )
-        final_state_dir = _resolve_effective_host_state_dir(
-            host_state_dir,
-            host_queue_client=hq_client,
-            lease_id=decision.lease_injection.lease_id if decision.lease_injection is not None else None,
-            data_home=data_home,
-        )
-        receipt = execute_offloaded(
-            policy,
-            decision,
-            command_argv,
-            cwd=cwd,
-            env_overrides=env_overrides,
-            stdout_json_path=stdout_json_path,
-            require_json_summary=require_json_summary,
-            wheel_sync=wheel_sync,
-            lease_receipt=acquired,
-            host_state_dir=final_state_dir,
-            host_queue_client=hq_client,
-            data_home=data_home,
-            remote_runner=remote_runner,
-            prepare_fn=prepare_fn,
-            go_fn=go_fn,
-        )
-    except BaseException:
-        _rollback_auto_lease()
-        raise
-
-    if auto_acquired and receipt.outcome is OutcomeState.FAILED and receipt.remote_job_id is None:
-        _rollback_auto_lease()
-    return receipt

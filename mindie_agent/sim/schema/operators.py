@@ -32,17 +32,72 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import math
-from collections.abc import Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
-from typing import Any, Literal
+from types import MappingProxyType
+from typing import Literal, TypeAlias, TypedDict, TypeVar, overload
+
+from mindie_agent.sim.ir import op_enums
+from mindie_agent.sim.ir.bindings import DTypeCode, canonical_json_value
+from mindie_agent.sim.ir.cache_abi import KvPointwiseKind
+from mindie_agent.sim.ir.cache_abi import StateEffect as StateEffect
+from mindie_agent.sim.ir.domain_types import (
+    DTypeFlops,
+    NodeId,
+    OpFamilyId,
+    PortName,
+    PortPrecisionReq,
+    ResourceKey,
+    dtype_flop_entries,
+)
+from mindie_agent.sim.ir.leaf_linkage import SpeculativeRole
+from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
+from mindie_agent.sim.ir.op_contracts import (
+    EMPTY_OP_PORT_CONTRACT,
+    EMPTY_OP_QUANT_CONTRACT,
+    EMPTY_OP_SHARDING_CONTRACT,
+    EMPTY_WEIGHT_QUANT_CONTRACT,
+    CaptureSplitSource,
+    ControlEdgeKind,
+    ControlEdgeRecord,
+    OpPortContract,
+    OpQuantContract,
+    OpShardingContract,
+    PhysicalCaptureDeclaration,
+    PortBindingRecord,
+    WeightQuantContract,
+)
+from mindie_agent.sim.ir.op_domain_contracts import (
+    EMPTY_FRAGMENT_SEMANTICS,
+    FragmentSemantics,
+)
+from mindie_agent.sim.ir.op_execution_contracts import (
+    EMPTY_OP_EXECUTION_CONTRACT,
+    OpExecutionContract,
+)
+from mindie_agent.sim.ir.op_semantics import OpAlgebraicSemantics
+from mindie_agent.sim.ir.provenance import EMPTY_PROVENANCE, OpaqueProvenance
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, JsonValue, Slot
 
 from .common import ModelingError
 from .datapath import SourceRef
 from .invocation import Occurrence
+from .json_wire import (
+    WireEncoder,
+    encode_json,
+    is_wire_null,
+    project_json,
+    slot_wire_value,
+    wire_array,
+    wire_integer,
+    wire_mapping,
+    wire_number,
+)
 from .subgraphs import PortSet
 from .workload import IterationPlan
+
+_EMPTY_PORT_SET = PortSet()
 
 #: What a semantic reference points at.  References explain structure and
 #: matching; they never decide whether an occurrence executes.
@@ -62,12 +117,12 @@ FIELD_ACTIONS = frozenset({"preserve", "rewrite", "consume"})
 WORK_KINDS = frozenset({"useful", "issued"})
 
 LinearMethod = Literal["dense", "w8a8", "w4a8", "w4a16", "w8a16", "w4a4_laos", "fp8", "mx_fp8", "mx_fp4", "none"]
-LINEAR_METHODS = frozenset({"dense", "w8a8", "w4a8", "w4a16", "w8a16", "w4a4_laos", "fp8", "mx_fp8", "mx_fp4", "none"})
+LINEAR_METHODS: frozenset[LinearMethod] = frozenset({"dense", "w8a8", "w4a8", "w4a16", "w8a16", "w4a4_laos", "fp8", "mx_fp8", "mx_fp4", "none"})
 
 ActivationQuantMode = Literal["none", "static_per_tensor", "dynamic_per_token", "dynamic_mx32", "pd_mixed"]
 
 KernelReadiness = Literal["shipping", "proposed_pr", "synthesized_target", "tiler_extension"]
-KERNEL_READINESS_VALUES = frozenset({
+KERNEL_READINESS_VALUES: frozenset[KernelReadiness] = frozenset({
     "shipping", "proposed_pr", "synthesized_target", "tiler_extension",
 })
 
@@ -75,7 +130,7 @@ KernelBackend = Literal[
     "CANN", "HCCL/MC2", "Triton", "TileLang", "AscendC", "Catlass",
     "PyTorch-NPU", "Custom-Ops", "Host", "Logical",
 ]
-KERNEL_BACKENDS = frozenset({
+KERNEL_BACKENDS: frozenset[KernelBackend] = frozenset({
     "CANN", "HCCL/MC2", "Triton", "TileLang", "AscendC", "Catlass",
     "PyTorch-NPU", "Custom-Ops", "Host", "Logical",
 })
@@ -84,28 +139,40 @@ SerialPhasePipe = Literal[
     "cube", "vec_alu", "vec_sfu", "vec_reduce", "cast",
     "mte1", "mte2", "mte3", "fixpipe", "ub_copy", "link",
 ]
-SERIAL_PHASE_PIPES = frozenset({
+SERIAL_PHASE_PIPES: frozenset[SerialPhasePipe] = frozenset({
     "cube", "vec_alu", "vec_sfu", "vec_reduce", "cast",
     "mte1", "mte2", "mte3", "fixpipe", "ub_copy", "link",
 })
 
 SerialPhaseUnit = Literal["flop", "op", "bytes", "groups"]
-SERIAL_PHASE_UNITS = frozenset({"flop", "op", "bytes", "groups"})
+SERIAL_PHASE_UNITS: frozenset[SerialPhaseUnit] = frozenset({"flop", "op", "bytes", "groups"})
 
 L2AdmissionMode = Literal["stream", "reuse", "bypass"]
-L2_ADMISSION_MODES = frozenset({"stream", "reuse", "bypass"})
+L2_ADMISSION_MODES: frozenset[L2AdmissionMode] = frozenset({"stream", "reuse", "bypass"})
 
 OwnerKind = Literal["aic", "aiv", "mix", "hccl", "host"]
-OWNER_KINDS = frozenset({"aic", "aiv", "mix", "hccl", "host"})
+OWNER_KINDS: frozenset[OwnerKind] = frozenset({"aic", "aiv", "mix", "hccl", "host"})
+
+_EMPTY_WEIGHT_BLOCK: tuple[()] = ()
+_NO_PHASE_OVERLAPS: tuple[()] = ()
+_QUANT_MODES: tuple[ActivationQuantMode, ...] = (
+    "none", "static_per_tensor", "dynamic_per_token", "dynamic_mx32", "pd_mixed",
+)
+_KV_POINTWISE_KINDS: tuple[KvPointwiseKind, ...] = (
+    "mul_inverse_scale", "add_offset", "round", "clamp", "cast_int8",
+)
+_SPECULATIVE_ROLES: tuple[SpeculativeRole, ...] = (
+    "none", "target_verify", "cache_commit", "draft_step", "rejection_sample",
+)
 
 
-def _nonneg_int(value: Any, code: str) -> int:
+def _nonneg_int(value: int, code: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise ModelingError(f"{code}:{value!r}")
     return int(value)
 
 
-def _nonneg_finite(value: Any, code: str) -> float:
+def _nonneg_finite(value: float, code: str) -> float:
     if isinstance(value, bool):
         raise ModelingError(f"{code}:{value!r}")
     try:
@@ -118,9 +185,7 @@ def _nonneg_finite(value: Any, code: str) -> float:
 
 
 @dataclass(frozen=True, slots=True)
-class TensorPrecisionABI:
-    """Exact per-port execution precision, scaling, and layout ABI."""
-
+class _TensorPrecisionABIFields:
     linear_method: LinearMethod
     input_dtype: str
     weight_dtype: str = ""
@@ -128,10 +193,9 @@ class TensorPrecisionABI:
     compute_dtype: str = ""
     accum_dtype: str = "fp32"
     weight_layout: str = "ND"
-    weight_block: tuple[int, ...] = ()
+    weight_block: tuple[int, ...] = _EMPTY_WEIGHT_BLOCK
     weight_scale_dtype: str = ""
     weight_scale_bytes: int = 0
-    weight_metadata: tuple[tuple[str, Any], ...] = ()
     act_group_size: int = 0
     act_scale_dtype: str = ""
     act_scale_pack: str = ""
@@ -139,56 +203,86 @@ class TensorPrecisionABI:
     explicit_cast_on_exit: str = ""
     activation_quant_mode: ActivationQuantMode = "none"
     weight_offset_dtype: str = ""
+    weight_quant: WeightQuantContract = EMPTY_WEIGHT_QUANT_CONTRACT
 
-    def __post_init__(self) -> None:
-        if self.activation_quant_mode not in {"none", "static_per_tensor", "dynamic_per_token", "dynamic_mx32", "pd_mixed"}:
-            raise ModelingError(f"tensor_precision_abi_quant_mode_invalid:{self.activation_quant_mode}")
-        if self.linear_method not in LINEAR_METHODS:
-            raise ModelingError(f"tensor_precision_abi_method_invalid:{self.linear_method!r}")
-        if not isinstance(self.input_dtype, str) or not self.input_dtype.strip():
+
+@dataclass(frozen=True, slots=True, init=False)
+class TensorPrecisionABI(_TensorPrecisionABIFields):
+    """Exact per-port execution precision, scaling, and layout ABI."""
+
+    def __init__(
+        self,
+        linear_method: LinearMethod,
+        input_dtype: str,
+        weight_dtype: str = "",
+        output_dtype: str = "",
+        compute_dtype: str = "",
+        accum_dtype: str = "fp32",
+        weight_layout: str = "ND",
+        weight_block: tuple[int, ...] = _EMPTY_WEIGHT_BLOCK,
+        weight_scale_dtype: str = "",
+        weight_scale_bytes: int = 0,
+        act_group_size: int = 0,
+        act_scale_dtype: str = "",
+        act_scale_pack: str = "",
+        explicit_cast_on_entry: str = "",
+        explicit_cast_on_exit: str = "",
+        activation_quant_mode: ActivationQuantMode = "none",
+        weight_offset_dtype: str = "",
+        weight_quant: WeightQuantContract = EMPTY_WEIGHT_QUANT_CONTRACT,
+    ) -> None:
+        if activation_quant_mode not in _QUANT_MODES:
+            raise ModelingError(f"tensor_precision_abi_quant_mode_invalid:{activation_quant_mode}")
+        if linear_method not in LINEAR_METHODS:
+            raise ModelingError(f"tensor_precision_abi_method_invalid:{linear_method!r}")
+        if not isinstance(input_dtype, str) or not input_dtype.strip():
             raise ModelingError("tensor_precision_abi_input_dtype_required")
-        for attr in (
-            "weight_dtype", "output_dtype", "compute_dtype", "accum_dtype",
-            "weight_layout", "weight_scale_dtype", "act_scale_dtype",
-            "act_scale_pack", "explicit_cast_on_entry", "explicit_cast_on_exit", "weight_offset_dtype",
+        for attr, value in (
+            ("weight_dtype", weight_dtype),
+            ("output_dtype", output_dtype),
+            ("compute_dtype", compute_dtype),
+            ("accum_dtype", accum_dtype),
+            ("weight_layout", weight_layout),
+            ("weight_scale_dtype", weight_scale_dtype),
+            ("act_scale_dtype", act_scale_dtype),
+            ("act_scale_pack", act_scale_pack),
+            ("explicit_cast_on_entry", explicit_cast_on_entry),
+            ("explicit_cast_on_exit", explicit_cast_on_exit),
+            ("weight_offset_dtype", weight_offset_dtype),
         ):
-            if not isinstance(getattr(self, attr), str):
+            if not isinstance(value, str):
                 raise ModelingError(f"tensor_precision_abi_field_invalid:{attr}")
-        block = tuple(self.weight_block)
+        block = tuple(weight_block)
         if any(isinstance(dim, bool) or not isinstance(dim, int) or dim < 1 for dim in block):
             raise ModelingError(f"tensor_precision_abi_weight_block_invalid:{block!r}")
-        object.__setattr__(self, "input_dtype", self.input_dtype.strip().lower())
-        object.__setattr__(self, "weight_block", block)
-        object.__setattr__(
+        input_dtype = input_dtype.strip().lower()
+        weight_block = block
+        weight_scale_bytes = _nonneg_int(weight_scale_bytes, "tensor_precision_abi_scale_bytes_invalid")
+        act_group_size = _nonneg_int(act_group_size, "tensor_precision_abi_act_group_invalid")
+        _TensorPrecisionABIFields.__init__(
             self,
-            "weight_scale_bytes",
-            _nonneg_int(self.weight_scale_bytes, "tensor_precision_abi_scale_bytes_invalid"),
+            linear_method=linear_method, input_dtype=input_dtype, weight_dtype=weight_dtype,
+            output_dtype=output_dtype, compute_dtype=compute_dtype, accum_dtype=accum_dtype,
+            weight_layout=weight_layout, weight_block=weight_block,
+            weight_scale_dtype=weight_scale_dtype, weight_scale_bytes=weight_scale_bytes,
+            act_group_size=act_group_size,
+            act_scale_dtype=act_scale_dtype, act_scale_pack=act_scale_pack,
+            explicit_cast_on_entry=explicit_cast_on_entry, explicit_cast_on_exit=explicit_cast_on_exit,
+            activation_quant_mode=activation_quant_mode, weight_offset_dtype=weight_offset_dtype,
+            weight_quant=weight_quant,
         )
-        object.__setattr__(
-            self,
-            "act_group_size",
-            _nonneg_int(self.act_group_size, "tensor_precision_abi_act_group_invalid"),
-        )
-        raw_meta = self.weight_metadata
-        if isinstance(raw_meta, Mapping):
-            raw_meta = tuple(sorted(raw_meta.items()))
-        frozen_meta = tuple(
-            (str(k), _frozen_attr(v, f"tensor_precision_abi_meta_invalid:{k}"))
-            for k, v in raw_meta
-        )
-        object.__setattr__(self, "weight_metadata", frozen_meta)
 
     @property
     def abi_signature(self) -> str:
         """Deterministic SHA-256 signature governing fusion and rewrite legality."""
-        payload = json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":"))
+        payload = encode_json(self.to_dict(), ensure_ascii=True)
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
-    def is_fusion_compatible(self, other: "TensorPrecisionABI") -> bool:
+    def is_fusion_compatible(self, other: TensorPrecisionABI) -> bool:
         """Return True iff two ports can merge without an undeclared precision cast."""
         return isinstance(other, TensorPrecisionABI) and self.abi_signature == other.abi_signature
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> JsonObject:
         return {
             "linear_method": self.linear_method,
             "input_dtype": self.input_dtype,
@@ -200,7 +294,7 @@ class TensorPrecisionABI:
             "weight_block": list(self.weight_block),
             "weight_scale_dtype": self.weight_scale_dtype,
             "weight_scale_bytes": self.weight_scale_bytes,
-            "weight_metadata": dict(self.weight_metadata),
+            **({"weight_quant": project_json(self.weight_quant)} if self.weight_quant != EMPTY_WEIGHT_QUANT_CONTRACT else {}),
             "activation_quant_mode": self.activation_quant_mode,
             "weight_offset_dtype": self.weight_offset_dtype,
             "act_group_size": self.act_group_size,
@@ -210,50 +304,98 @@ class TensorPrecisionABI:
             "explicit_cast_on_exit": self.explicit_cast_on_exit,
         }
 
+    def wire_fields(self, encode: WireEncoder) -> JsonObject:
+        return {
+            "linear_method": encode(self.linear_method),
+            "input_dtype": encode(self.input_dtype),
+            "weight_dtype": encode(self.weight_dtype),
+            "output_dtype": encode(self.output_dtype),
+            "compute_dtype": encode(self.compute_dtype),
+            "accum_dtype": encode(self.accum_dtype),
+            "weight_layout": encode(self.weight_layout),
+            "weight_block": encode(self.weight_block),
+            "weight_scale_dtype": encode(self.weight_scale_dtype),
+            "weight_scale_bytes": encode(self.weight_scale_bytes),
+            **({"weight_quant": encode(self.weight_quant)} if self.weight_quant != EMPTY_WEIGHT_QUANT_CONTRACT else {}),
+            "act_group_size": encode(self.act_group_size),
+            "act_scale_dtype": encode(self.act_scale_dtype),
+            "act_scale_pack": encode(self.act_scale_pack),
+            "explicit_cast_on_entry": encode(self.explicit_cast_on_entry),
+            "explicit_cast_on_exit": encode(self.explicit_cast_on_exit),
+            "activation_quant_mode": encode(self.activation_quant_mode),
+            "weight_offset_dtype": encode(self.weight_offset_dtype),
+        }
+
 
 _RETIRED_LEGACY_DSL_TOKEN = "cann" + "bot"
 
 
 @dataclass(frozen=True, slots=True)
-class KernelBinding:
-    """Architecture-verified kernel identity bound at executable operator birth."""
-
+class _KernelBindingFields:
     kernel_id: str
     backend: KernelBackend
     arch_family: str
     submodule: str = ""
     macro_module: str = ""
     readiness: KernelReadiness = field(kw_only=True)
-    source_ref: SourceRef | None = None
+    source_ref: Slot[SourceRef] = EMPTY_SLOT
     recipe_id: str = ""
     template_id: str = ""
 
-    def __post_init__(self) -> None:
-        if not isinstance(self.backend, str):
-            raise ModelingError("kernel_binding_backend_invalid")
-        if _RETIRED_LEGACY_DSL_TOKEN in self.backend.lower():
-            raise ModelingError(f"kernel_binding_banned_backend:{self.backend!r}")
-        if self.backend not in KERNEL_BACKENDS:
-            raise ModelingError(f"kernel_binding_backend_unknown:{self.backend!r}")
-        if not isinstance(self.kernel_id, str):
-            raise ModelingError("kernel_binding_kernel_id_invalid")
-        if _RETIRED_LEGACY_DSL_TOKEN in self.kernel_id.lower():
-            raise ModelingError(f"kernel_binding_banned_kernel_id:{self.kernel_id!r}")
-        if self.backend != "Logical" and not self.kernel_id.strip():
-            raise ModelingError("kernel_binding_kernel_id_required")
-        if not isinstance(self.arch_family, str) or not self.arch_family.strip():
-            raise ModelingError("kernel_binding_arch_family_required")
-        if self.readiness not in KERNEL_READINESS_VALUES:
-            raise ModelingError(f"kernel_binding_readiness_invalid:{self.readiness!r}")
-        if self.source_ref is not None and not isinstance(self.source_ref, SourceRef):
-            raise ModelingError("kernel_binding_source_ref_invalid")
-        for attr in ("submodule", "macro_module", "recipe_id", "template_id"):
-            if not isinstance(getattr(self, attr), str):
-                raise ModelingError(f"kernel_binding_field_invalid:{attr}")
-        object.__setattr__(self, "kernel_id", self.kernel_id.strip())
-        object.__setattr__(self, "arch_family", self.arch_family.strip())
 
-    def to_dict(self) -> dict[str, Any]:
+@dataclass(frozen=True, slots=True, init=False)
+class KernelBinding(_KernelBindingFields):
+    """Architecture-verified kernel identity bound at executable operator birth."""
+
+    def __init__(
+        self,
+        kernel_id: str,
+        backend: KernelBackend,
+        arch_family: str,
+        submodule: str = "",
+        macro_module: str = "",
+        *,
+        readiness: KernelReadiness,
+        source_ref: Slot[SourceRef] = EMPTY_SLOT,
+        recipe_id: str = "",
+        template_id: str = "",
+    ) -> None:
+        if not isinstance(backend, str):
+            raise ModelingError("kernel_binding_backend_invalid")
+        if _RETIRED_LEGACY_DSL_TOKEN in backend.lower():
+            raise ModelingError(f"kernel_binding_banned_backend:{backend!r}")
+        if backend not in KERNEL_BACKENDS:
+            raise ModelingError(f"kernel_binding_backend_unknown:{backend!r}")
+        if not isinstance(kernel_id, str):
+            raise ModelingError("kernel_binding_kernel_id_invalid")
+        if _RETIRED_LEGACY_DSL_TOKEN in kernel_id.lower():
+            raise ModelingError(f"kernel_binding_banned_kernel_id:{kernel_id!r}")
+        if backend != "Logical" and not kernel_id.strip():
+            raise ModelingError("kernel_binding_kernel_id_required")
+        if not isinstance(arch_family, str) or not arch_family.strip():
+            raise ModelingError("kernel_binding_arch_family_required")
+        if readiness not in KERNEL_READINESS_VALUES:
+            raise ModelingError(f"kernel_binding_readiness_invalid:{readiness!r}")
+        if source_ref.present and not isinstance(source_ref.value, SourceRef):
+            raise ModelingError("kernel_binding_source_ref_invalid")
+        for attr, value in (
+            ("submodule", submodule),
+            ("macro_module", macro_module),
+            ("recipe_id", recipe_id),
+            ("template_id", template_id),
+        ):
+            if not isinstance(value, str):
+                raise ModelingError(f"kernel_binding_field_invalid:{attr}")
+        kernel_id = kernel_id.strip()
+        arch_family = arch_family.strip()
+        _KernelBindingFields.__init__(
+            self,
+            kernel_id=kernel_id, backend=backend, arch_family=arch_family, submodule=submodule,
+            macro_module=macro_module, readiness=readiness, source_ref=source_ref, recipe_id=recipe_id,
+            template_id=template_id,
+        )
+
+    def to_dict(self) -> JsonObject:
         return {
             "kernel_id": self.kernel_id,
             "backend": self.backend,
@@ -261,43 +403,58 @@ class KernelBinding:
             "submodule": self.submodule,
             "macro_module": self.macro_module,
             "readiness": self.readiness,
-            "source_ref": self.source_ref.to_dict() if self.source_ref is not None else None,
+            "source_ref": project_json(self.source_ref.value.to_dict()) if self.source_ref.present else JsonNull.NULL,
             "recipe_id": self.recipe_id,
             "template_id": self.template_id,
         }
 
+    def wire_fields(self, _encode: WireEncoder) -> JsonObject:
+        return self.to_dict()
+
 
 @dataclass(frozen=True, slots=True)
-class SerialPhaseSpec:
-    """One causally ordered execution phase inside the busiest hardware owner."""
-
+class _SerialPhaseSpecFields:
     name: str
     pipe: SerialPhasePipe
     owner_work: float
     unit: SerialPhaseUnit
     dependent_chain_steps: int = 0
-    overlap_with: tuple[str, ...] = ()
+    overlap_with: tuple[str, ...] = _NO_PHASE_OVERLAPS
 
-    def __post_init__(self) -> None:
-        if not isinstance(self.name, str) or not self.name.strip():
+
+@dataclass(frozen=True, slots=True, init=False)
+class SerialPhaseSpec(_SerialPhaseSpecFields):
+    """One causally ordered execution phase inside the busiest hardware owner."""
+
+    def __init__(
+        self,
+        name: str,
+        pipe: SerialPhasePipe,
+        owner_work: float,
+        unit: SerialPhaseUnit,
+        dependent_chain_steps: int = 0,
+        overlap_with: tuple[str, ...] = _NO_PHASE_OVERLAPS,
+    ) -> None:
+        if not isinstance(name, str) or not name.strip():
             raise ModelingError("serial_phase_name_required")
-        if self.pipe not in SERIAL_PHASE_PIPES:
-            raise ModelingError(f"serial_phase_pipe_invalid:{self.pipe!r}")
-        if self.unit not in SERIAL_PHASE_UNITS:
-            raise ModelingError(f"serial_phase_unit_invalid:{self.unit!r}")
-        object.__setattr__(self, "name", self.name.strip())
-        object.__setattr__(self, "owner_work", _nonneg_finite(self.owner_work, "serial_phase_work_invalid"))
-        object.__setattr__(
-            self,
-            "dependent_chain_steps",
-            _nonneg_int(self.dependent_chain_steps, "serial_phase_chain_steps_invalid"),
-        )
-        overlaps = tuple(self.overlap_with)
+        if pipe not in SERIAL_PHASE_PIPES:
+            raise ModelingError(f"serial_phase_pipe_invalid:{pipe!r}")
+        if unit not in SERIAL_PHASE_UNITS:
+            raise ModelingError(f"serial_phase_unit_invalid:{unit!r}")
+        name = name.strip()
+        owner_work = _nonneg_finite(owner_work, "serial_phase_work_invalid")
+        dependent_chain_steps = _nonneg_int(dependent_chain_steps, "serial_phase_chain_steps_invalid")
+        overlaps = tuple(overlap_with)
         if not all(isinstance(item, str) and item.strip() for item in overlaps):
             raise ModelingError("serial_phase_overlap_with_invalid")
-        object.__setattr__(self, "overlap_with", overlaps)
+        overlap_with = overlaps
+        _SerialPhaseSpecFields.__init__(
+            self,
+            name=name, pipe=pipe, owner_work=owner_work, unit=unit,
+            dependent_chain_steps=dependent_chain_steps, overlap_with=overlap_with,
+        )
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> JsonObject:
         return {
             "name": self.name,
             "pipe": self.pipe,
@@ -307,11 +464,19 @@ class SerialPhaseSpec:
             "overlap_with": list(self.overlap_with),
         }
 
+    def wire_fields(self, encode: WireEncoder) -> JsonObject:
+        return {
+            "name": encode(self.name),
+            "pipe": encode(self.pipe),
+            "owner_work": encode(self.owner_work),
+            "unit": encode(self.unit),
+            "dependent_chain_steps": encode(self.dependent_chain_steps),
+            "overlap_with": encode(self.overlap_with),
+        }
+
 
 @dataclass(frozen=True, slots=True)
-class OwnerMemoryResidency:
-    """Distinguishes on-chip UB residency, owner-local DMA traffic, and shared HBM traffic."""
-
+class _OwnerMemoryResidencyFields:
     ub_live_bytes: int
     ub_capacity_bytes: int
     spill_reload_passes: int = 1
@@ -321,31 +486,54 @@ class OwnerMemoryResidency:
     shared_hbm_write_bytes: float = 0.0
     l2_admission_mode: L2AdmissionMode = "reuse"
 
-    def __post_init__(self) -> None:
-        ub_live = _nonneg_int(self.ub_live_bytes, "owner_residency_ub_live_invalid")
-        ub_cap = _nonneg_int(self.ub_capacity_bytes, "owner_residency_ub_capacity_invalid")
+
+@dataclass(frozen=True, slots=True, init=False)
+class OwnerMemoryResidency(_OwnerMemoryResidencyFields):
+    """Distinguishes on-chip UB residency, owner-local DMA traffic, and shared HBM traffic."""
+
+    def __init__(
+        self,
+        ub_live_bytes: int,
+        ub_capacity_bytes: int,
+        spill_reload_passes: int = 1,
+        owner_mte2_bytes: float = 0.0,
+        owner_mte3_bytes: float = 0.0,
+        shared_hbm_read_bytes: float = 0.0,
+        shared_hbm_write_bytes: float = 0.0,
+        l2_admission_mode: L2AdmissionMode = "reuse",
+    ) -> None:
+        ub_live = _nonneg_int(ub_live_bytes, "owner_residency_ub_live_invalid")
+        ub_cap = _nonneg_int(ub_capacity_bytes, "owner_residency_ub_capacity_invalid")
         if ub_cap > 0 and ub_live > ub_cap:
             raise ModelingError(
                 f"owner_residency_ub_overflow:ub_live_bytes={ub_live}>ub_capacity_bytes={ub_cap}"
             )
-        if self.l2_admission_mode not in L2_ADMISSION_MODES:
-            raise ModelingError(f"owner_residency_l2_mode_invalid:{self.l2_admission_mode!r}")
-        object.__setattr__(self, "ub_live_bytes", ub_live)
-        object.__setattr__(self, "ub_capacity_bytes", ub_cap)
-        object.__setattr__(
-            self,
-            "spill_reload_passes",
-            _nonneg_int(self.spill_reload_passes, "owner_residency_spill_passes_invalid"),
+        if l2_admission_mode not in L2_ADMISSION_MODES:
+            raise ModelingError(f"owner_residency_l2_mode_invalid:{l2_admission_mode!r}")
+        ub_live_bytes = ub_live
+        ub_capacity_bytes = ub_cap
+        spill_reload_passes = _nonneg_int(spill_reload_passes, "owner_residency_spill_passes_invalid")
+        owner_mte2_bytes = _nonneg_finite(
+            owner_mte2_bytes, "owner_residency_owner_mte2_bytes_invalid",
         )
-        for attr in (
-            "owner_mte2_bytes", "owner_mte3_bytes",
-            "shared_hbm_read_bytes", "shared_hbm_write_bytes",
-        ):
-            object.__setattr__(
-                self, attr, _nonneg_finite(getattr(self, attr), f"owner_residency_{attr}_invalid")
-            )
+        owner_mte3_bytes = _nonneg_finite(
+            owner_mte3_bytes, "owner_residency_owner_mte3_bytes_invalid",
+        )
+        shared_hbm_read_bytes = _nonneg_finite(
+            shared_hbm_read_bytes, "owner_residency_shared_hbm_read_bytes_invalid",
+        )
+        shared_hbm_write_bytes = _nonneg_finite(
+            shared_hbm_write_bytes, "owner_residency_shared_hbm_write_bytes_invalid",
+        )
+        _OwnerMemoryResidencyFields.__init__(
+            self,
+            ub_live_bytes=ub_live_bytes, ub_capacity_bytes=ub_capacity_bytes,
+            spill_reload_passes=spill_reload_passes, owner_mte2_bytes=owner_mte2_bytes,
+            owner_mte3_bytes=owner_mte3_bytes, shared_hbm_read_bytes=shared_hbm_read_bytes,
+            shared_hbm_write_bytes=shared_hbm_write_bytes, l2_admission_mode=l2_admission_mode,
+        )
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> JsonObject:
         return {
             "ub_live_bytes": self.ub_live_bytes,
             "ub_capacity_bytes": self.ub_capacity_bytes,
@@ -357,11 +545,21 @@ class OwnerMemoryResidency:
             "l2_admission_mode": self.l2_admission_mode,
         }
 
+    def wire_fields(self, encode: WireEncoder) -> JsonObject:
+        return {
+            "ub_live_bytes": encode(self.ub_live_bytes),
+            "ub_capacity_bytes": encode(self.ub_capacity_bytes),
+            "spill_reload_passes": encode(self.spill_reload_passes),
+            "owner_mte2_bytes": encode(self.owner_mte2_bytes),
+            "owner_mte3_bytes": encode(self.owner_mte3_bytes),
+            "shared_hbm_read_bytes": encode(self.shared_hbm_read_bytes),
+            "shared_hbm_write_bytes": encode(self.shared_hbm_write_bytes),
+            "l2_admission_mode": encode(self.l2_admission_mode),
+        }
+
 
 @dataclass(frozen=True, slots=True)
-class OwnerScheduleSpec:
-    """Tiler-emitted physical owner schedule preserved through Engine and Rewrite."""
-
+class _OwnerScheduleSpecFields:
     owner_kind: OwnerKind
     tiling_strategy: str
     parallel_axis: str
@@ -374,18 +572,36 @@ class OwnerScheduleSpec:
     serial_phases: tuple[SerialPhaseSpec, ...] = ()
     dispatch_envelope_source: str = ""
 
-    def __post_init__(self) -> None:
-        if self.owner_kind not in OWNER_KINDS:
-            raise ModelingError(f"owner_schedule_kind_invalid:{self.owner_kind!r}")
-        if not isinstance(self.tiling_strategy, str) or not self.tiling_strategy.strip():
+
+@dataclass(frozen=True, slots=True, init=False)
+class OwnerScheduleSpec(_OwnerScheduleSpecFields):
+    """Tiler-emitted physical owner schedule preserved through Engine and Rewrite."""
+
+    def __init__(
+        self,
+        owner_kind: OwnerKind,
+        tiling_strategy: str,
+        parallel_axis: str,
+        work_tiles: int,
+        launched_owners: int,
+        active_owners: int,
+        total_owners: int,
+        max_tiles_per_owner: int,
+        residency: OwnerMemoryResidency,
+        serial_phases: tuple[SerialPhaseSpec, ...] = (),
+        dispatch_envelope_source: str = "",
+    ) -> None:
+        if owner_kind not in OWNER_KINDS:
+            raise ModelingError(f"owner_schedule_kind_invalid:{owner_kind!r}")
+        if not isinstance(tiling_strategy, str) or not tiling_strategy.strip():
             raise ModelingError("owner_schedule_tiling_strategy_required")
-        if not isinstance(self.parallel_axis, str) or not self.parallel_axis.strip():
+        if not isinstance(parallel_axis, str) or not parallel_axis.strip():
             raise ModelingError("owner_schedule_parallel_axis_required")
-        work_tiles = _nonneg_int(self.work_tiles, "owner_schedule_work_tiles_invalid")
-        launched = _nonneg_int(self.launched_owners, "owner_schedule_launched_owners_invalid")
-        active = _nonneg_int(self.active_owners, "owner_schedule_active_owners_invalid")
-        total = _nonneg_int(self.total_owners, "owner_schedule_total_owners_invalid")
-        max_tiles = _nonneg_int(self.max_tiles_per_owner, "owner_schedule_max_tiles_invalid")
+        work_tiles = _nonneg_int(work_tiles, "owner_schedule_work_tiles_invalid")
+        launched = _nonneg_int(launched_owners, "owner_schedule_launched_owners_invalid")
+        active = _nonneg_int(active_owners, "owner_schedule_active_owners_invalid")
+        total = _nonneg_int(total_owners, "owner_schedule_total_owners_invalid")
+        max_tiles = _nonneg_int(max_tiles_per_owner, "owner_schedule_max_tiles_invalid")
         if active > launched:
             raise ModelingError(f"owner_schedule_active_exceeds_launched:{active}>{launched}")
         if total > 0 and launched > total:
@@ -398,23 +614,29 @@ class OwnerScheduleSpec:
                 raise ModelingError(
                     f"owner_schedule_max_tiles_understated:{max_tiles}<{min_max_tiles}"
                 )
-        if not isinstance(self.residency, OwnerMemoryResidency):
+        if not isinstance(residency, OwnerMemoryResidency):
             raise ModelingError("owner_schedule_residency_invalid")
-        phases = tuple(self.serial_phases)
+        phases = tuple(serial_phases)
         if not all(isinstance(phase, SerialPhaseSpec) for phase in phases):
             raise ModelingError("owner_schedule_serial_phases_invalid")
-        if not isinstance(self.dispatch_envelope_source, str):
+        if not isinstance(dispatch_envelope_source, str):
             raise ModelingError("owner_schedule_dispatch_source_invalid")
-        object.__setattr__(self, "tiling_strategy", self.tiling_strategy.strip())
-        object.__setattr__(self, "parallel_axis", self.parallel_axis.strip())
-        object.__setattr__(self, "work_tiles", work_tiles)
-        object.__setattr__(self, "launched_owners", launched)
-        object.__setattr__(self, "active_owners", active)
-        object.__setattr__(self, "total_owners", total)
-        object.__setattr__(self, "max_tiles_per_owner", max_tiles)
-        object.__setattr__(self, "serial_phases", phases)
+        tiling_strategy = tiling_strategy.strip()
+        parallel_axis = parallel_axis.strip()
+        launched_owners = launched
+        active_owners = active
+        total_owners = total
+        max_tiles_per_owner = max_tiles
+        serial_phases = phases
+        _OwnerScheduleSpecFields.__init__(
+            self,
+            owner_kind=owner_kind, tiling_strategy=tiling_strategy, parallel_axis=parallel_axis,
+            work_tiles=work_tiles, launched_owners=launched_owners, active_owners=active_owners,
+            total_owners=total_owners, max_tiles_per_owner=max_tiles_per_owner, residency=residency,
+            serial_phases=serial_phases, dispatch_envelope_source=dispatch_envelope_source,
+        )
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> JsonObject:
         return {
             "owner_kind": self.owner_kind,
             "tiling_strategy": self.tiling_strategy,
@@ -429,17 +651,31 @@ class OwnerScheduleSpec:
             "dispatch_envelope_source": self.dispatch_envelope_source,
         }
 
+    def wire_fields(self, encode: WireEncoder) -> JsonObject:
+        return {
+            "owner_kind": encode(self.owner_kind),
+            "tiling_strategy": encode(self.tiling_strategy),
+            "parallel_axis": encode(self.parallel_axis),
+            "work_tiles": encode(self.work_tiles),
+            "launched_owners": encode(self.launched_owners),
+            "active_owners": encode(self.active_owners),
+            "total_owners": encode(self.total_owners),
+            "max_tiles_per_owner": encode(self.max_tiles_per_owner),
+            "residency": encode(self.residency),
+            "serial_phases": encode(self.serial_phases),
+            "dispatch_envelope_source": encode(self.dispatch_envelope_source),
+        }
 
-def _frozen_attr(value: Any, reason: str) -> Any:
-    """Freeze an attribute value without silently losing mapping entries."""
-    if value is None or isinstance(value, (bool, int, float, str)):
-        return value
-    if isinstance(value, Mapping):
-        return tuple(sorted((str(key), _frozen_attr(item, reason))
-                            for key, item in value.items()))
-    if isinstance(value, (tuple, list)):
-        return tuple(_frozen_attr(item, reason) for item in value)
-    raise ModelingError(f"{reason}:unsupported_value_type:{type(value).__name__}")
+
+_Choice = TypeVar("_Choice", bound=str | int)
+
+
+def operator_choice(value: str | int, allowed: Iterable[_Choice]) -> _Choice:
+    """Validate a declared enum value and retain the corresponding literal type."""
+    for choice in allowed:
+        if value == choice:
+            return choice
+    raise ModelingError(f"operator_choice_invalid:{value}")
 
 
 @dataclass(frozen=True)
@@ -458,64 +694,12 @@ class SemanticRef:
         if not isinstance(self.role, str):
             raise ModelingError(f"semantic_ref_role_invalid:{self.name}")
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> JsonObject:
         return {"kind": self.kind, "name": self.name, "role": self.role}
 
     @property
     def key(self) -> tuple[str, str, str]:
         return self.kind, self.name, self.role
-
-
-@dataclass(frozen=True)
-class SemanticAttr:
-    """One named semantic attribute with its unit and provenance."""
-
-    name: str
-    value: Any
-    unit: str = ""
-    source: str = "declared"
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.name, str) or not self.name.strip():
-            raise ModelingError("semantic_attr_name_invalid")
-        if not isinstance(self.unit, str) or not isinstance(self.source, str):
-            raise ModelingError(f"semantic_attr_metadata_invalid:{self.name}")
-        object.__setattr__(self, "value", _frozen_attr(
-            self.value, f"semantic_attr_value_invalid:{self.name}"))
-
-    def to_dict(self) -> dict[str, Any]:
-        return {"name": self.name, "value": self.value, "unit": self.unit,
-                "source": self.source}
-
-
-@dataclass(frozen=True)
-class StateEffect:
-    """A declared state read/write/commit/rollback, not a device operation."""
-
-    target: str
-    action: str
-    version: int | None = None
-    condition: str = ""
-    arbiter: str = ""
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.target, str) or not self.target.strip():
-            raise ModelingError(f"state_effect_target_invalid:{self.target}")
-        if self.action not in STATE_EFFECT_ACTIONS:
-            raise ModelingError(f"state_effect_action_unknown:{self.action}")
-        if self.version is not None and (
-                not isinstance(self.version, int) or isinstance(self.version, bool)
-                or self.version < 0):
-            raise ModelingError(f"state_effect_version_invalid:{self.target}")
-        if self.action in {"commit", "rollback"} and self.version is None:
-            raise ModelingError(f"state_effect_commit_version_required:{self.target}")
-        if not isinstance(self.condition, str) or not isinstance(self.arbiter, str):
-            raise ModelingError(f"state_effect_policy_invalid:{self.target}")
-
-    def to_dict(self) -> dict[str, Any]:
-        return {"target": self.target, "action": self.action,
-                "version": self.version, "condition": self.condition,
-                "arbiter": self.arbiter}
 
 
 @dataclass(frozen=True)
@@ -544,47 +728,65 @@ class FieldDisposition:
             raise ModelingError(
                 f"field_disposition_source_required:{self.action}:{self.field}")
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> JsonObject:
         return {"field": self.field, "action": self.action,
                 "source": self.source, "detail": self.detail}
 
 
-@dataclass(frozen=True)
-class WorkItem:
-    """One resource demand with an explicit unit and work class."""
-
+@dataclass(frozen=True, slots=True)
+class _WorkItemFields:
     resource: str
     amount: float
     unit: str
     kind: str = "issued"
     source: str = "derived"
 
-    def __post_init__(self) -> None:
-        if not isinstance(self.resource, str) or not self.resource.strip():
-            raise ModelingError("work_item_resource_invalid")
-        if isinstance(self.amount, bool):
-            raise ModelingError(f"work_item_amount_invalid:{self.resource}")
-        try:
-            amount = float(self.amount)
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise ModelingError(f"work_item_amount_invalid:{self.resource}") from exc
-        if not math.isfinite(amount) or amount < 0:
-            raise ModelingError(f"work_item_amount_invalid:{self.resource}")
-        if not isinstance(self.unit, str) or not self.unit.strip():
-            raise ModelingError(f"work_item_unit_invalid:{self.resource}")
-        if self.kind not in WORK_KINDS:
-            raise ModelingError(f"work_item_kind_unknown:{self.kind}")
-        if not isinstance(self.source, str):
-            raise ModelingError(f"work_item_source_invalid:{self.resource}")
-        object.__setattr__(self, "amount", amount)
 
-    def to_dict(self) -> dict[str, Any]:
+@dataclass(frozen=True, slots=True, init=False)
+class WorkItem(_WorkItemFields):
+    """One resource demand with an explicit unit and work class."""
+
+    def __init__(
+        self,
+        resource: str,
+        amount: float,
+        unit: str,
+        kind: str = "issued",
+        source: str = "derived",
+    ) -> None:
+        if not isinstance(resource, str) or not resource.strip():
+            raise ModelingError("work_item_resource_invalid")
+        if isinstance(amount, bool):
+            raise ModelingError(f"work_item_amount_invalid:{resource}")
+        try:
+            amount = float(amount)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ModelingError(f"work_item_amount_invalid:{resource}") from exc
+        if not math.isfinite(amount) or amount < 0:
+            raise ModelingError(f"work_item_amount_invalid:{resource}")
+        if not isinstance(unit, str) or not unit.strip():
+            raise ModelingError(f"work_item_unit_invalid:{resource}")
+        if kind not in WORK_KINDS:
+            raise ModelingError(f"work_item_kind_unknown:{kind}")
+        if not isinstance(source, str):
+            raise ModelingError(f"work_item_source_invalid:{resource}")
+        _WorkItemFields.__init__(
+            self,
+            resource=resource, amount=amount, unit=unit, kind=kind, source=source,
+        )
+
+    def to_dict(self) -> JsonObject:
         return {"resource": self.resource, "amount": self.amount,
                 "unit": self.unit, "kind": self.kind, "source": self.source}
 
 
-@dataclass(frozen=True)
-class WorkSet:
+@dataclass(frozen=True, slots=True)
+class _WorkSetFields:
+    items: tuple[WorkItem, ...] = ()
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class WorkSet(_WorkSetFields):
     """A finite set of useful and issued work.
 
     At most one item of each ``(resource, kind)`` pair is allowed.  A resource
@@ -593,10 +795,11 @@ class WorkSet:
     device service.
     """
 
-    items: tuple[WorkItem, ...] = ()
-
-    def __post_init__(self) -> None:
-        items = tuple(self.items)
+    def __init__(
+        self,
+        items: tuple[WorkItem, ...] = (),
+    ) -> None:
+        items = tuple(items)
         seen: set[tuple[str, str]] = set()
         units: dict[str, str] = {}
         for item in items:
@@ -609,7 +812,10 @@ class WorkSet:
             known = units.setdefault(item.resource, item.unit)
             if known != item.unit:
                 raise ModelingError(f"work_set_unit_conflict:{item.resource}")
-        object.__setattr__(self, "items", items)
+        _WorkSetFields.__init__(
+            self,
+            items=items,
+        )
 
     def __bool__(self) -> bool:
         return bool(self.items)
@@ -628,13 +834,17 @@ class WorkSet:
         """Resource demand in Engine work units; useful work is not charged."""
         return self.by_resource("issued")
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> JsonObject:
         return {"items": [item.to_dict() for item in self.items],
-                "service_work": self.service_work(),
-                "useful_work": self.by_resource("useful")}
+                "service_work": {key: value for key, value in self.service_work().items()},
+                "useful_work": {key: value for key, value in self.by_resource("useful").items()}}
 
 
-@dataclass(frozen=True)
+class ResourceEngineKwargs(TypedDict):
+    policy: str
+
+
+@dataclass(frozen=True, slots=True)
 class ResourcePolicy:
     """Declared sharing/priority policy for one physical resource.
 
@@ -660,25 +870,16 @@ class ResourcePolicy:
         if self.preemptive:
             raise ModelingError("resource_preemption_unsupported")
 
-    def engine_kwargs(self) -> dict[str, object]:
+    def engine_kwargs(self) -> ResourceEngineKwargs:
         return {"policy": self.sharing}
 
-    def to_dict(self) -> dict[str, object]:
+    def to_dict(self) -> JsonObject:
         return {"sharing": self.sharing, "priority": self.priority,
                 "preemptive": self.preemptive}
 
 
-@dataclass(frozen=True)
-class AllocationEffect:
-    """One declared acquire/release of a pooled buffer or non-preemptive slot.
-
-    A slot is a pool with ``size=1`` and unit capacity; a stage that acquires
-    it keeps it until that stage completes (including declared latency), so
-    waiting does not invent extra work.  ``lifetime`` names the boundary that
-    owns the release.  ``prediction.program.stage_from_fragment`` converts the
-    record to the existing Engine ``Allocation``.
-    """
-
+@dataclass(frozen=True, slots=True)
+class _AllocationEffectFields:
     action: str
     name: str
     pool: str
@@ -688,40 +889,65 @@ class AllocationEffect:
     lifetime: str = "stage"
     condition: str = ""
 
-    def __post_init__(self) -> None:
-        if self.action not in {"acquire", "release"}:
-            raise ModelingError(f"allocation_effect_action_unknown:{self.action}")
-        if not isinstance(self.name, str) or not self.name.strip():
+
+@dataclass(frozen=True, slots=True, init=False)
+class AllocationEffect(_AllocationEffectFields):
+    """One declared acquire/release of a pooled buffer or non-preemptive slot.
+
+    A slot is a pool with ``size=1`` and unit capacity; a stage that acquires
+    it keeps it until that stage completes (including declared latency), so
+    waiting does not invent extra work.  ``lifetime`` names the boundary that
+    owns the release.  ``prediction.program.stage_from_fragment`` converts the
+    record to the existing Engine ``Allocation``.
+    """
+
+    def __init__(
+        self,
+        action: str,
+        name: str,
+        pool: str,
+        size: float,
+        units: tuple[int, ...] = (0,),
+        unit: str = "bytes",
+        lifetime: str = "stage",
+        condition: str = "",
+    ) -> None:
+        if action not in {"acquire", "release"}:
+            raise ModelingError(f"allocation_effect_action_unknown:{action}")
+        if not isinstance(name, str) or not name.strip():
             raise ModelingError("allocation_effect_name_invalid")
-        if not isinstance(self.pool, str) or not self.pool.strip():
-            raise ModelingError(f"allocation_effect_pool_invalid:{self.name}")
-        if isinstance(self.size, bool):
-            raise ModelingError(f"allocation_effect_size_invalid:{self.name}")
+        if not isinstance(pool, str) or not pool.strip():
+            raise ModelingError(f"allocation_effect_pool_invalid:{name}")
+        if isinstance(size, bool):
+            raise ModelingError(f"allocation_effect_size_invalid:{name}")
         try:
-            size = float(self.size)
+            size = float(size)
         except (TypeError, ValueError, OverflowError) as exc:
-            raise ModelingError(f"allocation_effect_size_invalid:{self.name}") from exc
+            raise ModelingError(f"allocation_effect_size_invalid:{name}") from exc
         if not math.isfinite(size) or size < 0:
-            raise ModelingError(f"allocation_effect_size_invalid:{self.name}")
-        units = tuple(self.units)
+            raise ModelingError(f"allocation_effect_size_invalid:{name}")
+        units = tuple(units)
         if (not units or len(set(units)) != len(units)
                 or any(not isinstance(unit, int) or isinstance(unit, bool)
                        or unit < 0 for unit in units)):
-            raise ModelingError(f"allocation_effect_units_invalid:{self.name}")
-        if not isinstance(self.unit, str) or not self.unit.strip():
-            raise ModelingError(f"allocation_effect_unit_invalid:{self.name}")
-        if self.lifetime not in {"stage", "slot", "program", "event"}:
-            raise ModelingError(f"allocation_effect_lifetime_unknown:{self.lifetime}")
-        if not isinstance(self.condition, str):
-            raise ModelingError(f"allocation_effect_condition_invalid:{self.name}")
-        object.__setattr__(self, "size", size)
-        object.__setattr__(self, "units", units)
+            raise ModelingError(f"allocation_effect_units_invalid:{name}")
+        if not isinstance(unit, str) or not unit.strip():
+            raise ModelingError(f"allocation_effect_unit_invalid:{name}")
+        if lifetime not in {"stage", "slot", "program", "event"}:
+            raise ModelingError(f"allocation_effect_lifetime_unknown:{lifetime}")
+        if not isinstance(condition, str):
+            raise ModelingError(f"allocation_effect_condition_invalid:{name}")
+        _AllocationEffectFields.__init__(
+            self,
+            action=action, name=name, pool=pool, size=size, units=units, unit=unit, lifetime=lifetime,
+            condition=condition,
+        )
 
     @classmethod
     def acquire(cls, name: str, pool: str, size: float,
                 units: tuple[int, ...] = (0,), *, unit: str = "bytes",
                 lifetime: str = "stage",
-                condition: str = "") -> "AllocationEffect":
+                condition: str = "") -> AllocationEffect:
         return cls("acquire", name, pool, size, tuple(units), unit, lifetime,
                    condition)
 
@@ -729,35 +955,34 @@ class AllocationEffect:
     def release(cls, name: str, pool: str, size: float,
                 units: tuple[int, ...] = (0,), *, unit: str = "bytes",
                 lifetime: str = "stage",
-                condition: str = "") -> "AllocationEffect":
+                condition: str = "") -> AllocationEffect:
         return cls("release", name, pool, size, tuple(units), unit, lifetime,
                    condition)
 
-    def to_dict(self) -> dict[str, object]:
+    def to_dict(self) -> JsonObject:
         return {"action": self.action, "name": self.name, "pool": self.pool,
                 "size": self.size, "units": list(self.units), "unit": self.unit,
                 "lifetime": self.lifetime, "condition": self.condition}
 
 
-@dataclass(frozen=True)
-class ProgramFragment:
-    """Common declarative fragment consumed by model/framework/native adapters.
+@dataclass(frozen=True, slots=True)
+class ResourcePolicyEntry:
+    resource: str
+    policy: ResourcePolicy
 
-    It is a contract, not an executor: typed tensor/state/event ports,
-    occurrence identity, nullable semantic references, attrs, unit-bearing
-    work, state/field effects and allocation effects.  The existing
-    ``prediction.program.stage_from_fragment`` lowers its finite work and
-    stage-scoped allocations onto ``Stage``; execution stays on the existing
-    ``KernelProgram``/``Engine`` path.
-    """
+    def __iter__(self) -> Iterator[str | ResourcePolicy]:
+        yield self.resource
+        yield self.policy
 
+
+@dataclass(frozen=True, slots=True)
+class _ProgramFragmentFields:
     name: str
-    occurrence: Occurrence | None = None
-    semantic_refs: tuple[SemanticRef, ...] | None = None
-    attrs: tuple[SemanticAttr, ...] = ()
+    occurrence: Slot[Occurrence] = EMPTY_SLOT
+    semantic_refs: tuple[SemanticRef, ...] = ()
     ports: PortSet = field(default_factory=PortSet)
     work: WorkSet = field(default_factory=WorkSet)
-    policies: tuple[tuple[str, ResourcePolicy], ...] = ()
+    policies: tuple[ResourcePolicyEntry, ...] = ()
     state_effects: tuple[StateEffect, ...] = ()
     field_effects: tuple[FieldDisposition, ...] = ()
     allocations: tuple[AllocationEffect, ...] = ()
@@ -766,41 +991,64 @@ class ProgramFragment:
     repeats: int = 1
     priority: int = 0
     notes: tuple[str, ...] = ()
+    semantics: FragmentSemantics = EMPTY_FRAGMENT_SEMANTICS
 
-    def __post_init__(self) -> None:
-        if not isinstance(self.name, str) or not self.name.strip():
+
+@dataclass(frozen=True, slots=True, init=False)
+class ProgramFragment(_ProgramFragmentFields):
+    """Common declarative fragment consumed by model/framework/native adapters.
+
+    It is a contract, not an executor: typed tensor/state/event ports,
+    occurrence identity, semantic references, unit-bearing
+    work, state/field effects and allocation effects.  The existing
+    ``prediction.program.stage_from_fragment`` lowers its finite work and
+    stage-scoped allocations onto ``Stage``; execution stays on the existing
+    ``KernelProgram``/``Engine`` path.
+    """
+
+    def __init__(
+        self,
+        name: str,
+        occurrence: Slot[Occurrence] = EMPTY_SLOT,
+        semantic_refs: tuple[SemanticRef, ...] = (),
+        ports: PortSet = _EMPTY_PORT_SET,
+        work: WorkSet = WorkSet(),
+        policies: Iterable[ResourcePolicyEntry | tuple[str, ResourcePolicy]] = (),
+        state_effects: tuple[StateEffect, ...] = (),
+        field_effects: tuple[FieldDisposition, ...] = (),
+        allocations: tuple[AllocationEffect, ...] = (),
+        coupled: bool = False,
+        repeats: int = 1,
+        priority: int = 0,
+        notes: tuple[str, ...] = (),
+        semantics: FragmentSemantics = EMPTY_FRAGMENT_SEMANTICS,
+    ) -> None:
+        if not isinstance(name, str) or not name.strip():
             raise ModelingError("program_fragment_name_invalid")
-        if self.occurrence is not None and not isinstance(self.occurrence, Occurrence):
+        if occurrence.present and not isinstance(occurrence.value, Occurrence):
             raise ModelingError("program_fragment_occurrence_invalid")
-        refs = () if self.semantic_refs is None else tuple(self.semantic_refs)
+        refs = tuple(semantic_refs)
         if not all(isinstance(ref, SemanticRef) for ref in refs):
             raise ModelingError("program_fragment_semantic_refs_invalid")
-        object.__setattr__(self, "semantic_refs", refs)
-        attrs = tuple(self.attrs)
-        if not all(isinstance(attr, SemanticAttr) for attr in attrs):
-            raise ModelingError("program_fragment_attrs_invalid")
-        if len({attr.name for attr in attrs}) != len(attrs):
-            raise ModelingError("program_fragment_attr_duplicate")
-        object.__setattr__(self, "attrs", attrs)
-        ports = self.ports
+        semantic_refs = refs
         if not isinstance(ports, PortSet):
             raise ModelingError("program_fragment_ports_invalid")
-        if not isinstance(self.work, WorkSet):
+        if not isinstance(work, WorkSet):
             raise ModelingError("program_fragment_work_invalid")
-        policies = self.policies
-        if isinstance(policies, Mapping):
-            policies = tuple(policies.items())
-        policies = tuple((str(resource), policy) for resource, policy in policies)
+        policy_entries = tuple(
+            item if isinstance(item, ResourcePolicyEntry) else ResourcePolicyEntry(str(item[0]), item[1])
+            for item in policies
+        )
         seen: set[str] = set()
-        for resource, policy in policies:
+        for entry in policy_entries:
+            resource, policy = entry.resource, entry.policy
             if resource in seen or not isinstance(policy, ResourcePolicy):
                 raise ModelingError(f"program_fragment_policy_invalid:{resource}")
-            if resource not in self.work.by_resource("issued"):
+            if resource not in work.by_resource("issued"):
                 raise ModelingError(
                     f"program_fragment_policy_resource_unused:{resource}")
             seen.add(resource)
-        object.__setattr__(self, "policies", policies)
-        effects = tuple(self.state_effects)
+        effects = tuple(state_effects)
         if not all(isinstance(effect, StateEffect) for effect in effects):
             raise ModelingError("program_fragment_state_effects_invalid")
         commits: dict[str, StateEffect] = {}
@@ -813,33 +1061,38 @@ class ProgramFragment:
                 raise ModelingError(
                     f"state_effect_conflict_requires_arbiter:{effect.target}")
             commits[effect.target] = effect
-        object.__setattr__(self, "state_effects", effects)
-        fields = tuple(self.field_effects)
+        state_effects = effects
+        fields = tuple(field_effects)
         if not all(isinstance(effect, FieldDisposition) for effect in fields):
             raise ModelingError("program_fragment_field_effects_invalid")
         if len({effect.field for effect in fields}) != len(fields):
             raise ModelingError("program_fragment_field_effect_duplicate")
-        object.__setattr__(self, "field_effects", fields)
-        allocations = tuple(self.allocations)
+        field_effects = fields
+        allocations = tuple(allocations)
         if not all(isinstance(effect, AllocationEffect) for effect in allocations):
             raise ModelingError("program_fragment_allocations_invalid")
         names = [effect.name for effect in allocations if effect.action == "acquire"]
         releases = [effect.name for effect in allocations if effect.action == "release"]
         if len(set(names)) != len(names) or len(set(releases)) != len(releases):
             raise ModelingError("program_fragment_allocation_duplicate")
-        object.__setattr__(self, "allocations", allocations)
-        if not isinstance(self.coupled, bool):
+        if not isinstance(coupled, bool):
             raise ModelingError("program_fragment_coupled_invalid")
-        if not isinstance(self.repeats, int) or isinstance(self.repeats, bool) \
-                or self.repeats < 1:
+        if not isinstance(repeats, int) or isinstance(repeats, bool) \
+                or repeats < 1:
             raise ModelingError("program_fragment_repeats_invalid")
-        if not isinstance(self.priority, int) or isinstance(self.priority, bool) \
-                or self.priority < 0:
+        if not isinstance(priority, int) or isinstance(priority, bool) \
+                or priority < 0:
             raise ModelingError("program_fragment_priority_invalid")
-        notes = tuple(self.notes)
+        notes = tuple(notes)
         if not all(isinstance(note, str) for note in notes):
             raise ModelingError("program_fragment_notes_invalid")
-        object.__setattr__(self, "notes", notes)
+        _ProgramFragmentFields.__init__(
+            self,
+            name=name, occurrence=occurrence, semantic_refs=semantic_refs, ports=ports,
+            work=work, policies=policy_entries, state_effects=state_effects, field_effects=field_effects,
+            allocations=allocations, coupled=coupled, repeats=repeats, priority=priority, notes=notes,
+            semantics=semantics,
+        )
 
     @property
     def service_work(self) -> dict[str, float]:
@@ -852,7 +1105,7 @@ class ProgramFragment:
 
         ``prediction.program.stage_from_fragment`` must raise when this tuple
         is non-empty.  A caller that needs repeats, conditional/program-scoped
-        allocations, state/field effects, resource policy, semantic attrs or
+        allocations, state/field effects, resource policy or
         event-port binding consumes the complete ``ProgramFragment`` (also
         retained on ``Stage.fragment``) instead of a lossy projection.
         ``priority`` is not a blocker: ``Stage.prepare`` forwards it to the
@@ -861,8 +1114,6 @@ class ProgramFragment:
         blockers: list[str] = []
         if self.repeats != 1:
             blockers.append("repeats")
-        if self.attrs:
-            blockers.append("attrs")
         if self.policies:
             blockers.append("policies")
         if self.state_effects:
@@ -887,7 +1138,7 @@ class ProgramFragment:
                 blockers.append("allocation_lifetime")
             if effect.condition:
                 blockers.append("conditional_allocation")
-        return tuple(dict.fromkeys(blockers))
+        return tuple({name: True for name in blockers})
 
     @property
     def supports_stage_projection(self) -> bool:
@@ -895,21 +1146,20 @@ class ProgramFragment:
         return not self.stage_projection_blockers
 
     def policy(self, resource: str) -> ResourcePolicy:
-        for name, policy in self.policies:
-            if name == resource:
-                return policy
+        for entry in self.policies:
+            if entry.resource == resource:
+                return entry.policy
         return ResourcePolicy()
 
-    def to_dict(self) -> dict[str, object]:
+    def to_dict(self) -> JsonObject:
         return {
             "name": self.name,
-            "occurrence": self.occurrence.to_dict() if self.occurrence else None,
+            "occurrence": project_json(self.occurrence.value.to_dict()) if self.occurrence.present else JsonNull.NULL,
             "semantic_refs": [ref.to_dict() for ref in self.semantic_refs],
-            "attrs": [attr.to_dict() for attr in self.attrs],
-            "ports": self.ports.to_dict(), "work": self.work.to_dict(),
-            "policies": {resource: policy.to_dict()
-                         for resource, policy in self.policies},
-            "state_effects": [effect.to_dict() for effect in self.state_effects],
+            **({"semantics": project_json(self.semantics)} if self.semantics != EMPTY_FRAGMENT_SEMANTICS else {}),
+            "ports": project_json(self.ports.to_dict()), "work": self.work.to_dict(),
+            "policies": {entry.resource: entry.policy.to_dict() for entry in self.policies},
+            "state_effects": [project_json(effect.to_dict()) for effect in self.state_effects],
             "field_effects": [effect.to_dict() for effect in self.field_effects],
             "allocations": [effect.to_dict() for effect in self.allocations],
             "coupled": self.coupled,
@@ -918,8 +1168,9 @@ class ProgramFragment:
         }
 
 
-@dataclass(frozen=True)
-class OpSpec:
+
+@dataclass(frozen=True, slots=True)
+class _OpSpecFields:
     op_id: str
     family: str
     phase: str
@@ -930,7 +1181,7 @@ class OpSpec:
     local_shape: tuple[int, ...]
     padded_shape: tuple[int, ...]
     launch_shape: tuple[int, ...]
-    flops: float | None = None
+    flops: float = 0.0
     hbm_bytes: float = 0.0
     mte2_bytes: float = 0.0
     mte3_bytes: float = 0.0
@@ -940,7 +1191,6 @@ class OpSpec:
     deps: tuple[str, ...] = ()
     recipe: str = ""
     coverage: str = "decomposed"
-    metadata: tuple[tuple[str, Any], ...] = ()
     notes: tuple[str, ...] = ()
     dtype: str = ""
     layout: str = "contiguous"
@@ -954,39 +1204,172 @@ class OpSpec:
     #: default main stream is used, including its ordering edges.  Streams
     #: are ordering relations, never capacity-1 resources.
     stream: str = ""
-    #: Fused matrix work uses separate precision rates on one physical resource.
-    #: Empty retains the single-dtype work declaration.
-    matrix_flops: tuple[tuple[str, float], ...] = ()
     #: A source call expands into kernels before pricing and host submission.
     #: Both source boundaries require an exact planner; empty is semantic work.
     source_boundary: Literal["", "kernel", "call"] = ""
-    #: Optional logical port precision requirements prior to executable birth.
-    logical_precision_reqs: tuple[tuple[str, str], ...] = ()
     #: Executable birth bindings populated once hardware/tiler lowering resolves.
-    precision_abi: TensorPrecisionABI | None = None
-    kernel_binding: KernelBinding | None = None
-    owner_schedule: OwnerScheduleSpec | None = None
+    precision_abi: Slot[TensorPrecisionABI] = EMPTY_SLOT
+    kernel_binding: Slot[KernelBinding] = EMPTY_SLOT
+    owner_schedule: Slot[OwnerScheduleSpec] = EMPTY_SLOT
+    kv_pointwise_kind: Slot[KvPointwiseKind] = EMPTY_SLOT
+    speculative_role: Slot[SpeculativeRole] = EMPTY_SLOT
 
-    def __post_init__(self) -> None:
+    semantics: Slot[OpAlgebraicSemantics] = EMPTY_SLOT
+    capture: Slot[PhysicalCaptureDeclaration] = EMPTY_SLOT
+    ports: OpPortContract = EMPTY_OP_PORT_CONTRACT
+    quant: OpQuantContract = EMPTY_OP_QUANT_CONTRACT
+    sharding: OpShardingContract = EMPTY_OP_SHARDING_CONTRACT
+    execution: OpExecutionContract = EMPTY_OP_EXECUTION_CONTRACT
+    provenance: OpaqueProvenance = EMPTY_PROVENANCE
+    #: Per-precision work on the same matrix resource.
+    matrix_flops_typed: tuple[DTypeFlops, ...] = ()
+    #: Logical port precision requirements prior to executable birth.
+    port_precision_reqs: tuple[PortPrecisionReq, ...] = ()
+
+
+CaptureReplayDeclaration = PhysicalCaptureDeclaration
+
+@dataclass(frozen=True, slots=True, init=False)
+class OpSpec(_OpSpecFields):
+    """Operator declaration with INV-SEMANTIC-FACTORIZATION.
+
+    The causal projection includes typed executable declarations and algebraic
+    semantics. Opaque evidence travels on the operator alongside that projection.
+    """
+
+    def __init__(
+        self,
+        op_id: str,
+        family: str,
+        phase: str,
+        stage: int,
+        layer: int,
+        requests: tuple[str, ...],
+        semantic_shape: tuple[int, ...],
+        local_shape: tuple[int, ...],
+        padded_shape: tuple[int, ...],
+        launch_shape: tuple[int, ...],
+        flops: float = 0.0,
+        hbm_bytes: float = 0.0,
+        mte2_bytes: float = 0.0,
+        mte3_bytes: float = 0.0,
+        vector_ops: float = 0.0,
+        link_bytes: float = 0.0,
+        link_scope: str = "d2d",
+        deps: tuple[str, ...] = (),
+        recipe: str = "",
+        coverage: str = "decomposed",
+        notes: tuple[str, ...] = (),
+        dtype: str = "",
+        layout: str = "contiguous",
+        returns: tuple[str, ...] = (),
+        stream: str = "",
+        matrix_flops: tuple[tuple[str, float], ...] = (),
+        source_boundary: Literal["", "kernel", "call"] = "",
+        precision_abi: Slot[TensorPrecisionABI] = EMPTY_SLOT,
+        kernel_binding: Slot[KernelBinding] = EMPTY_SLOT,
+        owner_schedule: Slot[OwnerScheduleSpec] = EMPTY_SLOT,
+        kv_pointwise_kind: Slot[KvPointwiseKind] = EMPTY_SLOT,
+        speculative_role: Slot[SpeculativeRole] = EMPTY_SLOT,
+        *,
+        semantics: Slot[OpAlgebraicSemantics] = EMPTY_SLOT,
+        capture: Slot[PhysicalCaptureDeclaration] = EMPTY_SLOT,
+        ports: OpPortContract = EMPTY_OP_PORT_CONTRACT,
+        quant: OpQuantContract = EMPTY_OP_QUANT_CONTRACT,
+        sharding: OpShardingContract = EMPTY_OP_SHARDING_CONTRACT,
+        execution: OpExecutionContract = EMPTY_OP_EXECUTION_CONTRACT,
+        provenance: OpaqueProvenance = EMPTY_PROVENANCE,
+        #: Per-precision work on the same matrix resource.
+    matrix_flops_typed: tuple[DTypeFlops, ...] = (),
+        port_precision_reqs: tuple[PortPrecisionReq, ...] = (),
+    ) -> None:
         # A single precision uses the scalar work count, including after a
         # sharding pass replaces just flops. Mixed work needs an explicit split.
+        if matrix_flops_typed:
+            matrix_flops = tuple((item.dtype.value, item.flops) for item in matrix_flops_typed)
         portions: dict[str, float] = {}
-        for dtype, amount in self.matrix_flops:
-            portions[dtype] = portions.get(dtype, 0) + _nonneg_finite(amount, "matrix_flops_invalid")
+        for precision, amount in matrix_flops:
+            portions[precision] = portions.get(precision, 0) + _nonneg_finite(amount, "matrix_flops_invalid")
         declared = sum(portions.values())
-        total = declared if self.flops is None else _nonneg_finite(self.flops, "matrix_flops_invalid")
+        total = _nonneg_finite(flops, "matrix_flops_invalid")
         if not portions:
-            dtype = (self.precision_abi.compute_dtype if self.precision_abi else "") or self.dtype
-            if total and dtype:
-                portions[dtype] = total
-        elif len(self.matrix_flops) == 1:
+            work_dtype = (precision_abi.value.compute_dtype if precision_abi.present else "") or dtype
+            if total and work_dtype:
+                portions[work_dtype] = total
+        elif len(matrix_flops) == 1:
             portions[next(iter(portions))] = total
         elif not math.isclose(declared, total):
-            raise ModelingError(f"matrix_flops_total_mismatch:{self.op_id}")
+            raise ModelingError(f"matrix_flops_total_mismatch:{op_id}")
         else:
             total = declared
-        object.__setattr__(self, "flops", total)
-        object.__setattr__(self, "matrix_flops", tuple(sorted((k, v) for k, v in portions.items() if v)))
+        flops = total
+        matrix_flops = tuple(sorted((k, v) for k, v in portions.items() if v))
+        matrix_flops_typed = dtype_flop_entries(matrix_flops)
+        _OpSpecFields.__init__(
+            self,
+            op_id=op_id, family=family, phase=phase, stage=stage, layer=layer, requests=requests,
+            semantic_shape=semantic_shape, local_shape=local_shape, padded_shape=padded_shape,
+            launch_shape=launch_shape, flops=flops, hbm_bytes=hbm_bytes, mte2_bytes=mte2_bytes,
+            mte3_bytes=mte3_bytes, vector_ops=vector_ops, link_bytes=link_bytes, link_scope=link_scope,
+            deps=deps, recipe=recipe, coverage=coverage, notes=notes, dtype=dtype,
+            layout=layout, returns=returns, stream=stream,
+            source_boundary=source_boundary,
+            precision_abi=precision_abi, kernel_binding=kernel_binding, owner_schedule=owner_schedule,
+            kv_pointwise_kind=kv_pointwise_kind, speculative_role=speculative_role,
+            semantics=semantics, capture=capture, ports=ports, quant=quant, sharding=sharding,
+            execution=execution, provenance=provenance, matrix_flops_typed=matrix_flops_typed,
+            port_precision_reqs=port_precision_reqs,
+        )
+
+    @property
+    def matrix_flops(self) -> tuple[tuple[str, float], ...]:
+        return tuple((item.dtype.value, item.flops) for item in self.matrix_flops_typed)
+
+    def semantic_projection(self) -> JsonObject:
+        """Canonical causal fields for an operator, independent of diagnostic evidence."""
+        encode = canonical_json_value
+        return {
+            "op_id": encode(self.op_id), "family": encode(self.family), "phase": encode(self.phase),
+            "stage": encode(self.stage), "layer": encode(self.layer), "requests": encode(self.requests),
+            "semantic_shape": encode(self.semantic_shape), "local_shape": encode(self.local_shape),
+            "padded_shape": encode(self.padded_shape), "launch_shape": encode(self.launch_shape),
+            "flops": encode(self.flops), "hbm_bytes": encode(self.hbm_bytes),
+            "mte2_bytes": encode(self.mte2_bytes), "mte3_bytes": encode(self.mte3_bytes),
+            "vector_ops": encode(self.vector_ops), "link_bytes": encode(self.link_bytes),
+            "link_scope": encode(self.link_scope), "deps": encode(self.deps), "recipe": encode(self.recipe),
+            "dtype": encode(self.dtype), "layout": encode(self.layout), "returns": encode(self.returns),
+            "stream": encode(self.stream), "source_boundary": encode(self.source_boundary),
+            "precision_abi": self.precision_abi.value.wire_fields(encode) if self.precision_abi.present else JsonNull.NULL,
+            "kernel_binding": self.kernel_binding.value.wire_fields(encode) if self.kernel_binding.present else JsonNull.NULL,
+            "owner_schedule": self.owner_schedule.value.wire_fields(project_json) if self.owner_schedule.present else JsonNull.NULL,
+            "kv_pointwise_kind": encode(self.kv_pointwise_kind), "speculative_role": encode(self.speculative_role),
+            "semantics": encode(self.semantics), "capture": encode(self.capture),
+            "ports": encode(self.ports), "quant": encode(self.quant), "sharding": encode(self.sharding),
+            "execution": encode(self.execution),
+            "matrix_flops": encode(self.matrix_flops),
+            "port_precision_reqs": encode(self.port_precision_reqs),
+        }
+
+    def with_semantics(self, semantics: OpAlgebraicSemantics) -> OpSpec:
+        return replace(self, semantics=Slot.of(semantics))
+
+    def with_capture(self, capture: PhysicalCaptureDeclaration) -> OpSpec:
+        return replace(self, capture=Slot.of(capture))
+
+    def with_ports(self, ports: OpPortContract) -> OpSpec:
+        return replace(self, ports=ports)
+
+    def with_quant(self, quant: OpQuantContract) -> OpSpec:
+        return replace(self, quant=quant)
+
+    def with_sharding(self, sharding: OpShardingContract) -> OpSpec:
+        return replace(self, sharding=sharding)
+
+    def with_execution(self, execution: OpExecutionContract) -> OpSpec:
+        return replace(self, execution=execution)
+
+    def with_provenance(self, provenance: OpaqueProvenance) -> OpSpec:
+        return replace(self, provenance=provenance)
 
     @property
     def plan_required(self) -> bool:
@@ -994,18 +1377,85 @@ class OpSpec:
 
     @property
     def is_executable_bound(self) -> bool:
-        return self.precision_abi is not None and self.kernel_binding is not None
+        return self.precision_abi.present and self.kernel_binding.present
 
     def require_executable_binding(self) -> tuple[TensorPrecisionABI, KernelBinding]:
         """Assert non-empty executable birth bindings (precision ABI + kernel binding)."""
-        if self.precision_abi is None:
+        if not self.precision_abi.present:
             raise ModelingError(f"op_missing_precision_abi:{self.op_id}")
-        if self.kernel_binding is None:
+        if not self.kernel_binding.present:
             raise ModelingError(f"op_missing_kernel_binding:{self.op_id}")
-        return self.precision_abi, self.kernel_binding
+        return self.precision_abi.value, self.kernel_binding.value
 
-    def to_dict(self, *, include_work: bool = True) -> dict[str, Any]:
-        payload = {
+    @property
+    def capture_replay(self) -> CaptureReplayDeclaration:
+        """Return the replay declaration with its owning layer."""
+        capture = self.capture.value_or(CaptureReplayDeclaration())
+        return capture if capture.layer.present else replace(capture, layer=Slot.of(self.layer))
+
+    def with_source_call_capture(self, source: OpSpec) -> OpSpec:
+        """Inherit source-call capture facts when the expanded kernel omits them."""
+        source_capture = source.capture_replay
+        kernel = self.capture_replay
+        return self.with_capture(replace(
+            kernel,
+            producer_scope=kernel.producer_scope or source_capture.producer_scope,
+            draft_step=kernel.draft_step if kernel.draft_step.present else source_capture.draft_step,
+            spec_module_idx=kernel.spec_module_idx if kernel.spec_module_idx.present else source_capture.spec_module_idx,
+            graph_captured=kernel.graph_captured if kernel.graph_captured.present else source_capture.graph_captured,
+            capture_split_source=kernel.capture_split_source if kernel.capture_split_source.present else Slot.of(
+                CaptureSplitSource(OpFamilyId(source.family), source.recipe),
+            ),
+        ))
+
+    @property
+    def contraction_source_ids(self) -> tuple[str, ...]:
+        """Return original occurrences in the atomic fusion's declared order."""
+        fusion = self.execution.fusion
+        typed = fusion.fusion_boundary if fusion.fusion_boundary.present else fusion.transform_boundary
+        if typed.present and typed.value.replaced_occurrences:
+            return tuple(dict.fromkeys(typed.value.replaced_occurrences, False))
+        if fusion.fusion_semantic_ids:
+            return tuple(dict.fromkeys(fusion.fusion_semantic_ids, False))
+        return (self.op_id,)
+
+    @classmethod
+    def from_fusion_phase(cls, record: Mapping[str, JsonValue]) -> OpSpec:
+        """Restore a lowered phase from a native fusion work record."""
+        phase = _FusionFields.from_mapping(record)
+        matrix = tuple((key, wire_number(value, key))
+                       for key, value in phase.mapping("matrix_flops").items())
+        return cls(
+            op_id=phase.text("op_id"), family=phase.text("family"), phase=phase.text("phase"),
+            stage=phase.integer("stage"), layer=phase.integer("layer"),
+            requests=phase.texts("requests"), semantic_shape=phase.shape("semantic_shape"),
+            local_shape=phase.shape("local_shape"), padded_shape=phase.shape("padded_shape"),
+            launch_shape=phase.shape("launch_shape"),
+            flops=(sum(amount for _, amount in matrix)
+                   if is_wire_null(record.get("flops", JsonNull.NULL)) else phase.number("flops")),
+            hbm_bytes=phase.number("hbm_bytes"), mte2_bytes=phase.number("mte2_bytes"),
+            mte3_bytes=phase.number("mte3_bytes"), vector_ops=phase.number("vector_ops"),
+            link_bytes=phase.number("link_bytes"), link_scope=phase.text("link_scope", "d2d"),
+            deps=phase.texts("deps"), recipe=phase.text("recipe"),
+            coverage=phase.text("coverage", "decomposed"),
+            notes=phase.texts("notes"), dtype=phase.text("dtype"),
+            layout=phase.text("layout", "contiguous"), returns=phase.texts("returns"),
+            stream=phase.text("stream"), matrix_flops=matrix,
+            source_boundary=phase.literal("source_boundary", _SOURCE_BOUNDARIES, ""),
+            port_precision_reqs=tuple(
+                PortPrecisionReq(PortName(row.text("port")), DTypeCode(row.text("dtype")))
+                for value in wire_array(record.get("port_precision_reqs", []), "port_precision_reqs")
+                for row in (_FusionFields.from_mapping(wire_mapping(value, "port_precision_reqs")),)
+            ),
+            precision_abi=phase.subrecord("precision_abi", _decode_phase_precision),
+            kernel_binding=phase.subrecord("kernel_binding", _decode_phase_binding),
+            owner_schedule=phase.subrecord("owner_schedule", _decode_phase_schedule),
+            kv_pointwise_kind=phase.literal_slot("kv_pointwise_kind", _KV_POINTWISE_KINDS),
+            speculative_role=phase.literal_slot("speculative_role", _SPECULATIVE_ROLES),
+        )
+
+    def to_dict(self, *, include_work: bool = True) -> JsonObject:
+        payload: JsonObject = {
             "op_id": self.op_id, "family": self.family, "phase": self.phase,
             "stage": self.stage, "layer": self.layer,
             "requests": list(self.requests),
@@ -1016,22 +1466,24 @@ class OpSpec:
             "recipe": self.recipe, "deps": list(self.deps),
             "dtype": self.dtype, "layout": self.layout,
             "coverage": self.coverage, "notes": list(self.notes),
-            "metadata": dict(self.metadata),
         }
+        payload.update(self._typed_wire_fields(project_json))
         if self.returns:
             payload["returns"] = list(self.returns)
         if self.plan_required:
             payload["source_boundary"] = self.source_boundary
         if self.stream:
             payload["stream"] = self.stream
-        if self.logical_precision_reqs:
-            payload["logical_precision_reqs"] = dict(self.logical_precision_reqs)
-        if self.precision_abi is not None:
-            payload["precision_abi"] = self.precision_abi.to_dict()
-        if self.kernel_binding is not None:
-            payload["kernel_binding"] = self.kernel_binding.to_dict()
-        if self.owner_schedule is not None:
-            payload["owner_schedule"] = self.owner_schedule.to_dict()
+        if self.precision_abi.present:
+            payload["precision_abi"] = self.precision_abi.value.to_dict()
+        if self.kernel_binding.present:
+            payload["kernel_binding"] = self.kernel_binding.value.to_dict()
+        if self.owner_schedule.present:
+            payload["owner_schedule"] = self.owner_schedule.value.to_dict()
+        if self.kv_pointwise_kind.present:
+            payload["kv_pointwise_kind"] = self.kv_pointwise_kind.value
+        if self.speculative_role.present:
+            payload["speculative_role"] = self.speculative_role.value
         if include_work:
             payload.update({
                 "flops": self.flops, "hbm_bytes": self.hbm_bytes,
@@ -1042,6 +1494,269 @@ class OpSpec:
             if self.matrix_flops:
                 payload["matrix_flops"] = dict(self.matrix_flops)
         return payload
+
+    def wire_fields(self, encode: WireEncoder) -> JsonObject:
+        return {
+            "op_id": encode(self.op_id),
+            "family": encode(self.family),
+            "phase": encode(self.phase),
+            "stage": encode(self.stage),
+            "layer": encode(self.layer),
+            "requests": encode(self.requests),
+            "semantic_shape": encode(self.semantic_shape),
+            "local_shape": encode(self.local_shape),
+            "padded_shape": encode(self.padded_shape),
+            "launch_shape": encode(self.launch_shape),
+            "flops": encode(self.flops),
+            "hbm_bytes": encode(self.hbm_bytes),
+            "mte2_bytes": encode(self.mte2_bytes),
+            "mte3_bytes": encode(self.mte3_bytes),
+            "vector_ops": encode(self.vector_ops),
+            "link_bytes": encode(self.link_bytes),
+            "link_scope": encode(self.link_scope),
+            "deps": encode(self.deps),
+            "recipe": encode(self.recipe),
+            "coverage": encode(self.coverage),
+            "notes": encode(self.notes),
+            "dtype": encode(self.dtype),
+            "layout": encode(self.layout),
+            "returns": encode(self.returns),
+            "stream": encode(self.stream),
+            "matrix_flops": encode(self.matrix_flops),
+            "source_boundary": encode(self.source_boundary),
+            "precision_abi": encode(self.precision_abi),
+            "kernel_binding": encode(self.kernel_binding),
+            "owner_schedule": encode(self.owner_schedule),
+            "kv_pointwise_kind": encode(self.kv_pointwise_kind),
+            "speculative_role": encode(self.speculative_role),
+            **self._typed_wire_fields(encode),
+        }
+
+    def _typed_wire_fields(self, encode: WireEncoder) -> JsonObject:
+        fields: JsonObject = {}
+        if self.semantics.present:
+            fields["semantics"] = encode(self.semantics)
+        if self.capture.present:
+            fields["capture"] = encode(self.capture)
+        if self.ports != EMPTY_OP_PORT_CONTRACT:
+            fields["ports"] = encode(self.ports)
+        if self.quant != EMPTY_OP_QUANT_CONTRACT:
+            fields["quant"] = encode(self.quant)
+        if self.sharding != EMPTY_OP_SHARDING_CONTRACT:
+            fields["sharding"] = encode(self.sharding)
+        if self.execution != EMPTY_OP_EXECUTION_CONTRACT:
+            fields["execution"] = encode(self.execution)
+        if self.matrix_flops_typed:
+            fields["matrix_flops_typed"] = encode(self.matrix_flops_typed)
+        if self.port_precision_reqs:
+            fields["port_precision_reqs"] = encode(self.port_precision_reqs)
+        return fields
+
+
+_SourceBoundary = Literal["", "kernel", "call"]
+_SOURCE_BOUNDARIES: tuple[_SourceBoundary, ...] = ("", "kernel", "call")
+_Value = TypeVar("_Value")
+_LiteralValue = TypeVar("_LiteralValue", bound=str)
+
+
+def _require_text(value: JsonValue, key: str) -> str:
+    if not isinstance(value, str):
+        raise ModelingError(f"invalid_fusion_phase:{key}")
+    return value
+
+
+def _read_literal(value: JsonValue, allowed: Iterable[_LiteralValue], key: str) -> _LiteralValue:
+    for candidate in allowed:
+        if value == candidate:
+            return candidate
+    raise ModelingError(f"invalid_fusion_phase:{key}")
+
+
+@dataclass(frozen=True, slots=True)
+class _WireField:
+    name: str
+    value: _FrozenWireValue
+
+
+_FrozenWireValue: TypeAlias = (
+    "JsonNull | bool | int | float | str | tuple[_FrozenWireValue, ...] | _WireRecord"
+)
+
+
+def _freeze_wire_value(value: JsonValue) -> _FrozenWireValue:
+    if isinstance(value, dict):
+        return _WireRecord.from_mapping(value)
+    if isinstance(value, (tuple, list)):
+        return tuple(map(_freeze_wire_value, value))
+    return value
+
+
+def _thaw_wire_value(value: _FrozenWireValue) -> JsonValue:
+    if isinstance(value, _WireRecord):
+        return dict(value)
+    if isinstance(value, tuple):
+        return list(map(_thaw_wire_value, value))
+    return value
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class _WireRecord(Mapping[str, JsonValue]):
+    """Immutable snapshot of a diagnostic or ingress wire object."""
+
+    fields: tuple[_WireField, ...]
+
+    @classmethod
+    def from_mapping(cls, values: Mapping[str, JsonValue]) -> _WireRecord:
+        return cls(tuple(_WireField(name, _freeze_wire_value(value)) for name, value in values.items()))
+
+    def __getitem__(self, key: str) -> JsonValue:
+        for entry in self.fields:
+            if entry.name == key:
+                return _thaw_wire_value(entry.value)
+        raise KeyError(key)
+
+    def __iter__(self) -> Iterator[str]:
+        return (entry.name for entry in self.fields)
+
+    def __len__(self) -> int:
+        return len(self.fields)
+
+    def to_dict(self) -> JsonObject:
+        return {entry.name: _thaw_wire_value(entry.value) for entry in self.fields}
+
+
+@dataclass(frozen=True, slots=True)
+class _FusionFields:
+    values: _WireRecord
+
+    @classmethod
+    def from_mapping(cls, values: Mapping[str, JsonValue]) -> _FusionFields:
+        return cls(_WireRecord.from_mapping(values))
+
+    def text(self, key: str, default: str = "") -> str:
+        return _require_text(self.values.get(key, default), key)
+
+    def texts(self, key: str) -> tuple[str, ...]:
+        return tuple(_require_text(value, key) for value in wire_array(self.values.get(key, []), key))
+
+    def shape(self, key: str) -> tuple[int, ...]:
+        return tuple(wire_integer(value, key) for value in wire_array(self.values.get(key, []), key))
+
+    def integer(self, key: str) -> int:
+        return wire_integer(self.values[key], key)
+
+    def number(self, key: str) -> float:
+        return wire_number(self.values.get(key, 0.0), key)
+
+    def mapping(self, key: str) -> JsonObject:
+        return wire_mapping(self.values.get(key, {}), key)
+
+    def literal(self, key: str, allowed: Iterable[_LiteralValue], default: str = "") -> _LiteralValue:
+        return _read_literal(self.values.get(key, default), allowed, key)
+
+    def literal_slot(self, key: str, allowed: Iterable[_LiteralValue]) -> Slot[_LiteralValue]:
+        value = self.values.get(key, JsonNull.NULL)
+        return EMPTY_SLOT if is_wire_null(value) else Slot.of(_read_literal(value, allowed, key))
+
+    def scalar_slot(self, key: str, kind: type[_Value]) -> Slot[_Value]:
+        value = self.values.get(key, JsonNull.NULL)
+        if is_wire_null(value):
+            return EMPTY_SLOT
+        if isinstance(value, kind) and (kind is bool or not isinstance(value, bool)):
+            return Slot.of(value)
+        raise ModelingError(f"invalid_fusion_phase:{key}")
+
+    def resource_id(self, key: str) -> Slot[ResourceKey]:
+        value = self.values.get(key, JsonNull.NULL)
+        if is_wire_null(value):
+            return EMPTY_SLOT
+        if isinstance(value, str):
+            return Slot.of(ResourceKey(value))
+        return Slot.of(ResourceKey(_FusionFields.from_mapping(wire_mapping(value, key)).text("value")))
+
+    def subrecord(self, key: str, decode: Callable[[_FusionFields], _Value]) -> Slot[_Value]:
+        value = self.values.get(key, JsonNull.NULL)
+        return EMPTY_SLOT if is_wire_null(value) else Slot.of(decode(_FusionFields.from_mapping(wire_mapping(value, key))))
+
+
+def _decode_phase_weight_quant(row: _FusionFields) -> WeightQuantContract:
+    return WeightQuantContract(
+        dynamic_act=row.scalar_slot("dynamic_act", bool), msd_scale_bias=row.scalar_slot("msd_scale_bias", bool),
+        pack_format=row.scalar_slot("pack_format", str).map(op_enums.parse_weight_pack_format), quant_format_id=row.resource_id("quant_format_id"),
+        quant_mode=row.scalar_slot("quant_mode", str).map(op_enums.parse_quant_mode), packed_fp4_per_byte=row.scalar_slot("packed_fp4_per_byte", int),
+        packed_int4_per_byte=row.scalar_slot("packed_int4_per_byte", int),
+        second_level_scale_bits=row.scalar_slot("second_level_scale_bits", int),
+        transform_bytes=row.scalar_slot("transform_bytes", int), weight_only_bits=row.scalar_slot("weight_only_bits", int),
+        storage_scale_format=row.scalar_slot("storage_scale_format", str).map(op_enums.parse_scale_format),
+    )
+
+
+def _decode_phase_precision(row: _FusionFields) -> TensorPrecisionABI:
+    return TensorPrecisionABI(
+        linear_method=row.literal("linear_method", LINEAR_METHODS),
+        input_dtype=row.text("input_dtype"), weight_dtype=row.text("weight_dtype"),
+        output_dtype=row.text("output_dtype"), compute_dtype=row.text("compute_dtype"),
+        accum_dtype=row.text("accum_dtype", "fp32"), weight_layout=row.text("weight_layout", "ND"),
+        weight_block=row.shape("weight_block"), weight_scale_dtype=row.text("weight_scale_dtype"),
+        weight_scale_bytes=row.integer("weight_scale_bytes"),
+        act_group_size=row.integer("act_group_size"), act_scale_dtype=row.text("act_scale_dtype"),
+        act_scale_pack=row.text("act_scale_pack"),
+        explicit_cast_on_entry=row.text("explicit_cast_on_entry"),
+        explicit_cast_on_exit=row.text("explicit_cast_on_exit"),
+        activation_quant_mode=row.literal("activation_quant_mode", _QUANT_MODES, "none"),
+        weight_offset_dtype=row.text("weight_offset_dtype"),
+        weight_quant=row.subrecord("weight_quant", _decode_phase_weight_quant).value_or(EMPTY_WEIGHT_QUANT_CONTRACT),
+    )
+
+
+def _decode_phase_source(row: _FusionFields) -> SourceRef:
+    return SourceRef(
+        row.text("repository"), row.text("revision"), row.text("relative_path"), row.text("source_sha256"),
+    )
+
+
+def _decode_phase_binding(row: _FusionFields) -> KernelBinding:
+    return KernelBinding(
+        row.text("kernel_id"), row.literal("backend", KERNEL_BACKENDS), row.text("arch_family"),
+        row.text("submodule"), row.text("macro_module"),
+        readiness=row.literal("readiness", KERNEL_READINESS_VALUES),
+        source_ref=row.subrecord("source_ref", _decode_phase_source),
+        recipe_id=row.text("recipe_id"), template_id=row.text("template_id"),
+    )
+
+
+def _decode_phase_schedule(row: _FusionFields) -> OwnerScheduleSpec:
+    residency = _FusionFields.from_mapping(row.mapping("residency"))
+    phases = (
+        _FusionFields.from_mapping(wire_mapping(value, "serial_phases"))
+        for value in wire_array(row.values.get("serial_phases", []), "serial_phases")
+    )
+    return OwnerScheduleSpec(
+        owner_kind=row.literal("owner_kind", OWNER_KINDS),
+        tiling_strategy=row.text("tiling_strategy"), parallel_axis=row.text("parallel_axis"),
+        work_tiles=row.integer("work_tiles"), launched_owners=row.integer("launched_owners"),
+        active_owners=row.integer("active_owners"), total_owners=row.integer("total_owners"),
+        max_tiles_per_owner=row.integer("max_tiles_per_owner"),
+        residency=OwnerMemoryResidency(
+            ub_live_bytes=residency.integer("ub_live_bytes"),
+            ub_capacity_bytes=residency.integer("ub_capacity_bytes"),
+            spill_reload_passes=residency.integer("spill_reload_passes"),
+            owner_mte2_bytes=residency.number("owner_mte2_bytes"),
+            owner_mte3_bytes=residency.number("owner_mte3_bytes"),
+            shared_hbm_read_bytes=residency.number("shared_hbm_read_bytes"),
+            shared_hbm_write_bytes=residency.number("shared_hbm_write_bytes"),
+            l2_admission_mode=residency.literal("l2_admission_mode", L2_ADMISSION_MODES, "reuse"),
+        ),
+        serial_phases=tuple(
+            SerialPhaseSpec(
+                name=phase.text("name"), pipe=phase.literal("pipe", SERIAL_PHASE_PIPES),
+                owner_work=phase.number("owner_work"), unit=phase.literal("unit", SERIAL_PHASE_UNITS),
+                dependent_chain_steps=phase.integer("dependent_chain_steps"),
+                overlap_with=phase.texts("overlap_with"),
+            ) for phase in phases
+        ),
+        dispatch_envelope_source=row.text("dispatch_envelope_source"),
+    )
 
 
 @dataclass(frozen=True)
@@ -1071,12 +1786,12 @@ class RoutingStats:
     #: Binomial inclusion moments: expected active experts and expected
     #: aligned rows.  These are statistical work identities, not integer shapes.
     expected_active_experts: float = 0.0
-    expected_padded_rows: float | None = None
+    expected_padded_rows: Slot[float] = EMPTY_SLOT
     expected_padded_rows_status: str = "unknown"
     #: Global expert ids of the rank whose counts are reported, in local order.
     local_expert_ids: tuple[int, ...] = ()
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> JsonObject:
         return {
             "routing_tokens": self.routing_tokens,
             "local_routing_tokens": self.local_routing_tokens,
@@ -1097,18 +1812,37 @@ class RoutingStats:
         }
 
 
-@dataclass(frozen=True)
-class IterationWork:
+@dataclass(frozen=True, slots=True)
+class ContextParallelIterationWork:
+    """Rank-local context-parallel work before physical lowering."""
+
+    strategy: str
+    pcp: int
+    dcp: int
+    logical_pairs: int
+    local_pairs: int
+    local_rows: int
+
+    def wire_fields(self, encode: WireEncoder) -> JsonObject:
+        return {
+            "strategy": encode(self.strategy), "pcp": encode(self.pcp), "dcp": encode(self.dcp),
+            "logical_pairs": encode(self.logical_pairs), "local_pairs": encode(self.local_pairs),
+            "local_rows": encode(self.local_rows),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class _IterationWorkFields:
     ops: tuple[OpSpec, ...]
     plan: IterationPlan
     stage_count: int
     valid_tokens: int
     padded_tokens: int
-    graph_bucket: int | None
+    graph_bucket: Slot[int]
     mode: str
     recipe: str
-    routing: RoutingStats | None = None
-    recipe_guards: tuple[dict[str, Any], ...] = ()
+    routing: Slot[RoutingStats] = EMPTY_SLOT
+    recipe_guard_entries: tuple[_WireRecord, ...] = ()
     notes: tuple[str, ...] = ()
     #: Replay scope for this iteration: ``none``, ``full`` or ``piecewise``.
     #: PIECEWISE captures the non-attention subgraph and leaves attention/split
@@ -1116,42 +1850,93 @@ class IterationWork:
     replay_scope: str = ""
     #: Declared splitting_ops for PIECEWISE; ``None`` uses the target default
     #: attention boundary.
-    splitting_ops: tuple[str, ...] | None = None
+    splitting_ops: Slot[tuple[str, ...]] = EMPTY_SLOT
     #: Rank-local token count when the execution plan splits the batch (PCP).
     #: ``valid_tokens`` stays the client-visible global count so throughput and
     #: padding accounting are not rewritten by a rank-local view.
     local_tokens: int = 0
-    #: Declared plan/work record (strategy, degrees, pairs, local rows).  Kept
-    #: separate from the prediction plan so an execution trace can be audited
-    #: without re-deriving the split.
-    cp_work: tuple[tuple[str, Any], ...] = ()
-    #: Comm buffers/collectives this iteration's plan requires.
-    cp_comm: tuple[tuple[str, Any], ...] = ()
-    implementation_selections: tuple[dict[str, Any], ...] = ()
+    implementation_selection_entries: tuple[_WireRecord, ...] = ()
+    context_parallel_work: Slot[ContextParallelIterationWork] = EMPTY_SLOT
+    context_parallel_collectives: tuple[OpShardingContract, ...] = ()
 
-    def to_dict(self, *, include_ops: bool = True) -> dict[str, Any]:
-        payload = {
+
+@dataclass(frozen=True, slots=True, init=False)
+class IterationWork(_IterationWorkFields):
+    def __init__(
+        self,
+        ops: tuple[OpSpec, ...],
+        plan: IterationPlan,
+        stage_count: int,
+        valid_tokens: int,
+        padded_tokens: int,
+        graph_bucket: Slot[int],
+        mode: str,
+        recipe: str,
+        routing: Slot[RoutingStats] = EMPTY_SLOT,
+        recipe_guards: Iterable[Mapping[str, JsonValue]] | None = None,
+        notes: tuple[str, ...] = (),
+        replay_scope: str = '',
+        splitting_ops: Slot[tuple[str, ...]] = EMPTY_SLOT,
+        local_tokens: int = 0,
+        implementation_selections: Iterable[Mapping[str, JsonValue]] | None = None,
+        context_parallel_work: Slot[ContextParallelIterationWork] = EMPTY_SLOT,
+        context_parallel_collectives: tuple[OpShardingContract, ...] = (),
+        *,
+        recipe_guard_entries: tuple[_WireRecord, ...] = (),
+        implementation_selection_entries: tuple[_WireRecord, ...] = (),
+    ) -> None:
+        _IterationWorkFields.__init__(
+            self,
+            ops=ops,
+            plan=plan,
+            stage_count=stage_count,
+            valid_tokens=valid_tokens,
+            padded_tokens=padded_tokens,
+            graph_bucket=graph_bucket,
+            mode=mode,
+            recipe=recipe,
+            routing=routing,
+            recipe_guard_entries=tuple(map(_WireRecord.from_mapping, recipe_guards)) if recipe_guards is not None else recipe_guard_entries,
+            notes=notes,
+            replay_scope=replay_scope,
+            splitting_ops=splitting_ops,
+            local_tokens=local_tokens,
+            implementation_selection_entries=tuple(map(_WireRecord.from_mapping, implementation_selections)) if implementation_selections is not None else implementation_selection_entries,
+            context_parallel_work=context_parallel_work,
+            context_parallel_collectives=context_parallel_collectives,
+        )
+
+    @property
+    def recipe_guards(self) -> tuple[JsonObject, ...]:
+        return tuple(row.to_dict() for row in self.recipe_guard_entries)
+
+    @property
+    def implementation_selections(self) -> tuple[JsonObject, ...]:
+        return tuple(row.to_dict() for row in self.implementation_selection_entries)
+
+    def to_dict(self, *, include_ops: bool = True) -> JsonObject:
+        payload: JsonObject = {
             "iteration": self.plan.iteration,
             "mode": self.mode,
             "recipe": self.recipe,
             "valid_tokens": self.valid_tokens,
             "padded_tokens": self.padded_tokens,
             "padding_tokens": self.padded_tokens - self.valid_tokens,
-            "graph_bucket": self.graph_bucket,
+            "graph_bucket": slot_wire_value(self.graph_bucket),
             "replay_scope": self.replay_scope,
             "stage_count": self.stage_count,
-            "routing": self.routing.to_dict() if self.routing is not None else None,
-            "recipe_guards": [dict(item) for item in self.recipe_guards],
+            "routing": self.routing.value.to_dict() if self.routing.present else JsonNull.NULL,
+            "recipe_guards": list(self.recipe_guards),
             "notes": list(self.notes),
-            "requests": [view.to_dict() for view in self.plan.requests],
+            "requests": [project_json(view.to_dict()) for view in self.plan.requests],
             "implementation_selections": list(self.implementation_selections),
         }
         if self.local_tokens:
             payload["local_tokens"] = int(self.local_tokens)
-        if self.cp_work:
-            payload["cp_work"] = dict(self.cp_work)
-        if self.cp_comm:
-            payload["cp_comm"] = [dict(self.cp_comm)]
+        if self.context_parallel_work.present:
+            payload["context_parallel_work"] = project_json(self.context_parallel_work.value)
+        if self.context_parallel_collectives:
+            payload["context_parallel_collectives"] = project_json(self.context_parallel_collectives)
         if include_ops:
             payload["ops"] = [op.to_dict() for op in self.ops]
         return payload
@@ -1165,16 +1950,12 @@ __all__ = [
     "FieldDisposition", "IterationWork", "KernelBackend", "KernelBinding",
     "KernelReadiness", "L2AdmissionMode", "LinearMethod", "OpSpec",
     "OwnerKind", "OwnerMemoryResidency", "OwnerScheduleSpec",
-    "ProgramFragment", "ResourcePolicy", "RoutingStats", "SemanticAttr",
+    "ProgramFragment", "ResourcePolicy", "RoutingStats",
     "SemanticRef", "SerialPhasePipe", "SerialPhaseSpec", "SerialPhaseUnit",
     "StateEffect", "TensorPrecisionABI", "WorkItem", "WorkSet",
 ]
 
 
-INPUT_PORTS_KEY = "fusion_input_ports"
-RETAINED_PORTS_KEY = "retained_ports"
-CONTROL_METADATA_KEYS = ("control_deps", "control_inputs", "barrier_after",
-                         "event_deps", "barrier_deps")
 _CONTROL_FAMILIES = frozenset({"event", "barrier"})
 
 
@@ -1186,154 +1967,72 @@ class RetainedPort:
     dtype: str
     shape: tuple[int, ...]
     layout: str
-    storage_bytes: int | None
+    storage_bytes: Slot[int]
     public: bool = False
 
-    def metadata_record(self) -> tuple:
-        return (self.port_id, self.dtype, tuple(self.shape), self.layout,
-                self.storage_bytes, bool(self.public))
+
+_PortDeclaration: TypeAlias = OpSpec | OpPortContract
+_PortEntries: TypeAlias = tuple[tuple[str, str], ...]
+_TypedPortEntries: TypeAlias = tuple[PortBindingRecord, ...]
 
 
-def _sanitize(value: str) -> str:
-    text = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in str(value))
-    return text.strip("_") or "value"
+def rewritten_control_edges(
+    edges: tuple[ControlEdgeRecord, ...], replacements: Mapping[str, tuple[str, ...]],
+) -> tuple[ControlEdgeRecord, ...]:
+    """Redirect typed control predecessors in order, retaining their first source."""
+    rewritten: dict[tuple[ControlEdgeKind, str], ControlEdgeRecord] = {}
+    for edge in edges:
+        predecessor = edge.predecessor.value
+        for parent in replacements.get(predecessor, (predecessor,)):
+            identity = edge.kind, parent
+            if identity in rewritten:
+                continue
+            rewritten[identity] = edge if parent == predecessor else replace(
+                edge, predecessor=NodeId(parent),
+                rewritten_from=Slot.of(edge.rewritten_from.value_or(edge.predecessor)),
+            )
+    return tuple(rewritten.values())
 
 
-def retained_interface(analysis, member_specs: tuple):
-    """Primary retained output interface, or ``None`` for a helper region."""
-    retained = tuple(getattr(analysis, "retained_outputs", ()))
-    primary = []
-    for value_id in retained:
-        value = analysis.values.get(value_id)
-        if value is None or value.producer is None:
-            continue
-        producer = analysis.ops.get(value.producer)
-        if producer is None or not producer.outputs:
-            continue
-        if producer.outputs[0] != value_id:
-            continue
-        primary.append(value)
-    interfaces = {(value.dtype, tuple(value.shape), value.layout)
-                  for value in primary}
-    if len(interfaces) > 1:
-        raise ValueError("retained_output_interface_mismatch")
-    if not primary:
-        return None, None
-    value = primary[-1]
-    spec = next((item for item in member_specs
-                 if item.op_id == value.producer), None)
-    return value, spec
+def _port_contract(declaration: _PortDeclaration) -> OpPortContract:
+    return declaration.ports if isinstance(declaration, OpSpec) else declaration
 
 
-def _member_key(value) -> str:
-    producer = str(value.producer or value.value_id)
-    key = _sanitize(producer)
-    if value.value_id.startswith(producer + ":"):
-        suffix = value.value_id[len(producer) + 1:]
-        if suffix and suffix != "out":
-            key = f"{key}_{_sanitize(suffix)}"
-    return key
+def declared_control_order(declaration: _PortDeclaration) -> tuple[str, ...]:
+    """Union the control predecessors in first-occurrence order."""
+    edges = _port_contract(declaration).control_edges.value_or(())
+    return tuple(dict.fromkeys((edge.predecessor.value for edge in edges), False))
 
 
-def retained_ports(analysis, member_specs: tuple, fused_id: str
-                   ) -> tuple[tuple[RetainedPort, ...], dict[str, str], Any]:
-    """Distinct named ports for every retained live-out, in causal order."""
-    primary_value, _primary_spec = retained_interface(analysis, member_specs)
-    primary_id = primary_value.value_id if primary_value is not None else ""
-    records: list[RetainedPort] = []
-    value_port: dict[str, str] = {}
-    used: set[str] = set()
-    for value_id in getattr(analysis, "retained_outputs", ()):
-        value = analysis.values.get(value_id)
-        if value is None or value_id in value_port:
-            continue
-        if value_id == primary_id:
-            port_id = f"{fused_id}:out"
-        else:
-            stem = _member_key(value)
-            port_id = f"{fused_id}:{stem}_out"
-            serial = 2
-            while port_id in used:
-                port_id = f"{fused_id}:{stem}_out_{serial}"
-                serial += 1
-        used.add(port_id)
-        value_port[value_id] = port_id
-        records.append(RetainedPort(
-            value_id=value_id, port_id=port_id, dtype=value.dtype,
-            shape=tuple(int(dim) for dim in value.shape), layout=value.layout,
-            storage_bytes=(int(value.storage_bytes)
-                           if value.storage_bytes is not None else None),
-            public=bool(getattr(value, "public", False))))
-    return tuple(records), value_port, primary_value
+def input_port_entries(declaration: _PortDeclaration) -> _PortEntries:
+    """All explicit operand occurrences, including positional repeats."""
+    bindings = _port_contract(declaration).input_bindings.value_or(())
+    return tuple((entry.producer.value, entry.port.value) for entry in bindings)
 
 
-def metadata_pairs(metadata):
-    """Walk mappings or raw pair sequences without collapsing repeated keys."""
-    return metadata.items() if isinstance(metadata, Mapping) else metadata
-
-
-def replace_scalar_metadata(metadata, **updates) -> tuple:
-    """Replace selected scalar keys, preserving every unrelated raw pair."""
-    kept = tuple((key, value) for key, value in metadata_pairs(metadata)
-                 if key not in updates)
-    return (*kept, *updates.items())
-
-
-def _metadata_records(metadata, key):
-    """Records from every sequence-valued declaration of ``key``, in order."""
-    for name, value in metadata_pairs(metadata):
-        if name == key and isinstance(value, (tuple, list)):
-            yield from value
-
-
-def control_value_names(value) -> tuple[str, ...]:
-    """Names in one supported control declaration; mapping values are payloads."""
-    if isinstance(value, str):
-        return (value,)
-    if isinstance(value, (tuple, list, Mapping)):
-        return tuple(str(item) for item in value)
-    return ()
-
-
-def declared_control_order(metadata) -> tuple[str, ...]:
-    """Union every raw control declaration in first-occurrence order."""
-    return tuple(dict.fromkeys(
-        name for key, value in metadata_pairs(metadata)
-        if key in CONTROL_METADATA_KEYS
-        for name in control_value_names(value) if name))
-
-
-def input_port_entries(metadata) -> tuple[tuple[str, str], ...]:
-    """All explicit operand occurrences; positional repeats remain intact."""
-    entries = []
-    for item in _metadata_records(metadata, INPUT_PORTS_KEY):
-        if isinstance(item, (tuple, list)) and len(item) == 2:
-            dep, port = str(item[0]), str(item[1])
-            if dep and port:
-                entries.append((dep, port))
-    return tuple(entries)
-
-
-def declared_control_names(metadata) -> frozenset[str]:
+def declared_control_names(declaration: _PortDeclaration) -> frozenset[str]:
     """Names the operator explicitly declares as scheduling-only controls."""
-    return frozenset(declared_control_order(metadata))
+    return frozenset(declared_control_order(declaration))
 
 
-def is_control_node(node_id: str, ops_by_name: Mapping | None = None) -> bool:
+EMPTY_OP_INDEX: Mapping[str, OpSpec] = MappingProxyType({})
+
+
+def is_control_node(node_id: str, ops_by_name: Mapping[str, OpSpec] = EMPTY_OP_INDEX) -> bool:
     """True when ``node_id`` names an event/barrier scheduling node."""
     if str(node_id).startswith(("event:", "barrier:")):
         return True
-    node = (ops_by_name or {}).get(node_id)
-    return getattr(node, "family", "") in _CONTROL_FAMILIES
+    node = ops_by_name.get(node_id)
+    return node is not None and node.family in _CONTROL_FAMILIES
 
 
-def control_dependency_names(op, ops_by_name: Mapping | None = None
+def control_dependency_names(op: OpSpec, ops_by_name: Mapping[str, OpSpec] = EMPTY_OP_INDEX
                              ) -> frozenset[str]:
     """The one canonical data-vs-control dependency classifier.
 
     Projection and the positional-port helpers both call this function, so a
     dependency can never be control in one place and a tensor in the other.  A
-    dependency is control when the operator declares it in its control metadata,
+    dependency is control when the operator declares it as a control edge,
     when it is an explicit ``control:*`` node, or when it names an event/barrier
     node that the operator did not bind as an explicit data port.  A caller may
     therefore still author ``family='event'`` nodes and explicitly bind one as
@@ -1345,10 +2044,9 @@ def control_dependency_names(op, ops_by_name: Mapping | None = None
     one fused id, and the surviving data port must not be erased by that merged
     control declaration.  The name stays a scheduling ``deps`` edge either way.
     """
-    metadata = getattr(op, "metadata", ())
-    explicit = {dep for dep, _port in input_port_entries(metadata)}
-    names = set(declared_control_names(metadata))
-    for dep in getattr(op, "deps", ()):
+    explicit = {dep for dep, _port in input_port_entries(op)}
+    names = set(declared_control_names(op))
+    for dep in op.deps:
         dep = str(dep)
         if dep.startswith("control:") or (is_control_node(dep, ops_by_name)
                                           and dep not in explicit):
@@ -1356,9 +2054,9 @@ def control_dependency_names(op, ops_by_name: Mapping | None = None
     return frozenset(names - explicit)
 
 
-def rewritten_dependencies(op, positions: tuple[tuple[str, str], ...],
+def rewritten_dependencies(op: OpSpec, positions: tuple[tuple[str, str], ...],
                            replacements: Mapping[str, str],
-                           ops_by_name: Mapping | None = None) -> tuple[str, ...]:
+                           ops_by_name: Mapping[str, OpSpec] = EMPTY_OP_INDEX) -> tuple[str, ...]:
     """Rebuild scheduling ``deps`` without promoting or deleting controls.
 
     ``positions`` is the authoritative positional *data* operand sequence.
@@ -1370,15 +2068,14 @@ def rewritten_dependencies(op, positions: tuple[tuple[str, str], ...],
     """
     data = [str(dep) for dep, _port in positions]
     controls = control_dependency_names(op, ops_by_name)
-    deps = [str(dep) for dep in getattr(op, "deps", ())]
+    deps = [str(dep) for dep in op.deps]
     ordered = [dep for dep in deps if dep in controls or dep in data]
     ordered.extend(dep for dep in deps if dep not in ordered)
     ordered.extend(dep for dep in data if dep not in ordered)
-    return tuple(dict.fromkeys(
-        str(replacements.get(dep, dep)) for dep in ordered))
+    return tuple({replacements.get(dep, dep): True for dep in ordered})
 
 
-def operand_ports(deps: tuple[str, ...], metadata: Mapping
+def operand_ports(deps: tuple[str, ...], declaration: _PortDeclaration
                   ) -> tuple[tuple[str, str, bool], ...]:
     """Consumed port for every dependency occurrence, in operand order.
 
@@ -1390,7 +2087,7 @@ def operand_ports(deps: tuple[str, ...], metadata: Mapping
     bindings can be preserved without materializing synthetic entries.
     """
     pending: dict[str, list[str]] = {}
-    for dep, port in input_port_entries(metadata):
+    for dep, port in input_port_entries(declaration):
         pending.setdefault(dep, []).append(port)
     counts: dict[str, int] = {}
     for dep in deps:
@@ -1412,7 +2109,7 @@ def operand_ports(deps: tuple[str, ...], metadata: Mapping
     return tuple(found)
 
 
-def full_operand_ports(op, ops_by_name: Mapping | None = None
+def full_operand_ports(op: OpSpec, ops_by_name: Mapping[str, OpSpec] = EMPTY_OP_INDEX
                        ) -> tuple[tuple[str, str], ...]:
     """Complete global positional *data* operands of one operator.
 
@@ -1432,12 +2129,11 @@ def full_operand_ports(op, ops_by_name: Mapping | None = None
     ``0 .. len(data_deps) - 1``, filling that position with its declared port or
     the producer's primary ``:out`` port.  Nothing here mutates the operator.
     """
-    deps = tuple(str(dep) for dep in getattr(op, "deps", ()))
-    metadata = getattr(op, "metadata", ())
+    deps = tuple(str(dep) for dep in op.deps)
     controls = control_dependency_names(op, ops_by_name)
     data_deps = tuple(dep for dep in deps if dep not in controls)
-    implied = operand_ports(data_deps, metadata)
-    explicit = input_port_entries(metadata)
+    implied = operand_ports(data_deps, op)
+    explicit = input_port_entries(op)
     if explicit and len(explicit) >= len(implied) \
             and set(data_deps) <= {dep for dep, _port in explicit}:
         # Preserve the complete declared sequence verbatim: it can carry more
@@ -1446,52 +2142,89 @@ def full_operand_ports(op, ops_by_name: Mapping | None = None
     return tuple((dep, port) for dep, port, _explicit in implied)
 
 
-def replace_input_ports(metadata: tuple,
-                        entries: tuple[tuple[str, str], ...]) -> tuple:
-    """Replace every declared operand binding with ``entries``."""
-    kept = tuple((key, value) for key, value in metadata_pairs(metadata)
-                 if key != INPUT_PORTS_KEY)
-    if not entries:
-        return kept
-    return (*kept, (INPUT_PORTS_KEY, tuple(entries)))
+@overload
+def replace_input_ports(declaration: OpSpec, entries: _PortEntries | _TypedPortEntries) -> OpSpec: ...
 
 
-def merge_input_ports(metadata: tuple, entries: tuple[tuple[str, str], ...]
-                      ) -> tuple:
-    """Append new producer-port bindings without disturbing earlier ones."""
-    if not entries:
-        return metadata
-    return replace_input_ports(metadata, (*input_port_entries(metadata), *entries))
+@overload
+def replace_input_ports(declaration: OpPortContract, entries: _PortEntries | _TypedPortEntries) -> OpPortContract: ...
 
 
-def event_control_rewrite(op, replacements: Mapping[str, str],
-                          ops_by_name: Mapping | None = None
-                          ) -> tuple[tuple[str, ...], tuple]:
-    """Split a cross-stream rewrite into control deps and data operands.
-
-    A generated ``event:wait:*`` is a scheduling/control edge, never a tensor.
-    The complete positional data-operand sequence is materialized from the
-    operator *before* any producer in ``deps`` is replaced, using the shared
-    :func:`control_dependency_names` classifier, so projection still resolves
-    the original producer ports (including a repeated occurrence) and an
-    existing caller control event is never promoted to a tensor operand.  Only
-    the scheduling tuple is deduplicated; the ordered expression is kept
-    verbatim.  An already-materialized ``fusion_input_ports`` sequence is
-    preserved unchanged.
-    """
-    deps = tuple(dict.fromkeys(str(replacements.get(dep, dep))
-                               for dep in getattr(op, "deps", ())))
-    metadata = replace_input_ports(getattr(op, "metadata", ()),
-                                   full_operand_ports(op, ops_by_name))
-    return deps, metadata
+def replace_input_ports(
+    declaration: _PortDeclaration, entries: _PortEntries | _TypedPortEntries,
+) -> _PortDeclaration:
+    """Replace the ordered operand bindings, including an explicitly empty declaration."""
+    if isinstance(declaration, OpSpec):
+        return declaration.with_ports(replace_input_ports(declaration.ports, entries))
+    records = tuple(
+        entry if isinstance(entry, PortBindingRecord) else PortBindingRecord(NodeId(entry[0]), PortName(entry[1]))
+        for entry in entries
+    )
+    return replace(declaration, input_bindings=Slot.of(records))
 
 
-def restore_input_ports(metadata: tuple,
-                        origins: Mapping[str, tuple[str, ...]]) -> tuple:
+@overload
+def merge_input_ports(declaration: OpSpec, entries: _PortEntries | _TypedPortEntries) -> OpSpec: ...
+
+
+@overload
+def merge_input_ports(declaration: OpPortContract, entries: _PortEntries | _TypedPortEntries) -> OpPortContract: ...
+
+
+def merge_input_ports(
+    declaration: _PortDeclaration, entries: _PortEntries | _TypedPortEntries,
+) -> _PortDeclaration:
+    """Append producer-port bindings in occurrence order."""
+    pairs = tuple(
+        (entry.producer.value, entry.port.value) if isinstance(entry, PortBindingRecord) else entry
+        for entry in entries
+    )
+    if not pairs:
+        return declaration
+    merged = (*input_port_entries(declaration), *pairs)
+    if isinstance(declaration, OpSpec):
+        return replace_input_ports(declaration, merged)
+    return replace_input_ports(declaration, merged)
+
+
+def event_control_rewrite(
+    op: OpSpec, replacements: Mapping[str, str], ops_by_name: Mapping[str, OpSpec] = EMPTY_OP_INDEX,
+) -> tuple[tuple[str, ...], OpPortContract]:
+    """Rewrite scheduling dependencies while keeping the original tensor operands."""
+    deps = tuple(dict.fromkeys((replacements.get(dep, dep) for dep in op.deps), False))
+    entries = full_operand_ports(op, ops_by_name)
+    def rewrite_edge(edge: ControlEdgeRecord) -> ControlEdgeRecord:
+        predecessor = edge.predecessor.value
+        target = replacements.get(predecessor, predecessor)
+        if target == predecessor:
+            return edge
+        return ControlEdgeRecord(NodeId(target), edge.kind, Slot.of(edge.predecessor))
+
+    controls = op.ports.control_edges.value_or(())
+    already_declared = frozenset(edge.predecessor.value for edge in controls)
+    rewritten = tuple(rewrite_edge(edge) for edge in controls) + tuple(
+        ControlEdgeRecord(NodeId(replacements[dep]), "event_rewrite", Slot.of(NodeId(dep)))
+        for dep in dict.fromkeys(op.deps, False)
+        if dep not in already_declared and dep in replacements and replacements[dep] != dep
+    )
+    return deps, replace(replace_input_ports(op.ports, entries), control_edges=Slot.of(rewritten))
+
+
+@overload
+def restore_input_ports(declaration: OpSpec, origins: Mapping[str, tuple[str, ...]]) -> OpSpec: ...
+
+
+@overload
+def restore_input_ports(declaration: OpPortContract, origins: Mapping[str, tuple[str, ...]]) -> OpPortContract: ...
+
+
+def restore_input_ports(
+    declaration: _PortDeclaration, origins: Mapping[str, tuple[str, ...]],
+) -> _PortDeclaration:
     """Restore original producer ids when generated events are stripped."""
-    entries = input_port_entries(metadata)
+    entries = input_port_entries(declaration)
     if not entries or not origins:
-        return metadata
+        return declaration
     restored = []
     for dep, port in entries:
         origin = origins.get(dep)
@@ -1501,24 +2234,22 @@ def restore_input_ports(metadata: tuple,
             restored.append((origin[0], port))
     rewritten = tuple(restored)
     if rewritten == entries:
-        return metadata
-    return replace_input_ports(metadata, rewritten)
+        return declaration
+    if isinstance(declaration, OpSpec):
+        return replace_input_ports(declaration, rewritten)
+    return replace_input_ports(declaration, rewritten)
 
 
-def projected_ports(metadata) -> tuple[RetainedPort, ...]:
-    """Parse the retained-port records embedded in a fused ``OpSpec``."""
-    found = []
-    for item in _metadata_records(metadata, RETAINED_PORTS_KEY):
-        if not isinstance(item, (tuple, list)) or len(item) < 5:
-            continue
-        port_id, dtype, shape, layout, storage = item[:5]
-        public = bool(item[5]) if len(item) > 5 else False
-        found.append(RetainedPort(
-            value_id=str(port_id), port_id=str(port_id), dtype=str(dtype),
-            shape=tuple(int(dim) for dim in shape), layout=str(layout),
-            storage_bytes=(int(storage) if storage is not None else None),
-            public=public))
-    return tuple(found)
+def projected_ports(declaration: _PortDeclaration) -> tuple[RetainedPort, ...]:
+    """Project retained tensor outputs to the compatibility view."""
+    ports = _port_contract(declaration).retained_ports.value_or(())
+    return tuple(
+        RetainedPort(
+            value_id=port.value_id.value, port_id=port.port_id.value, dtype=port.dtype.value,
+            shape=port.shape, layout=port.layout, storage_bytes=port.storage_bytes, public=port.public,
+        )
+        for port in ports
+    )
 
 
 PCP_GDN_HUPDATE_RECIPE = "pcp_gdn_hupdate"
@@ -1530,21 +2261,46 @@ PCP_GDN_HUPDATE_ABIS = frozenset({
 
 
 @dataclass(frozen=True, slots=True)
-class Work:
+class _WorkAmount:
+    key: str
+    amount: float
+
+
+@dataclass(frozen=True, slots=True)
+class _WorkFields:
+    matrix_entries: tuple[_WorkAmount, ...]
+    resource_entries: tuple[_WorkAmount, ...]
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class Work(_WorkFields):
     """Matrix FLOPs by compute precision; other resources retain physical units."""
 
-    matrix: Mapping[str, float] = field(default_factory=dict)
-    resources: Mapping[str, float] = field(default_factory=dict)
-
-    def __post_init__(self):
-        if "cube" in self.resources:
+    def __init__(
+        self, matrix: Mapping[str, float] | None = None, resources: Mapping[str, float] | None = None, *,
+        matrix_entries: tuple[_WorkAmount, ...] = (), resource_entries: tuple[_WorkAmount, ...] = (),
+    ) -> None:
+        if matrix is not None:
+            matrix_entries = tuple(_WorkAmount(key, amount) for key, amount in sorted(matrix.items()))
+        if resources is not None:
+            resource_entries = tuple(_WorkAmount(key, amount) for key, amount in sorted(resources.items()))
+        if any(entry.key == "cube" for entry in resource_entries):
             raise ValueError("matrix_work_requires_explicit_precision")
-        if any(not math.isfinite(v) or v < 0
-               for v in (*self.matrix.values(), *self.resources.values())):
+        if any(not math.isfinite(entry.amount) or entry.amount < 0
+               for entry in (*matrix_entries, *resource_entries)):
             raise ValueError("physical_work_must_be_finite_and_nonnegative")
+        _WorkFields.__init__(self, matrix_entries, resource_entries)
+
+    @property
+    def matrix(self) -> Mapping[str, float]:
+        return {entry.key: entry.amount for entry in self.matrix_entries}
+
+    @property
+    def resources(self) -> Mapping[str, float]:
+        return {entry.key: entry.amount for entry in self.resource_entries}
 
     def __add__(self, other: Work) -> Work:
-        def merge(a, b):
+        def merge(a: Mapping[str, float], b: Mapping[str, float]) -> dict[str, float]:
             return {k: a.get(k, 0) + b.get(k, 0) for k in a.keys() | b.keys()}
         return Work(merge(self.matrix, other.matrix), merge(self.resources, other.resources))
 
@@ -1557,7 +2313,7 @@ class Work:
         """Extract canonical typed work from an untouched ``OpSpec`` declaration."""
         abi = op.precision_abi
         resolved_dtype = (
-            (abi.compute_dtype if abi else "")
+            (abi.value.compute_dtype if abi.present else "")
             or str(op.dtype or "")
             or str(default_dtype or "")
         )
@@ -1578,37 +2334,60 @@ class Work:
             value = float(amount or 0.0)
             if value:
                 resources[role] = resources.get(role, 0.0) + value
-        metadata = dict(op.metadata or ())
-        for key, role in (("mte1_bytes", "mte1"), ("fixpipe_bytes", "fixpipe")):
-            val = float(metadata.get(key, 0.0) or 0.0)
-            if val:
-                resources[role] = resources.get(role, 0.0) + val
-        for role, value in dict(metadata.get("resource_work", {})).items():
-            val = float(value)
-            if not val:
-                continue
-            role_name = str(role)
-            if role_name == "cube":
-                if not matrix:
-                    matrix[resolved_dtype] = val
-                continue
-            resources[role_name] = resources.get(role_name, 0.0) + val
+        terms = op.execution.lowering.resource_work.value_or(ResourceWorkTerms())
+        if not matrix:
+            matrix.update(terms.aic_flops)
+        for role, amount in (
+            ("hbm", terms.total_hbm_bytes), ("mte2_aic", terms.mte2_aic_bytes),
+            ("mte2_aiv", terms.mte2_aiv_bytes), ("mte3", terms.mte3_bytes),
+            ("vector", terms.total_aiv_ops), ("link", terms.hccl_bytes),
+        ):
+            if amount and role not in resources and not (role.startswith("mte2_") and "mte2" in resources):
+                resources[role] = amount
+        for role, amount in (
+            ("mte1", op.execution.memory.mte1_bytes.value_or(0.0) + terms.mte1_bytes),
+            ("fixpipe", op.quant.fixpipe_bytes.value_or(0.0) + terms.fixpipe_bytes),
+            ("l2", terms.l2_bytes), ("aicpu", terms.aicpu_ms),
+        ):
+            if amount:
+                resources[role] = amount
+        for term in terms.extended:
+            if term.amount:
+                resources[term.pipe] = resources.get(term.pipe, 0.0) + term.amount
         return cls(matrix, resources)
 
     def apply(self, op: OpSpec) -> OpSpec:
         resources = dict(self.resources)
-        fields = {name: resources.pop(role, 0) for role, name in (
-            ("hbm", "hbm_bytes"), ("mte2", "mte2_bytes"), ("mte3", "mte3_bytes"),
-            ("vector", "vector_ops"), ("link", "link_bytes"),
-        )}
-        metadata = dict(op.metadata)
-        # Replace the analytical envelope completely, including extended roles.
-        for key in ("resource_work", "mte1_bytes", "fixpipe_bytes"):
-            metadata.pop(key, None)
-        if resources:
-            metadata["resource_work"] = resources
+        hbm = resources.pop("hbm", 0.0)
+        mte2 = resources.pop("mte2", 0.0)
+        mte3 = resources.pop("mte3", 0.0)
+        vector = resources.pop("vector", 0.0)
+        link = resources.pop("link", 0.0)
+        declared = op.execution.lowering.resource_work.value_or(ResourceWorkTerms())
+        extended = tuple(
+            replace(term, amount=resources.pop(term.pipe)) for term in declared.extended
+            if term.pipe in resources
+        )
+        terms = ResourceWorkTerms(
+            mte1_bytes=resources.pop("mte1", 0.0),
+            mte2_aic_bytes=resources.pop("mte2_aic", 0.0),
+            mte2_aiv_bytes=resources.pop("mte2_aiv", 0.0),
+            fixpipe_bytes=resources.pop("fixpipe", 0.0),
+            l2_bytes=resources.pop("l2", 0.0),
+            aicpu_ms=resources.pop("aicpu", 0.0),
+            extended=extended,
+        )
+        if any(resources.values()):
+            raise ModelingError(f"unsupported_operator_work_roles:{','.join(sorted(resources))}")
+        execution = replace(
+            op.execution,
+            memory=replace(op.execution.memory, mte1_bytes=EMPTY_SLOT),
+            lowering=replace(op.execution.lowering, resource_work=Slot.of(terms) if terms != ResourceWorkTerms() else EMPTY_SLOT),
+        )
         total_flops = sum(v for v in self.matrix.values() if v)
         matrix_items = tuple(sorted((k, v) for k, v in self.matrix.items() if k and v))
-        return replace(op, **fields, flops=total_flops,
-                       matrix_flops=matrix_items,
-                       metadata=tuple(sorted(metadata.items())))
+        return replace(
+            op, hbm_bytes=hbm, mte2_bytes=mte2, mte3_bytes=mte3, vector_ops=vector,
+            link_bytes=link, flops=total_flops, matrix_flops_typed=dtype_flop_entries(matrix_items),
+            execution=execution, quant=replace(op.quant, fixpipe_bytes=EMPTY_SLOT),
+        )

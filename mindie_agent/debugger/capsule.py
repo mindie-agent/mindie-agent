@@ -58,7 +58,6 @@ from typing import Any, BinaryIO, Literal
 from mindie_agent.contracts.digest import parse_sha256sums
 from mindie_agent.core.io import (
     atomic_write_bytes,
-    atomic_write_text,
     safe_extract_archive,
     safe_read_bounded,
     sha256_file,
@@ -67,6 +66,11 @@ from mindie_agent.core.io import (
 from mindie_agent.core.observability import record_degraded
 from mindie_agent.core.platform import which_native
 from mindie_agent.core.process import Deadline, ProcessSpec, SpawnSpec, run_owned, spawn_owned
+from mindie_agent.core.redact import (
+    redact_absolute_paths,
+    redact_env_assignment,
+    redact_text_local,
+)
 from mindie_agent.core.safetensors_header import read_safetensors_header
 from mindie_agent.debugger.api import (
     CapsuleBlobKind,
@@ -79,9 +83,13 @@ from mindie_agent.debugger.storage_graph import (
     DEFAULT_GAP_MERGE_BYTES,
     DEFAULT_MAX_SNAPSHOT_BYTES,
     MAX_TREE_DEPTH,
+    ArchivedTensor,
+    SnapshotBudgetExceededError,
+    StorageBlockRecord,
     StorageGraph,
     compare_tensors,
     copy_u8_to_bytes_zero_copy,
+    format_tree_path,
     is_tensor_like,
     lazy_import_torch,
 )
@@ -105,6 +113,7 @@ __all__ = (
     "inspect_capsule",
     "load_capsule",
     "read_u8_safetensors_blocks",
+    "redact_capsule",
     "register_safe_dataclass",
     "replay_capsule_call",
     "resolve_compression_backend",
@@ -766,7 +775,7 @@ def encode_safe_tree(
                 "b64": base64.b64encode(raw).decode("ascii"),
                 "mut": is_mut,
             }
-        if is_tensor_like(node, torch_mod=torch_mod):
+        if type(node) is ArchivedTensor or is_tensor_like(node, torch_mod=torch_mod):
             if tensor_encoder is None:
                 raise UnsupportedContainerTypeError(
                     path=path,
@@ -1183,8 +1192,27 @@ def _capture_tree_and_blocks(
     """Validate 12-type allowlist FIRST, then capture deduplicated tensor storages via `StorageGraph`."""
     collected_tensors: list[Any] = []
     tensor_view_nodes: list[dict[str, Any]] = []
+    artifact_blocks: list[tuple[str, StorageBlockRecord]] = []
+    artifact_bytes = 0
 
     def _collect_tensor(tensor: Any, _path: str) -> dict[str, Any]:
+        nonlocal artifact_bytes
+        if type(tensor) is ArchivedTensor:
+            size = len(tensor.data)
+            artifact_bytes += size
+            if artifact_bytes > max_snapshot_bytes:
+                raise SnapshotBudgetExceededError(required_bytes=artifact_bytes, budget_bytes=max_snapshot_bytes)
+            key = f"artifact_{len(artifact_blocks)}"
+            block = StorageBlockRecord(
+                key, "cpu", 0, size, ((0, size),) if size else (), size, tensor.data,
+                hashlib.sha256(tensor.data).hexdigest(), True,
+            )
+            artifact_blocks.append((key, block))
+            return {
+                "storage_key": key, "dtype": tensor.dtype, "shape": list(tensor.shape),
+                "stride": list(tensor.stride), "offset": 0, "is_conj": False,
+                "is_neg": False, "requires_grad": False, "device": "cpu",
+            }
         node: dict[str, Any] = {"t": "tensor_view", "_idx": len(collected_tensors)}
         collected_tensors.append(tensor)
         tensor_view_nodes.append(node)
@@ -1214,13 +1242,13 @@ def _capture_tree_and_blocks(
     )
 
     if not collected_tensors:
-        return encoded_tree, [], set()
+        return encoded_tree, artifact_blocks, set()
 
     # Pass 2: Capture active-span deduplicated storages for collected tensors in exact order.
     snap = StorageGraph.capture(
         collected_tensors,
         capture_full_storage=False,
-        max_snapshot_bytes=max_snapshot_bytes,
+        max_snapshot_bytes=max_snapshot_bytes - artifact_bytes,
         gap_merge_bytes=gap_merge_bytes,
         include_payload=True,
         torch_mod=torch_mod,
@@ -1244,7 +1272,7 @@ def _capture_tree_and_blocks(
             }
         )
 
-    return encoded_tree, [(b.storage_key, b) for b in snap.blocks], devices
+    return encoded_tree, artifact_blocks + [(b.storage_key, b) for b in snap.blocks], devices
 
 
 def save_capsule(
@@ -1431,59 +1459,260 @@ def save_capsule(
             det_lock_warning=det_warn,
         )
 
-        manifest_text = (
-            json.dumps(
-                dataclasses.asdict(manifest),
-                ensure_ascii=False,
-                indent=2,
-                sort_keys=True,
-                allow_nan=False,
-            )
-            + "\n"
-        )
-        manifest_bytes = manifest_text.encode("utf-8")
-        atomic_write_bytes(work_dir / "manifest.json", manifest_bytes)
-        checksums["manifest.json"] = hashlib.sha256(manifest_bytes).hexdigest()
-
-        sums_lines = [f"{checksums[name]}  {name}\n" for name in sorted(checksums)]
-        atomic_write_text(work_dir / "SHA256SUMS", "".join(sums_lines))
-
-        if as_tar:
-            def write_tar(output: BinaryIO) -> None:
-                with tarfile.open(fileobj=output, mode="w", format=tarfile.PAX_FORMAT) as tf:
-                    for fname in ["SHA256SUMS", *sorted(checksums)]:
-                        tf.add(work_dir / fname, arcname=fname, recursive=False)
-
-            try:
-                staged_atomic_publish(out_target, write_tar, win32_backoff=True)
-            except TimeoutError:
-                raise
-            except OSError as exc:
-                raise CapsuleError(f"Failed writing capsule tar archive: {exc}") from exc
-        else:
-            # Publish the staged generation as a whole and restore the prior one if replacement fails.
-            if not out_target.exists():
-                os.replace(work_dir, out_target)
-            else:
-                backup_dir = out_target.parent / f".{out_target.name}.bak.{os.getpid()}.{uuid.uuid4().hex[:8]}"
-                os.replace(out_target, backup_dir)
-                try:
-                    os.replace(work_dir, out_target)
-                except BaseException:
-                    if not out_target.exists() and backup_dir.exists():
-                        try:
-                            os.replace(backup_dir, out_target)
-                        except TimeoutError:
-                            raise
-                        except OSError as exc:
-                            raise CapsuleError(
-                                f"Could not restore the previous capsule from {backup_dir}: {exc}",
-                                code="capsule_restore_failed",
-                            ) from exc
-                    raise
-                shutil.rmtree(backup_dir, ignore_errors=True)
+        manifest = _scrub_capsule_manifest(manifest)
+        _seal_capsule(work_dir, out_target, manifest, checksums, as_tar=as_tar)
 
     return manifest
+
+
+def _seal_capsule(
+    work_dir: Path,
+    output: Path,
+    manifest: SafeCapsuleManifest,
+    checksums: Mapping[str, str],
+    *,
+    as_tar: bool,
+) -> None:
+    manifest_bytes = (
+        json.dumps(dataclasses.asdict(manifest), ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False)
+        + "\n"
+    ).encode("utf-8")
+    if len(manifest_bytes) > MAX_MANIFEST_BYTES:
+        raise CapsuleIntegrityError("Encoded manifest exceeds the capsule size limit.")
+    members = {**checksums, "manifest.json": hashlib.sha256(manifest_bytes).hexdigest()}
+    sums = "".join(f"{members[name]}  {name}\n" for name in sorted(members)).encode("utf-8")
+    if len(sums) > MAX_SHA256SUMS_BYTES:
+        raise CapsuleIntegrityError("Encoded checksums exceed the capsule index size limit.")
+    atomic_write_bytes(work_dir / "manifest.json", manifest_bytes)
+    atomic_write_bytes(work_dir / "SHA256SUMS", sums)
+
+    if as_tar:
+        def write_tar(sink: BinaryIO) -> None:
+            with tarfile.open(fileobj=sink, mode="w", format=tarfile.PAX_FORMAT) as archive:
+                for name in ("SHA256SUMS", *sorted(members)):
+                    member = tarfile.TarInfo(name)
+                    member.mode = 0o600
+                    with (work_dir / name).open("rb") as source:
+                        member.size = os.fstat(source.fileno()).st_size
+                        archive.addfile(member, source)
+
+        staged_atomic_publish(output, write_tar, win32_backoff=True)
+        return
+
+    if not output.exists():
+        os.replace(work_dir, output)
+        return
+    if not output.is_dir() or output.is_symlink():
+        raise CapsuleError("Capsule directory output must be a directory.")
+    backup = output.parent / f".{output.name}.bak.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+    os.replace(output, backup)
+    try:
+        os.replace(work_dir, output)
+    finally:
+        if work_dir.exists() and not output.exists():
+            os.replace(backup, output)
+    shutil.rmtree(backup)
+
+
+_CAPSULE_PRIVATE_ID = re.compile(
+    r"(?i)(?<![\w.%+-])[\w.%+-]+@(?:[a-z0-9-]+\.)+[a-z0-9-]+"
+    r"|(?<![\w.-])(?:[a-z0-9-]+\.)+(?:private|internal|intranet|corp|lan|local)"
+    r"(?:\.[a-z0-9-]+)*(?![\w.-])"
+)
+_CAPSULE_ID_FIELDS = frozenset({"host", "hostname", "host_name", "email", "e_mail"})
+_CAPSULE_PATH_MASK = "[REDACTED:PATH]"
+
+
+def _clean_capsule_text(text: str, *, field: str = "") -> str:
+    if field.casefold() in _CAPSULE_ID_FIELDS:
+        return "[REDACTED:IDENTIFIER]"
+    if field:
+        # A path used as a dictionary key must not become part of its value when scanned as an assignment.
+        field = redact_absolute_paths(field, _CAPSULE_PATH_MASK, whole_value=True)
+        text = redact_env_assignment(field, text)
+    text = redact_absolute_paths(text, _CAPSULE_PATH_MASK, whole_value=True)
+    return _CAPSULE_PRIVATE_ID.sub("[REDACTED:IDENTIFIER]", redact_text_local(text))
+
+
+_TREE_NODE_FIELDS = {
+    "null": (),
+    "bool": ("v",),
+    "int": ("v",),
+    "float": ("v", "special"),
+    "str": ("v",),
+    "bytes": ("mut", "b64", "blob_file", "sha256", "nbytes"),
+    "list": ("items",),
+    "tuple": ("items",),
+    "namedtuple": ("name", "fields", "items"),
+    "dict": ("entries",),
+    "safe_dataclass": ("cls_key", "fields"),
+    "tensor_view": ("storage_key", "dtype", "shape", "stride", "offset", "is_conj", "is_neg", "requires_grad", "device"),
+}
+
+
+def iter_capsule_tensor_views(tree_json: str) -> Iterator[tuple[str, Mapping[str, Any]]]:
+    """Enumerate canonical tensor paths from a verified capsule tree."""
+    pending = [((), json.loads(tree_json))]
+    while pending:
+        path, node = pending.pop()
+        match node["t"]:
+            case "tensor_view":
+                yield format_tree_path(path), node
+            case "dict":
+                pending.extend(((*path, key["v"]), value) for key, value in reversed(node["entries"]))
+            case "list" | "tuple":
+                pending.extend(((*path, i), node["items"][i]) for i in reversed(range(len(node["items"]))))
+            case "namedtuple":
+                pending.extend(
+                    ((*path, field), value)
+                    for field, value in zip(reversed(node["fields"]), reversed(node["items"]), strict=True)
+                )
+            case "safe_dataclass":
+                pending.extend(((*path, field), value) for field, value in reversed(tuple(node["fields"].items())))
+
+
+def _redact_capsule_tree(tree_json: str, storage_keys: Mapping[str, str] | None) -> str:
+    tree = json.loads(tree_json)
+    pending = [(tree, "")]
+    while pending:
+        node, field_name = pending.pop()
+        kind = node["t"]
+        fields = _TREE_NODE_FIELDS[kind]
+        for key in tuple(node):
+            if key != "t" and key not in fields:
+                del node[key]
+        match kind:
+            case "str":
+                node["v"] = _clean_capsule_text(node["v"], field=field_name)
+            case "bytes" if storage_keys is not None:
+                # Opaque auxiliary bytes may hold credentials, even when they are encoded or external.
+                mutable = node.get("mut", False)
+                node.clear()
+                node.update(t="bytes", b64="", mut=mutable)
+            case "dict":
+                for key, value in node["entries"]:
+                    raw_key = ""
+                    if key["t"] == "str":
+                        raw_key = key["v"]
+                        key["v"] = _clean_capsule_text(raw_key)
+                    pending.append((value, raw_key))
+                reserved = {key["v"] for key, _ in node["entries"]}
+                seen = set()
+                suffix = 2
+                for key, _ in node["entries"]:
+                    name = key["v"]
+                    if name in seen:
+                        while name in reserved:
+                            name = f"{key['v']}#{suffix}"
+                            suffix += 1
+                        key["v"] = name
+                        reserved.add(name)
+                    seen.add(name)
+            case "tuple" | "list":
+                pending.extend((item, "") for item in node["items"])
+            case "namedtuple":
+                pending.extend(zip(node["items"], node["fields"], strict=True))
+            case "safe_dataclass":
+                node["cls_key"] = _clean_capsule_text(node["cls_key"])
+                pending.extend((value, key) for key, value in node["fields"].items())
+            case "tensor_view" if storage_keys is not None:
+                node["storage_key"] = storage_keys[node["storage_key"]]
+    return json.dumps(tree, ensure_ascii=False, separators=(",", ":"), sort_keys=True, allow_nan=False)
+
+
+def _scrub_capsule_manifest(
+    manifest: SafeCapsuleManifest,
+    pre_keys: Mapping[str, str] | None = None,
+    post_keys: Mapping[str, str] | None = None,
+) -> SafeCapsuleManifest:
+    return dataclasses.replace(
+        manifest,
+        pre_tree_json=_redact_capsule_tree(manifest.pre_tree_json, pre_keys),
+        post_tree_json=(
+            _redact_capsule_tree(manifest.post_tree_json, post_keys) if manifest.post_tree_json is not None else None
+        ),
+        runtime_flags=tuple(
+            (_clean_capsule_text(k), _clean_capsule_text(v, field=k) if isinstance(v, str) else v)
+            for k, v in manifest.runtime_flags
+        ),
+        created_at_utc=_clean_capsule_text(manifest.created_at_utc),
+        distributed_collectives=tuple(_clean_capsule_text(op) for op in manifest.distributed_collectives),
+        det_lock_warning=(
+            _clean_capsule_text(manifest.det_lock_warning) if manifest.det_lock_warning is not None else None
+        ),
+    )
+
+
+def redact_capsule(source: Path | str, output: Path | str) -> SafeCapsuleManifest:
+    """Reseal a verified capsule with scrubbed metadata and its indexed tensor bytes."""
+    loaded = load_capsule(source, allow_unregistered_dataclass_namespace=True)
+    manifest = loaded.manifest
+    output = Path(output)
+    as_tar = output.suffix == ".tar"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    compression, backend = resolve_compression_backend(manifest.compression)
+    suffix = _blob_suffix(compression)
+    pre_keys = {entry.storage_key: f"st_{i:04d}" for i, entry in enumerate(manifest.pre_storage_index)}
+    pre_by_key = {entry.storage_key: entry for entry in manifest.pre_storage_index}
+    for entry in manifest.post_storage_index:
+        if entry.blob != "pre":
+            continue
+        original = pre_by_key.get(entry.dedup_ref_storage_key)
+        if original is None or (entry.tensor_name, entry.sha256) != (original.tensor_name, original.sha256):
+            raise CapsuleIntegrityError("Invalid post storage deduplication reference.")
+    post_keys = {entry.storage_key: f"st_{i:04d}" for i, entry in enumerate(manifest.post_storage_index)}
+    pre_names = {entry.tensor_name: f"s{i}" for i, entry in enumerate(manifest.pre_storage_index)}
+    post_entries = tuple(entry for entry in manifest.post_storage_index if entry.blob == "post_delta")
+    post_names = {entry.tensor_name: f"p{i}" for i, entry in enumerate(post_entries)}
+
+    with tempfile.TemporaryDirectory(prefix=".mindie-capsule-", dir=output.parent) as stage:
+        work_dir = Path(stage)
+
+        def write_blob(
+            kind: CapsuleBlobKind,
+            entries: tuple[CapsuleTensorEntry, ...],
+            names: Mapping[str, str],
+            blocks: Mapping[str, bytes],
+        ) -> CapsuleBlobRef:
+            filename = f"{kind}{suffix}"
+            size, chunks = _iter_u8_safetensors_chunks(
+                [(names[entry.tensor_name], blocks[entry.storage_key]) for entry in entries],
+                metadata={"kind": kind},
+            )
+            compressed, digest = _compress_stream_to_file(chunks, work_dir / filename, compression, backend)
+            return CapsuleBlobRef(filename, digest, compressed, size, kind == "post_delta")
+
+        pre_blob = write_blob("pre", manifest.pre_storage_index, pre_names, loaded.pre_blocks)
+        post_blob = write_blob("post_delta", post_entries, post_names, loaded.post_blocks) if post_entries else None
+        clean = dataclasses.replace(
+            manifest,
+            pre_blob=pre_blob,
+            post_delta_blob=post_blob,
+            pre_storage_index=tuple(
+                dataclasses.replace(e, storage_key=pre_keys[e.storage_key], tensor_name=pre_names[e.tensor_name])
+                for e in manifest.pre_storage_index
+            ),
+            post_storage_index=tuple(
+                dataclasses.replace(
+                    e, storage_key=post_keys[e.storage_key],
+                    tensor_name=(pre_names if e.blob == "pre" else post_names)[e.tensor_name],
+                    dedup_ref_storage_key=(
+                        pre_keys[e.dedup_ref_storage_key] if e.dedup_ref_storage_key is not None else None
+                    ),
+                )
+                for e in manifest.post_storage_index
+            ),
+            cpu_rng_b64="",
+            device_rng_refs=(),
+            det_lock_effective=False,
+            det_lock_warning="Archived RNG states were removed during redaction.",
+        )
+        clean = _scrub_capsule_manifest(clean, pre_keys, post_keys)
+        checksums = {pre_blob.file: pre_blob.sha256}
+        if post_blob is not None:
+            checksums[post_blob.file] = post_blob.sha256
+        _seal_capsule(work_dir, output, clean, checksums, as_tar=as_tar)
+    return clean
 
 
 def _parse_manifest_dict(raw: Mapping[str, Any]) -> SafeCapsuleManifest:
@@ -1710,6 +1939,8 @@ def load_capsule(
         pre_entries_by_key: dict[str, CapsuleTensorEntry] = {}
         pre_blocks: dict[str, bytes] = {}
         for entry in manifest.pre_storage_index:
+            if entry.storage_key in pre_entries_by_key:
+                raise CapsuleIntegrityError(f"Duplicate pre storage key {entry.storage_key!r}")
             if entry.blob != "pre" or entry.tensor_name not in raw_pre_tensors:
                 raise CapsuleIntegrityError(
                     f"Missing pre storage block {entry.tensor_name!r} for {entry.storage_key!r}"
@@ -1723,6 +1954,8 @@ def load_capsule(
         post_entries_by_key: dict[str, CapsuleTensorEntry] = {}
         post_blocks: dict[str, bytes] = {}
         for entry in manifest.post_storage_index:
+            if entry.storage_key in post_entries_by_key:
+                raise CapsuleIntegrityError(f"Duplicate post storage key {entry.storage_key!r}")
             source_map = raw_pre_tensors if entry.blob == "pre" else raw_post_tensors
             if entry.tensor_name not in source_map:
                 raise CapsuleIntegrityError(

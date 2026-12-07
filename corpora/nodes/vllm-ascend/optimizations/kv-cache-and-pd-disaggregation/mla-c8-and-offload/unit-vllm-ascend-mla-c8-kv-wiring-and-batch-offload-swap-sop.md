@@ -27,7 +27,7 @@ provenance:
   source_locator: cann/cannbot-knowledge@be5882ef29fa9943305085652d2025a038ba491c:knowledge/model/inference/optimizations/experience/rules/mla_c8_int8_kv_cache_op_wiring.md
   source_type: cannbot_optimization_rule_distillation
   supersedes: []
-revision: 1
+revision: 2
 schema: mindie-graded-unit/1
 tier: L2
 title: MLA C8 INT8 KV-cache operator wiring, scale provenance validation, and batched
@@ -46,7 +46,7 @@ triggers:
   - aclrtMemcpyBatchAsync
   - kvcache_offload_batch_memcpy_async
   - kvcache_offload_sparse_selection
-  - enable_mla_prolog
+  - enable_mlapo
 ---
 # MLA C8 INT8 KV-cache operator wiring, scale provenance validation, and batched async KV host-offload swap in vLLM-Ascend
 
@@ -56,10 +56,10 @@ Use this SOP when enabling INT8 (`C8`) compressed latent KV cache on MLA/DSA mod
 
 ## Procedure
 
-1. **Wire MLA C8 packed cache layout and single-scale operator chain (`mla_c8_int8_kv_cache_op_wiring.md`, `c8_kv_scale_provenance_reuse_offline.md`).**
-   - Enable `enable_mla_prolog=True` (mandatory precondition for C8 on MLA).
+1. **Wire MLA C8 packed cache layout and quantized operator chain (`mla_c8_int8_kv_cache_op_wiring.md`, `c8_kv_scale_provenance_reuse_offline.md`).**
+   - Enable `AscendConfig.enable_mlapo` (`--additional-config '{"enable_mlapo": true}'`) alongside the model's attention KV and indexer KV quantization settings (older revisions used `enable_mla_prolog=True`).
    - In the C8 packed MLA layout, quantized `k_nope` (`512` dims INT8), unquantized `k_rope` (`64` dims BF16 viewed as INT8 bytes), and per-token/per-tile scales are packed into a unified `kv_cache` tensor while `kr_cache` is passed as a preallocated empty tensor `torch.empty((1, 2, 1, 0), dtype=torch.int8, device="npu")`.
-   - Route all three stages—`npu_mla_prolog_v2/v3`, `npu_sparse_flash_attention` (or FIA v2), and `npu_lightning_indexer_quant`—to their C8 quantized variants driven by the same calibrated scale tensor.
+   - Route the three stages—`torch_npu.npu_mla_prolog_v2/v3`, `torch_npu.npu_sparse_flash_attention` (or FIA v2), and `torch_npu.npu_quant_lightning_indexer` (or `torch.ops._C_ascend.npu_quant_lightning_indexer_v2` on A5)—to their C8 quantized variants with matching calibrated scale tensors.
    - Verify offline scale provenance: C8 static scale packages are tied to a specific checkpoint's activation distribution; re-calibrate or explicitly audit cosine similarity before reusing a sibling model's C8 scale JSON.
 
 2. **Coalesce KV offload block swaps into `aclrtMemcpyBatchAsync` (`kvcache_offload_batch_memcpy_async.md`, `kvcache_offload_host_swap.md`).**

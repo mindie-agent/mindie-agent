@@ -23,26 +23,36 @@ class AbiEligibilityView:
     verified_versions: tuple[str, ...] = ()
     device_kernel_expansion: tuple[str, ...] = ()
     fallback_reason: Literal[
-        "symbol_uncatalogued", "release_outside_abi_window", "optional_provider_missing"
+        "symbol_uncatalogued", "release_outside_abi_window", "optional_provider_missing",
+        "device_unavailable",
     ] | None = None
+    verification_basis: Literal[
+        "verified_shipping", "range_inferred_shipping", "unverified"
+    ] = "unverified"
 
 
 def resolve_abi_eligibility(
     symbol: str, soc_arch: str, cann_version: str, *,
     installed_providers: frozenset[str] = frozenset(),
 ) -> AbiEligibilityView:
-    from mindie_agent.sim.backends.abi_registry import default_abi_registry
+    from mindie_agent.sim.hub.abi_resolver import resolve_abi_registry
 
-    registry = default_abi_registry()
+    registry = resolve_abi_registry()
     version = parse_cann_version(cann_version)
     shipping = tuple(entry for entry in registry.lookup(symbol, soc_arch)
-                     if entry.vllm_ascend_track == "merged")
+                     if entry.upstream_track == "merged")
     if not shipping:
         return AbiEligibilityView(False, fallback_reason="symbol_uncatalogued")
     window = tuple(entry for entry in shipping if entry.supports_cann_version(version))
-    available = tuple(entry for entry in window if entry.optional_provider_pkg is None
-                      or entry.optional_provider_pkg in installed_providers)
-    versions = (entry.min_cann_version for entry in shipping if entry.min_cann_version is not None)
+    device_entries = tuple(entry for entry in window if entry.available_on_device)
+    available = tuple(entry for entry in device_entries if not entry.optional_provider_pkg.present
+                      or entry.optional_provider_pkg.value in installed_providers)
+    basis = {entry.verification_basis(version).value for entry in available}
+    reason = (
+        None if available else "optional_provider_missing" if device_entries
+        else "device_unavailable" if window else "release_outside_abi_window"
+    )
+    versions = (entry.min_cann_version.value for entry in shipping if entry.min_cann_version.present)
     minimum = min(versions, default=None)
     matches = available or shipping
     return AbiEligibilityView(
@@ -50,5 +60,7 @@ def resolve_abi_eligibility(
         minimum.raw_version if minimum else None,
         tuple(sorted({stamp.raw_version for entry in matches for stamp in entry.verified_cann_versions})),
         tuple(dict.fromkeys(kernel for entry in available for kernel in entry.device_kernel_expansion)),
-        None if available else "optional_provider_missing" if window else "release_outside_abi_window",
+        reason,
+        ("verified_shipping" if "verified_shipping" in basis
+         else "range_inferred_shipping" if "range_inferred_shipping" in basis else "unverified"),
     )

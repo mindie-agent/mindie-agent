@@ -22,9 +22,10 @@ InputRepairHint, and StartupErrorEnvelope.
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass, replace
-from typing import Generic, Literal, Protocol, TypeVar
+from typing import Generic, Literal, Protocol, TypeVar, cast
 
 from mindie_agent.core.outcome import (
     Deadline,
@@ -67,6 +68,10 @@ class InputRepairHint:
     expected: str
     suggestion: str
     example: str | None = None
+
+
+class _RepairableError(Protocol):
+    input_repair: Iterable[InputRepairHint]
 
 
 @dataclass(frozen=True, slots=True)
@@ -203,19 +208,16 @@ class StartupErrorEnvelope:
 
     def to_json_line(self) -> str:
         """Render the envelope as a compact single-line JSON string without trailing newline."""
-        return json.dumps(
-            {
-                "schema": self.schema,
-                "error_code": self.error_code,
-                "message": self.message,
-                "remediation": self.remediation,
-                "active_generation": self.active_generation,
-                "platform": str(self.platform),
-                "reportable": self.reportable,
-            },
-            ensure_ascii=False,
-            separators=(",", ":"),
-        )
+        fields: dict[str, object] = {
+            "schema": self.schema,
+            "error_code": self.error_code,
+            "message": self.message,
+            "remediation": self.remediation,
+            "active_generation": self.active_generation,
+            "platform": str(self.platform),
+            "reportable": self.reportable,
+        }
+        return json.dumps(fields, ensure_ascii=False, separators=(",", ":"))
 
 
 def build_error_result(exc: BaseException, *, op_id: str) -> ToolResult[None]:
@@ -258,7 +260,10 @@ def build_error_result(exc: BaseException, *, op_id: str) -> ToolResult[None]:
             retryable = exc.retryable
             reconcile = exc.reconcile_command
 
-        repair_hints: tuple[InputRepairHint, ...] = tuple(getattr(exc, "input_repair", ()))
+        raw_hints: Iterable[InputRepairHint] = ()
+        with suppress(AttributeError):
+            raw_hints = cast(_RepairableError, exc).input_repair
+        repair_hints = tuple(raw_hints)
         result = ToolResult(
             outcome=outcome,
             op_id=op_id,

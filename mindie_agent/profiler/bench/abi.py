@@ -37,12 +37,18 @@
 
 from __future__ import annotations
 
+import argparse
+import importlib
+import json
 import logging
-import argparse, importlib, json, math, os, re, sys
+import math
+import os
+import re
+import sys
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Protocol, runtime_checkable
 
-from mindie_agent.profiler.sources.events import ProfilerUsageError
 from mindie_agent.profiler.capture.lease_receipt import (
     LEASE_USAGE_EXIT_CODE,
     LeaseReceiptError,
@@ -53,6 +59,9 @@ from mindie_agent.profiler.capture.lease_receipt import (
     resolve_lease_overlay,
     scoped_lease_env,
 )
+from mindie_agent.profiler.sources import _dfx_trace
+from mindie_agent.profiler.sources.events import ProfilerUsageError
+
 from .abi_portable import (
     capture_uri,
     portable_receipt,
@@ -108,7 +117,12 @@ _KDA_MODULES = (
 )
 
 ABI_TARGETS: tuple[dict[str, Any], ...] = (
-    {"key": "npu_quant_matmul", "namespaces": (NPU_OPS_NAMESPACE, "torch_npu"), "args": ("per_token_scale",)},
+    {
+        "key": "npu_quant_matmul",
+        "namespaces": (NPU_OPS_NAMESPACE, "torch_npu"),
+        "args": ("pertoken_scale",),
+        "arg_aliases": {"pertoken_scale": ("pertoken_scale", "per_token_scale")},
+    },
     {"key": "npu_grouped_matmul", "namespaces": (NPU_OPS_NAMESPACE, "torch_npu"), "args": ("per_token_scale", "group_list_type")},
     {"key": "npu_moe_init_routing_v2", "namespaces": (NPU_OPS_NAMESPACE, "torch_npu"), "args": ()},
     {"key": "npu_fusion_attention", "namespaces": (NPU_OPS_NAMESPACE, "torch_npu"), "args": ()},
@@ -599,11 +613,13 @@ def inspect_operator_schemas(namespaces: Mapping[str, Any]) -> dict[str, Any]:
                 arguments.extend(varnames[:arg_total])
             supported = set(arguments)
             record["arguments"] = sorted(supported)
+            arg_aliases: Mapping[str, tuple[str, ...]] = target.get("arg_aliases") or {}
             record["argument_support"] = {
-                name: name in supported for name in target["args"]
+                name: any(alias in supported for alias in arg_aliases.get(name, (name,)))
+                for name in target["args"]
             }
             record["missing_arguments"] = [
-                name for name in target["args"] if name not in supported
+                name for name in target["args"] if not record["argument_support"][name]
             ]
             break
         entries.append(record)
@@ -618,10 +634,16 @@ def inspect_operator_schemas(namespaces: Mapping[str, Any]) -> dict[str, Any]:
 def _numeric_equal(actual: Any, expected: Any, tolerance: float) -> bool:
     try:
         difference = abs(float(actual) - float(expected))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as exc:
+        _dfx_trace.record_degraded("bench_abi_numeric_comparison_invalid", str(exc))
         return False
     scale = max(1.0, abs(float(expected)))
     return difference <= tolerance * scale
+
+
+@runtime_checkable
+class _SupportsItem(Protocol):
+    def item(self) -> Any: ...
 
 
 def run_numeric_canary(
@@ -637,7 +659,7 @@ def run_numeric_canary(
     try:
         produced = callable_()
         expected = reference() if callable(reference) else reference
-        produced_value = produced.item() if hasattr(produced, "item") else produced
+        produced_value = produced.item() if isinstance(produced, _SupportsItem) else produced
     except TimeoutError:
         raise
     except Exception as exc:

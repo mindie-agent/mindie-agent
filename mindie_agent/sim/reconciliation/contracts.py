@@ -8,57 +8,64 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Immutable profiler inputs and four-layer reconciliation results."""
+
+"""Simulator capture inputs and the version 2 reconciliation report."""
 
 from dataclasses import dataclass
 from typing import Literal
 
-from mindie_agent.sim.ir import FabricTier, OccurrenceKey
+from mindie_agent.contracts.reconciliation import (
+    EXECUTION_SLICE_LABELS,
+    LAW5_BUCKETS,
+    OBSERVED_KERNEL_FAMILIES,
+    PMU_PIPES,
+    ClockIntervalSample,
+    CounterfactualDeltaVerdict,
+    DvfsEstimate,
+    DvfsMode,
+    FiveBucketShareParity,
+    Law5BenchmarkVerdict,
+    Law5Bucket,
+    Law5TolerancePolicy,
+    Law5VerdictStatus,
+    Law5VolatilityBand,
+    Layer2RegionDiff,
+    Layer3CommDiff,
+    Layer4HostBubbleDiff,
+    LedgerSidecar,
+    ObservedKernelFamily,
+    ObservedKernelPMU,
+    ObservedKernelRecord,
+    ObservedStepAccounting,
+    ObservedStepSelection,
+    ObservedTraceStep,
+    OpResidualSummary,
+    ReconciliationCollectiveKind,
+    ReconciliationExecutionSlice,
+    ReconciliationTimingBasis,
+    ReconciliationWaterfall,
+    TopologyRankVerdict,
+    classify_observed_kernel_signature,
+    execution_slice_for_capture_mode,
+)
+from mindie_agent.sim.ir import OccurrenceKey
 from mindie_agent.sim.ir.leaf_linkage import CaptureMode, CoreType
-from mindie_agent.sim.ir.origin_receipt import ReceiptScope
+from mindie_agent.sim.ir.origin_receipt import (
+    AccuracyGateVerdict,
+    NonKernelRecordLedger,
+    ReceiptScope,
+)
+from mindie_agent.sim.schema.json_wire import JsonObject, WireEncoder
 
-CollectiveKind = Literal[
-    "allgather", "allreduce", "reducescatter", "alltoall", "alltoallv",
-    "mc2_dispatch", "mc2_combine", "matmul_allreduce", "pp_p2p", "pcp_dcp", "broadcast", "direct_peer",
-]
-
-
-@dataclass(frozen=True, slots=True)
-class ObservedKernel:
-    name: str
-    kernel_type: str
-    core_type: CoreType | None
-    start_ns: int
-    duration_us: float
-    wait_us: float | None = None
-    input_shapes: tuple[tuple[int, ...], ...] | None = None
-    family: str | None = None
-    wire_bytes: int | None = None
-    payload_bytes: int | None = None
-    collective_kind: CollectiveKind | None = None
-    fabric_tier: FabricTier | None = None
-    group_size: int | None = None
-    rank_durations_us: tuple[float, ...] = ()
-    region_id: str | None = None
-
-    @property
-    def interval_ns(self) -> tuple[int, int]:
-        return self.start_ns, self.start_ns + round(self.duration_us * 1000)
-
-
-@dataclass(frozen=True, slots=True)
-class CaptureAccounting:
-    wall_span_us: float
-    busy_union_us: float
-    activity_sum_us: float
-    exposed_comm_us: float
-    uncovered_us: float
-    host_dispatch_gap_us: float | None = None
-    largest_internal_bubble_us: float | None = None
-    underfeed_bubble_ratio: float | None = None
-    exposed_aicpu_us: float | None = None
-    aicpu_exposed_ratio: float | None = None
-    block_union_us: tuple[tuple[str, float], ...] = ()
+ClockSample = ClockIntervalSample
+TraceStep = ObservedTraceStep
+StepSelection = ObservedStepSelection
+ObservedKernel = ObservedKernelRecord
+CaptureAccounting = ObservedStepAccounting
+KernelPMU = ObservedKernelPMU
+CollectiveKind = ReconciliationCollectiveKind
+ExecutionSlice = ReconciliationExecutionSlice
+TimingBasis = ReconciliationTimingBasis
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,11 +74,15 @@ class ProfilerCapture:
     capture_sha256: str
     scope: ReceiptScope
     rank: int
-    capture_mode: CaptureMode
+    capture_mode: CaptureMode | ExecutionSlice | None
     kernels: tuple[ObservedKernel, ...]
     accounting: CaptureAccounting
     driver_version: str | None = None
     subgraph_ids: tuple[str, ...] = ()
+    clock_samples: tuple[ClockSample, ...] = ()
+    non_kernel_ledger: NonKernelRecordLedger = NonKernelRecordLedger()
+    trace_origin_ns: int | None = None
+    exposed_buckets_us: tuple[tuple[str, float], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,72 +119,52 @@ class Layer1OpDiff:
     obs_bound_type: str | None = None
     l_star_floor_breach: bool = False
     fuzzy_match: bool = False
+    communication: bool = False
+    abi_diff: tuple[str, ...] = ()
+    one_click_repro_cmd: str | None = None
+    pred_duration_ns: int | None = None
+    obs_duration_ns: int | None = None
+    obs_dominant_pipe: str | None = None
+    obs_block_num: int | None = None
+    obs_mix_block_num: int | None = None
+    pipe_bottleneck_match: bool | None = None
 
-
-@dataclass(frozen=True, slots=True)
-class Layer2RegionDiff:
-    layer_index: int | None
-    region_kind: str
-    pred_kernel_count: int
-    obs_kernel_count: int
-    matched_count: int
-    missing_pred_symbols: tuple[str, ...]
-    extra_obs_kernels: tuple[str, ...]
-    pred_subtotal_us: float
-    obs_subtotal_us: float
-    subtotal_ape_pct: float | None
-    subtotal_signed_bias_pct: float | None
-    pred_share_pct: float
-    obs_share_pct: float
-    region_id: str
-
-
-@dataclass(frozen=True, slots=True)
-class Layer3CommDiff:
-    collective_kind: CollectiveKind
-    fabric_tier: str
-    group_size: int
-    pred_wire_bytes: int
-    obs_payload_bytes: int | None
-    wire_bytes_ratio: float | None
-    pred_total_comm_us: float
-    obs_total_comm_us: float
-    pred_exposed_comm_us: float
-    obs_exposed_comm_us: float
-    pred_overlap_ratio: float
-    obs_overlap_ratio: float
-    pred_eff_busbw_gbps: float | None
-    obs_eff_busbw_gbps: float | None
-    rank_straggler_ratio: float | None
-    link_service_gbps: float | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class Layer4HostBubbleDiff:
-    capture_mode: CaptureMode
-    pred_step_span_us: float
-    obs_wall_span_us: float
-    pred_device_busy_union_us: float
-    obs_device_busy_union_us: float
-    pred_exposed_host_bubble_us: float
-    obs_exposed_host_bubble_us: float
-    obs_largest_internal_bubble_us: float | None
-    obs_underfeed_bubble_ratio: float | None
-    obs_exposed_aicpu_us: float | None
-    obs_median_wait_time_us: float | None
-    pred_eager_over_aclgraph_speedup: float | None
-    obs_eager_over_aclgraph_speedup: float | None
-    suspected_driver_wait_bias: bool
-    pred_host_dispatch_work_us: float
-    obs_host_dispatch_gap_us: float | None
-
-    @property
-    def pred_host_service_us(self) -> float:
-        return self.pred_exposed_host_bubble_us
-
-    @property
-    def obs_host_service_us(self) -> float:
-        return self.obs_exposed_host_bubble_us
+    def wire_fields(self, encode: WireEncoder) -> JsonObject:
+        return {
+            "occurrence_key": encode(self.occurrence_key),
+            "semantic_region": encode(self.semantic_region),
+            "family": encode(self.family),
+            "pred_aclnn_symbol": encode(self.pred_aclnn_symbol),
+            "obs_kernel_name": encode(self.obs_kernel_name),
+            "obs_kernel_type": encode(self.obs_kernel_type),
+            "match_status": encode(self.match_status),
+            "pred_core_type": encode(self.pred_core_type),
+            "obs_core_type": encode(self.obs_core_type),
+            "pred_duration_us": encode(self.pred_duration_us),
+            "obs_duration_us": encode(self.obs_duration_us),
+            "obs_wait_time_us": encode(self.obs_wait_time_us),
+            "pred_l_star_us": encode(self.pred_l_star_us),
+            "ratio_obs_over_pred": encode(self.ratio_obs_over_pred),
+            "ape_pct": encode(self.ape_pct),
+            "signed_bias_pct": encode(self.signed_bias_pct),
+            "pred_mfu": encode(self.pred_mfu),
+            "obs_mfu": encode(self.obs_mfu),
+            "pred_mbu": encode(self.pred_mbu),
+            "obs_mbu": encode(self.obs_mbu),
+            "pred_bound_type": encode(self.pred_bound_type),
+            "obs_bound_type": encode(self.obs_bound_type),
+            "l_star_floor_breach": encode(self.l_star_floor_breach),
+            "fuzzy_match": encode(self.fuzzy_match),
+            "communication": encode(self.communication),
+            "abi_diff": encode(self.abi_diff),
+            "one_click_repro_cmd": encode(self.one_click_repro_cmd),
+            "pred_duration_ns": encode(self.pred_duration_ns),
+            "obs_duration_ns": encode(self.obs_duration_ns),
+            "obs_dominant_pipe": encode(self.obs_dominant_pipe),
+            "obs_block_num": encode(self.obs_block_num),
+            "obs_mix_block_num": encode(self.obs_mix_block_num),
+            "pipe_bottleneck_match": encode(self.pipe_bottleneck_match),
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,3 +188,89 @@ class ReconciliationReport:
     overall_op_mape_pct: float | None
     overall_op_p90_ape_pct: float | None
     regression_flags: tuple[str, ...]
+    dvfs: DvfsEstimate | None = None
+    waterfall: ReconciliationWaterfall | None = None
+    accuracy_gate: AccuracyGateVerdict | None = None
+    non_kernel_ledger: NonKernelRecordLedger | None = None
+    non_kernel_sidecar: LedgerSidecar | None = None
+    exposed_bucket_gates: tuple[tuple[str, AccuracyGateVerdict], ...] = ()
+    op_residuals: tuple[OpResidualSummary, ...] = ()
+    supporting_capture_sha256s: tuple[str, ...] = ()
+    decode_step_selection: StepSelection | None = None
+
+    def wire_fields(self, encode: WireEncoder) -> JsonObject:
+        return {
+            "schema_version": encode(self.schema_version),
+            "receipt_sha256": encode(self.receipt_sha256),
+            "physical_plan_sha256": encode(self.physical_plan_sha256),
+            "hardware_env_sha256": encode(self.hardware_env_sha256),
+            "scope": encode(self.scope),
+            "sku_id": encode(self.sku_id),
+            "driver_version": encode(self.driver_version),
+            "capture_uri": encode(self.capture_uri),
+            "capture_sha256": encode(self.capture_sha256),
+            "disjoint_from_fit_lineage": encode(self.disjoint_from_fit_lineage),
+            "layer1_ops": encode(self.layer1_ops),
+            "layer2_regions": encode(self.layer2_regions),
+            "layer3_comms": encode(self.layer3_comms),
+            "layer4_host_bubble": encode(self.layer4_host_bubble),
+            "overall_step_ape_pct": encode(self.overall_step_ape_pct),
+            "overall_step_signed_bias_pct": encode(self.overall_step_signed_bias_pct),
+            "overall_op_mape_pct": encode(self.overall_op_mape_pct),
+            "overall_op_p90_ape_pct": encode(self.overall_op_p90_ape_pct),
+            "regression_flags": encode(self.regression_flags),
+            "dvfs": encode(self.dvfs),
+            "waterfall": encode(self.waterfall),
+            "accuracy_gate": encode(self.accuracy_gate),
+            "non_kernel_ledger": encode(self.non_kernel_ledger),
+            "non_kernel_sidecar": encode(self.non_kernel_sidecar),
+            "exposed_bucket_gates": encode(self.exposed_bucket_gates),
+            "op_residuals": encode(self.op_residuals),
+            "supporting_capture_sha256s": encode(self.supporting_capture_sha256s),
+            "decode_step_selection": encode(self.decode_step_selection),
+        }
+
+
+class CampaignIntegrityError(ValueError):
+    """Fail-closed integrity, anti-spoofing, provenance, or conservation error."""
+
+
+__all__ = [
+    "CampaignIntegrityError",
+    "CaptureAccounting",
+    "CapturePair",
+    "ClockSample",
+    "CollectiveKind",
+    "CounterfactualDeltaVerdict",
+    "DvfsEstimate",
+    "DvfsMode",
+    "EXECUTION_SLICE_LABELS",
+    "ExecutionSlice",
+    "FiveBucketShareParity",
+    "KernelPMU",
+    "LAW5_BUCKETS",
+    "Law5BenchmarkVerdict",
+    "Law5Bucket",
+    "Law5TolerancePolicy",
+    "Law5VerdictStatus",
+    "Law5VolatilityBand",
+    "Layer1OpDiff",
+    "Layer2RegionDiff",
+    "Layer3CommDiff",
+    "Layer4HostBubbleDiff",
+    "LedgerSidecar",
+    "OBSERVED_KERNEL_FAMILIES",
+    "ObservedKernel",
+    "ObservedKernelFamily",
+    "OpResidualSummary",
+    "PMU_PIPES",
+    "ProfilerCapture",
+    "ReconciliationReport",
+    "ReconciliationWaterfall",
+    "StepSelection",
+    "TimingBasis",
+    "TopologyRankVerdict",
+    "TraceStep",
+    "classify_observed_kernel_signature",
+    "execution_slice_for_capture_mode",
+]

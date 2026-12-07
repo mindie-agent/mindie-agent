@@ -24,8 +24,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from mindie_agent.contracts.ir.capability import CapabilityGap
 from mindie_agent.core.api import EffectState, ExitCode, MindieCoreError, RequestContext
 from mindie_agent.core.net import EnterpriseNetError, EnterpriseNetworkError
+from mindie_agent.integrations.api import StackAdapterUnshippedError
 from mindie_agent.knowledge.api import QUERY_RESULT_SCHEMA, KbQueryRequest
 from mindie_agent.knowledge.query_engine import create_read_engine
 from mindie_agent.mcp.adapters import get_adapter
@@ -281,6 +283,19 @@ def _instantiate_mindie_core_error(
         return cls(path, msg, holder_pid=rng.randint(1000, 99999))  # type: ignore[call-arg]
     if name == "PreconditionError":
         return cls("PRECONDITION_FAILED", msg, "Verify preconditions.")  # type: ignore[call-arg]
+    if name == "StackAdapterUnshippedError":
+        return StackAdapterUnshippedError(
+            CapabilityGap(
+                gap_id="pbt-stack-adapter-unshipped",
+                code="STACK_ADAPTER_UNSHIPPED",
+                gap_scope="framework_shipping",
+                stack_id="sglang-ascend",
+                stack_revision="pbt",
+                feature_or_knob="stack_adapter",
+                reason=msg,
+                remediation="Select a shipped stack adapter.",
+            )
+        )
     if name == "StateCorruptError":
         return cls(path, msg)  # type: ignore[call-arg]
     if name in ("TimeoutBudgetError", "ChannelValidationError"):

@@ -13,20 +13,18 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import replace
-from typing import Any
 
+from mindie_agent.sim.ir.total_values import JsonValue
+
+from mindie_agent.sim.schema.json_wire import project_json
 from mindie_agent.sim.schema.model import ModelSpec
 
-from .hf_config import json_sequences
 
-
-def with_catalog_facts(model: ModelSpec, facts: Sequence[tuple[str, Any]]) -> ModelSpec:
-    merged = dict(facts)
+def with_catalog_facts(model: ModelSpec, facts: Sequence[tuple[str, JsonValue]]) -> ModelSpec:
+    merged = {key: project_json(value) for key, value in facts}
     merged["state_bytes_per_request"] = model.state_bytes_per_request
     merged["body_layers"] = model.body_layers
-    return replace(model, catalog_facts=tuple(sorted(
-        (key, json_sequences(value)) for key, value in merged.items()
-    )))
+    return replace(model, catalog_facts=tuple(sorted(merged.items())))
 
 
 def _model_weight_totals(model: ModelSpec) -> tuple[float, float, float, float]:
@@ -65,5 +63,5 @@ def with_weight_facts(model: ModelSpec) -> ModelSpec:
         ("optional_draft_weight_bytes", draft_bytes),
         ("external_shared_parameters", external_params),
         ("external_shared_weight_bytes", external_bytes),
-        ("cache_row_bytes_by_layer", cache_row_bytes_by_layer(model)),
+        ("cache_row_bytes_by_layer", [[layer, size] for layer, size in cache_row_bytes_by_layer(model)]),
     ])

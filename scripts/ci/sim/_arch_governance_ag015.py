@@ -18,7 +18,7 @@
     runtime cross-subsystem import edge checks, and bilingual mirror lock.
   - ``AG015-B``: 100% production-root lexical reachability under an explicit
     ``PUBLIC_ENTRYPOINT_CONTRACT`` (anti-barrel & anti-registry-stuffing) with
-    witness-verified ``IMPLEMENTATIONS`` keys and governed hooks.
+    the statically declared Track A leaf descriptors and their builders.
   - ``AG015-C``: Ascend/hardware-neutral ``TARGET_BACKEND`` + pinned ``SourceRef``
     provenance and structural bans against shipping GPU/CUDA profiles or kernels.
 
@@ -41,30 +41,39 @@
 from __future__ import annotations
 
 import ast
-from collections import defaultdict
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
 import fnmatch
 import hashlib
 import io
 import json
-from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import tokenize
 import tomllib
+from bisect import bisect_left
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 
 if __package__:
     from ._arch_governance_runtime import (
         Violation,
         _assert_zero_upward_waivers,
+        _breadth_first,
+        _import_nodes,
+        _nodes_of_types,
+        parse_cached_module,
         resolve_sim_source_path,
     )
 else:
     from _arch_governance_runtime import (
         Violation,
         _assert_zero_upward_waivers,
+        _breadth_first,
+        _import_nodes,
+        _nodes_of_types,
+        parse_cached_module,
         resolve_sim_source_path,
     )
 
@@ -89,7 +98,8 @@ _PYPROJECT_REL = PurePosixPath("pyproject.toml")
 SIM_MODULE = "mindie_agent.sim"
 SIM_PARTS = ("mindie_agent", "sim")
 _INIT_REL = PurePosixPath("mindie_agent/sim/__init__.py")
-_IMPL_REGISTRY_REL = PurePosixPath("mindie_agent/sim/prediction/program/implementation_registry.py")
+_LEAF_REGISTRY_MODULE = "mindie_agent.sim.hub.leaf_registry"
+_LEAF_REGISTRY_REL = PurePosixPath("mindie_agent/sim/hub/leaf_registry.py")
 
 _VALID_LAYERS = frozenset({"L0", "L1", "L2", "L3", "L4", "L5a", "L5b", "DEV"})
 _SIM_GOVERNED_SUFFIXES = frozenset({".py", ".c", ".h", ".json"})
@@ -118,7 +128,7 @@ _REVIEWED_INIT_ALL = frozenset({
     "resolve_custom_hardware_sku", "compose_custom_case",
     "analyze_network_efficiency", "analyze_operator_row",
     "scale_case_hardware", "solve_sla_sizing",
-    "deepep_group_volume", "deepep_intra_volume", "standard_alltoall_volume",
+    "ep_group_exchange_volume", "ep_intra_node_volume", "standard_alltoall_volume",
     "analyze_shared_expert_overlap", "OffloadPolicy",
     "compute_speculative_accept_step",
     "enumerate_parallel_candidates", "sweep_topologies",
@@ -133,7 +143,7 @@ _REVIEWED_INIT_ALL = frozenset({
     "evaluate_formula_kernel", "simulate_formula_kernel",
     "bind_kernel_implementation", "model_target_ceiling",
     "load_extensions",
-    "simulate_operator", "simulate_native_call", "simulate_aclnn_call",
+    "simulate_operator", "simulate_native_call", "simulate_cann_call",
     "simulate_graph", "simulate_model", "simulate_service",
     "Case", "Software", "Hardware", "Device", "Link",
     "ModelSpec", "LayerPlan", "RequestSpec", "WorkloadSpec", "SloSpec",
@@ -143,6 +153,7 @@ _REVIEWED_INIT_ALL = frozenset({
     "RuntimeStackProfile", "StackMechanismBinding",
     "register_runtime_stack", "load_runtime_stack_manifest",
     "compare_feature_tracks", "optimize_ladder",
+    "evaluate_origin",
 })
 _REVIEWED_LAZY_SUBMODULES = frozenset({"api", "cli", "cohort_accuracy", "structure"})
 _REVIEWED_LAZY_ALIASES: Mapping[str, str] = MappingProxyType({
@@ -152,6 +163,7 @@ _REVIEWED_LAZY_ALIASES: Mapping[str, str] = MappingProxyType({
 
 PUBLIC_ENTRYPOINT_CONTRACT: Mapping[str, object] = MappingProxyType({
     "cli_scripts": MappingProxyType({}),
+    "stack_bootstrap": ("mindie_agent.sim.stacks.registry", "register_stack_hooks"),
     "main_modules": ('mindie_agent.sim.__main__',),
     "init_all": _REVIEWED_INIT_ALL,
     "init_lazy_submodules": _REVIEWED_LAZY_SUBMODULES,
@@ -188,7 +200,6 @@ PUBLIC_ENTRYPOINT_CONTRACT: Mapping[str, object] = MappingProxyType({
 _BOUNDED_DYNAMIC_IMPORT_SITES = frozenset({
     ("mindie_agent/sim/__init__.py", "__getattr__"),
     ("mindie_agent/sim/onboarding/contracts.py", "family_default_tiling_axes"),
-    ("mindie_agent/sim/prediction/program/implementation_registry.py", "implementation"),
     ("mindie_agent/sim/prediction/sharding/__init__.py", "__getattr__"),
     ("mindie_agent/sim/stacks/registry.py", "_instantiate_plugin_from_module"),
 })
@@ -196,7 +207,6 @@ _GOVERNED_HOOK_NAMES = frozenset({
     "recipes", "lower_op", "lower_attention", "cache_store",
     "validate", "prepare_model", "wrap", "build",
 })
-_SELECTION_FACTORY_NAMES = frozenset({"select", "prepared_selection"})
 _MIN_SELECT_ARGS = 2
 _MIN_GETATTR_ARGS = 2
 _SOURCE_REF_MAX_DEPTH = 4
@@ -258,16 +268,6 @@ class _ParsedArchitecture:
 
 
 @dataclass(frozen=True, slots=True)
-class _ImplementationEntry:
-    key: str
-    module: str
-    operators: tuple[str, ...]
-    blocks: tuple[str, ...]
-    options: tuple[str, ...]
-    lineno: int
-
-
-@dataclass(frozen=True, slots=True)
 class _ModuleIndex:
     mod_name: str
     rel: PurePosixPath
@@ -286,7 +286,7 @@ class _ModuleIndex:
 
 
 def _fp(rule: str, tag: str) -> str:
-    return hashlib.sha256(f"{rule}:{tag}".encode("utf-8")).hexdigest()[:_FINGERPRINT_HEX_LEN]
+    return hashlib.sha256(f"{rule}:{tag}".encode()).hexdigest()[:_FINGERPRINT_HEX_LEN]
 
 
 def _make_violation(rule: str, path: PurePosixPath, line: int, tag: str, message: str) -> Violation:
@@ -373,12 +373,12 @@ def _match_selector(rel: str, selector: str) -> bool:
     if selector.endswith("/**"):
         pref_parts = selector[:-3].split("/")
         return len(rel_parts) > len(pref_parts) and all(
-            fnmatch.fnmatchcase(rp, sp) for rp, sp in zip(rel_parts, pref_parts)
+            fnmatch.fnmatchcase(rp, sp) for rp, sp in zip(rel_parts[:len(pref_parts)], pref_parts, strict=True)
         )
     if any(ch in selector for ch in ("*", "?", "[")):
         sel_parts = selector.split("/")
         return len(sel_parts) == len(rel_parts) and all(
-            fnmatch.fnmatchcase(rp, sp) for rp, sp in zip(rel_parts, sel_parts)
+            fnmatch.fnmatchcase(rp, sp) for rp, sp in zip(rel_parts, sel_parts, strict=True)
         )
     return rel == selector
 
@@ -914,12 +914,15 @@ def _module_name_for_rel(rel: PurePosixPath) -> str:
 
 
 def _extract_string_collection(node: ast.AST | None) -> set[str] | None:
-    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
-        if all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in node.elts):
-            return {e.value for e in node.elts}
-    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in {"frozenset", "set", "tuple"}:
-        if len(node.args) == 1:
-            return _extract_string_collection(node.args[0])
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)) and all(
+        isinstance(e, ast.Constant) and isinstance(e.value, str) for e in node.elts
+    ):
+        return {e.value for e in node.elts}
+    if (
+        isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        and node.func.id in {"frozenset", "set", "tuple"} and len(node.args) == 1
+    ):
+        return _extract_string_collection(node.args[0])
     return None
 
 
@@ -927,9 +930,9 @@ def _extract_string_dict(node: ast.AST | None) -> dict[str, str] | None:
     if isinstance(node, ast.Dict) and all(
         isinstance(k, ast.Constant) and isinstance(k.value, str)
         and isinstance(v, ast.Constant) and isinstance(v.value, str)
-        for k, v in zip(node.keys, node.values)
+        for k, v in zip(node.keys, node.values, strict=True)
     ):
-        return {k.value: v.value for k, v in zip(node.keys, node.values)}
+        return {k.value: v.value for k, v in zip(node.keys, node.values, strict=True)}
     return None
 
 
@@ -939,9 +942,8 @@ def _top_level_assignments(tree: ast.Module, name: str) -> list[tuple[int, ast.A
         if isinstance(stmt, ast.Assign):
             if any(isinstance(t, ast.Name) and t.id == name for t in stmt.targets):
                 found.append((stmt.lineno, stmt.value))
-        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.target.id == name:
-            if stmt.value is not None:
-                found.append((stmt.lineno, stmt.value))
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.target.id == name and stmt.value is not None:
+            found.append((stmt.lineno, stmt.value))
     return found
 
 
@@ -953,9 +955,11 @@ def _is_pure_barrel_init(tree: ast.Module, tc_names: frozenset[str], typing_mods
             continue
         if isinstance(stmt, ast.If) and _is_type_checking_if(stmt, tc_names, typing_mods):
             continue
-        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
-            if stmt.targets[0].id == "__all__" or isinstance(stmt.value, ast.Name):
-                continue
+        if (
+            isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name)
+            and (stmt.targets[0].id == "__all__" or isinstance(stmt.value, ast.Name))
+        ):
+            continue
         if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.target.id == "__all__":
             continue
         return False
@@ -1097,6 +1101,20 @@ def _check_public_entrypoint_contract(
             else:
                 seeds.append((mod, sym))
 
+        group = (data.get("project") or {}).get("entry-points", {}).get("mindie_agent.sim.bootstrap", {})
+        expected_module, expected_symbol = PUBLIC_ENTRYPOINT_CONTRACT["stack_bootstrap"]
+        if group:
+            target = f"{expected_module}:{expected_symbol}"
+            idx = indices.get(expected_module)
+            if group != {"builtin": target} or idx is None or not _symbol_exists_in_index(idx, expected_symbol):
+                violations.append(_make_violation(
+                    RULE_B, _PYPROJECT_REL, 1, "invalid_stack_bootstrap",
+                    f"mindie_agent.sim.bootstrap must register the reviewed built-in entry point {target!r}",
+                ))
+            else:
+                seeds.append((expected_module, expected_symbol))
+                seeds.append((expected_module, "default_registry"))
+
     init_idx = indices.get(SIM_MODULE)
     if init_idx is None:
         violations.append(_make_violation(
@@ -1167,68 +1185,51 @@ def _verify_init_contract(init_idx: _ModuleIndex) -> list[Violation]:
     return violations
 
 
-def _extract_kw_str_tuple(call: ast.Call, kw_name: str) -> tuple[str, ...]:
-    for kw in call.keywords:
-        if kw.arg == kw_name and isinstance(kw.value, (ast.Tuple, ast.List)):
-            if all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in kw.value.elts):
-                return tuple(e.value for e in kw.value.elts)
-    return ()
-
-
-def _extract_impl_module_arg(call: ast.Call) -> str | None:
-    if call.args and isinstance(call.args[0], ast.Constant) and isinstance(call.args[0].value, str):
-        return call.args[0].value
-    for kw in call.keywords:
-        if kw.arg == "module" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
-            return kw.value.value
-    return None
-
-
-def _parse_implementations_registry(
+def _leaf_descriptor_roots(
     indices: Mapping[str, _ModuleIndex],
-) -> tuple[dict[str, _ImplementationEntry], list[Violation]]:
-    idx = indices.get('mindie_agent.sim.prediction.program.implementation_registry')
-    if idx is None:
-        return {}, [_make_violation(
-            RULE_B, _IMPL_REGISTRY_REL, 1, "missing_impl_registry", "implementation_registry.py missing",
+) -> tuple[tuple[tuple[str, str], ...], list[Violation]]:
+    registry = indices.get(_LEAF_REGISTRY_MODULE)
+    if registry is None:
+        return (), [_make_violation(
+            RULE_B, _LEAF_REGISTRY_REL, 1, "leaf_registry_missing", "leaf registry is missing",
         )]
-    entries: dict[str, _ImplementationEntry] = {}
+    assignments = _top_level_assignments(registry.tree, "_DEFAULT_DESCRIPTORS")
+    if len(assignments) != 1 or not isinstance(assignments[0][1], ast.Tuple):
+        return (), [_make_violation(
+            RULE_B, _LEAF_REGISTRY_REL, 1, "leaf_tuple_missing",
+            "_DEFAULT_DESCRIPTORS must be one static tuple",
+        )]
+    _, descriptors = assignments[0]
+    assert isinstance(descriptors, ast.Tuple)
+    roots: list[tuple[str, str]] = []
     violations: list[Violation] = []
-    assigns = _top_level_assignments(idx.tree, "IMPLEMENTATIONS")
-    if not assigns:
-        return {}, [_make_violation(
-            RULE_B, _IMPL_REGISTRY_REL, 1, "impl_dict_missing", "IMPLEMENTATIONS dict missing",
-        )]
-    for lineno, value in assigns:
-        if not isinstance(value, ast.Dict):
+    seen: set[tuple[str, str]] = set()
+    for entry in descriptors.elts:
+        descriptor = (
+            entry.args[0] if isinstance(entry, ast.Call) and isinstance(entry.func, ast.Name)
+            and entry.func.id == "replace" and entry.args else entry
+        )
+        binding = registry.import_bindings.get(descriptor.id) if isinstance(descriptor, ast.Name) else None
+        if binding is None or binding[1] is None or binding[0] not in indices:
             violations.append(_make_violation(
-                RULE_B, _IMPL_REGISTRY_REL, lineno, "impl_dict_opaque",
-                "IMPLEMENTATIONS must be a static dict literal",
+                RULE_B, _LEAF_REGISTRY_REL, entry.lineno, f"unresolved_leaf_descriptor:{ast.unparse(entry)}",
+                "leaf registry entries must identify a statically imported descriptor",
             ))
             continue
-        for k_node, v_node in zip(value.keys, value.values):
-            if not (isinstance(k_node, ast.Constant) and isinstance(k_node.value, str) and isinstance(v_node, ast.Call)):
-                violations.append(_make_violation(
-                    RULE_B, _IMPL_REGISTRY_REL, getattr(v_node, "lineno", lineno),
-                    "impl_entry_opaque", "IMPLEMENTATIONS entries must be static Implementation(...) calls",
-                ))
-                continue
-            mod = _extract_impl_module_arg(v_node)
-            if mod is None:
-                violations.append(_make_violation(
-                    RULE_B, _IMPL_REGISTRY_REL, k_node.lineno, f"impl_module_opaque:{k_node.value}",
-                    f"IMPLEMENTATIONS[{k_node.value!r}] must supply a static string module path",
-                ))
-                continue
-            entries[k_node.value] = _ImplementationEntry(
-                key=k_node.value,
-                module=mod,
-                operators=_extract_kw_str_tuple(v_node, "operators"),
-                blocks=_extract_kw_str_tuple(v_node, "blocks"),
-                options=_extract_kw_str_tuple(v_node, "options"),
-                lineno=k_node.lineno,
-            )
-    return entries, violations
+        module, symbol = binding
+        if (module, symbol) in seen or not _symbol_exists_in_index(indices[module], symbol):
+            violations.append(_make_violation(
+                RULE_B, _LEAF_REGISTRY_REL, entry.lineno, f"invalid_leaf_descriptor:{module}:{symbol}",
+                f"leaf descriptor {module}.{symbol} is duplicate or undefined",
+            ))
+            continue
+        seen.add((module, symbol))
+        roots.append((module, symbol))
+    if not descriptors.elts:
+        violations.append(_make_violation(
+            RULE_B, _LEAF_REGISTRY_REL, descriptors.lineno, "empty_leaf_tuple", "leaf registry has no descriptors",
+        ))
+    return tuple(roots), violations
 
 
 def _parse_builtin_stack_plugins(indices: Mapping[str, _ModuleIndex]) -> list[tuple[str, str]]:
@@ -1262,10 +1263,24 @@ def _check_open_ended_dynamic_imports(
             and "getattr" not in text
         ):
             continue
+        # Include every possible alias across scopes. The scope walk still
+        # decides which aliases are active at each individual call.
+        names = {"__import__", "getattr"}
+        for node in _import_nodes(idx.tree):
+            if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "importlib":
+                names.update(alias.asname or alias.name for alias in node.names if alias.name == "import_module")
+        call_lines = {
+            getattr(node, "lineno", None) for node in _nodes_of_types(idx.tree, (ast.Call,))
+            if (type(node.func) is ast.Name and node.func.id in names)
+            or (type(node.func) is ast.Attribute and node.func.attr == "import_module")
+        }
+        if not call_lines:
+            continue
         rel_str = idx.rel.as_posix()
         violations.extend(_scan_dynamic_calls_in_scope(
             idx.rel, rel_str, idx.tree.body, "<module>",
             set(idx.module_aliases), {"importlib"}, {"__import__"},
+            None if None in call_lines else sorted(call_lines),
         ))
     return violations
 
@@ -1278,6 +1293,7 @@ def _scan_dynamic_calls_in_scope(
     mod_aliases: set[str],
     importlib_aliases: set[str],
     import_fn_aliases: set[str],
+    call_lines: Sequence[int] | None,
 ) -> list[Violation]:
     local_mods = set(mod_aliases)
     local_il = set(importlib_aliases)
@@ -1285,7 +1301,9 @@ def _scan_dynamic_calls_in_scope(
     violations: list[Violation] = []
 
     def check_expr(expr: ast.AST) -> None:
-        for node in ast.walk(expr):
+        if _is_simple_expr(expr):
+            return
+        for node in _breadth_first(expr):
             if not isinstance(node, ast.Call):
                 continue
             func = node.func
@@ -1337,13 +1355,18 @@ def _scan_dynamic_calls_in_scope(
                     stmt.module == SIM_MODULE or stmt.module.startswith(f"{SIM_MODULE}.")
                 ):
                     local_mods.add(alias.asname or alias.name)
+        elif call_lines is not None and getattr(stmt, "lineno", None) is not None and (
+            (position := bisect_left(call_lines, stmt.lineno)) == len(call_lines)
+            or (getattr(stmt, "end_lineno", None) is not None and call_lines[position] > stmt.end_lineno)
+        ):
+            continue
         elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
             violations.extend(_scan_dynamic_calls_in_scope(
-                rel, rel_str, stmt.body, stmt.name, local_mods, local_il, local_fns,
+                rel, rel_str, stmt.body, stmt.name, local_mods, local_il, local_fns, call_lines,
             ))
         elif isinstance(stmt, ast.ClassDef):
             violations.extend(_scan_dynamic_calls_in_scope(
-                rel, rel_str, stmt.body, enclosing_fn, local_mods, local_il, local_fns,
+                rel, rel_str, stmt.body, enclosing_fn, local_mods, local_il, local_fns, call_lines,
             ))
         else:
             for child in ast.iter_child_nodes(stmt):
@@ -1353,148 +1376,24 @@ def _scan_dynamic_calls_in_scope(
                 sub = getattr(stmt, field, None)
                 if isinstance(sub, list):
                     violations.extend(_scan_dynamic_calls_in_scope(
-                        rel, rel_str, sub, enclosing_fn, local_mods, local_il, local_fns,
+                        rel, rel_str, sub, enclosing_fn, local_mods, local_il, local_fns, call_lines,
                     ))
             for handler in getattr(stmt, "handlers", ()) or ():
                 violations.extend(_scan_dynamic_calls_in_scope(
-                    rel, rel_str, handler.body, enclosing_fn, local_mods, local_il, local_fns,
+                    rel, rel_str, handler.body, enclosing_fn, local_mods, local_il, local_fns, call_lines,
                 ))
             for case in getattr(stmt, "cases", ()) or ():
                 violations.extend(_scan_dynamic_calls_in_scope(
-                    rel, rel_str, case.body, enclosing_fn, local_mods, local_il, local_fns,
+                    rel, rel_str, case.body, enclosing_fn, local_mods, local_il, local_fns, call_lines,
                 ))
     return violations
 
 
-def _extract_selector_calls(expr: ast.AST) -> set[str]:
-    found: set[str] = set()
-    for node in ast.walk(expr):
-        if isinstance(node, ast.Call):
-            fn = (
-                node.func.id if isinstance(node.func, ast.Name)
-                else node.func.attr if isinstance(node.func, ast.Attribute) else ""
-            )
-            if fn in _SELECTION_FACTORY_NAMES and len(node.args) >= _MIN_SELECT_ARGS:
-                arg1 = node.args[1]
-                if isinstance(arg1, ast.Constant) and isinstance(arg1.value, str):
-                    found.add(arg1.value)
-    return found
-
-
-def _reached_ast_roots(idx: _ModuleIndex, reached_syms: set[str]) -> list[ast.AST]:
-    roots: list[ast.AST] = []
-    for stmt in idx.tree.body:
-        if isinstance(stmt, ast.If) and _is_type_checking_if(stmt, idx.tc_names, idx.typing_mods):
-            continue
-        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            if stmt.name in reached_syms:
-                roots.append(stmt)
-        elif isinstance(stmt, ast.ClassDef):
-            if stmt.name in reached_syms:
-                roots.append(stmt)
-        else:
-            roots.append(stmt)
-    return roots
-
-
-def _collect_selector_hooks_in_reached(
-    idx: _ModuleIndex, reached_syms: set[str],
-) -> dict[str, set[str]]:
-    """Map selector -> governed hook attrs invoked via ``<sel_var>.module.<attr>`` in reached code."""
-    roots = _reached_ast_roots(idx, reached_syms)
-    var_to_sels: dict[str, set[str]] = defaultdict(set)
-    fn_return_sels: dict[str, list[set[str]]] = {}
-
-    for root_node in roots:
-        for node in ast.walk(root_node):
-            if isinstance(node, ast.Assign) and len(node.targets) == 1:
-                sels = _extract_selector_calls(node.value)
-                if sels and isinstance(node.targets[0], ast.Name):
-                    var_to_sels[node.targets[0].id].update(sels)
-
-    for root_node in roots:
-        if isinstance(root_node, ast.FunctionDef):
-            for sub in ast.walk(root_node):
-                if isinstance(sub, ast.Return) and isinstance(sub.value, ast.Tuple):
-                    tuple_sels = [
-                        set(var_to_sels.get(elt.id, ())) if isinstance(elt, ast.Name) else _extract_selector_calls(elt)
-                        for elt in sub.value.elts
-                    ]
-                    if any(tuple_sels):
-                        fn_return_sels[root_node.name] = tuple_sels
-
-    for root_node in roots:
-        for node in ast.walk(root_node):
-            if isinstance(node, ast.Assign) and len(node.targets) == 1:
-                target = node.targets[0]
-                if isinstance(target, ast.Tuple) and isinstance(node.value, ast.Call):
-                    callee = node.value.func.id if isinstance(node.value.func, ast.Name) else ""
-                    ret_sels = fn_return_sels.get(callee)
-                    if ret_sels and len(ret_sels) == len(target.elts):
-                        for elt, sels in zip(target.elts, ret_sels):
-                            if isinstance(elt, ast.Name) and sels:
-                                var_to_sels[elt.id].update(sels)
-                elif isinstance(target, ast.Name):
-                    for sub in ast.walk(node.value):
-                        if isinstance(sub, ast.Name) and sub.id in var_to_sels:
-                            var_to_sels[target.id].update(var_to_sels[sub.id])
-
-    sel_to_hooks: dict[str, set[str]] = defaultdict(set)
-    for root_node in roots:
-        for node in ast.walk(root_node):
-            if (
-                isinstance(node, ast.Attribute)
-                and isinstance(node.value, ast.Attribute)
-                and node.value.attr == "module"
-                and isinstance(node.value.value, ast.Name)
-            ):
-                for sel in var_to_sels.get(node.value.value.id, ()):
-                    sel_to_hooks[sel].add(node.attr)
-    return dict(sel_to_hooks)
-
-
-def _string_constants_in_nodes(nodes: Sequence[ast.AST]) -> set[str]:
-    doc_ids: set[int] = set()
-    out: set[str] = set()
-    for root_node in nodes:
-        for node in ast.walk(root_node):
-            if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
-                if (
-                    node.body
-                    and isinstance(node.body[0], ast.Expr)
-                    and isinstance(node.body[0].value, ast.Constant)
-                    and isinstance(node.body[0].value.value, str)
-                ):
-                    doc_ids.add(id(node.body[0].value))
-            elif isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in doc_ids:
-                out.add(node.value)
-    return out
-
-
-def _stack_manifest_recipe_witnesses(root: Path, governed: Sequence[PurePosixPath]) -> dict[str, set[str]]:
-    """Extract only explicit ``supported_recipe_ids`` / ``bindings`` from ``stacks/*/manifest.json``."""
-    by_pkg: dict[str, set[str]] = defaultdict(set)
-    for rel in governed:
-        if rel.parts[:4] != (*SIM_PARTS, "_data", "stacks") or rel.suffix != ".json":
-            continue
-        pkg = f"{SIM_MODULE}.stacks.{rel.stem}"
-        try:
-            payload = json.loads(resolve_sim_source_path(root, rel).read_text(encoding="utf-8"))
-        except TimeoutError:
-            raise
-        except (OSError, json.JSONDecodeError):
-            continue
-        if not isinstance(payload, dict):
-            continue
-        for rid in payload.get("supported_recipe_ids") or ():
-            if isinstance(rid, str):
-                by_pkg[pkg].add(rid)
-        for binding in payload.get("bindings") or ():
-            if isinstance(binding, dict):
-                impl_id = binding.get("implementation")
-                if isinstance(impl_id, str):
-                    by_pkg[pkg].add(impl_id)
-    return dict(by_pkg)
+def _is_simple_expr(expr: ast.AST) -> bool:
+    kind = type(expr)
+    return kind is ast.Name or kind is ast.Constant or (
+        kind is ast.Attribute and type(expr.value) in (ast.Name, ast.Constant)
+    )
 
 
 class _ReachabilitySolver:
@@ -1504,39 +1403,23 @@ class _ReachabilitySolver:
         self,
         indices: Mapping[str, _ModuleIndex],
         known_modules: Mapping[str, PurePosixPath],
-        impl_entries: Mapping[str, _ImplementationEntry],
         stack_plugins: Sequence[tuple[str, str]],
-        stack_manifest_ids: Mapping[str, set[str]],
-        texts: Mapping[PurePosixPath, str],
     ) -> None:
         self.indices = indices
         self.known_modules = known_modules
-        self.impl_entries = impl_entries
         self.stack_plugins = tuple(stack_plugins)
-        self.stack_manifest_ids = stack_manifest_ids
-        self.texts = texts
         self.reached_modules: set[str] = set()
         self.reached_symbols: set[tuple[str, str]] = set()
         self.reached_syms_by_mod: dict[str, set[str]] = defaultdict(set)
-        self.witnessed_impl_keys: set[str] = set()
         self._init_done: set[str] = set()
         self._sym_done: set[tuple[str, str]] = set()
         self._queue_mods: list[str] = []
         self._queue_syms: list[tuple[str, str]] = []
-        self._selector_hooks: dict[str, set[str]] = defaultdict(set)
-        self._scanned_hook_counts: dict[str, int] = {}
-        self._scanned_str_syms: dict[str, set[str]] = defaultdict(set)
-        self._scanned_str_init: set[str] = set()
-        self._reached_strings: dict[str, set[str]] = defaultdict(set)
-        self._witness_index: dict[str, set[str]] = defaultdict(set)
-        self._impl_key_set = frozenset(impl_entries)
-
     def mark_module(self, mod: str) -> None:
-        if mod not in self.indices:
+        if mod not in self.indices or mod in self.reached_modules:
             return
-        if mod not in self.reached_modules:
-            self.reached_modules.add(mod)
-            self._queue_mods.append(mod)
+        self.reached_modules.add(mod)
+        self._queue_mods.append(mod)
         parts = mod.split(".")
         for i in range(1, len(parts)):
             parent = ".".join(parts[:i])
@@ -1603,7 +1486,7 @@ class _ReachabilitySolver:
         self._sym_done.add(pair)
         idx = self.indices[mod]
         if (idx.is_package_init and idx.static_all is not None and sym in idx.static_all
-                and not _symbol_exists_in_index(idx, sym) and "__getattr__" in idx.defined_funcs):
+                and not _symbol_exists_in_index(idx, sym) and _symbol_exists_in_index(idx, "__getattr__")):
             self.mark_symbol(mod, "__getattr__")
         if sym in idx.barrel_map:
             tmod, tsym = idx.barrel_map[sym]
@@ -1636,7 +1519,22 @@ class _ReachabilitySolver:
         self, idx: _ModuleIndex, stmt: ast.stmt,
         bindings: dict[str, tuple[str, str | None]], aliases: dict[str, str],
     ) -> None:
-        if isinstance(stmt, ast.Import):
+        kind = type(stmt)
+        if kind is ast.Expr:
+            self._scan_expr(idx, stmt.value, bindings, aliases)
+            return
+        if kind is ast.Return:
+            if stmt.value is not None:
+                self._scan_expr(idx, stmt.value, bindings, aliases)
+            return
+        if kind is ast.Assign:
+            if len(stmt.targets) == 1 and type(stmt.targets[0]) is ast.Name and stmt.targets[0].id == "__all__":
+                return
+            for target in stmt.targets:
+                self._scan_expr(idx, target, bindings, aliases)
+            self._scan_expr(idx, stmt.value, bindings, aliases)
+            return
+        if kind is ast.Import:
             for alias in stmt.names:
                 local = alias.asname or alias.name.split(".", 1)[0]
                 aliases[local] = alias.name
@@ -1661,9 +1559,6 @@ class _ReachabilitySolver:
                     bindings[local] = (base, alias.name)
                     self.mark_symbol(base, alias.name)
             return
-        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
-            if isinstance(stmt.targets[0], ast.Name) and stmt.targets[0].id == "__all__":
-                return
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
             for dec in stmt.decorator_list:
                 self._scan_expr(idx, dec, bindings, aliases)
@@ -1698,29 +1593,39 @@ class _ReachabilitySolver:
         self, idx: _ModuleIndex, expr: ast.expr,
         bindings: Mapping[str, tuple[str, str | None]], aliases: Mapping[str, str],
     ) -> None:
-        for node in ast.walk(expr):
-            if isinstance(node, ast.Call):
-                fn = (
-                    node.func.id if isinstance(node.func, ast.Name)
-                    else node.func.attr if isinstance(node.func, ast.Attribute) else ""
-                )
+        if type(expr) is ast.Constant:
+            return
+        # Visit references in breadth-first order without collecting inert
+        # contexts, operators and literals just to filter them out afterwards.
+        nodes: list[ast.AST] = [expr]
+        for node in nodes:
+            kind = type(node)
+            if kind is ast.Call:
+                func = node.func
+                fn = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
                 if fn == "import_module" and node.args:
                     arg0 = node.args[0]
                     if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
                         self.mark_module(_resolve_package_relative_str(idx.rel, arg0.value))
-            elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
-                target_mod = aliases.get(node.value.id)
-                if target_mod is not None:
-                    sub_cand = f"{target_mod}.{node.attr}"
-                    self.mark_module(sub_cand) if sub_cand in self.known_modules else self.mark_symbol(target_mod, node.attr)
-            elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Call):
-                call = node.value
-                if (isinstance(call.func, ast.Name) and call.func.id == "import_module"
-                        and call.args and isinstance(call.args[0], ast.Constant)
-                        and isinstance(call.args[0].value, str)):
-                    target_mod = _resolve_package_relative_str(idx.rel, call.args[0].value)
+                nodes.append(func)
+                nodes.extend(node.args)
+                nodes.extend(node.keywords)
+            elif kind is ast.Attribute:
+                value = node.value
+                if type(value) is ast.Name:
+                    target_mod = aliases.get(value.id)
+                    if target_mod is not None:
+                        sub_cand = f"{target_mod}.{node.attr}"
+                        self.mark_module(sub_cand) if sub_cand in self.known_modules else self.mark_symbol(target_mod, node.attr)
+                elif type(value) is ast.Call and (
+                    isinstance(value.func, ast.Name) and value.func.id == "import_module"
+                    and value.args and isinstance(value.args[0], ast.Constant)
+                    and isinstance(value.args[0].value, str)
+                ):
+                    target_mod = _resolve_package_relative_str(idx.rel, value.args[0].value)
                     self.mark_symbol(target_mod, node.attr)
-            elif isinstance(node, ast.Name):
+                nodes.append(value)
+            elif kind is ast.Name:
                 name = node.id
                 if name in idx.defined_funcs or name in idx.defined_classes or name in idx.top_assigns:
                     self.mark_symbol(idx.mod_name, name)
@@ -1728,6 +1633,8 @@ class _ReachabilitySolver:
                     self.mark_symbol(idx.mod_name, name)
                     tmod, tsym = bindings[name]
                     self.mark_module(tmod) if tsym is None else self.mark_symbol(tmod, tsym)
+            elif kind is not ast.Constant and node._fields:
+                nodes.extend(ast.iter_child_nodes(node))
 
     def _mark_star_import(self, target_mod: str) -> None:
         target = self.indices.get(target_mod)
@@ -1738,81 +1645,16 @@ class _ReachabilitySolver:
             self.mark_symbol(target_mod, sym)
 
     def _propagate_dynamic_registries(self) -> bool:
-        before = (len(self.reached_modules), len(self.reached_symbols), len(self.witnessed_impl_keys))
-        if 'mindie_agent.sim.stacks.registry' in self.reached_modules:
+        before = (len(self.reached_modules), len(self.reached_symbols))
+        if "mindie_agent.sim.stacks.registry" in self.reached_modules:
             for mod, cls in self.stack_plugins:
                 self.mark_symbol(mod, cls)
-        if 'mindie_agent.sim.prediction.sharding' in self.reached_modules:
-            sharding_idx = self.indices.get('mindie_agent.sim.prediction.sharding')
-            if sharding_idx is not None:
-                for val in sharding_idx.top_assigns.get("_SUBMODULES", ()):
-                    for sub in _extract_string_collection(val) or ():
-                        self.mark_module('mindie_agent.sim.prediction.sharding.')
-
-        for mod in list(self.reached_modules):
-            self._index_reached_strings(mod)
-            sym_count = len(self.reached_syms_by_mod.get(mod, ()))
-            if self._scanned_hook_counts.get(mod) != sym_count:
-                self._scanned_hook_counts[mod] = sym_count
-                if ".module." in self.texts.get(self.indices[mod].rel, ""):
-                    for sel, hooks in _collect_selector_hooks_in_reached(
-                        self.indices[mod], self.reached_syms_by_mod.get(mod, set()),
-                    ).items():
-                        self._selector_hooks[sel].update(hooks)
-
-        for key, entry in self.impl_entries.items():
-            if key not in self.witnessed_impl_keys and self._has_rooted_witness(entry):
-                self.witnessed_impl_keys.add(key)
-            if key in self.witnessed_impl_keys:
-                self._seed_witnessed_impl_hooks(entry)
-
-        after = (len(self.reached_modules), len(self.reached_symbols), len(self.witnessed_impl_keys))
-        return after != before
-
-    def _index_reached_strings(self, mod: str) -> None:
-        idx = self.indices[mod]
-        new_nodes: list[ast.AST] = []
-        if mod not in self._scanned_str_init:
-            self._scanned_str_init.add(mod)
-            for stmt in idx.tree.body:
-                if isinstance(stmt, ast.If) and _is_type_checking_if(stmt, idx.tc_names, idx.typing_mods):
-                    continue
-                if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                    new_nodes.append(stmt)
-        done_syms = self._scanned_str_syms[mod]
-        for sym in self.reached_syms_by_mod.get(mod, ()):
-            if sym in done_syms:
-                continue
-            done_syms.add(sym)
-            if sym in idx.defined_funcs:
-                new_nodes.append(idx.defined_funcs[sym])
-            if sym in idx.defined_classes:
-                new_nodes.append(idx.defined_classes[sym])
-        if not new_nodes:
-            return
-        found = _string_constants_in_nodes(new_nodes)
-        self._reached_strings[mod].update(found)
-        for token in found & self._impl_key_set:
-            self._witness_index[token].add(mod)
-
-    def _has_rooted_witness(self, entry: _ImplementationEntry) -> bool:
-        excluded = {'mindie_agent.sim.prediction.program.implementation_registry', entry.module}
-        if any(mod not in excluded for mod in self._witness_index.get(entry.key, ())):
-            return True
-        reached_pkgs = {m.rsplit(".", 1)[0] for m in self.reached_modules} | self.reached_modules
-        for pkg, strings in self.stack_manifest_ids.items():
-            if pkg in reached_pkgs and entry.key in strings:
-                return True
-        return False
-
-    def _seed_witnessed_impl_hooks(self, entry: _ImplementationEntry) -> None:
-        self.mark_module(entry.module)
-        self.mark_symbol(entry.module, "recipes")
-        if entry.operators:
-            self.mark_symbol(entry.module, "lower_op")
-        for sel in (*entry.blocks, *entry.operators):
-            for hook in self._selector_hooks.get(sel, ()):
-                self.mark_symbol(entry.module, hook)
+        if "mindie_agent.sim.prediction.sharding" in self.reached_modules:
+            sharding = self.indices["mindie_agent.sim.prediction.sharding"]
+            for val in sharding.top_assigns.get("_SUBMODULES", ()):
+                for sub in _extract_string_collection(val) or ():
+                    self.mark_module(f"{sharding.mod_name}.{sub}")
+        return (len(self.reached_modules), len(self.reached_symbols)) != before
 
 
 def _check_ag015_b(
@@ -1822,7 +1664,7 @@ def _check_ag015_b(
     texts: Mapping[PurePosixPath, str],
     sim_mod_to_rel: Mapping[str, PurePosixPath],
     collision_violations: Sequence[Violation],
-) -> tuple[dict[str, _ImplementationEntry], list[Violation]]:
+) -> list[Violation]:
     indices = {
         mod: _build_module_index(mod, rel, parsed_py[rel], sim_mod_to_rel)
         for mod, rel in sorted(sim_mod_to_rel.items())
@@ -1830,13 +1672,10 @@ def _check_ag015_b(
     seeds, violations = _check_public_entrypoint_contract(root, indices)
     violations.extend(collision_violations)
     violations.extend(_check_open_ended_dynamic_imports(indices, texts))
-    impl_entries, impl_errs = _parse_implementations_registry(indices)
-    violations.extend(impl_errs)
-    stack_plugins = _parse_builtin_stack_plugins(indices)
-    manifest_witnesses = _stack_manifest_recipe_witnesses(root, governed)
-
-    solver = _ReachabilitySolver(indices, sim_mod_to_rel, impl_entries, stack_plugins, manifest_witnesses, texts)
-    solver.solve(seeds)
+    descriptor_roots, descriptor_errors = _leaf_descriptor_roots(indices)
+    violations.extend(descriptor_errors)
+    solver = _ReachabilitySolver(indices, sim_mod_to_rel, _parse_builtin_stack_plugins(indices))
+    solver.solve((*seeds, (_LEAF_REGISTRY_MODULE, "_DEFAULT_DESCRIPTORS"), *descriptor_roots))
 
     unreachable_mods = sorted(set(sim_mod_to_rel) - solver.reached_modules)
     for mod in unreachable_mods:
@@ -1846,68 +1685,7 @@ def _check_ag015_b(
             f"production module {mod!r} is unreachable from PUBLIC_ENTRYPOINT_CONTRACT",
         ))
 
-    unreachable_hooks = 0
-    for key, entry in sorted(impl_entries.items()):
-        if not (entry.blocks or entry.operators):
-            unreachable_hooks += 1
-            violations.append(_make_violation(
-                RULE_B, _IMPL_REGISTRY_REL, entry.lineno, f"unsatisfiable_impl:{key}",
-                f"IMPLEMENTATIONS[{key!r}] declares neither blocks nor operators",
-            ))
-        if entry.module not in indices:
-            unreachable_hooks += 1
-            violations.append(_make_violation(
-                RULE_B, _IMPL_REGISTRY_REL, entry.lineno, f"missing_impl_module:{key}",
-                f"IMPLEMENTATIONS[{key!r}] points to missing module {entry.module!r}",
-            ))
-            continue
-        if key not in solver.witnessed_impl_keys:
-            unreachable_hooks += 1
-            violations.append(_make_violation(
-                RULE_B, _IMPL_REGISTRY_REL, entry.lineno, f"unwitnessed_impl:{key}",
-                f"IMPLEMENTATIONS[{key!r}] has no rooted production selector witness",
-            ))
-            continue
-        target_idx = indices[entry.module]
-        if not _symbol_exists_in_index(target_idx, "recipes"):
-            unreachable_hooks += 1
-            violations.append(_make_violation(
-                RULE_B, target_idx.rel, 1, f"missing_recipes_hook:{target_idx.rel.as_posix()}",
-                f"IMPLEMENTATIONS target {entry.module!r} is missing mandatory recipes() hook",
-            ))
-        if entry.operators and not _symbol_exists_in_index(target_idx, "lower_op"):
-            unreachable_hooks += 1
-            violations.append(_make_violation(
-                RULE_B, target_idx.rel, 1, f"missing_lower_op_hook:{target_idx.rel.as_posix()}",
-                f"operator IMPLEMENTATIONS target {entry.module!r} is missing mandatory lower_op() hook",
-            ))
-
-    for target_mod in sorted({entry.module for entry in impl_entries.values() if entry.module in indices}):
-        idx = indices[target_mod]
-        defined_hooks = sorted(
-            name for name in _GOVERNED_HOOK_NAMES
-            if name in idx.defined_funcs or name in idx.import_bindings or name in idx.top_assigns
-        )
-        for hook in defined_hooks:
-            if (target_mod, hook) not in solver.reached_symbols:
-                unreachable_hooks += 1
-                lineno = idx.defined_funcs[hook].lineno if hook in idx.defined_funcs else 1
-                violations.append(_make_violation(
-                    RULE_B, idx.rel, lineno, f"unreachable_hook:{idx.rel.as_posix()}:{hook}",
-                    f"governed hook {hook!r} in {idx.rel.as_posix()} is unreachable from production roots",
-                ))
-
-    if len(unreachable_mods) > AG015_MAX_UNREACHABLE_MODULES and not violations:
-        violations.append(_make_violation(
-            RULE_B, _INIT_REL, 1, "unreachable_mod_budget",
-            f"unreachable modules {len(unreachable_mods)} exceeds {AG015_MAX_UNREACHABLE_MODULES}",
-        ))
-    if unreachable_hooks > AG015_MAX_UNREACHABLE_HOOKS and not violations:
-        violations.append(_make_violation(
-            RULE_B, _IMPL_REGISTRY_REL, 1, "unreachable_hook_budget",
-            f"unreachable hooks {unreachable_hooks} exceeds {AG015_MAX_UNREACHABLE_HOOKS}",
-        ))
-    return impl_entries, violations
+    return violations
 
 
 def _eval_static_expr(node: ast.AST, env: Mapping[str, object]) -> tuple[bool, object]:
@@ -1923,7 +1701,7 @@ def _eval_static_expr(node: ast.AST, env: Mapping[str, object]) -> tuple[bool, o
         return True, tuple(seq) if isinstance(node, ast.Tuple) else seq
     if isinstance(node, ast.Dict):
         out: dict[object, object] = {}
-        for k_node, v_node in zip(node.keys, node.values):
+        for k_node, v_node in zip(node.keys, node.values, strict=True):
             if k_node is None:
                 vok, vval = _eval_static_expr(v_node, env)
                 if not (vok and isinstance(vval, Mapping)):
@@ -2266,60 +2044,16 @@ def _scan_backend_json_for_foreign_hw(root: Path, rel: PurePosixPath) -> list[Vi
         elif isinstance(obj, list):
             for item in obj:
                 walk_json(item)
-        elif isinstance(obj, str):
-            if _FOREIGN_BACKEND_VALUE_RE.match(obj.strip()) or _FOREIGN_GPU_TOKEN_RE.search(obj):
-                violations.append(_make_violation(
-                    RULE_C, rel, 1, f"foreign_backend_val:{rel.as_posix()}:{obj.lower()}",
-                    f"foreign GPU/CUDA backend value {obj!r} forbidden in {rel.as_posix()}",
-                ))
+        elif isinstance(obj, str) and (
+            _FOREIGN_BACKEND_VALUE_RE.match(obj.strip()) or _FOREIGN_GPU_TOKEN_RE.search(obj)
+        ):
+            violations.append(_make_violation(
+                RULE_C, rel, 1, f"foreign_backend_val:{rel.as_posix()}:{obj.lower()}",
+                f"foreign GPU/CUDA backend value {obj!r} forbidden in {rel.as_posix()}",
+            ))
 
     walk_json(payload)
     return violations
-
-
-def _planned_recipe_builder_rels(
-    impl_target_rels: set[PurePosixPath],
-    parsed_py: Mapping[PurePosixPath, ast.Module],
-    mod_to_rel: Mapping[str, PurePosixPath],
-) -> set[PurePosixPath]:
-    builders: set[PurePosixPath] = set()
-    for rel in impl_target_rels:
-        tree = parsed_py.get(rel)
-        if tree is None:
-            continue
-        mod_aliases: dict[str, PurePosixPath] = {}
-        sym_owners: dict[str, PurePosixPath] = {}
-        for stmt in tree.body:
-            if isinstance(stmt, ast.Import):
-                for a in stmt.names:
-                    if a.name in mod_to_rel:
-                        mod_aliases[a.asname or a.name.split(".", 1)[0]] = mod_to_rel[a.name]
-            elif isinstance(stmt, ast.ImportFrom):
-                base = _resolve_relative_module(rel, stmt.module, stmt.level)
-                if not base:
-                    continue
-                for a in stmt.names:
-                    local = a.asname or a.name
-                    sub_cand = f"{base}.{a.name}"
-                    if sub_cand in mod_to_rel:
-                        mod_aliases[local] = mod_to_rel[sub_cand]
-                    elif base in mod_to_rel:
-                        sym_owners[local] = mod_to_rel[base]
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Call):
-                fn = node.func.id if isinstance(node.func, ast.Name) else (
-                    node.func.attr if isinstance(node.func, ast.Attribute) else ""
-                )
-                if fn == "PlannedRecipe" and node.args:
-                    arg0 = node.args[0]
-                    target_rel = None
-                    if isinstance(arg0, ast.Attribute) and isinstance(arg0.value, ast.Name):
-                        target_rel = mod_aliases.get(arg0.value.id)
-                    elif isinstance(arg0, ast.Name):
-                        target_rel = sym_owners.get(arg0.id)
-                    if target_rel is not None and target_rel.parts[:4] == (*SIM_PARTS, "prediction", "operators"):
-                        builders.add(target_rel)
-    return builders
 
 
 def _check_ag015_c(
@@ -2328,7 +2062,6 @@ def _check_ag015_c(
     parsed_py: Mapping[PurePosixPath, ast.Module],
     texts: Mapping[PurePosixPath, str],
     mod_to_rel: Mapping[str, PurePosixPath],
-    impl_entries: Mapping[str, _ImplementationEntry],
 ) -> list[Violation]:
     violations: list[Violation] = []
     foreign_hw_count = 0
@@ -2355,12 +2088,9 @@ def _check_ag015_c(
                     f"foreign CUDA/GPU kernel header or token forbidden in {rel.as_posix()}",
                 ))
 
-    impl_target_rels = {mod_to_rel[entry.module] for entry in impl_entries.values() if entry.module in mod_to_rel}
-    builder_rels = _planned_recipe_builder_rels(impl_target_rels, parsed_py, mod_to_rel)
-
     for rel, tree in sorted(parsed_py.items()):
         is_operator = rel.parts[:4] == (*SIM_PARTS, "prediction", "operators")
-        if not (is_operator or rel == _IMPL_REGISTRY_REL or rel in impl_target_rels):
+        if not (is_operator or rel == _LEAF_REGISTRY_REL):
             continue
         tok_errs = _scan_py_tokens_for_foreign_hw(rel, texts.get(rel, ""))
         foreign_hw_count += len(tok_errs)
@@ -2381,25 +2111,24 @@ def _check_ag015_c(
         defines_selectable_hook = is_operator and any(
             isinstance(stmt, ast.FunctionDef) and stmt.name in _SELECTABLE_OP_HOOKS for stmt in tree.body
         )
-        if rel in impl_target_rels or rel in builder_rels or defines_selectable_hook:
-            if not tb_assigns or tb_val not in _ALLOWED_TARGET_BACKENDS:
-                foreign_hw_count += 1
-                violations.append(_make_violation(
-                    RULE_C, rel, 1, f"missing_target_backend:{rel.as_posix()}",
-                    f"selectable operator {rel.as_posix()!r} must declare TARGET_BACKEND in {sorted(_ALLOWED_TARGET_BACKENDS)!r}",
-                ))
-            if rel in impl_target_rels:
-                violations.extend(_check_impl_source_provenance(rel, tree, tb_val, parsed_py, mod_to_rel))
+        if (defines_selectable_hook or tb_assigns) and (not tb_assigns or tb_val not in _ALLOWED_TARGET_BACKENDS):
+            foreign_hw_count += 1
+            violations.append(_make_violation(
+                RULE_C, rel, 1, f"missing_target_backend:{rel.as_posix()}",
+                f"selectable operator {rel.as_posix()!r} must declare TARGET_BACKEND in {sorted(_ALLOWED_TARGET_BACKENDS)!r}",
+            ))
+        if is_operator and tb_assigns:
+            violations.extend(_check_leaf_source_provenance(rel, tree, tb_val, parsed_py, mod_to_rel))
 
     if foreign_hw_count > AG015_MAX_FOREIGN_HW_MODULES and not violations:
         violations.append(_make_violation(
-            RULE_C, _IMPL_REGISTRY_REL, 1, "foreign_hw_budget",
+            RULE_C, _LEAF_REGISTRY_REL, 1, "foreign_hw_budget",
             f"foreign hardware modules {foreign_hw_count} exceeds {AG015_MAX_FOREIGN_HW_MODULES}",
         ))
     return violations
 
 
-def _check_impl_source_provenance(
+def _check_leaf_source_provenance(
     rel: PurePosixPath,
     tree: ast.Module,
     target_backend: str | None,
@@ -2414,7 +2143,7 @@ def _check_impl_source_provenance(
     if not all_src_assigns:
         return [_make_violation(
             RULE_C, rel, 1, f"missing_source_ref:{rel.as_posix()}",
-            f"IMPLEMENTATIONS target {rel.as_posix()!r} must declare pinned SOURCES / SOURCE_REFS / SOURCE_REF",
+            f"leaf target {rel.as_posix()!r} must declare pinned SOURCES / SOURCE_REFS / SOURCE_REF",
         )]
     env_cache: dict[PurePosixPath, dict[str, object]] = {}
     violations: list[Violation] = []
@@ -2423,12 +2152,12 @@ def _check_impl_source_provenance(
         if has_opaque:
             violations.append(_make_violation(
                 RULE_C, rel, lineno, f"opaque_source_ref:{rel.as_posix()}:{lineno}",
-                f"IMPLEMENTATIONS target {rel.as_posix()!r} contains unresolvable/opaque SourceRef expression",
+                f"leaf target {rel.as_posix()!r} contains unresolvable/opaque SourceRef expression",
             ))
         if not entries:
             violations.append(_make_violation(
                 RULE_C, rel, lineno, f"empty_source_ref:{rel.as_posix()}:{lineno}",
-                f"IMPLEMENTATIONS target {rel.as_posix()!r} must resolve to >= 1 pinned SourceRef",
+                f"leaf target {rel.as_posix()!r} must resolve to >= 1 pinned SourceRef",
             ))
             continue
         for def_rel, ref_line, fields in entries:
@@ -2481,10 +2210,12 @@ def check_ag015(
             disk_path = resolve_sim_source_path(resolved, rel)
             try:
                 text = texts[rel] if rel in texts else disk_path.read_text(encoding="utf-8")
-                tree = parsed_py[rel] if rel in parsed_py else ast.parse(text, filename=rel.as_posix())
+                tree = parsed_py[rel] if rel in parsed_py else parse_cached_module(disk_path, text)
             except TimeoutError:
                 raise
-            except (OSError, SyntaxError):
+            except OSError:
+                continue
+            if tree is None:
                 continue
             texts[rel] = text
             parsed_py[rel] = tree
@@ -2507,20 +2238,11 @@ def check_ag015(
         or (resolved / ".git").exists()
     )
 
-    impl_entries: dict[str, _ImplementationEntry] = {}
     if has_repo_contract:
         violations.extend(_check_ag015_a(resolved, governed, parsed_py, texts, all_mod_to_rel))
-        impl_entries, b_errs = _check_ag015_b(
+        violations.extend(_check_ag015_b(
             resolved, governed, parsed_py, texts, sim_mod_to_rel, collision_violations,
-        )
-        violations.extend(b_errs)
-    elif _IMPL_REGISTRY_REL in parsed_py:
-        idx_map = {
-            m: _build_module_index(m, r, parsed_py[r], sim_mod_to_rel)
-            for m, r in sim_mod_to_rel.items()
-        }
-        impl_entries, _ = _parse_implementations_registry(idx_map)
-
-    violations.extend(_check_ag015_c(resolved, governed, parsed_py, texts, sim_mod_to_rel, impl_entries))
+        ))
+    violations.extend(_check_ag015_c(resolved, governed, parsed_py, texts, sim_mod_to_rel))
     violations.sort(key=lambda v: (v.path.as_posix(), v.line, v.rule, v.message))
     return tuple(violations)

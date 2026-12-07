@@ -13,6 +13,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from enum import Enum
+from typing import cast
 
 from ._validate import (
     require_finite_nonneg,
@@ -83,7 +84,8 @@ class CalibrationComparison:
             raise ValueError("predicted_duration_us must equal sim_metrics.predicted_duration_us")
 
 
-class CalibrationScope(str, Enum):
+# Keep the enum-qualified string representation of these public types.
+class CalibrationScope(str, Enum):  # noqa: UP042
     OP_EXACT = "op_exact"
     OP_FAMILY_CURVE = "op_family_curve"
     FABRIC_LINK_BAND = "fabric_link_band"
@@ -91,7 +93,7 @@ class CalibrationScope(str, Enum):
     HARDWARE_EFFICIENCY = "hardware_efficiency"
 
 
-class CalibrationSplit(str, Enum):
+class CalibrationSplit(str, Enum):  # noqa: UP042
     TRAIN = "train"
     HELDOUT = "heldout"
     VERIFICATION_ONLY = "verification_only"
@@ -172,7 +174,7 @@ class CalibrationOverlay:
         for r in self.records:
             if r.split is not CalibrationSplit.TRAIN:
                 raise ValueError(
-                    f"CalibrationOverlay forbids non-TRAIN record {r.record_id!r} (split={r.split.value})"
+                    f"CalibrationOverlay forbids non-TRAIN record {r.record_id!r} (split={cast(str, r.split.value)})"
                 )
             if (
                 r.sku != self.sku

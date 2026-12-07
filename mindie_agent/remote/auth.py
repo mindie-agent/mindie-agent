@@ -62,6 +62,7 @@ from mindie_agent.core.api import (
     strip_extended_path_prefix,
     which_native,
 )
+from mindie_agent.core.observability import record_degraded
 from mindie_agent.remote.api import AuthError, AuthProfile, RemoteError, TargetSpec
 from mindie_agent.remote.target import (
     _validate_host_and_user,
@@ -168,7 +169,8 @@ def _ensure_private_dir(path: Path) -> None:
             os.chmod(path, 0o700)
         except TimeoutError:
             raise
-        except OSError:
+        except OSError as exc:
+            record_degraded("auth_directory_chmod_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
             return
 
 
@@ -255,8 +257,8 @@ def ensure_key(
                 os.chmod(priv, 0o600)
             except TimeoutError:
                 raise
-            except OSError:
-                pass
+            except OSError as exc:
+                record_degraded("ssh_key_chmod_failed", type(exc).__name__)
 
         if not pub.is_file():
             keygen = find_ssh_keygen_binary()
@@ -282,10 +284,10 @@ def ensure_key(
                 os.chmod(pub, 0o644)
             except TimeoutError:
                 raise
-            except OSError:
-                pass
+            except OSError as exc:
+                record_degraded("ssh_key_chmod_failed", type(exc).__name__)
 
-        pub_text = pub.read_text(encoding="utf-8").strip()
+        pub_text = pub.read_text(encoding="utf-8-sig").strip()
         if not pub_text:
             raise AuthError(
                 "empty_public_key",
@@ -337,13 +339,63 @@ def save_auth_profile(profile: AuthProfile) -> Path:
     return path
 
 
+def _parse_legacy_v01_auth_profile(auth_id: str, data: dict[str, Any]) -> AuthProfile:
+    """Normalize a legacy v0.1 (`schema_version == 1`) SSH auth profile into v0.2 AuthProfile."""
+    auth_ref = data.get("auth_ref")
+    if not isinstance(auth_ref, str) or auth_ref != auth_id:
+        raise ValueError("auth_ref does not match the profile filename")
+    target = data.get("target")
+    if not isinstance(target, dict):
+        raise ValueError("target must be a JSON object")
+    host = target.get("host")
+    user = target.get("user")
+    port = target.get("port")
+    if not isinstance(host, str) or not host.strip():
+        raise ValueError("target.host must be a non-empty string")
+    if not isinstance(user, str) or not user.strip():
+        raise ValueError("target.user must be a non-empty string")
+    _validate_host_and_user(host, user, port)
+    identity_file = data.get("identity_file")
+    if not isinstance(identity_file, str) or not identity_file.strip():
+        raise ValueError("identity_file must be a non-empty string")
+    identity_file = identity_file.strip()
+    raw_sha = data.get("identity_sha256")
+    if isinstance(raw_sha, str) and re.fullmatch(r"[0-9a-f]{64}", raw_sha):
+        identity_sha256 = raw_sha
+    else:
+        key_path = Path(identity_file).expanduser()
+        pub_path = Path(f"{key_path}.pub")
+        if pub_path.is_file() or key_path.is_file():
+            identity_sha256 = compute_identity_sha256(key_path)
+        else:
+            identity_sha256 = hashlib.sha256(f"v1-identity-path:{identity_file}".encode()).hexdigest()
+    verified_at = data.get("verified_at")
+    if verified_at is not None:
+        if not isinstance(verified_at, str) or not verified_at.strip():
+            raise ValueError("verified_at must be a non-empty string or null")
+        datetime.fromisoformat(verified_at)
+    return AuthProfile(
+        auth_id=auth_id,
+        host=host,
+        port=port,
+        user=user,
+        identity_file=identity_file,
+        identity_sha256=identity_sha256,
+        fallback_mode="none",
+        password_env_var=None,
+        has_stored_secret=False,
+        verified_at=verified_at,
+        known_hosts_policy="accept-new",
+    )
+
+
 def load_auth_profile(auth_id: str) -> AuthProfile | None:
-    """Load persisted AuthProfile by auth_id, or None if absent."""
+    """Load persisted AuthProfile by auth_id, or None if absent (supports v0.2 and legacy v0.1 profiles)."""
     if not re.fullmatch(r"[A-Za-z0-9_-]+", auth_id):
         raise AuthError("invalid_auth_profile", f"Invalid auth profile ID: {auth_id!r}")
     path = _profile_path(auth_id)
     try:
-        text = path.read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8-sig")
     except TimeoutError:
         raise
     except (OSError, UnicodeError) as exc:
@@ -357,6 +409,13 @@ def load_auth_profile(auth_id: str) -> AuthProfile | None:
         data = json.loads(text)
         if not isinstance(data, dict):
             raise ValueError("expected a JSON object")
+        if (
+            "auth_id" not in data
+            and type(data.get("schema_version")) is int
+            and data.get("schema_version") == 1
+            and "auth_ref" in data
+        ):
+            return _parse_legacy_v01_auth_profile(auth_id, data)
         for field in ("auth_id", "host", "user", "identity_file", "identity_sha256"):
             if not isinstance(data[field], str) or not data[field].strip():
                 raise ValueError(f"{field} must be a non-empty string")
@@ -427,13 +486,15 @@ def _encode_secret_blob(auth_id: str, secret: str) -> str:
 def _decode_secret_blob(auth_id: str, blob: str) -> str | None:
     try:
         xored = base64.b64decode(blob.encode("ascii"))
-    except (ValueError, UnicodeEncodeError):
+    except (ValueError, UnicodeEncodeError) as exc:
+        record_degraded("secret_blob_invalid", type(exc).__name__)
         return None
     pad = hashlib.sha256(f"mindie-auto-repair:{auth_id}".encode()).digest()
     raw = bytes(b ^ pad[i % len(pad)] for i, b in enumerate(xored))
     try:
         return raw.decode("utf-8")
-    except UnicodeDecodeError:
+    except UnicodeDecodeError as exc:
+        record_degraded("secret_encoding_invalid", type(exc).__name__)
         return None
 
 
@@ -442,7 +503,7 @@ def _read_credentials_table() -> dict[str, str]:
     if not path.is_file():
         return {}
     try:
-        raw_text = path.read_text(encoding="utf-8")
+        raw_text = path.read_text(encoding="utf-8-sig")
     except TimeoutError:
         raise
     except OSError as exc:
@@ -534,7 +595,7 @@ def askpass_main(argv: Sequence[str] | None = None) -> int:
     if not secret_file:
         return 1
     try:
-        secret = Path(secret_file).read_text(encoding="utf-8")
+        secret = Path(secret_file).read_text(encoding="utf-8-sig")
     except TimeoutError:
         raise
     except OSError:
@@ -559,7 +620,8 @@ def _zero_and_unlink(path: Path) -> None:
             path.unlink(missing_ok=True)
         except TimeoutError:
             raise
-        except OSError:
+        except OSError as exc:
+            record_degraded("secret_cleanup_failed", type(exc).__name__)
             return
 
 

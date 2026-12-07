@@ -32,12 +32,41 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field, fields, is_dataclass, replace
-from typing import Any, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence, Set
+from dataclasses import dataclass, field, replace
+from types import MappingProxyType
+from typing import (
+    TYPE_CHECKING,
+    Protocol,
+    TypeAlias,
+    TypeGuard,
+    TypeVar,
+    runtime_checkable,
+)
 
+from mindie_agent.sim.ir.bindings import NodeId
+from mindie_agent.sim.ir.op_domain_contracts import TensorGeometry
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.graph import SemanticGraphCache, semantic_graph_key
+from mindie_agent.sim.prediction.program.physical_key import operator_contract_key
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.parallel import local_tp_groups
+from mindie_agent.sim.schema.datapath import SourceRef
+from mindie_agent.sim.schema.device_input import DispatchSyncSpec, StarsSpec, SubtileWaveSpec
+from mindie_agent.sim.schema.invocation import InvocationTiming
+from mindie_agent.sim.schema.operators import (
+    KernelBinding,
+    OpSpec,
+    OwnerMemoryResidency,
+    OwnerScheduleSpec,
+    SerialPhaseSpec,
+    TensorPrecisionABI,
+)
+from mindie_agent.sim.schema.parallel import ParallelSpec, local_tp_groups
+
+if TYPE_CHECKING:
+    from mindie_agent.sim.prediction.topology import Topology
+    from mindie_agent.sim.schema.case import Case, Software
+    from mindie_agent.sim.schema.hardware import Hardware, PhysicalRankMap
 
 RANK_GROUP = 1
 REUSE_OFF = "off"
@@ -46,12 +75,68 @@ REUSE_REQUIRE = "require"
 REUSE_MODES = frozenset({REUSE_OFF, REUSE_AUTO, REUSE_REQUIRE})
 RANK_TOKEN = re.compile(r"@r(\d+)")
 _TRIE_END = ""
+_EMPTY_REQUEST_SLOTS: Mapping[str, str] = MappingProxyType({})
+_T = TypeVar("_T")
+_Selection = TypeVar("_Selection")
+_CacheState = TypeVar("_CacheState")
+_Trie: TypeAlias = dict[str, "_Trie | bool"]
+_Tree: TypeAlias = "Hashable | Mapping[str, _Tree] | Sequence[_Tree] | Set[_Tree] | _RebuildableMapping"
+_OpGraph: TypeAlias = tuple[OpSpec, ...]
+_RankGroupsCache: TypeAlias = dict[tuple[int, int, int], tuple[tuple[int, ...], ...]]
+_RankKey = TypeVar("_RankKey", bound=int | str)
+_RankPlacement: TypeAlias = "Mapping[_RankKey, int | str] | Iterable[tuple[_RankKey, int | str]]"
 
 
-def _trie_regex_body(node: Mapping[str, Any]) -> str:
+class _RebuildableMapping(Protocol):
+    """Constructor contract for mapping subclasses in live operator fields."""
+
+    def __init__(self, pairs: Iterable[tuple[str, _Tree]], /) -> None: ...
+
+    def items(self) -> Iterable[tuple[str, _Tree]]: ...
+
+
+@runtime_checkable
+class _HasOps(Protocol):
+    @property
+    def ops(self) -> Iterable[OpSpec]: ...
+
+
+@runtime_checkable
+class _CaseContext(Protocol):
+    @property
+    def machine(self) -> Hardware: ...
+
+    @property
+    def runtime(self) -> Software: ...
+
+
+@runtime_checkable
+class _PlacementProvider(Protocol):
+    @property
+    def validate_placement(self) -> Callable[[ParallelSpec], PhysicalRankMap]: ...
+
+
+@runtime_checkable
+class _HomogeneousHardware(Protocol):
+    @property
+    def homogeneous(self) -> bool: ...
+
+
+def _homogeneous_or_false(value: _T) -> bool:
+    return isinstance(value, _HomogeneousHardware) and bool(value.homogeneous)
+
+
+def _provides_placement(value: _T) -> bool:
+    return isinstance(value, _PlacementProvider)
+
+
+_Plan: TypeAlias = Iterable[OpSpec] | _HasOps
+
+
+def _trie_regex_body(node: _Trie) -> str:
     """Emit a deterministic, non-backtracking prefix-trie regex expression."""
     has_end = _TRIE_END in node
-    branches = sorted((key, child) for key, child in node.items() if key != _TRIE_END)
+    branches = sorted((key, child) for key, child in node.items() if isinstance(child, dict))
     if not branches:
         return ""
     parts: list[str] = []
@@ -64,16 +149,22 @@ def _trie_regex_body(node: Mapping[str, Any]) -> str:
     return body
 
 
-def _compile_token_pattern(tokens: Sequence[str]) -> re.Pattern | None:
+def _field_name(pair: tuple[str, _T]) -> str:
+    return pair[0]
+
+
+def _compile_token_pattern(tokens: Sequence[str]) -> re.Pattern[str] | None:
     """Compile whole-request tokens into one O(len(text)) prefix-trie matcher."""
-    trie: dict[str, Any] = {}
+    trie: _Trie = {}
     for raw in tokens:
         token = str(raw)
         if not token:
             continue
         cursor = trie
         for ch in token:
-            cursor = cursor.setdefault(ch, {})
+            child = cursor.setdefault(ch, {})
+            assert isinstance(child, dict)
+            cursor = child
         cursor[_TRIE_END] = True
     if not trie:
         return None
@@ -92,7 +183,7 @@ class CohortReuseProof:
 
 @dataclass(frozen=True)
 class PreparedCohort:
-    graphs: Mapping[int, tuple]
+    graphs: Mapping[int, _OpGraph]
     proof: CohortReuseProof
     template_reused: bool
     execution_quotient: bool
@@ -100,8 +191,8 @@ class PreparedCohort:
     cache_stats: Mapping[str, int] = field(default_factory=dict)
 
 
-def _ops(value: Any) -> tuple:
-    if hasattr(value, "ops"):
+def _ops(value: _Plan) -> _OpGraph:
+    if isinstance(value, _HasOps):
         return tuple(value.ops)
     return tuple(value)
 
@@ -123,30 +214,117 @@ def _common_prefix(tokens: Sequence[str]) -> str:
     return pfx
 
 
-def _freeze_attr(value: Any) -> Any:
-    """Return a deterministic hashable representation of a typed OpSpec field."""
-    if value is None or type(value) in _REBIND_ATOMIC or type(value) is str:
-        return value
-    try:
+def _slot_value(slot: Slot[_T]) -> _T | None:
+    return slot.value if slot.present else None
+
+
+def _freeze_slot(slot: Slot[_T]) -> Hashable:
+    return (type(slot), (("entries", _freeze_attr(slot.entries)),))
+
+
+def _freeze_attr(value: _T) -> Hashable:
+    """Freeze the declared fields in their original order for the cohort signature."""
+    members: tuple[tuple[str, Hashable], ...]
+    match value:
+        case TensorPrecisionABI():
+            members = (
+                ("linear_method", value.linear_method),
+                ("input_dtype", value.input_dtype),
+                ("weight_dtype", value.weight_dtype),
+                ("output_dtype", value.output_dtype),
+                ("compute_dtype", value.compute_dtype),
+                ("accum_dtype", value.accum_dtype),
+                ("weight_layout", value.weight_layout),
+                ("weight_block", _freeze_attr(value.weight_block)),
+                ("weight_scale_dtype", value.weight_scale_dtype),
+                ("weight_scale_bytes", value.weight_scale_bytes),
+                ("weight_quant", value.weight_quant),
+                ("abi_signature", value.abi_signature),
+                ("act_group_size", value.act_group_size),
+                ("act_scale_dtype", value.act_scale_dtype),
+                ("act_scale_pack", value.act_scale_pack),
+                ("explicit_cast_on_entry", value.explicit_cast_on_entry),
+                ("explicit_cast_on_exit", value.explicit_cast_on_exit),
+                ("activation_quant_mode", value.activation_quant_mode),
+                ("weight_offset_dtype", value.weight_offset_dtype),
+            )
+        case KernelBinding():
+            members = (
+                ("kernel_id", value.kernel_id),
+                ("backend", value.backend),
+                ("arch_family", value.arch_family),
+                ("submodule", value.submodule),
+                ("macro_module", value.macro_module),
+                ("readiness", value.readiness),
+                ("source_ref", _freeze_slot(value.source_ref)),
+                ("recipe_id", value.recipe_id),
+                ("template_id", value.template_id),
+            )
+        case SourceRef():
+            members = tuple(value.to_dict().items())
+        case OwnerScheduleSpec():
+            members = (
+                ("owner_kind", value.owner_kind),
+                ("tiling_strategy", value.tiling_strategy),
+                ("parallel_axis", value.parallel_axis),
+                ("work_tiles", value.work_tiles),
+                ("launched_owners", value.launched_owners),
+                ("active_owners", value.active_owners),
+                ("total_owners", value.total_owners),
+                ("max_tiles_per_owner", value.max_tiles_per_owner),
+                ("residency", _freeze_attr(value.residency)),
+                ("serial_phases", _freeze_attr(value.serial_phases)),
+                ("dispatch_envelope_source", value.dispatch_envelope_source),
+            )
+        case OwnerMemoryResidency() | SerialPhaseSpec() | StarsSpec():
+            members = tuple((name, _freeze_attr(item)) for name, item in value.to_dict().items())
+        case InvocationTiming():
+            members = (
+                ("startup_ms", value.startup_ms),
+                ("minimum_ms", value.minimum_ms),
+                ("provenance", _freeze_attr(value.provenance)),
+            )
+        case SubtileWaveSpec():
+            members = (
+                ("native_mode", value.native_mode),
+                ("tile_m", value.tile_m),
+                ("tile_n", value.tile_n),
+                ("tile_k", value.tile_k),
+                ("independently_issuable_m", value.independently_issuable_m),
+                ("owner_groups", value.owner_groups),
+                ("cube_k", _freeze_slot(value.cube_k)),
+            )
+        case DispatchSyncSpec():
+            members = (
+                ("stars", _freeze_attr(value.stars)),
+                ("host_submit_service", value.host_submit_service),
+                ("d2h_channel", value.d2h_channel),
+                ("split_host_service", value.split_host_service),
+            )
+        case Mapping():
+            mapping: Mapping[str, _Tree] = value
+            return tuple(sorted(((str(key), _freeze_attr(item)) for key, item in mapping.items()),
+                                key=_field_name))
+        case tuple() | list():
+            items: Sequence[_Tree] = value
+            return tuple(_freeze_attr(item) for item in items)
+        case set() | frozenset():
+            contents: Set[_Tree] = value
+            return tuple(sorted((_freeze_attr(item) for item in contents), key=repr))
+        case _:
+            if _check_hashable(value):
+                return value
+            raise AssertionError("unreachable after hashing the signature value")
+    return type(value), members
+
+
+def _check_hashable(value: _T) -> TypeGuard[Hashable]:
+    if type(value) not in _REBIND_ATOMIC and type(value) is not str:
         hash(value)
-        return value
-    except TypeError:
-        pass
-    if is_dataclass(value) and not isinstance(value, type):
-        return (
-            type(value).__qualname__,
-            tuple((f.name, _freeze_attr(getattr(value, f.name))) for f in fields(value)),
-        )
-    if isinstance(value, Mapping):
-        return tuple(sorted(((str(k), _freeze_attr(v)) for k, v in value.items()), key=lambda pair: pair[0]))
-    if isinstance(value, (tuple, list)):
-        return tuple(_freeze_attr(item) for item in value)
-    if isinstance(value, (set, frozenset)):
-        return tuple(sorted((_freeze_attr(item) for item in value), key=repr))
-    return repr(value)
+    return True
 
 
-def _request_slot_map(graph: Sequence[Any]) -> tuple[dict[str, str], re.Pattern | None, str]:
+def _request_slot_map(graph: Sequence[OpSpec]) -> tuple[dict[str, str], re.Pattern[str] | None, str]:
     """Map one graph's distinct request IDs to canonical first-appearance slots."""
     req_ids = _request_ids(graph)
     if not req_ids:
@@ -155,48 +333,71 @@ def _request_slot_map(graph: Sequence[Any]) -> tuple[dict[str, str], re.Pattern 
     return slots, _compile_token_pattern(req_ids), _common_prefix(req_ids)
 
 
+def _plain_text(value: _T) -> TypeGuard[str]:
+    return type(value) is str
+
+
+def _plain_sequence(value: _T) -> TypeGuard[Sequence[_Tree]]:
+    return type(value) in (tuple, list)
+
+
+def _plain_record(value: _T) -> TypeGuard[Mapping[str, _Tree]]:
+    return type(value) is dict
+
+
+def _sequence(value: _T) -> TypeGuard[Sequence[_Tree]]:
+    return isinstance(value, (tuple, list))
+
+
+def _set_members(value: _T) -> TypeGuard[set[_Tree] | frozenset[_Tree]]:
+    return isinstance(value, (set, frozenset))
+
+
+def _atomic(value: _T) -> TypeGuard[int | float | None]:
+    return type(value) in _REBIND_ATOMIC
+
+
 def _normalized(
-    value: Any,
-    request_pattern: re.Pattern | None = None,
-    request_slots: Mapping[str, str] = (),  # type: ignore[assignment]
+    value: _Tree,
+    request_pattern: re.Pattern[str] | None = None,
+    request_slots: Mapping[str, str] = _EMPTY_REQUEST_SLOTS,
     request_prefix: str = "",
     local_rank_slots: Mapping[int, str] | None = None,
-) -> Any:
-    t = type(value)
-    if t in _REBIND_ATOMIC:
+) -> _Tree:
+    if _atomic(value):
         return value
-    if t is str:
+    if _plain_text(value):
         if request_slots and value in request_slots:
             return request_slots[value]
         if "@r" in value:
             if local_rank_slots is not None:
-                text = RANK_TOKEN.sub(
-                    lambda match: (
-                        f"@r_local_{local_rank_slots[int(match.group(RANK_GROUP))]}"
-                        if int(match.group(RANK_GROUP)) in local_rank_slots
-                        else match.group(0)
-                    ),
-                    value,
-                )
+                def normalize_rank(match: re.Match[str]) -> str:
+                    rank = int(match.group(RANK_GROUP))
+                    return f"@r_local_{local_rank_slots[rank]}" if rank in local_rank_slots else match.group(0)
+
+                text = RANK_TOKEN.sub(normalize_rank, value)
             else:
                 text = RANK_TOKEN.sub("@r*", value)
         else:
             text = value
         if request_pattern is not None and (not request_prefix or request_prefix in text):
-            text = request_pattern.sub(lambda match: request_slots[match.group()], text)
+            def normalize_request(match: re.Match[str]) -> str:
+                return request_slots[match.group()]
+
+            text = request_pattern.sub(normalize_request, text)
         return text
     if isinstance(value, Mapping):
         return tuple(sorted(
             ((str(key), _normalized(item, request_pattern, request_slots, request_prefix, local_rank_slots))
              for key, item in value.items()
              if str(key) not in _SKIP_NORM_META_KEYS),
-            key=lambda pair: pair[0]))
-    if isinstance(value, (tuple, list)):
+            key=_field_name))
+    if _sequence(value):
         return tuple(
             _normalized(item, request_pattern, request_slots, request_prefix, local_rank_slots)
             for item in value
         )
-    if isinstance(value, (set, frozenset)):
+    if _set_members(value):
         return tuple(sorted(
             (_normalized(item, request_pattern, request_slots, request_prefix, local_rank_slots)
              for item in value),
@@ -205,16 +406,16 @@ def _normalized(
 
 
 def _op_signature(
-    op: Any,
-    request_pattern: re.Pattern | None = None,
-    request_slots: Mapping[str, str] = (),  # type: ignore[assignment]
+    op: OpSpec,
+    request_pattern: re.Pattern[str] | None = None,
+    request_slots: Mapping[str, str] = _EMPTY_REQUEST_SLOTS,
     request_prefix: str = "",
     local_rank_slots: Mapping[int, str] | None = None,
     producer_index: Mapping[str, int] | None = None,
-) -> tuple:
-    metadata = dict(getattr(op, "metadata", ()) or {})
-    op_requests = tuple(getattr(op, "requests", ()) or ())
-    raw_deps = tuple(getattr(op, "deps", ()) or ())
+) -> tuple[_Tree, ...]:
+    op_requests = tuple(op.requests or ())
+    raw_deps = tuple(op.deps or ())
+    dep_sig: _Tree
     if producer_index is not None:
         dep_sig = tuple(
             ("internal", producer_index[str(dep)]) if str(dep) in producer_index
@@ -229,71 +430,68 @@ def _op_signature(
         )
     return (
         _normalized(
-            str(getattr(op, "op_id", "")),
+            str(op.op_id),
             request_pattern, request_slots, request_prefix, local_rank_slots,
         ),
-        str(getattr(op, "family", "")), str(getattr(op, "recipe", "")),
-        str(getattr(op, "phase", "")), int(getattr(op, "stage", 0)),
-        str(getattr(op, "dtype", "")), str(getattr(op, "layout", "")),
-        tuple(getattr(op, "semantic_shape", ()) or ()),
-        tuple(getattr(op, "local_shape", ()) or ()),
-        tuple(getattr(op, "padded_shape", ()) or ()),
-        tuple(getattr(op, "launch_shape", ()) or ()),
-        float(getattr(op, "flops", 0) or 0),
-        float(getattr(op, "hbm_bytes", 0) or 0),
-        float(getattr(op, "mte2_bytes", 0) or 0),
-        float(getattr(op, "mte3_bytes", 0) or 0),
-        float(getattr(op, "vector_ops", 0) or 0),
-        float(getattr(op, "link_bytes", 0) or 0),
-        str(getattr(op, "link_scope", "") or ""),
-        str(getattr(op, "source_boundary", "")),
-        tuple(getattr(op, "returns", ()) or ()),
-        str(getattr(op, "stream", "") or ""),
-        _freeze_attr(getattr(op, "precision_abi", None)),
-        _freeze_attr(getattr(op, "kernel_binding", None)),
-        _freeze_attr(getattr(op, "owner_schedule", None)),
-        tuple(getattr(op, "logical_precision_reqs", ()) or ()),
-        str(getattr(op, "coverage", "") or ""),
+        str(op.family), str(op.recipe),
+        str(op.phase), int(op.stage),
+        str(op.dtype), str(op.layout),
+        tuple(op.semantic_shape or ()),
+        tuple(op.local_shape or ()),
+        tuple(op.padded_shape or ()),
+        tuple(op.launch_shape or ()),
+        float(op.flops or 0),
+        float(op.hbm_bytes or 0),
+        float(op.mte2_bytes or 0),
+        float(op.mte3_bytes or 0),
+        float(op.vector_ops or 0),
+        float(op.link_bytes or 0),
+        str(op.link_scope or ""),
+        str(op.source_boundary),
+        tuple(op.returns or ()),
+        str(op.stream or ""),
+        _freeze_attr(_slot_value(op.precision_abi)),
+        _freeze_attr(_slot_value(op.kernel_binding)),
+        _freeze_attr(_slot_value(op.owner_schedule)),
+        op.port_precision_reqs,
+        str(op.coverage or ""),
         dep_sig,
         _normalized(
-            tuple(getattr(op, "matrix_flops", ()) or ()),
+            operator_contract_key(op),
             request_pattern, request_slots, request_prefix, local_rank_slots,
         ),
         _normalized(
-            metadata.get("matrix_flops"),
+            op.matrix_flops_typed or op.matrix_flops,
             request_pattern, request_slots, request_prefix, local_rank_slots,
         ),
         tuple(request_slots.get(str(r), str(r)) for r in op_requests) if request_slots else op_requests,
-        _normalized(metadata, request_pattern, request_slots, request_prefix, local_rank_slots),
     )
 
 
 def _values_isomorphic(
-    v0: Any,
-    vr: Any,
-    pat0: re.Pattern | None,
+    v0: _Tree,
+    vr: _Tree,
+    pat0: re.Pattern[str] | None,
     slots0: Mapping[str, str],
     pfx0: str,
-    pat_r: re.Pattern | None,
+    pat_r: re.Pattern[str] | None,
     slots_r: Mapping[str, str],
     pfx_r: str,
     rank_slots0: Mapping[int, str] | None = None,
     rank_slots_r: Mapping[int, str] | None = None,
 ) -> bool:
     """Short-circuit structural equality matching per-graph slot-normalized values."""
-    t0 = type(v0)
-    tr = type(vr)
-    if t0 in _REBIND_ATOMIC and tr in _REBIND_ATOMIC:
+    if _atomic(v0) and _atomic(vr):
         return v0 == vr
-    if t0 is str and tr is str:
+    if _plain_text(v0) and _plain_text(vr):
         return (
             _normalized(v0, pat0, slots0, pfx0, rank_slots0)
             == _normalized(vr, pat_r, slots_r, pfx_r, rank_slots_r)
         )
-    if (t0 is tuple or t0 is list) and (tr is tuple or tr is list):
+    if _plain_sequence(v0) and _plain_sequence(vr):
         if len(v0) != len(vr):
             return False
-        for a, b in zip(v0, vr):
+        for a, b in zip(v0, vr, strict=True):
             if type(a) in _REBIND_ATOMIC and type(b) in _REBIND_ATOMIC:
                 if a != b:
                     return False
@@ -302,7 +500,7 @@ def _values_isomorphic(
             ):
                 return False
         return True
-    if t0 is dict and tr is dict:
+    if _plain_record(v0) and _plain_record(vr):
         keys0 = {str(k) for k in v0 if str(k) not in _SKIP_NORM_META_KEYS}
         keys_r = {str(k) for k in vr if str(k) not in _SKIP_NORM_META_KEYS}
         if keys0 != keys_r:
@@ -324,12 +522,12 @@ def _values_isomorphic(
 
 
 def _deps_isomorphic(
-    deps0: tuple[Any, ...],
-    deps_r: tuple[Any, ...],
-    pat0: re.Pattern | None,
+    deps0: tuple[str, ...],
+    deps_r: tuple[str, ...],
+    pat0: re.Pattern[str] | None,
     slots0: Mapping[str, str],
     pfx0: str,
-    pat_r: re.Pattern | None,
+    pat_r: re.Pattern[str] | None,
     slots_r: Mapping[str, str],
     pfx_r: str,
     seen0: Mapping[str, int] | None,
@@ -341,7 +539,7 @@ def _deps_isomorphic(
         return False
     ranks_differ = rank_slots0 != rank_slots_r
     if seen0 is not None and seen_r is not None:
-        for d0, dr in zip(deps0, deps_r):
+        for d0, dr in zip(deps0, deps_r, strict=True):
             s0, sr = str(d0), str(dr)
             in0, in_r = s0 in seen0, sr in seen_r
             if in0 != in_r:
@@ -364,12 +562,12 @@ def _deps_isomorphic(
 
 
 def _ops_isomorphic(
-    op0: Any,
-    op_r: Any,
-    pat0: re.Pattern | None,
+    op0: OpSpec,
+    op_r: OpSpec,
+    pat0: re.Pattern[str] | None,
     slots0: Mapping[str, str],
     pfx0: str,
-    pat_r: re.Pattern | None,
+    pat_r: re.Pattern[str] | None,
     slots_r: Mapping[str, str],
     pfx_r: str,
     *,
@@ -382,98 +580,97 @@ def _ops_isomorphic(
     """Structural isomorphism check enforcing request bijection, producer wiring, and typed ABI equality."""
     eff_req_r = slots_r if req_slots_r is None else req_slots_r
     ranks_differ = rank_slots0 != rank_slots_r
-    id0 = str(getattr(op0, "op_id", ""))
-    id_r = str(getattr(op_r, "op_id", ""))
+    id0 = str(op0.op_id)
+    id_r = str(op_r.op_id)
     if (id0 != id_r or slots0 != slots_r or ranks_differ) and not _values_isomorphic(
         id0, id_r, pat0, slots0, pfx0, pat_r, slots_r, pfx_r,
         rank_slots0, rank_slots_r,
     ):
         return False
-    deps0 = tuple(getattr(op0, "deps", ()) or ())
-    deps_r = tuple(getattr(op_r, "deps", ()) or ())
+    deps0 = tuple(op0.deps or ())
+    deps_r = tuple(op_r.deps or ())
     if not _deps_isomorphic(
         deps0, deps_r, pat0, slots0, pfx0, pat_r, slots_r, pfx_r,
         seen0, seen_r, rank_slots0, rank_slots_r,
     ):
         return False
-    if op0 == op_r and slots0 == eff_req_r and not ranks_differ:
+    if op0 is op_r and slots0 == eff_req_r and not ranks_differ:
         return True
-    req0 = tuple(getattr(op0, "requests", ()) or ())
-    req_r = tuple(getattr(op_r, "requests", ()) or ())
+    req0 = tuple(op0.requests or ())
+    req_r = tuple(op_r.requests or ())
     if (
-        str(getattr(op0, "family", "")) != str(getattr(op_r, "family", ""))
-        or str(getattr(op0, "recipe", "")) != str(getattr(op_r, "recipe", ""))
-        or str(getattr(op0, "phase", "")) != str(getattr(op_r, "phase", ""))
-        or int(getattr(op0, "stage", 0)) != int(getattr(op_r, "stage", 0))
-        or str(getattr(op0, "dtype", "")) != str(getattr(op_r, "dtype", ""))
-        or str(getattr(op0, "layout", "")) != str(getattr(op_r, "layout", ""))
-        or tuple(getattr(op0, "semantic_shape", ()) or ()) != tuple(getattr(op_r, "semantic_shape", ()) or ())
-        or tuple(getattr(op0, "local_shape", ()) or ()) != tuple(getattr(op_r, "local_shape", ()) or ())
-        or tuple(getattr(op0, "padded_shape", ()) or ()) != tuple(getattr(op_r, "padded_shape", ()) or ())
-        or tuple(getattr(op0, "launch_shape", ()) or ()) != tuple(getattr(op_r, "launch_shape", ()) or ())
-        or float(getattr(op0, "flops", 0) or 0) != float(getattr(op_r, "flops", 0) or 0)
-        or float(getattr(op0, "hbm_bytes", 0) or 0) != float(getattr(op_r, "hbm_bytes", 0) or 0)
-        or float(getattr(op0, "mte2_bytes", 0) or 0) != float(getattr(op_r, "mte2_bytes", 0) or 0)
-        or float(getattr(op0, "mte3_bytes", 0) or 0) != float(getattr(op_r, "mte3_bytes", 0) or 0)
-        or float(getattr(op0, "vector_ops", 0) or 0) != float(getattr(op_r, "vector_ops", 0) or 0)
-        or float(getattr(op0, "link_bytes", 0) or 0) != float(getattr(op_r, "link_bytes", 0) or 0)
-        or str(getattr(op0, "link_scope", "") or "") != str(getattr(op_r, "link_scope", "") or "")
-        or str(getattr(op0, "source_boundary", "")) != str(getattr(op_r, "source_boundary", ""))
-        or tuple(getattr(op0, "returns", ()) or ()) != tuple(getattr(op_r, "returns", ()) or ())
-        or str(getattr(op0, "stream", "") or "") != str(getattr(op_r, "stream", "") or "")
-        or getattr(op0, "precision_abi", None) != getattr(op_r, "precision_abi", None)
-        or getattr(op0, "kernel_binding", None) != getattr(op_r, "kernel_binding", None)
-        or getattr(op0, "owner_schedule", None) != getattr(op_r, "owner_schedule", None)
-        or tuple(getattr(op0, "logical_precision_reqs", ()) or ()) != tuple(getattr(op_r, "logical_precision_reqs", ()) or ())
-        or str(getattr(op0, "coverage", "") or "") != str(getattr(op_r, "coverage", "") or "")
+        str(op0.family) != str(op_r.family)
+        or str(op0.recipe) != str(op_r.recipe)
+        or str(op0.phase) != str(op_r.phase)
+        or int(op0.stage) != int(op_r.stage)
+        or str(op0.dtype) != str(op_r.dtype)
+        or str(op0.layout) != str(op_r.layout)
+        or tuple(op0.semantic_shape or ()) != tuple(op_r.semantic_shape or ())
+        or tuple(op0.local_shape or ()) != tuple(op_r.local_shape or ())
+        or tuple(op0.padded_shape or ()) != tuple(op_r.padded_shape or ())
+        or tuple(op0.launch_shape or ()) != tuple(op_r.launch_shape or ())
+        or float(op0.flops or 0) != float(op_r.flops or 0)
+        or float(op0.hbm_bytes or 0) != float(op_r.hbm_bytes or 0)
+        or float(op0.mte2_bytes or 0) != float(op_r.mte2_bytes or 0)
+        or float(op0.mte3_bytes or 0) != float(op_r.mte3_bytes or 0)
+        or float(op0.vector_ops or 0) != float(op_r.vector_ops or 0)
+        or float(op0.link_bytes or 0) != float(op_r.link_bytes or 0)
+        or str(op0.link_scope or "") != str(op_r.link_scope or "")
+        or str(op0.source_boundary) != str(op_r.source_boundary)
+        or tuple(op0.returns or ()) != tuple(op_r.returns or ())
+        or str(op0.stream or "") != str(op_r.stream or "")
+        or _slot_value(op0.precision_abi) != _slot_value(op_r.precision_abi)
+        or _slot_value(op0.kernel_binding) != _slot_value(op_r.kernel_binding)
+        or _slot_value(op0.owner_schedule) != _slot_value(op_r.owner_schedule)
+        or (op0.port_precision_reqs)
+        != (op_r.port_precision_reqs)
+        or str(op0.coverage or "") != str(op_r.coverage or "")
         or len(req0) != len(req_r)
     ):
         return False
     if req0 and tuple(slots0.get(str(r), str(r)) for r in req0) != tuple(eff_req_r.get(str(r), str(r)) for r in req_r):
         return False
-    mf0 = tuple(getattr(op0, "matrix_flops", ()) or ())
-    mf_r = tuple(getattr(op_r, "matrix_flops", ()) or ())
-    if (mf0 != mf_r or slots0 != slots_r or ranks_differ) and not _values_isomorphic(
-        mf0, mf_r, pat0, slots0, pfx0, pat_r, slots_r, pfx_r,
-        rank_slots0, rank_slots_r,
+    if not _values_isomorphic(
+        operator_contract_key(op0), operator_contract_key(op_r),
+        pat0, slots0, pfx0, pat_r, slots_r, pfx_r, rank_slots0, rank_slots_r,
     ):
         return False
-    raw_m0 = getattr(op0, "metadata", ()) or ()
-    raw_mr = getattr(op_r, "metadata", ()) or ()
-    if raw_m0 == raw_mr and (not raw_m0 or (slots0 == slots_r and not ranks_differ)):
-        return True
-    return _values_isomorphic(
-        dict(raw_m0), dict(raw_mr), pat0, slots0, pfx0, pat_r, slots_r, pfx_r,
+    mf0 = op0.matrix_flops_typed or op0.matrix_flops
+    mf_r = op_r.matrix_flops_typed or op_r.matrix_flops
+    return (mf0 == mf_r and slots0 == slots_r and not ranks_differ) or _values_isomorphic(
+        mf0, mf_r, pat0, slots0, pfx0, pat_r, slots_r, pfx_r,
         rank_slots0, rank_slots_r,
     )
 
 
 def _graph_signature(
-    ops: Sequence[Any],
-    request_pattern: re.Pattern | None = None,
-    request_slots: Mapping[str, str] = (),  # type: ignore[assignment]
+    ops: Sequence[OpSpec],
+    request_pattern: re.Pattern[str] | None = None,
+    request_slots: Mapping[str, str] = _EMPTY_REQUEST_SLOTS,
     request_prefix: str = "",
     local_rank_slots: Mapping[int, str] | None = None,
-) -> tuple:
+) -> tuple[Hashable, ...]:
     seen_producers: dict[str, int] = {}
-    sigs = []
+    sigs: list[tuple[_Tree, ...]] = []
     for idx, op in enumerate(ops):
         sigs.append(_op_signature(
             op, request_pattern, request_slots, request_prefix,
             local_rank_slots, producer_index=seen_producers,
         ))
-        seen_producers[str(getattr(op, "op_id", ""))] = idx
+        seen_producers[str(op.op_id)] = idx
     return tuple(sigs)
 
 
-def _replica_hardware_signature(case: Any, replica: int, placement: Any) -> tuple:
+def _replica_hardware_signature(
+    case: _CaseContext, replica: int, placement: PhysicalRankMap,
+) -> tuple[Hashable, ...]:
     """Physical die, datapath capability, and incident link signature for quotient verification."""
     from mindie_agent.sim.schema.datapath import _arch_capability_key, datapath_for_devices
 
     parallel = case.runtime.parallel
     pp = max(1, int(parallel.pp))
-    links = getattr(case.machine, "links", ()) or ()
-    transfer_channels = getattr(case.machine, "transfer_channels", ()) or ()
+    links = case.machine.links or ()
+    transfer_channels = case.machine.transfer_channels or ()
     stage_sigs = []
     rank_to_pos: dict[int, int] = {}
     for stage in range(pp):
@@ -486,7 +683,7 @@ def _replica_hardware_signature(case: Any, replica: int, placement: Any) -> tupl
         compute_arch, datapath = datapath_for_devices(
             dies, links=links, transfer_channels=transfer_channels,
         )
-        ub_edges = getattr(datapath, "ub_peer_edges", ()) or ()
+        ub_edges = datapath.ub_peer_edges or ()
         in_stage_ub = sum(1 for src, dst in ub_edges if src in stage_rank_set and dst in stage_rank_set)
         out_stage_ub = sum(1 for src, dst in ub_edges if src in stage_rank_set and dst not in stage_rank_set)
         dp_sig = datapath._signature((in_stage_ub, out_stage_ub))
@@ -504,8 +701,8 @@ def _replica_hardware_signature(case: Any, replica: int, placement: Any) -> tupl
                 d.buffer_units, float(d.launch_us), _freeze_attr(d.kernel_invocations),
                 d.memory_access, d.hbm_read_bytes_per_s, d.hbm_write_bytes_per_s,
                 d.hbm_rw_alpha, int(d.simt_ub_carveout_bytes),
-                _freeze_attr(d.subtile_wave), _freeze_attr(d.dispatch_sync),
-                getattr(d.physical_mechanisms, "signature", None),
+                _freeze_attr(d.subtile_wave), _freeze_slot(d.dispatch_sync),
+                d.physical_mechanisms.signature,
             )
             for d in dies
         )
@@ -536,7 +733,7 @@ def _replica_hardware_signature(case: Any, replica: int, placement: Any) -> tupl
             float(link.bw_utilization),
             float(link.latency_us),
             int(link.switch_hops),
-            float(link.switch_hop_latency_us),
+            link.switch_hop_latency_us.entries,
             link.switch_capacity_bytes_per_ms,
             link.transaction_bytes,
             int(link.alignment_bytes),
@@ -548,13 +745,15 @@ def _replica_hardware_signature(case: Any, replica: int, placement: Any) -> tupl
     return (tuple(stage_sigs), tuple(link_sigs))
 
 
-def _cohort_hardware_homogeneous(case: Any, ordered_keys: Sequence[int]) -> bool:
+def _cohort_hardware_homogeneous(case: _CaseContext | None, ordered_keys: Sequence[int]) -> bool:
     """Verify all participating cohort replicas share identical physical service supply."""
     if len(ordered_keys) <= 1:
         return True
-    machine = getattr(case, "machine", None)
-    runtime = getattr(case, "runtime", None)
-    if machine is None or runtime is None or not hasattr(machine, "validate_placement"):
+    if not isinstance(case, _CaseContext):
+        return True
+    machine = case.machine
+    runtime = case.runtime
+    if machine is None or runtime is None or not _provides_placement(machine):
         return True
     try:
         placement = machine.validate_placement(runtime.parallel)
@@ -564,44 +763,39 @@ def _cohort_hardware_homogeneous(case: Any, ordered_keys: Sequence[int]) -> bool
             for rep in ordered_keys[1:]
         )
     except (ModelingError, IndexError, KeyError):
-        return bool(getattr(machine, "homogeneous", False))
+        return _homogeneous_or_false(machine)
 
 
-def _replica_local_rank_slots(case: Any, replica: int, topology: Any = None) -> dict[int, str] | None:
-    if case is None or getattr(case, "machine", None) is None or getattr(case, "runtime", None) is None:
+def _replica_local_rank_slots(
+    case: _CaseContext | None, replica: int, topology: Topology | None = None,
+) -> dict[int, str] | None:
+    if not isinstance(case, _CaseContext) or case.machine is None or case.runtime is None:
         return None
     from mindie_agent.sim.prediction.topology import Topology
 
-    try:
-        parallel = case.runtime.parallel
-        topo = topology if topology is not None else Topology(case.machine, parallel)
-        slots: dict[int, str] = {}
-        ordinal = 0
-        for stage in range(max(1, int(parallel.pp))):
-            for rk in topo.ranks(int(replica), stage):
-                if int(rk) not in slots:
-                    slots[int(rk)] = str(ordinal)
-                    ordinal += 1
-        return slots or None
-    except (ModelingError, ValueError, KeyError, IndexError):
-        return None
+    parallel = case.runtime.parallel
+    topo = topology if topology is not None else Topology(case.machine, parallel)
+    slots: dict[int, str] = {}
+    for stage in range(parallel.pp):
+        for rank in topo.ranks(replica, stage):
+            slots.setdefault(int(rank), str(len(slots)))
+    return slots or None
 
 
-def _collect_rank_tokens(value: Any, out: set[int]) -> None:
+def _collect_rank_tokens(value: _Tree, out: set[int]) -> None:
     """Collect integer rank ids cited via ``@r<N>`` in normalized fields."""
-    t = type(value)
-    if t in _REBIND_ATOMIC:
+    if _atomic(value):
         return
-    if t is str:
+    if _plain_text(value):
         if "@r" in value:
             for match in RANK_TOKEN.finditer(value):
                 out.add(int(match.group(RANK_GROUP)))
         return
-    if t is tuple or t is list:
+    if _plain_sequence(value):
         for item in value:
             _collect_rank_tokens(item, out)
         return
-    if t is dict:
+    if _plain_record(value):
         for key, item in value.items():
             if str(key) not in _SKIP_NORM_META_KEYS:
                 _collect_rank_tokens(item, out)
@@ -611,37 +805,33 @@ def _collect_rank_tokens(value: Any, out: set[int]) -> None:
             if str(key) not in _SKIP_NORM_META_KEYS:
                 _collect_rank_tokens(item, out)
         return
-    if isinstance(value, (set, frozenset)):
+    if _set_members(value):
         for item in value:
             _collect_rank_tokens(item, out)
 
 
-def _graph_rank_tokens(ops: Sequence[Any]) -> set[int]:
+def _graph_rank_tokens(ops: Sequence[OpSpec]) -> set[int]:
     """Scan one replica graph for any ``@r<N>`` rank tokens in structural fields."""
     tokens: set[int] = set()
     for op in ops:
-        op_id = getattr(op, "op_id", "")
+        op_id = op.op_id
         if op_id and "@r" in str(op_id):
             _collect_rank_tokens(str(op_id), tokens)
-        for dep in getattr(op, "deps", ()) or ():
+        for dep in op.deps or ():
             s_dep = str(dep)
             if "@r" in s_dep:
                 _collect_rank_tokens(s_dep, tokens)
-        mf = getattr(op, "matrix_flops", ()) or ()
+        mf = op.matrix_flops or ()
         if mf:
             _collect_rank_tokens(mf, tokens)
-        raw_m = getattr(op, "metadata", ()) or ()
-        if raw_m:
-            items = raw_m.items() if isinstance(raw_m, Mapping) else raw_m
-            for key, item in items:
-                if str(key) not in _SKIP_NORM_META_KEYS:
-                    _collect_rank_tokens(item, tokens)
+        _collect_rank_tokens(operator_contract_key(op), tokens)
     return tokens
 
 
 def prove_homogeneous_cohort(
-    case: Any, plans: Mapping[int, Any], *, selected_implementations: Any = None,
-    initial_cache_states: Any = None,
+    case: _CaseContext | None, plans: Mapping[int, _Plan], *,
+    selected_implementations: Mapping[int, _Selection] | None = None,
+    initial_cache_states: Mapping[int, _CacheState] | None = None,
 ) -> CohortReuseProof:
     """Prove structural isomorphism of a complete replica cohort."""
     if not isinstance(plans, Mapping) or not plans:
@@ -658,15 +848,11 @@ def prove_homogeneous_cohort(
         tokens0 = _graph_rank_tokens(base_ops)
         shared_topo = None
         rank_slots0 = None
-        if case is not None and getattr(case, "machine", None) is not None and getattr(case, "runtime", None) is not None:
+        if isinstance(case, _CaseContext) and case.machine is not None and case.runtime is not None:
             from mindie_agent.sim.prediction.topology import Topology
-            try:
-                shared_topo = Topology(case.machine, case.runtime.parallel)
-            except (ModelingError, ValueError, KeyError, IndexError):
-                shared_topo = None
-            if shared_topo is not None:
-                rank_slots0 = _replica_local_rank_slots(case, int(ordered_keys[0]), shared_topo)
-        for rep_key, graph in zip(ordered_keys[1:], ordered[1:]):
+            shared_topo = Topology(case.machine, case.runtime.parallel)
+            rank_slots0 = _replica_local_rank_slots(case, int(ordered_keys[0]), shared_topo)
+        for rep_key, graph in zip(ordered_keys[1:], ordered[1:], strict=True):
             slots_r, pat_r, pfx_r = _request_slot_map(graph)
             if len(slots0) != len(slots_r):
                 reasons.append("asymmetric_replica_graph")
@@ -699,7 +885,7 @@ def prove_homogeneous_cohort(
             seen0: dict[str, int] = {}
             seen_r: dict[str, int] = {}
             is_iso = True
-            for idx, (o0, o_r) in enumerate(zip(base_ops, graph)):
+            for idx, (o0, o_r) in enumerate(zip(base_ops, graph, strict=True)):
                 if not _ops_isomorphic(
                     o0, o_r, pat0, slots0, pfx0,
                     meta_pat_r, meta_slots_r, meta_pfx_r,
@@ -708,8 +894,8 @@ def prove_homogeneous_cohort(
                 ):
                     is_iso = False
                     break
-                seen0[str(getattr(o0, "op_id", ""))] = idx
-                seen_r[str(getattr(o_r, "op_id", ""))] = idx
+                seen0[str(o0.op_id)] = idx
+                seen_r[str(o_r.op_id)] = idx
             if not is_iso:
                 reasons.append("asymmetric_replica_graph")
                 break
@@ -729,17 +915,18 @@ def prove_homogeneous_cohort(
         quotient = False
         reasons.append("heterogeneous_replica_hardware")
     for op in ordered[0]:
-        if getattr(op, "source_boundary", ""):
+        if op.source_boundary:
             quotient = False
             reasons.append("source_bound_collective")
-        if float(getattr(op, "link_bytes", 0) or 0) > 0:
+        if float(op.link_bytes or 0) > 0:
             quotient = False
             reasons.append("shared_link_demand")
-        metadata = dict(getattr(op, "metadata", ()) or {})
-        if metadata.get("mc2_phase") or metadata.get("device_kernel_group"):
+        transport = op.execution.transport
+        if (transport.present and transport.value.mc2_phase.present
+                or op.execution.fusion.fusion_group_key.present):
             quotient = False
             reasons.append("fused_source_mechanism")
-    unique_reasons = tuple(dict.fromkeys(reasons))
+    unique_reasons = tuple({reason: None for reason in reasons})
     return CohortReuseProof(
         True, unique_reasons, template_reused=True,
         execution_quotient=quotient,
@@ -748,111 +935,29 @@ def prove_homogeneous_cohort(
     )
 
 
-def _request_binding_pattern(binding: Mapping[str, str]) -> re.Pattern | None:
+def _request_binding_pattern(binding: Mapping[str, str]) -> re.Pattern[str] | None:
     """One whole-request matcher for nested metadata string leaves."""
     if not binding:
         return None
     return _compile_token_pattern(tuple(str(key) for key in binding if str(key)))
 
 
-def _scan_meta_prefix(value: Any, prefix: str, memo: dict[int, bool]) -> bool:
-    t = type(value)
-    if t in _REBIND_ATOMIC:
-        return False
-    if t is str:
-        return prefix in value
-    oid = id(value)
-    hit = memo.get(oid)
-    if hit is not None:
-        return hit
-    found = False
-    if t is tuple or t is list:
-        for item in value:
-            it = type(item)
-            if it is str:
-                if prefix in item:
-                    found = True
-            elif it not in _REBIND_ATOMIC and _scan_meta_prefix(item, prefix, memo):
-                found = True
-    elif t is dict:
-        for item in value.values():
-            it = type(item)
-            if it is str:
-                if prefix in item:
-                    found = True
-            elif it not in _REBIND_ATOMIC and _scan_meta_prefix(item, prefix, memo):
-                found = True
-    elif isinstance(value, Mapping):
-        for item in value.values():
-            if _scan_meta_prefix(item, prefix, memo):
-                found = True
-    elif isinstance(value, (set, frozenset)):
-        for item in value:
-            if _scan_meta_prefix(item, prefix, memo):
-                found = True
-    memo[oid] = found
-    return found
+def _rebind_request_text(
+    value: str, pattern: re.Pattern[str], binding: Mapping[str, str], prefix: str,
+) -> str:
+    if prefix and prefix not in value:
+        return value
+    if value in binding:
+        return binding[value]
 
+    def rebind_request(match: re.Match[str]) -> str:
+        return binding[match.group()]
 
-def _rebind_nested_requests(
-    value: Any,
-    pattern: re.Pattern | None,
-    binding: Mapping[str, str],
-    prefix: str = "",
-    has_prefix: Mapping[int, bool] | None = None,
-) -> Any:
-    """Rename request identities nested in metadata without touching types."""
-    if pattern is None:
-        return value
-    t = type(value)
-    if t in _REBIND_ATOMIC:
-        return value
-    if t is str:
-        if prefix and prefix not in value:
-            return value
-        if value in binding:
-            return binding[value]
-        return pattern.sub(lambda match: binding[match.group()], value)
-    if has_prefix is not None and not has_prefix.get(id(value), True):
-        return value
-    if t is dict:
-        changed = False
-        out = {}
-        for k, item in value.items():
-            ni = _rebind_nested_requests(item, pattern, binding, prefix, has_prefix)
-            if ni is not item:
-                changed = True
-            out[k] = ni
-        return out if changed else value
-    if t is tuple:
-        changed = False
-        out_t = []
-        for item in value:
-            ni = _rebind_nested_requests(item, pattern, binding, prefix, has_prefix)
-            if ni is not item:
-                changed = True
-            out_t.append(ni)
-        return tuple(out_t) if changed else value
-    if t is list:
-        changed = False
-        out_l = []
-        for item in value:
-            ni = _rebind_nested_requests(item, pattern, binding, prefix, has_prefix)
-            if ni is not item:
-                changed = True
-            out_l.append(ni)
-        return out_l if changed else value
-    if isinstance(value, Mapping):
-        return type(value)((key, _rebind_nested_requests(item, pattern, binding, prefix, has_prefix))
-                           for key, item in value.items())
-    if isinstance(value, (set, frozenset)):
-        return type(value)(_rebind_nested_requests(item, pattern, binding, prefix, has_prefix)
-                           for item in value)
-    return value
+    return pattern.sub(rebind_request, value)
 
 
 def _rank_map(
-    case: Any, replica: int, *, template_replica: int = 0, topology: Any = None,
+    case: Case, replica: int, *, template_replica: int = 0, topology: Topology | None = None,
 ) -> dict[int, int]:
     from mindie_agent.sim.prediction.topology import Topology
 
@@ -863,25 +968,21 @@ def _rank_map(
         base = topo.ranks(int(template_replica), stage)
         target = topo.ranks(int(replica), stage)
         mapping.update({int(left): int(right)
-                        for left, right in zip(base, target)})
+                        for left, right in zip(base, target, strict=True)})
     return mapping
 
 
 def _rebind_group_ranks(
-    metadata: dict[str, Any], op: Any, replica: int, rank_map: Mapping[int, int],
-    case: Any, topology: Any, local_groups_cache: dict[tuple[int, int, int], tuple[tuple[int, ...], ...]],
-) -> Any:
-    raw_group = tuple(int(rank) for rank in metadata["group_ranks"])
-    width = int(metadata.get("local_tp_width", 1) or 1)
-    stride = int(metadata.get("local_tp_stride", 1) or 1)
+    raw_group: tuple[int, ...], width: int, stride: int, stage: int,
+    replica: int, rank_map: Mapping[int, int],
+    case: Case | None, topology: Topology | None, local_groups_cache: _RankGroupsCache,
+) -> tuple[tuple[int, ...], Topology | None]:
     if raw_group and all(rank in rank_map for rank in raw_group):
-        metadata["group_ranks"] = tuple(rank_map[rank] for rank in raw_group)
-        return topology
+        return tuple(rank_map[rank] for rank in raw_group), topology
     if case is not None and width > 1:
         if topology is None:
             from mindie_agent.sim.prediction.topology import Topology
             topology = Topology(case.machine, case.runtime.parallel)
-        stage = int(getattr(op, "stage", 0))
         anchor = topology.ranks(int(replica), stage)[0]
         cache_key = (stage, width, stride)
         groups = local_groups_cache.get(cache_key)
@@ -890,19 +991,16 @@ def _rebind_group_ranks(
                 case.machine, case.runtime.parallel,
                 stage=stage, width=width, stride=stride)
             local_groups_cache[cache_key] = groups
-        metadata["group_ranks"] = next(
-            (group for group in groups if anchor in group), raw_group)
-        return topology
+        return next((group for group in groups if anchor in group), raw_group), topology
     mapped = tuple(rank_map.get(rank, rank) for rank in raw_group)
-    metadata["group_ranks"] = (
-        mapped if len(set(mapped)) == len(raw_group) else raw_group)
-    return topology
+    return (mapped if len(set(mapped)) == len(raw_group) else raw_group), topology
 
 
 def _ep_owner_map(
-    case: Any,
+    case: Case | None,
     rank_map: Mapping[int, int],
     replica: int,
+    template_replica: int,
 ) -> dict[int, int]:
     """Map template EP-local ordinals to target replica EP-local ordinals."""
     if case is None or not rank_map:
@@ -910,130 +1008,152 @@ def _ep_owner_map(
     from mindie_agent.sim.prediction.execution.rank_ledger import ep_groups
 
     parallel = case.runtime.parallel
-    ep_degree = max(1, int(getattr(parallel, "ep", 1) or 1))
     owner_by_rank: dict[int, int] = {}
-    for stage in range(max(1, int(getattr(parallel, "pp", 1) or 1))):
-        try:
-            _, groups = ep_groups(parallel, case.machine, replica, stage)
-        except (ModelingError, ValueError, KeyError, IndexError):
-            continue
-        for group in groups:
-            for ordinal, phys_rank in enumerate(group):
-                owner_by_rank[int(phys_rank)] = int(ordinal)
-    mapping: dict[int, int] = {}
-    for left, right in rank_map.items():
-        left_owner = owner_by_rank.get(int(left), int(left) % ep_degree)
-        right_owner = owner_by_rank.get(int(right), int(right) % ep_degree)
-        mapping[left_owner] = right_owner
-    return mapping
+    for group_replica in {template_replica: None, replica: None}:
+        for stage in range(parallel.pp):
+            _, groups = ep_groups(parallel, case.machine, group_replica, stage)
+            for group in groups:
+                for ordinal, rank in enumerate(group):
+                    owner_by_rank[int(rank)] = ordinal
+    try:
+        return {owner_by_rank[left]: owner_by_rank[right] for left, right in rank_map.items()}
+    except KeyError as exc:
+        raise ModelingError(f"cohort_ep_owner_rank_unassigned:{exc}") from exc
 
 
 def rebind_replica_graph(
-    template: Sequence[Any], *, replica: int, placement: Any,
+    template: Sequence[OpSpec], *, replica: int, placement: _RankPlacement[_RankKey] | None,
     request_binding: Mapping[str, str] | None,
     state_bindings: Mapping[str, str] | None,
     physical_rank: int | None = None,
-    case: Any = None,
-    topology: Any = None,
-    local_groups_cache: dict[tuple[int, int, int], tuple[tuple[int, ...], ...]] | None = None,
-    meta_prefix_cache: Mapping[int, bool] | None = None,
-) -> tuple[Any, ...]:
+    case: Case | None = None,
+    template_replica: int = 0,
+    topology: Topology | None = None,
+    local_groups_cache: _RankGroupsCache | None = None,
+) -> _OpGraph:
     """Rebind rank/request/state identities of one semantic template."""
-    rank_map = {int(key): int(value) for key, value in dict(placement or {}).items()}
-    ep_map = _ep_owner_map(case, rank_map, replica)
+    rank_placement: dict[_RankKey, int | str] = dict(placement or ())
+    rank_map = {int(key): int(value) for key, value in rank_placement.items()}
+    ep_map = _ep_owner_map(case, rank_map, replica, template_replica)
     fallback = int(replica if physical_rank is None else physical_rank)
     requests = {str(key): str(value)
-                for key, value in dict(request_binding or {}).items()}
+                for key, value in dict(request_binding or ()).items()}
     request_pattern = _request_binding_pattern(requests)
     request_prefix = _common_prefix(tuple(requests)) if requests else ""
-    states = dict(state_bindings or {})
+    states = dict(state_bindings or ())
     groups_cache = {} if local_groups_cache is None else local_groups_cache
     def _rebind_ident(text: str) -> str:
         out = text
         if "@r" in out:
             if rank_map:
-                out = RANK_TOKEN.sub(
-                    lambda match: (
-                        f"@r{rank_map.get(int(match.group(RANK_GROUP)), int(match.group(RANK_GROUP)))}"
-                    ),
-                    out,
-                )
+                def rebind_rank(match: re.Match[str]) -> str:
+                    return f"@r{rank_map.get(int(match.group(RANK_GROUP)), int(match.group(RANK_GROUP)))}"
+
+                out = RANK_TOKEN.sub(rebind_rank, out)
             else:
-                out = RANK_TOKEN.sub(lambda _match: f"@r{fallback}", out)
+                out = RANK_TOKEN.sub(f"@r{fallback}", out)
         if request_pattern is not None:
-            out = _rebind_nested_requests(out, request_pattern, requests, request_prefix)
+            out = _rebind_request_text(out, request_pattern, requests, request_prefix)
         return out
+
+    def rebind_id(identifier: NodeId) -> NodeId:
+        return NodeId(_rebind_ident(identifier.value))
+
+    def rebind_id_slot(identifier: Slot[NodeId]) -> Slot[NodeId]:
+        return Slot.of(rebind_id(identifier.value)) if identifier.present else identifier
+
+    def rebind_geometry(geometry: TensorGeometry) -> TensorGeometry:
+        version = geometry.data_version
+        if version.present and str(version.value) in states:
+            version = Slot.of(states[str(version.value)])
+        return replace(geometry, producer=rebind_id_slot(geometry.producer), data_version=version)
 
     rebound = []
     for op in template:
-        op_id = _rebind_ident(str(getattr(op, "op_id", "")))
-        raw_meta = getattr(op, "metadata", ()) or ()
-        meta_may_have_req = (
-            request_pattern is not None
-            and (meta_prefix_cache is None or meta_prefix_cache.get(id(raw_meta), True))
+        op_id = _rebind_ident(op.op_id)
+        sharding = op.sharding
+        if sharding.group_ranks:
+            group, topology = _rebind_group_ranks(
+                sharding.group_ranks, sharding.local_tp_width.value_or(1),
+                sharding.local_tp_stride.value_or(1), sharding.source_stage.value_or(op.stage),
+                replica, rank_map, case, topology, groups_cache)
+            sharding = replace(sharding, group_ranks=group)
+        if sharding.ep_rank.present:
+            rank = sharding.ep_rank.value
+            sharding = replace(sharding, ep_rank=Slot.of(ep_map.get(rank, rank)))
+        ports = op.ports
+        inputs = ports.input_bindings
+        controls = ports.control_edges
+        ports = replace(
+            ports,
+            input_bindings=Slot.of(tuple(replace(entry, producer=rebind_id(entry.producer))
+                                         for entry in inputs.value)) if inputs.present else EMPTY_SLOT,
+            control_edges=Slot.of(tuple(replace(
+                edge, predecessor=rebind_id(edge.predecessor), rewritten_from=rebind_id_slot(edge.rewritten_from),
+            ) for edge in controls.value)) if controls.present else EMPTY_SLOT,
+            alias_of=rebind_id_slot(ports.alias_of),
+            activation_producer=rebind_id_slot(ports.activation_producer),
+            payload_producer=rebind_id_slot(ports.payload_producer),
+            topk_ids_producer=rebind_id_slot(ports.topk_ids_producer),
+            tensor_inputs=tuple(rebind_geometry(item) for item in ports.tensor_inputs),
+            tensor_outputs=tuple(rebind_geometry(item) for item in ports.tensor_outputs),
+            source_views=tuple(rebind_geometry(item) for item in ports.source_views),
+            input_port_versions=tuple(rebind_geometry(item) for item in ports.input_port_versions),
+            output_port_aliases=tuple(rebind_geometry(item) for item in ports.output_port_aliases),
         )
-        metadata = dict(raw_meta)
-        meta_changed = False
-        for key in ("rank", "destination_rank", "source_rank"):
-            if key in metadata and isinstance(metadata[key], int) and not isinstance(metadata[key], bool):
-                nv = rank_map.get(int(metadata[key]), metadata[key])
-                if nv != metadata[key]:
-                    metadata[key] = nv
-                    meta_changed = True
-        for key in ("ep_rank", "routing_price_owner"):
-            if key in metadata and isinstance(metadata[key], int) and not isinstance(metadata[key], bool):
-                nv = ep_map.get(int(metadata[key]), metadata[key])
-                if nv != metadata[key]:
-                    metadata[key] = nv
-                    meta_changed = True
-        if "group_ranks" in metadata:
-            before_gr = metadata["group_ranks"]
-            topology = _rebind_group_ranks(
-                metadata, op, replica, rank_map, case, topology, groups_cache)
-            if metadata["group_ranks"] != before_gr:
-                meta_changed = True
-        for key in ("state_owner", "recurrent_state_owner", "input_state_version",
-                    "published_state_version"):
-            if key in metadata and str(metadata[key]) in states:
-                nv = states[str(metadata[key])]
-                if nv != metadata[key]:
-                    metadata[key] = nv
-                    meta_changed = True
-        if "replica" in metadata and metadata["replica"] != int(replica):
-            metadata["replica"] = int(replica)
-            meta_changed = True
-        if meta_may_have_req:
-            rebound_meta = _rebind_nested_requests(
-                metadata, request_pattern, requests, request_prefix, meta_prefix_cache)
-            if rebound_meta is not metadata:
-                metadata = dict(rebound_meta)
-                meta_changed = True
-        deps = tuple(
-            _rebind_ident(str(dep))
-            for dep in (getattr(op, "deps", ()) or ()))
-        new_meta = (
-            tuple(sorted(metadata.items(), key=lambda pair: pair[0]))
-            if meta_changed else raw_meta
+        execution = op.execution
+        operands = execution.operands
+        if operands.present:
+            operand = operands.value
+            operands = Slot.of(replace(
+                operand,
+                activation_scale_producer=rebind_id_slot(operand.activation_scale_producer),
+                group_list_producer=rebind_id_slot(operand.group_list_producer),
+                inverse_index_producer=rebind_id_slot(operand.inverse_index_producer),
+                activation_input_segments=tuple(replace(segment, producer=rebind_id(segment.producer))
+                                                for segment in operand.activation_input_segments),
+            ))
+        lowering = execution.lowering
+        occurrence = lowering.occurrence
+        if occurrence.present:
+            value = occurrence.value
+            physical = value.rank
+            lowering = replace(lowering, occurrence=Slot.of(replace(
+                value, op_id=rebind_id(value.op_id),
+                replica=Slot.of(replica) if value.replica.present else EMPTY_SLOT,
+                rank=Slot.of(rank_map.get(physical.value, physical.value)) if physical.present else EMPTY_SLOT,
+            )))
+        moe = execution.moe
+        owner = moe.routing_price_owner
+        if owner.present:
+            moe = replace(moe, routing_price_owner=Slot.of(ep_map.get(owner.value, owner.value)))
+        token = execution.token_work
+        token = replace(
+            token,
+            selected_request_ids=tuple(requests.get(name, name) for name in token.selected_request_ids),
+            media_tokens_by_request=tuple(replace(item, request_id=requests.get(item.request_id, item.request_id))
+                                          for item in token.media_tokens_by_request),
+            selected_tokens_by_request=tuple(replace(item, request_id=requests.get(item.request_id, item.request_id))
+                                             for item in token.selected_tokens_by_request),
         )
         rebound.append(replace(
-            op, op_id=op_id, deps=deps,
-            requests=tuple(requests.get(str(request), str(request))
-                           for request in (getattr(op, "requests", ()) or ())),
-            metadata=new_meta,
+            op, op_id=op_id, deps=tuple(_rebind_ident(dep) for dep in op.deps),
+            requests=tuple(requests.get(request, request) for request in op.requests),
+            ports=ports, sharding=sharding,
+            execution=replace(execution, lowering=lowering, moe=moe, operands=operands, token_work=token),
         ))
     return tuple(rebound)
 
 
-def _request_ids(graph: Sequence[Any]) -> tuple[str, ...]:
-    return tuple(dict.fromkeys(
-        str(request) for op in graph
-        for request in (getattr(op, "requests", ()) or ())))
+def _request_ids(graph: Sequence[OpSpec]) -> tuple[str, ...]:
+    requests = (str(request) for op in graph for request in (op.requests or ()))
+    return tuple({request: None for request in requests})
 
 
 
 def prepare_cohort_graphs(
-    case: Any, plans: Mapping[int, Any], *, reuse: str,
-    graph_cache: SemanticGraphCache | None = None,
+    case: Case, plans: Mapping[int, _Plan], *, reuse: str,
+    graph_cache: SemanticGraphCache[_OpGraph] | None = None,
 ) -> PreparedCohort:
     """Prepare full or template-reused cohort graphs without dropping traffic."""
     mode = str(reuse)
@@ -1055,7 +1175,7 @@ def prepare_cohort_graphs(
     from mindie_agent.sim.prediction.topology import Topology
 
     shared_topology = Topology(case.machine, case.runtime.parallel)
-    local_groups_cache: dict[tuple[int, int, int], tuple[tuple[int, ...], ...]] = {}
+    local_groups_cache: _RankGroupsCache = {}
     template_rep = min(graphs)
     request_ids = {replica: _request_ids(graph)
                    for replica, graph in graphs.items()}
@@ -1087,30 +1207,32 @@ def prepare_cohort_graphs(
     else:
         template = graphs[template_rep]
     template_req_ids = _request_ids(template)
-    template_req_pfx = _common_prefix(template_req_ids)
-    meta_prefix_cache: dict[int, bool] | None = None
-    if template_req_pfx:
-        meta_prefix_cache = {}
-        for op in template:
-            raw_meta = getattr(op, "metadata", ()) or ()
-            _scan_meta_prefix(raw_meta, template_req_pfx, meta_prefix_cache)
-    rebound: dict[int, tuple[Any, ...]] = {}
+    rebound: dict[int, _OpGraph] = {}
     for replica in sorted(graphs):
         replica_requests = request_ids[replica]
         if replica == template_rep and replica_requests == template_req_ids:
             rebound[replica] = tuple(template)
             continue
         request_binding = (
-            dict(zip(template_req_ids, replica_requests))
+            dict(zip(template_req_ids, replica_requests, strict=True))
             if len(template_req_ids) == len(replica_requests)
             else {})
-        rebound[replica] = rebind_replica_graph(
+        candidate = rebind_replica_graph(
             template, replica=replica, placement=rank_maps[replica],
             request_binding=request_binding, state_bindings=None,
             physical_rank=ranks_by_replica.get(replica, replica),
-            case=case, topology=shared_topology,
-            local_groups_cache=local_groups_cache,
-            meta_prefix_cache=meta_prefix_cache)
+            case=case, template_replica=template_rep, topology=shared_topology,
+            local_groups_cache=local_groups_cache)
+        # Prefer the actual replica graph when the template cannot represent its bindings.
+        actual = graphs[replica]
+        if len(candidate) == len(actual) and all(
+            left.semantic_projection() == right.semantic_projection()
+            for left, right in zip(candidate, actual, strict=True)
+        ):
+            rebound[replica] = tuple(replace(left, provenance=right.provenance, notes=right.notes)
+                                     for left, right in zip(candidate, actual, strict=True))
+        else:
+            rebound[replica] = actual
     return PreparedCohort(
         rebound, proof, True, proof.execution_quotient,
         proof.fallback_reason, cache_stats)

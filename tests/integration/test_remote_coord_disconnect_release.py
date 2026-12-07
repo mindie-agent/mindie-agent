@@ -14,10 +14,12 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import io
 import json
 import os
 import shutil
 import signal
+import socket
 import sys
 import tempfile
 import time
@@ -28,12 +30,16 @@ from typing import Any
 import pytest
 from mindie_agent.coord import host_queue_remote as hqr
 from mindie_agent.coord.api import LeaseRequest, MachineRecord, ProcessAnchor
+from mindie_agent.coord.cli import CoordCliDeps
+from mindie_agent.coord.cli import main as coord_main
 from mindie_agent.coord.host_queue_client import (
     HostQueueClient,
+    HostQueueError,
     LocalHostQueueTransport,
     build_lease_attachment,
     build_subreaper_exit_hook,
 )
+from mindie_agent.coord.machines import load_machines, machine_to_target_spec, upsert_machine
 from mindie_agent.core.api import SpawnSpec, spawn_owned
 from mindie_agent.core.process import pid_is_alive
 from mindie_agent.core.sqlite import SqlitePolicy, open_database
@@ -45,11 +51,16 @@ from mindie_agent.remote.api import (
     SubreaperStartSpec,
     TargetSpec,
 )
-from mindie_agent.remote.target import endpoint_key_for_target
+from mindie_agent.remote.ssh_pool import diagnose_connection
 from mindie_agent.remote.subreaper_daemon import uds_call
+from mindie_agent.remote.target import build_ssh_argv, endpoint_key_for_target
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SUBREAPER_SCRIPT = REPO_ROOT / "mindie_agent" / "remote" / "subreaper_daemon.py"
+requires_posix_uds = pytest.mark.skipif(
+    sys.platform == "win32" or not hasattr(socket, "AF_UNIX"),
+    reason="subreaper_daemon requires POSIX process primitives and AF_UNIX",
+)
 
 SAMPLE_A2_IDLE_2_CARDS = """
 +------------------------------------------------------------------------------------------------+
@@ -93,7 +104,8 @@ def _running_subreaper(tmp_path: Path) -> Iterator[tuple[Path, Path]]:
     sock_path = run_dir / "daemon.sock"
     short_tmp_dir: Path | None = None
     if len(str(sock_path).encode("utf-8")) >= 98:
-        short_tmp_dir = Path(tempfile.mkdtemp(prefix="msr-e2e-", dir="/tmp"))
+        temp_root = tempfile.gettempdir() if sys.platform == "win32" else "/tmp"
+        short_tmp_dir = Path(tempfile.mkdtemp(prefix="msr-e2e-", dir=temp_root))
         run_dir = short_tmp_dir
         sock_path = run_dir / "daemon.sock"
 
@@ -215,8 +227,6 @@ def _safe_kill_pid(pid: int | None) -> None:
             os.kill(pid, signal.SIGKILL)
 
 
-@pytest.mark.tier1
-@pytest.mark.skipif(sys.platform == "win32", reason="subreaper_daemon is a POSIX/Linux remote daemon")
 def _install_fake_npu_ss_bin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     fake_bin = tmp_path / "_fake_bin"
     fake_bin.mkdir(exist_ok=True)
@@ -229,6 +239,8 @@ def _install_fake_npu_ss_bin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}")
 
 
+@pytest.mark.tier1
+@requires_posix_uds
 def test_disconnect_resilient_prepare_go_immediate_lease_release_and_grandchild_drain(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -377,7 +389,7 @@ def test_disconnect_resilient_prepare_go_immediate_lease_release_and_grandchild_
 
 
 @pytest.mark.tier1
-@pytest.mark.skipif(sys.platform == "win32", reason="subreaper_daemon is a POSIX/Linux remote daemon")
+@requires_posix_uds
 def test_subreaper_exit_hook_sqlite_fallback_matches_real_host_queue_schema(tmp_path: Path) -> None:
     """Path #2 SQLite fallback (when host_queue_script is absent) must match real 5-table DDL."""
     hq_dir = tmp_path / "hq-fallback"
@@ -471,7 +483,7 @@ def test_subreaper_exit_hook_sqlite_fallback_matches_real_host_queue_schema(tmp_
 
 
 @pytest.mark.tier1
-@pytest.mark.skipif(sys.platform == "win32", reason="subreaper_daemon is a POSIX/Linux remote daemon")
+@requires_posix_uds
 def test_subreaper_local_heartbeat_extends_real_host_queue_lease(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -544,7 +556,7 @@ def test_subreaper_local_heartbeat_extends_real_host_queue_lease(
 
 
 @pytest.mark.tier1
-@pytest.mark.skipif(sys.platform == "win32", reason="subreaper_daemon is a POSIX/Linux remote daemon")
+@requires_posix_uds
 def test_prepare_go_lock_anchor_and_status_zero_write_lock_e2e(tmp_path: Path) -> None:
     """Real prepare/go job.lock flock anchor + read-only HostQueue status with 0 write locks."""
     hq_dir = tmp_path / "hq-anchor"
@@ -641,3 +653,75 @@ def test_prepare_go_lock_anchor_and_status_zero_write_lock_e2e(tmp_path: Path) -
         assert stopped["ok"] is True and stopped["job"]["state"] == "killed"
         assert Path(lock_path).is_file()
         assert hqr.is_anchor_alive({"lock_path": lock_path}) is False
+
+
+@pytest.mark.tier1
+@pytest.mark.skipif(
+    sys.platform != "linux" or shutil.which("ssh") is None,
+    reason="requires native OpenSSH and a Linux HostQueue",
+)
+def test_lease_run_compile_and_host_queue_use_explicit_jump(tmp_path: Path) -> None:
+    """A closed jump and a DNS-invalid destination yield different native SSH failures."""
+    machines_path = tmp_path / "machines.json"
+    host_state_dir = str(tmp_path / "queue")
+    downstream = f"{'a' * 64}.invalid"
+    with socket.socket() as jump_socket:
+        # Reserve a port without listening so a native connect is refused.
+        jump_socket.bind(("127.0.0.1", 0))
+        jump = f"127.0.0.1:{jump_socket.getsockname()[1]}"
+        routed = upsert_machine(
+            MachineRecord(
+                alias="routed", ssh_host=downstream, ssh_port=22, ssh_user="qa",
+                extra_fields=(("proxy_jump", jump),),
+            ),
+            path=machines_path,
+        )
+        direct = dataclasses.replace(routed, alias="direct", extra_fields=())
+        upsert_machine(direct, path=machines_path)
+        config_file = Path.home() / ".ssh" / "config"
+        config_file.parent.mkdir()
+        config_file.write_text("Host *\n    BatchMode yes\n", encoding="utf-8")
+
+        argv = build_ssh_argv(machine_to_target_spec(routed), "true")
+        jump_index = argv.index("-J")
+        assert argv.count("-J") == 1
+        assert argv[jump_index:jump_index + 2] == ("-J", jump)
+
+        registry = load_machines(path=machines_path)
+        # Replay telemetry for acquisition but let native OpenSSH perform dispatch.
+        local_queue = HostQueueClient(
+            registry=registry,
+            transport=LocalHostQueueTransport(
+                test_hooks={"_test_npu_smi_text": SAMPLE_A2_IDLE_2_CARDS, "_test_listening_ports": []},
+                python_executable=sys.executable,
+            ),
+            host_state_dir=host_state_dir,
+            data_home=tmp_path,
+        )
+        for action, flag in (("run", "--count"), ("compile", "--slots")):
+            for alias, error in (
+                (routed.alias, "ssh_connect_refused"),
+                (direct.alias, "ssh_name_resolution_failed"),
+            ):
+                stdout = io.StringIO()
+                deps = CoordCliDeps(
+                    machines_path=machines_path, config_home=tmp_path, data_home=tmp_path,
+                    host_queue_client=local_queue, stdout=stdout, stderr=io.StringIO(),
+                )
+                code = coord_main(["lease", action, alias, flag, "1", "--json", "--", "true"], deps=deps)
+                result = json.loads(stdout.getvalue())
+                assert code == 1, result
+                assert result["error_code"] == error
+
+        ssh_queue = HostQueueClient(registry=registry, host_state_dir=host_state_dir, data_home=tmp_path)
+        with pytest.raises(HostQueueError, match="Connection refused"):
+            ssh_queue.status(routed, timeout_s=4)
+        with pytest.raises(HostQueueError, match="Could not resolve hostname"):
+            ssh_queue.status(direct, timeout_s=4)
+
+        invalid_jump = machine_to_target_spec(dataclasses.replace(
+            routed, ssh_host="downstream.example", extra_fields=(("proxy_jump", downstream),),
+        ))
+        report = diagnose_connection(invalid_jump, timeout_s=4)
+        assert report.diagnosis == "ssh_name_resolution_failed"
+        assert downstream not in json.dumps(dataclasses.asdict(report))

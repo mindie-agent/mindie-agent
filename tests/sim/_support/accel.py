@@ -25,6 +25,8 @@
 """
 from __future__ import annotations
 
+from mindie_agent.sim.ir.total_values import Slot
+
 import base64
 import csv
 import ctypes
@@ -116,20 +118,22 @@ def native_library():
 
 
 def close(engine) -> None:
-    if engine._accel is not None:
-        engine._accel.close()
+    if engine._accel.present:
+        engine._accel.value.close()
 
 
 def uniform_engine(backend: str, count: int, units: int = 1, rate=None):
     engine = Engine([Resource("r", float(rate or count), units=units)],
-                    backend=backend)
+                    backend=Slot.of(backend))
     return engine, [engine.submit(f"t{i}", {"r": 1.0}) for i in range(count)]
 
 
 def ulps(left: float, right: float) -> int:
     """Distance in representable binary64 steps (sign-aware, finite)."""
-    if left == right:
+    if struct.pack("<d", left) == struct.pack("<d", right):
         return 0
+    if left == right:
+        return 1
 
     def ordered(value: float) -> int:
         raw = struct.unpack("<q", struct.pack("<d", value))[0]
@@ -206,7 +210,7 @@ def random_program(seed: int, sku: str, size: int = 96, kinds=range(6)):
 
 def run_program(resources, tasks, backend: str, **engine_kwargs) -> dict:
     """Submit one spec list and observe every public clock/counter cell."""
-    engine = Engine(resources, backend=backend, **engine_kwargs)
+    engine = Engine(resources, backend=Slot.of(backend), **engine_kwargs)
     events = []
     for index, spec in enumerate(tasks):
         kwargs = dict(spec)
@@ -294,8 +298,9 @@ def make_cache_artifact(cache: Path, index: int, extension: str, age: float):
 
 def compile_fault_library():
     """Compile unchanged ``_engine_accel.c`` with a one-shot failing ``realloc``."""
-    compiler, _ = accel_build.discover_compiler()
-    assert compiler, "a C compiler is required for drain-fault probes"
+    discovery, _ = accel_build.discover_compiler()
+    assert discovery.present, "a C compiler is required for drain-fault probes"
+    compiler = discovery.value
     directory = tempdir("accel-drain-fault-")
     source = directory / "fault_wrapper.c"
     source.write_text(_FAULT_WRAPPER, encoding="ascii")
@@ -454,8 +459,9 @@ def install_and_smoke_wheel(base: Path, wheel: Path) -> tuple[Path, dict]:
 def build_and_run_sanitizer(tmp_path: Path) -> tuple[subprocess.CompletedProcess, list[subprocess.CompletedProcess]]:
     """Compile and run the C11 ASan/UBSan harness plus strict ``-Werror`` object builds."""
     source, harness = RUNTIME / "_engine_accel.c", NATIVE_DIR / "accel_sanitizer_harness.c"
-    compiler, reason = accel_build.discover_compiler()
-    assert compiler is not None, reason or "compiler_unavailable"
+    discovery, reason = accel_build.discover_compiler()
+    assert discovery.present, reason or "compiler_unavailable"
+    compiler = discovery.value
     cc = str(Path(compiler).resolve()) if os.name == "nt" else (shutil.which("clang") or str(Path(compiler).resolve()))
     binary = tmp_path / ("accel_sanitizer.exe" if os.name == "nt" else "accel_sanitizer")
     san = () if os.name == "nt" else ("-fsanitize=address,undefined", "-fno-sanitize-recover=all")
@@ -491,7 +497,7 @@ def arena_row(seq=1, prio=0, cohort=1, waiting=0, flags=0, res=0):
 
 def _mixed_resources(backend):
     engine = Engine([Resource("mte", 64.0), Resource("cube", 128.0, units=4),
-                     Resource("vec", 32.0, units=2, policy="fifo")], backend=backend)
+                     Resource("vec", 32.0, units=2, policy="fifo")], backend=Slot.of(backend))
     events = [engine.submit(f"t{i}", {"mte": 2.0 + i % 5, "cube": 4.0 + i % 3,
                                       "vec": 1.0 + i % 2}) for i in range(48)]
     engine.advance()
@@ -499,7 +505,7 @@ def _mixed_resources(backend):
 
 
 def _fifo_and_trace(backend):
-    engine = Engine([Resource("f", 1.0, policy="fifo")], backend=backend, trace_limit=16)
+    engine = Engine([Resource("f", 1.0, policy="fifo")], backend=Slot.of(backend), trace_limit=16)
     events = [engine.submit("w1", {"f": 1.0}), engine.submit("w2", {"f": 2.0})]
     engine.advance()
     return engine, ([e.time for e in events],
@@ -507,7 +513,7 @@ def _fifo_and_trace(backend):
 
 
 def _incremental_placement(backend):
-    engine = Engine([Resource("r", 2.0, units=2)], backend=backend)
+    engine = Engine([Resource("r", 2.0, units=2)], backend=Slot.of(backend))
     first = engine.submit("A", {"r": 2.0}, placement={"r": (0,)})
     engine.advance(horizon=0.5)
     second = engine.submit("B", {"r": 1.0}, placement={"r": (1,)})
@@ -517,7 +523,7 @@ def _incremental_placement(backend):
 
 def _placement_burst(count, units, coupled=False, last=None):
     def build(backend):
-        engine = Engine([Resource("r", float(units), units=units)], backend=backend)
+        engine = Engine([Resource("r", float(units), units=units)], backend=Slot.of(backend))
         events = [engine.submit(f"t{i}", {"r": 1.0}, coupled=coupled,
                                 placement={"r": tuple(range(
                                     last if last and i == count - 1 else units))})
@@ -528,7 +534,7 @@ def _placement_burst(count, units, coupled=False, last=None):
 
 
 def _sequential_placements(backend):
-    engine = Engine([Resource("r", 64.0, units=64)], backend=backend)
+    engine = Engine([Resource("r", 64.0, units=64)], backend=Slot.of(backend))
     if backend != "c":
         for i in range(63):
             engine.submit(f"w{i}", {})
@@ -543,7 +549,7 @@ def _sequential_placements(backend):
 
 def _delayed_root(warm_work, warm_count, horizons, rate=64.0):
     def build(backend):
-        engine = Engine([Resource("r", rate)], backend=backend)
+        engine = Engine([Resource("r", rate)], backend=Slot.of(backend))
         warm = [engine.submit(f"w{i}", dict(warm_work)) for i in range(warm_count)]
         root = engine.submit("A", {"r": 1.0}, release=2.0)
         follower = engine.submit("B", {"r": 1.0}, after=(root,))
@@ -588,6 +594,8 @@ from mindie_sim.model_catalog import load_model
 from mindie_sim.primitives.loader import default_primitives_dir, load_manifest
 from mindie_sim.prediction.engine import Allocation, Engine, Resource
 from mindie_sim.prediction.runtime.accel_tables import metadata_is_stable
+from mindie_sim.prediction.runtime.engine_types import TaskSubmissionFields
+from mindie_sim.ir.total_values import Slot
 
 extract, package = Path(sys.argv[1]).resolve(), Path(mindie_sim.__file__).resolve()
 assert package.is_relative_to(extract), (package, extract)
@@ -599,7 +607,7 @@ class F(float): pass
 class Tok: pass
 report = {"package": str(package), "primitives_dir": str(prim_dir), "primitive_tables": len(prim_manifest["tables"])}
 for mode in ("c", "auto"):
-    e = Engine([Resource("r", 4097.0)], backend=mode, trace_limit=3)
+    e = Engine([Resource("r", 4097.0)], backend=Slot.of(mode), trace_limit=3)
     first = e.submit("root0", {"r": 1.0})
     child = e.submit("child", {}, after=(first,))
     roots = [first] + [e.submit(f"root{i}", {"r": 1.0}) for i in range(1, 4097)]
@@ -609,11 +617,11 @@ for mode in ("c", "auto"):
     st = e.accel_status()
     assert st["native_steps"] == 1 and st["accel_backend"] == "c_native"
     report[mode] = st["native_steps"]
-    e._accel.close()
+    e._accel.value.close()
 for mode in ("python", "c", "auto"):
-    e = Engine([Resource("r", 64.0)], backend=mode, trace_limit=0)
+    e = Engine([Resource("r", 64.0)], backend=Slot.of(mode), trace_limit=0)
     tok = Tok()
-    r0 = e.submit("root0", {"r": 1.0}, caps={"r": 1.0}, metadata={"token": tok})
+    r0 = e.submit("root0", {"r": 1.0}, caps={"r": 1.0}, metadata=TaskSubmissionFields.from_mapping({"token": tok}))
     ch = e.submit("child", {"r": 1.0}, caps={"r": 1.0}, after=(r0,))
     for i, a in enumerate([2.0] + [3.0] * 62, 1):
         e.submit(f"root{i}", {"r": a}, caps={"r": 1.0})
@@ -625,7 +633,7 @@ for mode in ("python", "c", "auto"):
     e.advance()
     report[f"desc_{mode}"] = [seen, [(x.started, x.time) for x in extra], ch.started, ch.time,
                               e.now, e.serviced["r"], e.completed_count, e.accel_status()["native_steps"]]
-    if e._accel is not None: e._accel.close()
+    if e._accel.present: e._accel.value.close()
 nested = []
 for _ in range(9): nested = (nested,)
 report["stable"] = metadata_is_stable({"payload": nested})

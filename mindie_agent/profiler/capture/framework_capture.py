@@ -47,13 +47,37 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import os
+import shutil
+import socket
 import sys
+import tempfile
+import threading
 import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any
+from urllib.error import URLError
+from urllib.request import OpenerDirector, Request
 
+from mindie_agent.contracts.ascend_smi import parse_npu_smi_info
 from mindie_agent.core.io import atomic_write_text
+from mindie_agent.core.net import build_loopback_opener
+from mindie_agent.core.outcome import Deadline
+from mindie_agent.core.process import (
+    BoundedPipeCapture,
+    OwnedProcess,
+    ProcessSpec,
+    SpawnSpec,
+    run_owned,
+    spawn_owned,
+)
+
+from . import lease_receipt
+from .bundle_verify import sha256_file, trace_aicore_frequency_mhz, write_bundle_sha256sums
+from .collector_evidence import CollectorEvidenceError, collect_text_profile, text_profile_output
 
 SCHEMA_VERSION = "mindie-framework-capture/1"
 PLAN_SCHEMA = "mindie-framework-capture-plan/1"
@@ -472,6 +496,11 @@ def run_framework_capture(
     plan = build_capture_plan(start_step, end_step)
     assert_plan_satisfied(plan)
     budget = _validate_export_budget(export_budget_s)
+    if type(profile_memory) is not bool:
+        raise ProfileWindowError("invalid_profile_memory", "profile_memory must be a boolean", {})
+    from .native_capture import validate_capture_destination
+
+    validate_capture_destination(output_dir)
     root = Path(output_dir)
     root.mkdir(parents=True, exist_ok=True)
     result: dict[str, Any] = {
@@ -725,4 +754,493 @@ __all__ = [
     "validate_window_inequality",
     "scan_capture_artifacts",
     "write_capture_result",
+]
+
+
+SERVING_CAPTURE_MODES = ("full", "full_and_piecewise", "piecewise", "eager")
+SERVING_MODE_TO_ACLGRAPH = {
+    "full": "FULL_DECODE_ONLY", "full_decode_only": "FULL_DECODE_ONLY",
+    "full_and_piecewise": "FULL_AND_PIECEWISE", "piecewise": "PIECEWISE", "eager": "EAGER",
+}
+_SERVING_LOG_BYTES = 1024 * 1024
+_SERVING_STOP_GRACE_S = 5.0
+_SMI_BUDGET_S = 45.0
+
+# Runs solely in the serving interpreter. Delay importing either runtime until
+# the vLLM-Ascend worker creates its own profiler.
+_SERVING_SITECUSTOMIZE = """
+import importlib.abc
+import importlib.machinery
+import os
+import sys
+from pathlib import Path
+
+TARGET = "vllm_ascend.profiler.torch_npu_profiler"
+
+
+class CaptureLoader(importlib.abc.Loader):
+    def __init__(self, loader):
+        self.loader = loader
+
+    def create_module(self, spec):
+        return self.loader.create_module(spec)
+
+    def exec_module(self, module):
+        self.loader.exec_module(module)
+        wrapper = module.TorchNPUProfilerWrapper
+        original_init = wrapper.__init__
+
+        def create(config, trace_name):
+            import torch_npu
+            from mindie_agent.profiler.capture.collector_evidence import make_text_profiler
+            from vllm.distributed import get_tensor_model_parallel_rank
+
+            path = Path(os.environ["MINDIE_SERVING_PROFILE_PTR"]).read_text(encoding="utf-8").strip()
+            rank = get_tensor_model_parallel_rank()
+            return make_text_profiler(
+                torch_npu, Path(path) / f"rank{rank}",
+                aic_metrics="PipeUtilization", data_simplification=True, worker_name=trace_name,
+            )
+
+        def init(self, config, trace_name):
+            # Some vLLM-Ascend releases construct the profiler inline.
+            original_init(self, config, trace_name)
+            self.profiler = create(config, trace_name)
+
+        if "_create_profiler" in vars(wrapper):
+            class CaptureWrapper(wrapper):
+                _create_profiler = staticmethod(create)
+        else:
+            class CaptureWrapper(wrapper):
+                __init__ = init
+        module.TorchNPUProfilerWrapper = CaptureWrapper
+
+
+class CaptureFinder(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname != TARGET:
+            return None
+        spec = importlib.machinery.PathFinder.find_spec(fullname, path, target)
+        if spec is not None and spec.loader is not None:
+            spec.loader = CaptureLoader(spec.loader)
+        return spec
+
+
+sys.meta_path.insert(0, CaptureFinder())
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class ServingModeCellPlan:
+    mode: str
+    aclgraph_mode: str
+    capture_id: str
+    model_path: str
+    output_dir: str
+    tp: int
+    batch_size: int
+    seq_len: int
+    max_tokens: int
+    serve_argv: tuple[str, ...]
+    compilation_config: str | None
+
+
+def parse_mode_matrix(raw: str | Sequence[str]) -> tuple[str, ...]:
+    modes = []
+    for part in raw.split(",") if isinstance(raw, str) else raw:
+        if not isinstance(part, str) or part.strip().lower() not in SERVING_MODE_TO_ACLGRAPH:
+            raise ProfileWindowError("invalid_mode_matrix", f"unknown serving capture mode {part!r}")
+        mode = part.strip().lower()
+        modes.append("full" if mode == "full_decode_only" else mode)
+    if not modes:
+        raise ProfileWindowError("invalid_mode_matrix", "at least one serving capture mode is required")
+    return tuple(dict.fromkeys(modes))
+
+
+def build_serving_mode_matrix_plan(
+    modes: str | Sequence[str], *, model_path: str, output_dir: str | Path,
+    devices: Sequence[int], tp: int = 1, batch_size: int = 4, seq_len: int = 256,
+    max_tokens: int = 64, load_format: str = "auto", port_base: int = 28600, max_model_len: int = 4096,
+) -> dict[str, Any]:
+    matrix = parse_mode_matrix(modes)
+    dies = lease_receipt.parse_phy_id_list(tuple(devices), field_name="devices")
+    values = (tp, batch_size, seq_len, max_tokens, port_base, max_model_len)
+    if (any(type(value) is not int or value < 1 for value in values) or tp != len(dies)
+            or seq_len + max_tokens > max_model_len or port_base + len(matrix) - 1 > 65535
+            or not model_path.strip() or not load_format.strip()):
+        raise ProfileWindowError("invalid_serving_matrix", "invalid serving model, shapes, ports, or TP device list")
+    cells = []
+    for index, mode in enumerate(matrix):
+        aclgraph_mode = SERVING_MODE_TO_ACLGRAPH[mode]
+        capture_id = f"{mode}-tp{tp}-bs{batch_size}-s{seq_len}-t{max_tokens}"
+        directory = Path(output_dir).absolute() / capture_id
+        compilation = None if mode == "eager" else json.dumps({"cudagraph_mode": aclgraph_mode})
+        mode_args = ("--enforce-eager",) if compilation is None else ("--compilation-config", compilation)
+        profiler_config = json.dumps({
+            "profiler": "torch", "torch_profiler_dir": str(directory / "_scratch" / "profiles"),
+            "torch_profiler_with_stack": False, "torch_profiler_with_memory": False,
+        }, sort_keys=True)
+        cell = ServingModeCellPlan(
+            mode, aclgraph_mode, capture_id, model_path, str(directory), tp, batch_size, seq_len, max_tokens,
+            ("vllm", "serve", model_path, "--host", "127.0.0.1", "--port", str(port_base + index),
+             "--served-model-name", capture_id, "--distributed-executor-backend", "mp",
+             "--tensor-parallel-size", str(tp), "--max-model-len", str(max_model_len),
+             "--max-num-seqs", str(max(batch_size, 16)), "--gpu-memory-utilization", "0.80",
+             "--no-enable-prefix-caching", "--load-format", load_format,
+             "--profiler-config", profiler_config, *mode_args),
+            compilation,
+        )
+        cells.append({**asdict(cell), "port": port_base + index})
+    return {"schema": "mindie-serving-mode-matrix/1", "devices": list(dies), "modes": list(matrix), "cells": cells}
+
+
+def _infer_model_quant(model_path: str) -> str | None:
+    """Read quantization or base weight dtype from a local HuggingFace config.json."""
+    config_file = Path(model_path) / "config.json"
+    if not config_file.is_file():
+        return None
+    try:
+        config = json.loads(config_file.read_text(encoding="utf-8-sig"))
+    except TimeoutError:
+        raise
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ProfileWindowError("serving_model_config_invalid", f"invalid model config {config_file}: {exc}") from exc
+    if not isinstance(config, Mapping):
+        return None
+    qcfg = config.get("quantization_config")
+    if isinstance(qcfg, Mapping):
+        method = qcfg.get("quant_method") or qcfg.get("quant_type")
+        if isinstance(method, str) and method.strip():
+            return method.strip().upper()
+    raw_dtype = config.get("torch_dtype") or config.get("dtype")
+    if not isinstance(raw_dtype, str) and isinstance(config.get("text_config"), Mapping):
+        text_cfg = config["text_config"]
+        raw_dtype = text_cfg.get("torch_dtype") or text_cfg.get("dtype")
+    if isinstance(raw_dtype, str) and raw_dtype.strip():
+        mapping = {
+            "bfloat16": "BF16", "bf16": "BF16",
+            "float16": "FP16", "fp16": "FP16",
+            "float32": "FP32", "fp32": "FP32",
+        }
+        return mapping.get(raw_dtype.strip().lower(), raw_dtype.strip().upper())
+    return None
+
+
+def write_serving_capture_meta(
+    bundle_dir: Path, *, capture_id: str, model: str, model_path: str, mode: str,
+    aclgraph_mode: str, phase: str, devices: Sequence[int], tp: int, batch_size: int, seq_len: int,
+    kernel_csvs: Sequence[Mapping[str, Any]], driver_version: str | None = None,
+    cann_version: str | None = None, observed_aicore_freq_mhz: float | None = None,
+    precheck_log: str | None = None, release_receipt_path: str | None = None,
+    serve_argv: Sequence[str] = (), sku: str | None = None, quant: str | None = None,
+    profiled_requests: Sequence[Mapping[str, Any]] | None = None,
+    weights_mode: str | None = None,
+) -> Path:
+    base = bundle_dir.resolve()
+    if len(kernel_csvs) != tp:
+        raise ProfileWindowError("serving_kernel_csv_count", "serving metadata requires one kernel CSV per rank")
+    entries = []
+    paths = set()
+    for item in kernel_csvs:
+        name = next((item[key] for key in ("relative_path", "path", "file") if key in item), None)
+        if not isinstance(name, (str, Path)):
+            raise ProfileWindowError("serving_kernel_csv_missing", "kernel artifact requires a path")
+        path = Path(name)
+        absolute = (base / path).resolve()
+        relative = absolute.relative_to(base).as_posix()
+        if relative in paths:
+            raise ProfileWindowError("serving_kernel_csv_duplicate", f"duplicate kernel artifact: {relative}")
+        paths.add(relative)
+        digest = sha256_file(absolute)
+        if "sha256" in item and digest != item["sha256"]:
+            raise ProfileWindowError("serving_kernel_csv_checksum", f"checksum mismatch for {relative}")
+        entries.append({
+            **{key: value for key, value in item.items() if key not in ("path", "file", "relative_path")},
+            "file": relative, "relative_path": relative, "sha256": digest,
+        })
+    meta: dict[str, Any] = {
+        "schema_version": "mindie-serving-capture/1", "capture_id": capture_id, "model": model,
+        "model_path": model_path, "mode": mode, "execution_mode": mode,
+        "features": {"aclgraph_mode": aclgraph_mode}, "phase": phase, "devices": list(devices),
+        "tp": tp, "parallel_strategy": {"tp": tp, "dp": 1}, "batch_size": batch_size, "seq_len": seq_len,
+        "serve_argv": list(serve_argv), "kernel_csvs": entries, "kernel_details_sha256": entries[0]["sha256"],
+        "kernel_details_path": entries[0]["relative_path"], "driver_version": driver_version,
+        "cann_version": cann_version, "precheck_log": precheck_log, "release_receipt_path": release_receipt_path,
+        "aic_metrics": "PipeUtilization",
+    }
+    if sku is not None:
+        meta["sku"] = sku
+        meta["hardware_sku"] = sku
+    if quant is not None:
+        meta["quant"] = quant
+    if weights_mode is not None:
+        meta["weights_mode"] = weights_mode
+    if profiled_requests:
+        meta["profiled_requests"] = [dict(row) for row in profiled_requests]
+    if observed_aicore_freq_mhz is not None:
+        meta["observed_aicore_freq_mhz"] = observed_aicore_freq_mhz
+    path = base / "capture_meta.json"
+    write_capture_result(path, meta)
+    write_bundle_sha256sums(base)
+    return path
+
+
+def _serving_http(
+    opener: OpenerDirector, url: str, endpoint: str, deadline: Deadline,
+    payload: Mapping[str, Any] | None = None,
+) -> Any:
+    remaining = deadline.remaining_s()
+    if not remaining:
+        raise TimeoutError(f"serving capture exceeded its deadline at {endpoint}")
+    body = json.dumps(payload).encode() if payload is not None else None
+    request = Request(url + endpoint, data=body, headers={"Content-Type": "application/json"})
+    with opener.open(request, timeout=remaining) as response:
+        raw = response.read(_SERVING_LOG_BYTES + 1)
+    if len(raw) > _SERVING_LOG_BYTES:
+        raise ProfileWindowError("serving_response_too_large", f"response exceeded limit at {endpoint}")
+    return json.loads(raw) if raw.strip() else None
+
+
+def _wait_serving_ready(
+    proc: OwnedProcess, opener: OpenerDirector, url: str, capture_id: str, deadline: Deadline,
+) -> None:
+    last_error = "model is absent"
+    while deadline.remaining_s() > 0:
+        code = proc.poll()
+        if code is not None:
+            raise FrameworkCaptureUnavailable("serve_exited", f"vLLM exited before readiness ({code})")
+        try:
+            probe = deadline.tighter(Deadline.from_timeout(2.0))
+            doc = _serving_http(opener, url, "/v1/models", probe)
+            if any(item["id"] == capture_id for item in doc["data"]):
+                return
+        except (URLError, TimeoutError, KeyError, TypeError, ValueError) as exc:
+            last_error = str(exc)
+        time.sleep(min(0.5, deadline.remaining_s()))
+    raise TimeoutError(f"vLLM readiness deadline for {capture_id}: {last_error}")
+
+
+def _analyse_serving_session() -> None:
+    import torch_npu
+
+    torch_npu.profiler.profiler.analyse(sys.argv[1])
+
+
+def _serve_one_cell(
+    cell: Mapping[str, Any], out_dir: Path, devices: tuple[int, ...],
+    ready_timeout_s: float, capture_timeout_s: float,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    port = int(cell["port"])
+    with socket.socket() as check:
+        check.bind(("127.0.0.1", port))
+    capture_id = cell["capture_id"]
+    profiled_requests: list[dict[str, Any]] = []
+    with tempfile.TemporaryDirectory(prefix=".serve-", dir=out_dir) as scratch:
+        work = Path(scratch)
+        prof = work / "profiles"
+        pointer = work / "profile-out"
+        atomic_write_text(pointer, str(prof))
+        atomic_write_text(work / "sitecustomize.py", _SERVING_SITECUSTOMIZE)
+        pythonpath = [scratch, str(Path(__file__).resolve().parents[3])]
+        inherited = os.environ.get("PYTHONPATH")
+        if inherited:
+            pythonpath.append(inherited)
+        from mindie_agent.profiler.bench.operators_common import discover_custom_op_env_overrides
+
+        custom_env = discover_custom_op_env_overrides()
+        env = (
+            *custom_env.items(),
+            ("PYTHONPATH", os.pathsep.join(pythonpath)),
+            ("MINDIE_SERVING_PROFILE_PTR", str(pointer)),
+            ("ASCEND_RT_VISIBLE_DEVICES", ",".join(map(str, devices))),
+            ("VLLM_SERVER_DEV_MODE", "1"),
+            ("VLLM_NO_USAGE_STATS", "1"),
+            ("HF_HUB_OFFLINE", "1"),
+            ("TRANSFORMERS_OFFLINE", "1"),
+            ("VLLM_HOST_IP", "127.0.0.1"),
+            ("HCCL_IF_IP", "127.0.0.1"),
+            ("HCCL_SOCKET_IFNAME", "lo"),
+            ("GLOO_SOCKET_IFNAME", "lo"),
+        )
+        proc = spawn_owned(SpawnSpec(
+            argv=tuple(cell["serve_argv"]), env_overrides=env, stdin_pipe=False,
+            start_new_session=True, bypass_proxy_loopback=True,
+        ))
+        streams = [(name, BoundedPipeCapture(), stream) for name, stream in
+                   (("stdout", proc.stdout), ("stderr", proc.stderr))]
+        readers = [
+            threading.Thread(target=capture.drain_stream, args=(stream, _SERVING_LOG_BYTES), daemon=True)
+            for _, capture, stream in streams
+        ]
+        try:
+            for reader in readers:
+                reader.start()
+            url = f"http://127.0.0.1:{port}"
+            opener = build_loopback_opener()
+            _wait_serving_ready(proc, opener, url, capture_id, Deadline.from_timeout(ready_timeout_s))
+            deadline = Deadline.from_timeout(capture_timeout_s)
+            prompt = [100 + index % 300 for index in range(cell["seq_len"])]
+            request = {"model": capture_id, "prompt": prompt, "temperature": 0, "ignore_eos": True}
+            _serving_http(opener, url, "/v1/completions", deadline,
+                          {**request, "max_tokens": min(cell["max_tokens"], 4)})
+            _serving_http(opener, url, "/start_profile", deadline, {})
+            try:
+                prompts = [[100 + (index + row) % 300 for index in range(cell["seq_len"])]
+                           for row in range(cell["batch_size"])]
+                result = _serving_http(opener, url, "/v1/completions", deadline, {
+                    **request, "prompt": prompts, "max_tokens": cell["max_tokens"],
+                })
+                if len(result["choices"]) != cell["batch_size"]:
+                    raise ProfileWindowError("serving_decode_incomplete", "vLLM did not finish every decode request")
+                profiled_requests = [
+                    {"usage": {"prompt_tokens": int(cell["seq_len"]), "completion_tokens": int(cell["max_tokens"])}}
+                    for _ in result["choices"]
+                ]
+            finally:
+                capture_error = sys.exc_info()[1]
+                try:
+                    _serving_http(opener, url, "/stop_profile", deadline, {})
+                except TimeoutError:
+                    raise
+                except (URLError, ValueError) as stop_error:
+                    if capture_error is None:
+                        raise
+                    # The process is terminated below even if the stop endpoint fails.
+                    atomic_write_text(out_dir / "serve_stop_failure.log", str(stop_error) + "\n")
+        finally:
+            try:
+                proc.terminate_tree(grace_s=_SERVING_STOP_GRACE_S)
+            finally:
+                try:
+                    for (name, capture, _), reader in zip(streams, readers, strict=True):
+                        if reader.ident is not None:
+                            reader.join(timeout=1.0)
+                        raw, truncated = capture.finalize(None)
+                        suffix = "\n[server log truncated]\n" if truncated else ""
+                        atomic_write_text(out_dir / f"serve_{name}.log", raw.decode("utf-8", errors="replace") + suffix)
+                finally:
+                    proc.close()
+                    shutil.rmtree(out_dir / "_scratch", ignore_errors=True)
+        artifacts = []
+        for rank in range(cell["tp"]):
+            rank_root = prof / f"rank{rank}"
+            try:
+                source = text_profile_output(rank_root)
+            except CollectorEvidenceError as exc:
+                raw_sessions = sorted(rank_root.glob("*_ascend_pt"))
+                if len(raw_sessions) != 1:
+                    raise
+                result = run_owned(ProcessSpec(
+                    argv=(sys.executable, "-c",
+                          "from mindie_agent.profiler.capture.framework_capture import _analyse_serving_session; "
+                          "_analyse_serving_session()",
+                          str(raw_sessions[0])),
+                    deadline=Deadline.from_timeout(capture_timeout_s),
+                ))
+                if result.exit_code != 0 or result.timed_out:
+                    raise FrameworkCaptureUnavailable(
+                        "serving_analysis_failed", result.stderr.decode("utf-8", errors="replace"),
+                    ) from exc
+                source = text_profile_output(rank_root)
+            artifact = collect_text_profile(source, out_dir, rank=rank)
+            if not artifact["pipe_utilization_present"]:
+                raise FrameworkCaptureUnavailable("serving_pmu_missing", f"rank {rank} has no PipeUtilization values")
+            artifacts.append({
+                **artifact, "rank": rank, "physical_device_id": devices[rank],
+                "physical_device_ids": [devices[rank]],
+            })
+        return artifacts, profiled_requests
+
+
+def run_serving_mode_matrix(
+    modes: str | Sequence[str], *, model_path: str, output_dir: str | Path, devices: Sequence[int],
+    tp: int = 1, batch_size: int = 4, seq_len: int = 256, max_tokens: int = 64,
+    load_format: str = "auto", require_idle_dies: bool = False, emit_release_receipt: bool = False,
+    ready_timeout_s: float = 300.0, capture_timeout_s: float = 120.0,
+    dry_run: bool = False, port_base: int = 28600,
+) -> dict[str, Any]:
+    plan = build_serving_mode_matrix_plan(
+        modes, model_path=model_path, output_dir=output_dir, devices=devices, tp=tp,
+        batch_size=batch_size, seq_len=seq_len, max_tokens=max_tokens, load_format=load_format, port_base=port_base,
+    )
+    if dry_run:
+        return plan
+    if any(not math.isfinite(timeout) or timeout <= 0 for timeout in (ready_timeout_s, capture_timeout_s)):
+        raise ProfileWindowError("invalid_serving_timeout", "serving deadlines must be finite and positive")
+    from mindie_agent.profiler.bench.env_fingerprint import probe_cann_version, probe_driver_version
+
+    root = Path(output_dir).absolute()
+    root.mkdir(parents=True, exist_ok=True)
+    dies = tuple(plan["devices"])
+    completed = []
+    failures = []
+    try:
+        for cell in plan["cells"]:
+            bundle = Path(cell["output_dir"])
+            bundle.mkdir()
+            precheck = None
+            if require_idle_dies:
+                precheck = lease_receipt.verify_idle_dies(
+                    dies, Deadline.from_timeout(_SMI_BUDGET_S),
+                    precheck_output=bundle / "npu_smi_precheck.txt",
+                    receipt_output=bundle / "npu_smi_precheck_receipt.json",
+                )
+            try:
+                kernels, profiled_requests = _serve_one_cell(cell, bundle, dies, ready_timeout_s, capture_timeout_s)
+            except TimeoutError:
+                raise
+            except (FrameworkCaptureUnavailable, ProfileWindowError, CollectorEvidenceError, OSError) as exc:
+                failure = {"capture_id": cell["capture_id"], "status": "failed",
+                           "error": f"{type(exc).__name__}: {exc}", "output_dir": str(bundle)}
+                write_capture_result(bundle / "capture_failure.json", failure)
+                failures.append(failure)
+                continue
+            frequency = trace_aicore_frequency_mhz(
+                (bundle / kernels[0]["relative_path"]).with_name("trace_view.json")
+            )
+            observed_sku: str | None = None
+            if precheck is not None:
+                info = parse_npu_smi_info((bundle / "npu_smi_precheck.txt").read_text(encoding="utf-8"))
+                pairs = {(die.npu_id, die.chip_id) for die in precheck.dies}
+                observed_sku = next(
+                    (row.soc_name for row in info.devices if (row.npu_id, row.chip_id) in pairs and row.soc_name),
+                    None,
+                )
+            meta = write_serving_capture_meta(
+                bundle, capture_id=cell["capture_id"], model=Path(model_path).name, model_path=model_path,
+                mode=cell["mode"], aclgraph_mode=cell["aclgraph_mode"], phase="decode", devices=dies,
+                tp=tp, batch_size=batch_size, seq_len=seq_len, kernel_csvs=kernels,
+                driver_version=precheck.driver_version if precheck is not None else probe_driver_version(),
+                cann_version=probe_cann_version()["cann_version"], observed_aicore_freq_mhz=frequency,
+                precheck_log="npu_smi_precheck.txt" if precheck is not None else None,
+                serve_argv=cell["serve_argv"], sku=observed_sku, quant=_infer_model_quant(model_path),
+                profiled_requests=profiled_requests,
+                weights_mode="dummy" if load_format == "dummy" else "real",
+            )
+            completed.append(str(meta))
+    finally:
+        if emit_release_receipt:
+            release_path = root / "npu_smi_release_receipt.json"
+            raw_path = root / "npu_smi_after.txt"
+            lease_receipt.emit_release_receipt(
+                dies, Deadline.from_timeout(_SMI_BUDGET_S),
+                output_path=release_path, raw_output_path=raw_path,
+            )
+            for name in completed:
+                meta_path = Path(name)
+                bundle = meta_path.parent
+                for artifact_path in (release_path, raw_path):
+                    atomic_write_text(bundle / artifact_path.name, artifact_path.read_text(encoding="utf-8"))
+                metadata = json.loads(meta_path.read_text(encoding="utf-8"))
+                metadata["release_receipt_path"] = release_path.name
+                write_capture_result(meta_path, metadata)
+                write_bundle_sha256sums(bundle)
+    status = ("partial" if completed else "failed") if failures else "ok"
+    return {**plan, "status": status, "capture_meta_paths": completed, "failed_cells": failures,
+            "release_receipt_path": str(root / "npu_smi_release_receipt.json") if emit_release_receipt else None}
+
+
+__all__ += [
+    "SERVING_CAPTURE_MODES", "SERVING_MODE_TO_ACLGRAPH", "ServingModeCellPlan",
+    "build_serving_mode_matrix_plan", "parse_mode_matrix", "run_serving_mode_matrix", "write_serving_capture_meta",
 ]

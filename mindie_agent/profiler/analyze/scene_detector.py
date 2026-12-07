@@ -35,9 +35,14 @@ steps whose selected timing metric stays inside a declared tolerance band.
 from __future__ import annotations
 
 import math
+import re
 import statistics
-from dataclasses import dataclass
-from typing import Any, Mapping, Sequence
+import sys
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict, dataclass
+from typing import Any
+
+from mindie_agent.contracts.capture_evidence import CaptureEvidence
 
 SCENE_MODES = ("inference", "training", "rl")
 SCENE_ALIASES = {
@@ -77,7 +82,7 @@ def _pairs(value: Any) -> tuple[tuple[str, str], ...]:
     return tuple((str(k), str(v)) for k, v in value)
 
 
-def _annotation(metadata: "SceneMetadata", name: str) -> str | None:
+def _annotation(metadata: SceneMetadata, name: str) -> str | None:
     target = name.strip().lower()
     for key, value in metadata.annotations:
         if key.strip().lower() == target:
@@ -104,7 +109,7 @@ class SceneMetadata:
         object.__setattr__(self, "annotations", _pairs(self.annotations))
 
     @classmethod
-    def from_mapping(cls, value: Mapping[str, Any]) -> "SceneMetadata":
+    def from_mapping(cls, value: Mapping[str, Any]) -> SceneMetadata:
         data = dict(value)
         if data.get("mode") is None and data.get("scene") is not None:
             data["mode"] = data["scene"]
@@ -340,10 +345,19 @@ class SteadyWindow:
 
 def _parse_ints(value: str) -> tuple[int, ...] | None:
     parts = [part for part in value.replace(";", ",").replace(" ", ",").split(",") if part]
-    try:
-        return tuple(sorted({int(part) for part in parts}))
-    except ValueError:
-        return None
+    digit_limit = sys.get_int_max_str_digits()
+    steps: set[int] = set()
+    for part in parts:
+        # Python's decimal parser excludes these four ASCII control characters from whitespace.
+        match = re.fullmatch(r"[^\S\x1c-\x1f]*([+-]?\d(?:_?\d)*)[^\S\x1c-\x1f]*", part)
+        if match is None:
+            return None
+        token = match[1]
+        digit_count = len(token) - token.count("_") - (token[0] in "+-")
+        if digit_limit and digit_count > digit_limit:
+            return None
+        steps.add(int(token))
+    return tuple(sorted(steps))
 
 
 def detect_steady_window(
@@ -448,9 +462,9 @@ def detect_steady_window(
                 coerced = filtered
     ordered = sorted(coerced, key=lambda sample: sample.resolved_step)
     values = [getattr(sample, config.metric, None) for sample in ordered]
-    missing = [sample.resolved_step for sample, value in zip(ordered, values) if value is None]
+    missing = [sample.resolved_step for sample, value in zip(ordered, values, strict=True) if value is None]
     non_finite = [
-        sample.resolved_step for sample, value in zip(ordered, values)
+        sample.resolved_step for sample, value in zip(ordered, values, strict=True)
         if value is not None and not _finite(value)
     ]
     if missing or non_finite:
@@ -553,3 +567,51 @@ __all__ = [
     "detect_steady_window",
     "detect_scene_and_steady",
 ]
+
+
+def capture_scene(capture: CaptureEvidence) -> dict[str, Any]:
+    """Project measured request geometry and saved declarations into report fields."""
+    launch = capture.launch
+    batch = capture.batch
+    observed = tuple(
+        (entry.concurrency, tuple(sorted(
+            (request.prompt_tokens, request.completion_tokens)
+            for request in entry.requests
+            if request.prompt_tokens is not None and request.completion_tokens is not None
+        )))
+        for entry in capture.requests
+    )
+    shape = None
+    if observed and all(concurrency == len(requests) and concurrency > 0 for concurrency, requests in observed):
+        shape = {"request_batches": [
+            {"concurrency": concurrency, "token_pairs": [list(pair) for pair in requests]}
+            for concurrency, requests in observed
+        ]}
+    result = {
+        "model": capture.model,
+        "model_config_sha256": capture.model_config_sha256,
+        "checkpoint_identity": capture.checkpoint_identity,
+        "weights_mode": capture.weights_mode,
+        "quantization_recipe_sha256": capture.quantization_recipe_sha256,
+        "quantization_initialization": capture.quantization_initialization,
+        "device": capture.sku,
+        "runtime": capture.cann_version,
+        "phase": capture.phase,
+        "shape": shape,
+        "input_signature": shape,
+        "request_concurrency": [entry.concurrency for entry in capture.requests] or None,
+        "batch_profile": asdict(batch) if batch is not None else None,
+    }
+    if launch is not None:
+        result.update(
+            framework=launch.framework, graph_mode=launch.graph_mode, tp=launch.tp, dp=launch.dp,
+            pp=launch.pp, ep=launch.ep, ep_enabled=launch.ep_enabled, quantization=launch.quantization,
+            dtype=launch.quantization, kv_cache_dtype=launch.kv_cache_dtype,
+            static_kernel=launch.static_kernel, superkernel=launch.superkernel,
+            capture_sizes=list(launch.capture_sizes),
+            max_model_len=launch.max_model_len, max_num_seqs=launch.max_num_seqs,
+            max_num_batched_tokens=launch.max_num_batched_tokens, block_size=launch.block_size,
+            chunked_prefill=launch.chunked_prefill, prefix_caching=launch.prefix_caching,
+            speculative_config_sha256=launch.speculative_config_sha256,
+        )
+    return {key: value for key, value in result.items() if value is not None}

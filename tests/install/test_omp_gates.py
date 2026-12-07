@@ -34,18 +34,21 @@ from mindie_agent.install import hosts, installer, plugins_gen, shim
 from mindie_agent.install.api import ALL_HOST_IDS
 from mindie_agent.mcp.schemas import build_tool_schemas
 
+from .test_install_and_updater import _host_command
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PLUGINS_ROOT = REPO_ROOT / "plugins"
 GENERATED_ROOT = PLUGINS_ROOT / "generated"
 SRC_ROOT = REPO_ROOT / "src"
 
 
-def _make_executable(path: Path, content: str) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(content, encoding="utf-8")
+def _kimi_code_binary(bin_dir: Path) -> Path:
     if os.name != "nt":
-        path.chmod(0o755)
-    return path
+        return _host_command(bin_dir, "kimi", "raise SystemExit(0)\n")
+    bin_dir.mkdir(parents=True)
+    executable = bin_dir / "kimi.exe"
+    shutil.copyfile(sys.executable, executable)
+    return executable
 
 
 # ---------------------------------------------------------------------------
@@ -236,10 +239,9 @@ def test_omp_gate_g4_detect_under_10ms_dry_run_link_and_rollback(
     # 3. Mock `omp` CLI closed-loop link + JSON readback verification.
     shim_res = shim.write_shim_and_wrapper(data_home=data_home)
     omp_bin_dir = tmp_path / "omp_bin"
-    mock_omp = _make_executable(
-        omp_bin_dir / "omp",
-        f"""#!{sys.executable}
-import json, os, sys
+    mock_omp = _host_command(
+        omp_bin_dir, "omp",
+        """import json, os, sys
 from pathlib import Path
 args = sys.argv[1:]
 omp_home = Path(os.environ["OMP_HOME"])
@@ -249,12 +251,18 @@ reg.parent.mkdir(parents=True, exist_ok=True)
 mode = os.environ.get("MOCK_OMP_MODE", "ok")
 if args[:2] == ["plugin", "link"] and len(args) == 3:
     if mode == "corrupt_readback":
-        reg.write_text('{{"plugins": {{}}}}', encoding="utf-8")
+        reg.write_text('{"plugins": {}}', encoding="utf-8")
         sys.exit(0)
     if mode == "fail_exit":
         sys.stderr.write("link error\\n")
         sys.exit(2)
-    reg.write_text(json.dumps({{"plugins": {{"mindie-agent": {{"path": args[2]}}}}}}), encoding="utf-8")
+    nm = reg.parent / "node_modules" / "@mindie-agent" / "omp-plugin"
+    nm.parent.mkdir(parents=True, exist_ok=True)
+    nm.unlink(missing_ok=True)
+    nm.symlink_to(args[2], target_is_directory=True)
+    reg.write_text(json.dumps({"plugins": {
+        "@mindie-agent/omp-plugin": {"version": "0.2.0", "enabledFeatures": None, "enabled": True}
+    }}), encoding="utf-8")
     sys.exit(0)
 sys.exit(2)
 """,
@@ -297,15 +305,17 @@ def test_omp_standalone_isolated_node_esm_ts_runtime(tmp_path: Path) -> None:
 
     pkg_text = (isolated_dir / "package.json").read_text(encoding="utf-8")
     index_uri = (isolated_dir / "index.ts").resolve().as_uri()
+    data_home = tmp_path.resolve() / "data"
+    config_home = tmp_path.resolve() / "config"
     script = f"""
 import {{ MINDIE_OMP_PLUGIN, resolveOmpRuntime }} from {json.dumps(index_uri)};
 
 const runtime = resolveOmpRuntime(
   {{
-    MINDIE_DATA_HOME: "/mindie-isolated/data",
-    MINDIE_CONFIG_HOME: "/mindie-isolated/config",
+    MINDIE_DATA_HOME: {json.dumps(str(data_home))},
+    MINDIE_CONFIG_HOME: {json.dumps(str(config_home))},
   }},
-  "linux",
+  process.platform,
 );
 console.log(JSON.stringify({{ metadata: MINDIE_OMP_PLUGIN, runtime }}));
 """
@@ -330,13 +340,14 @@ console.log(JSON.stringify({{ metadata: MINDIE_OMP_PLUGIN, runtime }}));
     assert meta["name"] == "mindie-agent"
     assert meta["hooksCount"] == 0
     assert meta["toolTimeoutMs"] == 660_000
-    assert runtime["dataHome"] == "/mindie-isolated/data"
-    assert runtime["configHome"] == "/mindie-isolated/config"
-    assert runtime["stablePython"] == "/mindie-isolated/data/current/bin/python"
+    assert Path(runtime["dataHome"]) == data_home
+    assert Path(runtime["configHome"]) == config_home
+    stable_python = Path("python.exe") if os.name == "nt" else Path("bin/python")
+    assert Path(runtime["stablePython"]) == data_home / "current" / stable_python
     for field in ("dataHome", "configHome", "stablePython"):
         val = runtime[field]
-        assert isinstance(val, str) and val.startswith("/")
-        assert "/runtimes/" not in val and "/generations/" not in val
+        assert isinstance(val, str) and Path(val).is_absolute()
+        assert {"runtimes", "generations"}.isdisjoint(Path(val).parts)
 
 
 # ---------------------------------------------------------------------------
@@ -477,6 +488,12 @@ def test_wb_multi_manifest_consistency_single_svg_and_registry_rollback(
     known = wb_home / "plugins" / "known_marketplaces.json"
     prior_files = {path: path.read_bytes() for path in receipt.written_paths}
     missing = tmp_path / "missing" / "mindie_shim.py"
+    registry = wb_home / "plugins" / "installed_plugins.json"
+    registrations = registry.read_bytes()
+    reapplied = wb_drv.apply(plan, deadline=Deadline.from_timeout(15.0))
+    assert reapplied.outcome is OutcomeState.SUCCEEDED, reapplied.message
+    assert registry.read_bytes() == registrations
+
     invalid_plan = wb_drv.plan(det, shim_path=missing, signed_python=shim_res.signed_python)
     failed = wb_drv.apply(invalid_plan, deadline=Deadline.from_timeout(15.0))
     assert failed.outcome is OutcomeState.FAILED and failed.verified is False
@@ -506,7 +523,7 @@ def test_oc_pure_node_mtimems_under_1ms_and_zero_static_mcp(tmp_path: Path) -> N
     assert node_bin and Path(node_bin).is_file(), "node binary required for OC runtime verification"
 
     temp_skill = tmp_path / "SKILL.md"
-    temp_skill.write_text("# v1\n", encoding="utf-8")
+    temp_skill.write_text("# v1\n", encoding="utf-8", newline="\n")
     oc_uri = (oc_dir / "index.mjs").resolve().as_uri()
     script = f"""
 import {{ performance }} from "node:perf_hooks";
@@ -553,16 +570,17 @@ console.log(JSON.stringify({{
     proc = subprocess.run(
         [node_bin, "--input-type=module", "-e", script],
         capture_output=True,
-        text=True,
+        encoding="utf-8",
         timeout=10,
-        check=True,
+        check=False,
     )
+    assert proc.returncode == 0, proc.stderr
     result = json.loads(proc.stdout)
     assert result["apiVersion"] == 2
     assert result["hooksCount"] == 0
     assert "mindie-agent" in result["serverNames"] and "existing" in result["serverNames"]
     assert result["mindie"]["type"] == "local"
-    assert result["mindie"]["timeout"] == 660_000
+    assert result["mindie"]["timeout"] == {"startup": 660_000, "catalog": 660_000, "execution": 660_000}
     assert "--host" in result["mindie"]["command"] and "oc" in result["mindie"]["command"]
     assert result["firstSystem"] == "# v1\n"
     assert result["medianMs"] < 1.0, f"OC mtimeMs cache median {result['medianMs']:.4f}ms >= 1ms"
@@ -588,10 +606,9 @@ def test_kimi_dynamic_loopback_probe_proxy_bypass_and_prompt_budget(
     # 1. Real subprocess mock `kimi web --host 127.0.0.1 --port <p>` with <=3s cleanup check.
     fake_bin = tmp_path / "kimi_bin"
     pid_file = tmp_path / "kimi_web.pid"
-    mock_kimi = _make_executable(
-        fake_bin / "kimi",
-        f"""#!{sys.executable}
-import json, os, sys
+    mock_kimi = _host_command(
+        fake_bin, "kimi",
+        f"""import json, os, sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 args = sys.argv[1:]
 port = int(args[args.index("--port") + 1])
@@ -678,10 +695,7 @@ def test_kimi_231_code_home_and_default_kimi_code_detection(
 
     # 1. Explicit KIMI_CODE_HOME with executable <KIMI_CODE_HOME>/bin/kimi.
     kimi_code_home = tmp_path / "kimi-code"
-    kimi_code_bin = _make_executable(
-        kimi_code_home / "bin" / "kimi",
-        f"#!{sys.executable}\nimport sys\nsys.exit(0)\n",
-    )
+    kimi_code_bin = _kimi_code_binary(kimi_code_home / "bin")
     monkeypatch.setenv("KIMI_CODE_HOME", str(kimi_code_home))
 
     drv = hosts.KimiHostInstaller()
@@ -694,10 +708,7 @@ def test_kimi_231_code_home_and_default_kimi_code_detection(
     monkeypatch.delenv("KIMI_CODE_HOME", raising=False)
     home_dir = Path(os.environ["HOME"])
     default_kimi_code_home = home_dir / ".kimi-code"
-    default_kimi_code_bin = _make_executable(
-        default_kimi_code_home / "bin" / "kimi",
-        f"#!{sys.executable}\nimport sys\nsys.exit(0)\n",
-    )
+    default_kimi_code_bin = _kimi_code_binary(default_kimi_code_home / "bin")
 
     det_default = drv.detect()
     assert det_default.installed is True
@@ -729,10 +740,9 @@ def test_kimi_231_web_loopback_passes_no_open_and_dangerous_bypass_auth(
 
     fake_bin = tmp_path / "kimi231_bin"
     recorded_args_file = tmp_path / "kimi231_web_args.json"
-    mock_kimi_231 = _make_executable(
-        fake_bin / "kimi",
-        f"""#!{sys.executable}
-import json, sys
+    mock_kimi_231 = _host_command(
+        fake_bin, "kimi",
+        f"""import json, sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 args = sys.argv[1:]
@@ -942,7 +952,7 @@ def test_cli_end_to_end_install_update_sharing_and_lazy_exports(
     sh1 = json.loads(capsys.readouterr().out)
     assert sh1["record"]["tier"] == "contribute-kb"
     assert sh1["record"]["choice_revision"] == 1
-    assert str(proj_a) in sh1["record"]["project_roots"]
+    assert os.path.normcase(str(proj_a)) in sh1["record"]["project_roots"]
     if os.name != "nt":
         assert stat.S_IMODE((config_home / "privacy.json").stat().st_mode) == 0o600
 
@@ -954,7 +964,7 @@ def test_cli_end_to_end_install_update_sharing_and_lazy_exports(
     assert cli_main(["sharing", "revoke-root", str(proj_a), "--json"]) == 0
     sh3 = json.loads(capsys.readouterr().out)
     assert sh3["record"]["choice_revision"] == 3
-    assert sh3["record"]["project_roots"] == [str(proj_b)]
+    assert sh3["record"]["project_roots"] == [os.path.normcase(str(proj_b))]
 
     assert cli_main(["sharing", "revoke", "--json"]) == 0
     sh4 = json.loads(capsys.readouterr().out)
@@ -982,7 +992,7 @@ def test_cli_end_to_end_install_update_sharing_and_lazy_exports(
 
 
 @pytest.mark.tier1
-def test_codex_cc_agy_dsh_oc_drivers_apply_verify_and_stale_pointer_detection(
+def test_codex_agy_dsh_oc_drivers_apply_and_verify(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -990,7 +1000,6 @@ def test_codex_cc_agy_dsh_oc_drivers_apply_verify_and_stale_pointer_detection(
     shim_res = shim.write_shim_and_wrapper(data_home=data_home)
 
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex_home"))
-    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "cc_home"))
     monkeypatch.setenv("AGY_CONFIG_DIR", str(tmp_path / "agy_home"))
     monkeypatch.setenv("DSH_CONFIG_DIR", str(tmp_path / "dsh_home"))
     monkeypatch.setenv("OPENCODE_CONFIG_DIR", str(tmp_path / "oc_home"))
@@ -1006,8 +1015,7 @@ def test_codex_cc_agy_dsh_oc_drivers_apply_verify_and_stale_pointer_detection(
     monkeypatch.setenv("OMP_HOME", str(tmp_path / "absent_omp_home"))
     assert hosts.OmpHostInstaller().detect().installed is False
 
-    # Apply and verify codex, cc, agy, dsh, oc drivers end-to-end.
-    for hid in ("codex", "cc", "agy", "dsh", "oc"):
+    for hid in ("codex", "agy", "dsh", "oc"):
         drv = hosts.get_host_installer(hid)
         det = drv.detect()
         plan = drv.plan(det, shim_path=shim_res.shim_path, signed_python=shim_res.signed_python)
@@ -1030,12 +1038,3 @@ def test_codex_cc_agy_dsh_oc_drivers_apply_verify_and_stale_pointer_detection(
     dsh_index = (tmp_path / "dsh_home" / "plugins" / "mindie-agent" / "index.mjs").read_text(encoding="utf-8")
     assert "watch: false" in dsh_patch
     assert "CLAUDE_" in dsh_index and "CODEX_" in dsh_index
-
-    # Tampering CC .mcp.json with a generational `/runtimes/` path must be caught as stale_pointer!
-    cc_mcp_path = tmp_path / "cc_home" / "plugins" / "mindie-agent" / ".mcp.json"
-    tampered = json.loads(cc_mcp_path.read_text(encoding="utf-8"))
-    tampered["mcpServers"]["mindie-agent"]["command"] = "/opt/mindie/runtime/runtimes/slot-1/python"
-    cc_mcp_path.write_text(json.dumps(tampered), encoding="utf-8")
-    cc_drv = hosts.get_host_installer("cc")
-    assert cc_drv.verify_readonly(cc_drv.detect()).status == "stale_pointer"
-

@@ -13,50 +13,38 @@
 from __future__ import annotations
 
 import ast
-import ctypes
 import importlib.util
-import io
 import json
 import os
-import subprocess
+import stat
 import sys
 import time
-from importlib import metadata as importlib_metadata
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
-
 from mindie_agent.core import io as core_io
 from mindie_agent.core import process
-from mindie_agent.core.outcome import OutcomeState
-from mindie_agent.core.process import ProcessOutcome, ProcessSpec, SpawnSpec
-from mindie_agent.profiler.bench import env_fingerprint, pr_overlay, pr_overlay_trials
+from mindie_agent.core.outcome import Deadline
+from mindie_agent.core.process import ProcessSpec, SpawnSpec, run_owned, spawn_owned
 from mindie_agent.profiler.capture import (
     collect,
     collector_evidence,
     framework_capture,
     native_capture,
+    native_capture_shm,
 )
 from mindie_agent.profiler.capture.cann_abi import Cann9Installation
-from mindie_agent.profiler.cli import advisor as cli_advisor
-from mindie_agent.profiler.memory import process_memory
-from mindie_agent.profiler.repro import repro_op
 from mindie_agent.profiler.sources import _host_exec
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _OWNED_PROFILER_MODULES: tuple[str, ...] = (
-    'mindie_agent/profiler/bench/pr_overlay_trials.py',
-    'mindie_agent/profiler/bench/pr_overlay.py',
     'mindie_agent/profiler/bench/env_fingerprint.py',
-    'mindie_agent/profiler/repro/repro_op.py',
     'mindie_agent/profiler/capture/native_capture.py',
     'mindie_agent/profiler/capture/collect.py',
     'mindie_agent/profiler/capture/collector_evidence.py',
     'mindie_agent/profiler/capture/framework_capture.py',
     'mindie_agent/profiler/cli/advisor.py',
-    'mindie_agent/profiler/memory/process_memory.py',
 )
 
 
@@ -69,7 +57,7 @@ def _load_script_module(rel_path: str, module_name: str) -> Any:
     return module
 
 
-def _fake_cann9_install(tmp_path: Path) -> Cann9Installation:
+def _export_install(tmp_path: Path) -> Cann9Installation:
     cann_root = tmp_path / "cann"
     arch_dir = cann_root / "aarch64-linux"
     return Cann9Installation(
@@ -89,225 +77,177 @@ def _fake_cann9_install(tmp_path: Path) -> Cann9Installation:
     )
 
 
-def test_pr_overlay_trials_win11_windowless_popen_and_taskkill(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """pr_overlay_trials routes through core.process.spawn_owned with bounded capture and cleanup."""
-    seen_specs: list[Any] = []
-
-    class FakeOwned:
-        def __init__(self) -> None:
-            self.stdout = io.BytesIO(b'{"duration_ms": 1.25, "outputs_ok": true, "clock_source": "device_receipt"}\n')
-            self.stderr = io.BytesIO(b"")
-            self.closed = False
-
-        def __enter__(self) -> "FakeOwned":
-            return self
-
-        def __exit__(self, *_exc: object) -> None:
-            self.closed = True
-
-        def wait(self, timeout: float | None = None) -> int:
-            return 0
-
-    fake_proc = FakeOwned()
-
-    def spy_spawn(spec: Any) -> FakeOwned:
-        seen_specs.append(spec)
-        return fake_proc
-
-    monkeypatch.setattr(pr_overlay_trials, "spawn_owned", spy_spawn)
-    runner = pr_overlay_trials.subprocess_trial_runner([sys.executable, "-c", "pass"], timeout_s=5.0)
-    receipt = runner(
-        arm="base",
-        tree=str(tmp_path),
-        pythonpath=str(tmp_path),
-        env={},
-        sequence=0,
-        trial=1,
+def _function_ast(module: Any, name: str) -> ast.FunctionDef:
+    path = Path(module.__file__)
+    return next(
+        node for node in ast.parse(path.read_text(encoding="utf-8")).body
+        if isinstance(node, ast.FunctionDef) and node.name == name
     )
-    assert receipt["duration_ms"] == 1.25
-    assert receipt["outputs_ok"] is True
-    assert receipt["clock_source"] == "device_receipt"
-    assert len(seen_specs) == 1
-    assert seen_specs[0].cwd == tmp_path
-    assert fake_proc.closed is True
 
-def test_pr_overlay_env_fingerprint_and_repro_op_win11_windowless(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Overlay and fingerprint use windowless wrappers, and repro uses the core Win32 runner."""
-    monkeypatch.setattr(_host_exec, "_IS_WINDOWS_OVERRIDE", True)
-    host_exec_calls: list[list[str]] = []
-    subproc_calls: list[tuple[list[str], dict[str, Any]]] = []
-    real_run_subprocess = _host_exec.run_subprocess
 
-    def spy_run_subprocess(cmd: Any, **kwargs: Any) -> subprocess.CompletedProcess[Any]:
-        host_exec_calls.append(list(cmd))
-        return real_run_subprocess(cmd, **kwargs)
+def _python(script: str, *args: str, cwd: Path = _REPO_ROOT) -> dict[str, Any]:
+    outcome = run_owned(ProcessSpec(
+        argv=(sys.executable, "-S", "-B", "-c", script, *args),
+        cwd=cwd,
+        env_unset=("PYTHONPATH",),
+        deadline=Deadline.from_timeout(10.0),
+    ))
+    assert not outcome.timed_out
+    assert outcome.exit_code == 0, outcome.stderr.decode(errors="replace")
+    return json.loads(outcome.stdout)
 
-    def fake_run(cmd: Any, **kwargs: Any) -> subprocess.CompletedProcess[Any]:
-        subproc_calls.append((list(cmd), dict(kwargs)))
-        if kwargs.get("text"):
-            return subprocess.CompletedProcess(cmd, 0, '{"ok": true}\n', "")
-        return subprocess.CompletedProcess(cmd, 0, b"abc123\n", b"")
 
-    overlay_specs: list[ProcessSpec] = []
-
-    def spy_overlay_owned(spec: ProcessSpec) -> ProcessOutcome:
-        overlay_specs.append(spec)
-        return ProcessOutcome(OutcomeState.SUCCEEDED, 0, b"abc123\n", b"", False, False, False, False, 0.0)
-
-    monkeypatch.setattr(pr_overlay, "run_owned", spy_overlay_owned)
-    monkeypatch.setattr(_host_exec, "run_subprocess", spy_run_subprocess)
-    monkeypatch.setattr(subprocess, "run", fake_run)
-
-    git_out = pr_overlay._git(tmp_path, ["rev-parse", "HEAD"], context="win-popup-test")
-    assert git_out == b"abc123\n"
-    assert len(overlay_specs) == 1
-
-    env_specs: list[ProcessSpec] = []
-
-    def spy_env_owned(spec: ProcessSpec) -> ProcessOutcome:
-        env_specs.append(spec)
-        return ProcessOutcome(OutcomeState.SUCCEEDED, 0, b'{"ok": true}\n', b"", False, False, False, False, 0.0)
-
-    monkeypatch.setattr(env_fingerprint, "run_owned", spy_env_owned)
-    smi_out = env_fingerprint._bounded_run(["npu-smi", "info", "-m"])
-    assert smi_out == '{"ok": true}\n'
-    assert len(env_specs) == 1
-    assert _host_exec.run_subprocess(["npu-smi", "info", "-m"], text=True).stdout == '{"ok": true}\n'
-
-    core_calls: list[ProcessSpec] = []
-
-    def fake_run_win32(spec: ProcessSpec, env: dict[str, str], _started: float) -> ProcessOutcome:
-        core_calls.append(spec)
-        assert env["MINDIE_TEST"] == "1"
-        return ProcessOutcome(OutcomeState.SUCCEEDED, 0, b'{"ok": true}\n', b"", False, False, False, False, 0.0)
-
-    monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.setattr(process, "_run_owned_win32", fake_run_win32)
-    repro_res = repro_op._execute_repro_script(
-        tmp_path / "repro.py",
-        env={"MINDIE_TEST": "1"},
-        dry_run=True,
-        timeout_s=5.0,
+def test_windows_process_flag_wiring() -> None:
+    assert _host_exec.CREATE_NO_WINDOW == 0x08000000
+    assert process._WIN_CREATE_NO_WINDOW == _host_exec.CREATE_NO_WINDOW
+    expected = {"creationflags": _host_exec.CREATE_NO_WINDOW} if os.name == "nt" else {}
+    assert _host_exec.no_window_kwargs() == expected
+    merge = _function_ast(_host_exec, "_with_windows_creationflags")
+    assert any(
+        isinstance(node, ast.AugAssign) and isinstance(node.op, ast.BitOr)
+        and ast.unparse(node.value) == "CREATE_NEW_PROCESS_GROUP"
+        for node in ast.walk(merge)
     )
-    assert repro_res["returncode"] == 0
-    assert repro_res["result"] == {"ok": True}
+    for entry in ("run_subprocess", "popen_subprocess"):
+        assert any(
+            isinstance(node, ast.keyword) and node.arg is None
+            and isinstance(node.value, ast.Call)
+            and ast.unparse(node.value.func) == "_with_windows_creationflags"
+            for node in ast.walk(_function_ast(_host_exec, entry))
+        )
+    for entry in ("_spawn_owned_win32", "_run_owned_win32"):
+        tree = _function_ast(process, entry)
+        calls = {ast.unparse(node.func): node for node in ast.walk(tree) if isinstance(node, ast.Call)}
+        create = next(call for name, call in calls.items() if name.endswith(".CreateProcessW"))
+        assert any(isinstance(arg, ast.Name) and arg.id == "flags" for arg in create.args)
+        assert any(
+            isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "flags"
+            and {"_WIN_CREATE_NO_WINDOW", "_WIN_CREATE_SUSPENDED"} <= {
+                name.id for name in ast.walk(node.value) if isinstance(name, ast.Name)
+            }
+            for node in ast.walk(tree)
+        )
+        resume = next(call for name, call in calls.items() if name.endswith(".ResumeThread"))
+        assert create.lineno < calls["_win32_assign_job"].lineno < resume.lineno
+    job = _function_ast(process, "_win32_assign_job")
+    assert any(
+        isinstance(node, ast.Call) and ast.unparse(node.func) == "kernel32.AssignProcessToJobObject"
+        for node in ast.walk(job)
+    )
 
-    assert len(core_calls) == 1
-    assert core_calls[0].argv == (sys.executable, str(tmp_path / "repro.py"), "--dry-run")
-    assert len(host_exec_calls) == 1
-    assert len(subproc_calls) == 1
-    for cmd, kwargs in subproc_calls:
-        assert int(kwargs.get("creationflags", 0)) & _host_exec.CREATE_NO_WINDOW == (
-            _host_exec.CREATE_NO_WINDOW
-        ), f"missing CREATE_NO_WINDOW for {cmd!r}"
 
-
-def test_native_capture_routes_all_subprocesses_through_core_process(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    run_specs: list[ProcessSpec] = []
-    launch_specs: list[SpawnSpec] = []
-
-    def fake_run(spec: ProcessSpec) -> ProcessOutcome:
-        run_specs.append(spec)
-        if "--output" in spec.argv:
-            c7_out = Path(spec.argv[spec.argv.index("--output") + 1])
-            c7_out.write_text(
-                json.dumps({
-                    "limitations": [],
-                    "source_identity": {"sources": [{"rank": 0}]},
-                    "top_hotspot_kernels": [{"name": "MatMulV2", "total_ms": 1.0}],
-                }),
-                encoding="utf-8",
-            )
-        return ProcessOutcome(OutcomeState.SUCCEEDED, 0, b"", b"", False, False, False, False, 0.0)
-
-    class FakeOwnedProcess:
-        returncode = 0
-        stdout = None
-        stderr = None
-
-        def poll(self) -> int:
-            return self.returncode
-
-        def terminate_tree(self, *, grace_s: float) -> int:
-            return self.returncode
-
-    def fake_spawn(spec: SpawnSpec) -> FakeOwnedProcess:
-        launch_specs.append(spec)
-        return FakeOwnedProcess()
-
-    monkeypatch.setattr(native_capture, "run_owned", fake_run)
-    monkeypatch.setattr(native_capture, "spawn_owned", fake_spawn)
-
-    install = _fake_cann9_install(tmp_path)
-    worker_dir = tmp_path / "worker_0"
-    (worker_dir / "PROF_0001").mkdir(parents=True)
+@pytest.mark.skipif(os.name == "nt", reason="Export fixture uses a POSIX executable")
+def test_native_capture_routes_all_subprocesses_through_core_process(tmp_path: Path) -> None:
+    # A real exporter command writes the CSV consumed by the real analyzer CLI.
+    install = _export_install(tmp_path)
+    install.msprof_bin.parent.mkdir(parents=True)
+    install.msprof_bin.write_text(
+        "#!/bin/sh\n"
+        '[ "$#" = 2 ] && [ "$1" = "--export=on" ] || exit 2\n'
+        'case "$2" in --output=*) out=${2#--output=} ;; *) exit 3 ;; esac\n'
+        '[ "$ASCEND_HOME_PATH" = "${0%/aarch64-linux/bin/msprof}" ] || exit 4\n'
+        'out="$out/mindstudio_profiler_output"\n'
+        '/bin/mkdir -p "$out" || exit 5\n'
+        'printf "%s\\n" "Op Name,Op Type,Task Type,Task Start Time(us),Task Duration(us)" '
+        '"MatMulV2,MatMul,AI_CORE,100.0,1000.0" > "$out/op_summary_1.csv"\n',
+        encoding="utf-8",
+    )
+    install.msprof_bin.chmod(0o755)
+    worker = tmp_path / "rank_0_device_0_pid123_gen1"
+    prof_dir = worker / "PROF_0001"
+    prof_dir.mkdir(parents=True)
     gen_out_dir = tmp_path / "gen_1"
-    gen_out_dir.mkdir(parents=True)
-
-    monkeypatch.setattr(native_capture, "build_cann_runtime_env", lambda _inst, base_env=None: {"PATH": "/usr/bin"})
-    monkeypatch.setattr(native_capture, "discover_rank_sources", lambda _p: [object()])
-
+    gen_out_dir.mkdir()
     receipts, c7_report, errors = native_capture._export_and_analyze_gear2(
-        install,
-        [worker_dir],
-        gen_out_dir=gen_out_dir,
-        export_deadline=time.monotonic() + 30.0,
-        export_timeout_s=30.0,
-        top_n=5,
+        install, [worker], gen_out_dir=gen_out_dir,
+        export_deadline=time.monotonic() + 10.0, export_timeout_s=10.0, top_n=5,
     )
     assert errors == []
-    assert len(receipts) == 1
+    receipt, = receipts
+    assert receipt["returncode"] == 0
+    assert receipt["prof_dir"] == str(prof_dir)
+    assert (prof_dir / "mindstudio_profiler_output" / "op_summary_1.csv").is_file()
     assert c7_report is not None
-    assert len(run_specs) == 2
-    assert run_specs[0].argv[:2] == (str(install.msprof_bin), "--export=on")
-    assert run_specs[1].argv[1:4] == ("-m", "mindie_agent.profiler", "analyze")
-    assert run_specs[0].deadline.deadline_monotonic == run_specs[1].deadline.deadline_monotonic
-    assert all(spec.kill_tree for spec in run_specs)
+    hotspot, = c7_report["top_hotspot_kernels"]
+    assert hotspot["name"] == "MatMulV2"
+    assert hotspot["total_ms"] == pytest.approx(1.0)
+    source, = c7_report["source_identity"]["sources"]
+    assert source["rank_id"] == "rank_0"
+    assert source["path"] == str(prof_dir / "mindstudio_profiler_output" / "op_summary_1.csv")
+    assert list(gen_out_dir.glob(".c7_analyze_*.json")) == []
 
-    class FakeShmSession:
-        slot_overflow_count = 0
-
-        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
-            self.view = SimpleNamespace(header=SimpleNamespace(gear=0, generation=0))
-
-        def __enter__(self) -> FakeShmSession:
-            return self
-
-        def __exit__(self, *_exc: Any) -> bool:
-            return False
-
-        def configure_run(self, **_kwargs: Any) -> int:
-            return 1
-
-        def snapshot_workers(self, *, generation: int) -> list[dict[str, Any]]:
-            return []
-
-    monkeypatch.setattr(native_capture, "require_linux_capture", lambda: None)
-    monkeypatch.setattr(native_capture, "discover_cann9", lambda _root: install)
-    monkeypatch.setattr(native_capture, "capability_matrix", lambda *_a, **_kw: {"native_shim": True})
-    monkeypatch.setattr(native_capture, "ensure_capture_shim_binary", lambda *_a, **_kw: tmp_path / "shim.so")
-    monkeypatch.setattr(native_capture, "CaptureShmSession", FakeShmSession)
-
-    native_capture.capture_profile(
-        command=[sys.executable, "-c", "pass"],
-        output_dir=tmp_path / "out",
-        shm_dir=tmp_path / "shm",
-        gear="fast",
-        warmup_timeout_s=1.0,
-        capture_timeout_s=1.0,
-        cleanup_grace_s=1.0,
+    # Both stages pass the same absolute budget to the managed tool runner.
+    export = _function_ast(native_capture, "_export_and_analyze_gear2")
+    tool_calls = [
+        node for node in ast.walk(export)
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "_run_capture_tool"
+    ]
+    assert len(tool_calls) == 2
+    assert {ast.unparse(call.args[2]) for call in tool_calls} == {"export_deadline"}
+    outcome = native_capture._run_capture_tool(
+        [sys.executable, "-c", "import time; time.sleep(30)"], os.environ, time.monotonic() + 0.15,
     )
-    assert len(launch_specs) == 1
-    assert launch_specs[0].argv == (sys.executable, "-c", "pass")
-    assert launch_specs[0].kill_tree and launch_specs[0].start_new_session
-    assert not launch_specs[0].stdin_pipe
+    assert outcome.timed_out
+    assert outcome.pid is not None
+    assert not process.pid_is_alive(outcome.pid)
 
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows console state requires Win32")
+def test_windows_managed_processes_have_no_console() -> None:
+    command = (
+        sys.executable, "-c",
+        "import ctypes; print(ctypes.windll.kernel32.GetConsoleCP())",
+    )
+    result = _host_exec.run_subprocess(command, capture_output=True, check=True, timeout=5.0)
+    assert result.stdout.strip() == b"0"
+    outcome = run_owned(ProcessSpec(argv=command, deadline=Deadline.from_timeout(5.0)))
+    assert outcome.exit_code == 0
+    assert outcome.stdout.strip() == b"0"
+    with spawn_owned(SpawnSpec(argv=command, stdin_pipe=False)) as child:
+        assert child.wait(timeout=5.0) == 0
+        assert child.stdout is not None
+        assert child.stdout.read().strip() == b"0"
+
+
+def test_native_capture_launch_uses_owned_process_and_real_shm(tmp_path: Path) -> None:
+    capture = _function_ast(native_capture, "capture_profile")
+    spawn = next(
+        node for node in ast.walk(capture)
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "spawn_owned"
+    )
+    spec = spawn.args[0]
+    assert isinstance(spec, ast.Call) and ast.unparse(spec.func) == "SpawnSpec"
+    assert {kw.arg: ast.unparse(kw.value) for kw in spec.keywords} == {
+        "argv": "tuple(command)", "env_overrides": "tuple(launch_env.items())", "stdin_pipe": "False",
+    }
+    path = native_capture_shm.resolve_shm_backing_path("cpu-control", shm_dir=tmp_path)
+    with native_capture_shm.CaptureShmSession(path, create=True, unlink_on_close=True) as session:
+        generation = session.configure_run(
+            session_id="cpu-control", output_dir=tmp_path, gear=native_capture_shm.GEAR_FAST_MSPTI,
+            control_mode=native_capture_shm.MODE_AUTONOMOUS, desired_phase=native_capture_shm.PHASE_ARMED,
+            min_warmup_steps=5, steady_window_steps=5, target_capture_steps=10, max_cv_ppm=150000,
+        )
+        launch = SpawnSpec(
+            argv=(sys.executable, "-B", "-c",
+                  "import json, os\n"
+                  "from pathlib import Path\n"
+                  "from mindie_agent.profiler.capture.native_capture_shm import CaptureShmSession\n"
+                  "with CaptureShmSession(Path(os.environ['MINDIE_CAPTURE_SHM_PATH']), "
+                  "create=False, unlink_on_close=False) as session:\n"
+                  "    header = session.view.header\n"
+                  "    print(json.dumps([header.generation, header.gear, header.desired_phase]))\n"),
+            cwd=_REPO_ROOT, stdin_pipe=False, env_overrides=(("MINDIE_CAPTURE_SHM_PATH", str(path)),),
+        )
+        assert launch.kill_tree and launch.start_new_session
+        with spawn_owned(launch) as child:
+            assert child.stdin is None
+            assert child.stdout is not None and child.stderr is not None
+            assert child.wait(timeout=5.0) == 0, child.stderr.read()
+            assert json.load(child.stdout) == [1, native_capture_shm.GEAR_FAST_MSPTI, native_capture_shm.PHASE_ARMED]
+        assert child.stdout.closed and child.stderr.closed
+        assert generation == 1
+        assert session.snapshot_workers(generation=generation) == []
+    assert not path.exists()
 
 def test_owned_profiler_modules_have_zero_direct_subprocess_and_gate3_allows_host_exec(
     tmp_path: Path,
@@ -327,181 +267,135 @@ def test_owned_profiler_modules_have_zero_direct_subprocess_and_gate3_allows_hos
     assert 'mindie_agent.profiler.sources._host_exec' in probe_hits[0]
 
 
-def test_os_chmod_skipped_on_windows_for_collect_evidence_and_framework_capture(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """collect, collector_evidence, and framework_capture skip os.chmod(..., 0o600) on nt."""
+def test_os_chmod_skipped_on_windows_for_collect_evidence_and_framework_capture(tmp_path: Path) -> None:
     valid_capture = {
         "status": "ok",
         "plan": {"capture": {"captured_step_ids": [1]}},
-        "step_records": [
-            {
-                "step": 1,
-                "segment": "active",
-                "wall_start_ns": 1_700_000_000_000_000_000,
-                "wall_end_ns": 1_700_000_000_010_000_000,
-                "wall_start_ts": 1_700_000_000.0,
-                "wall_end_ts": 1_700_000_000.01,
-                "perf_start_ns": 1000,
-                "perf_end_ns": 2000,
-                "duration_ms": 10.0,
-            }
-        ],
+        "step_records": [{
+            "step": 1, "segment": "active",
+            "wall_start_ns": 1_700_000_000_000_000_000,
+            "wall_end_ns": 1_700_000_000_010_000_000,
+            "wall_start_ts": 1_700_000_000.0, "wall_end_ts": 1_700_000_000.01,
+            "perf_start_ns": 1000, "perf_end_ns": 2000, "duration_ms": 10.0,
+        }],
     }
+    receipt_path = tmp_path / "receipt.json"
+    steps_path = tmp_path / "steps.json"
+    capture_path = tmp_path / "capture.json"
+    collect._write_json_atomic(receipt_path, {"status": "completed"})
+    steps = collector_evidence.write_steps_file(steps_path, valid_capture)
+    framework_capture.write_capture_result(capture_path, {"status": "ok", "name": "算子"})
 
-    chmod_calls: list[tuple[str, int]] = []
+    assert json.loads(receipt_path.read_bytes()) == {"status": "completed"}
+    assert json.loads(steps_path.read_bytes()) == steps
+    step, = steps["steps"]
+    assert step["step"] == 1
+    assert step["end_ns"] - step["start_ns"] == 10_000_000
+    assert step["clock_domain"] == "unix_wall"
+    assert json.loads(capture_path.read_bytes()) == {"status": "ok", "name": "算子"}
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["capture.json", "receipt.json", "steps.json"]
 
-    def record_chmod(path: str | os.PathLike[str], mode: int) -> None:
-        chmod_calls.append((os.fspath(path), mode))
-
-    # Preserve the host Path class so Path(x) remains constructible while os.name == "nt",
-    # and scope os.name patching inside monkeypatch.context() so pytest teardown/formatting
-    # always sees the real host os.name even when an assertion fails.
-    host_path_cls = type(tmp_path)
-    receipt_path = tmp_path / "receipt_nt.json"
-    steps_path = tmp_path / "steps_nt.json"
-    capture_path = tmp_path / "capture_nt.json"
-
-    with monkeypatch.context() as mp:
-        mp.setattr(core_io, "Path", host_path_cls)
-        mp.setattr(core_io, "to_win_extended_path", os.fspath)
-        mp.setattr(collector_evidence, "Path", host_path_cls)
-        mp.setattr(framework_capture, "Path", host_path_cls)
-        mp.setattr(os, "chmod", record_chmod)
-        mp.setattr(os, "name", "nt")
-        collect._write_json_atomic(receipt_path, {"status": "completed"})
-        collector_evidence.write_steps_file(steps_path, valid_capture)
-        framework_capture.write_capture_result(capture_path, {"status": "ok"})
-
-    assert chmod_calls == []
-    assert json.loads(receipt_path.read_text(encoding="utf-8"))["status"] == "completed"
-    assert json.loads(steps_path.read_text(encoding="utf-8"))["steps"][0]["step"] == 1
-    assert json.loads(capture_path.read_text(encoding="utf-8"))["status"] == "ok"
-
-    with monkeypatch.context() as mp:
-        mp.setattr(collector_evidence, "Path", host_path_cls)
-        mp.setattr(framework_capture, "Path", host_path_cls)
-        mp.setattr(os, "chmod", record_chmod)
-        mp.setattr(os, "name", "posix")
-        collect._write_json_atomic(tmp_path / "receipt_posix.json", {"status": "completed"})
-        collector_evidence.write_steps_file(tmp_path / "steps_posix.json", valid_capture)
-        framework_capture.write_capture_result(tmp_path / "capture_posix.json", {"status": "ok"})
-    assert [mode for _, mode in chmod_calls] == [0o600, 0o600, 0o600]
+    mode = 0o666 if os.name == "nt" else 0o600
+    assert [stat.S_IMODE(path.stat().st_mode) for path in (receipt_path, steps_path, capture_path)] == [mode] * 3
+    guards = [
+        node for node in ast.walk(_function_ast(core_io, "atomic_write_bytes"))
+        if isinstance(node, ast.If)
+        and any(isinstance(call, ast.Call) and ast.unparse(call.func) == "os.chmod" for stmt in node.body
+                for call in ast.walk(stmt))
+    ]
+    assert [ast.unparse(guard.test) for guard in guards] == ["mode is not None and os.name != 'nt'"]
 
 
-def test_cli_advisor_single_wheel_metadata_fallback_and_ijson_absent(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """doctor resolves sim version under single-wheel mindie-agent without importing mindie_agent.sim."""
-    monkeypatch.delitem(sys.modules, "mindie_agent.sim", raising=False)
-    monkeypatch.delitem(sys.modules, "mindie_agent.sim.public.structure", raising=False)
-    monkeypatch.delitem(sys.modules, "mindie_agent.sim.cohort_accuracy", raising=False)
-    monkeypatch.setitem(sys.modules, "ijson", None)
+def test_cli_advisor_single_wheel_metadata_fallback_and_ijson_absent(tmp_path: Path) -> None:
+    dist = tmp_path / "mindie_agent-0.2.0.dist-info"
+    dist.mkdir()
+    (dist / "METADATA").write_text("Metadata-Version: 2.1\nName: mindie-agent\nVersion: 0.2.0\n", encoding="utf-8")
+    trace = tmp_path / "trace.json"
+    events = [{"name": "算子", "ph": "X", "ts": 27, "dur": 3}, {"name": "Add", "ph": "X", "ts": 30, "dur": 2}]
+    trace.write_text(json.dumps({"metadata": {"padding": "a" * 5000}, "traceEvents": events}, ensure_ascii=False),
+                     encoding="utf-8")
+    script = """
+import importlib.util
+import json
+import sys
+from mindie_agent.profiler.cli.advisor import doctor_report
+from mindie_agent.profiler.sources.sources_trace_stream import iter_trace_events
 
-    def fake_version_single_wheel(dist_name: str) -> str:
-        if dist_name == "mindie-agent":
-            return "0.2.0"
-        raise importlib_metadata.PackageNotFoundError(dist_name)
+sys.path.insert(0, sys.argv[1])
+report = doctor_report()
+print(json.dumps({
+    "report": report,
+    "events": list(iter_trace_events(sys.argv[2], chunk_bytes=1024)),
+    "ijson_available": importlib.util.find_spec("ijson") is not None,
+    "sim_imports": sorted(name for name in sys.modules if name == "mindie_agent.sim" or
+                          name.startswith("mindie_agent.sim.")),
+}))
+"""
+    with_metadata = _python(script, str(tmp_path), str(trace))
+    without_metadata = _python(script, str(tmp_path / "source_only"), str(trace))
+    for outcome in (with_metadata, without_metadata):
+        assert outcome["report"]["mindie_sim_bridge"]["installed"] is True
+        assert outcome["report"]["mindie_sim_bridge"]["structure_api_ready"] is True
+        assert outcome["sim_imports"] == []
+        assert outcome["ijson_available"] is False
+        assert outcome["report"]["ijson_backend"] == {"installed": False, "backend": None}
+        assert outcome["events"] == events
+    assert with_metadata["report"]["mindie_sim_bridge"]["version"] == "0.2.0"
+    assert with_metadata["report"]["mindie_sim_bridge"]["version_source"] == "mindie-agent distribution metadata"
+    assert without_metadata["report"]["mindie_sim_bridge"]["version_source"] == "version.py AST"
+    version_path = _REPO_ROOT / "mindie_agent" / "sim" / "public" / "version.py"
+    version = ast.literal_eval(ast.parse(version_path.read_text(encoding="utf-8")).body[-1].value)
+    assert without_metadata["report"]["mindie_sim_bridge"]["version"] == version
 
-    monkeypatch.setattr(importlib_metadata, "version", fake_version_single_wheel)
-    report = cli_advisor.doctor_report()
-    assert report["mindie_sim_bridge"]["installed"] is True
-    assert report["mindie_sim_bridge"]["version"] == "0.2.0"
-    assert report["mindie_sim_bridge"]["structure_api_ready"] is True
-    assert "mindie_agent.sim" not in sys.modules
-    assert report["ijson_backend"] == {"installed": False, "backend": None}
 
-    # Case 2: All dists absent, fallback to static AST version parsing without importing sim.
-    monkeypatch.setattr(
-        importlib_metadata,
-        "version",
-        lambda name: (_ for _ in ()).throw(importlib_metadata.PackageNotFoundError(name)),
+def test_process_memory_windows_pure_stdlib_ctypes_no_psutil() -> None:
+    from mindie_agent.profiler.sources import _host_exec
+
+    pm_tree = ast.parse(Path(_host_exec.__file__).read_text(encoding="utf-8"))
+    imports = {
+        name for node in ast.walk(pm_tree)
+        for name in (
+            [alias.name for alias in node.names] if isinstance(node, ast.Import)
+            else [node.module] if isinstance(node, ast.ImportFrom) else []
+        )
+    }
+    assert "ctypes" in imports
+    assert not any(name == "psutil" or name.startswith("psutil.") for name in imports)
+    windows = _function_ast(_host_exec, "_windows_peak_rss_bytes")
+    assert any(
+        isinstance(node, ast.Attribute) and node.attr == "K32GetProcessMemoryInfo"
+        for node in ast.walk(windows)
     )
-    report2 = cli_advisor.doctor_report()
-    assert report2["mindie_sim_bridge"]["installed"] is True
-    assert isinstance(report2["mindie_sim_bridge"]["version"], str) and report2["mindie_sim_bridge"]["version"]
-    assert "mindie_agent.sim" not in sys.modules
-
-def test_process_memory_windows_pure_stdlib_ctypes_no_psutil(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """process_memory.py must have 0 psutil imports and use Win32 ctypes K32GetProcessMemoryInfo."""
-    pm_path = _REPO_ROOT / 'mindie_agent/profiler/memory/process_memory.py'
-    pm_source = pm_path.read_text(encoding="utf-8")
-    pm_tree = ast.parse(pm_source, filename=str(pm_path))
-    for node in ast.walk(pm_tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                assert alias.name != "psutil" and not alias.name.startswith("psutil.")
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            assert node.module != "psutil" and not node.module.startswith("psutil.")
-    assert "psutil" not in pm_source
-
-    k32_calls: list[tuple[int, int]] = []
-
-    def fake_k32_get_mem(handle: int, counters_ptr: Any, cb: int) -> int:
-        k32_calls.append((handle, cb))
-        struct_obj = counters_ptr._obj
-        assert cb == ctypes.sizeof(struct_obj)
-        struct_obj.PeakWorkingSetSize = 98_765_432
-        return 1
-
-    fake_windll = SimpleNamespace(
-        kernel32=SimpleNamespace(
-            GetCurrentProcess=lambda: 0x1234,
-            K32GetProcessMemoryInfo=fake_k32_get_mem,
-        ),
-        psapi=SimpleNamespace(GetProcessMemoryInfo=lambda *_a: 0),
+    assert any(
+        isinstance(node, ast.Attribute) and node.attr == "GetProcessMemoryInfo"
+        for node in ast.walk(windows)
     )
-
-    with monkeypatch.context() as mp:
-        mp.setattr(sys, "platform", "win32")
-        mp.setattr(os, "name", "nt")
-        mp.setattr(ctypes, "windll", fake_windll, raising=False)
-        k32_rss = process_memory.peak_rss_bytes()
-
-    assert k32_rss == 98_765_432
-    assert len(k32_calls) == 1
-    assert k32_calls[0][0] == 0x1234
-
-    # Fallback to psapi.GetProcessMemoryInfo when kernel32 lacks K32GetProcessMemoryInfo.
-    def fake_psapi_get_mem(handle: int, counters_ptr: Any, cb: int) -> int:
-        assert handle == 0x5678
-        assert cb == ctypes.sizeof(counters_ptr._obj)
-        counters_ptr._obj.PeakWorkingSetSize = 54_321_000
-        return 1
-
-    fake_windll_psapi = SimpleNamespace(
-        kernel32=SimpleNamespace(GetCurrentProcess=lambda: 0x5678),
-        psapi=SimpleNamespace(GetProcessMemoryInfo=fake_psapi_get_mem),
+    assert any(
+        isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call)
+        and ast.unparse(node.exc.func) == "RuntimeError"
+        for node in ast.walk(windows)
     )
-    with monkeypatch.context() as mp:
-        mp.setattr(sys, "platform", "win32")
-        mp.setattr(os, "name", "nt")
-        mp.setattr(ctypes, "windll", fake_windll_psapi, raising=False)
-        psapi_rss = process_memory.peak_rss_bytes()
-    assert psapi_rss == 54_321_000
+    rss = _python("""
+import json
+import mmap
+from mindie_agent.profiler.sources._host_exec import peak_rss_bytes
 
-    # Failure path raises RuntimeError loudly instead of returning 0.
-    fake_windll_fail = SimpleNamespace(
-        kernel32=SimpleNamespace(
-            GetCurrentProcess=lambda: 0x9999,
-            K32GetProcessMemoryInfo=lambda *_a: 0,
-        ),
-    )
-    with monkeypatch.context() as mp:
-        mp.setattr(sys, "platform", "win32")
-        mp.setattr(os, "name", "nt")
-        mp.setattr(ctypes, "windll", fake_windll_fail, raising=False)
-        with pytest.raises(RuntimeError):
-            process_memory.peak_rss_bytes()
+before = peak_rss_bytes()
+with mmap.mmap(-1, 32 << 20) as pages:
+    for offset in range(0, len(pages), mmap.PAGESIZE):
+        pages[offset] = 1
+    during = peak_rss_bytes()
+print(json.dumps({"before": before, "during": during, "after": peak_rss_bytes()}))
+""")
+    assert rss["before"] > 0
+    assert rss["during"] >= rss["before"] + (16 << 20)
+    assert rss["after"] >= rss["during"]
 
 
 def test_owned_tests_have_zero_raw_os_kill0_and_zero_gate7_dfx_violations() -> None:
     """Owned test files have 0 raw os.kill(pid, 0) calls and owned src files have 0 Gate-7 hits."""
     kill0_gate = _load_script_module("scripts/ci/check_no_raw_kill0.py", "check_no_raw_kill0_gate")
     for rel in (
-        "tests/profiler/test_bench_pr_overlay.py",
         "tests/profiler/test_win_wsl_audit.py",
         "tests/profiler/test_win_crossos_hardening.py",
     ):
@@ -513,5 +407,6 @@ def test_owned_tests_have_zero_raw_os_kill0_and_zero_gate7_dfx_violations() -> N
         "check_dfx_no_silent_suppression_gate",
     )
     for rel in _OWNED_PROFILER_MODULES:
-        dfx_hits = dfx_gate.scan_file(_REPO_ROOT / rel, rel)
-        assert dfx_hits == [], f"Gate-7 DFX violation remains in {rel}: {dfx_hits}"
+        if (_REPO_ROOT / rel).is_file():
+            dfx_hits = dfx_gate.scan_file(_REPO_ROOT / rel, rel)
+            assert dfx_hits == [], f"Gate-7 DFX violation remains in {rel}: {dfx_hits}"

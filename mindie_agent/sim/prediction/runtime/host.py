@@ -21,26 +21,30 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+
+from .contracts import HostProgramSpec
+from .engine_types import Event
 
 
 @dataclass(slots=True)
 class HostCursor:
     fifo_role: str
     occurrence_uid: str
-    queue_capacity: int | None = None
+    queue_capacity: Slot[int] = EMPTY_SLOT
     captured: bool = False
     submitted: int = 0
     host_completed: int = 0
     active_launches: int = 0
     host_dependency_ports: tuple[str, ...] = ()
     retired: bool = False
-    tail_event: Any = None
+    tail_event: Slot[Event] = EMPTY_SLOT
 
     def can_submit(self) -> bool:
         if self.retired:
             return False
-        return self.queue_capacity is None or self.active_launches < self.queue_capacity
+        return not self.queue_capacity.present or self.active_launches < self.queue_capacity.value
 
     def note_submit(self) -> int:
         if not self.can_submit():
@@ -49,29 +53,29 @@ class HostCursor:
         self.active_launches += 1
         return self.submitted - 1
 
-    def note_host_done(self, sequence: int, event: Any = None) -> int:
+    def note_host_done(self, sequence: int, event: Event) -> int:
         """Advance the host cursor at host completion, not device completion."""
         self.host_completed = max(self.host_completed, int(sequence) + 1)
         self.active_launches = max(0, self.active_launches - 1)
-        if self.active_launches == 0 and (event is None or self.tail_event is event):
-            self.tail_event = None
+        if self.active_launches == 0 and self.tail_event.present and self.tail_event.value is event:
+            self.tail_event = EMPTY_SLOT
         return self.host_completed
 
     def retire(self) -> None:
         self.retired = True
 
 
-def cursor_for(state, fifo_role: str, occurrence_uid: str, spec) -> HostCursor:
+def cursor_for(
+    fifos: dict[str, HostCursor], fifo_role: str, occurrence_uid: str, spec: HostProgramSpec,
+) -> HostCursor:
     key = str(fifo_role)
-    cursor = state.host_fifos.get(key)
+    cursor = fifos.get(key)
     if cursor is None:
         cursor = HostCursor(
             fifo_role=key, occurrence_uid=occurrence_uid,
-            queue_capacity=(None if spec is None
-                            else getattr(spec, "queue_capacity", None)),
-            captured=bool(getattr(spec, "captured", False)),
-            host_dependency_ports=tuple(
-                getattr(spec, "host_dependency_ports", ()) or ()),
+            queue_capacity=spec.queue_capacity,
+            captured=spec.captured,
+            host_dependency_ports=spec.host_dependency_ports,
         )
-        state.host_fifos[key] = cursor
+        fifos[key] = cursor
     return cursor

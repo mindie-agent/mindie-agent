@@ -30,8 +30,8 @@ from __future__ import annotations
 import ast
 import subprocess
 import sys
+import types
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from mindie_agent.profiler.bench import abi, env_fingerprint, profile_plans
@@ -242,10 +242,20 @@ def test_collect_stack_fingerprint_and_collect_abi_summary(tmp_path: Path) -> No
     assert static_summary["supported_builders"] > 0
     assert static_summary["failed_canaries"] == 0
 
-    # Live-namespace ABI summary (using pure Python mock namespace, zero torch_npu)
-    fake_op = SimpleNamespace(overloads=lambda: ["default"], _schema="npu_quant_matmul(Tensor x, Tensor per_token_scale) -> Tensor")
-    fake_ns = {"npu": SimpleNamespace(npu_quant_matmul=fake_op), "torch_npu": SimpleNamespace()}
-    ns_summary = abi.collect_abi_summary(namespaces=fake_ns, sku="Ascend910_9392")
+    # Pure-CPU namespace_probe contract with real Python module objects (zero torch_npu)
+    def _quant_matmul_probe() -> list[str]:
+        return ["default"]
+
+    op_mod = types.ModuleType("probe_npu_quant_matmul")
+    op_mod.__dict__["overloads"] = _quant_matmul_probe
+    op_mod.__dict__["_schema"] = "npu_quant_matmul(Tensor x, Tensor per_token_scale) -> Tensor"
+    npu_ns = types.ModuleType("probe_npu_ns")
+    npu_ns.__dict__["npu_quant_matmul"] = op_mod
+    empty_ns = types.ModuleType("probe_torch_npu_ns")
+    ns_summary = abi.collect_abi_summary(
+        namespaces={"npu": npu_ns, "torch_npu": empty_ns},
+        sku="Ascend910_9392",
+    )
     assert ns_summary["probe_mode"] == "namespace_probe"
     assert ns_summary["degraded"] is True
     assert "npu_quant_matmul" in ns_summary["available_targets"]

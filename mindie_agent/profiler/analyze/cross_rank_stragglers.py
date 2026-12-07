@@ -21,14 +21,32 @@
 """
 from __future__ import annotations
 
+import math
 import statistics
-from typing import Any, Iterable, Mapping, Sequence
-from mindie_agent.profiler.sources.events import ClockDomain, Event, Observation, Window
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+from mindie_agent.profiler.sources.events import ClockDomain, Observation
 
 from .cross_rank_clock import TRANSPORT_BANDWIDTH_FLOOR_GBPS, _ms
 from .cross_rank_span import (
-    _empty_straggler_result, _extract_collective_groups_from_observations, _to_ns,
+    _empty_straggler_result,
+    _extract_collective_groups_from_observations,
+    _to_ns,
 )
+
+
+def _qualified_rate(rank: Mapping[str, Any], transport: object) -> float | None:
+    threshold = rank.get("link_threshold")
+    if not isinstance(threshold, Mapping):
+        return None
+    required = ("sku", "transport", "direction", "measurement_basis")
+    facts = {**rank, "transport": transport}
+    if any(not facts.get(name) or facts[name] != threshold.get(name) for name in required):
+        return None
+    value = threshold.get("min_gb_s")
+    return float(value) if type(value) in (float, int) and math.isfinite(value) and value > 0 else None
+
 
 def attribute_cluster_stragglers_and_links(
     observations: Sequence[Observation] | None = None,
@@ -111,6 +129,7 @@ def attribute_cluster_stragglers_and_links(
                     "relay": int(r.get("relay") or 0),
                     "transport": str(transport_value or "").upper() or None,
                     "transport_source": transport_source,
+                    "qualified_min_gb_s": _qualified_rate(r, transport_value),
                     "size_bytes": int(size_value) if size_value not in (None, 0) else None,
                     "size_source": size_source,
                 }
@@ -145,7 +164,7 @@ def attribute_cluster_stragglers_and_links(
                 reference = next(iter(references))
                 mapped = [
                     (clock.to_reference_ns(r["start_ns"]), clock.to_reference_ns(r["end_ns"]))
-                    for clock, r in zip(clocks, rows)
+                    for clock, r in zip(clocks, rows, strict=True)
                 ]
                 if all(start is not None and end is not None for start, end in mapped):
                     aligned_starts = [int(start) for start, _end in mapped]
@@ -180,14 +199,14 @@ def attribute_cluster_stragglers_and_links(
             )
             comparison_durations = [
                 end_ns - start_ns
-                for start_ns, end_ns in zip(aligned_starts, aligned_ends)
+                for start_ns, end_ns in zip(aligned_starts, aligned_ends, strict=True)
             ]
         min_dur = min(comparison_durations)
         max_dur = max(comparison_durations)
         dur_skew_ns = max_dur - min_dur
         comparison_duration_by_rank = {
             r["rank_id"]: int(duration)
-            for r, duration in zip(rows, comparison_durations)
+            for r, duration in zip(rows, comparison_durations, strict=True)
         }
 
         explicit_transits = [r["explicit_transit_ns"] for r in rows if r["explicit_transit_ns"] is not None]
@@ -213,11 +232,7 @@ def attribute_cluster_stragglers_and_links(
             size_bytes = r["size_bytes"]
             rank_transit_ns = r["explicit_transit_ns"]
             transport_value = r["transport"]
-            floor = (
-                TRANSPORT_BANDWIDTH_FLOOR_GBPS.get(transport_value)
-                if transport_value is not None
-                else None
-            )
+            floor = r["qualified_min_gb_s"] or TRANSPORT_BANDWIDTH_FLOOR_GBPS.get(transport_value)
             missing_reasons: list[str] = []
             if size_bytes is None:
                 missing_reasons.append("size_missing")
@@ -336,7 +351,7 @@ def attribute_cluster_stragglers_and_links(
         latest_rank = None
         if clock_relation != "unavailable_clock_relation":
             earliest_rank = min(
-                zip(aligned_starts, rows),
+                zip(aligned_starts, rows, strict=True),
                 key=lambda item: (
                     item[0],
                     -comparison_duration_by_rank[item[1]["rank_id"]],
@@ -344,7 +359,7 @@ def attribute_cluster_stragglers_and_links(
                 ),
             )[1]
             latest_rank = max(
-                zip(aligned_starts, rows),
+                zip(aligned_starts, rows, strict=True),
                 key=lambda item: (
                     item[0],
                     -comparison_duration_by_rank[item[1]["rank_id"]],
@@ -387,7 +402,7 @@ def attribute_cluster_stragglers_and_links(
             lead_ns = int(launch_skew_ns or 0)
             victims = [
                 r["rank_id"]
-                for r, aligned_start in zip(rows, aligned_starts)
+                for r, aligned_start in zip(rows, aligned_starts, strict=True)
                 if r["rank_id"] != perpetrator_id
                 and (max_aligned_start - aligned_start) >= int(0.25 * lead_ns)
             ]
@@ -414,10 +429,7 @@ def attribute_cluster_stragglers_and_links(
         elif not entry_skew_dominant and exit_or_link_skew:
             if has_retry or bw_degraded:
                 classification = "slow_link"
-                if has_retry:
-                    transport_anomaly = "rdma_retransmission"
-                elif bw_degraded:
-                    transport_anomaly = "low_link_bandwidth"
+                transport_anomaly = "rdma_retransmission" if has_retry else "low_link_bandwidth"
                 # Rank attribution is exactly the per-rank evidenced set; it
                 # never falls back to the longest local duration.
                 slow_link_ranks.update(link_bottleneck_ranks)
@@ -431,10 +443,7 @@ def attribute_cluster_stragglers_and_links(
                 perpetrator_id = latest_rank["rank_id"]
                 straggler_cause = "compute_straggler"
                 victims = [r["rank_id"] for r in rows if r["rank_id"] != perpetrator_id]
-                if has_retry:
-                    transport_anomaly = "rdma_retransmission"
-                elif bw_degraded:
-                    transport_anomaly = "low_link_bandwidth"
+                transport_anomaly = "rdma_retransmission" if has_retry else "low_link_bandwidth"
                 vote_counts[perpetrator_id] = vote_counts.get(perpetrator_id, 0) + 1
                 victim_set.update(victims)
                 slow_link_ranks.update(link_bottleneck_ranks)

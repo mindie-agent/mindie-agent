@@ -22,16 +22,54 @@
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field, replace
-from typing import Literal
+from collections.abc import Callable, Collection, Hashable, Iterable, Iterator, Mapping, Sequence
+from dataclasses import InitVar, dataclass, field, replace
+from enum import Enum
+from functools import partial
+from typing import TYPE_CHECKING, Generic, Literal, Protocol, Self, TypeVar, runtime_checkable
 
+from mindie_agent.sim.ir.total_values import JsonValue
+from mindie_agent.sim.prediction.runtime.contracts import (
+    JsonField,
+    project_json_fields,
+    snapshot_json_fields,
+)
+from mindie_agent.sim.prediction.runtime.stage import ProgramRuntime
 from mindie_agent.sim.schema.common import ModelingError
 
-from ..engine import Allocation, Engine, Event
+from ..engine import Allocation, Engine, Event, Resource
 from ..scheduling.templates import start_pipeline_template
-from .catalog import _PipelineCatalogSource, _PipelineCatalogTemplate, submit_template
 from .stages import Stage, _declares_no_work, scope_allocations
+
+_Binding = TypeVar("_Binding", contravariant=True)
+
+
+class _SerialPhase(Protocol[_Binding]):
+    def bind_rank(self, binding: _Binding, /) -> Self: ...
+    def bind_resources(self, resources: Mapping[str, Resource], /) -> Self: ...
+    def start(self, engine: ProgramRuntime, name: str, ready: Event, *, owner: str) -> Event: ...
+
+
+@dataclass(frozen=True, slots=True)
+class SerialRegionProgram(Generic[_Binding]):
+    """Schedule inner programs without issuing a new host or STARS descriptor."""
+
+    phases: tuple[_SerialPhase[_Binding], ...]
+    handoff_ms: tuple[float, ...]
+
+    def bind_rank(self, binding: _Binding) -> SerialRegionProgram[_Binding]:
+        return replace(self, phases=tuple(phase.bind_rank(binding) for phase in self.phases))
+
+    def start(self, engine: ProgramRuntime, name: str, ready: Event, *, owner: str = "") -> Event:
+        if TYPE_CHECKING:
+            assert isinstance(engine, Engine)
+        for index, (phase, handoff) in enumerate(zip(self.phases, self.handoff_ms, strict=True)):
+            label = f"{name}:phase:{index}"
+            if handoff:
+                ready = engine.submit(f"{label}:publish", after=(ready,), latency=handoff, owner=owner)
+            ready = phase.bind_resources(engine.resources).start(engine, label, ready, owner=owner)
+        return ready
+
 
 #: Bounded tile window a symmetric cohort may materialize to prove identity.
 PIPELINE_COHORT_WINDOW = 512
@@ -45,13 +83,75 @@ _MIN_FOLD_TILES = 4
 _MIN_FOLD_ENTRIES = 3
 
 
-def _allocation_sig(items):
+_StageGroup = tuple[Stage, ...]
+_AllocationScope = Callable[[tuple[Allocation, ...]], tuple[Allocation, ...]]
+_FoldPlan = list[tuple[int, int, _StageGroup]]
+_PhaseKey = tuple[Hashable, ...]
+_KeyFactory = Callable[[int], Iterable[Hashable]]
+_BindingRows = tuple[Mapping[str, JsonValue], ...]
+_IndexLookup = Callable[[int], tuple[int, int, int, int, int]]
+_TileCoords = tuple[int, int, int]
+_TemplateScoper = Callable[[str, int, _TileCoords | None], _AllocationScope]
+_StaticPrefix = tuple[int, _StageGroup, dict[str, Event], dict[int, dict[str, Event]], list[Event]]
+
+
+class _BindingRecorder(Protocol):
+    def rows(self, owner: int, /) -> Iterable[Mapping[str, JsonValue]]: ...
+
+
+@runtime_checkable
+class _FifoResources(Protocol):
+    def fifo_resource_names(self) -> frozenset[str]: ...
+
+
+@runtime_checkable
+class _RankEngineView(Protocol):
+    @property
+    def base(self) -> Engine: ...
+
+
+def _fifo_resources(engine: ProgramRuntime) -> frozenset[str]:
+    if isinstance(engine, (Engine, _FifoResources)):
+        return engine.fifo_resource_names()
+    if isinstance(engine, _RankEngineView):
+        return engine.base.fifo_resource_names()
+    return frozenset()
+
+
+class _TemplateStarter(Protocol):
+    def __call__(
+        self, engine: Engine, template: PipelineTemplate, name: str,
+        ready: Event, *, owner: str = "",
+    ) -> Event: ...
+
+
+@runtime_checkable
+class _IndexedConsumer(Protocol):
+    @property
+    def indexed_panels_abi(self) -> int: ...
+
+
+def _unique_events(events: Iterable[Event]) -> dict[Event, None]:
+    return {event: None for event in events}
+
+
+def _completed_time(event: Event) -> float:
+    time = event.time
+    if TYPE_CHECKING:
+        # All callers have already checked Event.done.
+        assert time is not None
+    return time
+
+
+def _allocation_sig(items: Sequence[Allocation]) -> tuple[tuple[str, str, float, tuple[int, ...]], ...]:
     return tuple(sorted((item.name, item.pool, item.size, tuple(item.units)) for item in items))
 
 
-def _fold_stage_key(stage, *, fair_resources=None):
+def _fold_stage_key(
+    stage: Stage, *, fair_resources: Collection[str] | None = None,
+) -> tuple[Hashable, ...] | None:
     """Exact physical identity of one single-resource allocation-free repeated stage."""
-    if stage.program is not None or stage.fragment is not None:
+    if stage.program.present or stage.fragment.present:
         return None
     if (
         stage.latency > 0.0 or stage.coupled
@@ -76,13 +176,15 @@ def _fold_stage_key(stage, *, fair_resources=None):
         tuple(sorted(stage.caps.items())),
         tuple((key, tuple(units)) for key, units in stage.placement.items()),
         tuple(sorted(stage.work_units.items())),
-        tuple(sorted(stage.metadata.items())),
+        tuple(sorted(stage.metadata.values_by_key.items())),
         _allocation_sig(stage.acquire),
         _allocation_sig(stage.free),
     )
 
 
-def _fold_tile_key(stages, *, fair_resources=None):
+def _fold_tile_key(
+    stages: _StageGroup, *, fair_resources: Collection[str] | None = None,
+) -> tuple[tuple[Hashable, ...]] | None:
     # Multi-stage tiles (e.g. load -> compute) cannot batch across tile
     # boundaries without shifting inter-stage overlap against concurrent peers.
     if len(stages) != 1:
@@ -91,7 +193,7 @@ def _fold_tile_key(stages, *, fair_resources=None):
     return None if key is None else (key,)
 
 
-def _fold_scaled(stages, repeat: int):
+def _fold_scaled(stages: _StageGroup, repeat: int) -> _StageGroup:
     """One interior super-tile: identical stages whose work is the run's sum."""
     return tuple(
         replace(stage, work={key: value * repeat for key, value in stage.work.items()})
@@ -99,7 +201,9 @@ def _fold_scaled(stages, repeat: int):
     )
 
 
-def interior_fold_plan(program: PipelineProgram, *, fair_resources=None):
+def interior_fold_plan(
+    program: PipelineProgram, *, fair_resources: Collection[str] | None = None,
+) -> _FoldPlan | None:
     """Return ``[(representative index, repeat, stages)]`` or ``None``."""
     count, slots = program.count, program.slots
     if program.homogeneous or count < _MIN_FOLD_TILES or slots != 1:
@@ -136,33 +240,93 @@ def interior_fold_plan(program: PipelineProgram, *, fair_resources=None):
     return folded
 
 
-def fold_interior_pipeline(program: PipelineProgram, *, fair_resources=None):
+def fold_interior_pipeline(
+    program: PipelineProgram, *, fair_resources: Collection[str] | None = None,
+) -> PipelineProgram | None:
     """Return an exactly-folded equivalent program, or ``None``."""
     plan = interior_fold_plan(program, fair_resources=fair_resources)
     if plan is None:
         return None
     stages = tuple(entry[2] for entry in plan)
 
-    def tile(index: int, stages=stages):
+    def tile(index: int, stages: tuple[_StageGroup, ...] = stages) -> _StageGroup:
         return stages[index]
 
     return replace(program, count=len(stages), tile=tile)
 
 
-@dataclass(frozen=True)
-class PipelineProgram(_PipelineCatalogSource):
-    """A repeated stage DAG with explicit stream ordering and buffer lifetime."""
+@runtime_checkable
+class PipelineCatalogSource(Protocol):
+    @property
+    def _catalog_template_kind(self) -> Literal["declared", "homogeneous", "opaque"]: ...
 
+    def _catalog_template(self) -> PipelineTemplate: ...
+
+
+class _ProducerBindingInput(Enum):
+    OMITTED = 0
+
+
+@dataclass(frozen=True, slots=True)
+class _PipelineProgramFields:
     count: int
     slots: int
     tile: Callable[[int], Sequence[Stage]]
-    minimum_ms: float = 0.0
-    minimum_provenance: Mapping = field(default_factory=dict)
-    setup_ms: float = 0.0
-    homogeneous: bool = False
-    producer_bindings: object = None
-    interior_fold: bool = False
-    template_start: bool = True
+    minimum_ms: float
+    minimum_fields: tuple[JsonField, ...] | float
+    setup_ms: float
+    homogeneous: bool
+    producer: tuple[JsonField, ...] | _BindingRecorder | None
+    interior_fold: bool
+    template_start: bool
+    minimum_provenance: InitVar[Mapping[str, JsonValue] | float | None] = field(default=None, kw_only=True)
+    producer_bindings: InitVar[Mapping[str, JsonValue] | _BindingRecorder | None | _ProducerBindingInput] = field(
+        default=_ProducerBindingInput.OMITTED, kw_only=True,
+    )
+
+
+class PipelineProgram(_PipelineProgramFields):
+    """A repeated stage DAG with explicit stream ordering and buffer lifetime."""
+
+    __slots__ = ()
+
+    def __init__(
+        self, count: int, slots: int, tile: Callable[[int], Sequence[Stage]], minimum_ms: float = 0.0,
+        minimum_provenance: Mapping[str, JsonValue] | float | None = None, setup_ms: float = 0.0,
+        homogeneous: bool = False,
+        producer_bindings: Mapping[str, JsonValue] | _BindingRecorder | None | _ProducerBindingInput = (
+            _ProducerBindingInput.OMITTED
+        ),
+        interior_fold: bool = False, template_start: bool = True, *,
+        minimum_fields: tuple[JsonField, ...] | float = (),
+        producer: tuple[JsonField, ...] | _BindingRecorder | None = None,
+    ) -> None:
+        if minimum_provenance is not None:
+            minimum_fields = (
+                snapshot_json_fields(minimum_provenance) if isinstance(minimum_provenance, Mapping)
+                else minimum_provenance
+            )
+        if producer_bindings is not _ProducerBindingInput.OMITTED:
+            producer = (
+                snapshot_json_fields(producer_bindings) if isinstance(producer_bindings, Mapping)
+                else producer_bindings
+            )
+        _PipelineProgramFields.__init__(
+            self, count, slots, tile, minimum_ms, minimum_fields, setup_ms, homogeneous,
+            producer, interior_fold, template_start,
+        )
+
+    @property
+    def minimum_provenance(self) -> Mapping[str, JsonValue] | float:
+        if isinstance(self.minimum_fields, tuple):
+            return project_json_fields(self.minimum_fields)
+        return self.minimum_fields
+
+    @property
+    def producer_bindings(self) -> Mapping[str, JsonValue] | _BindingRecorder | None:
+        if isinstance(self.producer, tuple):
+            return project_json_fields(self.producer)
+        return self.producer
 
     @property
     def _catalog_template_kind(self) -> Literal["homogeneous", "opaque"]:
@@ -177,8 +341,8 @@ class PipelineProgram(_PipelineCatalogSource):
         owner: int = 0,
         panels_per_output: int = 1,
         k_tail: bool = False,
-        key_of=None,
-        bindings=(),
+        key_of: _KeyFactory | None = None,
+        bindings: Iterable[Mapping[str, JsonValue]] = (),
     ) -> PipelineTemplate:
         """Build the exact finite phase sequence for this callback."""
         if not self.homogeneous:
@@ -239,8 +403,8 @@ class PipelineProgram(_PipelineCatalogSource):
         owner: str = "",
         panels_per_output: int = 1,
         k_tail: bool = False,
-        key_of=None,
-        bindings=(),
+        key_of: _KeyFactory | None = None,
+        bindings: Iterable[Mapping[str, JsonValue]] = (),
     ) -> Event:
         """Submit a declared template, or the correct detailed finite window."""
         if not self.homogeneous:
@@ -253,8 +417,10 @@ class PipelineProgram(_PipelineCatalogSource):
         )
         return PipelineTemplateProgram(template).start(engine, name, ready, owner=owner)
 
-    def start(self, engine: Engine, name: str, ready: Event, *, owner: str = "") -> Event:
+    def start(self, engine: ProgramRuntime, name: str, ready: Event, *, owner: str = "") -> Event:
         """[Cohesive-Pipeline] Launch finite-slot pipeline execution (template, static DAG, or callback window)."""
+        if TYPE_CHECKING:
+            assert isinstance(engine, Engine)
         if self.count < 0 or self.slots < 1:
             raise ValueError("pipeline_requires_nonnegative_tiles_and_positive_slots")
         if self.homogeneous and self.template_start:
@@ -271,7 +437,7 @@ class PipelineProgram(_PipelineCatalogSource):
         if self.count == 0 and not self.setup_ms and not self.minimum_ms:
             return ready
 
-        def scoped(items):
+        def scoped(items: tuple[Allocation, ...]) -> tuple[Allocation, ...]:
             return scope_allocations(name, items)
 
         if self.count == 1 and not self.setup_ms and not self.minimum_ms:
@@ -308,7 +474,7 @@ class PipelineProgram(_PipelineCatalogSource):
         max_lag = 1
         serial_single_slot = self.slots == 1
 
-        def retire(_event=None, tile_idx: int | None = None) -> None:
+        def retire(_event: Event | None = None, tile_idx: int | None = None) -> None:
             nonlocal finished
             finished += 1
             if tile_idx is not None:
@@ -352,7 +518,7 @@ class PipelineProgram(_PipelineCatalogSource):
                         deps.append(stage_tail[stage.name])
                     task_name = f"{name}:tile{index}:{stage.name}"
                     if (
-                        stage.program is None and not stage.acquire
+                        not stage.program.present and not stage.acquire
                         and not stage.free and _declares_no_work(stage)
                     ):
                         ev = _zero_work_alias(engine, deps, setup)
@@ -370,7 +536,7 @@ class PipelineProgram(_PipelineCatalogSource):
                 for old_idx in tuple(tile_events):
                     if old_idx < cutoff and old_idx not in live_tiles:
                         del tile_events[old_idx]
-                sinks = tuple(dict.fromkeys(
+                sinks = tuple(_unique_events(
                     local[stage.name] for stage in stages if stage.name not in consumed
                 )) or (setup,)
                 if serial_single_slot and len(sinks) == 1:
@@ -388,7 +554,7 @@ class PipelineProgram(_PipelineCatalogSource):
                     return
                 engine.submit(
                     f"{name}:tile{index}:retire", after=sinks,
-                    on_complete=lambda ev, _idx=index: retire(ev, _idx),
+                    on_complete=partial(retire, tile_idx=index),
                     owner=owner, native_hook=True,
                 )
                 return
@@ -399,20 +565,20 @@ class PipelineProgram(_PipelineCatalogSource):
             if not self.count:
                 engine.resolve(complete)
                 return
-            for _ in range(initial_slots):
+            for _slot in range(initial_slots):
                 issue()
 
         for prev_idx, prev_ev in static_tail:
             engine.on_complete(
                 prev_ev,
-                lambda ev, _idx=prev_idx: retire(ev, _idx),
+                partial(retire, tile_idx=prev_idx),
                 native_hook=True,
             )
         if initial_slots == 0:
             if observation is None:
                 return complete
         elif serial_single_slot:
-            if setup.done and setup.time <= engine.now:
+            if setup.done and _completed_time(setup) <= engine.now:
                 begin(setup)
             else:
                 engine.on_complete(setup, begin, native_hook=True)
@@ -437,7 +603,7 @@ class PipelineProgram(_PipelineCatalogSource):
         consumed: set[str] = set()
         for stage in stages:
             if (
-                stage.program is not None or stage.fragment is not None
+                stage.program.present or stage.fragment.present
                 or stage.acquire or stage.free or stage.deliveries
                 or stage.latency_from_first_service
             ):
@@ -453,7 +619,7 @@ class PipelineProgram(_PipelineCatalogSource):
     def _submit_static_tile(
         engine: Engine, name: str, index: int, stages: tuple[Stage, ...],
         slot_gate: Event, setup: Event, stage_tail: dict[str, Event],
-        tile_events: dict[int, dict[str, Event]], scoped: Callable, owner: str,
+        tile_events: dict[int, dict[str, Event]], scoped: _AllocationScope, owner: str,
     ) -> Event:
         """Submit one static-eligible tile and drop its Stage refs on return."""
         local: dict[str, Event] = {}
@@ -485,7 +651,7 @@ class PipelineProgram(_PipelineCatalogSource):
             )
             local[stage.name] = stage_tail[stage.name] = event
         tile_events[index] = local
-        sinks = tuple(dict.fromkeys(
+        sinks = tuple(_unique_events(
             local[stage.name] for stage in stages if stage.name not in consumed
         )) or (slot_gate,)
         return (
@@ -496,14 +662,14 @@ class PipelineProgram(_PipelineCatalogSource):
 
     def _try_start_static_dag(
         self, engine: Engine, name: str, setup: Event,
-        observation: Event | None, scoped: Callable, owner: str,
-    ):
+        observation: Event | None, scoped: _AllocationScope, owner: str,
+    ) -> Event | _StaticPrefix | None:
         """Stream bounded allocation-free tiles statically with zero Stage retention."""
         if not (_MIN_STATIC_UNROLL_TILES <= self.count <= _STATIC_UNROLL_MAX_TILES):
             return None
-        if engine.memory is not None or engine._periodic_runs:
+        if engine.memory.present or engine._periodic_runs:
             return None
-        fifo_names = engine.fifo_resource_names() if hasattr(engine, "fifo_resource_names") else frozenset()
+        fifo_names = _fifo_resources(engine)
         first_sinks: tuple[str, ...] | None = None
         stage_tail: dict[str, Event] = {}
         tile_events: dict[int, dict[str, Event]] = {}
@@ -528,14 +694,16 @@ class PipelineProgram(_PipelineCatalogSource):
             )
             stages = ()
             tile_retires.append(tile_retire)
-        tail_deps = list(dict.fromkeys(tile_retires[-min(self.slots, self.count):]))
+        tail_deps = list(_unique_events(tile_retires[-min(self.slots, self.count):]))
         if observation is not None:
             tail_deps.append(observation)
         if len(tail_deps) == 1:
             return tail_deps[0]
         return engine.submit(name + ":complete", after=tuple(tail_deps), owner=owner)
 
-    def _start_single_tile(self, engine, name, ready, scoped, owner):
+    def _start_single_tile(
+        self, engine: Engine, name: str, ready: Event, scoped: _AllocationScope, owner: str,
+    ) -> Event:
         def submit_tile0(trigger: Event) -> tuple[Event, ...]:
             local: dict[str, Event] = {}
             previous: dict[str, Event] = {}
@@ -547,7 +715,7 @@ class PipelineProgram(_PipelineCatalogSource):
                 deps = [local[key] for key in stage.after]
                 deps.extend(previous[key] for key in stage.previous if key in previous)
                 if (
-                    stage.program is None and not stage.acquire
+                    not stage.program.present and not stage.acquire
                     and not stage.free and _declares_no_work(stage)
                 ):
                     ev = _zero_work_alias(engine, deps, trigger)
@@ -559,12 +727,12 @@ class PipelineProgram(_PipelineCatalogSource):
                     tuple(deps) or (trigger,), scoped, owner,
                 )
                 local[stage.name] = ev
-            sinks = tuple(dict.fromkeys(
+            sinks = tuple(_unique_events(
                 local[stage.name] for stage in stages if stage.name not in consumed
             ))
             return sinks or (trigger,)
 
-        if ready.done and ready.time <= engine.now:
+        if ready.done and _completed_time(ready) <= engine.now:
             sinks = submit_tile0(ready)
             if len(sinks) == 1:
                 return sinks[0]
@@ -572,17 +740,20 @@ class PipelineProgram(_PipelineCatalogSource):
 
         complete_one = engine.future(name + ":pipeline_complete")
 
+        def resolve_one(_: Event) -> None:
+            engine.resolve(complete_one)
+
         def begin_one(trigger: Event) -> None:
             sinks = submit_tile0(trigger)
             if len(sinks) == 1:
                 engine.on_complete(
-                    sinks[0], lambda _e: engine.resolve(complete_one),
+                    sinks[0], resolve_one,
                     native_hook=True,
                 )
             else:
                 engine.submit(
                     f"{name}:tile0:retire", after=sinks,
-                    on_complete=lambda _e: engine.resolve(complete_one),
+                    on_complete=resolve_one,
                     owner=owner, native_hook=True,
                 )
 
@@ -597,34 +768,38 @@ def _zero_work_alias(engine: Engine, deps: list[Event], fallback: Event) -> Even
         return deps[0]
     now = engine.now
     pending = [dep for dep in deps if not dep.done]
-    if len(pending) == 1 and all(dep.time <= now for dep in deps if dep.done):
+    if len(pending) == 1 and all(_completed_time(dep) <= now for dep in deps if dep.done):
         return pending[0]
     if not pending:
-        latest = max(deps, key=lambda dep: dep.time)
+        latest = max(deps, key=_completed_time)
         if latest.time == now:
             return latest
     return None
 
 
 @dataclass(frozen=True)
-class PipelinePhase:
-    """One repeated phase class of a finite pipeline template."""
-
+class _PipelinePhaseFields:
     kind: str
-    stages: tuple[Stage, ...]
+    stages: _StageGroup
     count: int
-    key: tuple = ()
-    residue_stages: tuple[tuple[Stage, ...], ...] = ()
+    key: _PhaseKey = ()
+    residue_stages: tuple[_StageGroup, ...] = ()
     end: int | None = None
 
-    def __post_init__(self):
+
+@dataclass(frozen=True)
+class PipelinePhase(_PipelinePhaseFields):
+    """One repeated phase class of a finite pipeline template."""
+
+    def __post_init__(self) -> None:
         if not isinstance(self.kind, str) or not self.kind:
             raise ValueError("pipeline_phase_requires_kind")
         if isinstance(self.count, bool) or not isinstance(self.count, int) or self.count < 1:
             raise ValueError("pipeline_phase_requires_positive_count")
-        object.__setattr__(self, "stages", tuple(self.stages))
-        object.__setattr__(self, "key", tuple(self.key))
-        object.__setattr__(self, "residue_stages", tuple(tuple(g) for g in self.residue_stages))
+        _PipelinePhaseFields.__init__(
+            self, self.kind, tuple(self.stages), self.count, tuple(self.key),
+            tuple(tuple(group) for group in self.residue_stages), self.end,
+        )
         if any(not group for group in self.residue_stages):
             raise ValueError("pipeline_phase_residue_requires_stages")
         if not self.stages:
@@ -636,10 +811,8 @@ class PipelinePhase:
         return tuple(self.stages)
 
 
-@dataclass(frozen=True)
-class PipelineTemplate(_PipelineCatalogTemplate):
-    """Finite phase template for bounded Engine repeat execution."""
-
+@dataclass(frozen=True, slots=True)
+class _PipelineTemplateFields:
     owner: int
     slots: int
     phases: tuple[PipelinePhase, ...]
@@ -647,7 +820,7 @@ class PipelineTemplate(_PipelineCatalogTemplate):
     drain: tuple[Stage, ...] = ()
     setup_ms: float = 0.0
     minimum_ms: float = 0.0
-    bindings: tuple[dict, ...] = ()
+    binding_rows: tuple[tuple[JsonField, ...], ...] = ()
     motif_phases: tuple[PipelinePhase, ...] = ()
     motif_repeats: int = 1
     tile_factory_calls: int = 0
@@ -656,14 +829,33 @@ class PipelineTemplate(_PipelineCatalogTemplate):
     static_phase_classes: int = 0
     dynamic_instances: int = 0
     indexed_panels: int | None = None
-    index_of: Callable[[int], tuple[int, int, int, int, int]] | None = None
+    index_of: _IndexLookup | None = None
+    bindings: InitVar[_BindingRows | None] = field(default=None, kw_only=True)
 
-    def __post_init__(self):
-        object.__setattr__(self, "phases", tuple(self.phases))
-        object.__setattr__(self, "setup", tuple(self.setup))
-        object.__setattr__(self, "drain", tuple(self.drain))
-        object.__setattr__(self, "bindings", tuple(dict(row) for row in self.bindings))
-        object.__setattr__(self, "motif_phases", tuple(self.motif_phases))
+
+class PipelineTemplate(_PipelineTemplateFields):
+    """Finite phase template for bounded Engine repeat execution."""
+
+    __slots__ = ()
+
+    def __init__(
+        self, owner: int, slots: int, phases: tuple[PipelinePhase, ...],
+        setup: tuple[Stage, ...] = (), drain: tuple[Stage, ...] = (),
+        setup_ms: float = 0.0, minimum_ms: float = 0.0, bindings: _BindingRows | None = None,
+        motif_phases: tuple[PipelinePhase, ...] = (), motif_repeats: int = 1,
+        tile_factory_calls: int = 0, stage_objects: int = 0, phase_objects: int = 0,
+        static_phase_classes: int = 0, dynamic_instances: int = 0,
+        indexed_panels: int | None = None, index_of: _IndexLookup | None = None, *,
+        binding_rows: tuple[tuple[JsonField, ...], ...] = (),
+    ) -> None:
+        if bindings is not None:
+            binding_rows = tuple(snapshot_json_fields(row) for row in bindings)
+        _PipelineTemplateFields.__init__(
+            self, owner, slots, tuple(phases), tuple(setup), tuple(drain),
+            setup_ms, minimum_ms, binding_rows, tuple(motif_phases), motif_repeats,
+            tile_factory_calls, stage_objects, phase_objects, static_phase_classes,
+            dynamic_instances, indexed_panels, index_of,
+        )
         if self.motif_repeats < 1:
             raise ValueError("pipeline_template_motif_repeats_positive")
         if (self.indexed_panels is None) != (self.index_of is None):
@@ -688,7 +880,11 @@ class PipelineTemplate(_PipelineCatalogTemplate):
                 raise ValueError("pipeline_template_indexed_requires_catalog")
             self._validate_indexed_bindings()
 
-    def _start_direct_if_needed(self, engine, name, ready, owner):
+    @property
+    def bindings(self) -> _BindingRows:
+        return tuple(project_json_fields(row) for row in self.binding_rows)
+
+    def _start_direct_if_needed(self, engine: Engine, name: str, ready: Event, owner: str) -> Event | None:
         if _template_needs_direct(self):
             return _start_template_direct(engine, self, name, ready, owner)
         return None
@@ -735,8 +931,11 @@ class PipelineTemplate(_PipelineCatalogTemplate):
         if self.indexed_panels is not None:
             if index < 0 or index >= self.indexed_panels:
                 raise IndexError("pipeline_stage_index_out_of_range")
+            lookup = self.index_of
+            if TYPE_CHECKING:
+                assert lookup is not None
             try:
-                mapped = self.index_of(index)
+                mapped = lookup(index)
             except (IndexError, TypeError):
                 raise
             except KeyError as exc:
@@ -765,7 +964,7 @@ class PipelineTemplate(_PipelineCatalogTemplate):
             cursor += phase.count
         raise IndexError("pipeline_stage_index_out_of_range")
 
-    def reference_stages(self):
+    def reference_stages(self) -> Iterator[_StageGroup]:
         """Yield logical Stage sets by absolute index; never hold a copy."""
         if self.indexed_panels is None:
             index = 0
@@ -778,17 +977,21 @@ class PipelineTemplate(_PipelineCatalogTemplate):
             yield self.stage_for(index)
 
     @property
-    def allocation_bindings(self):
+    def allocation_bindings(self) -> _BindingRows:
         """Read-only producer bindings; never inferred from display names."""
         return self.bindings
 
 
 def indexed_pipeline_consumer_available() -> bool:
     """True when an indexed finite reader exists on the selected path."""
-    return start_pipeline_template.indexed_panels_abi == 1
+    consumer: _TemplateStarter = start_pipeline_template
+    if TYPE_CHECKING:
+        # The scheduling module publishes the ABI on this callable.
+        assert isinstance(consumer, _IndexedConsumer)
+    return consumer.indexed_panels_abi == 1
 
 
-def _iter_template_stages(template: PipelineTemplate):
+def _iter_template_stages(template: PipelineTemplate) -> Iterator[Stage]:
     yield from template.setup
     yield from template.drain
     for phase in template.phases:
@@ -798,9 +1001,9 @@ def _iter_template_stages(template: PipelineTemplate):
 
 def _template_has_prepared_collision(template: PipelineTemplate) -> bool:
     """True when two allocation-free stages collide in scheduling._prepared_for."""
-    seen: dict[tuple, tuple] = {}
+    seen: dict[tuple[Hashable, ...], tuple[Hashable, ...]] = {}
     for stage in _iter_template_stages(template):
-        if stage.acquire or stage.free or stage.program is not None:
+        if stage.acquire or stage.free or stage.program.present:
             continue
         cache_key = (
             stage.name, tuple(sorted(stage.work.items())), stage.latency,
@@ -813,7 +1016,7 @@ def _template_has_prepared_collision(template: PipelineTemplate) -> bool:
             stage.latency_from_first_service, stage.deliveries,
             stage.cohort_size, stage.cohort_widened,
             tuple(sorted(stage.cohort_members.items())),
-            stage.keep_empty, tuple(sorted(stage.metadata.items())),
+            stage.keep_empty, tuple(sorted(stage.metadata.values_by_key.items())),
         )
         prev = seen.get(cache_key)
         if prev is not None and prev != full_sig:
@@ -826,7 +1029,7 @@ def _template_needs_direct(template: PipelineTemplate) -> bool:
     if any(stage.previous_lags for stage in _iter_template_stages(template)):
         return True
     if template.indexed_panels is None and any(
-        stage.program is not None
+        stage.program.present
         for phase in template.phases
         if phase.residue_stages
         for group in phase.residue_stages
@@ -836,13 +1039,16 @@ def _template_needs_direct(template: PipelineTemplate) -> bool:
     return _template_has_prepared_collision(template)
 
 
-def _resolve_template_tile(template: PipelineTemplate, index: int):
+def _resolve_template_tile(template: PipelineTemplate, index: int) -> tuple[_StageGroup, _TileCoords | None]:
     if template.indexed_panels is None:
         return template.stage_for(index), None
     if index < 0 or index >= template.indexed_panels:
         raise IndexError("pipeline_stage_index_out_of_range")
+    lookup = template.index_of
+    if TYPE_CHECKING:
+        assert lookup is not None
     try:
-        mapped = template.index_of(index)
+        mapped = lookup(index)
     except (IndexError, TypeError):
         raise
     except KeyError as exc:
@@ -864,7 +1070,13 @@ def _resolve_template_tile(template: PipelineTemplate, index: int):
     return template.phases[phase_id].stages_for(index), (output, panel, slot)
 
 
-def _build_template_scoper(template: PipelineTemplate, name: str):
+def _binding_ordinal(value: JsonValue) -> int:
+    if TYPE_CHECKING:
+        assert isinstance(value, (str, int, float))
+    return int(value)
+
+
+def _build_template_scoper(template: PipelineTemplate, name: str) -> _TemplateScoper:
     acquire_phase: dict[str, set[int]] = {}
     free_phase: dict[str, set[int]] = {}
     for phase_index, phase in enumerate(template.phases):
@@ -890,17 +1102,18 @@ def _build_template_scoper(template: PipelineTemplate, name: str):
     indexed = template.indexed_panels is not None
     explicit_keys = ("identity", "physical", "physical_name", "external")
 
-    def scoped_at(label: str, index: int, coords):
+    def scoped_at(label: str, index: int, coords: _TileCoords | None) -> _AllocationScope:
         output, panel, slot = coords if coords is not None else (None, None, None)
 
-        def _scope(items):
+        def _scope(items: tuple[Allocation, ...]) -> tuple[Allocation, ...]:
             out = []
             for item in items:
                 row = binding_rows.get(item.name, {})
                 scope = row.get("scope")
                 if indexed:
                     explicit = next(
-                        (row[k] for k in explicit_keys if isinstance(row.get(k), str) and row[k]),
+                        (value for k in explicit_keys
+                         if isinstance(value := row.get(k), str) and value),
                         None,
                     )
                     if explicit is not None:
@@ -908,10 +1121,10 @@ def _build_template_scoper(template: PipelineTemplate, name: str):
                     elif scope == "invocation":
                         scoped_name = f"{name}:owner{template.owner}:invocation0:{item.name}"
                     elif scope == "output":
-                        ord_val = output if output is not None else int(row.get("ordinal", 0))
+                        ord_val = output if output is not None else _binding_ordinal(row.get("ordinal", 0))
                         scoped_name = f"{name}:owner{template.owner}:output{ord_val}:{item.name}"
                     elif scope == "slot":
-                        ord_val = slot if slot is not None else int(row.get("ordinal", 0))
+                        ord_val = slot if slot is not None else _binding_ordinal(row.get("ordinal", 0))
                         scoped_name = f"{name}:owner{template.owner}:slot{ord_val}:{item.name}"
                     elif scope == "panel" or item.name not in persistent:
                         scoped_name = f"{name}:owner{template.owner}:panel{index}:{item.name}"
@@ -986,22 +1199,23 @@ def _start_template_direct(
     next_tile, finished, max_lag = 0, 0, 1
     last_events: tuple[Event, ...] = (current,)
     drain_coords = (0, 0, 0)
+    issue: Callable[[], None]
 
-    def _reusable_deps(scoped, stage) -> list[Event]:
+    def _reusable_deps(scoped: _AllocationScope, stage: Stage) -> list[Event]:
         if not reusable_alloc_names or not stage.acquire:
             return []
         extra: list[Event] = []
-        for raw, bound in zip(stage.acquire, scoped(stage.acquire), strict=False):
+        for raw, bound in zip(stage.acquire, scoped(stage.acquire), strict=True):
             if raw.name in reusable_alloc_names:
                 prior = slot_alloc_free.get(bound.name)
                 if prior is not None:
                     extra.append(prior)
         return extra
 
-    def _note_reusable_frees(scoped, stage, event: Event) -> None:
+    def _note_reusable_frees(scoped: _AllocationScope, stage: Stage, event: Event) -> None:
         if not reusable_alloc_names or not stage.free:
             return
-        for raw, bound in zip(stage.free, scoped(stage.free), strict=False):
+        for raw, bound in zip(stage.free, scoped(stage.free), strict=True):
             if raw.name in reusable_alloc_names:
                 slot_alloc_free[bound.name] = event
 
@@ -1023,28 +1237,35 @@ def _start_template_direct(
             deps.extend(_reusable_deps(scoped_drain, stage))
             ev = stage.submit(
                 engine, f"{name}:drain:{stage.name}",
-                tuple(dict.fromkeys(deps)) or last_events,
+                tuple(_unique_events(deps)) or last_events,
                 scoped_drain, owner,
             )
             local_drain[stage.name] = ev
             _note_reusable_frees(scoped_drain, stage, ev)
         slot_alloc_free.clear()
+
+        def resolve_drain(_: Event) -> None:
+            engine.resolve(complete)
+
         engine.submit(
             name + ":drain_complete", after=tuple(local_drain.values()) or last_events,
-            on_complete=lambda _ev: engine.resolve(complete), owner=owner,
+            on_complete=resolve_drain, owner=owner,
         )
 
-    def retire(_event=None, tile_idx: int | None = None) -> None:
-        nonlocal finished
+    def retire(_event: Event | None = None, tile_idx: int | None = None) -> None:
+        nonlocal finished, issue
         finished += 1
         if tile_idx is not None:
             live_tiles.discard(tile_idx)
         if finished == total:
+            # The final retirement releases the recursive callbacks and their
+            # engine references.
+            del issue
             finalize()
         else:
             issue()
 
-    def issue() -> None:
+    def issue_tile() -> None:
         nonlocal next_tile, max_lag, last_events, drain_coords
         if next_tile >= total:
             return
@@ -1077,7 +1298,7 @@ def _start_template_direct(
             deps.extend(_reusable_deps(scoped, stage))
             ev = stage.submit(
                 engine, f"{name}:tile{index}:{stage.name}",
-                tuple(dict.fromkeys(deps)) or (current,), scoped, owner,
+                tuple(_unique_events(deps)) or (current,), scoped, owner,
             )
             local[stage.name] = stage_tail[stage.name] = ev
             _note_reusable_frees(scoped, stage, ev)
@@ -1087,21 +1308,27 @@ def _start_template_direct(
         for old_idx in tuple(tile_events):
             if old_idx < cutoff and old_idx not in live_tiles:
                 del tile_events[old_idx]
-        sinks = tuple(dict.fromkeys(
+        sinks = tuple(_unique_events(
             local[stage.name] for stage in stages if stage.name not in consumed
         )) or (current,)
         last_events = sinks
         engine.submit(
             f"{name}:tile{index}:retire", after=sinks,
-            on_complete=lambda ev, _idx=index: retire(ev, _idx),
+            on_complete=partial(retire, tile_idx=index),
             owner=owner, native_hook=True,
         )
 
+    issue = issue_tile
+
     def begin(_: Event) -> None:
+        nonlocal issue
         if not total:
+            del issue
             finalize()
             return
-        for _ in range(min(template.slots, total)):
+        for _slot in range(min(template.slots, total)):
+            if next_tile == total:
+                break
             issue()
 
     engine.submit(name + ":begin", after=(current,), on_complete=begin, owner=owner, native_hook=True)
@@ -1111,7 +1338,7 @@ def _start_template_direct(
 
 
 @dataclass(frozen=True)
-class PipelineTemplateProgram(_PipelineCatalogSource):
+class PipelineTemplateProgram:
     """Program adapter that submits a finite PipelineTemplate."""
 
     template: PipelineTemplate
@@ -1123,21 +1350,23 @@ class PipelineTemplateProgram(_PipelineCatalogSource):
     def _catalog_template(self) -> PipelineTemplate:
         return self.template
 
-    def start(self, engine: Engine, name: str, ready: Event, *, owner: str = "") -> Event:
+    def start(self, engine: ProgramRuntime, name: str, ready: Event, *, owner: str = "") -> Event:
+        if TYPE_CHECKING:
+            assert isinstance(engine, Engine)
         stages = tuple(_iter_template_stages(self.template))
         if self.template.indexed_panels is not None and not indexed_pipeline_consumer_available():
             raise ModelingError("pipeline_indexed_consumer_unavailable")
         if _template_needs_direct(self.template):
             return _start_template_direct(engine, self.template, name, ready, owner)
-        nested = any(stage.program is not None for stage in stages)
+        nested = any(stage.program.present for stage in stages)
         allocated = any(stage.acquire or stage.free for stage in stages)
         has_residue = any(phase.residue_stages for phase in self.template.phases)
         if (
             not nested and not allocated and not has_residue
             and self.template.indexed_panels is None
-            and callable(getattr(engine, "submit_catalog", None))
+            and engine.pipeline_catalog_submitter.present
         ):
-            return submit_template(
-                engine, self.template, name=name, ready=ready, owner=owner
-            ).done
+            return engine.pipeline_catalog_submitter.value(
+                engine, self, name=name, ready=ready, owner=owner,
+            )
         return start_pipeline_template(engine, self.template, name, ready, owner=owner)

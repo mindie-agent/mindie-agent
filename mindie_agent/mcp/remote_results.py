@@ -13,10 +13,21 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any, Literal
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any, Literal
 
-from mindie_agent.core.api import EffectState, OutcomeState, ToolResult
+from mindie_agent.core.api import (
+    CancellationToken,
+    Deadline,
+    EffectState,
+    OutcomeState,
+    SubmissionState,
+    ToolResult,
+)
 from mindie_agent.mcp import api
+
+if TYPE_CHECKING:
+    from mindie_agent.remote.ssh_pool import RpcConnectionPool
 
 
 def _invalid(res: ToolResult[dict[str, Any]], message: str) -> api.KernelExecutionError:
@@ -117,7 +128,50 @@ def remote_result_fields(res: ToolResult[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def exec_result(res: ToolResult[dict[str, Any]], payload: dict[str, Any]) -> api.RemoteExecResult:
+def finish_remote_bash(
+    op: api.RemoteBashOp,
+    res: ToolResult[dict[str, Any]],
+    *,
+    pool: RpcConnectionPool | None,
+    cancel_token: CancellationToken | None,
+) -> api.RemoteExecResult:
+    if cancel_token is not None and cancel_token.is_cancelled:
+        if res.submission is SubmissionState.UNCERTAIN:
+            # An uncertain bash submission carries the supervisor's job ID.
+            assert res.payload is not None
+            cleanup = _stop_cancelled_bash(op, res.payload["job_id"], pool)
+            res = replace(res, payload={**res.payload, "cancellation_cleanup": cleanup})
+        elif res.outcome is OutcomeState.SUCCEEDED:
+            _, payload = unwrap_remote(op, res)
+            if payload["mode"] == "background" and payload["state"] == "running":
+                job_id = payload["job_id"]
+                raise api.KernelExecutionError(
+                    "Remote bash cancelled before returning its background job",
+                    error_code="rpc_cancelled_in_flight",
+                    submission_state=SubmissionState.UNCERTAIN,
+                    outcome=OutcomeState.UNKNOWN,
+                    details={"job_id": job_id, "cancellation_cleanup": _stop_cancelled_bash(op, job_id, pool)},
+                )
+    return _exec_result(*unwrap_remote(op, res))
+
+
+def _stop_cancelled_bash(op: api.RemoteBashOp, job_id: str, pool: RpcConnectionPool | None) -> dict[str, Any]:
+    from mindie_agent import remote
+
+    # Cancelling the RPC closes the wait socket. The supervisor still owns the job.
+    # Stop it on the control lane using a fresh budget independent of the cancelled call.
+    req = remote.RemoteJobRequest(action=remote.JobAction.STOP, target=op.target, job_id=job_id, grace_ms=100)
+    try:
+        stopped = remote.remote_job(req, pool=pool, deadline=Deadline.from_timeout(5.0))
+    except TimeoutError:
+        return {"error_code": "timeout"}
+    if stopped.is_error:
+        return {"error_code": stopped.error_code}
+    assert stopped.payload is not None
+    return {"state": stopped.payload["state"], "drained_clean": stopped.payload["drained_clean"]}
+
+
+def _exec_result(res: ToolResult[dict[str, Any]], payload: dict[str, Any]) -> api.RemoteExecResult:
     from mindie_agent.remote.api import JobLifecycleState
 
     if payload["mode"] not in ("fast_done", "background") or not payload["job_id"].strip():

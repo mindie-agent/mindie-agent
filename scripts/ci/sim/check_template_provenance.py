@@ -19,15 +19,20 @@ from __future__ import annotations
 
 import argparse
 import ast
-from dataclasses import asdict, dataclass
 import hashlib
 import importlib
 import json
 import os
-from pathlib import Path
 import re
-import subprocess
 import sys
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+_PROJECT_ROOT = Path(__file__).resolve().parents[3]
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
+
+from mindie_agent.core.process import Deadline, ProcessSpec, run_owned  # noqa: E402
 
 _SOURCE_FIELDS = ("repository", "revision", "relative_path", "source_sha256")
 _TEMPLATE_FIELDS = (*_SOURCE_FIELDS, "symbol", "line_range")
@@ -36,6 +41,8 @@ _REVISION = re.compile(r"[0-9a-fA-F]{40}\Z")
 _SHA256 = re.compile(r"[0-9a-fA-F]{64}\Z")
 _GIT_TIMEOUT_SECONDS = 20
 _TEMPLATE_DIRECTORY = Path('mindie_agent/sim/templates')
+_CANN_SYMBOLS_PATH = Path("mindie_agent/contracts/abi_registry/symbols.py")
+_UNAVAILABLE_MOUNT = {"source_repository_missing", "source_repository_not_mount_root"}
 
 
 @dataclass(frozen=True)
@@ -44,19 +51,26 @@ class Violation:
     reason: str
 
 
-def _constant(node, names):
+def _constant(node, names, cann_symbols=None):
     if isinstance(node, ast.Name):
         if node.id in names:
             return names[node.id]
         raise ValueError(f"nonliteral_reference_field:{node.id}")
+    if (
+        isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
+        and node.value.id == "cann_symbols" and cann_symbols is not None
+    ):
+        if node.attr in cann_symbols:
+            return cann_symbols[node.attr]
+        raise ValueError(f"unknown_cann_symbol:{node.attr}")
     if isinstance(node, (ast.Tuple, ast.List)):
-        return tuple(_constant(item, names) for item in node.elts)
+        return tuple(_constant(item, names, cann_symbols) for item in node.elts)
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-        return _constant(node.left, names) + _constant(node.right, names)
+        return _constant(node.left, names, cann_symbols) + _constant(node.right, names, cann_symbols)
     return ast.literal_eval(node)
 
 
-def _constants(tree):
+def _constants(tree, cann_symbols=None):
     names = {}
     for statement in tree.body:
         if isinstance(statement, ast.Assign):
@@ -68,10 +82,22 @@ def _constants(tree):
         for target in targets:
             if isinstance(target, ast.Name) and target.id.isupper():
                 try:
-                    names[target.id] = _constant(statement.value, names)
+                    names[target.id] = _constant(statement.value, names, cann_symbols)
                 except (TypeError, ValueError):
                     names.pop(target.id, None)
     return names
+
+
+def _read_cann_symbols(root):
+    path = root / _CANN_SYMBOLS_PATH
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    return {
+        node.target.id: node.value.value
+        for node in tree.body
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)
+        and isinstance(node.annotation, ast.Name) and node.annotation.id == "Final"
+        and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)
+    }
 
 
 def _projection_calls(tree, relative):
@@ -94,7 +120,7 @@ def _projection_calls(tree, relative):
                     and len(call.args) == len(_SOURCE_FIELDS)
                     and all(isinstance(arg, ast.Attribute) and isinstance(arg.value, ast.Name)
                             and arg.value.id == "self" and arg.attr == key
-                            for arg, key in zip(call.args, _SOURCE_FIELDS))
+                            for arg, key in zip(call.args, _SOURCE_FIELDS, strict=True))
                 ):
                     projected.add(call)
     return projected
@@ -102,6 +128,7 @@ def _projection_calls(tree, relative):
 
 def _ast_references(root):
     violations, refs = [], []
+    cann_symbols = None
     for file in sorted((root / _TEMPLATE_DIRECTORY).rglob("*.py")):
         rel = file.relative_to(root)
         try:
@@ -111,7 +138,23 @@ def _ast_references(root):
         except (SyntaxError, OSError, UnicodeError) as exc:
             violations.append(Violation(str(rel), f"source_scan_failed:{exc}"))
             continue
-        names = _constants(tree)
+        symbols = None
+        if any(
+            isinstance(node, ast.ImportFrom) and node.level == 0
+            and node.module == "mindie_agent.contracts.abi_registry"
+            and any(alias.name == "symbols" and alias.asname == "cann_symbols" for alias in node.names)
+            for node in tree.body
+        ):
+            if cann_symbols is None:
+                try:
+                    cann_symbols = _read_cann_symbols(root)
+                except TimeoutError:
+                    raise
+                except (SyntaxError, OSError, UnicodeError) as exc:
+                    violations.append(Violation(_CANN_SYMBOLS_PATH.as_posix(), f"source_scan_failed:{exc}"))
+                    cann_symbols = {}
+            symbols = cann_symbols
+        names = _constants(tree, symbols)
         aliases = dict(_CONSTRUCTORS)
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom):
@@ -133,11 +176,11 @@ def _ast_references(root):
             try:
                 if len(node.args) > len(fields):
                     raise ValueError("too_many_reference_fields")
-                values = dict(zip(fields, (_constant(arg, names) for arg in node.args)))
+                values = dict(zip(fields, (_constant(arg, names, symbols) for arg in node.args), strict=False))
                 for keyword in node.keywords:
                     if keyword.arg not in fields or keyword.arg in values:
                         raise ValueError("unknown_or_duplicate_reference_field")
-                    values[keyword.arg] = _constant(keyword.value, names)
+                    values[keyword.arg] = _constant(keyword.value, names, symbols)
                 if set(values) != set(fields):
                     raise ValueError("missing_reference_fields")
             except (ValueError, TypeError) as exc:
@@ -190,29 +233,31 @@ def _load_blob(repo_dir, revision, path):
         return "source_repository_missing", None
 
     def read(*args):
-        kwargs = {}
-        if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
-            kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
-        return subprocess.run(
-            ["git", "-C", str(repo_dir), "--no-replace-objects", *args],
-            capture_output=True, timeout=_GIT_TIMEOUT_SECONDS, check=False, **kwargs,
-        )
+        result = run_owned(ProcessSpec(
+            ("git", "--no-replace-objects", *args),
+            Deadline.from_timeout(_GIT_TIMEOUT_SECONDS),
+            cwd=repo_dir,
+            env_overrides=(("GIT_NO_LAZY_FETCH", "1"), ("GIT_ALLOW_PROTOCOL", "")),
+        ))
+        if result.exit_code is None or result.stdout_truncated:
+            raise OSError("local Git read failed")
+        return result
 
     try:
         mount = repo_dir.resolve()
         bare = read("rev-parse", "--is-bare-repository")
-        if bare.returncode:
+        if bare.exit_code:
             return "source_repository_not_mount_root", None
         root = read("rev-parse", "--path-format=absolute",
                     "--git-dir" if bare.stdout.strip() == b"true" else "--show-toplevel")
-        if root.returncode or Path(os.fsdecode(root.stdout.rstrip(b"\n"))).resolve() != mount:
+        if root.exit_code or Path(os.fsdecode(root.stdout.rstrip(b"\n"))).resolve() != mount:
             return "source_repository_not_mount_root", None
         commit = read("cat-file", "-t", revision)
-        if commit.returncode or commit.stdout.strip() != b"commit":
+        if commit.exit_code or commit.stdout.strip() != b"commit":
             return "source_revision_not_commit", None
         object_name = f"{revision}:{path}"
         blob_type = read("cat-file", "-t", object_name)
-        if blob_type.returncode:
+        if blob_type.exit_code:
             return "source_blob_missing", None
         if blob_type.stdout.strip() != b"blob":
             return "source_path_not_blob", None
@@ -221,15 +266,31 @@ def _load_blob(repo_dir, revision, path):
         raise
     except OSError:
         return "source_git_read_failed", None
-    except subprocess.TimeoutExpired:
-        return "source_git_read_failed", None
-    if result.returncode:
+    if result.exit_code:
         return "source_blob_missing", None
     blob = result.stdout
     lines = blob.split(b"\n") if blob else []
     if blob.endswith(b"\n"):
         lines.pop()
     return hashlib.sha256(blob).hexdigest(), lines
+
+
+def _repository_directories(repository, refs_root, repo_map):
+    raw_basename = repository.rsplit("/", 1)[-1]
+    # Catalog labels can describe a toolchain after the upstream slug.
+    basename = re.sub(r" \([^()]+\)\Z", "", raw_basename)
+    mapped = repo_map.get(repository, repo_map.get(raw_basename, repo_map.get(basename)))
+    if mapped is not None:
+        return (mapped,)
+    if basename in {"", ".", ".."} or any(char in basename for char in "\\:\x00"):
+        raise ValueError(f"invalid_repository_basename:{repository}")
+    primary = refs_root / basename
+    if refs_root.name == "npu_refs":
+        # Source snapshots in npu_refs may have their Git checkout in the sibling root.
+        checkout = refs_root.with_name("upstream-refs") / basename
+        if checkout.is_dir():
+            return primary, checkout
+    return (primary,)
 
 
 def _identity(ref):
@@ -254,6 +315,7 @@ def verify(root, *, runtime=True, refs_root=None, repo_map=None):
         violations.append(Violation(str(_TEMPLATE_DIRECTORY), "no_source_refs_found"))
     verified, blobs = set(), {}
     repo_map = repo_map or {}
+    refs_root = (refs_root if refs_root is not None else Path.home() / "npu_refs").absolute()
     for location, ref in refs:
         invalid = _valid_fields(ref)
         if invalid is not None:
@@ -264,17 +326,18 @@ def verify(root, *, runtime=True, refs_root=None, repo_map=None):
             continue
         verified.add(identity)
         repository, revision, path, sha = (ref[key] for key in _SOURCE_FIELDS)
-        basename = repository.split("/")[-1]
-        directory = repo_map.get(repository, repo_map.get(basename))
-        if directory is None and refs_root is not None:
-            if basename in {"", ".", ".."} or "\\" in basename:
-                violations.append(Violation(location, f"invalid_repository_basename:{repository}"))
-                continue
-            directory = refs_root / basename
-        key = directory, revision, path
-        if key not in blobs:
-            blobs[key] = _load_blob(*key)
-        digest, lines = blobs[key]
+        try:
+            directories = _repository_directories(repository, refs_root, repo_map)
+        except ValueError as exc:
+            violations.append(Violation(location, str(exc)))
+            continue
+        for directory in directories:
+            key = directory, revision, path
+            if key not in blobs:
+                blobs[key] = _load_blob(*key)
+            digest, lines = blobs[key]
+            if digest not in _UNAVAILABLE_MOUNT:
+                break
         if lines is None:
             violations.append(Violation(location, f"{digest}:{repository}:{path}"))
             continue
@@ -296,7 +359,10 @@ def verify(root, *, runtime=True, refs_root=None, repo_map=None):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path("."))
-    parser.add_argument("--refs-root", type=Path)
+    parser.add_argument(
+        "--refs-root", type=Path,
+        help="reference root (default: ~/npu_refs, with sibling upstream-refs for missing Git mounts)",
+    )
     parser.add_argument("--repo-map", metavar="NAME=PATH", action="append", default=[])
     parser.add_argument("--format", choices=("text", "json"), default="text")
     parser.add_argument("--runtime", action=argparse.BooleanOptionalAction, default=True)

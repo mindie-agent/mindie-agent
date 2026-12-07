@@ -15,7 +15,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from mindie_agent.profiler.memory.process_memory import peak_rss_bytes
+from mindie_agent.profiler.sources._host_exec import peak_rss_bytes
 
 
 def committed_memory(mebibytes):

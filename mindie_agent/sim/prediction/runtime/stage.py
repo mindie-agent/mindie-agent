@@ -12,21 +12,62 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import InitVar, dataclass, field
 from types import MappingProxyType
-from typing import Any, Protocol
+from typing import Protocol, TypedDict, Unpack
 
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.operators import ProgramFragment
 
-from .engine_types import Allocation, Event
+from .engine_types import (
+    Allocation,
+    Event,
+    TaskSubmissionFields,
+    _PreparationOptions,
+    _PreparedOptions,
+    _PreparedTask,
+    _SubmissionOptions,
+)
 
-_EMPTY_MAPPING = MappingProxyType({})
+_StageValue = bool | int | float | str
+_CohortMembers = Mapping[str, tuple[tuple[int, ...], ...]]
+_ScopeAllocations = Callable[[tuple[Allocation, ...]], tuple[Allocation, ...]]
+_StageDependencies: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class StageAnnotations(Mapping[str, _StageValue]):
+    """Scalar annotations preserved in the task trace."""
+
+    values_by_key: Mapping[str, _StageValue]
+
+    @classmethod
+    def snapshot(
+        cls, name: str, entries: Mapping[str, _StageValue],
+    ) -> StageAnnotations:
+        values = dict(entries)
+        for key, value in values.items():
+            if type(key) is not str or key == "occurrence" or type(value) not in _STAGE_METADATA_BUILTINS:
+                raise ModelingError(f"stage_metadata_invalid:{name}:{key!r}")
+        return cls(MappingProxyType(values)) if values else _EMPTY_ANNOTATIONS
+
+    def __getitem__(self, key: str) -> _StageValue:
+        return self.values_by_key[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.values_by_key)
+
+    def __len__(self) -> int:
+        return len(self.values_by_key)
+
+
+_EMPTY_ANNOTATIONS = StageAnnotations(MappingProxyType({}))
 _STAGE_METADATA_BUILTINS = frozenset({bool, int, float, str})
 
 
-def scope_allocations(name: str, items) -> tuple[Allocation, ...]:
+def scope_allocations(name: str, items: Sequence[Allocation]) -> tuple[Allocation, ...]:
     """Rename immutable buffer identities without reflecting dataclass fields."""
     if not items:
         return ()
@@ -44,8 +85,20 @@ def scope_allocations(name: str, items) -> tuple[Allocation, ...]:
     return tuple(Allocation(pfx + a.name, a.pool, a.size, a.units) for a in items)
 
 
-@dataclass(frozen=True)
-class Stage:
+@dataclass(frozen=True, slots=True)
+class _StageDelivery:
+    name: str
+    amount: float
+
+
+@dataclass(frozen=True, slots=True)
+class _PreviousLag:
+    predecessor: str
+    distance: int
+
+
+@dataclass(frozen=True, slots=True, weakref_slot=True)
+class _StageFields:
     """One finite stage on the existing Engine's resources.
 
     ``work`` is issued service demand. ``acquire``/``free`` are grants and
@@ -60,190 +113,164 @@ class Stage:
 
     name: str
     work: Mapping[str, float] = field(default_factory=dict)
-    after: tuple[str, ...] = ()
+    after: tuple[str, ...] = _StageDependencies
     latency: float = 0.0
     caps: Mapping[str, float] = field(default_factory=dict)
     acquire: tuple[Allocation, ...] = ()
     free: tuple[Allocation, ...] = ()
-    program: Program | None = None
+    program: Slot[Program] = EMPTY_SLOT
     placement: Mapping[str, tuple[int, ...]] = field(default_factory=dict)
-    previous: tuple[str, ...] = ()
+    previous: tuple[str, ...] = _StageDependencies
     coupled: bool = False
     work_units: Mapping[str, str] = field(default_factory=dict)
     priority: int = 0
-    fragment: ProgramFragment | None = None
+    fragment: Slot[ProgramFragment] = EMPTY_SLOT
     cohort_size: int = 1
     keep_empty: bool = False
-    cohort_widened: tuple[str, ...] = ()
-    cohort_members: Mapping[str, tuple[tuple[int, ...], ...]] = field(default_factory=dict)
-    metadata: Mapping[str, Any] = field(default_factory=dict)
-    deliveries: tuple[tuple[str, float], ...] = ()
+    cohort_widened: tuple[str, ...] = _StageDependencies
+    cohort_members: _CohortMembers = field(default_factory=dict)
+    metadata: StageAnnotations = field(default_factory=lambda: _EMPTY_ANNOTATIONS)
+    delivery_terms: tuple[_StageDelivery, ...] = ()
     latency_from_first_service: bool = False
-    previous_lags: tuple[tuple[str, int], ...] = ()
+    lagged_dependencies: tuple[_PreviousLag, ...] = ()
+    deliveries: InitVar[tuple[tuple[str, float], ...] | None] = field(default=None, kw_only=True)
+    previous_lags: InitVar[tuple[tuple[str, int], ...] | None] = field(default=None, kw_only=True)
 
-    def __post_init__(self):
-        work = MappingProxyType(dict(self.work)) if self.work else _EMPTY_MAPPING
-        caps = MappingProxyType(dict(self.caps)) if self.caps else _EMPTY_MAPPING
-        if not self.placement:
-            placement = _EMPTY_MAPPING
-        else:
-            placement = MappingProxyType({
-                k: u if u.__class__ is tuple else tuple(u)
-                for k, u in self.placement.items()
-            })
-        if not self.work_units:
-            units = _EMPTY_MAPPING
-        else:
-            units = MappingProxyType(dict(self.work_units))
-            for resource, unit in units.items():
-                if not isinstance(resource, str) or not isinstance(unit, str) or not unit:
-                    raise ModelingError(f"stage_work_unit_invalid:{self.name}")
-        object.__setattr__(self, "work", work)
-        object.__setattr__(self, "caps", caps)
-        object.__setattr__(self, "placement", placement)
-        object.__setattr__(self, "work_units", units)
-        if not (
-            self.priority.__class__ is int and self.priority >= 0
-            and self.cohort_size.__class__ is int and self.cohort_size >= 1
-            and self.keep_empty.__class__ is bool and self.fragment is None
-        ):
-            if not isinstance(self.priority, int) or isinstance(self.priority, bool) or self.priority < 0:
-                raise ModelingError(f"stage_priority_invalid:{self.name}")
-            if not isinstance(self.cohort_size, int) or isinstance(self.cohort_size, bool) or self.cohort_size < 1:
-                raise ModelingError(f"stage_cohort_size_invalid:{self.name}")
-            if not isinstance(self.keep_empty, bool):
-                raise ModelingError(f"stage_keep_empty_invalid:{self.name}")
-            if self.fragment is not None and not isinstance(self.fragment, ProgramFragment):
-                raise ModelingError(f"stage_fragment_invalid:{self.name}")
-        for attr in ("after", "acquire", "free", "previous"):
-            val = getattr(self, attr)
-            if val.__class__ is not tuple:
-                object.__setattr__(self, attr, tuple(val))
-        if self.cohort_widened:
-            widened = self.cohort_widened if self.cohort_widened.__class__ is tuple else tuple(self.cohort_widened)
-            if any(type(key) is not str for key in widened):
-                raise ModelingError(f"stage_cohort_widened_invalid:{self.name}")
-            object.__setattr__(self, "cohort_widened", widened)
-        elif self.cohort_widened.__class__ is not tuple:
-            object.__setattr__(self, "cohort_widened", ())
-        if self.cohort_members:
-            members = MappingProxyType({
-                key: tuple(m if m.__class__ is tuple else tuple(m) for m in rows)
-                for key, rows in self.cohort_members.items()
-            })
-            if any(type(key) is not str or not rows for key, rows in members.items()):
-                raise ModelingError(f"stage_cohort_members_invalid:{self.name}")
-            object.__setattr__(self, "cohort_members", members)
-        else:
-            object.__setattr__(self, "cohort_members", _EMPTY_MAPPING)
-        if self.metadata:
-            raw_meta = dict(self.metadata)
-            for mk, mv in raw_meta.items():
-                if type(mk) is not str or mk == "occurrence" or type(mv) not in _STAGE_METADATA_BUILTINS:
-                    raise ModelingError(f"stage_metadata_invalid:{self.name}:{mk!r}")
-            object.__setattr__(self, "metadata", MappingProxyType(raw_meta))
-        else:
-            object.__setattr__(self, "metadata", _EMPTY_MAPPING)
-        if self.previous_lags:
-            lags = tuple(self.previous_lags)
-            normalized_lags = []
-            for entry in lags:
-                if not isinstance(entry, tuple) or len(entry) != 2:
-                    raise ModelingError(f"stage_previous_lags_invalid:{self.name}")
-                dep, delta = entry
-                if type(dep) is not str or not dep or type(delta) is not int or delta < 1:
-                    raise ModelingError(f"stage_previous_lags_invalid:{self.name}")
-                normalized_lags.append((dep, delta))
-            object.__setattr__(self, "previous_lags", tuple(normalized_lags))
-        elif self.previous_lags.__class__ is not tuple:
-            object.__setattr__(self, "previous_lags", ())
+
+class Stage(_StageFields):
+    """Immutable finite stage with normalized service, placement and buffers."""
+
+    __slots__ = ()
+
+    def __init__(
+        self, name: str, work: Mapping[str, float] = MappingProxyType({}),
+        after: Sequence[str] = _StageDependencies, latency: float = 0.0,
+        caps: Mapping[str, float] = MappingProxyType({}),
+        acquire: Sequence[Allocation] = (), free: Sequence[Allocation] = (),
+        program: Slot[Program] = EMPTY_SLOT,
+        placement: Mapping[str, Sequence[int]] = MappingProxyType({}),
+        previous: Sequence[str] = _StageDependencies, coupled: bool = False,
+        work_units: Mapping[str, str] = MappingProxyType({}), priority: int = 0,
+        fragment: Slot[ProgramFragment] = EMPTY_SLOT, cohort_size: int = 1,
+        keep_empty: bool = False, cohort_widened: Sequence[str] = _StageDependencies,
+        cohort_members: Mapping[str, Sequence[Sequence[int]]] = MappingProxyType({}),
+        metadata: Mapping[str, _StageValue] = _EMPTY_ANNOTATIONS,
+        deliveries: tuple[tuple[str, float], ...] | None = None,
+        latency_from_first_service: bool = False,
+        previous_lags: tuple[tuple[str, int], ...] | None = None,
+        *, delivery_terms: tuple[_StageDelivery, ...] = (),
+        lagged_dependencies: tuple[_PreviousLag, ...] = (),
+    ) -> None:
+        if isinstance(priority, bool) or not isinstance(priority, int) or priority < 0:
+            raise ModelingError(f"stage_priority_invalid:{name}")
+        if isinstance(cohort_size, bool) or not isinstance(cohort_size, int) or cohort_size < 1:
+            raise ModelingError(f"stage_cohort_size_invalid:{name}")
+        if not isinstance(keep_empty, bool):
+            raise ModelingError(f"stage_keep_empty_invalid:{name}")
+        if fragment.present and not isinstance(fragment.value, ProgramFragment):
+            raise ModelingError(f"stage_fragment_invalid:{name}")
+        units = dict(work_units)
+        if any(not isinstance(key, str) or not isinstance(unit, str) or not unit
+               for key, unit in units.items()):
+            raise ModelingError(f"stage_work_unit_invalid:{name}")
+        widened = tuple(cohort_widened)
+        if any(type(key) is not str for key in widened):
+            raise ModelingError(f"stage_cohort_widened_invalid:{name}")
+        members = {key: tuple(tuple(row) for row in rows) for key, rows in cohort_members.items()}
+        if any(type(key) is not str or not rows for key, rows in members.items()):
+            raise ModelingError(f"stage_cohort_members_invalid:{name}")
+        if deliveries is not None:
+            delivery_terms = tuple(_StageDelivery(label, amount) for label, amount in deliveries)
+        normalized_lags = list(lagged_dependencies) if previous_lags is None else []
+        for entry in previous_lags or ():
+            if not isinstance(entry, tuple) or len(entry) != 2:
+                raise ModelingError(f"stage_previous_lags_invalid:{name}")
+            dep, delta = entry
+            if type(dep) is not str or not dep or type(delta) is not int or delta < 1:
+                raise ModelingError(f"stage_previous_lags_invalid:{name}")
+            normalized_lags.append(_PreviousLag(dep, delta))
+        _StageFields.__init__(
+            self, name, MappingProxyType(dict(work)), tuple(after), latency,
+            MappingProxyType(dict(caps)), tuple(acquire), tuple(free),
+            program,
+            MappingProxyType({key: tuple(rows) for key, rows in placement.items()}),
+            tuple(previous), coupled, MappingProxyType(units), priority,
+            fragment, cohort_size, keep_empty, widened, MappingProxyType(members),
+            StageAnnotations.snapshot(name, metadata),
+            delivery_terms, latency_from_first_service, tuple(normalized_lags),
+        )
 
     def _with_buffers(self, acquire: tuple[Allocation, ...], free: tuple[Allocation, ...]) -> Stage:
         """Clone an already-validated Stage replacing only tuple acquire/free."""
-        clone = object.__new__(Stage)
-        for attr in (
-            "name", "work", "after", "latency", "caps", "program", "placement",
-            "previous", "coupled", "work_units", "priority", "fragment",
-            "cohort_size", "keep_empty", "cohort_widened", "cohort_members",
-            "metadata", "deliveries", "latency_from_first_service", "previous_lags",
-        ):
-            object.__setattr__(clone, attr, getattr(self, attr))
-        object.__setattr__(clone, "acquire", acquire)
-        object.__setattr__(clone, "free", free)
-        object.__setattr__(clone, "_proto_stage", getattr(self, "_proto_stage", self))
+        clone = Stage.__new__(Stage)
+        _StageFields.__init__(
+            clone, self.name, self.work, self.after, self.latency, self.caps,
+            acquire, free, self.program, self.placement, self.previous, self.coupled,
+            self.work_units, self.priority, self.fragment, self.cohort_size,
+            self.keep_empty, self.cohort_widened, self.cohort_members, self.metadata,
+            self.delivery_terms, self.latency_from_first_service, self.lagged_dependencies,
+        )
         return clone
 
-    def prepare(self, engine, name, scoped):
+    @property
+    def deliveries(self) -> tuple[tuple[str, float], ...]:
+        return tuple((row.name, row.amount) for row in self.delivery_terms)
+
+    @property
+    def previous_lags(self) -> tuple[tuple[str, int], ...]:
+        return tuple((row.predecessor, row.distance) for row in self.lagged_dependencies)
+
+    @property
+    def prototype(self) -> Stage:
+        return self
+
+    def prepare(self, engine: ProgramRuntime, name: str, scoped: _ScopeAllocations) -> _PreparedTask:
         """Freeze static stage validation on the public Engine surface."""
-        prepare = getattr(engine, "prepare_stage", None)
-        acquire = scoped(self.acquire)
-        free = () if self.program else scoped(self.free)
-        if callable(prepare):
-            extra: dict[str, Any] = {}
-            if self.cohort_widened:
-                extra["cohort_widened"] = self.cohort_widened
-            if self.cohort_members:
-                extra["cohort_members"] = self.cohort_members
-            if self.latency_from_first_service:
-                extra["latency_from_first_service"] = True
-            return prepare(
-                name, self.work, latency=self.latency, caps=self.caps,
-                acquire=acquire, free=free, placement=self.placement,
-                coupled=self.coupled, priority=self.priority,
-                cohort_size=self.cohort_size, **extra,
-            )
-        return _PreparedStageDeclaration(
-            name, self.work, self.latency, self.caps, acquire, free,
-            self.placement, self.coupled, self.priority, self.cohort_size,
-            self.cohort_widened, self.cohort_members, self.metadata,
-            self.deliveries, self.latency_from_first_service,
+        return engine.prepare_stage(
+            name, self.work, latency=self.latency, caps=self.caps,
+            acquire=scoped(self.acquire), free=() if self.program.present else scoped(self.free),
+            placement=self.placement, coupled=self.coupled, priority=self.priority,
+            cohort_size=self.cohort_size, cohort_widened=self.cohort_widened,
+            cohort_members=self.cohort_members,
+            latency_from_first_service=self.latency_from_first_service,
         )
 
-    def submit(self, engine, name, predecessors, scoped, owner, prepared=None):
+    def submit(
+        self, engine: ProgramRuntime, name: str, predecessors: Sequence[Event],
+        scoped: _ScopeAllocations, owner: str, **options: Unpack[_StageSubmitOptions],
+    ) -> Event:
         acquire = scoped(self.acquire) if self.acquire else ()
-        free = scoped(self.free) if self.free and self.program is None else ()
+        free = scoped(self.free) if self.free and not self.program.present else ()
         if (
-            self.program is not None and not self.work and self.latency <= 0.0
+            self.program.present and not self.work and self.latency <= 0.0
             and not self.acquire and not self.free and not self.caps
             and not self.coupled and self.priority == 0
             and not self.keep_empty and not self.metadata and not self.deliveries
-            and self.fragment is None and len(predecessors) == 1
+            and not self.fragment.present and len(predecessors) == 1
         ):
-            return self.program.start(
+            return self.program.value.start(
                 engine, name + ":program", predecessors[0], owner=owner
             )
-        extra_kw: dict[str, Any] = {}
-        if self.metadata:
-            extra_kw["metadata"] = dict(self.metadata)
-        if self.deliveries:
-            extra_kw["deliveries"] = self.deliveries
-        if prepared is not None and not isinstance(prepared, _PreparedStageDeclaration):
-            sub_fn = getattr(engine, "_submit_prepared", None) or engine.submit_prepared
-            event = sub_fn(prepared, name, after=predecessors, owner=owner, **extra_kw)
+        annotations = TaskSubmissionFields.from_mapping(self.metadata)
+        prepared = options.get("prepared")
+        if prepared is None and not self.program.present:
+            prepared = engine.prepared_stage(self, acquire, free)
+        if prepared is not None:
+            event = engine._submit_prepared(
+                prepared, name, after=predecessors, owner=owner,
+                metadata=annotations, deliveries=self.deliveries,
+            )
         else:
-            prepare = getattr(engine, "prepared_stage", None)
-            if prepare is not None and not self.program:
-                prepared = prepare(self, acquire, free)
-                sub_fn = getattr(engine, "_submit_prepared", None) or engine.submit_prepared
-                event = sub_fn(prepared, name, after=predecessors, owner=owner, **extra_kw)
-            else:
-                kwargs: dict[str, Any] = dict(extra_kw)
-                if self.cohort_size != 1:
-                    kwargs["cohort_size"] = self.cohort_size
-                if self.cohort_widened:
-                    kwargs["cohort_widened"] = self.cohort_widened
-                if self.cohort_members:
-                    kwargs["cohort_members"] = self.cohort_members
-                if self.latency_from_first_service:
-                    kwargs["latency_from_first_service"] = True
-                event = engine.submit(
-                    name, self.work, after=predecessors, latency=self.latency,
-                    caps=self.caps, acquire=acquire, free=free,
-                    placement=self.placement, coupled=self.coupled,
-                    priority=self.priority, owner=owner, **kwargs,
-                )
-        if self.program is not None:
-            event = self.program.start(engine, name + ":program", event, owner=owner)
+            event = engine.submit(
+                name, self.work, after=predecessors, latency=self.latency, caps=self.caps,
+                acquire=acquire, free=free, placement=self.placement, coupled=self.coupled,
+                priority=self.priority, owner=owner, metadata=annotations,
+                deliveries=self.deliveries, cohort_size=self.cohort_size,
+                cohort_widened=self.cohort_widened, cohort_members=self.cohort_members,
+                latency_from_first_service=self.latency_from_first_service,
+            )
+        if self.program.present:
+            event = self.program.value.start(engine, name + ":program", event, owner=owner)
             if self.free:
                 event = engine.submit(
                     name + ":free", after=(event,), free=scoped(self.free), owner=owner
@@ -251,32 +278,15 @@ class Stage:
         return event
 
 
-@dataclass(frozen=True, slots=True)
-class _PreparedStageDeclaration:
-    """Local static declaration used only when Engine lacks prepare_stage."""
-
-    name: str
-    work: Mapping[str, float]
-    latency: float
-    caps: Mapping[str, float]
-    acquire: tuple[Allocation, ...]
-    free: tuple[Allocation, ...]
-    placement: Mapping[str, tuple[int, ...]]
-    coupled: bool
-    priority: int
-    cohort_size: int = 1
-    cohort_widened: tuple[str, ...] = ()
-    cohort_members: Mapping[str, tuple[tuple[int, ...], ...]] = field(default_factory=dict)
-    metadata: Mapping[str, Any] = field(default_factory=dict)
-    deliveries: tuple[tuple[str, float], ...] = ()
-    latency_from_first_service: bool = False
+class _StageSubmitOptions(TypedDict, total=False):
+    prepared: _PreparedTask
 
 
 def stage_from_fragment(
     fragment: ProgramFragment,
     *,
     name: str = "",
-    after: tuple[str, ...] = (),
+    after: tuple[str, ...] = _StageDependencies,
     latency: float = 0.0,
 ) -> Stage:
     """Project a fragment's finite work onto one existing Stage."""
@@ -301,9 +311,41 @@ def stage_from_fragment(
     return Stage(
         name or fragment.name, fragment.service_work, after=after,
         latency=latency, acquire=acquire, free=free, work_units=units,
-        priority=fragment.priority, coupled=fragment.coupled, fragment=fragment,
+        priority=fragment.priority, coupled=fragment.coupled, fragment=Slot.of(fragment),
     )
 
 
+_NO_WORK: Mapping[str, float] = MappingProxyType({})
+_NO_PLACEMENT: Mapping[str, Sequence[int]] = MappingProxyType({})
+
+
+class ProgramRuntime(Protocol):
+    """Stage validation and submission used by finite program declarations."""
+
+    def prepare_stage(
+        self, name: str, work: Mapping[str, float] = _NO_WORK, **options: Unpack[_PreparationOptions],
+    ) -> _PreparedTask: ...
+
+    def prepared_stage(
+        self, stage: Stage, acquire: tuple[Allocation, ...] = (), free: tuple[Allocation, ...] = (),
+    ) -> _PreparedTask: ...
+
+    def _submit_prepared(
+        self, prepared: _PreparedTask, name: str, **options: Unpack[_PreparedOptions],
+    ) -> Event: ...
+
+    def submit(
+        self, name: str, work: Mapping[str, float] = _NO_WORK, *,
+        latency: float = 0.0, caps: Mapping[str, float] = _NO_WORK,
+        acquire: Sequence[Allocation] = (), free: Sequence[Allocation] = (),
+        placement: Mapping[str, Sequence[int]] = _NO_PLACEMENT,
+        coupled: bool = False, priority: int = 0, cohort_size: int = 1,
+        cohort_widened: Sequence[str] = (),
+        cohort_members: Mapping[str, Sequence[Sequence[int]]] | Sequence[tuple[str, Sequence[Sequence[int]]]] = (),
+        latency_from_first_service: bool = False,
+        **options: Unpack[_SubmissionOptions],
+    ) -> Event: ...
+
+
 class Program(Protocol):
-    def start(self, engine: Any, name: str, ready: Event, *, owner: str = "") -> Event: ...
+    def start(self, engine: ProgramRuntime, name: str, ready: Event, *, owner: str = "") -> Event: ...

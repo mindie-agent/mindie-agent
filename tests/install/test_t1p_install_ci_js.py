@@ -19,6 +19,7 @@ import json
 import os
 import plistlib
 import shutil
+import sys
 import tarfile
 from contextlib import nullcontext
 from pathlib import Path
@@ -105,7 +106,8 @@ def _build_corpora_tarball(archive_path: Path, *, corpus_version: str, marker: s
 
 
 def _expect_uv_override_failure(backend: str, uv_bin: Path | str | None) -> bool:
-    if backend == "pip-only":
+    # All three offline consumers use the stdlib venv and pip on Windows.
+    if backend == "pip-only" or sys.platform == "win32":
         return False
     if uv_bin is None and os.environ.get("CI"):
         pytest.fail("uv must be available to exercise the automatic offline backend in CI")
@@ -118,9 +120,10 @@ def _expect_uv_override_failure(backend: str, uv_bin: Path | str | None) -> bool
 @pytest.mark.parametrize("consumer", ["updater", "r7", "standalone"])
 @pytest.mark.parametrize("backend", ["auto", "auto-conflicting-override", "pip-only"])
 def test_offline_wheelhouse_installs_from_relative_cjk_paths(
-    consumer: str, backend: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    consumer: str, backend: str, tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    workspace = tmp_path / "测试 目录"
+    # Leave room for the generation and ensurepip's nested paths under Windows MAX_PATH.
+    workspace = tmp_path_factory.mktemp("cjk") / "测试 目录"
     wheelhouse = Path("wheel house")
     _build_synthetic_wheel(workspace / wheelhouse, "0.2.0")
     pip_only = backend == "pip-only"
@@ -171,6 +174,15 @@ def test_offline_wheelhouse_installs_from_relative_cjk_paths(
         assert cli.is_file()
     else:
         inst = _load_script_module("_t1p_standalone_offline", INSTALL_PY)
+        # This wheel exercises runtime installation and has no host-registration module.
+        # Keep the real uv executable discoverable without exposing unrelated host binaries.
+        installer_bin = workspace / "installer bin"
+        installer_bin.mkdir()
+        if not pip_only and sys.platform != "win32":
+            uv_bin = inst._find_uv_binary_standalone(inst._current_platform())
+            if uv_bin is not None:
+                (installer_bin / "uv").symlink_to(uv_bin.resolve())
+        monkeypatch.setenv("PATH", str(installer_bin))
         opts = inst._parse_cli_args(
             ["--airgap", "--wheelhouse", str(wheelhouse), "--skip-corpora",
              "--data-home", "sa data", "--config-home", "sa config", "--json"]
@@ -202,26 +214,58 @@ def test_offline_wheelhouse_installs_from_relative_cjk_paths(
 
 
 @pytest.mark.tier0
-@pytest.mark.parametrize("platform", ["darwin", "linux"])
-def test_standalone_auto_detects_macos_app_bundles(
-    platform: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Exercises Linux host discovery without app bundles")
+def test_standalone_auto_detects_linux_hosts_on_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    inst = _load_script_module("_t1p_app_bundles", INSTALL_PY)
-    applications = tmp_path / "Applications"
-    executables = {}
-    for host_id, app_name, executable in (
-        ("agy", "Antigravity.app", "Antigravity Helper.exe"),
-        ("wb", "WorkBuddy.app", "WorkBuddy.exe"),
-    ):
-        contents = applications / app_name / "Contents"
-        executables[host_id] = _make_exec(contents / "MacOS" / executable, "#!/bin/sh\nexit 0\n")
-        (contents / "Info.plist").write_bytes(plistlib.dumps({"CFBundleExecutable": executable}))
-    empty_path = tmp_path / "empty-bin"
-    empty_path.mkdir()
-    monkeypatch.setenv("PATH", str(empty_path))
-    monkeypatch.setattr(inst, "_MAC_APPLICATIONS_DIR", applications)
-    monkeypatch.setattr(inst, "_current_platform", lambda: platform)
+    inst = _load_script_module("_t1p_linux_host_discovery", INSTALL_PY)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    monkeypatch.setenv("PATH", str(bin_dir))
+    data_home = tmp_path / "data"
+    config_home = tmp_path / "config"
+    args = [
+        "--host", "auto", "--dry-run", "--json",
+        "--data-home", str(data_home), "--config-home", str(config_home),
+    ]
+    assert inst.main(args) == 0
+    empty_plan = json.loads(capsys.readouterr().out)["plan"]
+    assert empty_plan["selected_hosts"] == []
+    assert all(item["binary_path"] is None for item in empty_plan["detections"])
 
+    agy = _make_exec(bin_dir / "antigravity", "#!/bin/sh\nexit 0\n")
+    wb = _make_exec(bin_dir / "workbuddy", "#!/bin/sh\nexit 0\n")
+    assert inst.main(args) == 0
+    plan = json.loads(capsys.readouterr().out)["plan"]
+    assert plan["selected_hosts"] == ["agy", "wb"]
+    assert {item["host_id"]: item["binary_path"] for item in plan["detections"] if item["installed"]} == {
+        "agy": str(agy),
+        "wb": str(wb),
+    }
+    assert not data_home.exists() and not config_home.exists()
+
+
+def _require_macos_app_executable(app_name: str) -> Path:
+    contents = Path("/Applications") / app_name / "Contents"
+    manifest = contents / "Info.plist"
+    if not manifest.is_file():
+        pytest.skip(f"{app_name} is required in /Applications")
+    return contents / "MacOS" / plistlib.loads(manifest.read_bytes())["CFBundleExecutable"]
+
+
+@pytest.mark.tier0
+@pytest.mark.skipif(sys.platform != "darwin", reason="App bundle discovery requires a native macOS installation")
+@pytest.mark.parametrize(("host_id", "app_name"), [("agy", "Antigravity.app"), ("wb", "WorkBuddy.app")])
+def test_standalone_auto_detects_macos_app_bundles(
+    host_id: str, app_name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    executable = _require_macos_app_executable(app_name)
+    assert executable.is_file() and os.access(executable, os.X_OK)
+
+    inst = _load_script_module("_t1p_macos_host_discovery", INSTALL_PY)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    monkeypatch.setenv("PATH", str(bin_dir))
     data_home = tmp_path / "data"
     config_home = tmp_path / "config"
     assert inst.main([
@@ -229,11 +273,9 @@ def test_standalone_auto_detects_macos_app_bundles(
         "--data-home", str(data_home), "--config-home", str(config_home),
     ]) == 0
     plan = json.loads(capsys.readouterr().out)["plan"]
-    assert plan["selected_hosts"] == (["agy", "wb"] if platform == "darwin" else [])
-    detections = {item["host_id"]: item for item in plan["detections"]}
-    for host_id, executable in executables.items():
-        expected = str(executable) if platform == "darwin" else None
-        assert detections[host_id]["binary_path"] == expected
+    assert host_id in plan["selected_hosts"]
+    detection = next(item for item in plan["detections"] if item["host_id"] == host_id)
+    assert detection["installed"] and Path(detection["binary_path"]) == executable
     assert not data_home.exists() and not config_home.exists()
 
 
@@ -296,11 +338,7 @@ def test_t1p_02_non_ascii_win32_wrapper_handoff_uses_signed_python_sidecar(
 
 
 @pytest.mark.tier0
-def test_standalone_atomic_write_cleanup_and_windows_subprocess_path_validation(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Extend \\\\?\\ to atomic-write/lock boundaries and fail fast before slot build on MAX_PATH breach."""
+def test_standalone_atomic_write_cleans_up_after_failed_replace(tmp_path: Path) -> None:
     inst = _load_script_module("_t1p_install_mod_03", INSTALL_PY)
 
     atomic_target = tmp_path / "nested" / "atomic.json"
@@ -314,54 +352,64 @@ def test_standalone_atomic_write_cleanup_and_windows_subprocess_path_validation(
     assert blocked_target.is_dir()
     assert set(atomic_target.parent.iterdir()) == {atomic_target, blocked_target}
 
-    monkeypatch.setattr(inst, "_is_nt_platform", lambda: True)
-    monkeypatch.setattr(inst, "_win_long_paths_enabled", lambda: False)
 
-    # (b) Win11 Case 1a length (101-char MINDIE_DATA_HOME) MUST pass pre-build validation
-    ok_root = Path("C:\\" + "a" * 98)
-    ok_slot = ok_root / "runtime" / "runtimes" / "win32-x86_64-py313-0.2.0-908c716d"
-    inst._validate_win_subprocess_paths(
-        venv_dir=ok_slot / ".venv",
-        cand_py=ok_slot / ".venv" / "Scripts" / "python.exe",
-        signed_python=Path(r"C:\Python313\python.exe"),
-        wh_dir=Path(r"C:\Temp\wh"),
-        shim_path=ok_root / "current" / "mindie_shim.py",
-        wrapper_path=ok_root / "bin" / "mindie-agent.cmd",
-        uv_cache=ok_root / "uv-cache",
-        uv_bin=Path(r"C:\Tools\uv.exe"),
-    )
+@pytest.mark.tier0
+@pytest.mark.parametrize(("label", "limit"), [("venv_dir", 248), ("slot_python", 260)])
+def test_standalone_windows_path_length_boundaries(label: str, limit: int) -> None:
+    inst = _load_script_module("_t1p_win_path_boundaries", INSTALL_PY)
+    parent = "C:\\workspace\\"
+    leaf = "a" * (limit - len(parent) - 1)
+    short_path = Path(inst.to_win_extended_path(parent + leaf, force=True))
+    long_path = Path(inst.to_win_extended_path(parent + leaf + "a", force=True))
+    assert str(long_path).startswith("\\\\?\\C:\\")
+    inst._check_win_path_length(label, short_path, limit)
+    with pytest.raises(inst._InstallCliError, match=rf"'{label}'.*\({limit} >= {limit} chars") as blocked:
+        inst._check_win_path_length(label, long_path, limit)
+    assert blocked.value.error_code == "LONG_PATH_EXCEEDED"
+    assert blocked.value.exit_code == 10
 
-    # (c) Data root fitting <260 (205 chars) that pushes .venv >= 248 / python.exe >= 260 fails fast!
-    deep_root = Path("C:\\" + "d" * 202)
-    assert len(str(deep_root)) < 260
-    deep_slot = deep_root / "runtime" / "runtimes" / "win32-x86_64-py313-0.2.0-908c716d"
-    with pytest.raises(inst._InstallCliError) as exc_val:
+
+@pytest.mark.tier0
+def test_standalone_subprocess_path_validation_uses_native_policy(tmp_path: Path) -> None:
+    inst = _load_script_module("_t1p_win_subprocess_paths", INSTALL_PY)
+
+    def validate(root: Path) -> None:
+        venv = root / "runtime" / "runtimes" / "win32-x86_64-py313-0.2.0-908c716d" / ".venv"
         inst._validate_win_subprocess_paths(
-            venv_dir=deep_slot / ".venv",
-            cand_py=deep_slot / ".venv" / "Scripts" / "python.exe",
+            venv_dir=venv,
+            cand_py=venv / "Scripts" / "python.exe",
             signed_python=Path(r"C:\Python313\python.exe"),
             wh_dir=Path(r"C:\Temp\wh"),
-            shim_path=deep_root / "current" / "mindie_shim.py",
-            wrapper_path=deep_root / "bin" / "mindie-agent.cmd",
-            uv_cache=deep_root / "uv-cache",
+            shim_path=root / "current" / "mindie_shim.py",
+            wrapper_path=root / "bin" / "mindie-agent.cmd",
+            uv_cache=root / "uv-cache",
+            uv_bin=Path(r"C:\Tools\uv.exe"),
         )
-    assert exc_val.value.error_code == "LONG_PATH_EXCEEDED"
-    assert exc_val.value.exit_code == 10
 
-    # (d) With LongPathsEnabled=1, validation allows deep_root
-    monkeypatch.setattr(inst, "_win_long_paths_enabled", lambda: True)
-    inst._validate_win_subprocess_paths(
-        venv_dir=deep_slot / ".venv",
-        cand_py=deep_slot / ".venv" / "Scripts" / "python.exe",
-        signed_python=Path(r"C:\Python313\python.exe"),
-        wh_dir=Path(r"C:\Temp\wh"),
-        shim_path=deep_root / "current" / "mindie_shim.py",
-        wrapper_path=deep_root / "bin" / "mindie-agent.cmd",
-        uv_cache=deep_root / "uv-cache",
-    )
+    validate(Path("C:\\" + "a" * 98))
+    deep_root = Path("C:\\" + "d" * 202)
+    long_paths_enabled = True
+    if os.name == "nt":
+        import winreg
 
-    monkeypatch.setattr(inst, "_win_long_paths_enabled", lambda: False)
-    long_data = tmp_path / ("x" * 100) / ("y" * 100) / ("z" * 100)
+        try:
+            with winreg.OpenKey(
+                winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\FileSystem"
+            ) as key:
+                long_paths_enabled = winreg.QueryValueEx(key, "LongPathsEnabled")[0] == 1
+        except FileNotFoundError:
+            long_paths_enabled = False
+
+    if long_paths_enabled:
+        validate(deep_root)
+        return
+
+    with pytest.raises(inst._InstallCliError, match="'venv_dir'") as blocked:
+        validate(deep_root)
+    assert blocked.value.error_code == "LONG_PATH_EXCEEDED"
+    assert blocked.value.exit_code == 10
+
+    long_data = tmp_path / ("x" * max(1, 248 - len(str(tmp_path)) - 1))
     wheelhouse = tmp_path / "wheelhouse"
     _build_synthetic_wheel(wheelhouse, "0.2.0")
     opts = inst._parse_cli_args(
@@ -370,11 +418,10 @@ def test_standalone_atomic_write_cleanup_and_windows_subprocess_path_validation(
             "--data-home", str(long_data), "--config-home", str(tmp_path / "config"),
         ]
     )
-    with pytest.raises(inst._InstallCliError) as blocked:
+    with pytest.raises(inst._InstallCliError, match="'data_home'") as blocked:
         inst._run_standalone_install(opts, 0.0)
     assert blocked.value.error_code == "LONG_PATH_EXCEEDED"
-    assert not (long_data / "runtime" / "runtimes").exists()
-    assert not (long_data / "current" / "mindie_shim.py").exists()
+    assert not long_data.exists()
 
 
 # ---------------------------------------------------------------------------

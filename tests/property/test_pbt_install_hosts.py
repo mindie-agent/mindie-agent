@@ -29,7 +29,7 @@ from typing import Any
 import pytest
 from mindie_agent.core.outcome import ExitCode, OutcomeState, PreconditionError
 from mindie_agent.core.platform import PlatformKind
-from mindie_agent.install.api import ALL_HOST_IDS, HostDetection, HostId, HostInstallReceipt
+from mindie_agent.install.api import ALL_HOST_IDS, HostDetection, HostId
 from mindie_agent.install.channel import (
     CHANNEL_CACHE_ENTRY_SCHEMA,
     _channel_cache_path,
@@ -361,7 +361,7 @@ def _gen_channel_cache_case(rng: random.Random) -> dict[str, Any]:
 
 
 def _gen_omp_symlink_case(rng: random.Random) -> dict[str, Any]:
-    pkg_layout = rng.choice(("omp_extensions", "omp_multi_extensions", "main_field", "default_index"))
+    pkg_layout = rng.choice(("omp_extensions", "omp_multi_extensions"))
     registry_mode = rng.choice(("nm_and_pkg_json", "nm_and_lock_json"))
     fault_mode = rng.choice(
         (
@@ -382,38 +382,6 @@ def _gen_omp_symlink_case(rng: random.Random) -> dict[str, Any]:
         "fault_mode": fault_mode,
         "token": f"{rng.randint(1000, 9999)}",
     }
-
-
-class _StubHostDriver:
-    """Deterministic per-host stub driver that mutates only its own MindIE marker file."""
-
-    def __init__(self, host_id: HostId, cfg_dir: Path, calls: list[HostId]) -> None:
-        self.host_id: HostId = host_id
-        self._cfg_dir = cfg_dir
-        self._calls = calls
-
-    def detect(self) -> HostDetection:
-        return HostDetection(
-            host_id=self.host_id,
-            installed=True,
-            binary_path=None,
-            config_dir=self._cfg_dir,
-            detected_version="1.0.0",
-        )
-
-    def uninstall(self, detection: HostDetection, *, dry_run: bool = False) -> HostInstallReceipt:
-        self._calls.append(self.host_id)
-        marker = self._cfg_dir / "mindie_marker.json"
-        touched: tuple[Path, ...] = (marker,) if marker.exists() else ()
-        if not dry_run and marker.exists():
-            marker.unlink()
-        return HostInstallReceipt(
-            host_id=self.host_id,
-            outcome=OutcomeState.SUCCEEDED,
-            written_paths=touched,
-            verified=True,
-            message=f"unregistered {self.host_id}",
-        )
 
 
 @pytest.mark.tier1
@@ -700,7 +668,9 @@ def test_pbt_p0_2_uninstall_purge_data_root_ownership_safety(
 
 
 @pytest.mark.tier1
-def test_pbt_p1_1_scoped_host_uninstall_preserves_shared_runtime_and_other_hosts(tmp_path: Path) -> None:
+def test_pbt_p1_1_scoped_host_uninstall_preserves_shared_runtime_and_other_hosts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """P1-1: Scoped uninstall --host <subset> preserves shared shims/pointers/slots/other hosts and rejects --purge-data."""
     counter = [0]
 
@@ -715,16 +685,33 @@ def test_pbt_p1_1_scoped_host_uninstall_preserves_shared_runtime_and_other_hosts
         _seed_mindie_data_home(data_home, slot_names=sample["slots"])
         _seed_mindie_config_home(config_home)
 
-        calls: list[HostId] = []
-        drivers: dict[HostId, _StubHostDriver] = {}
-        for hid in ALL_HOST_IDS:
+        config_env = {
+            "codex": "CODEX_HOME",
+            "cc": "CLAUDE_CONFIG_DIR",
+            "agy": "AGY_HOME",
+            "dsh": "DSH_HOME",
+            "kimi": "KIMI_HOME",
+            "wb": "WORKBUDDY_HOME",
+            "oc": "OPENCODE_CONFIG_DIR",
+            "omp": "OMP_HOME",
+        }
+        # Seed real owned paths or registry entries that each driver unregisters.
+        managed_paths = {
+            "codex": ("plugins/mindie-agent-bundle/manifest.json", None),
+            "cc": ("plugins/mindie-agent/manifest.json", None),
+            "agy": ("plugins/mindie-agent/manifest.json", None),
+            "dsh": ("plugins/mindie-agent/manifest.json", None),
+            "kimi": ("mcp.json", {"mcpServers": {"mindie-agent": {"command": "mindie"}, "user": {}}}),
+            "wb": ("plugins/mindie-agent/manifest.json", None),
+            "oc": ("plugins/mindie-agent/manifest.json", None),
+            "omp": ("plugins/omp-plugins.lock.json", {"plugins": {"mindie-agent": {"path": "managed"}, "user": {}}}),
+        }
+        for hid, (relative, registry) in managed_paths.items():
             hdir = hosts_root / hid
-            hdir.mkdir(parents=True, exist_ok=True)
-            (hdir / "user_settings.json").write_text(
-                json.dumps({"host": hid, "user_owned": True}) + "\n", encoding="utf-8"
-            )
-            (hdir / "mindie_marker.json").write_text(json.dumps({"host": hid}) + "\n", encoding="utf-8")
-            drivers[hid] = _StubHostDriver(hid, hdir, calls)
+            managed = hdir / relative
+            managed.parent.mkdir(parents=True)
+            (hdir / "user_settings.json").write_text('{"user_owned": true}\n', encoding="utf-8")
+            managed.write_text(json.dumps(registry or {"name": "mindie-agent"}), encoding="utf-8")
 
         selected: tuple[HostId, ...] = sample["selected"]
         selected_set = set(selected)
@@ -734,49 +721,47 @@ def test_pbt_p1_1_scoped_host_uninstall_preserves_shared_runtime_and_other_hosts
         before_cfg = _snapshot_tree(config_home)
         before_all_hosts = {hid: _snapshot_tree(hosts_root / hid) for hid in ALL_HOST_IDS}
 
-        # Scoped --host + --purge-data MUST be rejected before touching ANY host or file.
-        with pytest.raises(PreconditionError) as exc_info:
-            uninstall_mindie_agent(
-                UninstallOptions(
-                    hosts=host_args,
-                    purge_data=True,
-                    data_home=data_home,
-                    config_home=config_home,
-                ),
-                host_installers=drivers,
-            )
-        assert exc_info.value.error_code == "SCOPED_HOST_PURGE_FORBIDDEN"
-        assert calls == [], f"No host driver may run on rejected scoped purge, ran: {calls}"
-        assert _snapshot_tree(data_home) == before_data
-        assert _snapshot_tree(config_home) == before_cfg
-        for hid in ALL_HOST_IDS:
-            assert _snapshot_tree(hosts_root / hid) == before_all_hosts[hid]
+        with monkeypatch.context() as env:
+            env.setenv("HOME", str(case_dir / "home"))
+            env.setenv("USERPROFILE", str(case_dir / "home"))
+            env.setenv("MINDIE_DATA_HOME", str(data_home))
+            env.setenv("PATH", str(case_dir / "empty-bin"))
+            for hid, key in config_env.items():
+                env.setenv(key, str(hosts_root / hid))
 
-        # Scoped --host without --purge-data unregisters ONLY selected hosts and leaves all shared state untouched.
-        receipt = uninstall_mindie_agent(
-            UninstallOptions(
-                hosts=host_args,
-                purge_data=False,
-                data_home=data_home,
-                config_home=config_home,
-            ),
-            host_installers=drivers,
-        )
+            with pytest.raises(PreconditionError) as exc_info:
+                uninstall_mindie_agent(UninstallOptions(
+                    hosts=host_args, purge_data=True, data_home=data_home, config_home=config_home,
+                ))
+            assert exc_info.value.error_code == "SCOPED_HOST_PURGE_FORBIDDEN"
+            assert _snapshot_tree(data_home) == before_data
+            assert _snapshot_tree(config_home) == before_cfg
+            assert {hid: _snapshot_tree(hosts_root / hid) for hid in ALL_HOST_IDS} == before_all_hosts
+
+            receipt = uninstall_mindie_agent(UninstallOptions(
+                hosts=host_args, data_home=data_home, config_home=config_home,
+            ))
         assert receipt.outcome is OutcomeState.SUCCEEDED
         assert receipt.exit_code is ExitCode.OK
         assert receipt.removed_paths == ()
         assert receipt.removed_slots == ()
         assert receipt.skipped_in_use == ()
         assert tuple(hr.host_id for hr in receipt.host_receipts) == selected
-        assert set(calls) == selected_set
 
         assert _snapshot_tree(data_home) == before_data, "Scoped host uninstall modified shared data_home/shims/slots"
         assert _snapshot_tree(config_home) == before_cfg, "Scoped host uninstall modified config_home"
 
         for hid in ALL_HOST_IDS:
             if hid in selected_set:
-                assert not (hosts_root / hid / "mindie_marker.json").exists()
-                assert (hosts_root / hid / "user_settings.json").is_file()
+                relative, registry = managed_paths[hid]
+                managed = hosts_root / hid / relative
+                if registry is None:
+                    assert not managed.exists()
+                else:
+                    field = next(iter(registry))
+                    assert json.loads(managed.read_text(encoding="utf-8")) == {field: {"user": {}}}
+                user_settings = hosts_root / hid / "user_settings.json"
+                assert user_settings.read_text(encoding="utf-8") == '{"user_owned": true}\n'
             else:
                 assert _snapshot_tree(hosts_root / hid) == before_all_hosts[hid], (
                     f"Unselected host {hid!r} was modified during scoped uninstall of {selected}"
@@ -991,6 +976,7 @@ def test_pbt_p2_3_strict_omp_symlink_target_verification(
         cfg_dir.mkdir(parents=True, exist_ok=True)
 
         import sys
+
         from mindie_agent.install.hosts import build_host_mcp_command
         from mindie_agent.install.shim import write_shim_and_wrapper
 
@@ -1003,10 +989,10 @@ def test_pbt_p2_3_strict_omp_symlink_target_verification(
         )
         shim_path = shim_res.shim_path
 
-        fake_omp_bin = case_dir / "bin" / "omp"
-        fake_omp_bin.parent.mkdir(parents=True, exist_ok=True)
-        fake_omp_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-        fake_omp_bin.chmod(0o755)
+        omp_command = case_dir / "bin" / "omp"
+        omp_command.parent.mkdir(parents=True, exist_ok=True)
+        omp_command.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        omp_command.chmod(0o755)
 
         tok = sample["token"]
         mcp_cmd = build_host_mcp_command(
@@ -1031,31 +1017,14 @@ def test_pbt_p2_3_strict_omp_symlink_target_verification(
         vendor_entry.write_text("export const ok = true;\n", encoding="utf-8")
 
         layout = sample["pkg_layout"]
-        if layout == "omp_extensions":
-            ext_rels = (f"./src/ext_{tok}.ts",)
-            pkg_doc: dict[str, Any] = {
-                "name": "@mindie-agent/omp-plugin",
-                "version": "0.1.0",
-                "omp": {"extensions": list(ext_rels)},
-            }
-        elif layout == "omp_multi_extensions":
-            ext_rels = ("./index.ts", f"./src/extra_{tok}.ts")
-            pkg_doc = {
-                "name": "@mindie-agent/omp-plugin",
-                "version": "0.1.0",
-                "omp": {"extensions": list(ext_rels)},
-            }
-        elif layout == "main_field":
-            ext_rels = (f"./main_{tok}.ts",)
-            pkg_doc = {
-                "name": "@mindie-agent/omp-plugin",
-                "version": "0.1.0",
-                "main": ext_rels[0],
-            }
-        else:
-            ext_rels = ("./index.ts",)
-            pkg_doc = {"name": "@mindie-agent/omp-plugin", "version": "0.1.0"}
-
+        ext_rels = (f"./src/ext_{tok}.ts",)
+        if layout == "omp_multi_extensions":
+            ext_rels = ("./index.ts", *ext_rels)
+        pkg_doc = {
+            "name": "@mindie-agent/omp-plugin",
+            "version": "0.1.0",
+            "omp": {"extensions": list(ext_rels)},
+        }
         (plugin_dir / "package.json").write_text(json.dumps(pkg_doc, indent=2) + "\n", encoding="utf-8")
         for rel in ext_rels:
             ext_fp = plugin_dir / rel
@@ -1066,15 +1035,15 @@ def test_pbt_p2_3_strict_omp_symlink_target_verification(
         nm_link.parent.mkdir(parents=True, exist_ok=True)
         os.symlink(plugin_dir, nm_link)
 
-        reg_mode = sample["registry_mode"]
-        if reg_mode == "nm_and_pkg_json":
+        lock = {
+            "plugins": {
+                pkg_doc["name"]: {"path": str(plugin_dir), "enabled": True, "version": pkg_doc["version"]},
+            },
+        }
+        (cfg_dir / "plugins" / "omp-plugins.lock.json").write_text(json.dumps(lock), encoding="utf-8")
+        if sample["registry_mode"] == "nm_and_pkg_json":
             (cfg_dir / "plugins" / "package.json").write_text(
-                json.dumps({"dependencies": {"@mindie-agent/omp-plugin": f"file:{plugin_dir}"}}) + "\n",
-                encoding="utf-8",
-            )
-        elif reg_mode == "nm_and_lock_json":
-            (cfg_dir / "plugins" / "omp-plugins.lock.json").write_text(
-                json.dumps({"plugins": {"@mindie-agent/omp-plugin": {"path": str(plugin_dir), "enabled": True}}}) + "\n",
+                json.dumps({"dependencies": {pkg_doc["name"]: f"file:{plugin_dir}"}}) + "\n",
                 encoding="utf-8",
             )
 
@@ -1082,7 +1051,7 @@ def test_pbt_p2_3_strict_omp_symlink_target_verification(
         detection = HostDetection(
             host_id="omp",
             installed=True,
-            binary_path=fake_omp_bin,
+            binary_path=omp_command,
             config_dir=cfg_dir,
             detected_version="19.3.0",
         )

@@ -30,23 +30,32 @@ import argparse
 import concurrent.futures
 import json
 import os
-import re
 import sqlite3
 import stat
+import subprocess
 import sys
+import tarfile
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
 from mindie_agent.coord.machines import MachinesRegistryError, _read_raw_document, machine_from_dict
 from mindie_agent.core.consent import ConsentState, read_consent
 from mindie_agent.core.observability import record_degraded
-from mindie_agent.core.outcome import Deadline, ExitCode, MindieCoreError, OutcomeState, PreconditionError
+from mindie_agent.core.outcome import (
+    Deadline,
+    ExitCode,
+    MindieCoreError,
+    OutcomeState,
+    PreconditionError,
+    StateCorruptError,
+)
 from mindie_agent.core.platform import (
     PlatformKind,
     current_platform,
+    is_win_long_paths_enabled,
     is_wsl_drvfs,
     resolve_config_home,
     resolve_data_home,
@@ -55,22 +64,21 @@ from mindie_agent.core.platform import (
     resolve_exp_ledger_path,
     resolve_machines_path,
     resolve_reporter_db_path,
-    which_native,
 )
 from mindie_agent.core.process import ProcessSpec, run_owned
-from mindie_agent.core.runtime import RuntimeVersionInfo, runtime_version_info
+from mindie_agent.core.runtime import (
+    RuntimeVersionInfo,
+    loaded_version,
+    platform_abi_key,
+    runtime_version_info,
+)
 from mindie_agent.core.sqlite import SqlitePolicy, open_database
-from mindie_agent.install.api import HostHealthItem, HostId, HostInstaller
+from mindie_agent.install.api import HostDetection, HostHealthItem, HostId, HostInstaller
 from mindie_agent.install.installer import load_host_installers
 from mindie_agent.install.shim import verify_shim_readonly
-from mindie_agent.install.updater import (
-    _read_corpora_manifest_version,
-    read_pointers,
-    read_update_state,
-    slot_python_path,
-)
+from mindie_agent.install.updater import read_pointers, read_update_state, slot_python_path
 from mindie_agent.knowledge.snapshot import (
-    COMPACT_FEED_MANIFEST_NAME,
+    read_bundled_feed,
     resolve_active_feeds_root,
     scan_nodes_tree,
 )
@@ -106,6 +114,9 @@ class DoctorCheckItem:
     remediation: str | None = None
     error_code: str | None = None
     machine_errors: tuple[tuple[str, str], ...] = ()
+    execution_backend: str | None = None
+    offload_recommended: bool | None = None
+    severity: Literal["ok", "info", "warn", "error"] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,8 +132,10 @@ class DoctorReport:
     hosts: tuple[HostHealthItem, ...]
     elapsed_ms: float
     schema: Literal["mindie-doctor-report/1"] = DOCTOR_REPORT_SCHEMA
+    host_detections: tuple[HostDetection, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
+        executables = {item.host_id: item.binary_path is not None for item in self.host_detections}
         return {
             "schema": self.schema,
             "ok": self.ok,
@@ -146,6 +159,14 @@ class DoctorReport:
                     "remediation": item.remediation,
                     "error_code": item.error_code,
                     **({"machine_errors": dict(item.machine_errors)} if item.machine_errors else {}),
+                    **(
+                        {
+                            "execution_backend": item.execution_backend,
+                            "offload_recommended": item.offload_recommended,
+                            "severity": item.severity,
+                        }
+                        if item.name == "offload_readiness" else {}
+                    ),
                 }
                 for item in self.checks
             ],
@@ -155,30 +176,110 @@ class DoctorReport:
                     "status": h.status,
                     "details": h.details,
                     "remediation": h.remediation,
+                    "unregistered_profiles": list(h.unregistered_profiles),
+                    "native_discovery": h.native_discovery,
+                    "executable_present": executables.get(h.host_id),
                 }
                 for h in self.hosts
             ],
         }
 
 
-def _check_drvfs(data_home: Path, diagnostics_root: Path) -> DoctorCheckItem:
+def _check_drvfs(
+    data_home: Path,
+    diagnostics_root: Path,
+    *,
+    config_home: Path | None = None,
+    cache_home: Path | None = None,
+    mountinfo_path: Path | None = None,
+) -> DoctorCheckItem:
+    def _on_drvfs(path: Path) -> bool:
+        return is_wsl_drvfs(path) if mountinfo_path is None else is_wsl_drvfs(path, mountinfo_path=mountinfo_path)
+
     flagged: list[str] = []
-    if is_wsl_drvfs(data_home):
+    if _on_drvfs(data_home):
         flagged.append(f"MINDIE_DATA_HOME={data_home}")
-    if is_wsl_drvfs(diagnostics_root):
+    if _on_drvfs(diagnostics_root):
         flagged.append(f"MINDIE_DIAGNOSTICS_ROOT={diagnostics_root}")
+    if config_home is not None and _on_drvfs(config_home):
+        flagged.append(f"MINDIE_CONFIG_HOME={config_home}")
+    if cache_home is not None and _on_drvfs(cache_home):
+        flagged.append(f"MINDIE_CACHE_HOME={cache_home}")
     if flagged:
         return DoctorCheckItem(
             name="drvfs",
             status="fail",
-            details=f"Writable runtime/SQLite paths resolve onto WSL2 DrvFS: {', '.join(flagged)}",
-            remediation="Move MINDIE_DATA_HOME to a native Linux path (e.g. ~/.local/share/mindie-agent).",
+            details=f"Writable runtime/SQLite/lock paths resolve onto WSL2 DrvFS: {', '.join(flagged)}",
+            remediation="Move MINDIE_DATA_HOME (and config/cache roots) to a native Linux path (e.g. ~/.local/share/mindie-agent).",
             error_code="DRVFS_UNSUPPORTED",
         )
     return DoctorCheckItem(
         name="drvfs",
         status="ok",
-        details="Runtime and diagnostics paths are not on WSL2 DrvFS.",
+        details="Runtime, config, cache, and diagnostics paths are not on WSL2 DrvFS.",
+    )
+
+
+def _read_win_smart_app_control_state() -> str:
+    """Read Windows Smart App Control policy state (0=off, 1=enforced, 2=evaluation) read-only."""
+    if sys.platform != "win32":
+        return "unavailable"
+    try:
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\CI\Policy",
+        ) as key:
+            val, _ = winreg.QueryValueEx(key, "VerifiedAndReputablePolicyState")
+    except TimeoutError:
+        raise
+    except OSError:
+        return "unavailable"
+    mapping = {0: "off", 1: "enforced", 2: "evaluation"}
+    return mapping.get(int(val), f"unknown({val})") if isinstance(val, int) else "unavailable"
+
+
+def _check_windows_runtime(data_home: Path, plat: PlatformKind) -> DoctorCheckItem | None:
+    """Read-only Windows 11 environment readiness check (Smart App Control, Long Paths, UTF-8)."""
+    if plat is not PlatformKind.WIN32:
+        return None
+    import locale
+
+    sac_state = _read_win_smart_app_control_state()
+    long_paths = is_win_long_paths_enabled()
+    stdout_enc = (getattr(sys.stdout, "encoding", None) or "unknown").lower()
+    pref_enc = (locale.getpreferredencoding(False) or "unknown").lower()
+    utf8_mode = bool(getattr(sys.flags, "utf8_mode", 0)) or os.environ.get("PYTHONUTF8") == "1"
+    data_len = len(str(data_home))
+
+    parts = [
+        f"smart_app_control={sac_state}",
+        f"long_paths={'enabled' if long_paths else 'disabled'}",
+        f"stdio={stdout_enc}",
+        f"locale={pref_enc}",
+        f"utf8_mode={'on' if utf8_mode else 'off'}",
+    ]
+    remediations: list[str] = []
+    status: _CheckStatus = "ok"
+
+    if sac_state == "enforced":
+        parts.append("venv_strategy=stdlib_signed_python")
+    if not long_paths and data_len > 140:
+        status = "warn"
+        remediations.append(
+            "Enable Windows LongPathsEnabled or choose a shorter MINDIE_DATA_HOME to avoid MAX_PATH (WinError 206)."
+        )
+    if not utf8_mode and stdout_enc not in ("utf-8", "utf8"):
+        remediations.append(
+            "Set PYTHONUTF8=1 (or use UTF-8 console) if piping non-ASCII output in Windows PowerShell 5.1."
+        )
+
+    return DoctorCheckItem(
+        name="windows_runtime",
+        status=status,
+        details=", ".join(parts),
+        remediation=" ".join(remediations) if remediations else None,
     )
 
 
@@ -319,17 +420,16 @@ def _check_sqlite_databases(
     )
     summaries: list[str] = []
     failures: list[str] = []
+    live_wal: list[str] = []
 
     for label, db_path in candidates:
         if deadline.is_expired():
             failures.append(f"{label}:timeout")
             break
-        policy = SqlitePolicy(
-            create=False,
-            readonly=True,
-            busy_timeout_ms=1000,
-            sealed_snapshot=not any(Path(f"{db_path}-{suffix}").exists() for suffix in ("shm", "wal")),
-        )
+        if _has_wal_sidecars(db_path):
+            live_wal.append(label)
+            continue
+        policy = SqlitePolicy(create=False, readonly=True, busy_timeout_ms=1000, sealed_snapshot=True)
         try:
             conn = open_database(db_path, policy=policy, deadline=deadline)
         except TimeoutError:
@@ -344,7 +444,7 @@ def _check_sqlite_databases(
         try:
             mode = conn.execute("PRAGMA journal_mode;").fetchone()
             journal = str(mode[0]).lower() if mode else "unavailable"
-            if journal == "delete" and not any(Path(f"{db_path}-{suffix}").exists() for suffix in ("shm", "wal")):
+            if journal == "delete":
                 # SQLite reports DELETE on immutable handles. Read the file-format version bytes
                 # to verify persisted WAL mode without creating sidecars.
                 with db_path.open("rb") as db_file:
@@ -381,6 +481,10 @@ def _check_sqlite_databases(
             remediation="Inspect or back up and rebuild the affected SQLite database; doctor never auto-unlinks.",
             error_code="SQLITE_UNHEALTHY",
         )
+    if live_wal:
+        return DoctorCheckItem(
+            "sqlite", "warn", f"Live WAL checks skipped for {', '.join(live_wal)}. {', '.join(summaries)}",
+        )
     return DoctorCheckItem(
         name="sqlite",
         status="ok",
@@ -388,51 +492,31 @@ def _check_sqlite_databases(
     )
 
 
+def _has_wal_sidecars(db_path: Path) -> bool:
+    return any(Path(f"{db_path}-{suffix}").exists() for suffix in ("shm", "wal"))
+
+
 def _check_kb_corpora(kb_home: Path) -> DoctorCheckItem:
-    """Verify the configured active release with the Knowledge feed reader."""
-    override = os.environ.get("MINDIE_KB_FEEDS_ROOT", "").strip()
-    pointer = kb_home / "feeds" / "active-pointer.json"
-    location = Path(override).expanduser() if override else pointer
+    """Verify the feed selected by the Knowledge read path."""
+    location = kb_home / "feeds" / "active-pointer.json"
     try:
-        try:
-            location.lstat()
-        except FileNotFoundError:
-            if override:
-                raise
+        release, _, version = resolve_active_feeds_root(kb_home, read_only=True)
+        if release is None:
             return DoctorCheckItem(
-                "kb_corpora", "warn", f"No active feed at {pointer}.",
+                "kb_corpora", "warn", "No knowledge feed available.",
                 "Run `mindie kb sync --offline-bundle <archive>` or reinstall with corpora.",
             )
-        release, release_sha, pointer_version = resolve_active_feeds_root(
-            kb_home, allow_repo_fallback=False,
-        )
-        if release is None or (override and release != location.resolve(strict=True)):
-            raise ValueError(f"active feed release {release_sha or 'identity unavailable'} cannot be resolved")
         location = release
-        if not override:
-            feed_dir = pointer.parent.resolve()
-            if not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", release_sha) or release.resolve() not in (
-                feed_dir / "r" / release_sha[:16], feed_dir / "releases" / release_sha,
-            ):
-                raise ValueError(f"active release directory does not match its identity {release_sha!r}")
-        version = _read_corpora_manifest_version(release)
-        if release_sha and version != pointer_version:
-            raise ValueError(f"release {release_sha} has corpus version {version}; pointer declares {pointer_version}")
-        compact_path = release / COMPACT_FEED_MANIFEST_NAME
-        try:
-            compact_mode = compact_path.lstat().st_mode
-        except FileNotFoundError:
-            if (release / "n").is_dir():
-                raise ValueError(f"Compact feed units lack {compact_path.name}") from None
+        if release.is_file():
+            units, _, version = read_bundled_feed(release)
         else:
-            if not stat.S_ISREG(compact_mode):
-                raise ValueError(f"Compact metadata is not a regular file: {compact_path}")
-        count = len(scan_nodes_tree(release, source_layer="feed"))
+            units = scan_nodes_tree(release, source_layer="feed")
+        count = len(units)
         if not count:
             raise ValueError("active release contains no valid feed units")
     except TimeoutError:
         raise
-    except (OSError, ValueError, MindieCoreError) as exc:
+    except (OSError, ValueError, MindieCoreError, tarfile.TarError) as exc:
         return DoctorCheckItem(
             "kb_corpora", "fail", f"Active KB feed at {location}: {exc}",
             "Resync the configured feed or reinstall with a verified corpus archive.", "KB_FEED_INVALID",
@@ -513,6 +597,7 @@ def _check_remote(
     config_home: Path,
     deadline: Deadline,
     *,
+    ssh_bin: str | None,
     probe_ssh: bool = True,
 ) -> DoctorCheckItem:
     machines_path = resolve_machines_path(config_home)
@@ -561,21 +646,29 @@ def _check_remote(
             details="machines.json present with 0 configured remote targets.",
         )
 
-    try:
-        ssh_bin_str = discover_ssh_binary()
-    except RemoteError:
-        return DoctorCheckItem(
-            name="remote",
-            status="warn",
-            details=f"{len(targets)} remote target(s) configured, but native `ssh` binary not found on PATH.",
-            remediation="Install OpenSSH client to enable remote checks.",
-        )
+    readable_identities = 0
+    unreadable_identities: list[str] = []
+    for label, spec in targets:
+        if spec.identity_file is not None:
+            identity = Path(spec.identity_file)
+            if identity.is_file() and os.access(identity, os.R_OK):
+                readable_identities += 1
+            else:
+                unreadable_identities.append(label)
+    ambient = len(targets) - readable_identities - len(unreadable_identities)
+    credentials = (
+        f"{len(targets)} remote target(s) configured; "
+        f"readable identity files={readable_identities}; "
+        f"missing or unreadable identity files={len(unreadable_identities)}; "
+        f"credentials unverified for {ambient} target(s) without an identity file"
+    )
 
-    if not probe_ssh:
+    if not probe_ssh or ssh_bin is None:
         return DoctorCheckItem(
             name="remote",
-            status="ok",
-            details=f"{len(targets)} remote target(s) configured; ssh={ssh_bin_str}.",
+            status="warn" if unreadable_identities or (probe_ssh and ssh_bin is None) else "info",
+            details=f"{credentials}; authenticated SSH reachability not checked.",
+            remediation="Install OpenSSH client to enable remote checks." if ssh_bin is None else None,
         )
 
     def _probe_one(label: str, spec: TargetSpec) -> tuple[str, bool, str]:
@@ -586,13 +679,14 @@ def _check_remote(
         probe_deadline = Deadline.from_timeout(min(remaining, 4.0), cleanup_grace_s=0.2)
         try:
             ssh_argv = build_ssh_argv(
-                spec, "true", ssh_bin=ssh_bin_str, disable_mux=True, connect_timeout_s=connect_s,
+                spec, "true", ssh_bin=ssh_bin, disable_mux=True, connect_timeout_s=connect_s,
             )
         except RemoteError as exc:
             return label, False, f"{label}:{exc.code}"
         res = run_owned(
             ProcessSpec(
-                argv=tuple(ssh_argv),
+                # OpenSSH uses the first value for each option. Probe only already-trusted hosts.
+                argv=(ssh_argv[0], "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no", *ssh_argv[1:]),
                 deadline=probe_deadline,
                 max_capture_bytes=8192,
             )
@@ -617,13 +711,13 @@ def _check_remote(
         return DoctorCheckItem(
             name="remote",
             status="warn",
-            details=f"reachable={len(reachable)}/{len(targets)} ({', '.join(unreachable)})",
-            remediation="Verify SSH keys in $MINDIE_CONFIG_HOME/ssh and network connectivity.",
+            details=f"{credentials}; authenticated SSH={len(reachable)}/{len(targets)} ({', '.join(unreachable)}).",
+            remediation="Verify SSH credentials, trusted host keys, and network connectivity.",
         )
     return DoctorCheckItem(
         name="remote",
         status="ok",
-        details=f"All {len(reachable)} remote target(s) reachable via parallel BatchMode SSH.",
+        details=f"{credentials}; authenticated SSH={len(reachable)}/{len(targets)} via BatchMode.",
     )
 
 
@@ -633,6 +727,8 @@ def _check_diagnostics_status(
     data_home: Path,
     diagnostics_root: Path,
 ) -> DoctorCheckItem:
+    if _has_wal_sidecars(resolve_reporter_db_path(diagnostics_root)):
+        return DoctorCheckItem("diagnostics", "info", "Diagnostics status skipped while the reporter WAL is present.")
     try:
         from mindie_agent.diagnostics.bundle_doctor import run_diag_status
 
@@ -655,37 +751,61 @@ def _check_diagnostics_status(
         )
 
 
-def _check_offload_readiness(data_home: Path) -> DoctorCheckItem:
-    try:
-        from mindie_agent.core.host_spec import detect_host_spec
-        from mindie_agent.offload.router import LocalProbeSnapshot, collect_doctor_readiness
+def _check_offload_readiness() -> DoctorCheckItem:
+    from mindie_agent.core.host_spec import detect_host_spec
+    from mindie_agent.integrations.sim_adapter import sim_accel_status_readonly
+    from mindie_agent.offload.router import (
+        LocalProbeSnapshot,
+        OffloadRoutingError,
+        collect_doctor_readiness,
+    )
 
+    try:
         spec = detect_host_spec()
+        accel = sim_accel_status_readonly()
+        library_ready = bool(accel.get("ok") and accel.get("library_ready"))
+        raw_abi = accel.get("abi")
+        abi_ver = int(raw_abi) if library_ready and isinstance(raw_abi, int) and raw_abi > 0 else None
+        compiler_path = accel.get("compiler")
         gib = 1024.0 * 1024.0 * 1024.0
         snap = LocalProbeSnapshot(
             cpu_count=max(1, spec.cpu_count),
             total_ram_gib=round(spec.mem_total_bytes / gib, 3),
             available_ram_gib=round(spec.mem_available_bytes / gib, 3),
-            c11_accel_available=False,
-            c11_accel_active=False,
-            compiler_available=bool(which_native("clang") or which_native("gcc") or which_native("cc")),
-            compiler_name="clang" if which_native("clang") else ("gcc" if which_native("gcc") else None),
-            execution_backend="python_fallback",
+            c11_accel_available=library_ready,
+            c11_accel_active=library_ready and abi_ver is not None,
+            c11_abi_version=abi_ver,
+            compiler_available=bool(accel.get("toolchain_ready") or compiler_path),
+            compiler_name=Path(str(compiler_path)).name if compiler_path else None,
+            execution_backend="c11" if (library_ready and abi_ver is not None) else "python_fallback",
         )
-        del data_home
         rep = collect_doctor_readiness(include_remote=False, local_probe=snap)
-        local_ok = bool(getattr(rep, "severity", "ok") != "fail")
-        return DoctorCheckItem(
-            name="offload_readiness",
-            status="ok" if local_ok else "warn",
-            details=f"backend={getattr(rep, 'execution_backend', 'python_fallback')}, cpu={snap.cpu_count}",
-        )
-    except Exception as exc:
+    except TimeoutError:
+        raise
+    except (OffloadRoutingError, OSError, subprocess.SubprocessError) as exc:
         return DoctorCheckItem(
             name="offload_readiness",
             status="info",
             details=f"offload_readiness_unavailable:{type(exc).__name__}",
+            severity="info",
         )
+    return DoctorCheckItem(
+        name="offload_readiness",
+        status="warn" if rep.severity == "error" else rep.severity,
+        details=f"backend={rep.execution_backend}, cpu={rep.host_cpu_count}",
+        execution_backend=rep.execution_backend,
+        offload_recommended=rep.offload_recommended,
+        severity=rep.severity,
+    )
+
+
+def _check_gh() -> DoctorCheckItem:
+    from mindie_agent.diagnostics.bundle_doctor import _probe_gh_cli_readonly
+
+    installed, authenticated, _ = _probe_gh_cli_readonly()
+    if installed and authenticated:
+        return DoctorCheckItem("gh", "ok", "optional_ready")
+    return DoctorCheckItem("gh", "info", "optional_unconfigured")
 
 
 def _check_enterprise_network(deadline: Deadline) -> DoctorCheckItem:
@@ -740,24 +860,53 @@ def run_doctor_checks(
     kb_env = os.environ.get("MINDIE_KB_HOME", "").strip()
     kb_root = Path(kb_env).expanduser() if kb_env else base_data / "kb"
 
-    ver_info = runtime_version_info(data_home=base_data)
     checks: list[DoctorCheckItem] = []
-
-    checks.append(
-        DoctorCheckItem(
-            name="version",
-            status="warn" if ver_info.restart_required else "ok",
-            details=(
-                f"loaded={ver_info.loaded_version}, "
-                f"active_disk={ver_info.active_disk_version or 'none'}, "
-                f"abi={ver_info.platform_abi_key}, "
-                f"restart_required={ver_info.restart_required}"
-            ),
-            remediation="Restart your host session to load the newly active generation."
-            if ver_info.restart_required
-            else None,
+    try:
+        ver_info = runtime_version_info(data_home=base_data)
+    except TimeoutError:
+        raise
+    except (StateCorruptError, MindieCoreError, OSError) as exc:
+        ver_info = RuntimeVersionInfo(
+            loaded_version=loaded_version(),
+            active_disk_version=None,
+            active_slot_id=None,
+            previous_slot_id=None,
+            restart_required=False,
+            platform_abi_key=platform_abi_key(),
         )
-    )
+        checks.append(
+            DoctorCheckItem(
+                name="version",
+                status="fail",
+                details=(
+                    f"loaded={ver_info.loaded_version}, "
+                    f"active_disk=unavailable ({exc}), "
+                    f"abi={ver_info.platform_abi_key}"
+                ),
+                remediation=(
+                    exc.remediation
+                    if isinstance(exc, MindieCoreError) and exc.remediation
+                    else "Restore valid runtime pointers before updating or collecting slots."
+                ),
+                error_code=exc.error_code if isinstance(exc, MindieCoreError) else "STATE_CORRUPT",
+            )
+        )
+    else:
+        checks.append(
+            DoctorCheckItem(
+                name="version",
+                status="warn" if ver_info.restart_required else "ok",
+                details=(
+                    f"loaded={ver_info.loaded_version}, "
+                    f"active_disk={ver_info.active_disk_version or 'none'}, "
+                    f"abi={ver_info.platform_abi_key}, "
+                    f"restart_required={ver_info.restart_required}"
+                ),
+                remediation="Restart your host session to load the newly active generation."
+                if ver_info.restart_required
+                else None,
+            )
+        )
 
     fb_from = os.environ.get("MINDIE_SHIM_FALLBACK_FROM", "").strip()
     if fb_from:
@@ -773,8 +922,11 @@ def run_doctor_checks(
             )
         )
 
-    drvfs_item = _check_drvfs(base_data, base_diag)
+    drvfs_item = _check_drvfs(base_data, base_diag, config_home=base_cfg, cache_home=base_cache)
     checks.append(drvfs_item)
+    win_rt_item = _check_windows_runtime(base_data, plat)
+    if win_rt_item is not None:
+        checks.append(win_rt_item)
 
     pointers_item, pointers_present = _check_pointers(base_data, plat)
     checks.append(pointers_item)
@@ -785,20 +937,24 @@ def run_doctor_checks(
     checks.append(_check_privacy(base_cfg))
     checks.append(_check_update_cache(base_cache))
     checks.append(_check_diagnostics_status(config_home=base_cfg, data_home=base_data, diagnostics_root=base_diag))
-    checks.append(_check_offload_readiness(base_data))
 
+    # Run fast local host checks before slower offload/gh probes so they never starve the deadline.
     host_items: list[HostHealthItem] = []
+    host_detections: list[HostDetection] = []
+    hosts_check_item: DoctorCheckItem
     try:
         drivers = load_host_installers(host_installers, platform_kind=plat)
     except PreconditionError as exc:
-        checks.append(DoctorCheckItem("hosts", "fail", str(exc), exc.remediation, exc.error_code))
+        hosts_check_item = DoctorCheckItem("hosts", "fail", str(exc), exc.remediation, exc.error_code)
     else:
         for hid, drv in drivers.items():
             if deadline.is_expired():
                 host_items.append(HostHealthItem(hid, "misconfigured", "Verification budget expired."))
                 continue
             try:
-                host_items.append(drv.verify_readonly(drv.detect()))
+                detection = drv.detect()
+                host_detections.append(detection)
+                host_items.append(drv.verify_readonly(detection))
             except TimeoutError as exc:
                 record_degraded("DOCTOR_HOST_VERIFICATION_TIMEOUT", f"{hid}: {exc}")
                 host_items.append(HostHealthItem(hid, "misconfigured", f"Verification timed out: {exc}"))
@@ -808,22 +964,38 @@ def run_doctor_checks(
         unhealthy = [f"{h.host_id}:{h.status}" for h in host_items if h.status in ("misconfigured", "stale_pointer")]
         uninstalled = [h.host_id for h in host_items if h.status == "not_installed"]
         healthy = [h.host_id for h in host_items if h.status == "healthy"]
+        unregistered_profiles = [f"{h.host_id}/{profile}" for h in host_items for profile in h.unregistered_profiles]
         summaries = []
         if healthy:
             summaries.append("Healthy: " + ", ".join(healthy))
         if uninstalled:
             summaries.append("Not installed: " + ", ".join(uninstalled))
+        if unregistered_profiles:
+            summaries.append("Unregistered profiles: " + ", ".join(unregistered_profiles))
         if unhealthy:
             summaries.append("Unhealthy: " + ", ".join(unhealthy))
-        checks.append(DoctorCheckItem(
+        hosts_check_item = DoctorCheckItem(
             "hosts", "fail" if unhealthy else ("ok" if healthy else "info"),
             ". ".join(summaries) or "No host drivers requested.",
-            "Repair the listed host registrations with `mindie-agent install --host <id>`." if unhealthy else None,
+            "Repair the listed host registrations with `mindie-agent install --host <id>`." if unhealthy or unregistered_profiles else None,
             "HOST_MISCONFIGURED" if unhealthy else None,
-        ))
+        )
 
-    if remote:
-        checks.append(_check_remote(base_cfg, deadline, probe_ssh=probe_remote_ssh))
+    checks.append(_check_offload_readiness())
+    checks.append(_check_gh())
+    checks.append(hosts_check_item)
+
+    ssh_bin = None
+    try:
+        ssh_bin = discover_ssh_binary()
+    except RemoteError as exc:
+        checks.append(DoctorCheckItem("ssh_executable", "info", "Native OpenSSH executable unavailable.", error_code=exc.code))
+    else:
+        checks.append(DoctorCheckItem("ssh_executable", "ok", f"Native OpenSSH executable present at {ssh_bin}."))
+    remote_check = _check_remote(base_cfg, deadline, ssh_bin=ssh_bin, probe_ssh=remote and probe_remote_ssh)
+    if not remote and remote_check.status == "fail":
+        remote_check = replace(remote_check, status="warn")
+    checks.append(remote_check)
     if network:
         checks.append(_check_enterprise_network(deadline))
 
@@ -845,6 +1017,7 @@ def run_doctor_checks(
         checks=tuple(checks),
         hosts=tuple(host_items),
         elapsed_ms=elapsed_ms,
+        host_detections=tuple(host_detections),
     )
 
 
@@ -857,8 +1030,10 @@ def _format_text_report(report: DoctorReport) -> str:
         lines.append(f"  [{item.status.upper():4s}] {item.name}: {item.details}")
         if item.remediation and item.status in ("warn", "fail"):
             lines.append(f"         remediation: {item.remediation}")
+    executables = {item.host_id: "present" if item.binary_path else "absent" for item in report.host_detections}
     for host in report.hosts:
-        lines.append(f"  [HOST] {host.host_id}: {host.status} - {host.details}")
+        executable = executables.get(host.host_id, "unverified")
+        lines.append(f"  [HOST] {host.host_id}: executable {executable}, integration {host.status} - {host.details}")
     return "\n".join(lines) + "\n"
 
 

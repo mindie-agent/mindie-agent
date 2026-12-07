@@ -205,3 +205,10 @@ wholereduce:
 xllm:
 - x
 - llm
+w8a8c8: [w8a8, c8, kv]
+full_decode_only: [aclgraph, decode]
+full_and_piecewise: [aclgraph, piecewise]
+recurrentkda: [recurrent, kda]
+moedistributedispatchv2: [moe, distribute, dispatch, mc2]
+moedistributecombinev2: [moe, distribute, combine, mc2]
+claiming: [claim]

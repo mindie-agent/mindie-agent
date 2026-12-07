@@ -18,19 +18,13 @@
 """
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from typing import Any
+from collections.abc import Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, TypeAlias, TypeGuard
 
-from mindie_agent.sim.feature_mechanisms import (
-    DEFAULT_WATERFALL_CONTEXT,
-    DEFAULT_WATERFALL_SEQUENCES,
-    MONOTONIC_TOLERANCE_MS,
-    MS_PRECISION_DIGITS,
-    WATERFALL_SCHEMA,
-    _build_waterfall_payload,
-    _compare_pr_ablations,
-    _ms_to_ns,
-)
+from mindie_agent.sim.ir.total_values import JsonNull
+from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.json_wire import JsonTree
+from mindie_agent.sim.schema.model import SloSpec
 from mindie_agent.sim.schema.scenario import (
     evaluate_macro_wall_trigger as evaluate_macro_wall_trigger,
 )
@@ -39,15 +33,14 @@ _P90_QUANTILE = 0.9
 _P99_QUANTILE = 0.99
 _GIB_BYTES = 1024 * 1024 * 1024
 
+if TYPE_CHECKING:
+    from ..scheduler.progress import Progress
 
 
-
-
-
-def distribution(values: Sequence[float]) -> dict:
+def distribution(values: Sequence[float]) -> dict[str, float | None]:
     ordered = sorted(values)
 
-    def percentile(fraction: float):
+    def percentile(fraction: float) -> float | None:
         if not ordered:
             return None
         index = fraction * (len(ordered) - 1)
@@ -63,19 +56,54 @@ def distribution(values: Sequence[float]) -> dict:
     }
 
 
-def summarize(rows: Sequence[Mapping], slo, *, now_ms=None) -> dict:
+# Replay rows can also carry integer-keyed diagnostics.
+_ServingValue: TypeAlias = (
+    JsonNull | bool | int | float | str | None | Sequence["_ServingValue"]
+    | Mapping[str, "_ServingValue"] | Mapping[int, "_ServingValue"]
+)
+
+
+def _has_itl_max(value: _ServingValue) -> TypeGuard[Mapping[str, _ServingValue]]:
+    return isinstance(value, Mapping) and "max_ms" in value
+
+
+def _number(value: _ServingValue) -> int | float:
+    if isinstance(value, (int, float)):
+        return value
+    raise ModelingError(f"serving_metric_requires_number:{value!r}")
+
+
+def _latency(value: _ServingValue) -> int | float | None:
+    return None if value is None else _number(value)
+
+
+def summarize(
+    rows: Sequence[Mapping[str, _ServingValue]], slo: SloSpec, *, now_ms: float | None = None,
+) -> dict[str, JsonTree]:
     served = [row for row in rows if row["status"] == "served"]
-    start = min((row["arrival_ms"] for row in rows), default=0)
-    finish = max((row.get("last_token_abs_ms") or row.get("finish_ms") or start for row in rows), default=start)
+    start = min((_number(row["arrival_ms"]) for row in rows), default=0)
+    finish = max((_number(row.get("last_token_abs_ms") or row.get("finish_ms") or start) for row in rows), default=start)
     finish = max(finish, now_ms if now_ms is not None else finish)
     seconds = (finish - start) / 1000
-    tokens = sum(row["generated_tokens"] for row in rows)
-    configured = {key: value for key, value in slo.to_dict().items() if value is not None}
-    passing, failures = [], {}
+    tokens = sum(_number(row["generated_tokens"]) for row in rows)
+    configured = {
+        key: limit.value for key, limit in (
+            ("ttft_ms", slo.ttft_ms), ("tpot_ms", slo.tpot_ms),
+            ("itl_ms", slo.itl_ms), ("e2e_ms", slo.e2e_ms),
+        ) if limit.present
+    }
+    passing: list[Mapping[str, _ServingValue]] = []
+    failures: dict[str, list[str]] = {}
     for row in rows:
         reasons = [] if row["status"] == "served" else ["unserved"]
         for key, limit in configured.items():
-            value = row["itl"]["max_ms"] if key == "itl_ms" else row[key]
+            if key == "itl_ms":
+                itl = row["itl"]
+                if not _has_itl_max(itl):
+                    raise KeyError("max_ms")
+                value = _latency(itl["max_ms"])
+            else:
+                value = _latency(row[key])
             # A one-token response has no inter-token interval.
             if value is None and key in {"itl_ms", "tpot_ms"} and row["output_tokens"] == 1:
                 continue
@@ -84,9 +112,12 @@ def summarize(rows: Sequence[Mapping], slo, *, now_ms=None) -> dict:
         if not reasons:
             passing.append(row)
         else:
-            failures[row["request_id"]] = reasons
+            request_id = row["request_id"]
+            if not isinstance(request_id, str):
+                raise ModelingError("serving_metric_requires_request_id")
+            failures[request_id] = reasons
     return {
-        **{key: distribution([row[key] for row in rows if row[key] is not None])
+        **{key: distribution([_number(row[key]) for row in rows if row[key] is not None])
            for key in ("ttft_ms", "tpot_ms", "e2e_ms")},
         "makespan_ms": finish - start, "window_start_ms": start, "window_end_ms": finish,
         "total_requests": len(rows), "served_requests": len(served),
@@ -96,169 +127,32 @@ def summarize(rows: Sequence[Mapping], slo, *, now_ms=None) -> dict:
         "slo": {
             "limits": configured, "passing_requests": len(passing) if configured else None,
             "passing_fraction": len(passing) / len(rows) if configured and rows else None,
-            "goodput_tps": (sum(row["generated_tokens"] for row in passing) / seconds
+            "goodput_tps": (sum(_number(row["generated_tokens"]) for row in passing) / seconds
                             if configured and seconds > 0 else None),
             "failures": failures if configured else {},
         },
     }
 
 
-def serving_boundaries(states, slo, *, host_results=False, client_delivery=False):
+def serving_boundaries(
+    states: Iterable[Progress], slo: SloSpec, *, host_results: bool = False,
+    client_delivery: bool = False,
+) -> tuple[list[dict[str, JsonTree]], dict[str, JsonTree]]:
     """Keep output event windows separate from the legacy scheduler window."""
-    rows = [state.to_dict() for state in states]
-    metrics = {"device_token_commit": summarize(rows, slo)}
+    rows: list[dict[str, JsonTree]] = [dict(state.to_dict()) for state in states]
+    metrics: dict[str, JsonTree] = {"device_token_commit": summarize(rows, slo)}
     fields = ("generated_tokens", "first_token_abs_ms", "last_token_abs_ms", "finish_ms",
               "ttft_ms", "tpot_ms", "e2e_ms", "status", "itl")
-    for enabled, boundary, delivered in (
+    boundaries: list[dict[str, JsonTree]] = [{} for _ in rows]
+    for enabled, boundary, delivery in (
         (host_results, "host_result_ready", (state.host_result.row(state) for state in states)),
         (client_delivery, "client_delivery", (state.client_delivery.row(state) for state in states)),
     ):
         if not enabled:
             continue
-        delivered = list(delivered)
+        delivered = list(delivery)
         metrics[boundary] = summarize(delivered, slo)
-        for row, output in zip(rows, delivered, strict=True):
-            row.setdefault("boundaries", {})[boundary] = {key: output[key] for key in fields}
+        for row, output, fields_by_boundary in zip(rows, delivered, boundaries, strict=True):
+            fields_by_boundary[boundary] = {key: output[key] for key in fields}
+            row["boundaries"] = fields_by_boundary
     return rows, metrics
-
-
-def _pinned_track_options(
-    ship_case: Mapping[str, Any], compose_kwargs: Mapping[str, Any],
-) -> dict[str, Any]:
-    """Reuse shipping precision and cache options across comparison tracks."""
-    pinned_kwargs = dict(compose_kwargs)
-    if "quant" not in pinned_kwargs:
-        ss_ship = ((ship_case.get("runtime") or {}).get("metadata") or {}).get("single_spine") or {}
-        if ss_ship.get("checkpoint_origin") == "verified_checkpoint_descriptor" and ss_ship.get("checkpoint_id"):
-            pinned_kwargs["quant"] = "auto"
-        elif ship_case.get("model", {}).get("quant") is not None:
-            pinned_kwargs["quant"] = dict(ship_case["model"]["quant"])
-        else:
-            pinned_kwargs["quant"] = "bf16"
-    ship_req = (
-        (((ship_case.get("runtime") or {}).get("metadata") or {}).get("single_spine") or {})
-        .get("contract_inputs", {})
-        .get("requested_options", {})
-    )
-    if isinstance(ship_req, Mapping):
-        for cache_key in ("kv_cache_dtype", "indexer_kv_dtype"):
-            if cache_key not in pinned_kwargs and ship_req.get(cache_key):
-                pinned_kwargs[cache_key] = ship_req[cache_key]
-    return pinned_kwargs
-
-
-def compare_feature_tracks(
-    model: str | Mapping[str, Any],
-    hardware: str | Mapping[str, Any] = "a3",
-    *,
-    runtime_stack: str | Mapping[str, Any] | None = None,
-    phase: str = "decode",
-    tokens: int = 1,
-    context: int = DEFAULT_WATERFALL_CONTEXT,
-    sequences: int = DEFAULT_WATERFALL_SEQUENCES,
-    scope: str = "model",
-    ablate_prs: bool = True,
-    **compose_kwargs: Any,
-) -> dict[str, Any]:
-    """Compute canonical 4-track comparison (eager -> shipping -> proposed -> target) with integer-ns deltas."""
-    from mindie_agent.sim.compose import compose_case
-    from mindie_agent.sim.prediction.network.analysis import analyze_network_efficiency
-
-    cases: dict[str, dict[str, Any]] = {}
-    analyses: dict[str, dict[str, Any]] = {}
-    step_ns: dict[str, int] = {}
-    base_kwargs = dict(compose_kwargs)
-    ship_case = compose_case(
-        model,
-        hardware=hardware,
-        runtime_stack=runtime_stack,
-        feature_track="shipping",
-        _stack_phase=phase,
-        **base_kwargs,
-    )
-    pinned_kwargs = _pinned_track_options(ship_case, base_kwargs)
-    for track_name in ("eager", "shipping", "proposed", "target"):
-        case_dict = (
-            ship_case
-            if track_name == "shipping"
-            else compose_case(
-                model,
-                hardware=hardware,
-                runtime_stack=runtime_stack,
-                feature_track=track_name,
-                _stack_phase=phase,
-                **pinned_kwargs,
-            )
-        )
-        eff = analyze_network_efficiency(
-            case_dict,
-            phase=phase,
-            tokens=tokens,
-            context=context,
-            sequences=sequences,
-            scope=scope,
-        )
-        cases[track_name] = case_dict
-        analyses[track_name] = eff
-        step_ns[track_name] = _ms_to_ns(float(eff["graph_duration_ms"]))
-
-    eager_ns, ship_ns = step_ns["eager"], step_ns["shipping"]
-    prop_ns, targ_ns = step_ns["proposed"], step_ns["target"]
-    target_eff = analyses["target"]
-    roof_1p0_ms = max(
-        float(target_eff.get("critical_path_roofline_ms") or 0.0),
-        float(target_eff.get("physical_resource_cut_ms") or 0.0),
-    ) or float(target_eff.get("total_roofline_ideal_ms") or 0.0)
-    roof_ns = _ms_to_ns(roof_1p0_ms)
-
-    reports = {
-        t: (cases[t]["runtime"].get("metadata") or {}).get("feature_track_report") or {}
-        for t in ("eager", "shipping", "proposed", "target")
-    }
-    pr_ablations: list[dict[str, Any]] = []
-    loo_ablations: list[dict[str, Any]] = []
-    if ablate_prs and reports["proposed"].get("unmerged_pr_mechanisms"):
-        def measure(**track_options: Any) -> int:
-            case = compose_case(
-                model, hardware=hardware, runtime_stack=runtime_stack,
-                _stack_phase=phase, **track_options, **pinned_kwargs,
-            )
-            analysis = analyze_network_efficiency(
-                case, phase=phase, tokens=tokens, context=context, sequences=sequences, scope=scope,
-            )
-            return _ms_to_ns(float(analysis["graph_duration_ms"]))
-
-        pr_ablations, loo_ablations = _compare_pr_ablations(
-            reports["proposed"], ship_ns, prop_ns, measure=measure,
-        )
-
-    tol_ns = _ms_to_ns(MONOTONIC_TOLERANCE_MS)
-    eager_monotonic = eager_ns + tol_ns >= ship_ns
-    monotonic = (
-        eager_monotonic
-        and ship_ns + tol_ns >= prop_ns
-        and prop_ns + tol_ns >= targ_ns
-        and targ_ns + tol_ns >= roof_ns
-    )
-    return {
-        "schema": WATERFALL_SCHEMA,
-        "model": cases["shipping"]["model"]["name"],
-        "hardware_sku": cases["shipping"]["machine"]["sku"],
-        "runtime_stack": reports["shipping"].get("stack", "vllm-ascend"),
-        "repository": reports["shipping"].get("repository", ""),
-        "geometry": {
-            "phase": phase, "tokens": int(tokens), "context": int(context),
-            "sequences": int(sequences), "scope": scope,
-        },
-        "monotonic_verified": bool(monotonic),
-        "eager_vs_shipping_monotonic": bool(eager_monotonic),
-        "waterfall": _build_waterfall_payload(
-            analyses=analyses, reports=reports, step_ns=step_ns,
-            roof_ns=roof_ns, roof_1p0_ms=roof_1p0_ms,
-            pr_ablations=pr_ablations, loo_ablations=loo_ablations,
-        ),
-        "efficiency_reference": {
-            "physical_ideal_ms": round(roof_1p0_ms, MS_PRECISION_DIGITS),
-            "basis": "physical_1p0x_critical_path_roofline",
-        },
-    }

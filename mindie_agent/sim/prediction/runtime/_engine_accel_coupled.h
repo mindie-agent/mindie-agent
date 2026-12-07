@@ -45,78 +45,11 @@
 /* Exact Shewchuk adaptive floating-point sum matching CPython ``math.fsum``. */
 static double msim_fsum(const double *vals, int32_t n)
 {
-    double p_stack[64];
-    double *p = p_stack;
-    int32_t cap = 64, np = 0, i;
-    double hi = 0.0, lo = 0.0;
-
-    if (n <= 0) return 0.0;
-    if (n == 1) return vals[0];
-    if (n == 2) return vals[0] + vals[1];
-
-    for (i = 0; i < n; i++) {
-        double x = vals[i];
-        int32_t j = 0, k;
-        if (!isfinite(x)) {
-            double s = x;
-            for (k = i + 1; k < n; k++) s += vals[k];
-            if (p != p_stack) free(p);
-            return s;
-        }
-        for (k = 0; k < np; k++) {
-            double y = p[k];
-            double sum, r;
-            if (fabs(x) < fabs(y)) { double t = x; x = y; y = t; }
-            sum = x + y;
-            r = y - (sum - x);
-            if (r != 0.0) p[j++] = r;
-            x = sum;
-        }
-        np = j;
-        if (x != 0.0) {
-            if (np >= cap) {
-                int32_t ncap = cap * 2;
-                double *next = (double *)malloc((size_t)ncap * sizeof(double));
-                if (next == NULL) {
-                    /* Graceful Kahan fallback on extreme OOM. */
-                    double s0 = 0.0, c0 = 0.0;
-                    for (k = 0; k < n; k++) {
-                        double v = vals[k], t = s0 + v;
-                        c0 += (fabs(s0) >= fabs(v)) ? ((s0 - t) + v) : ((v - t) + s0);
-                        s0 = t;
-                    }
-                    if (p != p_stack) free(p);
-                    return s0 + c0;
-                }
-                memcpy(next, p, (size_t)np * sizeof(double));
-                if (p != p_stack) free(p);
-                p = next;
-                cap = ncap;
-            }
-            p[np++] = x;
-        }
-    }
-    if (np == 0) {
-        if (p != p_stack) free(p);
-        return 0.0;
-    }
-    hi = p[np - 1];
-    np--;
-    while (np > 0) {
-        double x = hi;
-        double y = p[--np];
-        hi = x + y;
-        lo = y - (hi - x);
-        if (lo != 0.0) break;
-    }
-    if (np > 0 && ((lo < 0.0 && p[np - 1] < 0.0)
-                   || (lo > 0.0 && p[np - 1] > 0.0))) {
-        double y = lo * 2.0;
-        double x = hi + y;
-        if (y == x - hi) hi = x;
-    }
-    if (p != p_stack) free(p);
-    return hi;
+    msim_sum sum;
+    int32_t i;
+    sum.count = 0;
+    for (i = 0; i < n; i++) if (!msim_sum_add(&sum, vals[i])) return NAN;
+    return msim_sum_value(&sum);
 }
 
 typedef struct {
@@ -924,6 +857,7 @@ MSIM_EXPORT int32_t msim_fast_single_tier_coupled(
                         for (k = 0; k < n_t; k++) fsum_buf[k] = ut[k].w;
                         slope = msim_fsum(fsum_buf, n_t);
                     }
+                    if (!isfinite(slope)) { out_fault[0] = 3; rc = -1; goto cleanup; }
                     denom = (n_t == 1) ? slope : nextafter(slope, INFINITY);
                     b_val = bu->cap / denom;
                     for (k = 0; k < n_t; k++) {
@@ -1005,6 +939,7 @@ MSIM_EXPORT int32_t msim_fast_single_tier_coupled(
                         if (cnt_w > 0) {
                             double slope = (cnt_w == 1) ? fsum_buf[0]
                                 : (cnt_w == 2 ? (fsum_buf[0] + fsum_buf[1]) : msim_fsum(fsum_buf, cnt_w));
+                            if (!isfinite(slope)) { out_fault[0] = 3; rc = -1; goto cleanup; }
                             still_open[n_still++] = s_idx;
                             if (slope > 0.0) {
                                 double denom = (cnt_w == 1) ? slope : nextafter(slope, INFINITY);
@@ -1055,6 +990,7 @@ MSIM_EXPORT int32_t msim_fast_single_tier_coupled(
                                 }
                                 tot = (ru->count == 1) ? fsum_buf[0]
                                     : (ru->count == 2 ? (fsum_buf[0] + fsum_buf[1]) : msim_fsum(fsum_buf, ru->count));
+                                if (!isfinite(tot)) { out_fault[0] = 3; rc = -1; goto cleanup; }
                                 if (tot > ru->cap) {
                                     failed_u[s_idx] = 1;
                                     any_u_fail = true;
@@ -1217,6 +1153,7 @@ MSIM_EXPORT int32_t msim_fast_single_tier_coupled(
         } else {
             tot_u = msim_fc_unit_sum(terms + su->start, su->count, alphas, fsum_buf);
         }
+        if (!isfinite(tot_u)) { out_fault[0] = 3; rc = -1; goto cleanup; }
         if (tot_u > su->cap) {
             out_fault[0] = 2;
             out_fault[1] = su->res;

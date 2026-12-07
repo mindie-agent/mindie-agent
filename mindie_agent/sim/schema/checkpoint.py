@@ -12,7 +12,7 @@
 
 [Role] Define immutable L0 records describing on-disk checkpoint quantization
   metadata (``CheckpointProvenance``, ``TensorPresenceDomain``,
-  ``TensorQuantRule``, ``LayerQuantException``, ``CacheQuantRule``,
+  ``TensorQuantRule``, ``LayerQuantException``, ``AuxiliaryParamObligation``, ``CacheQuantRule``,
   ``CheckpointQuantMap``) independently of any inference engine runtime.
 [Invariants] Preserves raw checkpoint tags verbatim, maintains exact
   source-native layer and expert coordinates, enforces precedence
@@ -25,18 +25,22 @@
 """
 from __future__ import annotations
 
+import hashlib
+import re
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-import hashlib
-import json
-import re
-from typing import Any, Literal
+from typing import Literal
+
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, LookupResult, Slot
 
 from .common import ModelingError
+from .json_codec import FrozenJsonValue, freeze_json_pairs
+from .json_wire import JsonNull, JsonObject, JsonValue, WireEncoder, encode_json, project_json
 
 CHECKPOINT_QUANT_MAP_SCHEMA = "mindie-sim.checkpoint-quant-map/1"
 QUANT_MAP_INDEX_CACHE_MAX = 64
+_NO_GROUP_SIZE: tuple[()] = ()
 
 CheckpointFormat = Literal[
     "modelslim_description",
@@ -88,7 +92,7 @@ CHECKPOINT_ORIGINS = frozenset({
 _ABS_HOME_PREFIX_RE = re.compile(r"^(?:/(?:Users|home|root)/|[A-Za-z]:\\Users\\)")
 
 
-def _require_nonempty_str(value: Any, code: str) -> str:
+def _require_nonempty_str(value: str, code: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ModelingError(code)
     return value.strip()
@@ -117,25 +121,13 @@ def _require_pos_int_tuple(values: Sequence[int], code: str) -> tuple[int, ...]:
     return tuple(out)
 
 
-def _freeze_value(value: Any, code: str) -> Any:
-    if value is None or isinstance(value, (bool, int, float, str)):
-        return value
-    if isinstance(value, Mapping):
-        return tuple(
-            sorted((str(k), _freeze_value(v, code)) for k, v in value.items())
-        )
-    if isinstance(value, (tuple, list)):
-        return tuple(_freeze_value(item, code) for item in value)
-    raise ModelingError(f"{code}:{type(value).__name__}")
-
-
 def _pattern_matches(pattern: str, tensor_path: str) -> bool:
     """Match dot-separated tensor paths where ``*`` matches one segment."""
     pat_parts = pattern.split(".")
     path_parts = tensor_path.split(".")
     if len(pat_parts) != len(path_parts):
         return False
-    for pat_tok, path_tok in zip(pat_parts, path_parts):
+    for pat_tok, path_tok in zip(pat_parts, path_parts, strict=True):
         if pat_tok == "*":
             continue
         if pat_tok != path_tok:
@@ -154,36 +146,32 @@ def _ignored_module_matches(entry: str, tensor_path: str) -> bool:
     pattern = entry.split(".")
     path = tensor_path.split(".")
     return len(pattern) <= len(path) and all(
-        part == "*" or part == actual for part, actual in zip(pattern, path)
+        part == "*" or part == actual for part, actual in zip(pattern, path[:len(pattern)], strict=True)
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _CompiledPresence:
+    scope: ModelScope
+    layers: frozenset[int]
+    experts: frozenset[int]
+
+
 def _presence_matches(
-    p_scope: str | None,
-    p_layers: frozenset[int] | None,
-    p_experts: frozenset[int] | None,
-    scope: ModelScope,
-    source_native_layer_id: int | None,
-    expert_id: int | None,
+    presence: Slot[_CompiledPresence], scope: ModelScope, layer: Slot[int], expert: Slot[int],
 ) -> bool:
-    if p_scope is None:
+    if not presence.present:
         return True
-    if p_scope != scope:
-        return False
-    if p_layers is not None and (
-        source_native_layer_id is None or source_native_layer_id not in p_layers
-    ):
-        return False
-    if p_experts is not None and (expert_id is None or expert_id not in p_experts):
-        return False
-    return True
+    domain = presence.value
+    return (
+        domain.scope == scope
+        and (not domain.layers or (layer.present and layer.value in domain.layers))
+        and (not domain.experts or (expert.present and expert.value in domain.experts))
+    )
 
 
 def _parts_match(parts: list[str], non_star: tuple[tuple[int, str], ...]) -> bool:
-    for idx, tok in non_star:
-        if parts[idx] != tok:
-            return False
-    return True
+    return all(parts[idx] == tok for idx, tok in non_star)
 
 
 class _CompiledQuantMapIndex:
@@ -203,16 +191,14 @@ class _CompiledQuantMapIndex:
     def __init__(self, qmap: CheckpointQuantMap) -> None:
         exc_buckets: dict[
             tuple[str, int, str],
-            list[tuple[int, tuple[tuple[int, str], ...], frozenset[int], frozenset[int] | None, str]],
+            list[tuple[int, tuple[tuple[int, str], ...], frozenset[int], frozenset[int], str]],
         ] = {}
-        ordered_exc = sorted(
-            qmap.layer_exceptions, key=lambda item: item.specificity(), reverse=True
-        )
+        ordered_exc = sorted(qmap.layer_exceptions, key=LayerQuantException.specificity, reverse=True)
         for rank, exc in enumerate(ordered_exc):
             pat_parts = exc.pattern.split(".")
             non_star = tuple((i, tok) for i, tok in enumerate(pat_parts) if tok != "*")
             layers_set = frozenset(exc.layer_indices)
-            experts_set = frozenset(exc.expert_indices) if exc.expert_indices else None
+            experts_set = frozenset(exc.expert_indices)
             exc_buckets.setdefault((exc.scope, len(pat_parts), pat_parts[-1]), []).append(
                 (rank, non_star, layers_set, experts_set, exc.raw_tag)
             )
@@ -238,7 +224,7 @@ class _CompiledQuantMapIndex:
 
         exact_buckets: dict[
             str,
-            list[tuple[int, str | None, frozenset[int] | None, frozenset[int] | None, str]],
+            list[tuple[int, Slot[_CompiledPresence], str]],
         ] = {}
         wc_buckets: dict[
             tuple[int, str],
@@ -246,39 +232,31 @@ class _CompiledQuantMapIndex:
                 tuple[
                     int,
                     tuple[tuple[int, str], ...],
-                    str | None,
-                    frozenset[int] | None,
-                    frozenset[int] | None,
+                    Slot[_CompiledPresence],
                     str,
                 ]
             ],
         ] = {}
         for order_idx, rule in enumerate(qmap.rules):
-            pres = rule.presence
-            p_scope = pres.scope if pres is not None else None
-            p_layers = (
-                frozenset(pres.layer_indices)
-                if (pres is not None and pres.layer_indices)
-                else None
-            )
-            p_experts = (
-                frozenset(pres.expert_indices)
-                if (pres is not None and pres.expert_indices)
-                else None
-            )
+            compiled_presence: Slot[_CompiledPresence] = EMPTY_SLOT
+            if rule.presence.present:
+                domain = rule.presence.value
+                compiled_presence = Slot.of(_CompiledPresence(
+                    domain.scope, frozenset(domain.layer_indices), frozenset(domain.expert_indices),
+                ))
             if "*" not in rule.pattern:
                 exact_buckets.setdefault(rule.pattern, []).append(
-                    (order_idx, p_scope, p_layers, p_experts, rule.raw_tag)
+                    (order_idx, compiled_presence, rule.raw_tag)
                 )
             else:
                 pat_parts = rule.pattern.split(".")
                 non_star = tuple((i, tok) for i, tok in enumerate(pat_parts) if tok != "*")
                 wc_buckets.setdefault((len(pat_parts), pat_parts[-1]), []).append(
-                    (order_idx, non_star, p_scope, p_layers, p_experts, rule.raw_tag)
+                    (order_idx, non_star, compiled_presence, rule.raw_tag)
                 )
         self.rules_exact = {k: tuple(v) for k, v in exact_buckets.items()}
         self.rules_wc = {k: tuple(v) for k, v in wc_buckets.items()}
-        self.digest_hex: str | None = None
+        self.digest_hex: Slot[str] = EMPTY_SLOT
 
 
 _QUANT_MAP_INDEX_CACHE: OrderedDict[int, tuple[CheckpointQuantMap, _CompiledQuantMapIndex]] = (
@@ -300,9 +278,7 @@ def _get_quant_map_index(qmap: CheckpointQuantMap) -> _CompiledQuantMapIndex:
 
 
 @dataclass(frozen=True, slots=True)
-class CheckpointProvenance:
-    """Immutable source provenance for an on-disk or synthetic checkpoint map."""
-
+class _CheckpointProvenanceFields:
     checkpoint_id: str
     source_format: CheckpointFormat
     source_revision: str = ""
@@ -310,23 +286,45 @@ class CheckpointProvenance:
     descriptor_path: str = ""
     origin: CheckpointOrigin = "verified_checkpoint_descriptor"
 
-    def __post_init__(self) -> None:
-        cid = _require_nonempty_str(self.checkpoint_id, "checkpoint_id_required")
-        if _ABS_HOME_PREFIX_RE.match(cid):
-            raise ModelingError(f"checkpoint_id_leaks_host_home:{cid}")
-        if self.source_format not in CHECKPOINT_FORMATS:
-            raise ModelingError(f"checkpoint_source_format_invalid:{self.source_format!r}")
-        if self.origin not in CHECKPOINT_ORIGINS:
-            raise ModelingError(f"checkpoint_origin_invalid:{self.origin!r}")
-        for attr in ("source_revision", "source_sha256", "descriptor_path"):
-            val = getattr(self, attr)
+
+@dataclass(frozen=True, slots=True, init=False)
+class CheckpointProvenance(_CheckpointProvenanceFields):
+    """Immutable source provenance for an on-disk or synthetic checkpoint map."""
+
+    def __init__(
+        self,
+        checkpoint_id: str,
+        source_format: CheckpointFormat,
+        source_revision: str = "",
+        source_sha256: str = "",
+        descriptor_path: str = "",
+        origin: CheckpointOrigin = "verified_checkpoint_descriptor",
+    ) -> None:
+        checkpoint_id = _require_nonempty_str(checkpoint_id, "checkpoint_id_required")
+        if _ABS_HOME_PREFIX_RE.match(checkpoint_id):
+            raise ModelingError(f"checkpoint_id_leaks_host_home:{checkpoint_id}")
+        if source_format not in CHECKPOINT_FORMATS:
+            raise ModelingError(f"checkpoint_source_format_invalid:{source_format!r}")
+        if origin not in CHECKPOINT_ORIGINS:
+            raise ModelingError(f"checkpoint_origin_invalid:{origin!r}")
+        for attr, val in (("source_revision", source_revision), ("source_sha256", source_sha256),
+                          ("descriptor_path", descriptor_path)):
             if not isinstance(val, str):
                 raise ModelingError(f"checkpoint_provenance_field_invalid:{attr}")
-        if self.descriptor_path and _ABS_HOME_PREFIX_RE.match(self.descriptor_path):
-            raise ModelingError(f"checkpoint_descriptor_path_leaks_host_home:{self.descriptor_path}")
-        object.__setattr__(self, "checkpoint_id", cid)
+        if descriptor_path and _ABS_HOME_PREFIX_RE.match(descriptor_path):
+            raise ModelingError(f"checkpoint_descriptor_path_leaks_host_home:{descriptor_path}")
+        _CheckpointProvenanceFields.__init__(
+            self,
+            checkpoint_id=checkpoint_id,
+            source_format=source_format,
+            source_revision=source_revision,
+            source_sha256=source_sha256,
+            descriptor_path=descriptor_path,
+            origin=origin,
+        )
 
-    def to_dict(self) -> dict[str, str]:
+
+    def to_dict(self) -> JsonObject:
         return {
             "checkpoint_id": self.checkpoint_id,
             "source_format": self.source_format,
@@ -336,165 +334,207 @@ class CheckpointProvenance:
             "origin": self.origin,
         }
 
+    def wire_fields(self, _encode: WireEncoder) -> JsonObject:
+        return self.to_dict()
+
 
 @dataclass(frozen=True, slots=True)
-class TensorPresenceDomain:
-    """Exact on-disk coordinates where a wildcard tensor pattern exists."""
-
+class _TensorPresenceDomainFields:
     scope: ModelScope
     layer_indices: tuple[int, ...] = ()
     expert_indices: tuple[int, ...] = ()
 
-    def __post_init__(self) -> None:
-        if self.scope not in MODEL_SCOPES:
-            raise ModelingError(f"tensor_presence_scope_invalid:{self.scope!r}")
-        object.__setattr__(
+
+@dataclass(frozen=True, slots=True, init=False)
+class TensorPresenceDomain(_TensorPresenceDomainFields):
+    """Exact on-disk coordinates where a wildcard tensor pattern exists."""
+
+    def __init__(
+        self,
+        scope: ModelScope,
+        layer_indices: tuple[int, ...] = (),
+        expert_indices: tuple[int, ...] = (),
+    ) -> None:
+        if scope not in MODEL_SCOPES:
+            raise ModelingError(f"tensor_presence_scope_invalid:{scope!r}")
+        layer_indices = _require_nonneg_int_tuple(layer_indices, "tensor_presence_layers_invalid")
+        expert_indices = _require_nonneg_int_tuple(expert_indices, "tensor_presence_experts_invalid")
+        _TensorPresenceDomainFields.__init__(
             self,
-            "layer_indices",
-            _require_nonneg_int_tuple(self.layer_indices, "tensor_presence_layers_invalid"),
+            scope=scope,
+            layer_indices=layer_indices,
+            expert_indices=expert_indices,
         )
-        object.__setattr__(
-            self,
-            "expert_indices",
-            _require_nonneg_int_tuple(self.expert_indices, "tensor_presence_experts_invalid"),
-        )
+
 
     def contains(
         self,
         *,
         scope: ModelScope,
-        source_native_layer_id: int | None,
-        expert_id: int | None = None,
+        source_native_layer_id: Slot[int],
+        expert_id: Slot[int] = EMPTY_SLOT,
     ) -> bool:
         if self.scope != scope:
             return False
-        if self.layer_indices and (
-            source_native_layer_id is None or source_native_layer_id not in self.layer_indices
-        ):
+        layer = source_native_layer_id
+        expert = expert_id
+        if self.layer_indices and (not layer.present or layer.value not in self.layer_indices):
             return False
-        if self.expert_indices and (
-            expert_id is None or expert_id not in self.expert_indices
-        ):
-            return False
-        return True
+        return not (self.expert_indices and (not expert.present or expert.value not in self.expert_indices))
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> JsonObject:
         return {
             "scope": self.scope,
             "layer_indices": list(self.layer_indices),
             "expert_indices": list(self.expert_indices),
         }
 
+    def wire_fields(self, _encode: WireEncoder) -> JsonObject:
+        return self.to_dict()
+
 
 @dataclass(frozen=True, slots=True)
-class TensorQuantRule:
-    """Lossless on-disk tensor quantization rule with optional presence domain."""
-
+class _TensorQuantRuleFields:
     pattern: str
     raw_tag: str
-    presence: TensorPresenceDomain | None = None
+    presence: Slot[TensorPresenceDomain] = EMPTY_SLOT
     weight_dtype: str = ""
     activation_dtype: str = ""
     scale_dtype: str = ""
-    group_size: tuple[int, ...] = ()
-    symmetric: bool | None = None
+    group_size: tuple[int, ...] = _NO_GROUP_SIZE
+    symmetric: Slot[bool] = EMPTY_SLOT
 
-    def __post_init__(self) -> None:
-        pat = _require_nonempty_str(self.pattern, "tensor_quant_rule_pattern_required")
-        tag = _require_nonempty_str(self.raw_tag, "tensor_quant_rule_raw_tag_required")
-        if self.presence is not None and not isinstance(self.presence, TensorPresenceDomain):
+
+@dataclass(frozen=True, slots=True, init=False)
+class TensorQuantRule(_TensorQuantRuleFields):
+    """Lossless on-disk tensor quantization rule with optional presence domain."""
+
+    def __init__(
+        self,
+        pattern: str,
+        raw_tag: str,
+        presence: Slot[TensorPresenceDomain] = EMPTY_SLOT,
+        weight_dtype: str = "",
+        activation_dtype: str = "",
+        scale_dtype: str = "",
+        group_size: tuple[int, ...] = _NO_GROUP_SIZE,
+        symmetric: Slot[bool] = EMPTY_SLOT,
+    ) -> None:
+        pattern = _require_nonempty_str(pattern, "tensor_quant_rule_pattern_required")
+        raw_tag = _require_nonempty_str(raw_tag, "tensor_quant_rule_raw_tag_required")
+        domain = presence
+        if domain.present and not isinstance(domain.value, TensorPresenceDomain):
             raise ModelingError("tensor_quant_rule_presence_invalid")
-        for attr in ("weight_dtype", "activation_dtype", "scale_dtype"):
-            if not isinstance(getattr(self, attr), str):
-                raise ModelingError(f"tensor_quant_rule_field_invalid:{attr}")
-        if self.symmetric is not None and not isinstance(self.symmetric, bool):
+        for name, value in (
+            ("weight_dtype", weight_dtype), ("activation_dtype", activation_dtype), ("scale_dtype", scale_dtype),
+        ):
+            if not isinstance(value, str):
+                raise ModelingError(f"tensor_quant_rule_field_invalid:{name}")
+        symmetry = symmetric
+        if symmetry.present and not isinstance(symmetry.value, bool):
             raise ModelingError("tensor_quant_rule_symmetric_invalid")
-        object.__setattr__(self, "pattern", pat)
-        object.__setattr__(self, "raw_tag", tag)
-        object.__setattr__(
+        group_size = _require_pos_int_tuple(group_size, "tensor_quant_rule_group_size_invalid")
+        _TensorQuantRuleFields.__init__(
             self,
-            "group_size",
-            _require_pos_int_tuple(self.group_size, "tensor_quant_rule_group_size_invalid"),
+            pattern=pattern,
+            raw_tag=raw_tag,
+            presence=domain,
+            weight_dtype=weight_dtype,
+            activation_dtype=activation_dtype,
+            scale_dtype=scale_dtype,
+            group_size=group_size,
+            symmetric=symmetry,
         )
+
 
     def matches(
         self,
         tensor_path: str,
         *,
         scope: ModelScope,
-        source_native_layer_id: int | None,
-        expert_id: int | None = None,
+        source_native_layer_id: Slot[int],
+        expert_id: Slot[int] = EMPTY_SLOT,
     ) -> bool:
         if not _pattern_matches(self.pattern, tensor_path):
             return False
-        if self.presence is not None:
-            return self.presence.contains(
+        if self.presence.present:
+            return self.presence.value.contains(
                 scope=scope,
                 source_native_layer_id=source_native_layer_id,
                 expert_id=expert_id,
             )
         return True
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> JsonObject:
         return {
             "pattern": self.pattern,
             "raw_tag": self.raw_tag,
-            "presence": self.presence.to_dict() if self.presence is not None else None,
+            "presence": self.presence.value.to_dict() if self.presence.present else JsonNull.NULL,
             "weight_dtype": self.weight_dtype,
             "activation_dtype": self.activation_dtype,
             "scale_dtype": self.scale_dtype,
             "group_size": list(self.group_size),
-            "symmetric": self.symmetric,
+            "symmetric": self.symmetric.value if self.symmetric.present else JsonNull.NULL,
         }
+
+    def wire_fields(self, _encode: WireEncoder) -> JsonObject:
+        return self.to_dict()
 
 
 @dataclass(frozen=True, slots=True)
-class LayerQuantException:
-    """Lossless per-layer / per-expert tag override from raw checkpoint metadata."""
-
+class _LayerQuantExceptionFields:
     pattern: str
     scope: ModelScope
     layer_indices: tuple[int, ...]
     raw_tag: str
     expert_indices: tuple[int, ...] = ()
 
-    def __post_init__(self) -> None:
-        pat = _require_nonempty_str(self.pattern, "layer_quant_exception_pattern_required")
-        tag = _require_nonempty_str(self.raw_tag, "layer_quant_exception_raw_tag_required")
-        if self.scope not in MODEL_SCOPES:
-            raise ModelingError(f"layer_quant_exception_scope_invalid:{self.scope!r}")
-        object.__setattr__(self, "pattern", pat)
-        object.__setattr__(self, "raw_tag", tag)
-        object.__setattr__(
-            self,
-            "layer_indices",
-            _require_nonneg_int_tuple(
-                self.layer_indices,
-                "layer_quant_exception_layers_invalid",
-                require_nonempty=True,
-            ),
+
+@dataclass(frozen=True, slots=True, init=False)
+class LayerQuantException(_LayerQuantExceptionFields):
+    """Lossless per-layer / per-expert tag override from raw checkpoint metadata."""
+
+    def __init__(
+        self,
+        pattern: str,
+        scope: ModelScope,
+        layer_indices: tuple[int, ...],
+        raw_tag: str,
+        expert_indices: tuple[int, ...] = (),
+    ) -> None:
+        pattern = _require_nonempty_str(pattern, "layer_quant_exception_pattern_required")
+        raw_tag = _require_nonempty_str(raw_tag, "layer_quant_exception_raw_tag_required")
+        if scope not in MODEL_SCOPES:
+            raise ModelingError(f"layer_quant_exception_scope_invalid:{scope!r}")
+        layer_indices = _require_nonneg_int_tuple(
+            layer_indices, "layer_quant_exception_layers_invalid", require_nonempty=True,
         )
-        object.__setattr__(
+        expert_indices = _require_nonneg_int_tuple(expert_indices, "layer_quant_exception_experts_invalid")
+        _LayerQuantExceptionFields.__init__(
             self,
-            "expert_indices",
-            _require_nonneg_int_tuple(
-                self.expert_indices, "layer_quant_exception_experts_invalid"
-            ),
+            pattern=pattern,
+            scope=scope,
+            layer_indices=layer_indices,
+            raw_tag=raw_tag,
+            expert_indices=expert_indices,
         )
+
 
     def matches(
         self,
         tensor_path: str,
         *,
         scope: ModelScope,
-        source_native_layer_id: int | None,
-        expert_id: int | None = None,
+        source_native_layer_id: Slot[int],
+        expert_id: Slot[int] = EMPTY_SLOT,
     ) -> bool:
         if self.scope != scope:
             return False
-        if source_native_layer_id is None or source_native_layer_id not in self.layer_indices:
+        layer = source_native_layer_id
+        expert = expert_id
+        if not layer.present or layer.value not in self.layer_indices:
             return False
-        if self.expert_indices and (expert_id is None or expert_id not in self.expert_indices):
+        if self.expert_indices and (not expert.present or expert.value not in self.expert_indices):
             return False
         return _pattern_matches(self.pattern, tensor_path)
 
@@ -502,7 +542,7 @@ class LayerQuantException:
         literal_tokens = sum(1 for tok in self.pattern.split(".") if tok != "*")
         return (1 if self.expert_indices else 0, literal_tokens)
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> JsonObject:
         return {
             "pattern": self.pattern,
             "scope": self.scope,
@@ -511,11 +551,75 @@ class LayerQuantException:
             "expert_indices": list(self.expert_indices),
         }
 
+    def wire_fields(self, _encode: WireEncoder) -> JsonObject:
+        return self.to_dict()
+
 
 @dataclass(frozen=True, slots=True)
-class CacheQuantRule:
-    """Independent per-field on-disk KV and Indexer cache quantization rule."""
+class _AuxiliaryParamObligationFields:
+    scope: ModelScope
+    pattern: str
+    suffix: str
+    raw_tag: str
+    layer_indices: tuple[int, ...] = ()
+    expert_indices: tuple[int, ...] = ()
 
+
+@dataclass(frozen=True, slots=True, init=False)
+class AuxiliaryParamObligation(_AuxiliaryParamObligationFields):
+    """Source coordinates for a checkpoint bias or quantization auxiliary."""
+
+    def __init__(
+        self,
+        scope: ModelScope,
+        pattern: str,
+        suffix: str,
+        raw_tag: str,
+        layer_indices: tuple[int, ...] = (),
+        expert_indices: tuple[int, ...] = (),
+    ) -> None:
+        if scope not in MODEL_SCOPES:
+            raise ModelingError(f"auxiliary_param_scope_invalid:{scope!r}")
+        _AuxiliaryParamObligationFields.__init__(
+            self,
+            scope=scope,
+            pattern=_require_nonempty_str(pattern, "auxiliary_param_pattern_required"),
+            suffix=_require_nonempty_str(suffix, "auxiliary_param_suffix_required"),
+            raw_tag=_require_nonempty_str(raw_tag, "auxiliary_param_raw_tag_required"),
+            layer_indices=_require_nonneg_int_tuple(layer_indices, "auxiliary_param_layers_invalid"),
+            expert_indices=_require_nonneg_int_tuple(expert_indices, "auxiliary_param_experts_invalid"),
+        )
+
+    def to_dict(self) -> JsonObject:
+        return {
+            "scope": self.scope,
+            "pattern": self.pattern,
+            "suffix": self.suffix,
+            "raw_tag": self.raw_tag,
+            "layer_indices": list(self.layer_indices),
+            "expert_indices": list(self.expert_indices),
+        }
+
+    def wire_fields(self, _encode: WireEncoder) -> JsonObject:
+        return self.to_dict()
+
+
+def _layer_cache_tags(entries: Sequence[tuple[int, str]], field_name: str) -> tuple[tuple[int, str], ...]:
+    normalized: dict[int, str] = {}
+    for entry in entries:
+        if len(entry) != 2:
+            raise ModelingError(f"cache_quant_layer_scope_invalid:{field_name}")
+        layer_id, tag = entry
+        if type(layer_id) is not int or layer_id < 0:
+            raise ModelingError(f"cache_quant_layer_id_invalid:{field_name}:{layer_id!r}")
+        if layer_id in normalized:
+            raise ModelingError(f"cache_quant_duplicate_layer:{field_name}:{layer_id}")
+        normalized[layer_id] = _require_nonempty_str(tag, f"cache_quant_tag_empty:{field_name}")
+    return tuple(sorted(normalized.items()))
+
+
+@dataclass(frozen=True, slots=True)
+class _CacheQuantRuleFields:
     kv_tag: str = ""
     index_tag: str = ""
     kv_scale_dtype: str = ""
@@ -528,83 +632,101 @@ class CacheQuantRule:
     draft_layer_scoped_kv: tuple[tuple[int, str], ...] = ()
     draft_layer_scoped_index: tuple[tuple[int, str], ...] = ()
 
-    def __post_init__(self) -> None:
-        if self.provenance not in CACHE_QUANT_PROVENANCES:
-            raise ModelingError(f"cache_quant_provenance_invalid:{self.provenance!r}")
-        if self.scope not in CACHE_QUANT_SCOPES:
-            raise ModelingError(f"cache_quant_scope_invalid:{self.scope!r}")
-        for attr in ("kv_tag", "index_tag", "kv_scale_dtype", "index_scale_dtype", "kv_offset_dtype"):
-            if not isinstance(getattr(self, attr), str):
-                raise ModelingError(f"cache_quant_field_invalid:{attr}")
-        for attr in (
-            "layer_scoped_kv",
-            "layer_scoped_index",
-            "draft_layer_scoped_kv",
-            "draft_layer_scoped_index",
+
+@dataclass(frozen=True, slots=True, init=False)
+class CacheQuantRule(_CacheQuantRuleFields):
+    """Independent per-field on-disk KV and Indexer cache quantization rule."""
+
+    def __init__(
+        self,
+        kv_tag: str = "",
+        index_tag: str = "",
+        kv_scale_dtype: str = "",
+        index_scale_dtype: str = "",
+        kv_offset_dtype: str = "",
+        layer_scoped_kv: tuple[tuple[int, str], ...] = (),
+        layer_scoped_index: tuple[tuple[int, str], ...] = (),
+        provenance: CacheQuantProvenance = "native",
+        scope: CacheQuantScope = "target",
+        draft_layer_scoped_kv: tuple[tuple[int, str], ...] = (),
+        draft_layer_scoped_index: tuple[tuple[int, str], ...] = (),
+    ) -> None:
+        if provenance not in CACHE_QUANT_PROVENANCES:
+            raise ModelingError(f"cache_quant_provenance_invalid:{provenance!r}")
+        if scope not in CACHE_QUANT_SCOPES:
+            raise ModelingError(f"cache_quant_scope_invalid:{scope!r}")
+        for name, value in (
+            ("kv_tag", kv_tag), ("index_tag", index_tag), ("kv_scale_dtype", kv_scale_dtype),
+            ("index_scale_dtype", index_scale_dtype), ("kv_offset_dtype", kv_offset_dtype),
         ):
-            raw = getattr(self, attr)
-            normalized: list[tuple[int, str]] = []
-            seen_layers: set[int] = set()
-            for entry in raw:
-                if not isinstance(entry, (tuple, list)) or len(entry) != 2:
-                    raise ModelingError(f"cache_quant_layer_scope_invalid:{attr}")
-                layer_id, tag = entry
-                if isinstance(layer_id, bool) or not isinstance(layer_id, int) or layer_id < 0:
-                    raise ModelingError(f"cache_quant_layer_id_invalid:{attr}:{layer_id!r}")
-                if layer_id in seen_layers:
-                    raise ModelingError(f"cache_quant_duplicate_layer:{attr}:{layer_id}")
-                seen_layers.add(layer_id)
-                normalized.append((layer_id, _require_nonempty_str(tag, f"cache_quant_tag_empty:{attr}")))
-            object.__setattr__(self, attr, tuple(sorted(normalized)))
+            if not isinstance(value, str):
+                raise ModelingError(f"cache_quant_field_invalid:{name}")
+        _CacheQuantRuleFields.__init__(
+            self,
+            kv_tag=kv_tag,
+            index_tag=index_tag,
+            kv_scale_dtype=kv_scale_dtype,
+            index_scale_dtype=index_scale_dtype,
+            kv_offset_dtype=kv_offset_dtype,
+            layer_scoped_kv=_layer_cache_tags(layer_scoped_kv, "layer_scoped_kv"),
+            layer_scoped_index=_layer_cache_tags(layer_scoped_index, "layer_scoped_index"),
+            provenance=provenance,
+            scope=scope,
+            draft_layer_scoped_kv=_layer_cache_tags(draft_layer_scoped_kv, "draft_layer_scoped_kv"),
+            draft_layer_scoped_index=_layer_cache_tags(draft_layer_scoped_index, "draft_layer_scoped_index"),
+        )
+
 
     def kv_tag_for_layer(
         self,
-        source_native_layer_id: int | None,
+        source_native_layer_id: Slot[int],
         *,
         scope: CacheQuantScope = "target",
     ) -> str:
         if scope not in CACHE_QUANT_SCOPES:
             raise ModelingError(f"cache_quant_scope_invalid:{scope!r}")
-        if source_native_layer_id is not None:
+        layer = source_native_layer_id
+        if layer.present:
             if scope == "draft":
                 for layer_id, tag in self.draft_layer_scoped_kv:
-                    if layer_id == source_native_layer_id:
+                    if layer_id == layer.value:
                         return tag
                 if self.scope == "draft":
                     for layer_id, tag in self.layer_scoped_kv:
-                        if layer_id == source_native_layer_id:
+                        if layer_id == layer.value:
                             return tag
             elif self.scope == "target":
                 for layer_id, tag in self.layer_scoped_kv:
-                    if layer_id == source_native_layer_id:
+                    if layer_id == layer.value:
                         return tag
         return self.kv_tag
 
     def index_tag_for_layer(
         self,
-        source_native_layer_id: int | None,
+        source_native_layer_id: Slot[int],
         *,
         scope: CacheQuantScope = "target",
     ) -> str:
         if scope not in CACHE_QUANT_SCOPES:
             raise ModelingError(f"cache_quant_scope_invalid:{scope!r}")
-        if source_native_layer_id is not None:
+        layer = source_native_layer_id
+        if layer.present:
             if scope == "draft":
                 for layer_id, tag in self.draft_layer_scoped_index:
-                    if layer_id == source_native_layer_id:
+                    if layer_id == layer.value:
                         return tag
                 if self.scope == "draft":
                     for layer_id, tag in self.layer_scoped_index:
-                        if layer_id == source_native_layer_id:
+                        if layer_id == layer.value:
                             return tag
             elif self.scope == "target":
                 for layer_id, tag in self.layer_scoped_index:
-                    if layer_id == source_native_layer_id:
+                    if layer_id == layer.value:
                         return tag
         return self.index_tag
 
-    def to_dict(self) -> dict[str, Any]:
-        payload: dict[str, Any] = {
+    def to_dict(self) -> JsonObject:
+        payload: JsonObject = {
             "kv_tag": self.kv_tag,
             "index_tag": self.index_tag,
             "kv_scale_dtype": self.kv_scale_dtype,
@@ -622,11 +744,24 @@ class CacheQuantRule:
             payload["draft_layer_scoped_index"] = [list(item) for item in self.draft_layer_scoped_index]
         return payload
 
+    def wire_fields(self, encode: WireEncoder) -> JsonObject:
+        return {
+            "kv_tag": encode(self.kv_tag),
+            "index_tag": encode(self.index_tag),
+            "kv_scale_dtype": encode(self.kv_scale_dtype),
+            "index_scale_dtype": encode(self.index_scale_dtype),
+            "kv_offset_dtype": encode(self.kv_offset_dtype),
+            "layer_scoped_kv": encode(self.layer_scoped_kv),
+            "layer_scoped_index": encode(self.layer_scoped_index),
+            "provenance": encode(self.provenance),
+            "scope": encode(self.scope),
+            "draft_layer_scoped_kv": encode(self.draft_layer_scoped_kv),
+            "draft_layer_scoped_index": encode(self.draft_layer_scoped_index),
+        }
+
 
 @dataclass(frozen=True, slots=True)
-class CheckpointQuantMap:
-    """Lossless, runtime-agnostic representation of on-disk checkpoint quantization."""
-
+class _CheckpointQuantMapFields:
     provenance: CheckpointProvenance
     schema_version: str = CHECKPOINT_QUANT_MAP_SCHEMA
     native_float_dtype: str = ""
@@ -634,44 +769,94 @@ class CheckpointQuantMap:
     rules: tuple[TensorQuantRule, ...] = ()
     layer_exceptions: tuple[LayerQuantException, ...] = ()
     auxiliary_buffers: tuple[str, ...] = ()
-    hf_quant_config: tuple[tuple[str, Any], ...] = ()
+    hf_quant_config: tuple[tuple[str, FrozenJsonValue], ...] = ()
     ignored_modules: tuple[str, ...] = ()
     cache_rule: CacheQuantRule = field(default_factory=CacheQuantRule)
+    auxiliary_obligations: tuple[AuxiliaryParamObligation, ...] = ()
 
-    def __post_init__(self) -> None:
-        if not isinstance(self.provenance, CheckpointProvenance):
+
+@dataclass(frozen=True, slots=True, init=False)
+class CheckpointQuantMap(_CheckpointQuantMapFields):
+    """Lossless, runtime-agnostic representation of on-disk checkpoint quantization."""
+
+    def __init__(
+        self,
+        provenance: CheckpointProvenance,
+        schema_version: str = CHECKPOINT_QUANT_MAP_SCHEMA,
+        native_float_dtype: str = "",
+        model_quant_type: str = "",
+        rules: tuple[TensorQuantRule, ...] = (),
+        layer_exceptions: tuple[LayerQuantException, ...] = (),
+        auxiliary_buffers: tuple[str, ...] = (),
+        hf_quant_config: tuple[tuple[str, FrozenJsonValue], ...] = (),
+        ignored_modules: tuple[str, ...] = (),
+        cache_rule: CacheQuantRule = CacheQuantRule(),
+        auxiliary_obligations: tuple[AuxiliaryParamObligation, ...] = (),
+    ) -> None:
+        if not isinstance(provenance, CheckpointProvenance):
             raise ModelingError("checkpoint_quant_map_provenance_invalid")
-        if self.schema_version != CHECKPOINT_QUANT_MAP_SCHEMA:
-            raise ModelingError(f"checkpoint_quant_map_schema_unsupported:{self.schema_version!r}")
-        for attr in ("native_float_dtype", "model_quant_type"):
-            if not isinstance(getattr(self, attr), str):
+        if schema_version != CHECKPOINT_QUANT_MAP_SCHEMA:
+            raise ModelingError(f"checkpoint_quant_map_schema_unsupported:{schema_version!r}")
+        for attr, value in (("native_float_dtype", native_float_dtype), ("model_quant_type", model_quant_type)):
+            if not isinstance(value, str):
                 raise ModelingError(f"checkpoint_quant_map_field_invalid:{attr}")
-        rules = tuple(self.rules)
+        rules = tuple(rules)
         if not all(isinstance(rule, TensorQuantRule) for rule in rules):
             raise ModelingError("checkpoint_quant_map_rules_invalid")
-        exceptions = tuple(self.layer_exceptions)
+        exceptions = tuple(layer_exceptions)
         if not all(isinstance(exc, LayerQuantException) for exc in exceptions):
             raise ModelingError("checkpoint_quant_map_exceptions_invalid")
-        aux = tuple(self.auxiliary_buffers)
-        if not all(isinstance(buf, str) and buf.strip() for buf in aux):
+        auxiliary_buffers = tuple(auxiliary_buffers)
+        if not all(isinstance(buf, str) and buf.strip() for buf in auxiliary_buffers):
             raise ModelingError("checkpoint_quant_map_auxiliary_buffers_invalid")
-        ignored = tuple(self.ignored_modules)
-        if not all(isinstance(mod, str) and mod.strip() for mod in ignored):
+        auxiliary_obligations = tuple(auxiliary_obligations)
+        if not all(isinstance(item, AuxiliaryParamObligation) for item in auxiliary_obligations):
+            raise ModelingError("checkpoint_quant_map_auxiliary_obligations_invalid")
+        ignored_modules = tuple(ignored_modules)
+        if not all(isinstance(mod, str) and mod.strip() for mod in ignored_modules):
             raise ModelingError("checkpoint_quant_map_ignored_modules_invalid")
-        if not isinstance(self.cache_rule, CacheQuantRule):
+        if not isinstance(cache_rule, CacheQuantRule):
             raise ModelingError("checkpoint_quant_map_cache_rule_invalid")
-        raw_hf = self.hf_quant_config
-        if isinstance(raw_hf, Mapping):
-            raw_hf = tuple(sorted(raw_hf.items()))
-        hf_frozen = tuple(
-            (str(k), _freeze_value(v, "checkpoint_hf_quant_config_invalid"))
-            for k, v in raw_hf
+        _CheckpointQuantMapFields.__init__(
+            self,
+            provenance=provenance,
+            schema_version=schema_version,
+            native_float_dtype=native_float_dtype,
+            model_quant_type=model_quant_type,
+            rules=rules,
+            layer_exceptions=exceptions,
+            auxiliary_buffers=auxiliary_buffers,
+            hf_quant_config=hf_quant_config,
+            ignored_modules=ignored_modules,
+            cache_rule=cache_rule,
+            auxiliary_obligations=auxiliary_obligations,
         )
-        object.__setattr__(self, "rules", rules)
-        object.__setattr__(self, "layer_exceptions", exceptions)
-        object.__setattr__(self, "auxiliary_buffers", aux)
-        object.__setattr__(self, "ignored_modules", ignored)
-        object.__setattr__(self, "hf_quant_config", hf_frozen)
+
+    @classmethod
+    def from_mapping(
+        cls,
+        hf_quant_config: Mapping[str, JsonValue],
+        *,
+        provenance: CheckpointProvenance,
+        native_float_dtype: str,
+        model_quant_type: str,
+        rules: tuple[TensorQuantRule, ...],
+        ignored_modules: tuple[str, ...],
+        cache_rule: CacheQuantRule,
+    ) -> CheckpointQuantMap:
+        """Freeze Hugging Face quantization fields at the Mapping boundary."""
+        return cls(
+            provenance=provenance,
+            native_float_dtype=native_float_dtype,
+            model_quant_type=model_quant_type,
+            rules=rules,
+            hf_quant_config=tuple(
+                (key, freeze_json_pairs(project_json(value))) for key, value in sorted(hf_quant_config.items())
+            ),
+            ignored_modules=ignored_modules,
+            cache_rule=cache_rule,
+        )
+
 
     @property
     def checkpoint_id(self) -> str:
@@ -686,64 +871,64 @@ class CheckpointQuantMap:
         tensor_path: str,
         *,
         scope: ModelScope = "target",
-        source_native_layer_id: int | None = None,
-        expert_id: int | None = None,
-    ) -> str | None:
+        source_native_layer_id: Slot[int] = EMPTY_SLOT,
+        expert_id: Slot[int] = EMPTY_SLOT,
+    ) -> LookupResult[str]:
         """Exact lossless lookup over (1) layer_exceptions -> (2) ignored_modules only."""
         if scope not in MODEL_SCOPES:
             raise ModelingError(f"checkpoint_lookup_scope_invalid:{scope!r}")
         idx = _get_quant_map_index(self)
-        if idx.has_exceptions and source_native_layer_id is not None:
+        layer = source_native_layer_id
+        expert = expert_id
+        if idx.has_exceptions and layer.present:
             parts = tensor_path.split(".")
             n_parts = len(parts)
             tail = parts[-1]
-            best_rank: int | None = None
-            best_tag: str | None = None
+            best: Slot[tuple[int, str]] = EMPTY_SLOT
             for bkey in ((scope, n_parts, tail), (scope, n_parts, "*")) if tail != "*" else ((scope, n_parts, "*"),):
                 bucket = idx.exc_by_key.get(bkey)
                 if not bucket:
                     continue
                 for rank, non_star, layers_set, experts_set, raw_tag in bucket:
-                    if best_rank is not None and rank >= best_rank:
+                    if best.present and rank >= best.value[0]:
                         break
-                    if source_native_layer_id not in layers_set:
+                    if layer.value not in layers_set:
                         continue
-                    if experts_set is not None and (expert_id is None or expert_id not in experts_set):
+                    if experts_set and (not expert.present or expert.value not in experts_set):
                         continue
                     if _parts_match(parts, non_star):
-                        best_rank = rank
-                        best_tag = raw_tag
+                        best = Slot.of((rank, raw_tag))
                         break
-            if best_tag is not None:
-                return best_tag
+            if best.present:
+                return LookupResult.hit(best.value[1])
         if idx.ignored_exact:
             if tensor_path in idx.ignored_exact:
-                return "FLOAT"
+                return LookupResult.hit("FLOAT")
             dot = tensor_path.find(".")
             while dot != -1:
                 if tensor_path[:dot] in idx.ignored_exact:
-                    return "FLOAT"
+                    return LookupResult.hit("FLOAT")
                 dot = tensor_path.find(".", dot + 1)
         for ignored in idx.ignored_wildcards:
             if _ignored_module_matches(ignored, tensor_path):
-                return "FLOAT"
+                return LookupResult.hit("FLOAT")
         if idx.ignored_regexes:
             mod_path = tensor_path[: -len(".weight")] if tensor_path.endswith(".weight") else tensor_path
             for rx in idx.ignored_regexes:
                 if rx.search(tensor_path) is not None or (
                     mod_path != tensor_path and rx.search(mod_path) is not None
                 ):
-                    return "FLOAT"
-        return None
+                    return LookupResult.hit("FLOAT")
+        return LookupResult.miss()
 
     def resolve_raw_tag(
         self,
         tensor_path: str,
         *,
         scope: ModelScope = "target",
-        source_native_layer_id: int | None = None,
-        expert_id: int | None = None,
-    ) -> str | None:
+        source_native_layer_id: Slot[int] = EMPTY_SLOT,
+        expert_id: Slot[int] = EMPTY_SLOT,
+    ) -> LookupResult[str]:
         """Exact lossless lookup: (1) layer_exceptions -> (2) ignored_modules -> (3) rules."""
         exc_or_ignored = self.resolve_exception_or_ignored(
             tensor_path,
@@ -751,17 +936,17 @@ class CheckpointQuantMap:
             source_native_layer_id=source_native_layer_id,
             expert_id=expert_id,
         )
-        if exc_or_ignored is not None:
+        if exc_or_ignored.found:
             return exc_or_ignored
         idx = _get_quant_map_index(self)
-        best_order: int | None = None
-        best_tag: str | None = None
+        best: Slot[tuple[int, str]] = EMPTY_SLOT
+        layer = source_native_layer_id
+        expert = expert_id
         exact_bucket = idx.rules_exact.get(tensor_path)
         if exact_bucket:
-            for order_idx, p_scope, p_layers, p_experts, raw_tag in exact_bucket:
-                if _presence_matches(p_scope, p_layers, p_experts, scope, source_native_layer_id, expert_id):
-                    best_order = order_idx
-                    best_tag = raw_tag
+            for order_idx, presence, raw_tag in exact_bucket:
+                if _presence_matches(presence, scope, layer, expert):
+                    best = Slot.of((order_idx, raw_tag))
                     break
         if idx.rules_wc:
             parts = tensor_path.split(".")
@@ -772,19 +957,18 @@ class CheckpointQuantMap:
                 bucket = idx.rules_wc.get(bkey)
                 if not bucket:
                     continue
-                for order_idx, non_star, p_scope, p_layers, p_experts, raw_tag in bucket:
-                    if best_order is not None and order_idx >= best_order:
+                for order_idx, non_star, presence, raw_tag in bucket:
+                    if best.present and order_idx >= best.value[0]:
                         break
-                    if not _presence_matches(p_scope, p_layers, p_experts, scope, source_native_layer_id, expert_id):
+                    if not _presence_matches(presence, scope, layer, expert):
                         continue
                     if _parts_match(parts, non_star):
-                        best_order = order_idx
-                        best_tag = raw_tag
+                        best = Slot.of((order_idx, raw_tag))
                         break
-        return best_tag
+        return LookupResult.hit(best.value[1]) if best.present else LookupResult.miss()
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
+    def to_dict(self) -> JsonObject:
+        result: JsonObject = {
             "schema_version": self.schema_version,
             "provenance": self.provenance.to_dict(),
             "native_float_dtype": self.native_float_dtype,
@@ -792,18 +976,36 @@ class CheckpointQuantMap:
             "rules": [rule.to_dict() for rule in self.rules],
             "layer_exceptions": [exc.to_dict() for exc in self.layer_exceptions],
             "auxiliary_buffers": list(self.auxiliary_buffers),
-            "hf_quant_config": [list(item) for item in self.hf_quant_config],
+            "hf_quant_config": project_json(self.hf_quant_config),
             "ignored_modules": list(self.ignored_modules),
             "cache_rule": self.cache_rule.to_dict(),
         }
+        if self.auxiliary_obligations:
+            result["auxiliary_obligations"] = [item.to_dict() for item in self.auxiliary_obligations]
+        return result
 
     def digest(self) -> str:
         """Deterministic SHA-256 hex digest of this checkpoint quant map."""
         idx = _get_quant_map_index(self)
-        if idx.digest_hex is None:
-            payload = json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":"))
-            idx.digest_hex = hashlib.sha256(payload.encode("utf-8")).hexdigest()
-        return idx.digest_hex
+        if not idx.digest_hex.present:
+            payload = encode_json(self.to_dict(), ensure_ascii=True)
+            idx.digest_hex = Slot.of(hashlib.sha256(payload.encode("utf-8")).hexdigest())
+        return idx.digest_hex.value
+
+    def wire_fields(self, encode: WireEncoder) -> JsonObject:
+        return {
+            "provenance": encode(self.provenance),
+            "schema_version": encode(self.schema_version),
+            "native_float_dtype": encode(self.native_float_dtype),
+            "model_quant_type": encode(self.model_quant_type),
+            "rules": encode(self.rules),
+            "layer_exceptions": encode(self.layer_exceptions),
+            "auxiliary_buffers": encode(self.auxiliary_buffers),
+            "hf_quant_config": encode(self.hf_quant_config),
+            "ignored_modules": encode(self.ignored_modules),
+            "cache_rule": encode(self.cache_rule),
+            "auxiliary_obligations": encode(self.auxiliary_obligations),
+        }
 
 
 __all__ = [
@@ -813,6 +1015,7 @@ __all__ = [
     "CHECKPOINT_ORIGINS",
     "CHECKPOINT_QUANT_MAP_SCHEMA",
     "MODEL_SCOPES",
+    "AuxiliaryParamObligation",
     "CacheQuantProvenance",
     "CacheQuantRule",
     "CacheQuantScope",

@@ -71,33 +71,39 @@ import sqlite3
 import statistics
 import tempfile
 import uuid
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TypedDict
 
 from mindie_agent.contracts.calibration_custody import (
+    CALIBRATION_BUNDLE_SCHEMAS,
     CalibrationBundleCustody,
+    assert_no_blackbox_luts,
     canonical_bundle_sha256,
     check_driver_quarantine,
     verify_calibration_bundle,
 )
+from mindie_agent.contracts.cann_op_taxonomy import classify_cann_op
 from mindie_agent.contracts.digest import canonical_bytes
 from mindie_agent.contracts.wire import ONE_LAYER_PROBE_SUMMARY_SCHEMA
-from mindie_agent.core.io import atomic_write_text, sha256_file_with_size
+from mindie_agent.core.io import atomic_write_bytes, atomic_write_text, sha256_file_with_size
 from mindie_agent.core.json_stream import iter_records
 from mindie_agent.core.locks import FileLock
+from mindie_agent.core.observability import record_degraded
 from mindie_agent.core.outcome import (
     Deadline,
     EffectState,
     ExitCode,
     LockContentionError,
     MindieCoreError,
+    PreconditionError,
 )
 from mindie_agent.core.platform import is_subpath, resolve_data_home
 from mindie_agent.core.process import ProcessSpec, run_owned
 from mindie_agent.core.sqlite import SqlitePolicy, open_database, transaction
+from mindie_agent.core.timestamps import parse_iso_epoch_or_warn
 from mindie_agent.workflows.api import (
     DEFAULT_WORKFLOW_REGISTRY,
     SUMMARY_MAX_BYTES,
@@ -132,6 +138,7 @@ __all__ = (
     "ONE_LAYER_ALIGNMENT_SCHEMA",
     "WORKFLOW_TYPE",
     "CalibrationBundleIntegrityError",
+    "CalibrationUsageError",
     "build_calibrate_stack_campaign_spec",
     "discover_calibration_bundle",
     "load_calibration_bundle",
@@ -179,12 +186,6 @@ _STAGE_ALIASES: dict[str, str] = {
 }
 _PHASE_B_STAGE_IDS: frozenset[str] = frozenset({"one_layer_subgraph", "sim_reconcile"})
 _DEFAULT_ONE_LAYER_ARCHETYPES: tuple[str, ...] = ("dense_gqa", "mla_moe")
-_SIM_REGISTERED_STACKS: frozenset[str] = frozenset({
-    "vllm-ascend",
-    "raw-eager",
-    "ideal-target",
-    "diffusion-native",
-})
 _ONE_LAYER_ARCHETYPE_CONFIGS: Mapping[str, dict[str, Any]] = {
     "dense_gqa": {
         "model_type": "synthetic_dense_gqa",
@@ -240,6 +241,21 @@ _CLUSTER_PROFILE_BY_ARCH: dict[str, str] = {
     "unknown": "ascend-generic",
 }
 _ARCH_SHORTHANDS: frozenset[str] = frozenset({"A2", "A3", "A5"})
+
+
+class CalibrationUsageError(CampaignError, ValueError):
+    """Raised for invalid calibration command inputs."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(
+            message,
+            error_code="CALIBRATION_USAGE_ERROR",
+            remediation="Pass a qualified primitive capture archive file to --fit-capture.",
+            reportable=False,
+            exit_code=ExitCode.USAGE_ERROR,
+            effect_state=EffectState.NOT_APPLIED,
+            retryable=False,
+        )
 
 
 class CalibrationBundleIntegrityError(CampaignError, ValueError):
@@ -556,9 +572,105 @@ def _build_phase_b_stages_and_units(
     return phase_b_stages, units
 
 
+_FIT_CAPTURE_SCHEMA = "mindie-sim.primitive-fit-capture/1"
+_FIT_BUNDLE_SCHEMA = "mindie-calibration-bundle/2"
+_FIT_BUNDLE_NAME = "calibration_bundle.v2.json"
+
+
+def _read_fit_capture(path: Path) -> tuple[dict[str, Any], str]:
+    raw = path.read_bytes()
+    doc = json.loads(raw)
+    if type(doc) is not dict or doc.get("schema_version") != _FIT_CAPTURE_SCHEMA:
+        raise CalibrationBundleIntegrityError(
+            f"Expected {_FIT_CAPTURE_SCHEMA} in {path.name}", error_code="PRIMITIVE_FIT_CAPTURE_SCHEMA_INVALID",
+        )
+    _reject_calibration_predictions(doc)
+    return doc, hashlib.sha256(raw).hexdigest()
+
+
+def _offline_capture_sources(
+    paths: Sequence[Path | str],
+) -> tuple[list[dict[str, str]], Mapping[str, Any], set[str]]:
+    from mindie_agent.integrations.sim_adapter import stage_primitive_fit
+
+    sources: list[dict[str, str]] = []
+    documents = []
+    for raw_path in paths:
+        path = Path(raw_path).expanduser().resolve()
+        if not path.is_file():
+            raise CalibrationUsageError(f"--fit-capture requires a file: {path}")
+        capture, digest = _read_fit_capture(path)
+        documents.append({**capture, "archive_sha256": digest})
+        sources.append({"path": str(path), "sha256": digest})
+    try:
+        stage_primitive_fit(documents, None, campaign_id="preflight")
+    except (KeyError, TypeError, ValueError) as exc:
+        raise _fit_capture_error(exc) from exc
+    return sources, documents[0]["environment"], {row["sha256"] for row in sources}.union(
+        *(_capture_measurement_hashes({"capture_uri": doc["capture_uri"], "source_sha256": doc.get("source_sha256")})
+          for doc in documents)
+    )
+
+
+def _fit_capture_error(exc: Exception) -> CalibrationBundleIntegrityError:
+    reason = str(exc)
+    code = reason if reason.startswith("CALIBRATION_") and ":" not in reason else "PRIMITIVE_FIT_CAPTURE_INVALID"
+    return CalibrationBundleIntegrityError(reason, error_code=code)
+
+
+def _register_live_fit_capture(ctx: UnitContext, payload: Mapping[str, Any]) -> tuple[ArtifactRecord, ...]:
+    capture = payload.get("primitive_fit_capture")
+    if capture is None:
+        return ()
+    _reject_calibration_predictions(capture)
+    if capture.get("schema_version") != _FIT_CAPTURE_SCHEMA:
+        raise CalibrationBundleIntegrityError(f"Live fit capture must use {_FIT_CAPTURE_SCHEMA}")
+    env = _load_stage1_env_from_units(_load_campaign_units_readonly(ctx.campaign_dir, ctx.campaign_id))["env"]
+    _require_acquisition_environment(env, capture["environment"])
+    path = ctx.work_dir / "primitive_fit_capture.json"
+    atomic_write_text(path, json.dumps(capture, sort_keys=True) + "\n", mode=0o600)
+    return (ctx.register_artifact(path.name, path, kind="primitive_fit_capture", schema_version=_FIT_CAPTURE_SCHEMA),)
+
+
+def _run_primitive_fit(ctx: UnitContext, captures: Sequence[Mapping[str, str]]) -> UnitExecutionResult:
+    from mindie_agent.integrations.sim_adapter import stage_primitive_fit
+
+    documents = []
+    for source in captures:
+        capture, digest = _read_fit_capture(Path(source["path"]))
+        if digest != source["sha256"]:
+            raise CalibrationBundleIntegrityError("Fit capture has changed since campaign creation")
+        capture["archive_sha256"] = digest
+        documents.append(capture)
+    root = ctx.work_dir / "fit"
+    try:
+        custody = stage_primitive_fit(documents, root, campaign_id=ctx.campaign_id)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise _fit_capture_error(exc) from exc
+    artifacts = []
+    for index, capture in enumerate(documents):
+        path = ctx.work_dir / f"fit_capture_{index:04d}.json"
+        atomic_write_text(path, json.dumps(capture, sort_keys=True) + "\n", mode=0o600)
+        artifacts.append(ctx.register_artifact(
+            path.name, path, kind="primitive_fit_capture", schema_version=_FIT_CAPTURE_SCHEMA,
+        ))
+    for member in custody.verified_members:
+        artifacts.append(ctx.register_artifact(
+            member.relative_path, member.resolved_path, kind=member.role,
+        ))
+    manifest = root / _FIT_BUNDLE_NAME
+    artifacts.append(ctx.register_artifact(
+        manifest.name, manifest, kind="primitive_fit_bundle", schema_version=_FIT_BUNDLE_SCHEMA,
+    ))
+    return UnitExecutionResult(
+        state=UnitState.SUCCEEDED, artifacts=tuple(artifacts),
+        summary={"fit_capture_hashes": [source["sha256"] for source in captures], "bundle_sha256": custody.bundle_sha256},
+    )
+
+
 def build_calibrate_stack_campaign_spec(
     *,
-    framework: str = "vllm-ascend",
+    framework: str | None = None,
     cann: str = "auto",
     sku: str = "auto",
     host: str = "local",
@@ -575,6 +687,30 @@ def build_calibrate_stack_campaign_spec(
     **kwargs: Any,
 ) -> CampaignSpec:
     """[Cohesive-Pipeline] Compile a deterministic ``CampaignSpec`` for ``calibrate-stack`` (Phase A S1-S3 / Phase B S1-S5)."""
+    if framework is None:
+        from mindie_agent.integrations.sim_adapter import DEFAULT_SERVING_STACK
+
+        framework = DEFAULT_SERVING_STACK
+    offline = kwargs.get("offline", False)
+    fit_captures = kwargs.get("fit_captures", ())
+    if bool(fit_captures) != offline:
+        raise CalibrationBundleIntegrityError("--offline requires one or more --fit-capture archives")
+    if offline and s4_capture_cmd is not None:
+        raise CalibrationBundleIntegrityError("--offline requires archived observations for Stage 4")
+    fit_sources: list[dict[str, str]] = []
+    fit_environment: Mapping[str, Any] = {}
+    fit_measurement_hashes: set[str] = set()
+    if offline:
+        fit_sources, fit_environment, fit_measurement_hashes = _offline_capture_sources(fit_captures)
+        resolved = _calibration_hardware(fit_environment["sku"])
+        if resolved.sku != fit_environment["sku"] or (
+            sku != "auto" and _resolve_calibration_sku(sku) != resolved.sku
+        ):
+            raise CalibrationBundleIntegrityError("Offline capture SKU differs from the exact requested SKU")
+        if cann != "auto" and cann != fit_environment["cann_version"]:
+            raise CalibrationBundleIntegrityError("Offline capture CANN differs from the requested CANN")
+        sku, cann, host = resolved.sku, fit_environment["cann_version"], "local"
+        _require_calibration_driver({**fit_environment, "soc_arch": resolved.arch})
     env_fp_mod = _import_profiler_bridge().load_env_fingerprint()
     plans_mod = _import_profiler_bridge().load_profile_plans()
 
@@ -616,7 +752,7 @@ def build_calibrate_stack_campaign_spec(
             ranks=ranks,
             multi_node=bool(multi_node_hosts),
         )
-    except Exception as exc:
+    except (RuntimeError, ValueError) as exc:
         raise ValueError(f"Invalid calibrate-stack specification: {exc}") from exc
 
     fw_name, fw_ver = env_fp_mod.parse_framework_spec(framework)
@@ -641,7 +777,9 @@ def build_calibrate_stack_campaign_spec(
     else:
         phase_b_enabled = plan.profile in {"standard", "full"}
 
-    if raw_with_1layer is not None:
+    if offline:
+        stage4_enabled = eff_s4_trace_dir is not None
+    elif raw_with_1layer is not None:
         stage4_enabled = bool(raw_with_1layer)
     elif has_s4_input:
         stage4_enabled = True
@@ -653,6 +791,31 @@ def build_calibrate_stack_campaign_spec(
         if raw_archetypes
         else (("dense_gqa",) if plan.profile == "quick" else _DEFAULT_ONE_LAYER_ARCHETYPES)
     )
+    if stage4_enabled and eff_s4_trace_dir:
+        archive = Path(eff_s4_trace_dir)
+        target_sku = _resolve_calibration_sku(resolved_sku_label) if resolved_sku_label != "auto" else "auto"
+        named_archives = tuple(
+            arch for arch in selected_archetypes
+            if (archive / arch).is_dir() or (archive / _safe_slug(arch, default="arch")).is_dir()
+        )
+        if named_archives:
+            selected_archetypes = named_archives
+        elif archive.exists():
+            selected_archetypes = selected_archetypes[:1]
+            directory = archive if archive.is_dir() else archive.parent
+            if archive.is_file() and archive.suffix.casefold() == ".json":
+                if structured := _extract_structured_s4_json(archive):
+                    _check_stage4_skus(structured, target_sku)
+                    rows = structured.get("cases") or structured.get("phases") or ()
+                    _require_disjoint_capture_sources(
+                        fit_measurement_hashes, (structured, *(row for row in rows if isinstance(row, Mapping))),
+                    )
+            elif (directory / "capture_meta.json").is_file():
+                receipt = json.loads((directory / "capture_meta.json").read_bytes())
+                _require_holdout_sku(receipt.get("hardware_sku"), target_sku, archived=True)
+                model = json.loads((directory / "config.json").read_bytes())
+                if not raw_archetypes:
+                    selected_archetypes = ("mla_moe" if model.get("kv_lora_rank") else "dense_gqa",)
 
     # Seam W10: compute shared env_fingerprint_id via static_bucket_key()
     static_seed: dict[str, Any] = {
@@ -665,7 +828,7 @@ def build_calibrate_stack_campaign_spec(
         "timing_protocol_id": plan.timing_protocol_id,
     }
     bucket_key = env_fp_mod.static_bucket_key(static_seed)
-    shared_env_fp_id = env_fp_mod.compute_env_fingerprint_id(bucket_key)
+    shared_env_fp_id = fit_environment["env_fingerprint_id"] if offline else env_fp_mod.compute_env_fingerprint_id(bucket_key)
 
     stages_list: list[StageSpec] = [
         StageSpec(
@@ -715,7 +878,7 @@ def build_calibrate_stack_campaign_spec(
 
     order_idx = 1
     unit_outer_timeout = float(plan.unit_timeout_s) + _UNIT_CLEANUP_GRACE_S
-    for family in plan.op_families:
+    for family in (() if offline else plan.op_families):
         for dtype in plan.dtypes:
             for mode in plan.capture_modes:
                 units.append(
@@ -745,7 +908,7 @@ def build_calibrate_stack_campaign_spec(
                 )
                 order_idx += 1
 
-    for tier in plan.fabric_tiers:
+    for tier in (() if offline else plan.fabric_tiers):
         for collective in plan.fabric_collectives:
             for bucket_name in plans_mod.FABRIC_SIZE_BUCKET_NAMES:
                 bucket_sizes = plan.fabric_size_buckets.get(bucket_name, ())
@@ -777,6 +940,13 @@ def build_calibrate_stack_campaign_spec(
                 )
                 order_idx += 1
 
+    if offline:
+        stages_list = stages_list[:1] + [StageSpec("primitive_fit", 1, depends_on=("env_abi",))]
+        units.append(WorkUnitSpec(
+            unit_id="primitive_fit", stage_id="primitive_fit", unit_order=order_idx,
+            params={"captures": fit_sources}, upstream_unit_ids=("s1_env_abi",), max_retries=0,
+        ))
+        order_idx += 1
     if phase_b_enabled:
         phase_b_stages, phase_b_units = _build_phase_b_stages_and_units(
             start_order_idx=order_idx,
@@ -796,6 +966,15 @@ def build_calibrate_stack_campaign_spec(
             s4_trace_dir=eff_s4_trace_dir,
             require_sim_alignment=eff_require_sim_alignment,
         )
+        if offline:
+            phase_b_stages = tuple(
+                replace(stage, depends_on=("primitive_fit", "one_layer_subgraph"))
+                if stage.stage_id == "sim_reconcile" else stage for stage in phase_b_stages
+            )
+            phase_b_units = [
+                replace(unit, upstream_unit_ids=("s1_env_abi", "primitive_fit"))
+                if unit.stage_id == "sim_reconcile" else unit for unit in phase_b_units
+            ]
         stages_list.extend(phase_b_stages)
         units.extend(phase_b_units)
 
@@ -806,6 +985,9 @@ def build_calibrate_stack_campaign_spec(
 
     metadata: dict[str, Any] = {
         "framework": framework,
+        "offline": offline,
+        "fit_environment": dict(fit_environment),
+        "fit_captures": fit_sources,
         "framework_name": fw_name,
         "framework_version": fw_ver,
         "cann": resolved_cann_label,
@@ -1497,10 +1679,12 @@ def _default_stage1_env_abi(
     *,
     remote_runner: Any | None = None,
 ) -> dict[str, Any] | UnitExecutionResult:
+    from mindie_agent.integrations.sim_adapter import DEFAULT_SERVING_STACK
+
     params = ctx.unit_spec.params
     declared_sku = str(params.get("sku") or "auto")
     declared_cann = str(params.get("cann") or "auto")
-    framework = str(params.get("framework") or "vllm-ascend")
+    framework = str(params.get("framework") or DEFAULT_SERVING_STACK)
     host = str(ctx.unit_spec.target_host or params.get("host") or "local").strip() or "local"
     resolved_sku: str | None = None if declared_sku.lower() == "auto" else declared_sku
     resolved_cann: str | None = None if declared_cann.lower() == "auto" else declared_cann
@@ -1857,7 +2041,8 @@ def _extract_observed_rank_hosts(
             return
         try:
             rk = int(rank_val)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError) as exc:
+            record_degraded("rank_mapping_invalid", type(exc).__name__)
             return
         tok = _normalize_physical_host_token(host_val)
         if tok is None:
@@ -2025,7 +2210,7 @@ def _execute_remote_multinode_hccl_unit(
             return target_host, nrank, data, err_code, err_msg
 
         node_results: list[tuple[str, int, dict[str, Any] | None, str | None, str | None]] = []
-        with concurrent.futures.ThreadPoolExecutor(max_workers=actual_nnodes) as pool:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(max(1, actual_nnodes), 32)) as pool:
             futures = [pool.submit(_dispatch_node, node) for node in gang_nodes]
             for fut in futures:
                 node_results.append(fut.result())
@@ -2656,8 +2841,13 @@ def _load_stage1_env_from_units(units: Sequence[Mapping[str, Any]]) -> dict[str,
 
 
 def _resolve_sim_stack_for_probe(framework_name: str) -> str:
-    norm = str(framework_name or "vllm-ascend").strip().lower().replace("_", "-")
-    if norm in _SIM_REGISTERED_STACKS:
+    from mindie_agent.integrations.sim_adapter import (
+        DEFAULT_SERVING_STACK,
+        SIMULATION_SERVING_STACKS,
+    )
+
+    norm = str(framework_name or DEFAULT_SERVING_STACK).strip().lower().replace("_", "-")
+    if norm in SIMULATION_SERVING_STACKS:
         return norm
     return "raw-eager"
 
@@ -2676,10 +2866,37 @@ def _verify_timing_free_probe_plan(plan: Mapping[str, Any]) -> dict[str, Any]:
     schema = str(plan.get("schema") or "")
     if schema != ONE_LAYER_PROBE_SUMMARY_SCHEMA:
         raise ValueError(f"Expected {ONE_LAYER_PROBE_SUMMARY_SCHEMA}, got schema={schema!r}")
-    leaked = abi_portable.forbidden_prediction_keys(plan)
-    if leaked:
-        raise ValueError(f"Timing-free 1-layer probe plan contains forbidden prediction keys: {', '.join(leaked)}")
+    _reject_calibration_predictions(plan)
     return abi_portable.portable_receipt(dict(plan))
+
+
+_CALLER_BASELINE_TIMING_KEYS = frozenset({"pred_us", "baseline_us", "sim_us", "baseline_ms", "sim_ms"})
+
+
+def _reject_calibration_predictions(evidence: Mapping[str, Any]) -> None:
+    try:
+        assert_no_blackbox_luts(evidence)
+    except ValueError as exc:
+        raise CalibrationBundleIntegrityError(
+            str(exc), error_code="CALIBRATION_FIREWALL_BLACKBOX_REJECTED",
+        ) from exc
+    abi_portable = _import_profiler_bridge().load_abi_portable()
+    forbidden = set(abi_portable.forbidden_prediction_keys(evidence))
+    pending = [evidence]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, Mapping):
+            forbidden.update(
+                str(key) for key in item if str(key).strip().lower() in _CALLER_BASELINE_TIMING_KEYS
+            )
+            pending.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            pending.extend(item)
+    if forbidden:
+        raise CalibrationBundleIntegrityError(
+            f"Calibration evidence contains caller prediction keys: {', '.join(sorted(forbidden))}",
+            error_code="INVALID_CALIBRATION_STAGE_EVIDENCE",
+        )
 
 
 def _normalize_capture_uri(raw_uri: Any, *, archetype: str, case_id: str) -> str:
@@ -2689,6 +2906,37 @@ def _normalize_capture_uri(raw_uri: Any, *, archetype: str, case_id: str) -> str
     slug_arch = _safe_slug(archetype, default="arch")
     slug_case = _safe_slug(case_id, default="case")
     return f"capture://calibrate-stack/{slug_arch}/{slug_case}"
+
+
+def _capture_measurement_hashes(evidence: Mapping[str, Any]) -> set[str]:
+    """Identify captured data underneath a fit or observation envelope."""
+    uri = evidence.get("capture_uri", "")
+    uri_digest = uri.rsplit("/", 1)[-1] if isinstance(uri, str) and uri.startswith("capture://") else ""
+    source_hashes = evidence.get("measurement_source_hashes", ())
+    if not isinstance(source_hashes, (list, tuple)):
+        raise CalibrationBundleIntegrityError("measurement_source_hashes must be an array of digests")
+    digests = (
+        uri_digest, evidence.get("source_sha256"), evidence.get("capture_sha256"),
+        evidence.get("capture_envelope_sha256"), *source_hashes,
+    )
+    return {digest for digest in digests if isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)}
+
+
+def _require_disjoint_capture_sources(
+    fit_hashes: set[str], holdout_cases: Iterable[Mapping[str, Any]],
+) -> None:
+    if fit_hashes and any(fit_hashes & _capture_measurement_hashes(row) for row in holdout_cases):
+        raise CalibrationBundleIntegrityError(
+            "Fit and holdout captures share a measurement source.",
+            error_code="CALIBRATION_HOLDOUT_SOURCE_OVERLAP",
+        )
+
+
+def _sealed_fit_source_hashes(bundle: Mapping[str, Any]) -> set[str]:
+    return set(bundle["fit_capture_hashes"]).union(
+        bundle.get("fit_measurement_source_hashes", ()),
+        (uri.rsplit("/", 1)[-1] for uri in bundle["fit_capture_uris"]),
+    )
 
 
 def _normalize_one_layer_case(
@@ -2707,15 +2955,10 @@ def _normalize_one_layer_case(
     elapsed_ms = _safe_finite_float(raw_case.get("elapsed_span_ms"))
     if elapsed_ms is None:
         elapsed_us = _safe_finite_float(raw_case.get("elapsed_span_us"))
-        elapsed_ms = round(elapsed_us / 1000.0, 6) if elapsed_us is not None else busy_ms
+        elapsed_ms = round(elapsed_us / 1000.0, 6) if elapsed_us is not None else None
     observed_ms = _safe_finite_float(raw_case.get("observed_ms"))
     if observed_ms is None:
-        observed_ms = busy_ms if busy_ms is not None else elapsed_ms
-    # Preserve optional baseline_ms/sim_ms reference without using forbidden predicted_* keys.
-    baseline_ms = _safe_finite_float(
-        raw_case.get("baseline_ms") or raw_case.get("sim_ms") or raw_case.get("predicted_ms")
-    )
-
+        observed_ms = elapsed_ms
     raw_kernels = raw_case.get("kernel_breakdown") or raw_case.get("kernels") or ()
     kernels: list[dict[str, Any]] = []
     total_kernel_us = 0.0
@@ -2727,10 +2970,15 @@ def _normalize_one_layer_case(
             dur_ms = _safe_finite_float(krow.get("duration_ms"))
             dur_us = dur_ms * 1000.0 if dur_ms is not None else 0.0
         total_kernel_us += max(0.0, dur_us)
+        name = str(krow.get("name") or krow.get("kernel_name") or "kernel")
+        kernel_type = str(krow.get("kernel_type") or "")
+        classification = classify_cann_op(name, kernel_type)
         kernels.append(
             {
-                "name": str(krow.get("name") or krow.get("kernel_name") or "kernel"),
-                "family": str(krow.get("family") or krow.get("op_family") or "other"),
+                "name": name,
+                "kernel_type": kernel_type,
+                "family": classification.family,
+                "classification_status": classification.status,
                 "duration_us": round(max(0.0, dur_us), 4),
                 "count": max(1, int(krow.get("count") or 1)),
                 "share": _safe_finite_float(krow.get("share")),
@@ -2760,7 +3008,8 @@ def _normalize_one_layer_case(
             else None
         )
         bubble_sig = {
-            "host_dispatch_gap_ms": round(gap_ms, 6) if gap_ms is not None else None,
+            "device_uncovered_ms": round(gap_ms, 6) if gap_ms is not None else None,
+            "host_dispatch_gap_ms": raw_case.get("host_dispatch_gap_ms"),
             "aicpu_share": _safe_finite_float(raw_case.get("aicpu_share")),
             "idle_gap_ratio": idle_ratio,
         }
@@ -2769,10 +3018,13 @@ def _normalize_one_layer_case(
         "case_id": case_id,
         "archetype": archetype,
         "phase": phase,
-        "layers": int(raw_case.get("layers") or 1),
-        "batch_size": int(raw_case.get("batch_size") or 1),
-        "input_len": int(raw_case.get("input_len") or 2048),
-        "output_len": int(raw_case.get("output_len") or 128),
+        "scope": raw_case.get("scope", "model"),
+        **{key: raw_case[key] for key in (
+            "model", "layers", "batch_size", "input_len", "output_len", "tokens", "context", "sequences",
+            "tp", "dp", "pp", "ep", "quant", "rank_id", "replica_id", "step", "window",
+            "measurement_basis", "collective_union_ms", "event_count", "capture_sha256", "hardware_sku",
+            "source_sha256", "measurement_source_hashes",
+        ) if key in raw_case},
         "busy_union_ms": round(busy_ms, 6) if busy_ms is not None else None,
         "elapsed_span_ms": round(elapsed_ms, 6) if elapsed_ms is not None else None,
         "observed_ms": round(observed_ms, 6) if observed_ms is not None else None,
@@ -2781,8 +3033,6 @@ def _normalize_one_layer_case(
         "kernel_breakdown": kernels[:64],
         "capture_uri": _normalize_capture_uri(raw_case.get("capture_uri"), archetype=archetype, case_id=case_id),
     }
-    if baseline_ms is not None and baseline_ms > 0.0:
-        entry["baseline_ms"] = round(baseline_ms, 6)
     return entry
 
 
@@ -2798,6 +3048,8 @@ def _handle_stage4_payload(
     plan_art: ArtifactRecord,
 ) -> UnitExecutionResult:
     abi_portable = _import_profiler_bridge().load_abi_portable()
+    _reject_calibration_predictions(payload)
+    _check_stage4_skus(payload, sku)
     raw_cases = payload.get("cases") or payload.get("phases")
     normalized_cases: list[dict[str, Any]] = []
     if isinstance(raw_cases, Sequence) and not isinstance(raw_cases, (str, bytes)):
@@ -2822,6 +3074,17 @@ def _handle_stage4_payload(
                 default_phase=str(payload.get("phase") or "prefill"),
             )
         )
+
+    root_hashes = _capture_measurement_hashes(payload)
+    for case in normalized_cases:
+        if source_hashes := root_hashes | _capture_measurement_hashes(case):
+            case["measurement_source_hashes"] = sorted(source_hashes)
+        if source_digest := payload.get("capture_envelope_sha256", payload.get("capture_sha256")):
+            case.setdefault("capture_sha256", source_digest)
+        if envelope_digest := payload.get("capture_envelope_sha256"):
+            case["capture_envelope_sha256"] = envelope_digest
+        if evidence_sku := payload.get("hardware_sku") or payload.get("sku"):
+            case.setdefault("hardware_sku", evidence_sku)
 
     overlaps = [
         float(c["stream_overlap_ratio"])
@@ -2864,9 +3127,7 @@ def _handle_stage4_payload(
             "bubble_ratio": bubble_ratio,
         },
     }
-    # Strip any caller-supplied predicted_* keys defensively before portable_receipt() verification.
-    alignment_no_pred = abi_portable.strip_caller_predictions(alignment_raw)
-    scrubbed = abi_portable.portable_receipt(alignment_no_pred)
+    scrubbed = abi_portable.portable_receipt(alignment_raw)
     slug = _safe_slug(archetype, default="arch")
     out_path = ctx.work_dir / f"one_layer_alignment_{slug}.json"
     atomic_write_text(out_path, json.dumps(scrubbed, indent=2, sort_keys=True) + "\n", mode=0o600)
@@ -2890,27 +3151,6 @@ def _handle_stage4_payload(
     )
 
 
-def _infer_kernel_op_family(kernel_name: str) -> str:
-    low = str(kernel_name or "").lower()
-    if any(tok in low for tok in ("hccl", "allreduce", "allgather", "reducescatter", "alltoall", "broadcast")):
-        return "hccl"
-    if any(tok in low for tok in ("flashattention", "fusedinferattention", "fia", "attention", "mla", "paged")):
-        return "fia"
-    if any(tok in low for tok in ("groupedmatmul", "gmm")):
-        return "gmm"
-    if any(tok in low for tok in ("matmul", "gemm", "bmm")):
-        return "matmul"
-    if any(tok in low for tok in ("rmsnorm", "layernorm", "norm")):
-        return "norm"
-    if any(tok in low for tok in ("moe", "dispatch", "combine", "routing", "gating")):
-        return "moe"
-    if any(tok in low for tok in ("quant", "dequant")):
-        return "quant"
-    if any(tok in low for tok in ("memcpy", "dma", "transdata", "cast", "reshape")):
-        return "dma"
-    return "other"
-
-
 def _extract_structured_s4_json(candidate_path: Path) -> dict[str, Any] | None:
     """Load pre-extracted structured Stage 4 alignment JSON if present."""
     if not candidate_path.is_file():
@@ -2923,6 +3163,7 @@ def _extract_structured_s4_json(candidate_path: Path) -> dict[str, Any] | None:
         raise ValueError(f"Unreadable Stage 4 JSON observation file {candidate_path}: {exc}") from exc
     if not isinstance(parsed, Mapping):
         raise ValueError(f"Stage 4 JSON observation file must be a mapping: {candidate_path}")
+    _reject_calibration_predictions(parsed)
     raw_cases = parsed.get("cases") or parsed.get("phases")
     if isinstance(raw_cases, Sequence) and not isinstance(raw_cases, (str, bytes)) and len(raw_cases) > 0:
         has_timing = any(
@@ -2944,6 +3185,74 @@ def _extract_structured_s4_json(candidate_path: Path) -> dict[str, Any] | None:
     return None
 
 
+def _require_holdout_sku(observed: object, target: str, *, archived: bool = False) -> None:
+    if observed is None and archived:
+        raise CalibrationBundleIntegrityError("Archived holdout must declare hardware_sku")
+    if observed is not None and observed != target and target != "auto":
+        raise CalibrationBundleIntegrityError(
+            f"Holdout capture SKU {observed!r} differs from target {target!r}",
+            error_code="CALIBRATION_HOLDOUT_SKU_MISMATCH",
+        )
+
+
+def _check_stage4_skus(payload: Mapping[str, Any], target: str) -> None:
+    for field in ("sku", "hardware_sku"):
+        _require_holdout_sku(payload.get(field), target)
+    cases = payload.get("cases") or payload.get("phases")
+    if isinstance(cases, Sequence):
+        for row in cases:
+            if isinstance(row, Mapping):
+                _require_holdout_sku(row.get("sku"), target)
+                _require_holdout_sku(row.get("hardware_sku"), target)
+
+
+def _archived_s4_geometry(trace_target: Path) -> tuple[dict[str, Any], Path]:
+    directory = trace_target if trace_target.is_dir() else trace_target.parent
+    metadata = directory / "capture_meta.json"
+    if not metadata.is_file():
+        return {}, trace_target
+    receipt = json.loads(metadata.read_bytes())
+    if receipt.get("status") != "ok":
+        raise CalibrationBundleIntegrityError(
+            f"Capture status is {receipt.get('status')!r}", error_code="CALIBRATION_HOLDOUT_CAPTURE_FAILED",
+        )
+    _require_holdout_sku(receipt.get("hardware_sku"), "auto", archived=True)
+    model_path = directory / "config.json"
+    model = json.loads(model_path.read_bytes())
+    parallel = receipt["parallel_strategy"]
+    profile = receipt["batch_profile"]
+    sources = [sha256_file_with_size(metadata)[0], sha256_file_with_size(model_path)[0]]
+    selected_csvs = {}
+    for member in receipt["kernel_csvs"]:
+        file = _resolve_bundle_member(directory, member["file"])
+        digest, _ = sha256_file_with_size(file)
+        if digest != member["sha256"]:
+            raise CalibrationBundleIntegrityError(f"Capture SHA-256 mismatch for {file.name}")
+        sources.append(digest)
+        selected_csvs[file] = digest
+    if not selected_csvs:
+        raise CalibrationBundleIntegrityError(
+            "Archived capture declares zero rank CSVs", error_code="CALIBRATION_HOLDOUT_CAPTURE_EMPTY",
+        )
+    selected = trace_target if trace_target in selected_csvs else min(selected_csvs)
+    geometry = {
+        "model": model, "scope": "model", "tp": parallel["tp"], "dp": parallel["dp"],
+        "layers": model.get("num_hidden_layers", (model.get("text_config") or {}).get("num_hidden_layers")),
+        "hardware_sku": receipt.get("hardware_sku"),
+        "phase": "prefill" if profile.get("max_tokens") == 1 else "mixed",
+        "capture_sha256": hashlib.sha256(canonical_bytes(sorted(sources))).hexdigest(),
+        "measurement_source_hashes": [selected_csvs[selected]],
+    }
+    requests = receipt.get("profiled_requests") or []
+    if requests:
+        geometry["batch_size"] = len(requests)
+    if len(requests) == 1 and (usage := requests[0].get("usage")):
+        geometry.update(
+            batch_size=1, input_len=usage["prompt_tokens"], output_len=usage["completion_tokens"],
+        )
+    return geometry, selected
+
+
 def _ingest_single_s4_trace_target(
     trace_target: Path,
     *,
@@ -2953,86 +3262,56 @@ def _ingest_single_s4_trace_target(
     timeout_s: float,
 ) -> dict[str, Any]:
     'Analyze a local profiler trace directory/file into a normalized Stage 4 case via mindie_agent.profiler.analyze.analyze.'
+    archive, selected = _archived_s4_geometry(trace_target)
     report = _import_profiler_bridge().analyze_trace_for_calibration(
-        trace_target, timeout_s=timeout_s,
+        selected, timeout_s=timeout_s, selection="full_range" if archive else "auto_step",
     )
 
-    wa_rows = [row for row in (report.get("window_accounting") or ()) if isinstance(row, Mapping)]
-    busy_vals: list[float] = []
-    span_vals: list[float] = []
-    activity_vals: list[float] = []
-    aicpu_ratios: list[float] = []
-    for row in wa_rows:
-        b_ms = _safe_finite_float(row.get("device_busy_union_ms") or row.get("busy_union_ms"))
-        s_ms = _safe_finite_float(
-            row.get("observed_event_span_ms") or row.get("window_duration_ms") or row.get("total_cost_ms")
-        )
-        act_ms = _safe_finite_float(row.get("device_activity_sum_ms") or row.get("kernel_sum_ms"))
-        aicpu_r = _safe_finite_float(row.get("aicpu_exposed_ratio"))
-        if b_ms is not None and b_ms > 0.0:
-            busy_vals.append(b_ms)
-        if s_ms is not None and s_ms > 0.0:
-            span_vals.append(s_ms)
-        if act_ms is not None and act_ms > 0.0:
-            activity_vals.append(act_ms)
-        if aicpu_r is not None:
-            aicpu_ratios.append(aicpu_r)
+    windows = report["window_accounting"]
+    if not windows:
+        raise ValueError(f"Profiler trace {trace_target.name} has no selected windows")
+    window = min(windows, key=lambda row: (row["rank_index"], row["window_start_ns"] or 0))
+    if not archive:
+        source = next(row for row in report["source_identity"]["sources"] if row["rank_id"] == window["rank_id"])
+        archive_hashes = {"measurement_source_hashes": [sha256_file_with_size(Path(source["path"]))[0]]}
+    else:
+        archive_hashes = {}
+    busy_ms = window["device_busy_union_ms"]
+    elapsed_ms = window["observed_event_span_ms"]
+    activity_ms = window["device_activity_sum_ms"]
 
-    raw_hotspots = report.get("top_hotspot_kernels") or report.get("hotspots") or ()
-    kernels: list[dict[str, Any]] = []
-    kernel_total_ms = 0.0
-    for item in list(raw_hotspots)[:64]:
-        if not isinstance(item, Mapping):
-            continue
-        k_name = str(item.get("kernel_name") or item.get("name") or item.get("op_name") or "kernel")
-        dur_ms = _safe_finite_float(
-            item.get("measured_device_ms_total")
-            or item.get("total_ms")
-            or item.get("duration_ms")
-            or item.get("ms")
-        )
-        if dur_ms is None or dur_ms <= 0.0:
-            continue
-        kernel_total_ms += dur_ms
-        share_pct = _safe_finite_float(item.get("share_of_busy_pct") or item.get("share_pct"))
-        count_val = max(1, int(item.get("call_count") or item.get("count") or item.get("variant_count") or 1))
-        kernels.append(
-            {
-                "name": k_name,
-                "family": _infer_kernel_op_family(k_name),
-                "duration_us": round(dur_ms * 1000.0, 4),
-                "count": count_val,
-                "share": round(share_pct / 100.0, 6) if share_pct is not None else None,
-            }
-        )
-
-    busy_ms = (sum(busy_vals) / len(busy_vals)) if busy_vals else (kernel_total_ms if kernel_total_ms > 0.0 else None)
-    elapsed_ms = (sum(span_vals) / len(span_vals)) if span_vals else busy_ms
-    if busy_ms is None or busy_ms <= 0.0:
-        raise ValueError(
-            f"Profiler trace analysis for {trace_target.name} yielded zero usable kernel timing observations"
-        )
-    activity_ms = (sum(activity_vals) / len(activity_vals)) if activity_vals else None
-    overlap_ratio = round(activity_ms / busy_ms, 6) if (activity_ms is not None and busy_ms > 0.0) else None
-    aicpu_share = round(sum(aicpu_ratios) / len(aicpu_ratios), 6) if aicpu_ratios else None
-
-    p_case = plan_case if isinstance(plan_case, Mapping) else {}
+    # Hotspots are aggregated over the report's selection. Their denominator matches
+    # the observation only when the profiler selected exactly one rank/window.
+    kernels = [
+        {
+            "name": item["kernel_name"], "kernel_type": item.get("kernel_type", ""),
+            "duration_ms": item["measured_device_ms_total"], "count": item["call_count"],
+        }
+        for item in report.get("top_hotspot_kernels", ())
+    ] if len(windows) == 1 else []
+    case = {} if archive else plan_case or {}
     slug_arch = _safe_slug(archetype, default="arch")
-    case_id = str(p_case.get("case_id") or f"1layer-{slug_arch}-{phase}")
     return {
-        "case_id": case_id,
+        "case_id": f"{slug_arch}-{phase}",
         "phase": phase,
-        "layers": int(p_case.get("layers") or 1),
-        "batch_size": int(p_case.get("batch_size") or 1),
-        "input_len": int(p_case.get("input_len") or 2048),
-        "output_len": int(p_case.get("output_len") or 128),
-        "busy_union_ms": round(busy_ms, 6),
-        "elapsed_span_ms": round(max(busy_ms, elapsed_ms or busy_ms), 6),
-        "observed_ms": round(busy_ms, 6),
-        "stream_overlap_ratio": overlap_ratio,
-        "aicpu_share": aicpu_share,
-        "kernel_breakdown": kernels[:64],
-        "capture_uri": f"capture://calibrate-stack/{slug_arch}/{_safe_slug(phase, default='phase')}",
+        "scope": "model",
+        **{key: case[key] for key in ("batch_size", "input_len", "output_len") if key in case},
+        "rank_id": window["rank_id"],
+        "step": window["step"],
+        "window": {"start_ns": window["window_start_ns"], "end_ns": window["window_end_ns"]},
+        "measurement_basis": "device_elapsed" if window["step"] is not None and elapsed_ms is not None else "aggregate",
+        "busy_union_ms": busy_ms,
+        "elapsed_span_ms": elapsed_ms,
+        "observed_ms": elapsed_ms,
+        "collective_union_ms": window["block_union_ms"].get("COMM"),
+        "event_count": window["event_count"],
+        "stream_overlap_ratio": activity_ms / busy_ms if activity_ms is not None and busy_ms else None,
+        "aicpu_share": window["aicpu_exposed_ratio"],
+        "host_dispatch_gap_ms": window["host_dispatch_gap_ms"],
+        "kernel_breakdown": kernels,
+        **archive,
+        **archive_hashes,
+        "capture_uri": f"capture://calibrate-stack/{slug_arch}/{phase}",
     }
 
 
@@ -3052,6 +3331,7 @@ def _ingest_stage4_trace_dir(
         structured = _extract_structured_s4_json(trace_root)
         if structured is not None:
             structured.setdefault("capture_mode", capture_mode)
+            structured["capture_envelope_sha256"] = sha256_file_with_size(trace_root)[0]
             return structured
 
     search_root = trace_root
@@ -3069,6 +3349,7 @@ def _ingest_stage4_trace_dir(
                 structured = _extract_structured_s4_json(cand)
                 if structured is not None:
                     structured.setdefault("capture_mode", capture_mode)
+                    structured["capture_envelope_sha256"] = sha256_file_with_size(cand)[0]
                     return structured
 
     plan_cases_raw = probe_plan.get("cases") if isinstance(probe_plan.get("cases"), Sequence) else ()
@@ -3235,17 +3516,18 @@ def _execute_stage4_one_layer(
             summary={"reason": reason, "skipped": True},
         )
 
+    supplied = s4_trace_dir_override or params.get("s4_trace_dir")
+    if supplied and Path(supplied).suffix.casefold() == ".json":
+        _extract_structured_s4_json(Path(supplied))
     units = _load_campaign_units_readonly(ctx.campaign_dir, ctx.campaign_id)
     env_doc = _load_stage1_env_from_units(units)["env"]
-    profiler = _import_profiler_bridge()
-    raw_sku = env_doc.get("sku")
-    resolved_sku = profiler.resolve_hardware_sku(raw_sku) if isinstance(raw_sku, str) else None
-    env_fingerprint = profiler.load_env_fingerprint()
+    resolved_sku = _resolve_calibration_sku(env_doc.get("sku"))
+    env_fingerprint = _import_profiler_bridge().load_env_fingerprint()
     raw_framework = env_doc.get("framework_name")
     framework_name, _ = env_fingerprint.parse_framework_spec(raw_framework if isinstance(raw_framework, str) else None)
-    if not resolved_sku or framework_name not in {*env_fingerprint.SUPPORTED_FRAMEWORKS, "absent"}:
+    if framework_name not in {*env_fingerprint.SUPPORTED_FRAMEWORKS, "absent"}:
         raise CalibrationBundleIntegrityError(
-            "Stage 1 receipt contains an unresolved SKU or framework", error_code="INVALID_STAGE1_RECEIPT",
+            "Stage 1 receipt contains an unresolved framework", error_code="INVALID_STAGE1_RECEIPT",
         )
     if not isinstance(raw_framework, str) or not raw_framework.strip():
         raise CalibrationBundleIntegrityError(
@@ -3342,7 +3624,9 @@ def _execute_stage4_one_layer(
             )
         except TimeoutError:
             raise
-        except Exception as exc:
+        except CalibrationBundleIntegrityError:
+            raise
+        except (OSError, ValueError, MindieCoreError) as exc:
             return UnitExecutionResult(
                 state=UnitState.FAILED_TERMINAL,
                 failure_class=FailureClass.TERMINAL_CONFIG,
@@ -3384,7 +3668,9 @@ def _execute_stage4_one_layer(
             )
         except TimeoutError:
             raise
-        except Exception as exc:
+        except CalibrationBundleIntegrityError:
+            raise
+        except (OSError, ValueError, MindieCoreError) as exc:
             return UnitExecutionResult(
                 state=UnitState.FAILED_TERMINAL,
                 failure_class=FailureClass.TERMINAL_CONFIG,
@@ -3595,10 +3881,10 @@ def _collect_empirical_artifacts_from_units(
     return l0_rows_by_family, all_hccl_samples, tier_ranks, observed_subgraphs, empirical_succeeded
 
 
-def _stage_primitive_members(
+def _stage_live_primitive_fit(
     units: Sequence[Mapping[str, Any]], destination: Path, *,
     campaign_id: str, env: Mapping[str, Any],
-) -> tuple[Path, ...]:
+) -> CalibrationBundleCustody | None:
     from mindie_agent.integrations.sim_adapter import stage_primitive_fit
 
     captures = []
@@ -3608,35 +3894,58 @@ def _stage_primitive_members(
         for member in unit.get("artifacts", ()):
             if member.get("kind") != "primitive_fit_capture":
                 continue
-            capture = json.loads(Path(member["path"]).read_text(encoding="utf-8"))
+            capture, digest = _read_fit_capture(Path(member["path"]))
+            if digest != member["sha256"]:
+                raise CalibrationBundleIntegrityError("Live fit capture digest differs from the ledger")
             _require_acquisition_environment(env, capture["environment"])
             if capture["environment"]["sku"] != env["sku"]:
                 raise CalibrationBundleIntegrityError(
                     "Primitive fit capture SKU differs from the probed environment.",
                     error_code="CALIBRATION_ENVIRONMENT_CHANGED",
                 )
+            capture["archive_sha256"] = member["sha256"]
             captures.append(capture)
     if not captures:
-        return ()
-    custody = stage_primitive_fit(captures, destination, campaign_id=campaign_id)
-    return tuple(member.resolved_path for member in custody.verified_members
-                 if member.role in {"primitives_manifest", "primitives_table"})
+        return None
+    return stage_primitive_fit(captures, destination, campaign_id=campaign_id)
+
+
+def _fit_bundle_artifact(units: Sequence[Mapping[str, Any]]) -> Mapping[str, Any] | None:
+    return next((
+        artifact for unit in units if unit["state"] == UnitState.SUCCEEDED
+        for artifact in unit.get("artifacts", ())
+        if artifact["kind"] == "primitive_fit_bundle" and not artifact["quarantined"]
+    ), None)
 
 
 def _build_staged_empirical_bundle_for_reconcile(
     work_dir: Path,
     *,
     campaign_id: str,
-    spec: CampaignSpec,
     units: Sequence[Mapping[str, Any]],
 ) -> dict[str, Any] | None:
     """Materialize a self-contained empirical snapshot in work_dir for pure-CPU Stage 5 reconcile."""
+    if fitted := _fit_bundle_artifact(units):
+        fit_path = Path(fitted["path"])
+        bundle = load_calibration_bundle(fit_path)
+        observed_subgraphs = [
+            row for unit in units if unit["stage_id"] == "one_layer_subgraph"
+            and unit["state"] == UnitState.SUCCEEDED for row in _collect_stage4_cases_from_unit(unit)[2]
+        ]
+        _require_disjoint_capture_sources(
+            _sealed_fit_source_hashes(json.loads(fit_path.read_bytes())), observed_subgraphs,
+        )
+        return {
+            "bundle_json_path": fit_path, "sku": bundle.target_stack["sku"],
+            "observed_subgraphs": observed_subgraphs,
+            "overlay_refs": dict(bundle.sim_alignment.overlay_refs),
+        }
     s1_payload = _load_stage1_env_from_units(units)
     env_doc = dict(s1_payload.get("env") or {})
     _require_calibration_driver(env_doc)
     _validate_l0_acquisitions(units, env_doc)
     env_fp_mod = _import_profiler_bridge().load_env_fingerprint()
-    sku = str(env_doc.get("sku") or spec.metadata.get("sku") or "unknown").strip()
+    sku = _resolve_calibration_sku(env_doc.get("sku"))
     soc_arch = str(env_doc.get("soc_arch") or env_fp_mod.infer_soc_arch(sku))
     env_fp_id = str(env_doc.get("env_fingerprint_id") or env_fp_mod.compute_env_fingerprint_id(env_doc))
     stack_fp = str(env_doc.get("stack_fingerprint") or env_fp_mod.compute_stack_fingerprint(env_doc))
@@ -3646,6 +3955,23 @@ def _build_staged_empirical_bundle_for_reconcile(
     )
     if empirical_succeeded == 0:
         return None
+    _reject_calibration_predictions({"l0": l0_rows_by_family, "hccl": all_hccl_samples, "subgraphs": observed_subgraphs})
+
+    fit_dir = work_dir / "primitive_fit"
+    custody = _stage_live_primitive_fit(
+        units, fit_dir, campaign_id=campaign_id, env={**env_doc, "sku": sku, "env_fingerprint_id": env_fp_id},
+    )
+    if custody is not None:
+        fit_path = fit_dir / _FIT_BUNDLE_NAME
+        manifest = load_calibration_bundle(fit_path)
+        _require_disjoint_capture_sources(
+            _sealed_fit_source_hashes(json.loads(fit_path.read_bytes())), observed_subgraphs,
+        )
+        return {
+            "bundle_json_path": fit_path, "sku": sku, "observed_subgraphs": observed_subgraphs,
+            "overlay_refs": dict(manifest.sim_alignment.overlay_refs),
+            "fit_members": (fit_path, *(member.resolved_path for member in custody.verified_members)),
+        }
 
     stage_root = work_dir / "reconcile_input"
     (stage_root / "curves").mkdir(parents=True, exist_ok=True)
@@ -3671,25 +3997,16 @@ def _build_staged_empirical_bundle_for_reconcile(
         atomic_write_text(
             stage_root / fabric_path, json.dumps(fitted_profile, indent=2, sort_keys=True) + "\n", mode=0o600,
         )
-    from tempfile import TemporaryDirectory
-
-    with TemporaryDirectory(prefix="mindie-primitive-fit-") as temp:
-        fitted_members = _stage_primitive_members(
-            units, Path(temp) / "fit", campaign_id=campaign_id,
-            env={**env_doc, "sku": sku, "env_fingerprint_id": env_fp_id},
-        )
-        primitive_paths = tuple(stage_root / "fit/primitives" / member.name for member in fitted_members)
-        for source, destination in zip(fitted_members, primitive_paths, strict=True):
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            atomic_write_text(destination, source.read_text(encoding="utf-8"), mode=0o600)
-
     covered_fams = sorted(l0_families_meta.keys())
     if hccl_summary and "hccl" not in covered_fams:
         covered_fams.append("hccl")
     member_paths = [entry["artifact"] for entry in l0_families_meta.values()]
-    member_paths.extend(path.relative_to(stage_root).as_posix() for path in primitive_paths)
     if fabric_path:
         member_paths.append(fabric_path)
+    overlay_refs = {
+        "primitives_overlay_dir": None,
+        "fabric_profile": fabric_path,
+    }
     bundle_doc = {
         "schema": CALIBRATION_BUNDLE_SCHEMA,
         "schema_version": CALIBRATION_BUNDLE_SCHEMA,
@@ -3712,10 +4029,7 @@ def _build_staged_empirical_bundle_for_reconcile(
         "sim_alignment": {
             "present": False,
             "covered_families": covered_fams,
-            "overlay_refs": {
-                        "primitives_overlay_dir": "fit/primitives" if primitive_paths else None,
-                "fabric_profile": fabric_path,
-            },
+            "overlay_refs": overlay_refs,
         },
         "artifacts": [
             {"path": path, "sha256": sha256_file_with_size(stage_root / path)[0]}
@@ -3729,6 +4043,7 @@ def _build_staged_empirical_bundle_for_reconcile(
         "bundle_json_path": bundle_json_path,
         "sku": sku,
         "observed_subgraphs": observed_subgraphs,
+        "overlay_refs": overlay_refs,
     }
 
 
@@ -3737,6 +4052,7 @@ def _handle_stage5_payload(
     payload: Mapping[str, Any],
     *,
     sku: str,
+    overlay_refs: Mapping[str, str | None],
     require_sim_alignment: bool = False,
 ) -> UnitExecutionResult:
     abi_portable = _import_profiler_bridge().load_abi_portable()
@@ -3803,10 +4119,8 @@ def _handle_stage5_payload(
             "family_parity": family_parity,
             "regression_flags": [],
             "subgraph_parity": subgraph_parity,
-            "overlay_refs": {
-                        "primitives_overlay_dir": None,
-                "fabric_profile": None,
-            },
+            "holdout_comparisons": sim_align_raw.get("holdout_comparisons", []),
+            "overlay_refs": dict(overlay_refs),
         }
         reconcile_degraded = {
             "schema": str(payload.get("schema") or "mindie-sim.calibration-reconciliation/1"),
@@ -3822,9 +4136,7 @@ def _handle_stage5_payload(
                 "zero_matched_sim_comparisons: staying at phase_a_empirical",
             ],
         }
-        clean_reconcile = abi_portable.portable_receipt(
-            abi_portable.strip_caller_predictions(reconcile_degraded)
-        )
+        clean_reconcile = abi_portable.portable_receipt(reconcile_degraded)
         rec_path = ctx.work_dir / "sim_reconcile_result.json"
         atomic_write_text(rec_path, json.dumps(clean_reconcile, indent=2, sort_keys=True) + "\n", mode=0o600)
         rec_art = ctx.register_artifact(
@@ -3865,10 +4177,8 @@ def _handle_stage5_payload(
         "family_parity": family_parity,
         "regression_flags": list(formatted_flags),
         "subgraph_parity": subgraph_parity,
-        "overlay_refs": {
-            "primitives_overlay_dir": None,
-            "fabric_profile": None,
-        },
+        "holdout_comparisons": sim_align_raw.get("holdout_comparisons", []),
+        "overlay_refs": dict(overlay_refs),
     }
 
     reconcile_record = {
@@ -3881,7 +4191,7 @@ def _handle_stage5_payload(
         "sim_alignment": normalized_align,
         "warnings": [str(w) for w in (payload.get("warnings") or ())],
     }
-    clean_reconcile = abi_portable.portable_receipt(abi_portable.strip_caller_predictions(reconcile_record))
+    clean_reconcile = abi_portable.portable_receipt(reconcile_record)
     rec_path = ctx.work_dir / "sim_reconcile_result.json"
     atomic_write_text(rec_path, json.dumps(clean_reconcile, indent=2, sort_keys=True) + "\n", mode=0o600)
     rec_art = ctx.register_artifact(
@@ -3911,7 +4221,6 @@ def _handle_stage5_payload(
 def _execute_stage5_sim_reconcile(
     ctx: UnitContext,
     *,
-    spec: CampaignSpec,
     stage_runner: CalibrationStageHandler | None,
     require_sim_alignment_override: bool = False,
 ) -> UnitExecutionResult:
@@ -3921,7 +4230,7 @@ def _execute_stage5_sim_reconcile(
     )
     units = _load_campaign_units_readonly(ctx.campaign_dir, ctx.campaign_id)
     staged = _build_staged_empirical_bundle_for_reconcile(
-        ctx.work_dir, campaign_id=ctx.campaign_id, spec=spec, units=units,
+        ctx.work_dir, campaign_id=ctx.campaign_id, units=units,
     )
     if staged is None:
         return UnitExecutionResult(
@@ -3934,6 +4243,7 @@ def _execute_stage5_sim_reconcile(
     sku = str(staged["sku"])
     if stage_runner is not None:
         reconciled = _dispatch_custom_stage_runner(stage_runner, ctx)
+        _reject_calibration_predictions(reconciled)
     else:
         try:
             sb = _require_sim_engine()
@@ -3953,7 +4263,29 @@ def _execute_stage5_sim_reconcile(
             observed_subgraphs=staged["observed_subgraphs"] or None,
         )
 
-    return _handle_stage5_payload(ctx, reconciled, sku=sku, require_sim_alignment=require_alignment)
+    result = _handle_stage5_payload(
+        ctx, reconciled, sku=sku, overlay_refs=staged["overlay_refs"], require_sim_alignment=require_alignment,
+    )
+    receipts = []
+    if result.state is UnitState.SUCCEEDED:
+        for digest, receipt in sorted(reconciled.get("holdout_receipts", {}).items()):
+            canonical = json.dumps(receipt["canonical_receipt"], sort_keys=True, separators=(",", ":"),
+                                   ensure_ascii=False, allow_nan=False).encode("utf-8")
+            if hashlib.sha256(canonical).hexdigest() != digest:
+                raise CalibrationBundleIntegrityError("Simulator holdout receipt digest mismatch")
+            encoded = json.dumps(receipt, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+                                 allow_nan=False).encode("utf-8")
+            path = ctx.work_dir / f"{digest}.json"
+            atomic_write_bytes(path, encoded, mode=0o600)
+            receipts.append(ctx.register_artifact(path.name, path, kind="sim_origin_receipt"))
+    fit_artifacts = tuple(
+        ctx.register_artifact(
+            path.name, path, kind="primitive_fit_bundle" if path.name == _FIT_BUNDLE_NAME else "primitive_fit_member",
+            schema_version=_FIT_BUNDLE_SCHEMA if path.name == _FIT_BUNDLE_NAME else "mindie-artifact/1",
+        )
+        for path in staged.get("fit_members", ())
+    )
+    return replace(result, artifacts=(*result.artifacts, *receipts, *fit_artifacts))
 
 
 def _make_calibrate_executor(
@@ -3971,6 +4303,13 @@ def _make_calibrate_executor(
 
     def _classify_exception(exc: Exception, stage_id: str, params: Mapping[str, Any]) -> UnitExecutionResult:
         text = str(exc)
+        if isinstance(exc, PreconditionError):
+            return UnitExecutionResult(
+                state=UnitState.FAILED_TERMINAL,
+                failure_class=FailureClass.TERMINAL_CONFIG,
+                error_code=exc.error_code,
+                message=text,
+            )
         low = text.lower()
         if isinstance(exc, MemoryError) or "out of memory" in low or "oom" in low:
             return UnitExecutionResult(
@@ -4007,6 +4346,11 @@ def _make_calibrate_executor(
                 "Stage 1 evidence lacks environment identity", error_code="INVALID_STAGE1_RECEIPT",
             )
         env_doc = dict(env_raw)
+        hardware = None if env_doc["sku"] == "unknown" else _calibration_hardware(env_doc["sku"])
+        if hardware is not None:
+            if env_doc["soc_arch"] != hardware.arch:
+                raise CalibrationBundleIntegrityError("Environment SKU and architecture disagree")
+            env_doc["sku"] = hardware.sku
         _require_calibration_driver(env_doc)
 
         mismatch = _check_declared_stack_alignment(
@@ -4035,7 +4379,12 @@ def _make_calibrate_executor(
             "schema": "mindie-calibrate-env-abi/1",
             "env": env_doc,
             "abi_summary": dict(payload.get("abi_summary") or {}),
-            "topology": dict(payload.get("topology") or {}),
+            "topology": {
+                "sku": hardware.sku, "soc_arch": hardware.arch, "dies_per_package": hardware.dies_per_package,
+                "memory_bytes": hardware.memory_bytes, "topology_preset": hardware.topology_preset,
+                "hbm_bytes_per_s": hardware.hbm_bytes_per_s, "vector_ops_per_s": hardware.vector_ops_per_s,
+                "compute_peaks": dict(hardware.compute_peaks), "l2_bytes_per_die": hardware.l2_bytes_per_die,
+            } if hardware is not None else {"sku": "unknown", "availability": "unresolved"},
             "declared": {
                 "framework": params.get("framework"),
                 "cann": params.get("cann"),
@@ -4169,7 +4518,7 @@ def _make_calibrate_executor(
 
         return UnitExecutionResult(
             state=UnitState.SUCCEEDED,
-            artifacts=(art,),
+            artifacts=(art, *_register_live_fit_capture(ctx, payload)),
             thermal_valid=True,
             summary={
                 "op_family": family,
@@ -4255,7 +4604,7 @@ def _make_calibrate_executor(
                 summary["physical_verification_reason"] = inter_reason or "inter_node_unverified"
         return UnitExecutionResult(
             state=UnitState.SUCCEEDED,
-            artifacts=(art,),
+            artifacts=(art, *_register_live_fit_capture(ctx, payload)),
             summary=summary,
         )
 
@@ -4263,6 +4612,19 @@ def _make_calibrate_executor(
         stage_id = ctx.unit_spec.stage_id
         params = ctx.unit_spec.params
         try:
+            if stage_id == "primitive_fit":
+                return _run_primitive_fit(ctx, params["captures"])
+            if stage_id == "env_abi" and spec.metadata.get("offline"):
+                fit_env = spec.metadata["fit_environment"]
+                return _handle_stage1_payload(ctx, {
+                    "env": {
+                        **fit_env,
+                        "soc_arch": params["soc_arch"], "observed_clock_mhz": fit_env["calibration_clock_mhz"],
+                        "stack_fingerprint": f"archive-{fit_env['env_fingerprint_id']}",
+                        "framework_name": params["framework_name"],
+                        "framework_version": spec.metadata["framework_version"],
+                    },
+                })
             handler = _select_custom_stage_runner(stage_runner, stage_id)
             if stage_id == "one_layer_subgraph":
                 return _execute_stage4_one_layer(
@@ -4274,7 +4636,6 @@ def _make_calibrate_executor(
             if stage_id == "sim_reconcile":
                 return _execute_stage5_sim_reconcile(
                     ctx,
-                    spec=spec,
                     stage_runner=handler,
                     require_sim_alignment_override=require_sim_alignment_override,
                 )
@@ -4401,8 +4762,8 @@ def _render_diff_report_md(
         cases = [c for c in one_layer_alignment["cases"] if isinstance(c, Mapping)]
         lines.append(f"- Status: `{s4_stage.get('status', 'SUCCEEDED')}` | Artifact: `{s4_stage.get('artifact', 'subgraph/one_layer_alignment.json')}`")
         lines.append("")
-        lines.append("| Archetype | Phase | Busy Union (ms) | Elapsed Span (ms) | Stream Overlap | Idle Gap Ratio | Capture URI |")
-        lines.append("| --- | --- | ---: | ---: | ---: | ---: | --- |")
+        lines.append("| Archetype | Scope | Phase | Batch | Layers | Busy Union (ms) | Elapsed Span (ms) | Stream Overlap | Idle Gap Ratio | Capture URI |")
+        lines.append("| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |")
         for case in cases[:32]:
             busy = _safe_finite_float(case.get("busy_union_ms"))
             elap = _safe_finite_float(case.get("elapsed_span_ms"))
@@ -4410,7 +4771,8 @@ def _render_diff_report_md(
             bubble = case.get("bubble_signature") if isinstance(case.get("bubble_signature"), Mapping) else {}
             idle = _safe_finite_float(bubble.get("idle_gap_ratio"))
             lines.append(
-                f"| `{case.get('archetype', 'default')}` | `{case.get('phase', 'prefill')}` | "
+                f"| `{case.get('archetype', 'default')}` | `{case.get('scope', 'model')}` | "
+                f"`{case.get('phase', 'unknown')}` | {case.get('batch_size') or 'n/a'} | {case.get('layers') or 'n/a'} | "
                 f"{f'{busy:.3f}' if busy is not None else 'n/a'} | "
                 f"{f'{elap:.3f}' if elap is not None else 'n/a'} | "
                 f"{f'{ovl:.3f}' if ovl is not None else 'n/a'} | "
@@ -4459,20 +4821,33 @@ def _render_diff_report_md(
                 f"{f'{bias_v:+.2f}' if bias_v is not None else 'n/a'} | "
                 f"{f'{diff_v:.2f}' if diff_v is not None else 'n/a'} | {reg_str} |"
             )
+        holdout_regression = False
         if isinstance(subgraph_parity, Mapping) and int(subgraph_parity.get("sample_count") or 0) > 0:
             sub_mape = _safe_finite_float(subgraph_parity.get("mape_pct"))
             sub_bias = _safe_finite_float(subgraph_parity.get("signed_bias_pct"))
+            holdout_regression = subgraph_parity.get("regression_flag") is True
             lines.append(
-                f"\n- **1-Layer Subgraph Parity**: samples=`{int(subgraph_parity['sample_count'])}`, "
+                f"\n- **Holdout Parity**: samples=`{int(subgraph_parity['sample_count'])}`, "
                 f"MAPE=`{f'{sub_mape:.2f}%' if sub_mape is not None else 'n/a'}`, "
-                f"bias=`{f'{sub_bias:+.2f}%' if sub_bias is not None else 'n/a'}`"
+                f"bias=`{f'{sub_bias:+.2f}%' if sub_bias is not None else 'n/a'}`, "
+                f"regression=`{'YES' if holdout_regression else 'no'}`"
+            )
+        for comparison in sim_align.get("holdout_comparisons") or ():
+            metrics = ", ".join(
+                f"`{name}={value:.6g}`" for name, value in sorted(comparison["applied_metrics"].items())
+            )
+            lines.append(
+                f"- Holdout `{comparison.get('scope', 'unspecified')}` signed residual (ms) "
+                f"`{comparison['baseline_signed_residual_ms']:+.6f}` → "
+                f"`{comparison['calibrated_signed_residual_ms']:+.6f}`. Applied metrics {metrics or 'none'}."
             )
         reg_flags = list(sim_align.get("regression_flags") or ())
         lines.extend(["", "### Regression Flags", ""])
-        if reg_flags:
-            for flag in reg_flags[:16]:
-                lines.append(f"- `{flag}`")
-        else:
+        for flag in reg_flags[:16]:
+            lines.append(f"- `{flag}`")
+        if holdout_regression:
+            lines.append("- Holdout baseline exceeds the Law 5 parity threshold.")
+        if not reg_flags and not holdout_regression:
             lines.append("- None (all measured families within Law 5 parity threshold).")
         lines.append("")
     else:
@@ -4686,7 +5061,7 @@ def _should_publish_from_units(final_state: CampaignState, units: Sequence[Mappi
     if final_state is not CampaignState.FAILED:
         return False
     if any(
-        str(u.get("last_error_code") or "") in ("CALIBRATION_ENVIRONMENT_CHANGED", "CALIBRATION_DRIVER_QUARANTINED")
+        str(u.get("last_error_code") or "") in ("CALIBRATION_ENVIRONMENT_CHANGED", "CALIBRATION_DRIVER_QUARANTINED", "CALIBRATION_FIREWALL_BLACKBOX_REJECTED")
         for u in units
     ):
         return False
@@ -4818,9 +5193,8 @@ def _aggregate_stage4_bundle_data(
                 "bubble_ratio": bubble_ratio,
             },
         }
-        merged_one_layer = abi_portable.portable_receipt(
-            abi_portable.strip_caller_predictions(merged_raw)
-        )
+        _reject_calibration_predictions(merged_raw)
+        merged_one_layer = abi_portable.portable_receipt(merged_raw)
         return merged_one_layer, {
             "status": "SUCCEEDED",
             "reason": None,
@@ -4862,6 +5236,116 @@ def _collect_stage5_bundle_artifacts(
     return reconcile_doc
 
 
+def _publish_primitive_fit(
+    units: Sequence[Mapping[str, Any]], out: Path | str | None, *,
+    source: Path, recorded_sha256: str, generation: int, require_alignment: bool, campaign_dir: Path,
+) -> tuple[Path, ArtifactRecord] | None:
+    alignment = (_collect_stage5_bundle_artifacts(units) or {}).get("sim_alignment") or {}
+    if require_alignment and not alignment.get("present"):
+        return None
+    if sha256_file_with_size(source)[0] != recorded_sha256:
+        raise CalibrationBundleIntegrityError("The sealed fit manifest changed before publication")
+    custody = verify_workflow_calibration_bundle(source)
+    if out is None:
+        output = resolve_calibrations_root(None) / f"fit-{custody.bundle_sha256[:16]}"
+    else:
+        output = Path(out).expanduser()
+    manifest_name = output.name if output.suffix == ".json" else _FIT_BUNDLE_NAME
+    directory = output.parent if output.suffix == ".json" else output
+    _assert_safe_user_bundle_dir(directory)
+    revision = f"revisions/{custody.bundle_sha256}/"
+    bundle = json.loads(source.read_bytes())
+    refs = bundle["sim_alignment"]["overlay_refs"]
+    holdout_cases = [
+        row
+        for unit in units if unit["stage_id"] == "one_layer_subgraph" and unit["state"] == UnitState.SUCCEEDED
+        for row in _collect_stage4_cases_from_unit(unit)[2]
+    ]
+    for case in holdout_cases:
+        _require_holdout_sku(case.get("hardware_sku"), bundle["target_stack"]["sku"])
+    _require_disjoint_capture_sources(_sealed_fit_source_hashes(bundle), holdout_cases)
+    holdout = sorted({
+        row.get("capture_envelope_sha256") or row.get("capture_sha256") or canonical_bundle_sha256(row)
+        for row in holdout_cases
+    })
+    bundle["holdout_capture_hashes"] = holdout
+    bundle["sim_alignment"] = {
+        **{key: alignment[key] for key in (
+            "present", "baseline_id", "overall_mape_pct", "overall_p90_ape_pct", "covered_families",
+            "holdout_comparisons", "subgraph_parity", "regression_flags",
+        ) if key in alignment},
+        "overlay_refs": {key: revision + rel for key, rel in refs.items()},
+    }
+    bundle["artifacts"] = [
+        {"path": revision + member.relative_path, "sha256": member.sha256} for member in custody.verified_members
+    ]
+    evidence = {}
+    stage4_artifacts = []
+    evidence_kinds = {"one_layer_alignment", "one_layer_probe_plan", "sim_reconcile_result", "sim_origin_receipt"}
+    for unit in units:
+        if unit["state"] != UnitState.SUCCEEDED:
+            continue
+        for artifact in unit["artifacts"]:
+            if artifact["kind"] not in evidence_kinds:
+                continue
+            original = Path(artifact["path"])
+            data = original.read_bytes()
+            if hashlib.sha256(data).hexdigest() != artifact["sha256"]:
+                raise CalibrationBundleIntegrityError(f"Campaign evidence changed before publication: {original.name}")
+            evidence[(original.name, artifact["sha256"])] = data
+            if artifact["kind"] == "one_layer_alignment":
+                stage4_artifacts.append(f"evidence/{artifact['sha256']}/{original.name}")
+    stage1 = _load_stage1_env_from_units(units)
+    env = stage1["env"]
+    declared_name, declared_version = _import_profiler_bridge().load_env_fingerprint().parse_framework_spec(
+        stage1.get("declared", {}).get("framework")
+    )
+    bundle["target_stack"].update(
+        framework={"name": env.get("framework_name") or declared_name,
+                   "version": env.get("framework_version") or declared_version or "unknown"},
+        cann={"version": bundle["target_stack"]["cann_version"],
+              "mspti_available": bool(env.get("mspti_available"))},
+    )
+    summary = _render_diff_report_md(
+        {**bundle, "campaign_id": campaign_dir.name, "sim_alignment": {**alignment, **bundle["sim_alignment"]},
+         "env_fingerprint_id": env["env_fingerprint_id"], "stack_fingerprint": env["stack_fingerprint"],
+         "stages": {"one_layer_subgraph": {"artifact": ", ".join(stage4_artifacts)}},
+         "bundle_tier": "phase_b_sim_aligned" if alignment.get("present") else "phase_a_empirical"},
+        one_layer_alignment={"cases": holdout_cases} if holdout_cases else None,
+        subgraph_parity=alignment.get("subgraph_parity"),
+    ).encode("utf-8")
+    ledger = (campaign_dir / "receipts.jsonl").read_bytes()
+    directory.mkdir(parents=True, exist_ok=True)
+    for member in custody.verified_members:
+        path = directory / revision / member.relative_path
+        if not path.is_file() or sha256_file_with_size(path)[0] != member.sha256:
+            atomic_write_text(path, member.resolved_path.read_text(encoding="utf-8"), mode=0o600)
+    for name, data in (("diff_report.md", summary), ("receipts.through-stage5.jsonl", ledger)):
+        evidence[(name, hashlib.sha256(data).hexdigest())] = data
+    for (name, digest), data in sorted(evidence.items()):
+        relative = f"evidence/{digest}/{name}"
+        atomic_write_bytes(_resolve_bundle_member(directory, relative), data, mode=0o600)
+        bundle["artifacts"].append({"path": relative, "sha256": digest})
+    bundle["bundle_sha256"] = canonical_bundle_sha256(bundle)
+    text = json.dumps(bundle, sort_keys=True, indent=2) + "\n"
+    with tempfile.NamedTemporaryFile(dir=directory, suffix=".json", delete=False) as stage:
+        stage.write(text.encode("utf-8"))
+        temp_manifest = Path(stage.name)
+    try:
+        verify_workflow_calibration_bundle(temp_manifest)
+        immutable = directory / f"calibration_bundle.{bundle['bundle_sha256']}.json"
+        atomic_write_text(immutable, text, mode=0o600)
+        atomic_write_text(directory / manifest_name, text, mode=0o600)
+    finally:
+        temp_manifest.unlink()
+    digest, size = sha256_file_with_size(immutable)
+    return immutable, ArtifactRecord(
+        artifact_id=f"fit_bundle_{uuid.uuid4().hex}",
+        name=manifest_name, path=str(immutable), kind="calibration_bundle", schema_version=_FIT_BUNDLE_SCHEMA,
+        sha256=digest, size_bytes=size, generation=generation,
+    )
+
+
 def _publish_calibration_bundle_from_conn(
     *,
     conn: sqlite3.Connection,
@@ -4874,6 +5358,16 @@ def _publish_calibration_bundle_from_conn(
 ) -> tuple[Path, ArtifactRecord] | None:
     """[Cohesive-Pipeline] Stage and atomically publish Phase A/B `mindie-calibration-bundle/1` inside campaign.lock."""
     units = _load_units_with_artifacts_from_conn(conn, campaign_id)
+    require_alignment = require_sim_alignment or spec.metadata.get("require_sim_alignment") is True
+    if fit := _fit_bundle_artifact(units):
+        if final_state is not CampaignState.SUCCEEDED:
+            return None
+        return _publish_primitive_fit(
+            units, out_dir, source=Path(fit["path"]), recorded_sha256=fit["sha256"], generation=fit["generation"],
+            require_alignment=require_alignment, campaign_dir=campaign_dir,
+        )
+    if spec.metadata.get("offline"):
+        return None
     if not _should_publish_from_units(final_state, units):
         return None
     units_by_id = {str(u["unit_id"]): u for u in units}
@@ -4906,6 +5400,21 @@ def _publish_calibration_bundle_from_conn(
     )
     if (require_sim_alignment or spec.metadata.get("require_sim_alignment") is True) and not s5_has_alignment:
         return None
+
+    with tempfile.TemporaryDirectory(prefix="mindie-primitive-fit-") as stage:
+        fit_dir = Path(stage) / "fit"
+        custody = _stage_live_primitive_fit(
+            units, fit_dir, campaign_id=campaign_id, env={**env_doc, "sku": sku, "env_fingerprint_id": env_fp_id},
+        )
+        if custody is not None:
+            source = fit_dir / _FIT_BUNDLE_NAME
+            generation = conn.execute(
+                "SELECT active_generation FROM campaigns WHERE campaign_id = ?", (campaign_id,),
+            ).fetchone()[0]
+            return _publish_primitive_fit(
+                units, out_dir, source=source, recorded_sha256=sha256_file_with_size(source)[0],
+                generation=generation, require_alignment=require_alignment, campaign_dir=campaign_dir,
+            )
 
     custom_json_target = False
     if out_dir is not None:
@@ -5090,19 +5599,7 @@ def _publish_calibration_bundle_from_conn(
             )
             fabric_ref = f"{rev_prefix}curves/hccl_profile.json"
 
-        from tempfile import TemporaryDirectory
-
-        with TemporaryDirectory(prefix="mindie-primitive-fit-") as temp:
-            primitive_paths = _stage_primitive_members(
-                units, Path(temp) / "fit", campaign_id=campaign_id,
-                env={**env_doc, "sku": sku, "env_fingerprint_id": env_fp_id},
-            )
-            for member in primitive_paths:
-                _write_bundle_file(
-                    f"primitives/{member.name}", member.read_text(encoding="utf-8"),
-                    name=f"primitive_{member.stem}", kind="primitive_overlay", schema_ver="1",
-                )
-        primitive_ref = f"{rev_prefix}primitives" if primitive_paths else None
+        primitive_ref = None
 
         # 4. Aggregate Stage 4 (optional 1-layer subgraph alignment)
         merged_one_layer, s4_stage_summary = _aggregate_stage4_bundle_data(
@@ -5470,7 +5967,7 @@ def _normalize_run_options(
 
 def run_calibrate_stack(
     *,
-    framework: str = "vllm-ascend",
+    framework: str | None = None,
     cann: str = "auto",
     sku: str = "auto",
     host: str = "local",
@@ -5670,7 +6167,9 @@ def _upgrade_phase_a_campaign_for_phase_b(
     profile = str(meta.get("profile") or "quick")
     sku = str(meta.get("sku") or "auto")
     soc_arch = str(meta.get("soc_arch") or "unknown")
-    fw_name = str(meta.get("framework_name") or "vllm-ascend")
+    from mindie_agent.integrations.sim_adapter import DEFAULT_SERVING_STACK
+
+    fw_name = str(meta.get("framework_name") or DEFAULT_SERVING_STACK)
     host = str(meta.get("host") or "local")
     eff_stage4_enabled = (
         bool(with_1layer)
@@ -5900,6 +6399,16 @@ def resume_calibrate_stack(
         raise CampaignNotFoundError(campaign_id, eff_kernel.campaign_dir(campaign_id))
 
     spec = _reconstruct_spec_from_inspected(inspected)
+    if spec.metadata.get("offline"):
+        if kwargs.get("fit_captures"):
+            sources, _ = _offline_capture_sources(kwargs["fit_captures"])
+            if sources != spec.metadata["fit_captures"]:
+                raise CampaignSpecMismatchError(campaign_id, "fit captures differ from sealed campaign")
+        if s4_capture_cmd is not None:
+            raise CalibrationBundleIntegrityError("--offline requires archived observations for Stage 4")
+    elif kwargs.get("offline") or kwargs.get("fit_captures"):
+        raise CampaignSpecMismatchError(campaign_id, "offline capture requires a new campaign")
+
     out_dir = kwargs.get("out_dir") if kwargs.get("out_dir") is not None else spec.metadata.get("out_dir")
     sanitized_opts = _normalize_run_options(base_opts, bundle_out_dir=out_dir)
 
@@ -6020,6 +6529,41 @@ def _resolve_bundle_member(bundle_dir: Path, raw_path: str) -> Path:
     return resolved
 
 
+def _load_v2_calibration_bundle(
+    bundle_file: Path, payload: Mapping[str, Any], *, target_sku: str | None, allow_cross_sku_overlay: bool,
+) -> CalibrationBundleManifest:
+    custody = verify_workflow_calibration_bundle(bundle_file)
+    mismatch = target_sku is not None and _resolve_calibration_sku(target_sku) != custody.sku_id
+    if mismatch and not allow_cross_sku_overlay:
+        raise CalibrationSkuMismatchError(custody.sku_id, target_sku)
+    evidence = payload.get("sim_alignment") or {}
+    aligned = evidence.get("present") is True
+    alignment = CalibrationSimAlignment(
+        present=aligned, baseline_id=evidence.get("baseline_id"),
+        overall_mape_pct=evidence.get("overall_mape_pct"),
+        overall_p90_ape_pct=evidence.get("overall_p90_ape_pct"),
+        covered_families=tuple(evidence.get("covered_families") or ()),
+        overlay_refs=evidence["overlay_refs"],
+    )
+    return CalibrationBundleManifest(
+        schema_version="mindie-calibration-bundle/2",
+        phase="phase_b_sim_aligned" if aligned else "phase_a_empirical",
+        target_stack=dict(payload["target_stack"]),
+        env_fingerprint_id=custody.env_fingerprint_id,
+        stack_fingerprint=custody.stack_fingerprint,
+        artifacts=tuple(
+            ArtifactRecord(
+                name=member.relative_path, path=member.relative_path, kind=member.role,
+                sha256=member.sha256, size_bytes=member.size_bytes,
+            ) for member in custody.verified_members
+        ),
+        sim_alignment=alignment,
+        privacy_verified=payload.get("privacy_verified") is True,
+        provenance_tag="user-calibrated-bundle-cross-sku-warning" if mismatch else "user-calibrated-empirical",
+        bundle_sha256=custody.bundle_sha256,
+    )
+
+
 def load_calibration_bundle(
     bundle_path: Path | str,
     *,
@@ -6034,28 +6578,16 @@ def load_calibration_bundle(
     (raising ``CalibrationSkuMismatchError``, exit 2) unless
     ``allow_cross_sku_overlay=True``.
     """
-    raw_target = Path(bundle_path).expanduser()
-    if raw_target.is_dir():
-        bundle_dir = raw_target
-        bundle_file = bundle_dir / "calibration_bundle.v1.json"
-    else:
-        bundle_file = raw_target
-        bundle_dir = bundle_file.parent
-
-    if not bundle_file.is_file():
-        raise CalibrationBundleIntegrityError(
-            f"Calibration bundle file not found: {bundle_file}",
-            error_code="CALIBRATION_BUNDLE_NOT_FOUND",
-        )
+    payload, bundle_file = read_calibration_manifest(bundle_path, failure=_bundle_read_failure)
+    bundle_dir = bundle_file.parent
     try:
-        raw_text = bundle_file.read_text(encoding="utf-8")
-        payload = json.loads(raw_text)
-    except TimeoutError:
-        raise
-    except (OSError, ValueError) as exc:
-        raise CalibrationBundleIntegrityError(
-            f"Cannot parse calibration bundle JSON {bundle_file}: {exc}"
-        ) from exc
+        assert_no_blackbox_luts(payload)
+    except ValueError as exc:
+        raise CalibrationBundleIntegrityError(str(exc), error_code="CALIBRATION_FIREWALL_BLACKBOX_REJECTED") from exc
+    if payload.get("schema_version") == "mindie-calibration-bundle/2":
+        return _load_v2_calibration_bundle(
+            bundle_file, payload, target_sku=target_sku, allow_cross_sku_overlay=allow_cross_sku_overlay,
+        )
 
     if not isinstance(payload, Mapping):
         raise CalibrationBundleIntegrityError("Calibration bundle root must be a JSON object")
@@ -6283,13 +6815,21 @@ def _bundle_read_failure(message: str, *, error_code: str = "CALIBRATION_BUNDLE_
     return CalibrationBundleIntegrityError(message, error_code=error_code)
 
 
-def _resolve_calibration_sku(raw: Any) -> str:
-    sku = _import_profiler_bridge().resolve_hardware_sku(raw) if isinstance(raw, str) else None
-    if sku is None:
+def _calibration_hardware(sku: str):
+    try:
+        return _import_profiler_bridge().calibration_chip_topology(sku)
+    except RuntimeError as exc:
         raise CalibrationBundleIntegrityError(
-            f"Unidentified calibration SKU {raw!r}", error_code="CALIBRATION_SKU_UNSUPPORTED",
-        )
-    return sku
+            f"Invalid hardware preset for SKU {sku!r}: {exc}", error_code="CALIBRATION_HARDWARE_SCHEMA_INVALID",
+        ) from exc
+    except ValueError as exc:
+        raise CalibrationBundleIntegrityError(
+            f"Cannot resolve calibration SKU {sku!r}: {exc}", error_code="CALIBRATION_SKU_UNSUPPORTED",
+        ) from exc
+
+
+def _resolve_calibration_sku(raw: Any) -> str:
+    return _calibration_hardware(raw).sku
 
 
 def admit_calibration_bundle(
@@ -6358,16 +6898,9 @@ def _parse_bundle_timestamp_epoch(doc: Mapping[str, Any], fallback_mtime: float)
     for key in ("generated_at_utc", "created_utc", "updated_at_utc", "timestamp_utc"):
         raw = doc.get(key)
         if isinstance(raw, str) and raw.strip():
-            text = raw.strip()
-            if text.endswith("Z"):
-                text = f"{text[:-1]}+00:00"
-            try:
-                dt = datetime.fromisoformat(text)
-                if dt.tzinfo is None:
-                    dt = dt.replace(tzinfo=UTC)
-                return dt.timestamp()
-            except ValueError:
-                continue
+            epoch = parse_iso_epoch_or_warn(raw.strip(), component=key, naive_timezone=UTC)
+            if epoch is not None:
+                return epoch
     return fallback_mtime
 
 
@@ -6387,7 +6920,8 @@ def _bundle_overlay_refs_valid(doc: Mapping[str, Any], bundle_dir: Path) -> bool
         root_resolved = bundle_dir.resolve()
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        record_degraded("calibration_root_resolve_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
         return False
     for ref_key, raw_rel in overlay_refs.items():
         if raw_rel is None:
@@ -6405,7 +6939,8 @@ def _bundle_overlay_refs_valid(doc: Mapping[str, Any], bundle_dir: Path) -> bool
                 return False
         except TimeoutError:
             raise
-        except OSError:
+        except OSError as exc:
+            record_degraded("calibration_member_probe_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
             return False
     return True
 
@@ -6479,7 +7014,8 @@ def discover_calibration_bundle(
             return None
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        record_degraded("calibration_root_probe_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
         return None
 
     req_cann = str(cann_version or "").strip().lower()
@@ -6501,12 +7037,13 @@ def discover_calibration_bundle(
             mtime = float(st.st_mtime)
         except TimeoutError:
             raise
-        except (OSError, ValueError):
+        except (OSError, ValueError) as exc:
+            record_degraded("calibration_bundle_read_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
             continue
         if not isinstance(doc, dict):
             continue
         schema_val = str(doc.get("schema_version") or doc.get("schema") or "")
-        if schema_val != CALIBRATION_BUNDLE_SCHEMA:
+        if schema_val not in CALIBRATION_BUNDLE_SCHEMAS:
             continue
         if "target_stack" in doc and doc["target_stack"] is not None and not isinstance(doc["target_stack"], Mapping):
             continue

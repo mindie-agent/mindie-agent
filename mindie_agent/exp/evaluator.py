@@ -28,14 +28,18 @@
 from __future__ import annotations
 
 import math
+import re
 import statistics
-from collections import Counter
+from collections import defaultdict
 from collections.abc import Collection, Iterator, Mapping, Sequence
+from dataclasses import dataclass, fields
 from typing import Any, Literal, cast, get_args
 
+from mindie_agent.contracts.sim_screen import metric_unit
 from mindie_agent.core.outcome import OutcomeState
 from mindie_agent.core.result import unwrap_mindie_result
 from mindie_agent.exp.api import (
+    EXP_RECORD_SCHEMA,
     AbGateVerdict,
     ExperimentBudget,
     ExperimentRecord,
@@ -63,32 +67,39 @@ __all__ = (
 )
 
 _ZERO_SHA256 = "0" * 64
+CI_LOWER_NOT_ABOVE_UNITY = "ci_lower_not_above_unity"
 
 _INFRA_RUN_STATUSES: frozenset[str] = frozenset(
     {
         "compile_failed",
         "infra_failed",
-        "measurement_invalid",
         "timeout",
         "interrupted",
-        "unknown",
     }
 )
 _INFRA_OUTCOMES: frozenset[str] = frozenset(
     {
         "compile_failed",
         "infra_failed",
-        "measurement_invalid",
         "ssh_error",
         "oom_collision",
         "thermal_throttle",
         "lease_expired",
         "timeout",
         "interrupted",
-        "unknown",
     }
 )
 _TRUTHY_FLAG_IGNORE = frozenset({"", "0", "false", "no", "none", "ok", "pass", "passed"})
+_INFRA_EVIDENCE_KEYS = frozenset({
+    "infra_error", "infra_error_reason", "infra_failed", "ssh_error", "oom", "oom_collision",
+    "lease_expired", "thermal_throttle",
+})
+_INFRA_LOG_RE = re.compile(
+    r"\b(?:ssh(?:\s+connection)?[ :]+(?:connection[ :]+)?(?:reset|refused|closed|timed out|failed|error)"
+    r"|out of memory|oom (?:collision|killer|error)|(?:lease|fence token) (?:expired|lost)"
+    r"|infra(?:structure)?[ _-]+(?:error|fail(?:ed|ure)))\b",
+    re.I,
+)
 
 
 class UnmeasuredCompositeSpeedupError(ValueError):
@@ -116,7 +127,7 @@ def assert_no_unmeasured_speedup_multiplication(
         return
     digest = (joint_measurement_digest or "").strip()
     norm_digest = digest.removeprefix("sha256:").lower()
-    if paired_rounds < 1 or not digest or norm_digest == _ZERO_SHA256:
+    if paired_rounds < 1 or _sha256(digest) is None:
         raise UnmeasuredCompositeSpeedupError(
             "Composite/stacked candidate requires >=1 fresh joint AB/BA paired round "
             "and a non-empty non-zero joint_measurement_digest."
@@ -173,155 +184,246 @@ def flagged(evidence: Any, flag_keys: Collection[str]) -> bool:
     return False
 
 
+def classify_record_run_status(evidence: Mapping[str, object], status: RunStatus) -> RunStatus:
+    """Recognize infrastructure failures from explicit failure and gate evidence."""
+    if status in _INFRA_RUN_STATUSES:
+        return status
+    failures = (evidence.get("failure_evidence"), evidence.get("gate_evidence"))
+    if flagged(failures, _INFRA_EVIDENCE_KEYS) or any(
+        isinstance(node, str) and (
+            node.strip().lower() in _INFRA_EVIDENCE_KEYS or _INFRA_LOG_RE.search(node)
+        ) for node in walk(failures)
+    ):
+        return "infra_failed"
+    return status
+
+
+@dataclass(frozen=True, slots=True)
+class _GuardObservation:
+    name: str
+    regression: float | None
+    failure: str | None
+
+
+def _required_number(value: object, name: str) -> float:
+    number = _finite_float_or_none(value)
+    if number is None:
+        raise ValueError(f"{name} must be a finite number")
+    return number
+
+
+def _decode_guard(name: str, raw: object) -> _GuardObservation:
+    if not isinstance(raw, Mapping):
+        return _GuardObservation(name, _required_number(raw, name), None)
+    flag_keys = raw.keys() & {"passed", "ok", "regressed"}
+    for key in flag_keys:
+        if type(raw[key]) is not bool:
+            raise ValueError(f"{name}.{key} must be a boolean")
+    status = raw.get("status")
+    if "status" in raw and status not in ("completed", "passed", "ok", "failed", "regressed", "error"):
+        raise ValueError(f"{name}.status is invalid")
+    for count in raw.keys() & {"rounds", "round_count", "paired_rounds"}:
+        if type(raw[count]) is not int or raw[count] < 1:
+            raise ValueError(f"{name}.{count} must be a positive integer")
+    numeric_forms = sum((
+        "regression_pct" in raw, "speedup_ratio" in raw, "ratio" in raw,
+        bool(raw.keys() & {"baseline", "candidate", "baseline_metric", "candidate_metric", "direction"}),
+    ))
+    if numeric_forms > 1 or (not numeric_forms and not flag_keys and status is None):
+        raise ValueError(f"{name} requires one unambiguous guard observation")
+    regression = None
+    if "regression_pct" in raw:
+        regression = _required_number(raw["regression_pct"], name)
+    elif "speedup_ratio" in raw or "ratio" in raw:
+        ratio = _required_number(raw.get("speedup_ratio", raw.get("ratio")), name)
+        if ratio <= 0:
+            raise ValueError(f"{name} ratio must be positive")
+        regression = 1 - ratio
+    elif numeric_forms:
+        baseline = _required_number(raw.get("baseline_metric", raw.get("baseline")), f"{name}.baseline")
+        candidate = _required_number(raw.get("candidate_metric", raw.get("candidate")), f"{name}.candidate")
+        direction = raw.get("direction")
+        if baseline <= 0 or candidate <= 0 or direction not in ("minimize", "maximize"):
+            raise ValueError(f"{name} requires positive metrics and direction minimize or maximize")
+        ratio = candidate / baseline
+        regression = _required_number(ratio - 1 if direction == "minimize" else 1 - ratio, name)
+    failure = None
+    if raw.get("regressed") is True or raw.get("passed") is False or raw.get("ok") is False:
+        failure = "flagged_failure"
+    if status in ("failed", "regressed", "error"):
+        failure = f"status={status}"
+    return _GuardObservation(name, regression, failure)
+
+
 def guard_regression(
     guard_workloads: Any,
     *,
     max_regression_pct: float = 0.0,
 ) -> tuple[bool, tuple[str, ...]]:
-    """Inspect guard workload results for regressions or failures."""
-    if not guard_workloads:
+    """Decode guard observations once. Regression thresholds are fractions (0.05 is 5%)."""
+    threshold = _required_number(max_regression_pct, "max_guard_regression_pct")
+    if threshold < 0:
+        raise ValueError("max_guard_regression_pct must be nonnegative")
+    if guard_workloads is None:
         return False, ()
-
-    reasons: list[str] = []
-    entries: list[tuple[str, Mapping[str, Any]]] = []
-
     if isinstance(guard_workloads, Mapping):
-        if any(
-            k in guard_workloads
-            for k in ("regressed", "passed", "ok", "status", "speedup_ratio", "regression_pct")
-        ):
-            entries.append((str(guard_workloads.get("name", "guard")), guard_workloads))
+        fields = {"regressed", "passed", "ok", "status", "speedup_ratio", "ratio", "regression_pct",
+                  "baseline", "candidate", "baseline_metric", "candidate_metric", "direction"}
+        if guard_workloads.keys() & fields:
+            entries = [(guard_workloads.get("name", "guard"), guard_workloads)]
         else:
-            for name, item in guard_workloads.items():
-                if isinstance(item, Mapping):
-                    entries.append((str(name), item))
-    elif isinstance(guard_workloads, Sequence) and not isinstance(guard_workloads, (str, bytes)):
-        for idx, item in enumerate(guard_workloads):
-            if isinstance(item, Mapping):
-                entries.append((str(item.get("name", f"guard[{idx}]")), item))
+            entries = list(guard_workloads.items())
+    elif isinstance(guard_workloads, (list, tuple)):
+        entries = []
+        for index, raw in enumerate(guard_workloads):
+            if not isinstance(raw, Mapping):
+                raise ValueError("each guard workload must be an object")
+            entries.append((raw.get("name", f"guard[{index}]"), raw))
+    else:
+        raise ValueError("guard_workloads must be a named mapping or an array of records")
 
-    threshold_ratio = 1.0 - max(0.0, max_regression_pct)
-    for name, item in entries:
-        if item.get("regressed") is True:
-            reasons.append(f"guard_regression:{name}:flagged_regressed")
-            continue
-        if item.get("passed") is False or item.get("ok") is False:
-            reasons.append(f"guard_regression:{name}:check_failed")
-            continue
-        status_raw = str(item.get("status", "")).strip().lower()
-        if status_raw in {"failed", "regressed", "error"}:
-            reasons.append(f"guard_regression:{name}:status={status_raw}")
-            continue
-        reg_pct = item.get("regression_pct")
-        if (
-            isinstance(reg_pct, (int, float))
-            and not isinstance(reg_pct, bool)
-            and math.isfinite(reg_pct)
-            and float(reg_pct) > max_regression_pct
+    reasons = []
+    for name, raw in entries:
+        guard = _decode_guard(name, raw)
+        if guard.failure:
+            reasons.append(f"guard_regression:{guard.name}:{guard.failure}")
+        elif guard.regression is not None and guard.regression > threshold and not math.isclose(
+            guard.regression, threshold, rel_tol=1e-12, abs_tol=1e-15,
         ):
-            reasons.append(f"guard_regression:{name}:regression_pct={reg_pct:.4f}")
-            continue
-        ratio = item.get("speedup_ratio", item.get("ratio"))
-        if (
-            isinstance(ratio, (int, float))
-            and not isinstance(ratio, bool)
-            and math.isfinite(ratio)
-            and float(ratio) < threshold_ratio
-        ):
-            reasons.append(f"guard_regression:{name}:ratio={ratio:.4f}<{threshold_ratio:.4f}")
-
+            reasons.append(f"guard_regression:{guard.name}:regression_pct={guard.regression:.4f}")
     return bool(reasons), tuple(reasons)
 
 
-def _conservative_lower_bound(ratios: Sequence[float]) -> float | None:
-    """Compute conservative lower bound across AB/BA paired ratios.
+def _sign_test_lower_bound(ratios: Sequence[float]) -> float | None:
+    """Exact one-sided 95% lower confidence bound for the population median."""
+    n = len(ratios)
+    denominator = 2**n
+    cumulative = 0
+    k = 0
+    for j in range(n):
+        cumulative += math.comb(n, j)
+        if cumulative * 20 > denominator:
+            break
+        k = j + 1
+    return sorted(ratios)[k - 1] if k else None
 
-    For k < 4: min(r_i).
-    For k >= 4: Wilcoxon/Hodges-Lehmann 1-outlier-trimmed lower bound (min of second-smallest
-    ratio and second-smallest Walsh pairwise average), suppressing 1-2% single-round thermal
-    jitter while still catching catastrophic single-round drops.
-    """
-    k = len(ratios)
-    if k == 0:
-        return None
-    sorted_r = sorted(ratios)
-    if k < 4:
-        return sorted_r[0]
-    walsh: list[float] = []
-    for i in range(k):
-        for j in range(i, k):
-            walsh.append((sorted_r[i] + sorted_r[j]) / 2.0)
-    walsh.sort()
-    return min(sorted_r[1], walsh[1])
+
+def _sha256(value: str | None) -> str | None:
+    digest = value.removeprefix("sha256:").lower() if value else ""
+    return digest if digest != _ZERO_SHA256 and re.fullmatch(r"[0-9a-f]{64}", digest) else None
+
+
+def canonical_trials(trials: Sequence[TrialMeasurement]) -> tuple[TrialMeasurement, ...]:
+    """Order pairs by their immutable block and round identity, preserving recorded AB/BA."""
+    ordered = tuple(sorted(trials, key=lambda row: (row.block_id or "", row.round_index)))
+    if len({row.round_index for row in ordered}) != len(ordered):
+        raise ValueError("duplicate round index")
+    return ordered
+
+
+@dataclass(frozen=True, slots=True)
+class _PairedStatistics:
+    baseline_median: float | None
+    candidate_median: float | None
+    pairs: tuple[tuple[int, float], ...]
+    blocks: tuple[tuple[str, float], ...]
+    order_effects: tuple[tuple[str, float], ...]
+    problems: tuple[str, ...]
+
+
+def _qualification_problem(
+    trial: TrialMeasurement, *, source_digest: str | None, baseline_source_digest: str | None,
+    candidate_id: str | None, config_key: str | None, workload_id: str | None,
+    metric_name: str | None, direction: MetricDirection, unit: str | None,
+) -> str | None:
+    if trial.thermal_throttled:
+        return "thermal_throttled"
+    if trial.baseline_status != "completed" or trial.candidate_status != "completed":
+        return f"arm_status:{trial.baseline_status}/{trial.candidate_status}"
+    if trial.order not in ("AB", "BA"):
+        return "invalid_pair_order"
+    for observed, expected, arm in (
+        (trial.baseline_source_digest, baseline_source_digest, "baseline"),
+        (trial.candidate_source_digest, source_digest, "candidate"),
+    ):
+        if _sha256(observed) is None or _sha256(observed) != _sha256(expected):
+            return f"{arm}_source_digest_missing_or_mismatched"
+    for observed, expected, label in (
+        (trial.candidate_id, candidate_id, "candidate_id"), (trial.config_key, config_key, "config_key"),
+        (trial.workload_id, workload_id, "workload_id"), (trial.metric_name, metric_name, "metric_name"),
+        (trial.direction, direction, "direction"), (trial.unit, unit, "metric_unit"),
+    ):
+        if not expected or observed != expected:
+            return f"{label}_missing_or_mismatched"
+    if not trial.baseline_run_id or not trial.candidate_run_id or trial.baseline_run_id == trial.candidate_run_id:
+        return "arm_execution_receipts_missing_or_shared"
+    return None
 
 
 def _extract_paired_stats(
-    trials: Sequence[TrialMeasurement],
-    *,
-    direction: MetricDirection,
-    min_paired_rounds: int,
-) -> tuple[bool, float | None, float | None, float | None, float | None, list[str]]:
+    trials: Sequence[TrialMeasurement], *, direction: MetricDirection,
+    source_digest: str | None, baseline_source_digest: str | None,
+    candidate_id: str | None, config_key: str | None, workload_id: str | None,
+    metric_name: str | None, unit: str | None,
+    parent_arm_hashes: frozenset[str], parent_run_ids: frozenset[str],
+) -> _PairedStatistics:
     problems: list[str] = []
-    if not trials:
-        problems.append("no_paired_trials")
-        return False, None, None, None, None, problems
-
-    valid_b: list[float] = []
-    valid_c: list[float] = []
-    ratios: list[float] = []
-    orders: Counter[str] = Counter()
-    invalid_found = False
-
-    for trial in trials:
-        valid_trial = True
-        if trial.thermal_throttled:
-            problems.append(f"round_{trial.round_index}_thermal_throttled")
-            valid_trial = False
-        if trial.baseline_status != "completed":
-            problems.append(f"round_{trial.round_index}_baseline_status={trial.baseline_status}")
-            valid_trial = False
-        if trial.candidate_status != "completed":
-            problems.append(f"round_{trial.round_index}_candidate_status={trial.candidate_status}")
-            valid_trial = False
-        if (
-            not math.isfinite(trial.baseline_metric)
-            or trial.baseline_metric <= 0.0
-            or not math.isfinite(trial.candidate_metric)
-            or trial.candidate_metric <= 0.0
+    values: list[tuple[float, float]] = []
+    pairs: list[tuple[int, float]] = []
+    by_order: dict[str, list[float]] = defaultdict(list)
+    by_block: dict[str, dict[str, list[float]]] = {}
+    seen = set(parent_arm_hashes)
+    seen_runs = set(parent_run_ids)
+    for trial in canonical_trials(trials):
+        label = f"round_{trial.round_index}"
+        if reason := _qualification_problem(
+            trial, source_digest=source_digest, baseline_source_digest=baseline_source_digest,
+            candidate_id=candidate_id, config_key=config_key, workload_id=workload_id,
+            metric_name=metric_name, direction=direction, unit=unit,
         ):
-            problems.append(f"round_{trial.round_index}_non_positive_or_non_finite_metric")
-            invalid_found = True
+            problems.append(f"{label}_{reason}")
             continue
-        if not valid_trial:
-            invalid_found = True
+        baseline = _finite_float_or_none(trial.baseline_metric)
+        candidate = _finite_float_or_none(trial.candidate_metric)
+        if baseline is None or candidate is None or min(baseline, candidate) <= 0:
+            problems.append(f"{label}_non_positive_or_non_finite_metric")
             continue
-        if trial.order not in ("AB", "BA"):
-            problems.append(f"round_{trial.round_index}_invalid_pair_order")
-            invalid_found = True
+        base_hash = _sha256(trial.baseline_evidence_sha256)
+        cand_hash = _sha256(trial.candidate_evidence_sha256)
+        if base_hash is None or cand_hash is None or base_hash == cand_hash:
+            problems.append(f"{label}_arm_evidence_hashes_missing_or_shared")
             continue
-        orders[trial.order] += 1
-        valid_b.append(trial.baseline_metric)
-        valid_c.append(trial.candidate_metric)
-        if direction == "maximize":
-            ratios.append(trial.candidate_metric / trial.baseline_metric)
-        else:
-            ratios.append(trial.baseline_metric / trial.candidate_metric)
+        hashes = {base_hash, cand_hash}
+        runs = {trial.baseline_run_id, trial.candidate_run_id}
+        duplicate = bool(hashes & seen or runs & seen_runs)
+        seen.update(hashes)
+        seen_runs.update(runs)
+        if duplicate:
+            problems.append(f"{label}_reused_physical_evidence")
+            continue
+        ratio = candidate / baseline if direction == "maximize" else baseline / candidate
+        if not math.isfinite(ratio) or ratio <= 0:
+            problems.append(f"{label}_unrepresentable_ratio")
+            continue
+        values.append((baseline, candidate))
+        pairs.append((trial.round_index, ratio))
+        by_order[trial.order].append(ratio)
+        block = trial.block_id or f"round:{trial.round_index}"
+        by_block.setdefault(block, defaultdict(list))[trial.order].append(math.log(ratio))
 
-    if len(ratios) < min_paired_rounds:
-        problems.append(f"insufficient_paired_rounds:{len(ratios)}<{min_paired_rounds}")
-        invalid_found = True
-
-    if not orders["AB"] or not orders["BA"] or abs(orders["AB"] - orders["BA"]) > 1:
+    blocks = tuple(
+        (block, math.exp(statistics.mean(statistics.mean(logs) for logs in order_logs.values())))
+        for block, order_logs in by_block.items()
+    )
+    if not by_order["AB"] or not by_order["BA"] or abs(len(by_order["AB"]) - len(by_order["BA"])) > 1:
         problems.append("unbalanced_ab_ba_order:expected_both_AB_and_BA")
-
-    if not ratios:
-        return False, None, None, None, None, problems
-
-    baseline_med = float(statistics.median(valid_b))
-    candidate_med = float(statistics.median(valid_c))
-    speedup = float(statistics.median(ratios))
-    ci_lower = _conservative_lower_bound(ratios)
-    return not invalid_found, baseline_med, candidate_med, speedup, ci_lower, problems
+    return _PairedStatistics(
+        statistics.median(v[0] for v in values) if values else None,
+        statistics.median(v[1] for v in values) if values else None,
+        tuple(pairs), blocks,
+        tuple((order, statistics.median(ratios)) for order, ratios in sorted(by_order.items()) if ratios),
+        tuple(problems),
+    )
 
 
 def evaluate_ab_gate(
@@ -336,6 +438,11 @@ def evaluate_ab_gate(
     generalization_ok: bool | None = True,
     source_digest: str | None = None,
     baseline_source_digest: str | None = None,
+    candidate_id: str | None = None,
+    config_key: str | None = None,
+    workload_id: str | None = None,
+    metric_name: str | None = None,
+    unit: str | None = None,
     ablation_retained: bool | None = None,
     require_ablation: bool = False,
     guard_workloads: Any = None,
@@ -347,6 +454,8 @@ def evaluate_ab_gate(
     claimed_speedup_ratio: float | None = None,
     joint_measurement_digest: str | None = None,
     parent_measurement_digests: frozenset[str] = frozenset(),
+    parent_arm_hashes: frozenset[str] = frozenset(),
+    parent_run_ids: frozenset[str] = frozenset(),
     estimated_by_product: bool = False,
     require_paired_order: bool = True,
     min_paired_rounds: int = 1,
@@ -357,24 +466,40 @@ def evaluate_ab_gate(
     if noise_margin < 0.0 or not math.isfinite(noise_margin):
         raise ValueError(f"noise_margin must be finite and >= 0.0, got {noise_margin!r}")
 
-    (
-        stats_ok,
-        baseline_med,
-        candidate_med,
-        speedup,
-        ci_lower,
-        problems,
-    ) = _extract_paired_stats(
-        trials,
-        direction=direction,
-        min_paired_rounds=min_paired_rounds,
-    )
-
-    paired = "unbalanced_ab_ba_order:expected_both_AB_and_BA" not in problems
     if type(min_paired_rounds) is not int or min_paired_rounds < 1:
         raise ValueError("min_paired_rounds must be a positive integer")
-    if type(require_paired_order) is not bool:
-        raise ValueError("require_paired_order must be a boolean")
+    if type(require_paired_order) is not bool or type(require_ablation) is not bool:
+        raise ValueError("pairing and ablation requirements must be boolean")
+    if ablation_retained is not None and type(ablation_retained) is not bool:
+        raise ValueError("ablation_retained must be a boolean")
+    if direction not in ("minimize", "maximize"):
+        raise ValueError("direction must be minimize or maximize")
+    has_guard_reg, guard_reasons = guard_regression(
+        guard_workloads, max_regression_pct=max_guard_regression_pct
+    )
+    stats = _extract_paired_stats(
+        trials, direction=direction, source_digest=source_digest,
+        baseline_source_digest=baseline_source_digest, candidate_id=candidate_id,
+        config_key=config_key, workload_id=workload_id, metric_name=metric_name,
+        unit=unit if unit is not None else metric_unit(metric_name) if metric_name else None,
+        parent_arm_hashes=parent_arm_hashes, parent_run_ids=parent_run_ids,
+    )
+    ratios = tuple(ratio for _, ratio in stats.blocks)
+    speedup = statistics.median(ratios) if ratios else None
+    ci_lower = _sign_test_lower_bound(ratios)
+    problems = list(stats.problems)
+    if not trials:
+        problems.append("no_paired_trials")
+    if len(stats.pairs) < min_paired_rounds:
+        problems.append(f"insufficient_paired_rounds:{len(stats.pairs)}<{min_paired_rounds}")
+    if ci_lower is None:
+        problems.append(f"insufficient_independent_blocks:{len(ratios)}<5")
+    paired = "unbalanced_ab_ba_order:expected_both_AB_and_BA" not in problems
+    stats_ok = len(stats.pairs) >= min_paired_rounds and ci_lower is not None
+    order_effects = dict(stats.order_effects)
+    if paired and max(order_effects.values()) / min(order_effects.values()) > 1 + 2 * noise_margin:
+        problems.append("material_ab_ba_order_effect")
+        stats_ok = False
     run_status = parse_run_status(run_status, "run_status")
     missing = []
     for name, value in (
@@ -395,13 +520,14 @@ def evaluate_ab_gate(
         claimed_speedup_ratio=effective_claimed,
         joint_measurement_digest=joint_measurement_digest,
         parent_measurement_digests=parent_measurement_digests,
-        paired_rounds=len(trials),
+        paired_rounds=len(stats.pairs),
         estimated_by_product=estimated_by_product,
     )
     joint_verified = (
         require_paired_order and paired and stats_ok and not missing
         and run_status == "completed"
         and compile_ok is True and oracle_passed is True and generalization_ok is True
+        and _sha256(source_digest) != _sha256(baseline_source_digest)
         and (not is_composite or bool(joint_measurement_digest and joint_measurement_digest.strip()))
     )
 
@@ -423,10 +549,10 @@ def evaluate_ab_gate(
             oracle_passed=o_ok,
             measurement_passed=m_ok,
             ablation_retained=ablation_retained,
-            paired_rounds=len(trials),
+            paired_rounds=len(stats.pairs),
             direction=direction,
-            baseline_median=baseline_med,
-            candidate_median=candidate_med,
+            baseline_median=stats.baseline_median,
+            candidate_median=stats.candidate_median,
             speedup_ratio=speedup,
             min_speedup_ratio=min_speedup_ratio,
             noise_margin=noise_margin,
@@ -434,6 +560,10 @@ def evaluate_ab_gate(
             joint_measurement_verified=joint_verified,
             distill_ready=distill_ready,
             problems=tuple(problems),
+            independent_block_count=len(ratios),
+            pair_ratios=stats.pairs,
+            block_ratios=stats.blocks,
+            order_effects=stats.order_effects,
         )
 
     if missing:
@@ -490,18 +620,15 @@ def evaluate_ab_gate(
     if (
         source_digest
         and baseline_source_digest
-        and source_digest.strip().lower() == baseline_source_digest.strip().lower()
+        and _sha256(source_digest) == _sha256(baseline_source_digest)
     ):
         problems.append("source_digest_identical_to_baseline")
-        return _build("inconclusive", "measurement_invalid", 2, c_ok=True, o_ok=True, m_ok=False)
-
-    if not stats_ok or speedup is None or ci_lower is None:
         return _build("inconclusive", "measurement_invalid", 2, c_ok=True, o_ok=True, m_ok=False)
 
     if not require_paired_order:
         problems.append("exploratory_measurement")
         return _build("inconclusive", "exploratory_measurement", 2, c_ok=True, o_ok=True, m_ok=False)
-    if not paired:
+    if not stats_ok or not paired or speedup is None or ci_lower is None:
         return _build("inconclusive", "measurement_invalid", 2, c_ok=True, o_ok=True, m_ok=False)
 
     # Gate 3: ablation, guard workloads, and workspace hygiene
@@ -509,9 +636,6 @@ def evaluate_ab_gate(
         problems.append("ablation_not_retained")
         return _build("refuted", "ablation_failed", 3, c_ok=True, o_ok=True, m_ok=True)
 
-    has_guard_reg, guard_reasons = guard_regression(
-        guard_workloads, max_regression_pct=max_guard_regression_pct
-    )
     if has_guard_reg:
         problems.extend(guard_reasons)
         return _build("refuted", "guard_regression", 3, c_ok=True, o_ok=True, m_ok=True)
@@ -528,11 +652,7 @@ def evaluate_ab_gate(
             "refuted", "workspace_hygiene_exceeded", 3, c_ok=True, o_ok=True, m_ok=True
         )
 
-    if is_composite and ablation_retained is None:
-        problems.append("ablation_receipt_missing")
-        if require_ablation:
-            return _build("inconclusive", "ablation_required", 3, c_ok=True, o_ok=True, m_ok=True)
-    elif require_ablation and ablation_retained is None:
+    if (is_composite or require_ablation) and ablation_retained is None:
         problems.append("ablation_receipt_missing")
         return _build("inconclusive", "ablation_required", 3, c_ok=True, o_ok=True, m_ok=True)
 
@@ -542,9 +662,9 @@ def evaluate_ab_gate(
     if speedup < low_band:
         return _build("refuted", "speedup_below_target", 4, c_ok=True, o_ok=True, m_ok=True)
 
-    if speedup <= high_band or ci_lower < 1.0:
-        if speedup > high_band and ci_lower < 1.0:
-            problems.append(f"ci_lower_crossed_unity:{ci_lower:.4f}<1.0")
+    if ci_lower <= 1.0:
+        problems.append(CI_LOWER_NOT_ABOVE_UNITY)
+    if speedup <= high_band or ci_lower <= 1.0:
         return _build("inconclusive", "speedup_within_noise", 4, c_ok=True, o_ok=True, m_ok=True)
 
     if speedup >= min_speedup_ratio:
@@ -564,14 +684,15 @@ def evaluate_ab_gate(
 
 def evaluate_budget_gate(budget: ExperimentBudget) -> tuple[bool, str]:
     """Check whether campaign hard run/card-second budgets still permit submission."""
-    if budget.max_runs is not None and budget.spent_runs >= budget.max_runs:
+    if budget.max_runs is not None and budget.spent_runs + budget.outstanding_runs >= budget.max_runs:
         return (
             False,
             f"Campaign run budget exhausted ({budget.spent_runs}/{budget.max_runs} runs).",
         )
     if (
         budget.max_card_seconds is not None
-        and budget.spent_card_seconds >= budget.max_card_seconds
+        and (budget.spent_card_seconds + budget.outstanding_card_seconds >= budget.max_card_seconds
+             or budget.unknown_cost_runs or budget.unknown_reserved_runs)
     ):
         return (
             False,
@@ -605,7 +726,7 @@ def _extract_stagnation_fields(
         src_digest = str(fp.get("source_digest", ""))
     else:
         src_digest = str(entry.get("source_digest", ""))
-    run_status = str(entry.get("run_status", "completed"))
+    run_status = classify_record_run_status(entry, entry.get("run_status", "completed"))
     gv = entry.get("gate_verdict")
     if isinstance(gv, Mapping):
         verdict = str(gv.get("verdict", entry.get("verdict", "inconclusive")))
@@ -628,10 +749,12 @@ def assess_stagnation(
     """Model-free stagnation detector (<5 ms, zero external dependencies).
 
     Separates environment/infrastructure faults (`infra_failure_count`) from genuine
-    algorithmic exhaustion (`>= max(consecutive_limit, 3)` consecutive distinct refuted
+    algorithmic exhaustion (`>= consecutive_limit` consecutive distinct refuted
     source digests since the last effective progress signal).
     """
-    limit = max(int(consecutive_limit), 3)
+    if type(consecutive_limit) is not int or consecutive_limit < 1:
+        raise ValueError("consecutive_limit must be a positive integer")
+    limit = max(3, consecutive_limit)
     budget_ok = True
     if budget is not None:
         budget_ok, _ = evaluate_budget_gate(budget)
@@ -665,7 +788,6 @@ def assess_stagnation(
         is_infra = (
             run_status in _INFRA_RUN_STATUSES
             or outcome in _INFRA_OUTCOMES
-            or (verdict == "inconclusive" and outcome != "speedup_within_noise")
         )
         if is_infra:
             infra_failure_count += 1
@@ -679,8 +801,9 @@ def assess_stagnation(
             last_kind = "progress"
             continue
 
-        if verdict == "refuted" or outcome == "speedup_within_noise":
-            digest_key = src_digest.strip().lower() or f"exp:{exp_id}"
+        if src_digest.strip() and (verdict == "refuted" or outcome == "speedup_within_noise"):
+            normalized = _sha256(src_digest.strip().lower())
+            digest_key = f"sha256:{normalized}" if normalized is not None else src_digest.strip().lower()
             if digest_key not in refuted_set:
                 refuted_set.add(digest_key)
                 refuted_order.append(digest_key)
@@ -691,7 +814,7 @@ def assess_stagnation(
     distinct_hashes = tuple(refuted_order)
     tail_exp_ids = tuple(tail_exp_by_hash[h] for h in refuted_order)
 
-    if stalled_count >= limit and len(distinct_hashes) >= limit:
+    if stalled_count >= limit:
         return StagnationVerdict(
             status="stalled",
             algorithmic_stagnation=True,
@@ -708,7 +831,7 @@ def assess_stagnation(
             recommended_action="pivot_optimization_direction",
         )
 
-    if last_kind == "infra" and (stalled_count == 0 or infra_failure_count > 0):
+    if last_kind == "infra":
         status: StagnationStatus = "repair_execution_conditions"
         return StagnationVerdict(
             status=status,
@@ -844,6 +967,10 @@ def parse_run_status(value: object, label: str) -> RunStatus:
 
 
 def _coerce_trial_entry(raw: Mapping[str, Any], default_index: int) -> TrialMeasurement:
+    if any(raw.get(key) is not None for key in ("baseline_evidence_sha256", "candidate_evidence_sha256", "block_id")) and not (
+        raw.keys() & {"round_index", "round", "trial"}
+    ):
+        raise ValueError("Evidence with physical identity requires an explicit round index")
     round_index = raw.get("round_index", raw.get("round", raw.get("trial", default_index)))
     if type(round_index) is not int or round_index < 1:
         raise ValueError("round index must be a positive integer")
@@ -881,14 +1008,28 @@ def _coerce_trial_entry(raw: Mapping[str, Any], default_index: int) -> TrialMeas
         base_status = parse_run_status(raw.get("baseline_status", default_status), "baseline_status")
         cand_status = parse_run_status(raw.get("candidate_status", default_status), "candidate_status")
 
-    def metric(value: object, name: str) -> float:
-        if value is None and pair_invalid:
-            return 0.0  # Explicitly excluded pairs do not contribute to measurements.
+    def metric(value: object, name: str) -> float | None:
+        if value is None:
+            return None
         number = _finite_float_or_none(value)
         if number is None:
             raise ValueError(f"{name} must be a finite number")
         return number
 
+    reserved_fields = {
+        "round_index", "order", "baseline_metric", "candidate_metric", "baseline_status",
+        "candidate_status", "evidence_sha256", "thermal_throttled", "card_seconds",
+    }
+    identity = {}
+    for field in fields(TrialMeasurement):
+        if field.name not in reserved_fields and (value := raw.get(field.name)) is not None:
+            if type(value) is not str or not value.strip():
+                raise ValueError(f"{field.name} must be a nonempty string")
+            identity[field.name] = value
+    thermal = raw.get("thermal_throttled", False)
+    if type(thermal) is not bool:
+        raise ValueError("thermal_throttled must be a boolean")
+    card_seconds = raw.get("card_seconds")
     return TrialMeasurement(
         round_index=round_index,
         order=cast(Literal["AB", "BA"], order),
@@ -901,8 +1042,9 @@ def _coerce_trial_entry(raw: Mapping[str, Any], default_index: int) -> TrialMeas
         baseline_status=base_status,
         candidate_status=cand_status,
         evidence_sha256=str(raw.get("evidence_sha256", "")),
-        thermal_throttled=bool(raw.get("thermal_throttled", False)),
-        card_seconds=float(raw.get("card_seconds", 0.0)),
+        thermal_throttled=thermal,
+        card_seconds=None if card_seconds is None else _required_number(card_seconds, "card_seconds"),
+        **identity,
     )
 
 
@@ -920,7 +1062,7 @@ def _read_trial_rows(raw_items: Sequence[Any], label: str) -> tuple[TrialMeasure
             trials.append(trial)
         except (ValueError, TypeError, OverflowError) as exc:
             raise ValueError(f"{label} trial entry #{index}: {exc}") from exc
-    return tuple(trials)
+    return canonical_trials(trials)
 
 
 def _extract_pr_ab_items(payload: Mapping[str, Any]) -> Sequence[Any] | None:
@@ -933,7 +1075,7 @@ def _extract_pr_ab_items(payload: Mapping[str, Any]) -> Sequence[Any] | None:
     value = payload[key]
     if key == "trials" and isinstance(value, Mapping):
         _validate_measurement_status(value, label="trials")
-        if value.get("schema") != "mindie-bench-pr-ab-trials/1" or value.get("status") != "completed":
+        if value.get("schema") not in ("mindie-pr-overlay-trials/1", "mindie-bench-pr-ab-trials/1") or value.get("status") != "completed":
             raise ValueError("PR A/B trials container requires a completed execution")
         key = "differences"
         value = value.get(key)
@@ -988,16 +1130,24 @@ def _extract_measurement_result(
     raise ValueError(f"{label} result exceeds envelope depth limit")
 
 
-def parse_pr_ab_trials(payload: Mapping[str, Any]) -> tuple[TrialMeasurement, ...]:
+def parse_pr_ab_trials(
+    payload: Mapping[str, Any], *, schema: str = "mindie-bench-pr-ab/1",
+) -> tuple[TrialMeasurement, ...]:
     """Parse raw or explicitly wrapped PR A/B trial evidence."""
     payload = _extract_measurement_result(payload, label="pr-ab")
-    schema = payload.get("schema_version") or payload.get("schema")
-    if schema is not None and schema != "mindie-bench-pr-ab/1":
-        raise ValueError(f"Unsupported pr-ab schema {schema!r}")
+    for key in ("schema", "schema_version"):
+        if key in payload and payload[key] != schema:
+            raise ValueError(f"Unsupported pr-ab schema {payload[key]!r}")
     raw_items = _extract_pr_ab_items(payload)
     if raw_items is None:
         raise ValueError("pr-ab payload must contain a trial array")
     return _read_trial_rows(raw_items, "pr-ab")
+
+
+def validate_record_evidence_schema(payload: Mapping[str, object]) -> None:
+    for key in ("schema", "schema_version"):
+        if key in payload and payload[key] != EXP_RECORD_SCHEMA:
+            raise ValueError(f"Unsupported record evidence {key} {payload[key]!r}. Expected {EXP_RECORD_SCHEMA}.")
 
 
 def _extract_profile_diff_pair(payload: Mapping[str, Any]) -> tuple[float, float] | None:

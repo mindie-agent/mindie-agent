@@ -21,7 +21,7 @@ used to decide that a window opened, closed, or exported.
 - The window must first pass the framework-injection check.  A missing or
   invalid ``--profiler-config`` / ``VLLM_TORCH_PROFILER_DIR`` injection is a
   pre-request failure and is reported as ``failed``.
-- An HTTP rejection (non-2xx) or a pre-request transport failure is
+- An HTTP rejection (non-2xx or an explicit JSON failure) or a pre-request transport failure is
   ``failed``.  A timeout or a response lost after sending is ``unknown`` and
   keeps a reconciliation identity.  It is never retried blindly.
 - A controller with an outstanding ``unknown`` action refuses further
@@ -50,20 +50,25 @@ import re
 import socket
 import threading
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 from urllib.parse import urlsplit
 
 from mindie_agent.core.io import atomic_write_text
 from mindie_agent.core.locks import FileLock
 from mindie_agent.core.outcome import Deadline
+from mindie_agent.core.redact import redact_text_local
 
 from .collect_transport import (
-    RECONCILE_SCHEMA, mark_unknown, reconcile_identity as _reconcile_identity,
+    RECONCILE_SCHEMA,
+    mark_unknown,
+)
+from .collect_transport import (
+    reconcile_identity as _reconcile_identity,
 )
 
 SCHEMA_VERSION = "mindie-profiler-window/1"
@@ -75,7 +80,7 @@ DEFAULT_MAX_RESPONSE_BYTES = 64 * 1024
 
 
 def _utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
 
 def _is_number(value: Any) -> bool:
@@ -160,6 +165,19 @@ def profile_window_from_serve_args(
             api_server_count = int(count) if count is not None else 1
         except ValueError:
             api_server_count = None
+        invalid_booleans = sorted(
+            key for key in (
+                "torch_profiler_record_shapes", "torch_profiler_use_gzip", "torch_profiler_with_flops",
+                "torch_profiler_with_memory", "torch_profiler_with_stack",
+            )
+            if key in config and type(config[key]) is not bool
+        )
+        if invalid_booleans:
+            return ProfileWindowInjection(
+                enabled=False, framework="vllm", profiler="torch", profile_dir="",
+                endpoint=endpoint, execution_id=execution_id, source="serve_args_invalid",
+                detail=f"expected boolean options: {', '.join(invalid_booleans)}",
+            )
         raw_export = config.get("export_type")
         export_type = (
             ",".join(str(item) for item in raw_export)
@@ -229,8 +247,11 @@ def _as_injection(value: ProfileWindowInjection | Mapping[str, Any]) -> ProfileW
         return value
     if not isinstance(value, Mapping):
         raise TypeError("injection must be a ProfileWindowInjection or mapping")
+    enabled = value.get("enabled", False)
+    if type(enabled) is not bool:
+        raise ValueError("profile window enabled must be a boolean")
     return ProfileWindowInjection(
-        enabled=bool(value.get("enabled")),
+        enabled=enabled,
         framework=str(value.get("framework") or "vllm"),
         profiler=str(value.get("profiler") or "torch"),
         profile_dir=str(value.get("profile_dir") or ""),
@@ -355,9 +376,66 @@ def _request_path(endpoint: str, action: str) -> str:
     return f"{base}/{action}" if base else f"/{action}"
 
 
-def _body_excerpt(raw: bytes, limit: int = DEFAULT_MAX_RESPONSE_BYTES) -> tuple[str, bool]:
-    truncated = len(raw) > limit
-    return raw[:limit].decode("utf-8", errors="replace"), truncated
+CAPTURE_CREDENTIAL_NAME = (
+    r"(?:[a-z0-9]+[-_])*(?:(?:access|auth|refresh|id|session|bearer|oauth|csrf|security|service|api)?token|"
+    r"(?:client|api|app|consumer|shared|webhook)?secret|api[-_]?key|secret[-_]?key|password|passwd|passphrase|"
+    r"pwd|credential[s]?|authorization|cookie)"
+)
+_CREDENTIAL_FIELD = re.compile(CAPTURE_CREDENTIAL_NAME, re.IGNORECASE)
+_CREDENTIAL_TEXT = re.compile(
+    rf"""(?i)(?<![\w-])((?P<quote>["']?){CAPTURE_CREDENTIAL_NAME}(?P=quote)"""
+    r"""\s*[:=]\s*(?:(?:Bearer|Basic)\s+)?|\bBearer\s+)"""
+    r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;]+)"""
+)
+_REDACTED_CREDENTIAL = "[REDACTED:SECRET]"
+_RESPONSE_FAILURE_MARKER = re.compile(
+    r'(?<!\\)"(?:(?:ok|success)"\s*:\s*false\b|status"\s*:\s*"\s*(?:error|failed)\s*")',
+    re.IGNORECASE,
+)
+
+
+def redact_capture_text(value: str) -> str:
+    return redact_text_local(_CREDENTIAL_TEXT.sub(r"\1" + _REDACTED_CREDENTIAL, value))
+
+
+def _redact_response_json(value: Any) -> Any:
+    match value:
+        case dict():
+            return {
+                redact_text_local(key): (
+                    _REDACTED_CREDENTIAL if _CREDENTIAL_FIELD.fullmatch(key) else _redact_response_json(child)
+                )
+                for key, child in value.items()
+            }
+        case list():
+            return [_redact_response_json(child) for child in value]
+        case str():
+            return redact_capture_text(value)
+        case _:
+            return value
+
+
+def _response_evidence(raw: bytes, *, truncated: bool) -> tuple[str, bool]:
+    body = raw.decode("utf-8", errors="replace")
+    if truncated:
+        # A bounded prefix can cut a credential in the middle of its syntax.
+        return "", _RESPONSE_FAILURE_MARKER.search(body) is not None
+    try:
+        document = json.loads(body)
+    except (json.JSONDecodeError, RecursionError):
+        # Withhold malformed JSON that cannot be safely traversed.
+        if body.lstrip().startswith(("{", "[")):
+            return "", False
+        return redact_capture_text(body), False
+    failed = isinstance(document, dict) and (
+        document.get("ok") is False
+        or document.get("success") is False
+        or str(document.get("status")).strip().lower() in {"error", "failed"}
+    )
+    try:
+        return json.dumps(_redact_response_json(document), ensure_ascii=True), failed
+    except RecursionError:
+        return "", failed
 
 
 def _base_result(
@@ -460,21 +538,29 @@ def post_profile_action(
         result["sent"] = True
         response = connection.getresponse()
         raw = response.read(max_response_bytes + 1)
-        body, truncated = _body_excerpt(raw, max_response_bytes)
+        truncated = len(raw) > max_response_bytes
         result.update({
-            "http_status": response.status, "body": body, "body_truncated": truncated,
+            "http_status": response.status, "body_truncated": truncated,
         })
-        if 200 <= response.status < 300:
-            result["status"] = "ok"
-            result["external_effect"] = "acknowledged"
-        else:
-            result["status"] = "failed"
+        if not truncated and response.length:
+            raise http.client.IncompleteRead(raw, response.length)
+        result["body"], body_failed = _response_evidence(raw[:max_response_bytes], truncated=truncated)
+        if not 200 <= response.status < 300:
             result["external_effect"] = "rejected"
             result["error"] = {
                 "code": "http_rejected",
                 "message": f"{action} rejected with HTTP {response.status}",
             }
-    except (socket.timeout, TimeoutError) as exc:
+        elif body_failed:
+            result["external_effect"] = "rejected"
+            result["error"] = {
+                "code": "http_body_failure",
+                "message": f"{action} response declared failure",
+            }
+        else:
+            result["status"] = "ok"
+            result["external_effect"] = "acknowledged"
+    except TimeoutError as exc:
         if "timed out" not in str(exc).lower() and exc.args:
             raise
         if not result["sent"]:
@@ -518,8 +604,6 @@ def post_profile_action(
             )
         else:
             result["error"] = {"code": "connect_failed", "message": str(exc) or type(exc).__name__}
-    except TimeoutError:
-        raise
     except OSError as exc:
         if result["sent"]:
             # The request may have reached the server before the transport

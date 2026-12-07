@@ -62,6 +62,7 @@ from mindie_agent.core.outcome import Deadline
 from mindie_agent.core.process import ProcessSpec, run_owned
 
 from ..capture.cann_abi import discover_cann9
+from ..sources import _dfx_trace
 from ..sources._host_exec import normalize_git_repo_arg
 from ..sources.assets import PROFILER_VERSION
 from ..sources.events import ProfilerUsageError
@@ -175,7 +176,8 @@ def _bounded_run(cmd: Sequence[str], *, cwd: Path | None = None) -> str | None:
         proc = run_owned(ProcessSpec(argv=argv, cwd=cwd, deadline=Deadline.from_timeout(_SUBPROCESS_TIMEOUT_S)))
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        _dfx_trace.record_degraded("fingerprint_command_failed", str(exc))
         return None
     if proc.timed_out:
         raise TimeoutError(f"probe command timed out after {_SUBPROCESS_TIMEOUT_S}s: {cmd[0]}")
@@ -185,11 +187,14 @@ def _bounded_run(cmd: Sequence[str], *, cwd: Path | None = None) -> str | None:
 
 
 def _read_install_info(path: Path) -> dict[str, str]:
+    if not path.exists():
+        return {}
     try:
         return parse_cann_install_info(path.read_text(encoding="utf-8", errors="replace"))
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        _dfx_trace.record_degraded("cann_install_info_read_failed", str(exc))
         return {}
 
 
@@ -280,26 +285,32 @@ def probe_cann_packages(
 
 def _safe_dist_version(dist_name: str) -> str | None:
     try:
-        return importlib_metadata.version(dist_name)
+        dist = next(iter(importlib_metadata.distributions(name=dist_name)), None)
+        return dist.version if dist is not None else None
     except TimeoutError:
         raise
-    except (importlib_metadata.PackageNotFoundError, OSError, ValueError):
+    except (OSError, ValueError) as exc:
+        _dfx_trace.record_degraded("package_version_probe_failed", f"{dist_name}: {exc}")
         return None
 
 
 def _pep610_vcs_commit(dist_name: str) -> str | None:
     try:
-        dist = importlib_metadata.distribution(dist_name)
+        dist = next(iter(importlib_metadata.distributions(name=dist_name)), None)
+        if dist is None:
+            return None
         raw = dist.read_text("direct_url.json")
     except TimeoutError:
         raise
-    except (importlib_metadata.PackageNotFoundError, OSError, ValueError):
+    except (OSError, ValueError) as exc:
+        _dfx_trace.record_degraded("package_source_probe_failed", f"{dist_name}: {exc}")
         return None
     if not raw:
         return None
     try:
         parsed = json.loads(raw)
-    except ValueError:
+    except ValueError as exc:
+        _dfx_trace.record_degraded("package_source_metadata_invalid", f"{dist_name}: {exc}")
         return None
     vcs = parsed.get("vcs_info") if isinstance(parsed, Mapping) else None
     if not isinstance(vcs, Mapping):
@@ -380,7 +391,8 @@ def _file_sha256_prefix(path: Path) -> str | None:
         return f"so:{sha256_file(path)[:_DIGEST_CHARS]}"
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        _dfx_trace.record_degraded("fingerprint_file_hash_failed", str(exc))
         return None
 
 
@@ -507,7 +519,8 @@ def probe_observed_clock(
                 value = float(getter())
             except TimeoutError:
                 raise
-            except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+            except (AttributeError, OSError, RuntimeError, TypeError, ValueError) as exc:
+                _dfx_trace.record_degraded("fingerprint_clock_probe_failed", str(exc))
                 continue
             if math.isfinite(value) and value > 0:
                 mhz = value / _HZ_PER_MHZ if value > _MAX_CLOCK_HZ else value

@@ -8,14 +8,8 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Normalization, quantization, activation, and vector pipeline operators.
+"""Track A descriptor for vector kernels."""
 
-[Role] Governed operator package owning ``vector`` device kernel recipes.
-[Invariants] Single-owner operator package; no hardware capability sniffing.
-[Timeouts & Locks] Local recipe imports; no I/O or locks.
-[Side-Effect Policy] Zero import side effects.
-"""
 from .leaf import VECTOR_DESCRIPTOR
-from .pointwise import TiledPointwise
 
-__all__ = ["TiledPointwise", "VECTOR_DESCRIPTOR"]
+__all__ = ["VECTOR_DESCRIPTOR"]

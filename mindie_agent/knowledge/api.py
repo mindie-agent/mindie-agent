@@ -322,6 +322,9 @@ class KbQueryResponse:
     budget_excluded: tuple[str, ...] = ()
     budget_met: bool = True
     minimum_tokens: int = 0
+    matched_count: int = 0
+    admitted_count: int = 0
+    omitted_count: int = 0
     usage: UsageStats = field(default_factory=lambda: UsageStats(0, ""))
     warnings: tuple[str, ...] = ()
     remediation: str | None = None
@@ -351,6 +354,9 @@ class KbExplainResponse:
     budget_excluded: tuple[str, ...] = ()
     budget_met: bool = True
     minimum_tokens: int = 0
+    matched_count: int = 0
+    admitted_count: int = 0
+    omitted_count: int = 0
     usage: UsageStats = field(default_factory=lambda: UsageStats(0, ""))
 
 
@@ -424,6 +430,7 @@ class DistillReceipt:
     origin_tier: OriginTier
     model_calls: int
     written_refs: tuple[str, ...] = ()
+    planned_refs: tuple[str, ...] = ()
     snapshot_digest: str = ""
     redaction_hits: int = 0
     reason: str = ""
@@ -451,13 +458,14 @@ class PublishIntent:
 class PublishReceipt:
     ok: bool
     batch_id: str
-    state: PublishState
+    state: PublishState | Literal["dry_run"]
     pr_url: str | None = None
     branch_name: str = ""
     receipt_warning: str | None = None
     receipt_unconfirmed: bool = False
     error_code: str | None = None
     message: str = ""
+    planned_refs: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

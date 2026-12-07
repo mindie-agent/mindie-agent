@@ -30,9 +30,7 @@ def parallel(*, tp, dcp, pp=1, pcp=1, dp=1, ep=1):
         world_size=pp * pcp * dp * tp,
         expert_tp=1,
         expert_dp=1,
-        o_proj_tp=1,
-        linear_proj_tp=1,
-        lm_head_tp=1,
+        linear_sharding=s.LinearShardingPlan(((s.LinearShardingRole.ATTENTION_OUTPUT, 2),)),
         redundant_experts_per_rank=0,
         sequence_parallel=False,
     )
@@ -326,18 +324,29 @@ def test_numeric_wire_tokens_and_duplicate_keys():
         c.loads(b'{"x":NaN}')
 
 
-def test_sealed_holdout_rejects_tampering_before_wrapper(scenarios, monkeypatch):
+def test_sealed_holdout_rejects_tampering_before_wrapper(scenarios):
+    import sys
+
     plan = scenarios["fresh-timing-free-holdout"]
     sealed = plan.cases[0]
     wire = c.encode(sealed)
     wire["body"]["subgraph"]["nodes"][0]["precision"]["weight_scale_dtype"] = "fp32"
 
-    def premature_wrapper(*args, **kwargs):
-        pytest.fail("Attempted to construct a wrapper before authenticating its body")
+    wrapper_code = s.SealedBenchCase.__init__.__code__
+    wrapper_entered: list[bool] = []
+    previous_profiler = sys.getprofile()
 
-    monkeypatch.setattr(s.SealedBenchCase, "__init__", premature_wrapper)
-    with pytest.raises(c.CodecError, match="seal_mismatch"):
-        c.decode(wire)
+    def trace_calls(frame, event, _arg):
+        if event == "call" and frame.f_code is wrapper_code:
+            wrapper_entered.append(True)
+
+    sys.setprofile(trace_calls)
+    try:
+        with pytest.raises(c.CodecError, match="seal_mismatch"):
+            c.decode(wire)
+    finally:
+        sys.setprofile(previous_profiler)
+    assert not wrapper_entered, "Attempted to construct a wrapper before authenticating its body"
     wire = c.encode(sealed)
     wire["body"]["reference_eval"] = None
     with pytest.raises(c.CodecError, match="record_fields"):

@@ -17,6 +17,16 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Container, Iterable
+
+from .vocabulary import (
+    ContractDiagnostic,
+    ContractProjection,
+    NativeTensorContract,
+    TensorSlot,
+    TensorSlots,
+    _slot_dtype_layout,
+)
 
 QUANT_FUSION_TYPES = {"DynamicQuant", "DynamicQuantV2", "AddRmsNormDynamicQuant", "RmsNormCast"}
 _FLOAT = {"bf16", "fp16"}
@@ -31,15 +41,17 @@ ADD_RMSNORM_REQUIRED_INPUT_COUNT = 3
 ADD_RMSNORM_REQUIRED_OUTPUT_INDICES = (0, 2, 3)
 
 
-def _issue(kind, reason, detail, missing=()):
-    return {
+def _issue(kind: str, reason: str, detail: str, missing: Iterable[str] = ()) -> ContractDiagnostic:
+    issue: ContractDiagnostic = {
         "category": "capture_metadata_missing" if missing else "contract_support_gap",
         "reason": reason, "detail": detail, "operator_type": kind,
-        **({"missing_fields": list(missing)} if missing else {}),
     }
+    if missing:
+        issue["missing_fields"] = list(missing)
+    return issue
 
 
-def quant_fusion_contract(native):
+def quant_fusion_contract(native: NativeTensorContract) -> ContractProjection:
     _, kind, inputs, outputs = native
     if (len(inputs), len(outputs)) not in QUANT_FUSION_NATIVE_SLOT_ARITIES[kind]:
         return None, _issue(kind, "unsupported_native_tensor_slots",
@@ -91,12 +103,13 @@ def quant_fusion_contract(native):
             (*inputs[:3], optional), (y, x, scale)), None
 
 
-def quant_fusion_scope(kind):
+def quant_fusion_scope(kind: str) -> dict[str, object]:
+    not_compared = ["epsilon", "scale_values", "rounding_mode"]
     scope = {
         "occurrence_identity": False,
         "timing_scope": "inclusive_fused_subgraph; no_member_time_split",
         "unobserved": ["tensor_values", "scalar_dispatch_arguments", "module_or_layer_identity"],
-        "not_compared": ["epsilon", "scale_values", "rounding_mode"],
+        "not_compared": not_compared,
     }
     if kind in {"DynamicQuant", "DynamicQuantV2"}:
         return {**scope, "kind": "dynamic_int8_tensor_descriptors",
@@ -109,7 +122,7 @@ def quant_fusion_scope(kind):
         **scope, "kind": "add_rmsnorm_dynamic_int8_descriptors",
         "compared": ["native_operator_type", "input_residual_weight_optional_affine_slots",
                      "primary_quantized_residual_and_scale_slots"],
-        "not_compared": [*scope["not_compared"], "auxiliary_mask_output_values"],
+        "not_compared": [*not_compared, "auxiliary_mask_output_values"],
     }
 
 
@@ -130,12 +143,12 @@ MX_MICROSCALE_BLOCK = 64
 
 
 
-def _tensor(slot, rank, dtypes, layout="ND"):
+def _tensor(slot: TensorSlot, rank: int, dtypes: Container[str | None], layout: str = "ND") -> bool:
     return (len(slot[0]) == rank and all(dim > 0 for dim in slot[0])
             and slot[1] in dtypes and slot[2] == layout)
 
 
-def _missing(kind, inputs, outputs, ins, outs):
+def _missing(kind: str, inputs: TensorSlots, outputs: TensorSlots, ins: Iterable[int], outs: Iterable[int]) -> ContractDiagnostic | None:
     fields = [f"input[{i}].shape" for i in ins if not inputs[i][0]]
     fields += [f"output[{i}].shape" for i in outs if not outputs[i][0]]
     return ({
@@ -145,7 +158,7 @@ def _missing(kind, inputs, outputs, ins, outs):
     } if fields else None)
 
 
-def _grouped(kind, inputs, outputs):
+def _grouped(kind: str, inputs: TensorSlots, outputs: TensorSlots) -> ContractProjection:
     expected = (GROUPED_SWIGLU_INPUT_SLOTS if kind == "GroupedMatmulSwigluQuant"
                 else GROUPED_SWIGLU_V2_INPUT_SLOTS)
     if len(inputs) != expected or len(outputs) != 2:
@@ -159,7 +172,7 @@ def _grouped(kind, inputs, outputs):
         weight, weight_scale, x_scale, groups = inputs[1:]
     else:
         x_scale, groups, weight, weight_scale, assist = inputs[1:]
-        if assist[0] != weight_scale[0] or assist[1:] != ("fp32", "ND"):
+        if assist[0] != weight_scale[0] or _slot_dtype_layout(assist) != ("fp32", "ND"):
             return None, _issue(kind, "unsupported_grouped_assistance_geometry",
                                 "The retained W4A8 implementation requires per-expert/channel assistance.")
     if (not _tensor(x, 2, {"int8"}) or not _tensor(result, 2, {"int8"})
@@ -180,7 +193,7 @@ def _grouped(kind, inputs, outputs):
             (x[1], weight_dtype, result[1])), None
 
 
-def _grouped_situ(kind, inputs, outputs):
+def _grouped_situ(kind: str, inputs: TensorSlots, outputs: TensorSlots) -> ContractProjection:
     """Single stacked MX A8W4 ABI from the retained native source delivery."""
     if len(inputs) != GROUPED_SITU_INPUT_SLOTS or len(outputs) != 2:
         return None, _issue(
@@ -215,7 +228,7 @@ def _grouped_situ(kind, inputs, outputs):
             (experts, k, width), ("fp8_e4m3", "mxfp4", "fp8_e4m3")), None
 
 
-def _dequant_swiglu(kind, inputs, outputs):
+def _dequant_swiglu(kind: str, inputs: TensorSlots, outputs: TensorSlots) -> ContractProjection:
     if len(inputs) != DEQUANT_SWIGLU_INPUT_SLOTS or len(outputs) != 2:
         return None, _issue(kind, "unsupported_native_tensor_slots",
                             "The verified dequantize/SwiGLU/quantize ABI has seven inputs and two outputs.")
@@ -238,7 +251,7 @@ def _dequant_swiglu(kind, inputs, outputs):
     return ("dequant_swiglu_quant_active", kind, x, w_scale, x_scale, result, scale), None
 
 
-def _rmsnorm_mxquant(kind, inputs, outputs):
+def _rmsnorm_mxquant(kind: str, inputs: TensorSlots, outputs: TensorSlots) -> ContractProjection:
     if len(inputs) not in {2, 3} or len(outputs) != 3:
         return None, _issue(kind, "unsupported_native_tensor_slots",
                             "RMS/MX quantization requires x, gamma, optional beta and three outputs.")
@@ -266,7 +279,7 @@ def _rmsnorm_mxquant(kind, inputs, outputs):
     return ("rmsnorm_mxquant_active", kind, x, gamma, result, scale), None
 
 
-def moe_fusion_contract(native):
+def moe_fusion_contract(native: NativeTensorContract) -> ContractProjection:
     _, kind, inputs, outputs = native
     if kind in {"GroupedMatmulSwigluQuant", "GroupedMatmulSwigluQuantV2"}:
         return _grouped(kind, inputs, outputs)
@@ -280,7 +293,7 @@ def moe_fusion_contract(native):
         kind, "unsupported_moe_native_type", "No grouped FFN projection is declared.")
 
 
-def moe_fusion_scope(kind):
+def moe_fusion_scope(kind: str) -> dict[str, object]:
     common = {
         "occurrence_identity": False,
         "timing_scope": "inclusive_fused_subgraph; no_member_time_split",

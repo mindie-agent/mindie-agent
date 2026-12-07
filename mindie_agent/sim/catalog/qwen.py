@@ -30,20 +30,59 @@
 """
 from __future__ import annotations
 
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import TypedDict
 
-from mindie_agent.sim.catalog.config import _int, _require
+from mindie_agent.sim.schema.json_wire import is_wire_null
+from mindie_agent.sim.schema.json_wire import wire_required_integer
+from mindie_agent.sim.schema.json_wire import wire_array, wire_integer
+from mindie_agent.sim.ir.total_values import JsonValue
+from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.catalog import implementation_evidence as evidence
+from mindie_agent.sim.catalog.config import _int
 from mindie_agent.sim.catalog.draft_spec import parse_draft_max_position_embeddings
 from mindie_agent.sim.catalog.hf_config import declared_partial_rotary, rotary_dimensions
-from mindie_agent.sim.schema.model_types import AuxiliarySpec, DraftSpec, merge_source
-from mindie_agent.sim.schema.model import LayerPlan
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
+from mindie_agent.sim.schema.model import LayerPlan
+from mindie_agent.sim.schema.model_types import AuxiliarySpec, DraftSpec, merge_source
 
 QWEN_PP_CAPABILITY = (1, 2, 4, 8, 16)
 DEFAULT_MLA_DSPARK_BLOCK = 5
 
 
-def _has_linear_attention_config(c: Mapping[str, Any]) -> bool:
+class _QwenFfnConfig(TypedDict):
+    dense_i: int
+    experts: int
+    top_k: int
+    moe_i: int
+    step: int
+    mlp_only: set[int]
+    shared_count: int
+    shared_i: int
+    shared_gate: bool
+
+
+class _QwenFfnFields(TypedDict, total=False):
+    ffn: str
+    intermediate_size: int
+    num_experts: int
+    top_k: int
+    moe_intermediate_size: int
+    num_shared_experts: int
+    shared_intermediate_size: int
+    shared_expert_gate: bool
+    router_input_size: int
+    router_mode: str
+    router_dtype: str
+    router_norm_topk: bool
+
+
+def _dflash_config(config: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
+    raw = config.get("dflash_config")
+    return raw if isinstance(raw, dict) else {}
+
+
+def _has_linear_attention_config(c: Mapping[str, JsonValue]) -> bool:
     """True when the HF config declares GDN / linear-attention head geometry."""
     return any(
         key in c
@@ -56,9 +95,11 @@ def _has_linear_attention_config(c: Mapping[str, Any]) -> bool:
     )
 
 
-def _qwen_gdn_layout(c: Mapping[str, Any]) -> str:
+def _qwen_gdn_layout(c: Mapping[str, JsonValue]) -> str:
     """Resolve structural GDN projection layout (interleaved QKVZ/BA vs standard)."""
     explicit = str(c.get("gdn_layout") or "").strip().lower()
+    if explicit == "qkvzba":
+        return "interleaved"
     if explicit:
         return explicit
     if c.get("linear_expand_v") is not None or bool(c.get("apply_layernorm_1p")):
@@ -66,7 +107,7 @@ def _qwen_gdn_layout(c: Mapping[str, Any]) -> str:
     return "standard"
 
 
-def _qwen_normalization(c: Mapping[str, Any]) -> dict[str, Any]:
+def _qwen_normalization(c: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
     """Structural unit-offset RMSNorm declaration derived strictly from config keys."""
     uses_unit_offset = bool(c.get("apply_layernorm_1p")) or (
         _has_linear_attention_config(c)
@@ -81,10 +122,10 @@ def _qwen_normalization(c: Mapping[str, Any]) -> dict[str, Any]:
         "source": {
             "repository": "vllm",
             "revision": "752a3a504485790a2e8491cacbb35c137339ad34",
-            "model_path": "vllm/model_executor/models/qwen3_5.py",
+            "model_path": evidence.SOURCE_MODEL_EXECUTOR_MODELS_QWEN3_5_PY.reference,
             "model_sha256": "5f47ae4f4a08d0a78dd681d58b290f3298744c73a82f1349f3e2853469ef73e6",
             "model_lines": "39,165-170,248",
-            "normalization_path": "vllm/model_executor/layers/layernorm.py",
+            "normalization_path": evidence.SOURCE_MODEL_EXECUTOR_LAYERS_LAYERNORM_PY.reference,
             "normalization_sha256": "696615d858292fea7a2942480803cd4c7d2d1e88d818bfe5cd9d695ac464f37c",
             "normalization_lines": "129-157",
             "boundary": "declared_model_semantics; not_capture_binary_identity",
@@ -92,7 +133,7 @@ def _qwen_normalization(c: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def _qwen_output_gate(c: Mapping[str, Any]) -> bool:
+def _qwen_output_gate(c: Mapping[str, JsonValue]) -> bool:
     if c.get("attn_output_gate") is not None:
         return bool(c["attn_output_gate"])
     gate_type = str(c.get("output_gate_type") or "").strip().lower()
@@ -101,30 +142,39 @@ def _qwen_output_gate(c: Mapping[str, Any]) -> bool:
     return _has_linear_attention_config(c)
 
 
-def _qwen_plans(c: Mapping[str, Any]) -> list[LayerPlan]:
-    h = int(_require(c, "hidden_size"))
-    layers = int(_require(c, "num_hidden_layers"))
-    heads = int(_require(c, "num_attention_heads"))
-    kv_heads = int(_require(c, "num_key_value_heads"))
-    head_dim = int(_require(c, "head_dim"))
+def _qwen_plans(c: Mapping[str, JsonValue]) -> list[LayerPlan]:
+    h = wire_required_integer(c, "hidden_size")
+    layers = wire_required_integer(c, "num_hidden_layers")
+    heads = wire_required_integer(c, "num_attention_heads")
+    kv_heads = wire_required_integer(c, "num_key_value_heads")
+    head_dim = wire_required_integer(c, "head_dim")
     interval = _int(c, "full_attention_interval")
-    layer_types = [str(v) for v in (c.get("layer_types") or (
+    layer_types = [str(v) for v in (wire_array(c.get("layer_types") or (
         ["full_attention" if (i + 1) % interval == 0 else "linear_attention" for i in range(layers)]
-        if interval > 0 else ()
-    ))]
+        if interval > 0 else []
+    ), "invalid_layer_types"))]
     if len(layer_types) != layers:
         raise ModelingError(f"model_config_qwen_layer_types_mismatch:{len(layer_types)}!={layers}")
+    # Gated DeltaNet uses the model dtype when the config omits a state dtype.
+    ssm_default = "float32"
+    if _has_linear_attention_config(c):
+        ssm_default = str(c.get("dtype") or c.get("torch_dtype") or "bfloat16")
+    ssm_value = c.get("mamba_ssm_dtype")
+    ssm_raw = str(ssm_default if ssm_value is None or is_wire_null(ssm_value) else ssm_value).strip().lower()
+    if not ssm_raw:
+        raise ModelingError("model_config_missing:mamba_ssm_dtype")
     dense_i = _int(c, "intermediate_size")
     experts = _int(c, "num_experts")
     top_k = _int(c, "num_experts_per_tok")
     moe_i = _int(c, "moe_intermediate_size")
     shared_i = _int(c, "shared_expert_intermediate_size")
-    key_heads = int(_require(c, "linear_num_key_heads"))
-    value_heads = int(_require(c, "linear_num_value_heads"))
-    key_dim = int(_require(c, "linear_key_head_dim"))
-    value_dim = int(_require(c, "linear_value_head_dim"))
-    conv_k = int(_require(c, "linear_conv_kernel_dim"))
-    conv_width = 2 * key_heads * key_dim + value_heads * value_dim
+    if "linear_attention" in layer_types:
+        key_heads = wire_required_integer(c, "linear_num_key_heads")
+        value_heads = wire_required_integer(c, "linear_num_value_heads")
+        key_dim = wire_required_integer(c, "linear_key_head_dim")
+        value_dim = wire_required_integer(c, "linear_value_head_dim")
+        conv_k = wire_required_integer(c, "linear_conv_kernel_dim")
+        conv_width = 2 * key_heads * key_dim + value_heads * value_dim
     gate = _qwen_output_gate(c)
     hc_count = _int(c, "hc_count")
     hc_lowrank = _int(c, "hc_lowrank")
@@ -133,19 +183,18 @@ def _qwen_plans(c: Mapping[str, Any]) -> list[LayerPlan]:
     indexer_budget = _int(c, "indexer_budget")
     indexer_ratio = _int(c, "indexer_compress_ratio")
     indexer = indexer_heads > 0 and indexer_dim > 0 and indexer_budget > 0
-    ssm_raw = str(c.get("mamba_ssm_dtype") or "fp32").lower()
     ssm_dtype = {
         "float32": "fp32", "fp32": "fp32",
         "bfloat16": "bf16", "bf16": "bf16",
         "float16": "fp16", "fp16": "fp16",
     }.get(ssm_raw, ssm_raw)
     experts_step_raw = c.get("decoder_sparse_step", 1)
-    decoder_sparse_step = 1 if experts_step_raw is None else int(experts_step_raw)
+    decoder_sparse_step = 1 if experts_step_raw is None else wire_integer(experts_step_raw, "catalog_numeric_value_invalid")
     if experts > 0 and decoder_sparse_step <= 0:
         raise ModelingError(
             f"model_config_qwen_decoder_sparse_step_invalid:{decoder_sparse_step}"
         )
-    mlp_only = {int(layer_id) for layer_id in (c.get("mlp_only_layers") or ())}
+    mlp_only = {wire_integer(layer_id, "catalog_numeric_value_invalid") for layer_id in (wire_array(c.get("mlp_only_layers") or [], "invalid_mlp_only_layers"))}
     # Qwen3-Next and Qwen3.5 MoE share SharedFusedMoE's softmax router
     # and normalize the selected expert weights, including omitted HF defaults.
     router_mode = str(c.get("scoring_func", "softmax"))
@@ -234,14 +283,14 @@ def _qwen_plans(c: Mapping[str, Any]) -> list[LayerPlan]:
     return plans
 
 
-def _aux_qwen(c: Mapping[str, Any]) -> AuxiliarySpec:
+def _aux_qwen(c: Mapping[str, JsonValue]) -> AuxiliarySpec:
     nextn = _int(c, "mtp_num_hidden_layers") or _int(c, "num_nextn_predict_layers")
     if nextn <= 0:
         return AuxiliarySpec()
-    h = int(c["hidden_size"])
-    heads = int(c["num_attention_heads"])
-    kv_heads = int(c["num_key_value_heads"])
-    head_dim = int(c["head_dim"])
+    h = wire_integer(c["hidden_size"], "invalid_hidden_size")
+    heads = wire_integer(c["num_attention_heads"], "invalid_num_attention_heads")
+    kv_heads = wire_integer(c["num_key_value_heads"], "invalid_num_key_value_heads")
+    head_dim = wire_integer(c["head_dim"], "invalid_head_dim")
     gate = _qwen_output_gate(c)
     partial = declared_partial_rotary(c)
     rope_dim, nope_dim = rotary_dimensions(head_dim, partial)
@@ -262,33 +311,33 @@ def _aux_qwen(c: Mapping[str, Any]) -> AuxiliarySpec:
         block_size=1, markov_rank=0, confidence_enabled=False,
         target_shared_embedding=True, target_shared_lm_head=True,
         base_logits=True, pp_capability=QWEN_PP_CAPABILITY,
-        vocab_size=int(c["vocab_size"]),
+        vocab_size=wire_integer(c["vocab_size"], "invalid_vocab_size"),
         mhc_mult=_int(c, "hc_count"),
         mhc_lowrank=_int(c, "hc_lowrank"),
         max_position_embeddings=parse_draft_max_position_embeddings(c),
         source=merge_source({"kind": "qwen_mtp"}),
         notes=("Qwen body excludes the optional MTP layer",),
     )
-    return AuxiliarySpec(mtp=mtp, notes=("qwen_mtp_is_optional",))
+    return AuxiliarySpec(mtp=Slot.of(mtp), notes=("qwen_mtp_is_optional",))
 
 
-def _dspark_mla_rank(c: Mapping[str, Any]) -> int:
-    return int(c.get("kv_lora_rank") or 0)
+def _dspark_mla_rank(c: Mapping[str, JsonValue]) -> int:
+    return wire_integer(c.get("kv_lora_rank") or 0, "invalid_kv_lora_rank")
 
 
-def _dspark_plans(c: Mapping[str, Any]) -> list[LayerPlan]:
-    layers = int(_require(c, "num_hidden_layers"))
-    heads = int(_require(c, "num_attention_heads"))
-    dense_i = int(_require(c, "intermediate_size"))
+def _dspark_plans(c: Mapping[str, JsonValue]) -> list[LayerPlan]:
+    layers = wire_required_integer(c, "num_hidden_layers")
+    heads = wire_required_integer(c, "num_attention_heads")
+    dense_i = wire_required_integer(c, "intermediate_size")
     kv_lora = _dspark_mla_rank(c)
     if kv_lora > 0:
-        q_lora = int(_require(c, "q_lora_rank"))
-        nope = int(_require(c, "qk_nope_head_dim"))
-        rope = int(_require(c, "qk_rope_head_dim"))
-        v_dim = int(_require(c, "v_head_dim"))
+        q_lora = wire_required_integer(c, "q_lora_rank")
+        nope = wire_required_integer(c, "qk_nope_head_dim")
+        rope = wire_required_integer(c, "qk_rope_head_dim")
+        v_dim = wire_required_integer(c, "v_head_dim")
         head_dim = nope + rope
-        kv_heads = int(c.get("num_key_value_heads", 1) or 1)
-        causal = bool((c.get("dflash_config") or {}).get(
+        kv_heads = wire_integer(c.get("num_key_value_heads", 1) or 1, "invalid_num_key_value_heads")
+        causal = bool(_dflash_config(c).get(
             "causal", c.get("full_attention_causal", False)))
         return [
             LayerPlan(
@@ -305,9 +354,9 @@ def _dspark_plans(c: Mapping[str, Any]) -> list[LayerPlan]:
             )
             for index in range(layers)
         ]
-    _ = int(_require(c, "hidden_size"))
-    kv_heads = int(_require(c, "num_key_value_heads"))
-    head_dim = int(_require(c, "head_dim"))
+    _ = wire_required_integer(c, "hidden_size")
+    kv_heads = wire_required_integer(c, "num_key_value_heads")
+    head_dim = wire_required_integer(c, "head_dim")
     return [
         LayerPlan(
             index=index, attention="gqa", architecture="gqa", ffn="dense",
@@ -323,28 +372,28 @@ def _dspark_plans(c: Mapping[str, Any]) -> list[LayerPlan]:
     ]
 
 
-def _aux_dspark(c: Mapping[str, Any]) -> AuxiliarySpec:
-    h = int(c["hidden_size"])
+def _aux_dspark(c: Mapping[str, JsonValue]) -> AuxiliarySpec:
+    h = wire_integer(c["hidden_size"], "invalid_hidden_size")
     markov = _int(c, "markov_rank", 256)
     draft_max_len = parse_draft_max_position_embeddings(c, is_standalone_draft=True)
     kv_lora = _dspark_mla_rank(c)
     if kv_lora > 0:
-        nope = int(_require(c, "qk_nope_head_dim"))
-        rope = int(_require(c, "qk_rope_head_dim"))
-        v_dim = int(_require(c, "v_head_dim"))
-        heads = int(_require(c, "num_attention_heads"))
-        q_lora = int(_require(c, "q_lora_rank"))
+        nope = wire_required_integer(c, "qk_nope_head_dim")
+        rope = wire_required_integer(c, "qk_rope_head_dim")
+        v_dim = wire_required_integer(c, "v_head_dim")
+        heads = wire_required_integer(c, "num_attention_heads")
+        q_lora = wire_required_integer(c, "q_lora_rank")
         head_dim = nope + rope
-        targets = tuple(int(v) for v in (
-            c.get("target_layer_ids")
-            or (c.get("dflash_config") or {}).get("target_layer_ids")
-            or (2, 23, 47, 71, 89)
+        targets = tuple(wire_integer(v, "catalog_numeric_value_invalid") for v in (
+            wire_array(c.get("target_layer_ids")
+            or _dflash_config(c).get("target_layer_ids")
+            or [2, 23, 47, 71, 89], "invalid_target_layer_ids")
         ))
-        causal = bool((c.get("dflash_config") or {}).get(
+        causal = bool(_dflash_config(c).get(
             "causal", c.get("full_attention_causal", False)))
         spec = DraftSpec(
-            kind="standalone_draft", layers=int(c["num_hidden_layers"]),
-            hidden_size=h, intermediate_size=int(c["intermediate_size"]),
+            kind="standalone_draft", layers=wire_integer(c["num_hidden_layers"], "invalid_num_hidden_layers"),
+            hidden_size=h, intermediate_size=wire_integer(c["intermediate_size"], "invalid_intermediate_size"),
             num_heads=heads, num_kv_heads=1, head_dim=head_dim,
             q_lora_rank=q_lora, kv_lora_rank=kv_lora,
             qk_nope_head_dim=nope, qk_rope_head_dim=rope, v_head_dim=v_dim,
@@ -358,7 +407,7 @@ def _aux_dspark(c: Mapping[str, Any]) -> AuxiliarySpec:
             target_shared_embedding=True, target_shared_lm_head=True,
             base_logits=True, markov_replicated=True,
             noncausal_query_block=not causal, pp_capability=QWEN_PP_CAPABILITY,
-            vocab_size=int(c["vocab_size"]),
+            vocab_size=wire_integer(c["vocab_size"], "invalid_vocab_size"),
             max_position_embeddings=draft_max_len,
             source=merge_source({
                 "kind": "standalone_dspark_draft",
@@ -369,19 +418,19 @@ def _aux_dspark(c: Mapping[str, Any]) -> AuxiliarySpec:
             independent_context=True,
             context_projection_mode="mla_prolog",
         )
-        return AuxiliarySpec(dspark=spec, standalone_draft=True)
-    targets = tuple(int(v) for v in (c.get("dflash_config", {}) or {}).get("target_layer_ids", ()) or ())
+        return AuxiliarySpec(dspark=Slot.of(spec), standalone_draft=True)
+    targets = tuple(wire_integer(v, "catalog_numeric_value_invalid") for v in wire_array(_dflash_config(c).get("target_layer_ids", []) or [], "invalid_target_layer_ids"))
     block = _int(c, "block_size", 7)
-    kv_heads = int(c["num_key_value_heads"])
-    head_dim = int(c["head_dim"])
+    kv_heads = wire_integer(c["num_key_value_heads"], "invalid_num_key_value_heads")
+    head_dim = wire_integer(c["head_dim"], "invalid_head_dim")
     spec = DraftSpec(
-        kind="standalone_draft", layers=int(c["num_hidden_layers"]),
-        hidden_size=h, intermediate_size=int(c["intermediate_size"]),
-        num_heads=int(c["num_attention_heads"]),
+        kind="standalone_draft", layers=wire_integer(c["num_hidden_layers"], "invalid_num_hidden_layers"),
+        hidden_size=h, intermediate_size=wire_integer(c["intermediate_size"], "invalid_intermediate_size"),
+        num_heads=wire_integer(c["num_attention_heads"], "invalid_num_attention_heads"),
         num_kv_heads=kv_heads,
         head_dim=head_dim,
         kv_cache_elements=2 * kv_heads * head_dim,
-        q_width=int(c["num_attention_heads"]) * head_dim,
+        q_width=wire_integer(c["num_attention_heads"], "invalid_num_attention_heads") * head_dim,
         kv_width=kv_heads * head_dim,
         attention_kind="gqa", target_layer_ids=targets, block_size=block,
         markov_rank=markov,
@@ -391,7 +440,7 @@ def _aux_dspark(c: Mapping[str, Any]) -> AuxiliarySpec:
         target_shared_embedding=True, target_shared_lm_head=True,
         base_logits=True, markov_replicated=True,
         noncausal_query_block=True, pp_capability=QWEN_PP_CAPABILITY,
-        vocab_size=int(c["vocab_size"]),
+        vocab_size=wire_integer(c["vocab_size"], "invalid_vocab_size"),
         max_position_embeddings=draft_max_len,
         source=merge_source({
             "kind": "standalone_dspark_draft",
@@ -404,13 +453,13 @@ def _aux_dspark(c: Mapping[str, Any]) -> AuxiliarySpec:
         context_projection_mode="fused_kv_bank",
         dcp_sharded=False,
     )
-    return AuxiliarySpec(dspark=spec, standalone_draft=True)
+    return AuxiliarySpec(dspark=Slot.of(spec), standalone_draft=True)
 
 
 # --- standard dense and MoE GQA bodies (pure structural predicates) --------
 
 
-def _has_modern_standard_gqa_schema(c: Mapping[str, Any]) -> bool:
+def _has_modern_standard_gqa_schema(c: Mapping[str, JsonValue]) -> bool:
     """True for configs declaring modern explicit attention_bias / QK-norm / decoupled head_dim / no-shared MoE schema."""
     if ("attention_bias" in c) or ("use_qk_norm" in c) or ("qk_norm" in c):
         return True
@@ -419,13 +468,13 @@ def _has_modern_standard_gqa_schema(c: Mapping[str, Any]) -> bool:
     hidden = _int(c, "hidden_size")
     heads = _int(c, "num_attention_heads")
     raw_hd = c.get("head_dim")
-    if raw_hd is not None and heads > 0 and hidden > 0 and int(raw_hd) * heads != hidden:
+    if raw_hd is not None and heads > 0 and hidden > 0 and wire_integer(raw_hd, "catalog_numeric_value_invalid") * heads != hidden:
         return True
     return _int(c, "num_experts") > 0 and _int(c, "moe_intermediate_size") > 0
 
 
 def _standard_qwen_head_dim(
-    c: Mapping[str, Any], *, legacy_shared_moe: bool, hidden: int, heads: int,
+    c: Mapping[str, JsonValue], *, legacy_shared_moe: bool, hidden: int, heads: int,
 ) -> int:
     """Resolve explicit head_dim whenever declared, else derive hidden/heads."""
     del legacy_shared_moe
@@ -437,25 +486,25 @@ def _standard_qwen_head_dim(
             raise ModelingError(
                 f"model_config_qwen_head_dim_not_integral:{hidden}%{heads}")
         return hidden // heads
-    head_dim = int(raw)
+    head_dim = wire_integer(raw, "catalog_numeric_value_invalid")
     if head_dim <= 0:
         raise ModelingError(f"model_config_qwen_head_dim_invalid:{head_dim}")
     return head_dim
 
 
-def _standard_qwen_mlp_only(c: Mapping[str, Any]) -> tuple[set[int], tuple[str, ...]]:
+def _standard_qwen_mlp_only(c: Mapping[str, JsonValue]) -> tuple[set[int], tuple[str, ...]]:
     raw = c.get("mlp_only_layers")
     if raw is None:
         return set(), ()
     try:
-        return {int(value) for value in raw}, ()
+        return {wire_integer(value, "catalog_numeric_value_invalid") for value in wire_array(raw, "catalog_array_value_invalid")}, ()
     except (TypeError, ValueError):
         return set(), ("mlp_only_layers_invalid",)
 
 
 def _standard_qwen_ffn_config(
-    c: Mapping[str, Any], *, legacy_shared_moe: bool,
-) -> tuple[dict[str, Any], tuple[str, ...]]:
+    c: Mapping[str, JsonValue], *, legacy_shared_moe: bool,
+) -> tuple[_QwenFfnConfig, tuple[str, ...]]:
     """Decode only declared standard GQA/MoE FFN fields via structural keys."""
     dense_i = _int(c, "intermediate_size")
     experts = _int(c, "num_experts")
@@ -495,19 +544,19 @@ def _standard_qwen_ffn_config(
     }, issues
 
 
-def _standard_qwen_layer_moe(index: int, ffn: Mapping[str, Any]) -> bool:
-    experts = int(ffn["experts"])
+def _standard_qwen_layer_moe(index: int, ffn: _QwenFfnConfig) -> bool:
+    experts = ffn["experts"]
     if experts <= 0:
         return False
-    return index not in ffn["mlp_only"] and (index + 1) % int(ffn["step"]) == 0
+    return index not in ffn["mlp_only"] and (index + 1) % ffn["step"] == 0
 
 
 def _standard_qwen_window(
-    c: Mapping[str, Any], layers: int,
+    c: Mapping[str, JsonValue], layers: int,
 ) -> tuple[list[str], list[int], tuple[str, ...]]:
     issues: list[str] = []
     raw_types = c.get("layer_types")
-    if raw_types is not None:
+    if raw_types is not None and not is_wire_null(raw_types):
         values = list(raw_types) if isinstance(raw_types, (list, tuple)) else []
         if not isinstance(raw_types, (list, tuple)):
             issues.append("layer_types_invalid")
@@ -519,10 +568,10 @@ def _standard_qwen_window(
             window = 0
             if kind == "sliding_attention":
                 declared = c.get("sliding_window")
-                if declared is None:
+                if declared is None or is_wire_null(declared):
                     issues.append(f"sliding_layer_type_without_declared_window:{index}")
                 else:
-                    window = int(declared)
+                    window = wire_integer(declared, "catalog_numeric_value_invalid")
                     if window <= 0:
                         issues.append(f"sliding_window_invalid:{window}")
                         window = 0
@@ -530,17 +579,17 @@ def _standard_qwen_window(
                 issues.append(f"unsupported_attention_layer:{index}:{kind}")
             kinds.append(kind)
             windows.append(window)
-        return kinds, windows, tuple(dict.fromkeys(issues))
+        return kinds, windows, tuple(dict.fromkeys(issues, True).keys())
 
     kinds = ["full_attention"] * layers
     windows = [0] * layers
     if bool(c.get("use_sliding_window", False)):
         declared = c.get("sliding_window")
-        if declared is None:
+        if declared is None or is_wire_null(declared):
             issues.append("sliding_window_enabled_without_window")
             kinds = ["unresolved_window_schedule"] * layers
         else:
-            window = int(declared)
+            window = wire_integer(declared, "catalog_numeric_value_invalid")
             if window <= 0:
                 issues.append(f"sliding_window_invalid:{window}")
                 kinds = ["unresolved_window_schedule"] * layers
@@ -548,17 +597,17 @@ def _standard_qwen_window(
                 issues.append("sliding_window_max_window_layers_missing")
                 kinds = ["unresolved_window_schedule"] * layers
             else:
-                max_layers = int(c.get("max_window_layers"))
+                max_layers = wire_integer(c["max_window_layers"], "invalid_max_window_layers")
                 for index in range(layers):
                     if index >= max_layers:
                         windows[index] = window
-    return kinds, windows, tuple(dict.fromkeys(issues))
+    return kinds, windows, tuple(dict.fromkeys(issues, True).keys())
 
 
-def _standard_qwen_plans(c: Mapping[str, Any]) -> list[LayerPlan]:
+def _standard_qwen_plans(c: Mapping[str, JsonValue]) -> list[LayerPlan]:
     """Plans for standard dense and MoE GQA bodies using structural HF predicates."""
-    hidden = int(_require(c, "hidden_size"))
-    layers = int(_require(c, "num_hidden_layers"))
+    hidden = wire_required_integer(c, "hidden_size")
+    layers = wire_required_integer(c, "num_hidden_layers")
     heads = _int(c, "num_attention_heads")
     kv_heads = _int(c, "num_key_value_heads", heads)
     modern = _has_modern_standard_gqa_schema(c)
@@ -584,24 +633,24 @@ def _standard_qwen_plans(c: Mapping[str, Any]) -> list[LayerPlan]:
     for index in range(layers):
         moe = _standard_qwen_layer_moe(index, ffn)
         if moe:
-            experts = int(ffn["experts"])
-            top_k = int(ffn["top_k"])
-            moe_i = int(ffn["moe_i"])
+            experts = ffn["experts"]
+            top_k = ffn["top_k"]
+            moe_i = ffn["moe_i"]
             if top_k <= 0 or top_k > experts or moe_i <= 0:
                 raise ModelingError(f"model_config_qwen_moe_dims_invalid:{index}")
-            ffn_fields: dict[str, Any] = {
+            ffn_fields: _QwenFfnFields = {
                 "ffn": "moe", "intermediate_size": 0,
                 "num_experts": experts, "top_k": top_k,
                 "moe_intermediate_size": moe_i,
-                "num_shared_experts": int(ffn["shared_count"]),
-                "shared_intermediate_size": int(ffn["shared_i"]),
+                "num_shared_experts": ffn["shared_count"],
+                "shared_intermediate_size": ffn["shared_i"],
                 "shared_expert_gate": bool(ffn["shared_gate"]),
                 "router_input_size": hidden, "router_mode": "softmax",
                 "router_dtype": "",
                 "router_norm_topk": bool(c.get("norm_topk_prob", False)),
             }
         else:
-            dense_i = int(ffn["dense_i"])
+            dense_i = ffn["dense_i"]
             if dense_i <= 0:
                 raise ModelingError(f"model_config_qwen_dense_intermediate_missing:{index}")
             ffn_fields = {
@@ -651,17 +700,17 @@ def _standard_qwen_plans(c: Mapping[str, Any]) -> list[LayerPlan]:
     return plans
 
 
-def _aux_standard_qwen(c: Mapping[str, Any]) -> AuxiliarySpec:
+def _aux_standard_qwen(c: Mapping[str, JsonValue]) -> AuxiliarySpec:
     """A layer count alone does not specify a standard-Qwen draft architecture."""
     del c
     return AuxiliarySpec()
 
 
-def _standard_qwen_gaps(c: Mapping[str, Any]) -> tuple[str, ...]:
+def _standard_qwen_gaps(c: Mapping[str, JsonValue]) -> tuple[str, ...]:
     """Visible unmodeled standard GQA fields derived strictly from structural config keys."""
-    hidden = int(_require(c, "hidden_size"))
+    hidden = wire_required_integer(c, "hidden_size")
     heads = _int(c, "num_attention_heads")
-    layers = int(_require(c, "num_hidden_layers"))
+    layers = wire_required_integer(c, "num_hidden_layers")
     modern = _has_modern_standard_gqa_schema(c)
     legacy_shared_moe = _int(c, "num_experts") > 0 and not modern
     issues = list(_standard_qwen_window(c, layers)[2])
@@ -671,7 +720,7 @@ def _standard_qwen_gaps(c: Mapping[str, Any]) -> tuple[str, ...]:
             issues.append("qkv_bias_unmodeled")
         if legacy_shared_moe and c.get("head_dim") is not None:
             try:
-                declared = int(c["head_dim"])
+                declared = wire_integer(c["head_dim"], "invalid_head_dim")
             except (TypeError, ValueError):
                 issues.append("head_dim_invalid")
             else:
@@ -688,4 +737,4 @@ def _standard_qwen_gaps(c: Mapping[str, Any]) -> tuple[str, ...]:
         issues.append("q_output_gate_unsupported_for_standard_gqa")
     if _int(c, "num_nextn_predict_layers") > 0 or _int(c, "mtp_num_hidden_layers") > 0:
         issues.append("optional_mtp_schema_not_modeled")
-    return tuple(dict.fromkeys(issues))
+    return tuple(dict.fromkeys(issues, True).keys())

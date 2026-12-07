@@ -29,18 +29,44 @@
 """
 from __future__ import annotations
 
+from collections import defaultdict
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from typing import Any, Literal, Protocol
+from dataclasses import dataclass, replace
+from re import fullmatch
+from types import MappingProxyType
+from typing import Literal, Protocol, runtime_checkable
 
+from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.sim.backends.abi_registry import (
     ProbedAbiRegistry,
-    default_sku_for_arch,
     equivalent_skus_for_arch,
+    registered_soc_archs,
 )
-from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+from mindie_agent.sim.hub.abi_resolver import resolve_abi_registry
+from mindie_agent.sim.ir.cache_abi import CacheStateABI
+from mindie_agent.sim.ir.op_semantics import (
+    CollectiveSemantics,
+    LinearSemantics,
+    RecurrentSemantics,
+)
+from mindie_agent.sim.prediction.operators.linear_attention.leaf import (
+    CANN_GDN_ABI as _CANN_GDN_ABI,
+)
+from mindie_agent.sim.prediction.operators.linear_attention.leaf import (
+    NATIVE_CHUNK_GDN_ABIS as _NATIVE_CHUNK_GDN_ABIS,
+)
+from mindie_agent.sim.prediction.operators.linear_attention.leaf import (
+    NATIVE_GDN_ABIS as _NATIVE_GDN_ABIS,
+)
+from mindie_agent.sim.prediction.operators.linear_attention.leaf import (
+    LinearAttentionContract,
+    project_native_gdn_ports,
+)
+from mindie_agent.sim.prediction.operators.moe_transport.leaf import (
+    project_native_dispatch_ports,
+)
+from mindie_agent.sim.rewrite.apply import ResolvedScenario
 from mindie_agent.sim.rewrite.schema import (
-    CollectiveTransform,
     Edit,
     FuseRegion,
     HoistOrDeduplicate,
@@ -53,8 +79,6 @@ from mindie_agent.sim.rewrite.schema import (
     WeightPrefetch,
 )
 from mindie_agent.sim.schema.abi import (
-    OPERAND_LAYOUTS,
-    SOC_ARCHS,
     AbiQueryKey,
     AbiSupportVerdict,
     MlaVariantKind,
@@ -65,6 +89,8 @@ from mindie_agent.sim.schema.abi import (
     SocArch,
 )
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.hardware import Hardware
+from mindie_agent.sim.schema.model_types import LayerPlan
 from mindie_agent.sim.schema.operators import KernelBinding, OpSpec
 from mindie_agent.sim.schema.scenario import (
     EngineeringAttributionCategory,
@@ -72,20 +98,11 @@ from mindie_agent.sim.schema.scenario import (
     ResolvedLayerGeometry,
     resolve_layer_geometry,
 )
-from mindie_agent.sim.schema.stack import STACK_TRACKS, ManifestBinding, StackTrack
+from mindie_agent.sim.schema.stack import ManifestBinding, StackTrack
 from mindie_agent.sim.schema.step import StepEvaluation
-
-_LINEAR_ABI_OPERATIONS = CanonicalOriginSpine.ABI_OPERATIONS
-_CANN_GDN_ABI = CanonicalOriginSpine.CANN_GDN_ABI
-_NATIVE_CHUNK_GDN_ABIS = CanonicalOriginSpine.NATIVE_CHUNK_GDN_ABIS
-_NATIVE_GDN_ABIS = CanonicalOriginSpine.NATIVE_GDN_ABIS
-LinearAttentionContract = CanonicalOriginSpine.LinearAttentionContract
-project_native_gdn_ports = CanonicalOriginSpine.project_native_gdn_ports
-project_native_dispatch_ports = CanonicalOriginSpine.project_native_dispatch_ports
 
 UNRESOLVED_LADDER_TAIL_REGION_ID = "ladder_unattributed_tail"
 DEFAULT_FALLBACK_DTYPE = "bf16"
-DEFAULT_FALLBACK_LAYOUT: OperandLayout = "ND"
 DEFAULT_FALLBACK_QUANT_MODE = "dense"
 DEFAULT_FALLBACK_SCALE_DTYPE = "none"
 DEFAULT_DISPATCH_QUANT_UNSET = -1
@@ -113,17 +130,20 @@ _EXTEND_ABI_REJECTION_PREFIXES = (
 )
 _NEW_OP_REJECTION_PREFIXES = ("rejected_unprobed:", "rejected_arch:")
 _SHIPPING_TUNE_OPCODES = (
-    PipelineTiles, StreamSchedule, WeightPrefetch, CollectiveTransform, HoistOrDeduplicate, QuantizeContract,
+    PipelineTiles, StreamSchedule, WeightPrefetch, HoistOrDeduplicate, QuantizeContract,
 )
-_DTYPE_NORM_MAP: dict[str, str] = {
+_DTYPE_NORM_MAP: Mapping[str, str] = MappingProxyType({
     "bfloat16": "bf16", "float16": "fp16", "float32": "fp32", "float": "fp32",
     "fp8_e4m3": "fp8_e4m3fn", "float8_e4m3fn": "fp8_e4m3fn",
     "hifp8": "hifloat8", "hif8": "hifloat8", "fp4": "fp4_e2m1", "mxfp4": "fp4_e2m1",
-}
-_ORDERED_SOC_ARCHS: tuple[SocArch, ...] = ("A2", "A3", "A5")
+})
+_ABI_LAYOUTS: tuple[OperandLayout, ...] = (
+    "ND", "FRACTAL_NZ", "FRACTAL_NZ_C0_32", "FRACTAL_NZ_C0_16",
+    "FRACTAL_NZ_C0_4", "FRACTAL_NZ_C0_2", "PA_BBND", "PA_NZ", "TND", "N2TGD",
+)
 
 # Declarative quant-method port profile: (x_quant, w_quant, group_size, scale_dtype, w_layout)
-_METHOD_QUANT_PROFILES: dict[str, tuple[str, str, int, str, OperandLayout]] = {
+_METHOD_QUANT_PROFILES: Mapping[str, tuple[str, str, int, str, OperandLayout]] = MappingProxyType({
     "w8a8": ("per_token_int8", "per_channel_int8", 0, "fp32", "FRACTAL_NZ"),
     "w4a8": ("per_token_int8", "w4a8_int", 0, "fp32", "FRACTAL_NZ"),
     "mx_fp8": ("mx_fp8", "mx_fp8", _MX_GROUP_SIZE, "fp8_e8m0", "FRACTAL_NZ"),
@@ -131,96 +151,33 @@ _METHOD_QUANT_PROFILES: dict[str, tuple[str, str, int, str, OperandLayout]] = {
     "fp8": ("per_block_128", "per_block_128", _FP8_BLOCK_SIZE, "fp32", "FRACTAL_NZ"),
     "dense": ("dense", "dense", 0, "none", "ND"),
     "none": ("dense", "dense", 0, "none", "ND"),
-}
+})
 _FP_DENSE_DTYPES = frozenset({"bf16", "fp16", "fp32"})
 _MXFP_DTYPES = frozenset({"fp8_e4m3fn", "fp8_e5m2", "fp4_e2m1"})
 _INT_WEIGHT_DTYPES = frozenset({"int8", "int4"})
 
-_AGMM_ABIS = frozenset({"aclnnAllGatherMatmulV2", "aclnnAllGatherMatmul"})
-_MMRS_ABIS = frozenset({"aclnnMatmulReduceScatterV2", "aclnnMatmulReduceScatter"})
-_DENSE_MM_ABIS = frozenset({"aclnnMatmul", "aclnnQuantMatmulV4", "aclnnQuantMatmulV5"})
-_GROUPED_MM_ABIS = frozenset({"aclnnGroupedMatmul", "torch_npu.npu_grouped_matmul"})
-_GMM_SWIGLU_V2_ABIS = frozenset({"aclnnGroupedMatmulSwigluQuantV2", "aclnnGroupedMatmulSwigluMxQuant"})
-_EP_COMM_ABIS = frozenset({"aclnnMegaMoe", "aclnnMoeDistributeDispatchV2", "aclnnMoeDistributeCombineV2", "dispatch_ffn_combine"})
+_AGMM_ABIS = frozenset({cann_symbols.AllGatherMatmulV2, cann_symbols.AllGatherMatmul})
+_MMRS_ABIS = frozenset({cann_symbols.MatmulReduceScatterV2, cann_symbols.MatmulReduceScatter})
+_DENSE_MM_ABIS = frozenset({cann_symbols.Matmul, cann_symbols.QuantMatmulV4, cann_symbols.QuantMatmulV5})
+_GROUPED_MM_ABIS = frozenset({cann_symbols.GroupedMatmul, "torch_npu.npu_grouped_matmul"})
+_GMM_SWIGLU_V2_ABIS = frozenset({cann_symbols.GroupedMatmulSwigluQuantV2, cann_symbols.GroupedMatmulSwigluMxQuant})
+_EP_COMM_ABIS = frozenset({cann_symbols.MegaMoe, cann_symbols.MoeDistributeDispatchV2, cann_symbols.MoeDistributeCombineV2, "dispatch_ffn_combine"})
 _TP_COMM_ABIS = _AGMM_ABIS | _MMRS_ABIS
 _STANDALONE_COMM_ABIS = frozenset({"hcom_allGather", "hcom_reduceScatter", "hcom_allReduce", "hcom_alltoall", "hcom_alltoallv"})
-_MLA_PROLOG_ABIS = frozenset({"aclnnMlaPrologV3WeightNz", "aclnnMlaPrologV4WeightNz"})
-_SPARSE_MLA_ABIS = frozenset({"SparseFlashMla", "aclnnSparseFlashMla"})
+_MLA_PROLOG_ABIS = frozenset({cann_symbols.MlaPrologV3WeightNz, cann_symbols.MlaPrologV4WeightNz})
+_SPARSE_MLA_ABIS = frozenset({"SparseFlashMla", cann_symbols.SparseFlashMla})
 _MATMUL_OP_FAMILIES = frozenset({"gemm", "matmul", "grouped_gemm", "grouped_moe", "mc2"})
 _EP_OP_FAMILIES = frozenset({"alltoall", "alltoallv", "moe_dispatch", "moe_combine", "mc2"})
 _DISPATCH_OP_FAMILIES = frozenset({"moe_dispatch", "alltoall", "alltoallv", "mc2"})
 _GDN_OP_FAMILIES = frozenset({"linear_attention", "gdn", "kda"})
-_DISPATCH_V2_ABI = "aclnnMoeDistributeDispatchV2"
+_DISPATCH_V2_ABI = cann_symbols.MoeDistributeDispatchV2
 _MOE_META_ABIS = _EP_COMM_ABIS | _GROUPED_MM_ABIS | _GMM_SWIGLU_V2_ABIS | frozenset({
-    "aclnnGroupedMatmulSwigluQuant", "aclnnMoeGatingTopK", "torch_npu.npu_moe_gating_top_k",
+    cann_symbols.GroupedMatmulSwigluQuant, cann_symbols.MoeGatingTopK, "torch_npu.npu_moe_gating_top_k",
 })
 
-# Declarative multi-operand shipping ABI table:
-#   abi_id -> (in_specs, out_specs, activation_kind, is_act_and_mul, mla_variant)
-#   in_spec: (role, dtype_key, shape_key, qmode_key, layout_key)
-#   out_spec: (role, dtype_key, shape_key)
-_DECLARATIVE_PORT_SPECS: dict[str, tuple[tuple[tuple[str, str, str, str, str], ...], tuple[tuple[str, str, str], ...], str, bool, MlaVariantKind]] = {
-    "aclnnAddRmsNormDynamicQuant": (
-        (("x1", "x", "mh", "dense", "ND"), ("x2", "x", "mh", "dense", "ND"), ("gamma", "x", "h", "dense", "ND")),
-        (("y1", "int8", "mh"), ("y2", "int8", "mh"), ("x", "x", "mh"), ("scale1", "fp32", "m"), ("scale2", "fp32", "m")),
-        "none", False, "none",
-    ),
-    "aclnnAddRmsNormDynamicMxQuant": (
-        (("x1", "x", "mh", "dense", "ND"), ("x2", "x", "mh", "dense", "ND"), ("gamma", "x", "h", "dense", "ND")),
-        (("y", "fp8_e4m3fn", "mh"), ("x_out", "x", "mh"), ("scale", "fp8_e8m0", "m")),
-        "none", False, "none",
-    ),
-    "torch_npu.npu_rms_norm": (
-        (("self", "x", "mh", "dense", "ND"), ("gamma", "x", "h", "dense", "ND")),
-        (("y", "x", "mh"), ("rstd", "fp32", "m")),
-        "none", False, "none",
-    ),
-    "aclnnDequantSwigluQuant": (
-        (("x", "x", "mh", "x_q", "ND"),), (("y", "int8", "m_half"), ("scale", "fp32", "m")),
-        "swiglu", True, "none",
-    ),
-    "aclnnDequantSituQuant": (
-        (("x", "x", "mh", "x_q", "ND"),), (("y", "int8", "m_half"), ("y_scale", "fp32", "m")),
-        "situglu", True, "none",
-    ),
-    "aclnnSwiGlu": ((("x", "x", "mh", "dense", "ND"),), (("y", "x", "m_half"),), "swiglu", True, "none"),
-    "aclnnMoeGatingTopK": (
-        (("x", "x", "m_e", "dense", "ND"),), (("y", "x", "m_k"), ("expert_idx", "int32", "m_k"), ("out", "fp32", "m_k")),
-        "none", False, "none",
-    ),
-    "torch_npu.npu_moe_gating_top_k": (
-        (("x", "x", "m_e", "dense", "ND"),), (("y", "x", "m_k"), ("expert_idx", "int32", "m_k"), ("out", "fp32", "m_k")),
-        "none", False, "none",
-    ),
-    "aclnnMoeTokenPermute": (
-        (("x", "x", "mh", "dense", "ND"), ("idx", "int32", "m_k", "none", "ND")),
-        (("permute_tokens", "x", "mk_h"), ("sorted_indices", "int32", "mk")),
-        "none", False, "none",
-    ),
-    "aclnnMoeDistributeCombineV2": (
-        (("expand_x", "x", "cap_h", "dense", "ND"), ("expert_ids", "int32", "m_k", "none", "ND"),
-         ("assist_info_for_combine", "int32", "cap", "none", "ND"), ("ep_send_counts", "int32", "ws", "none", "ND"),
-         ("expert_scales", "fp32", "m_k", "dense", "ND")),
-        (("x_out", "y", "m_hid"),),
-        "none", False, "none",
-    ),
-    "aclnnFlashMla": (
-        (("q", "x", "mla_q", "dense", "ND"), ("k_cache", "kv", "mla_kv", "dense", "ND"), ("block_table", "int32", "bt", "none", "ND")),
-        (("attn_out", "y", "mla_q"),),
-        "none", False, "latent_mla",
-    ),
-    "SparseFlashMla": (
-        (("q", "x", "mla_q", "dense", "ND"), ("ori_kv", "kv", "mla_kv", "dense", "ND")),
-        (("attn_out", "y", "mla_q"),),
-        "none", False, "latent_mla",
-    ),
-    "aclnnSparseFlashMla": (
-        (("q", "x", "mla_q", "dense", "ND"), ("ori_kv", "kv", "mla_kv", "dense", "ND")),
-        (("attn_out", "y", "mla_q"),),
-        "none", False, "latent_mla",
-    ),
-}
-_MLA_PROLOG_SPEC = (
+_DeclarativePortSpec = tuple[tuple[tuple[str, str, str, str, OperandLayout], ...], tuple[tuple[str, str, str], ...], str, bool, MlaVariantKind]
+
+_MLA_PROLOG_SPEC: _DeclarativePortSpec = (
     (("token_x", "x", "m_hid", "x_q", "ND"), ("weight_dq", "w", "mp_dq", "w_q", "FRACTAL_NZ"),
      ("weight_uq_qr", "w", "mp_uq", "w_q", "FRACTAL_NZ"), ("weight_uk", "bf16", "mp_uk", "dense", "ND"),
      ("weight_dkv_kr", "w", "mp_dkv", "w_q", "FRACTAL_NZ"), ("rmsnorm_gamma_cq", "bf16", "ql", "dense", "ND"),
@@ -231,13 +188,79 @@ _MLA_PROLOG_SPEC = (
      ("query_norm_out", "q_norm", "m_ql"), ("dequant_scale_q_norm_out", "mp_sc", "m")),
     "none", False, "latent_mla",
 )
-for _mla_prolog_id in _MLA_PROLOG_ABIS:
-    _DECLARATIVE_PORT_SPECS[_mla_prolog_id] = _MLA_PROLOG_SPEC  # type: ignore[assignment]
 
-_ACT_NORM_MAP: dict[str, str] = {
+# Declarative multi-operand shipping ABI table:
+#   abi_id -> (in_specs, out_specs, activation_kind, is_act_and_mul, mla_variant)
+#   in_spec: (role, dtype_key, shape_key, qmode_key, layout_key)
+#   out_spec: (role, dtype_key, shape_key)
+_DECLARATIVE_PORT_SPECS: Mapping[str, _DeclarativePortSpec] = MappingProxyType({
+    cann_symbols.AddRmsNormDynamicQuant: (
+        (("x1", "x", "mh", "dense", "ND"), ("x2", "x", "mh", "dense", "ND"), ("gamma", "x", "h", "dense", "ND")),
+        (("y1", "int8", "mh"), ("y2", "int8", "mh"), ("x", "x", "mh"), ("scale1", "fp32", "m"), ("scale2", "fp32", "m")),
+        "none", False, "none",
+    ),
+    cann_symbols.AddRmsNormDynamicMxQuant: (
+        (("x1", "x", "mh", "dense", "ND"), ("x2", "x", "mh", "dense", "ND"), ("gamma", "x", "h", "dense", "ND")),
+        (("y", "fp8_e4m3fn", "mh"), ("x_out", "x", "mh"), ("scale", "fp8_e8m0", "m")),
+        "none", False, "none",
+    ),
+    "torch_npu.npu_rms_norm": (
+        (("self", "x", "mh", "dense", "ND"), ("gamma", "x", "h", "dense", "ND")),
+        (("y", "x", "mh"), ("rstd", "fp32", "m")),
+        "none", False, "none",
+    ),
+    cann_symbols.DequantSwigluQuant: (
+        (("x", "x", "mh", "x_q", "ND"),), (("y", "int8", "m_half"), ("scale", "fp32", "m")),
+        "swiglu", True, "none",
+    ),
+    cann_symbols.DequantSituQuant: (
+        (("x", "x", "mh", "x_q", "ND"),), (("y", "int8", "m_half"), ("y_scale", "fp32", "m")),
+        "situglu", True, "none",
+    ),
+    cann_symbols.SwiGlu: ((("x", "x", "mh", "dense", "ND"),), (("y", "x", "m_half"),), "swiglu", True, "none"),
+    cann_symbols.MoeGatingTopK: (
+        (("x", "x", "m_e", "dense", "ND"),), (("y", "x", "m_k"), ("expert_idx", "int32", "m_k"), ("out", "fp32", "m_k")),
+        "none", False, "none",
+    ),
+    "torch_npu.npu_moe_gating_top_k": (
+        (("x", "x", "m_e", "dense", "ND"),), (("y", "x", "m_k"), ("expert_idx", "int32", "m_k"), ("out", "fp32", "m_k")),
+        "none", False, "none",
+    ),
+    cann_symbols.MoeTokenPermute: (
+        (("x", "x", "mh", "dense", "ND"), ("idx", "int32", "m_k", "none", "ND")),
+        (("permute_tokens", "x", "mk_h"), ("sorted_indices", "int32", "mk")),
+        "none", False, "none",
+    ),
+    cann_symbols.MoeDistributeCombineV2: (
+        (("expand_x", "x", "cap_h", "dense", "ND"), ("expert_ids", "int32", "m_k", "none", "ND"),
+         ("assist_info_for_combine", "int32", "cap", "none", "ND"), ("ep_send_counts", "int32", "ws", "none", "ND"),
+         ("expert_scales", "fp32", "m_k", "dense", "ND")),
+        (("x_out", "y", "m_hid"),),
+        "none", False, "none",
+    ),
+    cann_symbols.FlashMla: (
+        (("q", "x", "mla_q", "dense", "ND"), ("k_cache", "kv", "mla_kv", "dense", "ND"), ("block_table", "int32", "bt", "none", "ND")),
+        (("attn_out", "y", "mla_q"),),
+        "none", False, "latent_mla",
+    ),
+    "SparseFlashMla": (
+        (("q", "x", "mla_q", "dense", "ND"), ("ori_kv", "kv", "mla_kv", "dense", "ND")),
+        (("attn_out", "y", "mla_q"),),
+        "none", False, "latent_mla",
+    ),
+    cann_symbols.SparseFlashMla: (
+        (("q", "x", "mla_q", "dense", "ND"), ("ori_kv", "kv", "mla_kv", "dense", "ND")),
+        (("attn_out", "y", "mla_q"),),
+        "none", False, "latent_mla",
+    ),
+    **{abi_id: _MLA_PROLOG_SPEC for abi_id in _MLA_PROLOG_ABIS},
+})
+
+
+_ACT_NORM_MAP: Mapping[str, str] = MappingProxyType({
     "silu": "swiglu", "swiglu": "swiglu", "gelu": "gelu", "gelu_pytorch_tanh": "gelu",
     "geglu": "gelu", "situ": "situglu", "situglu": "situglu", "swiglustep": "swiglustep", "swigluoai": "swigluoai",
-}
+})
 
 AttributionStepKind = Literal["abi_verify", "shipping_schedule_tune"]
 _ATTRIBUTION_STEP_KINDS = frozenset({"abi_verify", "shipping_schedule_tune"})
@@ -246,7 +269,8 @@ __all__ = (
     "UNRESOLVED_LADDER_TAIL_REGION_ID", "AttributionStepKind", "StageTransitionProvenance",
     "TelescopeStepProtocol", "WitnessAttributionStep", "attribute_ladder_witness_gains",
     "attribute_witness_gains", "build_abi_query_key_for_boundary", "classify_abi_query",
-    "compute_unmapped_global_residual_ns", "verify_attribution_conservation",
+    "compute_unmapped_global_residual_ns", "tag_discovered_fusions", "tag_framework_fusion",
+    "verify_attribution_conservation",
 )
 
 
@@ -256,6 +280,15 @@ class TelescopeStepProtocol(Protocol):
     stage_id: str
     before_ns: int
     after_ns: int
+
+
+@runtime_checkable
+class _StepProvenance(Protocol):
+    transition_kind: str
+    winning_edits: tuple[Edit, ...]
+    winning_op_ids: tuple[str, ...]
+    winning_occurrence: str
+    winning_abi_id: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -281,28 +314,34 @@ def _require_nonneg_int(value: int, code: str) -> int:
 
 
 @dataclass(frozen=True, slots=True)
-class WitnessAttributionStep:
-    """One verified post-hoc ordered witness transition for read-only ABI attribution."""
-
+class _WitnessAttributionFields:
     region_id: str
     before_ns: int
     after_ns: int
     abi_query: AbiQueryKey
-    step_kind: AttributionStepKind = "abi_verify"
-    detail: str = ""
+    step_kind: AttributionStepKind
+    detail: str
 
-    def __post_init__(self) -> None:
-        if not isinstance(self.region_id, str) or not self.region_id.strip():
+
+@dataclass(frozen=True, slots=True, init=False)
+class WitnessAttributionStep(_WitnessAttributionFields):
+    """One verified post-hoc ordered witness transition for read-only ABI attribution."""
+
+    def __init__(
+        self, region_id: str, before_ns: int, after_ns: int, abi_query: AbiQueryKey,
+        step_kind: AttributionStepKind = "abi_verify", detail: str = "",
+    ) -> None:
+        if not isinstance(region_id, str) or not region_id.strip():
             raise ModelingError("witness_attribution_step_region_id_required")
-        object.__setattr__(self, "region_id", self.region_id.strip())
-        object.__setattr__(self, "before_ns", _require_nonneg_int(self.before_ns, "witness_attribution_before_ns_invalid"))
-        object.__setattr__(self, "after_ns", _require_nonneg_int(self.after_ns, "witness_attribution_after_ns_invalid"))
-        if not isinstance(self.abi_query, AbiQueryKey):
+        before = _require_nonneg_int(before_ns, "witness_attribution_before_ns_invalid")
+        after = _require_nonneg_int(after_ns, "witness_attribution_after_ns_invalid")
+        if not isinstance(abi_query, AbiQueryKey):
             raise ModelingError("witness_attribution_step_abi_query_invalid")
-        if self.step_kind not in _ATTRIBUTION_STEP_KINDS:
-            raise ModelingError(f"witness_attribution_step_kind_invalid:{self.step_kind!r}")
-        if not isinstance(self.detail, str):
+        if step_kind not in _ATTRIBUTION_STEP_KINDS:
+            raise ModelingError(f"witness_attribution_step_kind_invalid:{step_kind!r}")
+        if not isinstance(detail, str):
             raise ModelingError("witness_attribution_step_detail_invalid")
+        _WitnessAttributionFields.__init__(self, region_id.strip(), before, after, abi_query, step_kind, detail)
 
 
 def _canonical_query_key_text(query: AbiQueryKey) -> str:
@@ -357,7 +396,7 @@ def classify_abi_query(
     verdict = abi_registry.verify(
         query,
         manifest_bindings=tuple(manifest_bindings),
-        installed_providers=frozenset({"cann_ops_transformer"}) if query.abi_id == "aclnnMegaMoe" else frozenset(),
+        installed_providers=frozenset({"cann_ops_transformer"}) if query.abi_id == cann_symbols.MegaMoe else frozenset(),
     )
     if verdict.status == "admitted_shipping":
         if _query_symbol_is_shipping_bound(query, verdict, shipping_symbols):
@@ -471,41 +510,51 @@ def _norm_dtype_token(raw: str) -> str:
 
 
 def _norm_layout_token(raw: str) -> OperandLayout:
-    cleaned = str(raw or "").strip().upper()
-    return cleaned if cleaned in OPERAND_LAYOUTS else DEFAULT_FALLBACK_LAYOUT  # type: ignore[return-value]
+    cleaned = raw.strip().upper()
+    for layout in _ABI_LAYOUTS:
+        if cleaned == layout:
+            return layout
+    raise ModelingError(f"operand_port_layout_invalid:{raw!r}")
 
 
-def _resolve_soc_arch_and_sku(scenario: Any) -> tuple[SocArch | None, str]:
-    machine = getattr(getattr(scenario, "case", None), "machine", None)
-    sku_low = str(getattr(machine, "sku", "") or getattr(machine, "name", "") or "").strip().lower()
-    for arch in _ORDERED_SOC_ARCHS:
-        if sku_low and sku_low in equivalent_skus_for_arch(arch):
+def resolve_hardware_abi_arch(machine: Hardware) -> tuple[SocArch | None, str]:
+    """Resolve attribution against the current catalog, including extension architectures."""
+    registry = resolve_abi_registry()
+    archs = tuple(arch for arch in registered_soc_archs() if arch in registry.archs)
+    sku_low = (machine.sku or machine.name).strip().lower()
+    for arch in archs:
+        if sku_low and (sku_low in equivalent_skus_for_arch(arch)
+                        or sku_low == registry.get_snapshot(arch).sku_id.lower()):
             return arch, sku_low
-    raw_arch = str(getattr(machine, "arch_family", "") or "").strip().upper()
-    if raw_arch in SOC_ARCHS:
-        return raw_arch, sku_low or default_sku_for_arch(raw_arch)  # type: ignore[return-value]
-    for die in getattr(machine, "dies", ()) or ():
-        die_arch = str(getattr(die, "arch_family", "") or "").strip().upper()
-        if die_arch in SOC_ARCHS:
-            return die_arch, sku_low or default_sku_for_arch(die_arch)  # type: ignore[return-value]
+    for raw in (machine.arch_family, *(die.arch_family for die in machine.dies)):
+        arch = raw.strip().upper()
+        if arch in archs:
+            return arch, sku_low or registry.get_snapshot(arch).sku_id.lower()
     return None, sku_low or "unknown"
 
 
-def _collect_scenario_ops(scenario: Any) -> tuple[OpSpec, ...]:
-    graph = getattr(getattr(scenario, "atomic_step", None), "graph", None)
+def norm_quant_abi_symbol(mx_quant: bool) -> str:
+    return cann_symbols.AddRmsNormDynamicMxQuant if mx_quant else cann_symbols.AddRmsNormDynamicQuant
+
+
+def _resolve_soc_arch_and_sku(scenario: ResolvedScenario) -> tuple[SocArch | None, str]:
+    return resolve_hardware_abi_arch(scenario.case.machine)
+
+
+def _collect_scenario_ops(scenario: ResolvedScenario) -> tuple[OpSpec, ...]:
     seen: dict[str, OpSpec] = {}
-    for rank_ops in getattr(graph, "ranks", ()) or ():
-        for op in getattr(rank_ops, "ops", ()) or ():
-            if isinstance(op, OpSpec) and op.op_id not in seen:
-                seen[op.op_id] = op
+    for rank_ops in scenario.atomic_ops:
+        for op in rank_ops.ops:
+            seen.setdefault(op.op_id, op)
     return tuple(seen.values())
 
 
 def _collect_shipping_bindings(mainline_step: StepEvaluation, ship_ops: Sequence[OpSpec]) -> tuple[KernelBinding, ...]:
     bindings: list[KernelBinding] = []
     seen: set[tuple[str, str, str, str, str]] = set()
-    for kb in (*(getattr(r, "kernel_binding", None) for r in mainline_step.operators), *(op.kernel_binding for op in ship_ops)):
-        if isinstance(kb, KernelBinding):
+    for slot in (*(row.kernel_binding for row in mainline_step.operators), *(op.kernel_binding for op in ship_ops)):
+        if slot.present:
+            kb = slot.value
             key = (kb.kernel_id, kb.backend, kb.arch_family, kb.recipe_id, kb.template_id)
             if key not in seen:
                 seen.add(key)
@@ -513,25 +562,20 @@ def _collect_shipping_bindings(mainline_step: StepEvaluation, ship_ops: Sequence
     return tuple(bindings)
 
 
-def _extract_lowering_context(scenario: Any) -> tuple[StackTrack, frozenset[str], tuple[ManifestBinding, ...]]:
-    for owner in (scenario, getattr(scenario, "mainline_step", None), getattr(scenario, "atomic_step", None)):
-        plan = getattr(owner, "stack_lowering_plan", None)
-        if plan is None:
-            continue
-        track_spec = getattr(plan, "track_spec", None)
-        raw_track = getattr(track_spec, "track", None) or getattr(plan, "track", "shipping")
-        eff_track: StackTrack = raw_track if raw_track in STACK_TRACKS else "shipping"
-        passes = frozenset(str(p) for p in (getattr(plan, "lowering_passes", ()) or ()) if str(p).strip())
-        manifests = tuple(getattr(track_spec, "active_bindings", ()) or ()) if track_spec is not None else ()
-        return eff_track, passes, manifests
-    return "shipping", frozenset(), ()
-
+def _extract_lowering_context(
+    scenario: ResolvedScenario,
+) -> tuple[StackTrack, frozenset[str], tuple[ManifestBinding, ...]]:
+    plan = scenario.scenario_contract.lowering_plan
+    if plan.track_spec.present:
+        track = plan.track_spec.value
+        return track.track, frozenset(plan.lowering_passes), track.active_bindings
+    return plan.track, frozenset(plan.lowering_passes), ()
 
 def _op_ids_from_edit(edit: Edit) -> tuple[str, ...]:
     op = edit.operation
     if isinstance(op, FuseRegion):
         return tuple(ref.id for ref in op.members if isinstance(ref, OpRef) and ref.kind == "atom")
-    if isinstance(op, (SelectTemplate, PipelineTiles, CollectiveTransform)):
+    if isinstance(op, (SelectTemplate, PipelineTiles)):
         return (op.target.id,) if op.target.kind == "atom" else ()
     if isinstance(op, WeightPrefetch):
         return (op.target_port.op.id,) if op.target_port.op.kind == "atom" else ()
@@ -546,46 +590,54 @@ def _op_ids_from_edit(edit: Edit) -> tuple[str, ...]:
 
 def _primary_shipping_symbol(ops: Sequence[OpSpec]) -> str:
     for op in ops:
-        if op.kernel_binding is not None and op.kernel_binding.kernel_id:
-            return op.kernel_binding.kernel_id
+        if op.kernel_binding.present and op.kernel_binding.value.kernel_id:
+            return op.kernel_binding.value.kernel_id
     return next((op.recipe for op in ops if op.recipe), next((op.family for op in ops if op.family), ""))
 
 
 def _build_port_sig(op: OpSpec, *, role: str) -> OperandPortSig:
-    meta, pabi = dict(op.metadata), op.precision_abi
+    pabi = op.precision_abi.value if op.precision_abi.present else None
     pabi_dt = ((pabi.output_dtype or pabi.input_dtype) if role in {"y", "out", "output"} else (pabi.input_dtype or pabi.output_dtype)) if pabi is not None else ""
     dtype = _norm_dtype_token(pabi_dt or op.dtype or DEFAULT_FALLBACK_DTYPE)
-    layout = _norm_layout_token(str(meta.get("layout") or op.layout or DEFAULT_FALLBACK_LAYOUT))
-    raw_shape = op.local_shape or op.semantic_shape
-    shape = tuple(max(0, int(d)) for d in raw_shape) if raw_shape else (1,)
-    qmode = str(meta.get("quant_mode") or DEFAULT_FALLBACK_QUANT_MODE).strip().lower() or DEFAULT_FALLBACK_QUANT_MODE
-    raw_gs = meta.get("group_size")
-    gs = (int(raw_gs),) if isinstance(raw_gs, int) and not isinstance(raw_gs, bool) and raw_gs >= 1 else ()
-    sc_dt = str(meta.get("scale_dtype") or DEFAULT_FALLBACK_SCALE_DTYPE).strip().lower() or DEFAULT_FALLBACK_SCALE_DTYPE
-    return OperandPortSig(role, dtype, layout, False, shape, qmode, gs, sc_dt, ())
+    layout = "ND" if op.layout == "contiguous" else _norm_layout_token(op.layout)
+    shape = op.local_shape
+    if not shape or any(type(dim) is not int or dim <= 0 for dim in shape):
+        raise ModelingError(f"operand_port_shape_invalid:{op.op_id}:{role}:{shape!r}")
+    profile = _resolve_quant_profile(op)
+    qmode = DEFAULT_FALLBACK_QUANT_MODE if role in {"y", "out", "output"} else profile.x_qmode
+    raw_gs = op.quant.group_size.value_or(0)
+    gs = (raw_gs,) if raw_gs >= 1 else ()
+    sc_dt = op.quant.scale_dtype.value.value if op.quant.scale_dtype.present else DEFAULT_FALLBACK_SCALE_DTYPE
+    return OperandPortSig.create(role, dtype, layout, False, shape, qmode, gs, sc_dt, ())
 
 
 def _port(
     role: str, dtype: str, shape: tuple[int, ...], *, layout: OperandLayout = "ND",
-    quant_mode: str = "dense", group_shape: tuple[int, ...] = (),
-    scale_dtype: str = "none", scale_shape: tuple[int, ...] = (),
+    quant_mode: str = "dense", group_shape: tuple[int, ...] | None = None,
+    scale_dtype: str = "none", scale_shape: tuple[int, ...] | None = None,
 ) -> OperandPortSig:
-    return OperandPortSig(role, _norm_dtype_token(dtype), layout, False, shape, quant_mode, group_shape, scale_dtype, scale_shape)
+    return OperandPortSig.create(role, _norm_dtype_token(dtype), layout, False, shape, quant_mode, group_shape or (), scale_dtype, scale_shape or ())
 
 
 @dataclass(frozen=True, slots=True)
 class _QuantProfile:
-    x_dtype: str; w_dtype: str; y_dtype: str
-    x_qmode: str; w_qmode: str; w_layout: OperandLayout
-    x_group: tuple[int, ...]; w_group: tuple[int, ...]
-    x_scale: str; w_scale: str
+    x_dtype: str
+    w_dtype: str
+    y_dtype: str
+    x_qmode: str
+    w_qmode: str
+    w_layout: OperandLayout
+    x_group: tuple[int, ...]
+    w_group: tuple[int, ...]
+    x_scale: str
+    w_scale: str
 
 
 def _resolve_quant_profile(op: OpSpec | None) -> _QuantProfile:
     if op is None:
         return _QuantProfile("bf16", "bf16", "bf16", "dense", "dense", "ND", (), (), "none", "none")
-    pabi, meta = op.precision_abi, dict(op.metadata)
-    method = str(pabi.linear_method if pabi is not None else meta.get("linear_method") or "dense").strip().lower()
+    pabi = op.precision_abi.value if op.precision_abi.present else None
+    method = str(pabi.linear_method if pabi is not None else op.quant.linear_method.value if op.quant.linear_method.present else "dense").strip().lower()
     x_dt = _norm_dtype_token((pabi.input_dtype if pabi is not None else "") or op.dtype or DEFAULT_FALLBACK_DTYPE)
     w_dt = _norm_dtype_token((pabi.weight_dtype if pabi is not None else "") or x_dt)
     y_dt = _norm_dtype_token((pabi.output_dtype if pabi is not None else "") or op.dtype or DEFAULT_FALLBACK_DTYPE)
@@ -598,39 +650,45 @@ def _resolve_quant_profile(op: OpSpec | None) -> _QuantProfile:
             x_q, w_q, def_gs, def_sc = "mx_fp8", "mx_fp8", _MX_GROUP_SIZE, "fp8_e8m0"
     if x_dt == "hifloat8" or w_dt == "hifloat8":
         x_q, w_q, def_gs, def_sc, def_wlay = "hif8_mx", "hif8_mx", _MX_GROUP_SIZE, "fp8_e8m0", "FRACTAL_NZ"
-    if meta.get("quant_mode"):
-        ov = str(meta["quant_mode"]).strip().lower()
-        x_q, w_q = ov, ov
-    gs_val = int(meta.get("group_size") or 0)
+    gs_val = op.quant.group_size.value_or(0)
     if gs_val <= 0 and pabi is not None:
         gs_val = int(pabi.act_group_size or (pabi.weight_block[0] if pabi.weight_block else 0) or def_gs)
     gs_val = gs_val if gs_val > 0 else def_gs
     gs_tuple = (gs_val,) if gs_val >= 1 and w_q not in {"dense", "per_token_int8", "per_channel_int8", "w4a8_int"} else ()
-    w_sc = _norm_dtype_token(str(meta.get("scale_dtype") or (pabi.weight_scale_dtype if pabi is not None else "") or def_sc)) if w_q != "dense" else "none"
-    x_sc = _norm_dtype_token(str(meta.get("scale_dtype") or (pabi.act_scale_dtype if pabi is not None else "") or def_sc)) if x_q != "dense" else "none"
+    scale = op.quant.scale_dtype
+    declared_scale = scale.value.value if scale.present else ""
+    w_sc = _norm_dtype_token(declared_scale or (pabi.weight_scale_dtype if pabi is not None else "") or def_sc) if w_q != "dense" else "none"
+    x_sc = _norm_dtype_token(declared_scale or (pabi.act_scale_dtype if pabi is not None else "") or def_sc) if x_q != "dense" else "none"
+    x_gs: tuple[int, ...]
     if x_dt in _FP_DENSE_DTYPES and w_q != "dense":
         x_q, x_gs, x_sc = "dense", (), "none"
     else:
         x_gs = gs_tuple if x_q != "dense" else ()
-    raw_wlay = str((pabi.weight_layout if pabi is not None else "") or meta.get("layout") or op.layout or "").strip().upper()
-    w_lay: OperandLayout = raw_wlay if raw_wlay in OPERAND_LAYOUTS else def_wlay  # type: ignore[assignment]
+    weight_repr = pabi.weight_layout.strip().lower() if pabi is not None else ""
+    # The checkpoint ABI also carries packed representation names. Only the
+    # matching weight port's quantization contract maps those to CANN layouts.
+    is_packed_repr = (
+        (w_q == "dense" and w_dt in _FP_DENSE_DTYPES and weight_repr == w_dt)
+        or (w_q == "per_channel_int8" and weight_repr == "int8_per_channel")
+        or (w_q == "w4a8_int" and (weight_repr == "int4_packed_per_channel"
+                                  or fullmatch(r"int4_group[1-9]\d*_packed", weight_repr)))
+        or (w_q in {"mx_fp8", "per_block_128"} and fullmatch(
+            r"fp8_block[1-9]\d*x[1-9]\d*_(?:fp8_e8m0|fp32|bf16|fp16)", weight_repr,
+        ))
+        or (w_q == "mx_fp4" and fullmatch(r"fp4_group[1-9]\d*_packed", weight_repr))
+    )
+    if op.quant.weight_layout.present:
+        w_lay = _norm_layout_token(op.quant.weight_layout.value)
+    else:
+        w_lay = def_wlay if is_packed_repr or not weight_repr else _norm_layout_token(weight_repr)
     return _QuantProfile(x_dt, w_dt, y_dt, x_q, w_q, w_lay, x_gs, gs_tuple, x_sc, w_sc)
 
 
-def _resolve_boundary_geometry(primary: OpSpec | None, scenario: Any) -> ResolvedLayerGeometry:
-    case = getattr(scenario, "case", None)
-    model = getattr(case, "model", None)
-    runtime = getattr(case, "runtime", None)
-    parallel = getattr(runtime, "parallel", None)
-    if model is None or parallel is None:
-        raise ModelingError("abi_boundary_requires_model_and_parallel")
-    raw_layer = int(primary.layer) if primary is not None else 0
-    if raw_layer < 0:
-        plans = getattr(model, "layer_plans", ()) or ()
-        native_layer = int(plans[0].index) if plans else 0
-    else:
-        native_layer = raw_layer
-    return resolve_layer_geometry(model, parallel, native_layer)
+def _resolve_boundary_geometry(primary: OpSpec | None, scenario: ResolvedScenario) -> ResolvedLayerGeometry:
+    model = scenario.case.model
+    raw_layer = primary.layer if primary is not None else 0
+    native_layer = raw_layer if raw_layer >= 0 else model.layer_plans[0].index if model.layer_plans else 0
+    return resolve_layer_geometry(model, scenario.case.runtime.parallel, native_layer)
 
 
 def _op_mnk(primary: OpSpec | None, geom: ResolvedLayerGeometry) -> tuple[int, int, int]:
@@ -644,78 +702,50 @@ def _op_mnk(primary: OpSpec | None, geom: ResolvedLayerGeometry) -> tuple[int, i
     return (max(1, int(raw_shape[0])) if raw_shape else 1), moe_inter, hidden
 
 
-def _dies_per_node(scenario: Any) -> int:
-    machine = getattr(getattr(scenario, "case", None), "machine", None)
-    raw_dpn = getattr(machine, "dies_per_node", None)
-    if isinstance(raw_dpn, int) and not isinstance(raw_dpn, bool) and raw_dpn > 0:
-        return raw_dpn
-    raw_rpn = getattr(machine, "ranks_per_node", None)
-    if isinstance(raw_rpn, int) and not isinstance(raw_rpn, bool) and raw_rpn > 1:
-        return raw_rpn
-    return _DEFAULT_DIES_PER_NODE
+def _dies_per_node(scenario: ResolvedScenario) -> int:
+    ranks = scenario.case.machine.ranks_per_node
+    return ranks if ranks > 1 else _DEFAULT_DIES_PER_NODE
 
 
-def _layer_plan_for(scenario: Any, layer_index: int) -> Any:
-    model = getattr(getattr(scenario, "case", None), "model", None)
-    for lp in getattr(model, "layer_plans", ()) or ():
-        if int(getattr(lp, "index", -1)) == layer_index:
-            return lp
-    return None
+def _layer_plan_for(scenario: ResolvedScenario, layer_index: int) -> LayerPlan | None:
+    return next((layer for layer in scenario.case.model.layer_plans if layer.index == layer_index), None)
 
 
-def _layer_activation(scenario: Any, layer_index: int) -> str:
-    lp = _layer_plan_for(scenario, layer_index)
-    model = getattr(getattr(scenario, "case", None), "model", None)
-    raw = (getattr(lp, "ffn_activation", "") if lp is not None else "") or getattr(model, "hidden_act", "") or "silu"
-    return str(raw).strip().lower() or "silu"
+def _layer_activation(scenario: ResolvedScenario, layer_index: int) -> str:
+    layer = _layer_plan_for(scenario, layer_index)
+    return (layer.ffn_activation.strip().lower() if layer is not None else "") or "silu"
 
 
-def _plane_dtype_from_cache_abis(abis: Sequence[Any], layer_index: int) -> str:
+def _plane_dtype_from_cache_abis(abis: Sequence[CacheStateABI], layer_index: int) -> str:
     for abi in abis:
-        if int(getattr(abi, "native_layer", -1)) != layer_index:
+        if abi.native_layer != layer_index or not abi.planes:
             continue
-        planes = getattr(abi, "planes", ()) or ()
-        payload = next((p for p in planes if getattr(p, "plane_kind", "") == "payload"), planes[0] if planes else None)
-        if payload is not None and getattr(payload, "dtype", ""):
-            return _norm_dtype_token(str(payload.dtype))
+        payload = next((p for p in abi.planes if p.plane_kind == "payload"), abi.planes[0])
+        if payload.dtype:
+            return _norm_dtype_token(payload.dtype)
     return ""
 
 
-def _resolve_kv_cache_dtype(scenario: Any, layer_index: int) -> str:
-    qplan = getattr(scenario, "runtime_quant_plan", None)
-    if qplan is not None:
-        bound = _plane_dtype_from_cache_abis(getattr(qplan, "kv_cache_abi", ()) or (), layer_index)
-        if bound:
-            return bound
-    case = getattr(scenario, "case", None)
-    runtime, model = getattr(case, "runtime", None), getattr(case, "model", None)
-    raw = (
-        getattr(runtime, "kv_cache_dtype", "")
-        or getattr(runtime, "cache_dtype", "")
-        or getattr(model, "kv_dtype", "")
-        or DEFAULT_FALLBACK_DTYPE
-    )
-    return _norm_dtype_token(str(raw))
+def _resolve_kv_cache_dtype(scenario: ResolvedScenario, layer_index: int) -> str:
+    bound = _plane_dtype_from_cache_abis(scenario.runtime_quant_plan.kv_cache_abi, layer_index)
+    return bound or _norm_dtype_token(scenario.case.model.kv_dtype or DEFAULT_FALLBACK_DTYPE)
 
 
 def _resolve_gdn_state_dtype(
     abi_id: str,
-    meta: Mapping[str, Any],
-    scenario: Any,
+    declared_dtype: str,
+    scenario: ResolvedScenario,
     layer_index: int,
     soc_arch: SocArch,
 ) -> str:
-    if meta.get("state_dtype"):
-        return _norm_dtype_token(str(meta["state_dtype"]))
-    qplan = getattr(scenario, "runtime_quant_plan", None)
-    if qplan is not None:
-        bound = _plane_dtype_from_cache_abis(getattr(qplan, "recurrent_state_abi", ()) or (), layer_index)
-        if bound:
-            return bound
-    lp = _layer_plan_for(scenario, layer_index)
-    if lp is not None and str(getattr(lp, "attention", "")).strip().lower() in {"gdn", "kda"}:
-        if getattr(lp, "recurrent_state_dtype", ""):
-            return _norm_dtype_token(str(lp.recurrent_state_dtype))
+    if declared_dtype:
+        return _norm_dtype_token(declared_dtype)
+    bound = _plane_dtype_from_cache_abis(scenario.runtime_quant_plan.recurrent_state_abi, layer_index)
+    if bound:
+        return bound
+    layer = _layer_plan_for(scenario, layer_index)
+    if layer is not None and layer.attention in {"gdn", "kda"} and layer.recurrent_state_dtype:
+        return _norm_dtype_token(layer.recurrent_state_dtype)
     return "bf16" if (soc_arch in {"A2", "A3"} and abi_id == _CANN_GDN_ABI) else "fp32"
 
 
@@ -723,35 +753,53 @@ def _build_native_gdn_contract(
     abi_id: str,
     primary: OpSpec | None,
     geom: ResolvedLayerGeometry,
-    scenario: Any,
+    scenario: ResolvedScenario,
     soc_arch: SocArch,
 ) -> LinearAttentionContract:
-    meta = dict(primary.metadata) if primary is not None else {}
-    raw_lengths = meta.get("lengths", meta.get("sequence_lengths", meta.get("sequence_tokens", ())))
-    lengths = tuple(int(v) for v in raw_lengths if int(v) > 0) if isinstance(raw_lengths, (tuple, list)) else ()
+    if primary is None:
+        raise ModelingError("abi_gdn_sequence_geometry_required")
+    kernels = primary.execution.kernels
+    declarations = kernels.value if kernels.present else None
+    recurrent = declarations.recurrent.value if declarations is not None and declarations.recurrent.present else None
+    lengths = recurrent.lengths if recurrent is not None else ()
+    if not lengths and declarations is not None:
+        lengths = declarations.lengths.value_or(declarations.sequence_lengths.value_or(()))
     if not lengths:
-        raw_shape = (primary.local_shape or primary.semantic_shape) if primary is not None else ()
-        lengths = (max(1, int(raw_shape[0])),) if raw_shape else (1,)
-    tp_div = max(1, geom.tp)
-    geom_hv = max(1, geom.linear_num_value_heads // tp_div) if geom.linear_num_value_heads > 0 else 1
-    geom_hk = max(1, geom.linear_num_key_heads // tp_div) if geom.linear_num_key_heads > 0 else geom_hv
-    if geom_hv % geom_hk != 0:
-        geom_hk = geom_hv
+        lengths = primary.execution.attention.sequence_tokens
+    if not lengths or any(type(length) is not int or length <= 0 for length in lengths):
+        raise ModelingError("abi_gdn_sequence_geometry_required")
+    tp_div = geom.tp
+    value_heads, key_heads = geom.linear_num_value_heads, geom.linear_num_key_heads
+    geom_hv = value_heads // tp_div
+    # TP may replicate a key head across multiple value-head shards.
+    geom_hk = key_heads // tp_div if key_heads >= tp_div else int(key_heads > 0 and tp_div % key_heads == 0)
+    if (value_heads % tp_div or (key_heads >= tp_div and key_heads % tp_div)
+            or (0 < key_heads < tp_div and tp_div % key_heads)
+            or (geom_hv > 0 and geom_hk > 0 and geom_hv % geom_hk)):
+        raise ModelingError("abi_gdn_head_geometry_not_divisible")
     geom_dk = geom.linear_key_head_dim or geom.head_dim or _DEFAULT_LINEAR_HEAD_DIM
     geom_dv = geom.linear_value_head_dim or geom_dk
-    hv = int(meta.get("hv", meta.get("heads", geom_hv)))
-    hk = int(next(
-        (meta[key] for key in ("key_heads", "hk", "num_k_heads", "q_heads") if key in meta),
-        geom_hk if ("hv" not in meta and "heads" not in meta) else hv,
-    ))
-    hq = int(meta.get("hq", meta.get("q_heads", hk)))
-    dk = int(meta.get("dk", meta.get("head_dim", geom_dk)))
-    dv = int(meta.get("dv", meta.get("value_dim", geom_dv if ("dk" not in meta and "head_dim" not in meta) else dk)))
-    pabi_in = primary.precision_abi.input_dtype if (primary is not None and primary.precision_abi is not None) else ""
-    dtype = _norm_dtype_token(str(meta.get("dtype") or pabi_in or (primary.dtype if primary is not None else "") or DEFAULT_FALLBACK_DTYPE))
-    beta_dtype = _norm_dtype_token(str(meta.get("beta_dtype") or dtype))
-    gate_dtype = _norm_dtype_token(str(meta.get("gate_dtype") or "fp32"))
-    state_dtype = _resolve_gdn_state_dtype(abi_id, meta, scenario, geom.layer_index, soc_arch)
+    gdn = recurrent.gdn.value if recurrent is not None and recurrent.gdn.present else None
+    semantics = primary.semantics.value if primary.semantics.present else None
+    if gdn is not None:
+        hq, hk, hv, dk, dv = gdn.hq, gdn.hk, gdn.hv, gdn.dk, gdn.dv
+    elif isinstance(semantics, RecurrentSemantics):
+        hq, hk, hv = semantics.q_heads_local, semantics.k_heads_local, semantics.v_heads_local
+        dk, dv = semantics.head_k_dim, semantics.head_v_dim
+    else:
+        hv = primary.execution.attention.heads.value_or(geom_hv)
+        hk = declarations.key_heads.value_or(geom_hk) if declarations is not None else geom_hk
+        hq = hk
+        dk = primary.execution.recurrent.dk.value_or(primary.execution.attention.head_dim.value_or(geom_dk))
+        dv = primary.execution.recurrent.dv.value_or(primary.execution.attention.value_head_dim.value_or(geom_dv))
+    pabi_in = primary.precision_abi.value.input_dtype if primary.precision_abi.present else ""
+    dtype = _norm_dtype_token((recurrent.dtype if recurrent is not None else pabi_in) or primary.dtype or DEFAULT_FALLBACK_DTYPE)
+    beta = primary.quant.beta_dtype
+    beta_dtype = _norm_dtype_token(gdn.beta_dtype if gdn is not None else beta.value.value if beta.present else dtype)
+    gate_dtype = _norm_dtype_token(gdn.gate_dtype if gdn is not None else "fp32")
+    state = primary.quant.state_dtype
+    declared_dtype = recurrent.state_dtype if recurrent is not None else state.value.value if state.present else ""
+    state_dtype = _resolve_gdn_state_dtype(abi_id, declared_dtype, scenario, geom.layer_index, soc_arch)
     operation = "gdn_prefill" if abi_id in _NATIVE_CHUNK_GDN_ABIS else "gdn_recurrent"
     return LinearAttentionContract(
         operation=operation,
@@ -765,9 +813,16 @@ def _build_native_gdn_contract(
         state_dtype=state_dtype,
         gate_dtype=gate_dtype,
         beta_dtype=beta_dtype,
-        abi=abi_id if abi_id in _LINEAR_ABI_OPERATIONS else "",
-        metadata=meta,
+        abi=abi_id if abi_id in _NATIVE_GDN_ABIS else "",
     )
+
+
+def _operator_comm_domain(op: OpSpec) -> str:
+    semantics = op.semantics.value if op.semantics.present else None
+    if isinstance(semantics, CollectiveSemantics) and semantics.comm_domain:
+        return semantics.comm_domain.strip().lower()
+    axis = op.sharding.group_axis if op.sharding.group_axis.present else op.sharding.comm_axis
+    return axis.value.value.strip().lower() if axis.present else ""
 
 
 def _resolve_comm_domain(
@@ -778,10 +833,7 @@ def _resolve_comm_domain(
     soc_arch: SocArch,
 ) -> tuple[str, int, RankPlacement]:
     ws_by_domain = {"tp": geom.tp, "ep": geom.ep, "dp": geom.dp, "pcp": geom.pcp, "dcp": geom.dcp}
-    explicit = next(
-        (str(dict(op.metadata).get(k) or "").strip().lower() for op in target_ops for k in ("comm_group", "parallel_group", "comm_domain") if dict(op.metadata).get(k)),
-        "",
-    )
+    explicit = next((domain for op in target_ops if (domain := _operator_comm_domain(op))), "")
     if explicit in ws_by_domain:
         domain, ws = explicit, ws_by_domain[explicit]
     elif abi_id in _EP_COMM_ABIS or abi_id in {"hcom_alltoall", "hcom_alltoallv"} or any(op.family in _EP_OP_FAMILIES for op in target_ops):
@@ -797,7 +849,7 @@ def _resolve_comm_domain(
     if ws <= 1:
         return "local", 1, "local"
     if soc_arch == "A5":
-        placement: RankPlacement = "ub_ccu_intramachine" if ws <= dies_per_node else ("urma_cross_supernode" if abi_id == "aclnnMegaMoe" else "ub_aicpu_supernode")
+        placement: RankPlacement = "ub_ccu_intramachine" if ws <= dies_per_node else ("urma_cross_supernode" if abi_id == cann_symbols.MegaMoe else "ub_aicpu_supernode")
     elif soc_arch == "A3":
         placement = "hccs_single_node" if ws <= dies_per_node else "hccs_supernode_a3"
     else:
@@ -817,7 +869,8 @@ def _project_megamoe_ports(
     x_dt = (qp.y_dtype if qp.y_dtype in _FP_DENSE_DTYPES else "bf16") if qp.x_dtype in _INT_WEIGHT_DTYPES else qp.x_dtype
     x_q = "dense" if x_dt in _FP_DENSE_DTYPES else qp.x_qmode
     x_gs, x_sc = (() if x_q == "dense" else qp.x_group), ("none" if x_q == "dense" else qp.x_scale)
-    w1_s, w2_s = (), ()
+    w1_s: tuple[int, ...] = ()
+    w2_s: tuple[int, ...] = ()
     if soc_arch == "A5":
         w1_sh: tuple[int, ...] = (per_rank, w1_hidden, h_dim)
         w2_sh: tuple[int, ...] = (per_rank, h_dim, e_inter)
@@ -889,7 +942,7 @@ def _materialize_declarative_ports(
     qmap = {"x_q": (qp.x_qmode, qp.x_group, qp.x_scale), "w_q": (qp.w_qmode, qp.w_group, qp.w_scale)}
     ins = tuple(
         _port(
-            role, dtypes.get(dt_k, dt_k), shapes[sh_k], layout=lay_k,  # type: ignore[arg-type]
+            role, dtypes.get(dt_k, dt_k), shapes[sh_k], layout=lay_k,
             quant_mode=qmap[qm_k][0] if qm_k in qmap else qm_k,
             group_shape=qmap[qm_k][1] if qm_k in qmap else (),
             scale_dtype=qmap[qm_k][2] if qm_k in qmap else "none",
@@ -915,11 +968,13 @@ def _project_boundary_ports(
     act_kind: str,
     hidden_act: str,
     kv_cache_dtype: str,
-    scenario: Any,
+    scenario: ResolvedScenario,
 ) -> tuple[str, tuple[OperandPortSig, ...], tuple[OperandPortSig, ...], str, bool, int, MlaVariantKind]:
     """Declarative multi-operand/output port projection grounded in ``TensorPrecisionABI`` & geometry."""
     m, n, k = mnk
     dqm = DEFAULT_DISPATCH_QUANT_UNSET
+    ins: tuple[OperandPortSig, ...]
+    outs: tuple[OperandPortSig, ...]
     if abi_id in (_AGMM_ABIS | _MMRS_ABIS | _DENSE_MM_ABIS | _GROUPED_MM_ABIS):
         r_a, r_b = ("x", "w") if abi_id in _GROUPED_MM_ABIS else ("x1", "x2")
         if abi_id in _AGMM_ABIS:
@@ -935,14 +990,14 @@ def _project_boundary_ports(
         )
         return abi_id, ins, (_port("y", qp.y_dtype, (m_out, n)),), act_kind, False, dqm, "none"
 
-    if abi_id in _GMM_SWIGLU_V2_ABIS or abi_id == "aclnnGroupedMatmulSwigluQuant":
+    if abi_id in _GMM_SWIGLU_V2_ABIS or abi_id == cann_symbols.GroupedMatmulSwigluQuant:
         is_mx = qp.w_qmode in {"mx_fp8", "mx_fp4"}
         y_dt, ys_dt = ("fp8_e4m3fn", "fp8_e8m0") if is_mx else ("int8", "fp32")
         in_list = [
             _port("x", qp.x_dtype, (m, k), quant_mode=qp.x_qmode, group_shape=qp.x_group, scale_dtype=qp.x_scale),
             _port("w" if abi_id in _GMM_SWIGLU_V2_ABIS else "weight", qp.w_dtype, (k, n), layout=qp.w_layout, quant_mode=qp.w_qmode, group_shape=qp.w_group, scale_dtype=qp.w_scale),
         ]
-        if abi_id == "aclnnGroupedMatmulSwigluQuant":
+        if abi_id == cann_symbols.GroupedMatmulSwigluQuant:
             if has_bias:
                 in_list.append(_port("bias", "fp32", (n,)))
             ws_dt, ws_qm = ("uint64", "none") if qp.w_dtype == "int4" else ("fp32", "dense")
@@ -954,13 +1009,13 @@ def _project_boundary_ports(
         outs = (_port("y", y_dt, (m, max(1, n // _GATED_DIVISOR))), _port("y_scale", ys_dt, (m,)))
         return abi_id, tuple(in_list), outs, "swiglu", True, dqm, "none"
 
-    if abi_id == "aclnnSwiGluQuant":
+    if abi_id == cann_symbols.SwiGluQuant:
         in_p = [_port("x", qp.x_dtype, (m, k))]
-        if any(bool(dict(op.metadata).get("group_index")) for op in target_ops):
+        if any(port.port.value == "group_index" for op in target_ops for port in op.ports.tensor_inputs):
             in_p.append(_port("group_index", "int32", (m,), quant_mode="none"))
         return abi_id, tuple(in_p), (_port("y", "int8", (m, max(1, k // _GATED_DIVISOR))), _port("scale", "fp32", (m,))), "swiglu", True, dqm, "none"
 
-    if abi_id == "aclnnMegaMoe":
+    if abi_id == cann_symbols.MegaMoe:
         eff_act = _ACT_NORM_MAP.get(act_kind if act_kind != "none" else hidden_act, "swiglu")
         ins, outs, dqm = _project_megamoe_ports(soc_arch, qp, geom, m, ws, eff_act)
         return abi_id, ins, outs, eff_act, (eff_act != "gelu"), dqm, "none"
@@ -968,7 +1023,9 @@ def _project_boundary_ports(
     if abi_id == _DISPATCH_V2_ABI:
         if primary is None:
             raise ModelingError("abi_dispatch_v2_requires_target_op")
-        ins, outs, dqm = project_native_dispatch_ports(primary, geom=geom, world_size=ws, soc_arch=soc_arch)
+        ins, outs, dqm = project_native_dispatch_ports(
+            primary, geom=geom, world_size=ws, soc_arch=soc_arch,
+        )
         return "moe_decode_dispatch", ins, outs, "none", False, dqm, "none"
 
     if abi_id in _NATIVE_GDN_ABIS:
@@ -998,21 +1055,22 @@ def _project_boundary_ports(
 
 def build_abi_query_key_for_boundary(
     *, soc_arch: SocArch, sku_id: str, stack_version: str, abi_id: str,
-    target_ops: Sequence[OpSpec], scenario: Any, pr_track: StackTrack, enabled_passes: frozenset[str],
+    target_ops: Sequence[OpSpec], scenario: ResolvedScenario, pr_track: StackTrack, enabled_passes: frozenset[str],
 ) -> AbiQueryKey:
     """Single-source multi-operand ``AbiQueryKey`` projector shared by attribution and framework admission."""
     primary: OpSpec | None = None
     if target_ops:
-        if abi_id in (_AGMM_ABIS | _MMRS_ABIS | _DENSE_MM_ABIS | _GROUPED_MM_ABIS | _GMM_SWIGLU_V2_ABIS | {"aclnnGroupedMatmulSwigluQuant", "aclnnMegaMoe"}):
+        if abi_id in (_AGMM_ABIS | _MMRS_ABIS | _DENSE_MM_ABIS | _GROUPED_MM_ABIS | _GMM_SWIGLU_V2_ABIS | {cann_symbols.GroupedMatmulSwigluQuant, cann_symbols.MegaMoe}):
             primary = next((op for op in target_ops if op.family in _MATMUL_OP_FAMILIES), target_ops[0])
         elif abi_id == _DISPATCH_V2_ABI:
             primary = next(
                 (
                     op for op in target_ops
                     if op.family in _DISPATCH_OP_FAMILIES
-                    or bool(dict(op.metadata).get("mc2_phase"))
-                    or bool(dict(op.metadata).get("row_layout"))
-                    or "moe_dispatch" in (dict(op.metadata).get("semantic_effects") or ())
+                    or (op.execution.transport.present and op.execution.transport.value.moe_dispatch.present
+                        and op.execution.transport.value.moe_dispatch.value.stage == "dispatch")
+                    or op.execution.moe.moe_route.present
+                    or "moe_dispatch" in op.execution.fusion.semantic_effects
                 ),
                 target_ops[0],
             )
@@ -1021,7 +1079,7 @@ def build_abi_query_key_for_boundary(
                 (
                     op for op in target_ops
                     if op.family in _GDN_OP_FAMILIES
-                    or str(dict(op.metadata).get("operation") or "").startswith("gdn_")
+                    or op.execution.recurrent.operation.text_or().startswith("gdn_")
                 ),
                 target_ops[0],
             )
@@ -1032,11 +1090,24 @@ def build_abi_query_key_for_boundary(
     geom = _resolve_boundary_geometry(primary, scenario)
     mnk = _op_mnk(primary, geom)
     comm_group_id, ws, placement = _resolve_comm_domain(abi_id, target_ops, geom, _dies_per_node(scenario), soc_arch)
-    raw_scope = str(dict(primary.metadata).get("model_scope") or "").strip().lower() if primary is not None else ""
+    rewrite = primary.execution.rewrite if primary is not None else None
+    raw_scope = rewrite.value.model_scope.text_or().strip().lower() if rewrite is not None and rewrite.present else ""
     model_scope: ModelScope = "draft" if (primary is not None and (raw_scope == "draft" or ".draft." in primary.op_id)) else "target"
-    has_bias = any(bool(dict(op.metadata).get("has_bias")) for op in target_ops)
-    has_active_mask = any(bool(dict(op.metadata).get("has_active_mask")) for op in target_ops)
-    raw_act = next((str(dict(op.metadata).get("activation") or "").strip().lower() for op in target_ops if dict(op.metadata).get("activation")), "none") or "none"
+    has_bias = any(
+        op.execution.pointwise.bias.value_or(False)
+        or (isinstance(semantics, LinearSemantics) and semantics.has_bias)
+        or any(port.port.value == "bias" for port in op.ports.tensor_inputs)
+        for op in target_ops for semantics in (op.semantics.value if op.semantics.present else None,)
+    )
+    has_active_mask = any(
+        (op.execution.moe.moe_route.present and op.execution.moe.moe_route.value.use_active_mask.value_or(False))
+        or any(port.port.value == "active_mask" for port in op.ports.tensor_inputs)
+        for op in target_ops
+    )
+    raw_act = next((
+        activation.strip().lower() for op in target_ops
+        if (activation := op.execution.pointwise.activation.text_or())
+    ), "none") or "none"
     kv_cache_dtype = _resolve_kv_cache_dtype(scenario, geom.layer_index)
     hidden_act = _layer_activation(scenario, geom.layer_index)
 
@@ -1055,8 +1126,8 @@ def build_abi_query_key_for_boundary(
         kv_cache_dtype=kv_cache_dtype,
         scenario=scenario,
     )
-    is_moe, is_mla = abi_id in _MOE_META_ABIS, (mla_var != "none" or abi_id == "aclnnFlashMla")
-    return AbiQueryKey(
+    is_moe, is_mla = abi_id in _MOE_META_ABIS, (mla_var != "none" or abi_id == cann_symbols.FlashMla)
+    return AbiQueryKey.create(
         soc_arch=soc_arch, sku_id=sku_id, abi_id=abi_id, graph_motif=graph_motif, model_scope=model_scope,
         draft_quant_mode="none", pr_track=pr_track, operands=operands, outputs=outputs,
         rank_placement=placement, world_size=ws, comm_group_id=comm_group_id, comm_domain_width=ws,
@@ -1069,6 +1140,116 @@ def build_abi_query_key_for_boundary(
         has_kpool_indexer=False, dcp_size=geom.dcp, is_act_and_mul=is_act_and_mul,
         enabled_stack_passes=enabled_passes, stack_or_cann_version=stack_version,
     )
+
+
+def tag_framework_fusion(
+    region: FuseRegion,
+    *,
+    scenario: ResolvedScenario,
+    ops_by_id: Mapping[str, OpSpec],
+    soc_arch: SocArch,
+    sku_id: str,
+    stack_version: str,
+    eff_track: StackTrack,
+    allowed_classes: frozenset[str],
+    enabled_passes: frozenset[str],
+    manifest_bindings: tuple[ManifestBinding, ...],
+    shipping_bindings: tuple[KernelBinding, ...],
+    abi_registry: ProbedAbiRegistry,
+) -> FuseRegion | None:
+    """Post-hoc one-way read-only ABI admission for one forward-discovered ``FuseRegion``."""
+    if len(region.kernel_boundaries) != 1 or not region.kernel_boundaries[0].abi_id:
+        return None
+    if any(ref.kind != "atom" for ref in region.members):
+        return None
+    member_ops = tuple(ops_by_id[ref.id] for ref in region.members if ref.id in ops_by_id)
+    if not member_ops or len(member_ops) != len(region.members):
+        return None
+    abi_id = region.kernel_boundaries[0].abi_id
+    query = build_abi_query_key_for_boundary(
+        soc_arch=soc_arch,
+        sku_id=sku_id,
+        stack_version=stack_version,
+        abi_id=abi_id,
+        target_ops=member_ops,
+        scenario=scenario,
+        pr_track=eff_track,
+        enabled_passes=enabled_passes,
+    )
+    category, _, detail = classify_abi_query(
+        query,
+        abi_registry=abi_registry,
+        shipping_bindings=shipping_bindings,
+        manifest_bindings=manifest_bindings,
+    )
+    admitted_tier: Literal["K1_shipping", "K1_proposed_pr"] | None = None
+    if (
+        "shipping" in allowed_classes
+        and category in {"tune", "framework_integration"}
+        and detail.startswith("admitted_shipping_")
+    ):
+        admitted_tier = "K1_shipping"
+    elif (
+        "proposed_pr" in allowed_classes
+        and eff_track in {"proposed", "target"}
+        and category == "framework_integration"
+        and detail.startswith("admitted_proposed_pr:")
+    ):
+        admitted_tier = "K1_proposed_pr"
+    if admitted_tier is None:
+        return None
+    return replace(
+        region,
+        fusion_tier=admitted_tier,
+        abi_verdict=None,
+        abi_query_digest=query.canonical_digest(),
+    )
+
+
+def tag_discovered_fusions(
+    regions: Sequence[FuseRegion],
+    *,
+    scenario: ResolvedScenario,
+    ops: Sequence[OpSpec],
+    track: StackTrack | None,
+) -> tuple[tuple[tuple[FuseRegion, FuseRegion], ...], tuple[str, ...]]:
+    """Qualify already discovered fusion boundaries for a deployable track."""
+    if not regions:
+        return (), ()
+    effective, passes, manifest = _extract_lowering_context(scenario)
+    effective = track or effective
+    if effective == "eager":
+        return (), ()
+    allowed = frozenset({"proposed_pr"} if effective == "proposed" else {"shipping"})
+    if effective == "shipping":
+        manifest = ()
+    if not passes:
+        passes = frozenset({"mm_reduce_scatter_fusion", "norm_quant_fusion"})
+    arch, sku = _resolve_soc_arch_and_sku(scenario)
+    if arch is None:
+        return (), ()
+    registry = resolve_abi_registry()
+    version = registry.get_snapshot(arch).stack_or_cann_version if arch in registry.archs else UNKNOWN_SNAPSHOT_VERSION
+    by_id = {op.op_id: op for op in ops}
+    shipping = tuple(op.kernel_binding.value for op in ops if op.kernel_binding.present)
+    tagged = []
+    rejected = []
+    for region in dict.fromkeys(regions, True):
+        try:
+            admitted = tag_framework_fusion(
+                region, scenario=scenario, ops_by_id=by_id, soc_arch=arch, sku_id=sku,
+                stack_version=version, eff_track=effective, allowed_classes=allowed,
+                enabled_passes=passes, manifest_bindings=manifest, shipping_bindings=shipping,
+                abi_registry=registry,
+            )
+        except ModelingError as exc:
+            rejected.append(str(exc).partition(":")[0])
+        else:
+            if admitted is None:
+                rejected.append("framework_abi_not_admitted")
+            else:
+                tagged.append((region, admitted))
+    return tuple(tagged), tuple(rejected)
 
 
 def _edit_symbol_and_kind(stage_id: str, edit: Edit, target_ops: Sequence[OpSpec]) -> tuple[str, AttributionStepKind, str]:
@@ -1097,25 +1278,32 @@ def _split_gain_conservatively(total_ns: int, weights: Sequence[float]) -> tuple
     denom = sum(eff_w)
     raw = [total_ns * (w / denom) for w in eff_w]
     shares = [int(v) for v in raw]
-    for idx in sorted(range(count), key=lambda i: (-(raw[i] - shares[i]), -eff_w[i], i))[: total_ns - sum(shares)]:
+    def remainder_key(i: int) -> tuple[float, float, int]:
+        return -(raw[i] - shares[i]), -eff_w[i], i
+
+    for idx in sorted(range(count), key=remainder_key)[: total_ns - sum(shares)]:
         shares[idx] += 1
     return tuple(shares)
 
 
 def _attribute_single_provenance_step(
     *, tstep: TelescopeStepProtocol, marginal_ns: int, step_before_ns: int, soc_arch: SocArch,
-    sku_id: str, stack_version: str, ship_scenario: Any, ops_by_id: Mapping[str, OpSpec],
+    sku_id: str, stack_version: str, ship_scenario: ResolvedScenario, ops_by_id: Mapping[str, OpSpec],
     isolated_ms_by_op: Mapping[str, float], shipping_bindings: tuple[KernelBinding, ...],
     shipping_symbols: frozenset[str], eff_track: StackTrack, enabled_passes: frozenset[str],
     manifest_bindings: tuple[ManifestBinding, ...], abi_registry: ProbedAbiRegistry,
 ) -> list[EngineeringAttributionRecord]:
     """Attribute one positive-gain telescope step strictly from its direct provenance (zero ``ship_ops[:1]``)."""
     stage_id = str(tstep.stage_id)
-    winning_edits: tuple[Edit, ...] = tuple(getattr(tstep, "winning_edits", ()) or ())
-    winning_op_ids: tuple[str, ...] = tuple(str(x) for x in (getattr(tstep, "winning_op_ids", ()) or ()) if str(x))
-    winning_occ = str(getattr(tstep, "winning_occurrence", "") or "").strip()
-    winning_abi_id = str(getattr(tstep, "winning_abi_id", "") or "").strip()
-    transition_kind = str(getattr(tstep, "transition_kind", "") or "").strip()
+    winning_edits: Sequence[Edit] = ()
+    winning_op_ids: Sequence[str] = ()
+    winning_occ = winning_abi_id = transition_kind = ""
+    if isinstance(tstep, _StepProvenance):
+        winning_edits = tstep.winning_edits
+        winning_op_ids = tstep.winning_op_ids
+        winning_occ = tstep.winning_occurrence.strip()
+        winning_abi_id = tstep.winning_abi_id.strip()
+        transition_kind = tstep.transition_kind.strip()
 
     def _emit(rid: str, gain_ns: int, after_ns: int, abi_id: str, skind: AttributionStepKind, ops: tuple[OpSpec, ...], det: str) -> EngineeringAttributionRecord:
         query = build_abi_query_key_for_boundary(
@@ -1156,7 +1344,7 @@ def _attribute_single_provenance_step(
 
 
 def attribute_ladder_witness_gains(
-    *, ordered_telescope: Sequence[TelescopeStepProtocol], ship_scenario: Any, resolved_scenario: Any,
+    *, ordered_telescope: Sequence[TelescopeStepProtocol], ship_scenario: ResolvedScenario, resolved_scenario: ResolvedScenario,
     mainline_step: StepEvaluation, framework_plan: RewritePlan, dsl_plan: RewritePlan,
     t_sim_ns: int, u_fused_ns: int, abi_registry: ProbedAbiRegistry,
 ) -> tuple[EngineeringAttributionRecord, ...]:
@@ -1187,7 +1375,7 @@ def attribute_ladder_witness_gains(
     enabled_passes: frozenset[str] = frozenset()
     manifest_bindings: tuple[ManifestBinding, ...] = ()
     stack_version = UNKNOWN_SNAPSHOT_VERSION
-    isolated_ms_by_op: dict[str, float] = {}
+    isolated_ms_by_op: defaultdict[str, float] = defaultdict(float)
     if soc_arch is not None:
         ship_ops, resolved_ops = _collect_scenario_ops(ship_scenario), _collect_scenario_ops(resolved_scenario)
         ops_by_id = {op.op_id: op for op in (*ship_ops, *resolved_ops)}
@@ -1197,7 +1385,7 @@ def attribute_ladder_witness_gains(
         if soc_arch in abi_registry.archs:
             stack_version = abi_registry.get_snapshot(soc_arch).stack_or_cann_version
         for row in mainline_step.operators:
-            isolated_ms_by_op[row.occurrence.op_id] = isolated_ms_by_op.get(row.occurrence.op_id, 0.0) + max(0.0, float(row.isolated_ms or 0.0))
+            isolated_ms_by_op[row.occurrence.op_id] += max(0.0, float((row.isolated_ms.value if row.isolated_ms.status == "present" else None) or 0.0))
 
     records: list[EngineeringAttributionRecord] = []
     waterline_ns = t_val

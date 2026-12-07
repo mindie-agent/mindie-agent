@@ -43,6 +43,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from mindie_agent.core import platform
+from mindie_agent.profiler.sources import _dfx_trace
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 CREATE_NEW_PROCESS_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
@@ -174,18 +175,19 @@ def _strict_realpath(raw_text: str) -> str:
             return os.path.normpath(os.path.join(resolved, *reversed(suffix))) if suffix else resolved
         except (FileNotFoundError, NotADirectoryError):
             try:
-                if hops < 40 and stat.S_ISLNK(os.lstat(probe).st_mode):
-                    hops += 1
-                    target = os.readlink(probe)
-                    parent_dir = os.path.dirname(probe) or "/"
-                    expanded = target if target.startswith("/") else _join_uncollapsed(parent_dir, target)
-                    probe = "/".join([expanded.rstrip("/"), *reversed(suffix)]) if suffix else expanded
-                    suffix.clear()
-                    continue
-            except TimeoutError:
-                raise
-            except OSError:
-                pass
+                info = os.lstat(probe)
+            except (FileNotFoundError, NotADirectoryError):
+                info = None
+            if info is not None and stat.S_ISLNK(info.st_mode):
+                if hops >= 40:
+                    raise OSError(f"too many symlinks resolving {raw_text!r}") from None
+                hops += 1
+                target = os.readlink(probe)
+                parent_dir = os.path.dirname(probe) or "/"
+                expanded = target if target.startswith("/") else _join_uncollapsed(parent_dir, target)
+                probe = "/".join([expanded.rstrip("/"), *reversed(suffix)]) if suffix else expanded
+                suffix.clear()
+                continue
             trimmed = probe.rstrip("/")
             if not trimmed:
                 return os.path.normpath(os.path.join("/", *reversed(suffix))) if suffix else "/"
@@ -196,8 +198,6 @@ def _strict_realpath(raw_text: str) -> str:
             probe = parent or "/"
         except TimeoutError:
             raise
-        except OSError:
-            return probe
 
 
 def is_wsl_drvfs(value: str | os.PathLike[str]) -> bool:
@@ -209,7 +209,8 @@ def is_wsl_drvfs(value: str | os.PathLike[str]) -> bool:
             lines = handle.read().splitlines()
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        _dfx_trace.record_degraded("host_mount_probe_failed", str(exc))
         return False
     # Keep the last entry for equal-length mount points.
     mounts: list[tuple[str, str]] = []
@@ -237,7 +238,8 @@ def is_pe_executable(value: str | os.PathLike[str]) -> bool:
             return handle.read(4) == b"PE\x00\x00"
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        _dfx_trace.record_degraded("host_pe_header_read_failed", str(exc))
         return False
 
 
@@ -249,7 +251,8 @@ def _is_regular_file(cand: str, *, require_exec: bool = False) -> bool:
         return os.access(cand, os.X_OK) if require_exec else True
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        _dfx_trace.record_degraded("host_executable_stat_failed", str(exc))
         return False
 
 
@@ -342,3 +345,49 @@ def kill_windows_process_tree(pid: int, *, timeout_s: float) -> subprocess.Compl
         timeout=max(0.1, float(timeout_s)),
         check=False,
     )
+
+
+def peak_rss_bytes() -> int:
+    """Read the OS high-water mark peak RSS in bytes for the current process."""
+    if sys.platform == "linux":
+        with open("/proc/self/status", encoding="ascii") as status:
+            for line in status:
+                if line.startswith("VmHWM:"):
+                    return int(line.split()[1]) * 1024
+        raise RuntimeError("the kernel did not report this process's peak RSS")
+    if sys.platform == "win32":
+        return _windows_peak_rss_bytes()
+    import resource
+
+    value = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return int(value if sys.platform == "darwin" else value * 1024)
+
+
+def _windows_peak_rss_bytes() -> int:
+    if sys.platform != "win32":
+        raise RuntimeError("_windows_peak_rss_bytes is only supported on Windows")
+    import ctypes
+    from ctypes import wintypes
+
+    class ProcessMemoryCounters(ctypes.Structure):
+        _fields_ = [
+            ("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
+            ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+            ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t),
+        ]
+
+    kernel = ctypes.windll.kernel32
+    get_current = kernel.GetCurrentProcess
+    try:
+        get_memory_info = kernel.K32GetProcessMemoryInfo
+    except AttributeError:
+        get_memory_info = ctypes.windll.psapi.GetProcessMemoryInfo
+    get_current.restype = wintypes.HANDLE
+    get_memory_info.argtypes = (wintypes.HANDLE, ctypes.POINTER(ProcessMemoryCounters), wintypes.DWORD)
+    counters = ProcessMemoryCounters()
+    counters.cb = ctypes.sizeof(counters)
+    if not get_memory_info(get_current(), ctypes.byref(counters), counters.cb):
+        raise RuntimeError("Windows could not report this process's peak RSS")
+    return int(counters.PeakWorkingSetSize)

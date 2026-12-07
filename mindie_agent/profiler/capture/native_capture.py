@@ -50,7 +50,7 @@ from pathlib import Path
 from mindie_agent.contracts.ascend_identity import normalize_soc_name
 from mindie_agent.contracts.ascend_smi import parse_npu_smi_info
 from mindie_agent.core.io import atomic_write_text, safe_read_bounded
-from mindie_agent.core.outcome import Deadline, PreconditionError
+from mindie_agent.core.outcome import Deadline, PreconditionError, TimeoutBudgetError
 from mindie_agent.core.process import (
     OwnedProcess,
     ProcessOutcome,
@@ -62,6 +62,7 @@ from mindie_agent.core.process import (
 from mindie_agent.profiler.analyze.classify import EVENT_BLOCKS, classify_event
 from mindie_agent.profiler.analyze.report import write_report
 from mindie_agent.profiler.analyze.segment import discover_rank_sources
+from mindie_agent.profiler.sources import _dfx_trace
 from mindie_agent.profiler.sources._host_exec import which_native
 from mindie_agent.profiler.sources.events import (
     ProfilerError,
@@ -78,13 +79,17 @@ from .cann_abi import (
     discover_cann9,
     ensure_capture_shim_binary,
     require_linux_capture,
+    resolve_msprof,
+    validate_shim_lru_max,
 )
+from .lease_receipt import observe_capture_dies, validate_capture_lease, validate_capture_mask
 from .native_capture_shm import (
     AICORE_METRICS_MAP,
     DEFAULT_GEAR2_PROF_MASK,
     GEAR_DEEP_ACLPROF,
     GEAR_FAST_MSPTI,
     GEAR_L0_MSPTI,
+    MINDIE_MAX_WINDOW_STEPS,
     MODE_AUTONOMOUS,
     MODE_COORDINATED,
     PHASE_ARMED,
@@ -146,6 +151,10 @@ def _resolve_aicore_metrics(metrics: str) -> int:
     return AICORE_METRICS_MAP[key]
 
 
+class CaptureTimeoutBudgetError(TimeoutBudgetError, ProfilerUsageError):
+    """A timeout budget violation reported as a usage error by the profiler CLI."""
+
+
 def validate_capture_timeouts(
     *,
     gear: str,
@@ -154,6 +163,7 @@ def validate_capture_timeouts(
     export_timeout_s: float,
     cleanup_grace_s: float,
     outer_timeout_s: float | None,
+    reserve_fast_export: bool = False,
 ) -> tuple[float, float]:
     """Return the outer and effective export budgets for the selected gear.
 
@@ -168,24 +178,113 @@ def validate_capture_timeouts(
         ("cleanup_grace_s", cleanup_grace_s),
     ):
         if not math.isfinite(val) or val < 0:
-            raise ProfilerUsageError(f"{name} must be finite and >= 0, got {val}")
-    if gear_code != GEAR_DEEP_ACLPROF:
+            raise CaptureTimeoutBudgetError(f"{name} must be finite and >= 0, got {val}")
+    if warmup_timeout_s <= 0 or capture_timeout_s <= 0:
+        raise CaptureTimeoutBudgetError("warmup and capture timeout budgets must be positive")
+    if gear_code == GEAR_DEEP_ACLPROF:
+        if export_timeout_s <= 0:
+            raise CaptureTimeoutBudgetError("the deep capture export budget must be positive")
+    elif not reserve_fast_export:
         export_timeout_s = 0.0
     required_outer = (
         warmup_timeout_s + capture_timeout_s + export_timeout_s + cleanup_grace_s
     )
     if not math.isfinite(required_outer) or required_outer <= 0:
-        raise ProfilerUsageError("total capture timeout budget must be > 0")
+        raise CaptureTimeoutBudgetError("total capture timeout budget must be > 0")
     if outer_timeout_s is None:
         return required_outer, export_timeout_s
     if not math.isfinite(outer_timeout_s) or outer_timeout_s < required_outer:
-        raise ProfilerUsageError(
+        raise CaptureTimeoutBudgetError(
             f"outer_timeout_s ({outer_timeout_s}s) violates Principle 10: must be >= "
             f"warmup_timeout_s ({warmup_timeout_s}s) + capture_timeout_s ({capture_timeout_s}s) "
             f"+ export_timeout_s ({export_timeout_s}s) + cleanup_grace_s ({cleanup_grace_s}s) "
             f"= {required_outer}s"
         )
     return outer_timeout_s, export_timeout_s
+
+
+def validate_capture_destination(directory: str | os.PathLike[str] | None) -> None:
+    if directory is None:
+        return
+    target = Path(directory).expanduser()
+    for path in (target, *target.parents):
+        if path.exists() or path.is_symlink():
+            if not path.is_dir():
+                raise ProfilerUsageError(f"capture destination is not a directory: {path}")
+            if not os.access(path, os.W_OK | os.X_OK):
+                raise ProfilerUsageError(f"capture destination is not writable: {path}")
+            return
+
+
+def capture_preflight(
+    *,
+    command: Sequence[str] | None,
+    session_id: str | None,
+    output_dir: str | os.PathLike[str] | None,
+    gear: str,
+    cann_root: str | os.PathLike[str] | None,
+    expected_workers: int,
+    steps: Sequence[int],
+    max_cv_pct: float,
+    min_step_interval_us: float,
+    lock_timeout_s: float | None,
+    warmup_timeout_s: float,
+    capture_timeout_s: float,
+    export_timeout_s: float,
+    cleanup_grace_s: float,
+    outer_timeout_s: float | None,
+    env: Mapping[str, str] | None = None,
+    local: bool = True,
+    plan_backend: bool = False,
+    reserve_fast_export: bool = False,
+) -> tuple[float, float]:
+    if command and session_id is not None:
+        raise ProfilerUsageError("a capture session cannot be combined with a launch command")
+    if session_id is not None:
+        if session_id != session_id.strip():
+            raise ProfilerUsageError("invalid capture session_id")
+        validate_session_id(session_id)
+    if not 1 <= expected_workers <= 32:
+        raise ProfilerUsageError("expected_workers must be in 1..32")
+    if any(step < 1 for step in steps):
+        raise ProfilerUsageError("capture step counts and limits must be positive")
+    if len(steps) >= 2 and steps[1] > MINDIE_MAX_WINDOW_STEPS:
+        raise ProfilerUsageError(
+            f"steady_window_steps must be in 1..{MINDIE_MAX_WINDOW_STEPS}, got {steps[1]}"
+        )
+    if not 0 < max_cv_pct < 100:
+        raise ProfilerUsageError("max_cv_pct must be finite and in (0, 100)")
+    if expected_workers >= 2 and max_cv_pct > 15.0:
+        raise ProfilerUsageError("max_cv_pct must be <= 15.0 for multi-worker capture")
+    if not math.isfinite(min_step_interval_us) or min_step_interval_us < 0:
+        raise ProfilerUsageError("min_step_interval_us must be finite and nonnegative")
+    if lock_timeout_s is not None and (not math.isfinite(lock_timeout_s) or lock_timeout_s < 0):
+        raise ProfilerUsageError("lock_timeout_s must be finite and nonnegative")
+    if local:
+        validate_capture_destination(output_dir)
+        if command and which_native(command[0], path=(env or {}).get("PATH")) is None:
+            raise ProfilerUsageError(f"capture executable is unavailable: {command[0]!r}")
+        install = discover_cann9(cann_root) if cann_root is not None else None
+        if command and plan_backend:
+            if install is None:
+                try:
+                    install = discover_cann9()
+                except ProfilerUsageError as exc:
+                    if resolve_msprof(None) is None:
+                        _LOGGER.debug("CANN discovery deferred: %s", exc)
+                    else:
+                        gear = "deep"
+            if (install is not None and (install.major_version, install.minor_version) < (9, 2)
+                    and resolve_msprof(install, allow_host_msprof=cann_root is None) is not None):
+                gear = "deep"
+    budgets = validate_capture_timeouts(
+        gear=gear, warmup_timeout_s=warmup_timeout_s, capture_timeout_s=capture_timeout_s,
+        export_timeout_s=export_timeout_s, cleanup_grace_s=cleanup_grace_s,
+        outer_timeout_s=outer_timeout_s,
+        reserve_fast_export=reserve_fast_export,
+    )
+    validate_capture_mask(env, expected_workers, planning=plan_backend)
+    return budgets
 
 
 def build_preload_env(
@@ -250,9 +349,9 @@ def prepare_standby_session(
     """
 
     require_linux_capture()
-    if not isinstance(shim_lru_max, int) or isinstance(shim_lru_max, bool) or shim_lru_max < 1:
-        raise ProfilerUsageError(f"shim_lru_max must be a positive integer, got {shim_lru_max!r}")
+    validate_shim_lru_max(shim_lru_max)
     clean_id = validate_session_id(session_id)
+    validate_capture_destination(output_dir)
     gear_code = _resolve_gear(gear)
     install = discover_cann9(cann_root)
     capability = capability_matrix(install, gear=gear, allow_host_msprof=cann_root is None)
@@ -407,14 +506,36 @@ def _aggregate_gear1_worker_payload(
 def summarize_mspti_artifacts(root: str | Path, *, top_n: int) -> dict[str, object]:
     """Summarize a native fast/l0 generation in place, for local and remote workflows."""
     directory = Path(root).expanduser()
+    if not directory.is_dir():
+        raise ProfilerUsageError(f"capture summary source is not a directory: {directory}")
     reports = []
     stepping_reports = []
     kernels: dict[str, float] = {}
+    rank_csvs: list[str] = []
     try:
+        for receipt_name in ("status.json", "capture_meta.json"):
+            receipt_path = directory / receipt_name
+            if not receipt_path.is_file():
+                continue
+            receipt = safe_read_bounded(receipt_path, root=directory, max_bytes=4 * 1024 * 1024)
+            if receipt.truncated:
+                raise ValueError(f"capture status exceeds read limit: {receipt_path}")
+            status = json.loads(receipt.data)
+            if not isinstance(status, dict):
+                raise ValueError(f"expected capture status object: {receipt_path}")
+            if status.get("status") in {"failed", "error", "timeout", "aborted", "partial"}:
+                return {
+                    "ok": False, "status": "failed", "error_code": "CAPTURE_FAILED",
+                    "failure_class": status.get("failure_class"), "error": status.get("error"),
+                    "notes": status.get("notes"), "receipt": str(receipt_path),
+                }
         for index, (current, _, names) in enumerate(os.walk(directory)):
             if index >= 4096:
                 raise ValueError("MSPTI artifact discovery exceeded the directory limit")
             for name in sorted(names):
+                if (name.startswith(("kernel_details", "op_summary_"))
+                        and name.endswith((".csv", ".csv.gz"))):
+                    rank_csvs.append(str(Path(current) / name))
                 if not (name.startswith("worker_") and name.endswith(".json")):
                     continue
                 if len(reports) >= 32:
@@ -455,7 +576,9 @@ def summarize_mspti_artifacts(root: str | Path, *, top_n: int) -> dict[str, obje
     except (OSError, ValueError, TypeError, PreconditionError, ProfilerSchemaError) as exc:
         return {"ok": False, "error_code": "INVALID_MSPTI_ARTIFACT", "error_message": str(exc)[:512]}
     if not reports:
-        return {"status": "absent"}
+        if rank_csvs:
+            return {"ok": True, "status": "csv_discovered", "rank_csvs": sorted(rank_csvs)}
+        return {"ok": False, "status": "absent", "error_code": "CAPTURE_ARTIFACTS_ABSENT"}
     top = sorted(kernels.items(), key=lambda item: (-item[1], item[0]))[:min(top_n, 12)]
     decomposition = dict(max(stepping_reports, key=lambda row: row["step_ms"] or 0.0))
     if any(row["step_ms"] is None for row in stepping_reports):
@@ -463,7 +586,7 @@ def summarize_mspti_artifacts(root: str | Path, *, top_n: int) -> dict[str, obje
     return {
         "schema": "mindie-profile-analysis-rollup/1", "ok": True, "zero_raw_pull": True,
         "decomposition": decomposition,
-        "rank_count": len(reports),
+        "rank_count": len(reports), "rank_csvs": sorted(rank_csvs),
         "top_kernels": [{"name": name[:128], "total_ms": round(total, 6)} for name, total in top],
     }
 
@@ -614,7 +737,8 @@ def _probe_local_chip() -> str | None:
         ))
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        _dfx_trace.record_degraded("native_capture_chip_probe_failed", str(exc))
         return None
     if res.timed_out or res.exit_code != 0:
         return None
@@ -658,7 +782,7 @@ def _capture_msprof(
     if tier == "l2":
         argv.append("--aic-metrics=PipeUtilization")
     capture = _run_capture_tool(argv, env, deadline.deadline_monotonic - export_s - deadline.cleanup_grace_s)
-    notes = ["msprof_fallback_collects_application_range_without_steady_step_gate"]
+    notes = ["msprof_application_range_capture_without_steady_step_gate"]
     report: dict[str, object] = {
         "backend": "msprof", "capture_tier": tier, "generation_output_dir": str(gen_dir),
         "process_exit_code": capture.exit_code, "notes": notes,
@@ -706,6 +830,26 @@ def _capture_msprof(
     return {**report, "status": "failed" if failure else "completed", "failure_class": failure}
 
 
+def _cleanup_observation(
+    report: dict[str, object], dies: tuple[int, ...], deadline: Deadline, *,
+    allowed_pids: frozenset[int] = frozenset(),
+) -> dict[str, object]:
+    retry_until = min(deadline.deadline_monotonic, time.monotonic() + 2.0)
+    last_exc: ProfilerUsageError | None = None
+    while True:
+        try:
+            observe_capture_dies(dies, deadline, allowed_pids=allowed_pids)
+            return {**report, "cleanup_observed": True}
+        except ProfilerUsageError as exc:
+            last_exc = exc
+            if "is occupied" not in str(exc) or time.monotonic() >= retry_until:
+                break
+            time.sleep(min(0.2, max(0.01, retry_until - time.monotonic())))
+    return {**report, "status": "failed",
+            "failure_class": report.get("failure_class") or "cleanup_unconfirmed",
+            "cleanup_observed": False, "cleanup_error": str(last_exc)}
+
+
 def capture_profile(
     *,
     command: Sequence[str] | None = None,
@@ -738,23 +882,31 @@ def capture_profile(
     top_n: int = 12,
     extra_env: Mapping[str, str] | None = None,
     framework: str = "unknown",
+    lease_overlay: Mapping[str, object] | None = None,
+    required_hbm_mib: int = 0,
+    reserve_fast_export: bool = False,
 ) -> dict[str, object]:
     """Execute a steady-state CANN 9.x NPU capture in launch or attach mode."""
 
     require_linux_capture()
     if bool(command) == bool(attach_session_id):
         raise ProfilerUsageError("specify exactly one of 'command' (launch mode) or 'attach_session_id' (attach mode)")
-    if not isinstance(shim_lru_max, int) or isinstance(shim_lru_max, bool) or shim_lru_max < 1:
-        raise ProfilerUsageError(f"shim_lru_max must be a positive integer, got {shim_lru_max!r}")
-    if expected_workers < 1 or expected_workers > 32:
-        raise ProfilerUsageError(f"expected_workers must be in 1..32, got {expected_workers}")
     gear_code = _resolve_gear(gear)
     metrics_code = _resolve_aicore_metrics(aicore_metrics)
-    resolved_outer_s, effective_export_s = validate_capture_timeouts(
-        gear=gear,
+    validate_shim_lru_max(shim_lru_max)
+    resolved_outer_s, effective_export_s = capture_preflight(
+        command=command, session_id=attach_session_id, output_dir=output_dir, gear=gear,
+        cann_root=cann_root, expected_workers=expected_workers,
+        steps=(min_warmup_steps, steady_window_steps, target_capture_steps,
+               replays_per_step, top_n),
+        max_cv_pct=max_cv_pct, min_step_interval_us=min_step_interval_us,
+        lock_timeout_s=lock_timeout_s, env=extra_env,
         warmup_timeout_s=warmup_timeout_s, capture_timeout_s=capture_timeout_s,
         export_timeout_s=export_timeout_s, cleanup_grace_s=cleanup_grace_s, outer_timeout_s=outer_timeout_s,
+        reserve_fast_export=reserve_fast_export,
     )
+    if required_hbm_mib < 0:
+        raise ProfilerUsageError("required HBM must be nonnegative")
     t_begin = time.monotonic()
     outer = Deadline(t_begin + resolved_outer_s, cleanup_grace_s=cleanup_grace_s)
     outer_deadline = outer.deadline_monotonic
@@ -792,21 +944,19 @@ def capture_profile(
         if not is_attach and command is not None and isinstance(msprof, str):
             # Fast native capture normally needs no export budget. The fallback uses the same
             # explicit outer cap, or includes export in its default phase budget.
-            fallback_outer_s, _ = validate_capture_timeouts(
+            fallback_outer_s, fallback_export_s = validate_capture_timeouts(
                 gear="deep", warmup_timeout_s=warmup_timeout_s, capture_timeout_s=capture_timeout_s,
-                export_timeout_s=export_timeout_s, cleanup_grace_s=cleanup_grace_s, outer_timeout_s=None,
+                export_timeout_s=export_timeout_s, cleanup_grace_s=cleanup_grace_s,
+                outer_timeout_s=outer_timeout_s,
             )
-            fallback_deadline = outer if outer_timeout_s is not None else Deadline(
-                t_begin + fallback_outer_s, cleanup_grace_s=cleanup_grace_s,
-            )
-            fallback_export_s = export_timeout_s
-            if outer_timeout_s is not None and outer_timeout_s < fallback_outer_s:
-                fallback_export_s *= (outer_timeout_s - cleanup_grace_s) / (fallback_outer_s - cleanup_grace_s)
-            return finish(**_capture_msprof(
-                command, msprof=msprof, install=install if isinstance(install, Cann9Installation) else None,
-                gear=gear, out_dir=out_dir,
+            fallback_deadline = Deadline(t_begin + fallback_outer_s, cleanup_grace_s=cleanup_grace_s)
+            leased_dies = validate_capture_lease(lease_overlay, extra_env, expected_workers)
+            observe_capture_dies(leased_dies, fallback_deadline, required_hbm_mib=required_hbm_mib)
+            report = _capture_msprof(
+                command, msprof=msprof, install=install, gear=gear, out_dir=out_dir,
                 deadline=fallback_deadline, export_s=fallback_export_s, framework=framework, extra_env=extra_env,
-            ))
+            )
+            return finish(**_cleanup_observation(report, leased_dies, fallback_deadline))
         if cann_root is not None:
             raise ProfilerUsageError(
                 f"CANN root {cann_root!s} lacks the native capture ABI: {_abi_diagnostics(capability, gear)}"
@@ -820,9 +970,10 @@ def capture_profile(
     non_export_deadline = outer_deadline - effective_export_s
     active_run_deadline = non_export_deadline - cleanup_grace_s
     build_deadline = Deadline(active_run_deadline, cleanup_grace_s=0.0)
+    validate_capture_lease(lease_overlay, extra_env, expected_workers)
+    if build_deadline.is_expired():
+        return finish(status="failed", failure_class="timeout", notes=["capture deadline exhausted before shim build"])
     try:
-        if build_deadline.is_expired():
-            raise TimeoutError("capture deadline exhausted before shim build")
         shim_so = ensure_capture_shim_binary(
             install, gear=gear, cache_root=cache_root, shim_lru_max=shim_lru_max,
             lock_timeout_s=lock_timeout_s, deadline=build_deadline,
@@ -835,6 +986,9 @@ def capture_profile(
         return finish(status="failed", failure_class="shim_compile_failed", notes=[str(exc)])
     if build_deadline.is_expired():
         return finish(status="failed", failure_class="timeout", notes=["capture deadline exhausted before launching target workload"])
+    leased_dies = validate_capture_lease(lease_overlay, extra_env, expected_workers)
+    if not is_attach:
+        observe_capture_dies(leased_dies, build_deadline, required_hbm_mib=required_hbm_mib)
     shm_path = resolve_shm_backing_path(session_id, shm_dir=shm_dir)
     use_coordinated = (expected_workers > 1 or is_attach) if coordinated is None else bool(coordinated)
     control_mode = MODE_COORDINATED if use_coordinated else MODE_AUTONOMOUS
@@ -859,22 +1013,53 @@ def capture_profile(
                 f"attached session {session_id!r} was initialized with gear="
                 f"{sess.view.header.gear}, cannot switch to gear={gear!r} mid-process"
             )
+        if is_attach:
+            attach_obs_end = min(build_deadline.deadline_monotonic, time.monotonic() + 5.0)
+            while True:
+                standby_workers = sess.snapshot_workers(generation=int(sess.view.header.generation))
+                standby_dies = {int(worker["physical_device_id"]) for worker in standby_workers
+                                if int(worker["physical_device_id"]) >= 0}
+                if not standby_dies <= set(leased_dies):
+                    raise ProfilerUsageError("standby session uses physical dies outside the lease")
+                standby_pids = frozenset(int(worker["pid"]) for worker in standby_workers)
+                try:
+                    observe_capture_dies(leased_dies, build_deadline, required_hbm_mib=required_hbm_mib,
+                                         allowed_pids=standby_pids)
+                    break
+                except ProfilerUsageError as exc:
+                    if (
+                        "is occupied" in str(exc)
+                        and len(standby_workers) < expected_workers
+                        and time.monotonic() < attach_obs_end
+                    ):
+                        time.sleep(min(0.15, max(0.01, attach_obs_end - time.monotonic())))
+                        continue
+                    raise
         next_gen = int(sess.view.header.generation) + 1
         gen_out_dir = _new_generation_dir(out_dir, next_gen)
-        generation = sess.configure_run(
-            session_id=session_id, output_dir=gen_out_dir, gear=gear_code,
-            control_mode=control_mode, desired_phase=PHASE_ARMED,
-            min_warmup_steps=min_warmup_steps, steady_window_steps=steady_window_steps,
-            target_capture_steps=target_capture_steps, max_cv_ppm=max_cv_ppm,
-            replays_per_step=replays_per_step, require_zero_alloc_steps=require_zero_alloc_steps,
-            min_step_interval_ns=int(round(min_step_interval_us * 1000.0)),
-            aclprof_data_type_mask=aclprof_mask, aclprof_aicore_metrics=metrics_code,
-            libmsprofiler_path=str(install.libmsprofiler_so), bump_generation=True,
-        )
+        try:
+            generation = sess.configure_run(
+                session_id=session_id, output_dir=gen_out_dir, gear=gear_code,
+                control_mode=control_mode, desired_phase=PHASE_ARMED,
+                min_warmup_steps=min_warmup_steps, steady_window_steps=steady_window_steps,
+                target_capture_steps=target_capture_steps, max_cv_ppm=max_cv_ppm,
+                replays_per_step=replays_per_step, require_zero_alloc_steps=require_zero_alloc_steps,
+                min_step_interval_ns=int(round(min_step_interval_us * 1000.0)),
+                aclprof_data_type_mask=aclprof_mask, aclprof_aicore_metrics=metrics_code,
+                libmsprofiler_path=str(install.libmsprofiler_so), bump_generation=True,
+            )
+        except BaseException:
+            _remove_empty_generation(gen_out_dir)
+            raise
         armed_at = time.monotonic()
 
         if command is not None:
-            merged_env = {**os.environ, **{str(k): str(v) for k, v in extra_env.items()}} if extra_env else None
+            from mindie_agent.profiler.bench.operators_common import (
+                discover_custom_op_env_overrides,
+            )
+
+            merged_env = {**os.environ, **{str(k): str(v) for k, v in extra_env.items()}} if extra_env else dict(os.environ)
+            merged_env.update(discover_custom_op_env_overrides(merged_env))
             launch_env = build_preload_env(
                 install, shim_so, shm_path, gear_code=gear_code, base_env=merged_env
             )
@@ -1175,7 +1360,7 @@ def capture_profile(
             ),
         )
 
-    report: dict[str, object] = {
+    report = {
         "status": status, "failure_class": failure, "backend": "native_shim",
         "attach_stop_ack": attach_stop_ack,
         "mode": "attach" if is_attach else "launch",
@@ -1199,4 +1384,5 @@ def capture_profile(
         report["gear2_exports"] = export_receipts
         report["c7_summary"] = c7_summary
 
-    return finish(**report)
+    live_pids = frozenset(int(worker["pid"]) for worker in final_workers) if is_attach else frozenset()
+    return finish(**_cleanup_observation(report, leased_dies, outer, allowed_pids=live_pids))

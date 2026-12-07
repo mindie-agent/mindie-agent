@@ -38,9 +38,13 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Callable, Iterable, Mapping, Set
 from dataclasses import dataclass
+from typing import TypeAlias
 
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.hardware import Device, Hardware
+from mindie_agent.sim.schema.hardware_links import Link
 
 from ..engine import Resource
 
@@ -58,7 +62,7 @@ class PairKey:
     physical_dst: int
     rail: int | str = 0
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if not self.fabric:
             raise ModelingError("pair_key_fabric_empty")
         if self.physical_src == self.physical_dst:
@@ -80,7 +84,7 @@ class PortKey:
     rail: int | str
     direction: str
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if self.direction not in VALID_PORT_DIRECTIONS:
             raise ModelingError(f"port_key_direction_invalid:{self.direction}")
         if not self.physical_endpoint:
@@ -101,7 +105,7 @@ class RootComplexKey:
     root_complex_id: str
     direction: str
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if self.direction not in VALID_HOST_DIRECTIONS:
             raise ModelingError(
                 f"root_complex_key_direction_invalid:{self.direction}"
@@ -123,7 +127,7 @@ class SwitchKey:
     node: int | None
     switch_id: str
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if not self.switch_id:
             raise ModelingError("switch_key_id_empty")
 
@@ -132,34 +136,46 @@ class SwitchKey:
         return f"{namespace}switch:{prefix}{self.switch_id}"
 
 
-def _resolved_endpoint_id(link, rank: int, channel_decl=None) -> tuple[str, bool]:
-    ep_map = dict(getattr(link, "endpoint_ids", ()) or ())
+_EndpointPair: TypeAlias = tuple[int | str, int | str]
+_ChannelDeclaration: TypeAlias = Mapping[
+    str, int | str | Mapping[int | str, int | str] | tuple[_EndpointPair, ...] | list[_EndpointPair] | None
+]
+
+
+def _resolved_endpoint_id(
+    link: Link, rank: int, channel_decl: _ChannelDeclaration | None = None,
+) -> tuple[str, bool]:
+    ep_map = dict(link.endpoint_ids)
     if int(rank) in ep_map:
         return str(ep_map[int(rank)]), True
     if channel_decl is not None:
-        raw_eps = channel_decl.get("endpoint_ids") or ()
-        ch_map = (
-            {int(k): str(v) for k, v in raw_eps.items()}
-            if isinstance(raw_eps, dict)
-            else {int(k): str(v) for k, v in raw_eps}
-        )
-        if int(rank) in ch_map:
-            return ch_map[int(rank)], True
+        endpoints = channel_decl.get("endpoint_ids")
+        if endpoints:
+            if isinstance(endpoints, (int, str)):
+                raise ModelingError("channel_endpoint_ids_invalid")
+            pairs = endpoints.items() if isinstance(endpoints, Mapping) else endpoints
+            ch_map = {int(k): str(v) for k, v in pairs}
+            if int(rank) in ch_map:
+                return ch_map[int(rank)], True
     return f"rank{int(rank)}", False
 
 
-def _resolved_rail_id(link, channel_decl=None) -> int | str:
-    rail = getattr(link, "rail_id", 0)
+def _resolved_rail_id(link: Link, channel_decl: _ChannelDeclaration | None = None) -> int | str:
+    rail = link.rail_id
     if rail not in (0, "", None):
         return rail
     if channel_decl is not None:
-        ch_rail = channel_decl.get("rail_id", 0)
-        if ch_rail not in (0, "", None):
+        ch_rail = channel_decl.get("rail_id")
+        if ch_rail:
+            if not isinstance(ch_rail, (int, str)):
+                raise ModelingError("channel_rail_id_invalid")
             return ch_rail
     return 0
 
 
-def link_port_key(link, rank: int, node: int, direction: str, *, channel_decl=None) -> PortKey:
+def link_port_key(
+    link: Link, rank: int, node: int, direction: str, *, channel_decl: _ChannelDeclaration | None = None,
+) -> PortKey:
     """Resolve the canonical ``PortKey`` for one ``(link, rank, direction)``."""
     endpoint, _ = _resolved_endpoint_id(link, int(rank), channel_decl)
     rail = _resolved_rail_id(link, channel_decl)
@@ -172,9 +188,13 @@ def link_port_key(link, rank: int, node: int, direction: str, *, channel_decl=No
 
 
 @dataclass(frozen=True, slots=True)
-class LoweredHop:
-    """One physical hop within a lowered directed transfer."""
+class _ResourceCapacity:
+    resource: str
+    bytes_per_ms: float
 
+
+@dataclass(frozen=True, slots=True)
+class _LoweredHopFields:
     link_name: str
     source: int
     destination: int
@@ -193,13 +213,66 @@ class LoweredHop:
     tx_port_capacity_bytes_per_ms: float = 0.0
     rx_port_capacity_bytes_per_ms: float = 0.0
     switch_capacity_bytes_per_ms: float | None = None
-    resource_capacities: tuple[tuple[str, float], ...] = ()
-    service_resource_capacities: tuple[tuple[str, float], ...] = ()
+    physical_capacities: tuple[_ResourceCapacity, ...] = ()
+    service_capacities: tuple[_ResourceCapacity, ...] = ()
 
 
-def link_pair_key(link, src: int, dst: int, *, channel_decl=None) -> PairKey:
+class LoweredHop(_LoweredHopFields):
+    """One physical hop within a lowered directed transfer."""
+
+    __slots__ = ()
+
+    def __init__(
+        self,
+        link_name: str,
+        source: int,
+        destination: int,
+        pair_key: PairKey,
+        tx_port: PortKey,
+        rx_port: PortKey,
+        resources: tuple[str, ...],
+        propagation_ms: float,
+        switch_propagation_ms: float = 0.0,
+        flow_cap_bytes_per_ms: float | None = None,
+        switch_key: SwitchKey | None = None,
+        scope: str = '',
+        rail: int | str = 0,
+        channel: str = '',
+        pair_capacity_bytes_per_ms: float = 0.0,
+        tx_port_capacity_bytes_per_ms: float = 0.0,
+        rx_port_capacity_bytes_per_ms: float = 0.0,
+        switch_capacity_bytes_per_ms: float | None = None,
+        resource_capacities: tuple[tuple[str, float], ...] | None = None,
+        service_resource_capacities: tuple[tuple[str, float], ...] | None = None,
+        *,
+        physical_capacities: tuple[_ResourceCapacity, ...] = (),
+        service_capacities: tuple[_ResourceCapacity, ...] = (),
+    ) -> None:
+        if resource_capacities is not None:
+            physical_capacities = tuple(_ResourceCapacity(resource, bytes_per_ms) for resource, bytes_per_ms in resource_capacities)
+        if service_resource_capacities is not None:
+            service_capacities = tuple(_ResourceCapacity(resource, bytes_per_ms) for resource, bytes_per_ms in service_resource_capacities)
+        _LoweredHopFields.__init__(
+            self, link_name, source, destination, pair_key, tx_port, rx_port, resources, propagation_ms,
+            switch_propagation_ms, flow_cap_bytes_per_ms, switch_key, scope, rail, channel,
+            pair_capacity_bytes_per_ms, tx_port_capacity_bytes_per_ms, rx_port_capacity_bytes_per_ms,
+            switch_capacity_bytes_per_ms, physical_capacities, service_capacities,
+        )
+
+    @property
+    def resource_capacities(self) -> tuple[tuple[str, float], ...]:
+        return tuple((row.resource, row.bytes_per_ms) for row in self.physical_capacities)
+
+    @property
+    def service_resource_capacities(self) -> tuple[tuple[str, float], ...]:
+        return tuple((row.resource, row.bytes_per_ms) for row in self.service_capacities)
+
+
+def link_pair_key(
+    link: Link, src: int, dst: int, *, channel_decl: _ChannelDeclaration | None = None,
+) -> PairKey:
     """Resolve the canonical ``PairKey`` for one directed hop."""
-    fabric = str(getattr(link, "channel", "") or getattr(link, "name", "fabric"))
+    fabric = str(link.channel or link.name)
     rail = _resolved_rail_id(link, channel_decl)
     return PairKey(
         fabric=fabric,
@@ -210,27 +283,28 @@ def link_pair_key(link, src: int, dst: int, *, channel_decl=None) -> PairKey:
 
 
 def find_shared_port_keys(
-    links, rank_node_lookup, *, port_semantics: set[str], channel_decls=None
-):
+    links: Iterable[Link], rank_node_lookup: Callable[[int], int], *, port_semantics: Set[str],
+    channel_decls: Mapping[str, _ChannelDeclaration] | None = None,
+) -> tuple[dict[PortKey, float], dict[tuple[str, int, str], PortKey]]:
     """Identify physical ``PortKey``s shared by 2+ ``(link, rank)`` endpoints.
 
     Catches BOTH two ranks on ONE link sharing the same physical endpoint/rail
     AND two distinct links/communicators touching the same physical port.
     """
     decls = channel_decls or {}
-    port_entries: dict[PortKey, list[tuple[object, int]]] = defaultdict(list)
+    port_entries: dict[PortKey, list[tuple[Link, int]]] = defaultdict(list)
     for link in links:
         is_port_sem = link.semantics in port_semantics
         is_pair_sem = link.semantics == "per_pair"
         is_shared_sem = link.semantics == "shared"
         if not (is_port_sem or is_pair_sem or is_shared_sem):
             continue
-        ch_decl = decls.get(getattr(link, "channel", ""))
+        ch_decl = decls.get(link.channel)
         rail = _resolved_rail_id(link, ch_decl)
-        has_ep_map = bool(getattr(link, "endpoint_ids", ())) or bool(
+        has_ep_map = bool(link.endpoint_ids) or bool(
             ch_decl and ch_decl.get("endpoint_ids")
         )
-        has_ep_rates = bool(getattr(link, "endpoint_rates", ()))
+        has_ep_rates = bool(link.endpoint_rates)
         explicit_port_identity = has_ep_map or (rail not in (0, "")) or (is_pair_sem and has_ep_rates)
         if not explicit_port_identity:
             continue
@@ -251,40 +325,39 @@ def find_shared_port_keys(
             continue
         rates = []
         for link, rank in entries:
-            ep_cap = (
-                link.endpoint_capacity_bytes_per_ms(rank)
-                if hasattr(link, "endpoint_capacity_bytes_per_ms")
-                else None
-            )
-            rates.append(float(ep_cap if ep_cap is not None else link.capacity_bytes_per_ms))
+            ep_cap = link.endpoint_capacity_bytes_per_ms(rank)
+            rates.append(ep_cap.value if ep_cap.present else link.capacity_bytes_per_ms)
         shared_rates[key] = min(rates)
         for link, rank in entries:
             link_port_map[(link.name, rank, key.direction)] = key
     return shared_rates, link_port_map
 
 
-def find_shared_switch_keys(links, rank_node_lookup, *, channel_decls=None):
+def find_shared_switch_keys(
+    links: Iterable[Link], rank_node_lookup: Callable[[int], int], *,
+    channel_decls: Mapping[str, _ChannelDeclaration] | None = None,
+) -> tuple[dict[SwitchKey, float], dict[str, SwitchKey]]:
     """Identify physical ``SwitchKey``s shared across links declaring switch capacity."""
     decls = channel_decls or {}
-    sw_entries: dict[SwitchKey, list[object]] = defaultdict(list)
+    sw_entries: dict[SwitchKey, list[Link]] = defaultdict(list)
     for link in links:
-        cap = getattr(link, "switch_capacity_bytes_per_ms", None)
-        if cap is None:
+        cap = link.switch_capacity_bytes_per_ms
+        if not cap.present:
             continue
-        ch_decl = decls.get(getattr(link, "channel", ""))
-        sw_id = str(getattr(link, "switch_id", "") or (ch_decl.get("switch_id") if ch_decl else "") or "")
+        ch_decl = decls.get(link.channel)
+        sw_id = link.switch_id or (ch_decl.get("switch_id") if ch_decl else None)
         if not sw_id:
             continue
         nodes = {int(rank_node_lookup(r)) for r in link.members} if link.members else set()
         scope_node = next(iter(nodes)) if len(nodes) == 1 else None
-        sw_entries[SwitchKey(scope_node, sw_id)].append(link)
+        sw_entries[SwitchKey(scope_node, str(sw_id))].append(link)
 
     shared_rates: dict[SwitchKey, float] = {}
     link_switch_map: dict[str, SwitchKey] = {}
     for key, entries in sw_entries.items():
         if len(entries) < 2:
             continue
-        shared_rates[key] = min(float(link.switch_capacity_bytes_per_ms) for link in entries)
+        shared_rates[key] = min(link.switch_capacity_bytes_per_ms.value for link in entries)
         for link in entries:
             link_switch_map[link.name] = key
     return shared_rates, link_switch_map
@@ -294,10 +367,13 @@ def build_shared_port_resources(
     shared_rates: dict[PortKey, float], *, namespace: str = ""
 ) -> tuple[Resource, ...]:
     """Emit one Engine ``Resource`` per shared physical ``PortKey``."""
+    def resource_name(item: tuple[PortKey, float]) -> str:
+        return item[0].resource_name(namespace)
+
     return tuple(
         Resource(key.resource_name(namespace), rate, "bytes")
         for key, rate in sorted(
-            shared_rates.items(), key=lambda item: item[0].resource_name(namespace)
+            shared_rates.items(), key=resource_name
         )
     )
 
@@ -306,16 +382,19 @@ def build_shared_switch_resources(
     shared_rates: dict[SwitchKey, float], *, namespace: str = ""
 ) -> tuple[Resource, ...]:
     """Emit one Engine ``Resource`` per shared physical ``SwitchKey``."""
+    def resource_name(item: tuple[SwitchKey, float]) -> str:
+        return item[0].resource_name(namespace)
+
     return tuple(
         Resource(key.resource_name(namespace), rate, "bytes")
         for key, rate in sorted(
-            shared_rates.items(), key=lambda item: item[0].resource_name(namespace)
+            shared_rates.items(), key=resource_name
         )
     )
 
 
 def root_complex_resources_for_dies(
-    machine, dies, *, namespace: str = ""
+    machine: Hardware | None, dies: Iterable[Device] | None, *, namespace: str = ""
 ) -> tuple[Resource, ...]:
     """Build shared host root-complex Engine resources for every unique RC.
 
@@ -329,8 +408,8 @@ def root_complex_resources_for_dies(
     seen: set[tuple[int, str]] = set()
     ordered_rcs: list[tuple[int, str]] = []
     for die in dies:
-        node = int(getattr(die, "node", 0))
-        rc_id = str(getattr(die, "root_complex_id", "") or "rc0")
+        node = die.node
+        rc_id = die.root_complex_id or "rc0"
         pair = (node, rc_id)
         if pair not in seen:
             seen.add(pair)
@@ -338,14 +417,10 @@ def root_complex_resources_for_dies(
 
     resources: list[Resource] = []
     for direction in ("h2d", "d2h"):
-        ceiling_gbps = (
-            machine.host_root_complex_ceiling_gbps(direction)
-            if hasattr(machine, "host_root_complex_ceiling_gbps")
-            else None
-        )
-        if ceiling_gbps is None or ceiling_gbps <= 0:
+        ceiling_gbps = machine.host_root_complex_ceiling_gbps(direction)
+        if not ceiling_gbps.present:
             continue
-        rate_bytes_per_ms = float(ceiling_gbps) * GBPS_TO_BYTES_PER_MS
+        rate_bytes_per_ms = ceiling_gbps.value * GBPS_TO_BYTES_PER_MS
         for node, rc_id in ordered_rcs:
             key = RootComplexKey(
                 node=node, root_complex_id=rc_id, direction=direction
@@ -375,29 +450,28 @@ def sdma_flow_resource_name(
 
 
 def host_solo_resource_name(
-    die_or_rank, direction: str, *, namespace: str = ""
+    die_or_rank: Device | int, direction: str, *, namespace: str = ""
 ) -> str:
     """Canonical physical directional per-die host DMA resource name."""
     if direction not in VALID_HOST_DIRECTIONS:
         raise ModelingError(f"host_transfer_direction_invalid:{direction}")
     rank = (
-        int(die_or_rank)
-        if isinstance(die_or_rank, int) and not isinstance(die_or_rank, bool)
-        else int(getattr(die_or_rank, "rank", 0))
+        die_or_rank.rank if isinstance(die_or_rank, Device)
+        else 0 if isinstance(die_or_rank, bool) else die_or_rank
     )
     return f"{namespace}host_solo:{direction}:d{rank}"
 
 
 def host_solo_resources_for_dies(
-    machine, dies, *, namespace: str = ""
+    machine: Hardware | None, dies: Iterable[Device] | None, *, namespace: str = ""
 ) -> tuple[Resource, ...]:
     """Build per-die directional ``host_solo:{h2d,d2h}:d{rank}`` resources."""
-    if machine is None or not dies or not hasattr(machine, "host_solo_bw_gbps"):
+    if machine is None or not dies:
         return ()
     seen: set[int] = set()
     ordered_ranks: list[int] = []
     for die in dies:
-        rank = int(getattr(die, "rank", 0))
+        rank = die.rank
         if rank not in seen:
             seen.add(rank)
             ordered_ranks.append(rank)
@@ -405,9 +479,9 @@ def host_solo_resources_for_dies(
     resources: list[Resource] = []
     for direction in ("h2d", "d2h"):
         solo_gbps = machine.host_solo_bw_gbps(direction)
-        if solo_gbps is None or float(solo_gbps) <= 0.0:
+        if not solo_gbps.present:
             continue
-        rate_bytes_per_ms = float(solo_gbps) * GBPS_TO_BYTES_PER_MS
+        rate_bytes_per_ms = solo_gbps.value * GBPS_TO_BYTES_PER_MS
         for rank in ordered_ranks:
             resources.append(
                 Resource(
@@ -420,7 +494,7 @@ def host_solo_resources_for_dies(
 
 
 def host_dma_resources_for_dies(
-    machine, dies, *, namespace: str = ""
+    machine: Hardware | None, dies: Iterable[Device] | None, *, namespace: str = ""
 ) -> tuple[Resource, ...]:
     """Build unified per-die solo + shared root-complex host DMA resources."""
     die_tuple = tuple(dies) if dies is not None else ()
@@ -431,8 +505,8 @@ def host_dma_resources_for_dies(
 
 
 def host_transfer_demand(
-    machine, die, direction: str, payload_bytes: float, *,
-    namespace: str = "", rank_resource: str | None = None, dies=None,
+    machine: Hardware | None, die: Device | None, direction: str, payload_bytes: float, *,
+    namespace: str = "", rank_resource: str | None = None, dies: Iterable[Device] | None = None,
 ) -> dict[str, float]:
     """Build coupled per-die solo + shared root-complex Engine demand dict.
 
@@ -452,27 +526,16 @@ def host_transfer_demand(
     if rank_resource is not None:
         if rank_resource:
             demand[rank_resource] = payload
-    elif participants:
-        solo_gbps = (
-            machine.host_solo_bw_gbps(direction)
-            if machine is not None and hasattr(machine, "host_solo_bw_gbps")
-            else None
-        )
-        if machine is None or (solo_gbps is not None and float(solo_gbps) > 0.0):
-            for participant in participants:
-                solo_name = host_solo_resource_name(
-                    participant, direction, namespace=namespace
-                )
-                demand[solo_name] = demand.get(solo_name, 0.0) + payload
-    ceiling_gbps = (
-        machine.host_root_complex_ceiling_gbps(direction)
-        if machine is not None and hasattr(machine, "host_root_complex_ceiling_gbps")
-        else None
-    )
-    if ceiling_gbps is not None and ceiling_gbps > 0 and participants:
+    elif participants and (machine is None or machine.host_solo_bw_gbps(direction).present):
         for participant in participants:
-            node = int(getattr(participant, "node", 0))
-            rc_id = str(getattr(participant, "root_complex_id", "") or "rc0")
+            solo_name = host_solo_resource_name(
+                participant, direction, namespace=namespace
+            )
+            demand[solo_name] = demand.get(solo_name, 0.0) + payload
+    if machine is not None and participants and machine.host_root_complex_ceiling_gbps(direction).present:
+        for participant in participants:
+            node = participant.node
+            rc_id = participant.root_complex_id or "rc0"
             key = RootComplexKey(node=node, root_complex_id=rc_id, direction=direction)
             rc_name = key.resource_name(namespace)
             demand[rc_name] = demand.get(rc_name, 0.0) + payload

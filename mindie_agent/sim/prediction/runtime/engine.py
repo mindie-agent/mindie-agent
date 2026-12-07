@@ -18,11 +18,98 @@
 [Side-Effect Policy] Pure in-memory simulation."""
 from __future__ import annotations
 
-from collections.abc import Mapping as _AbcMapping
-from dataclasses import replace
+import ctypes
+import heapq
 import math
+import time
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, replace
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, runtime_checkable
 
+from mindie_agent.core.memo_scope import memoized_operation
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, JsonValue, Slot
 from mindie_agent.sim.schema.common import SimulationDeadlineExceeded
+
+from ..ownership import unit_rates
+from ..runtime.coupled import _coupled_pair, _coupled_pair_fast, _coupled_single, coupled_rates
+from ._engine_hbm_bus import _hbm_entry_done_since_bind, _sync_task_hbm_accounting
+from .arbiter import (
+    _CoupledRates,
+    _fast_eligible_task,
+    _OwnerRates,
+    _SingleRate,
+    component_rates,
+)
+from .contracts import (
+    AllocationBinding,
+    AllocationKey,
+    BindingFrame,
+    CapacityDomainState,
+    EngineObserver,
+    EventKey,
+    OccurrenceKey,
+    PortBinding,
+    Submission,
+)
+from .engine_catalog import _EngineCatalogMixin
+from .engine_lifecycle import _EngineLifecycleMixin
+from .engine_pair_cached import _EnginePairCachedMixin
+from .engine_pair_fast import _EnginePairFastMixin
+from .engine_prepare import _EnginePrepareMixin
+from .engine_solo_step import _emit_wave_service, _EngineSoloStepMixin, _LiveStepRecord
+from .engine_submit import _EngineSubmitMixin
+from .engine_types import (
+    _EMPTY_CAPS,
+    _EMPTY_FROZENSET,
+    _EMPTY_METADATA,
+    _EMPTY_PLACEMENT,
+    _EMPTY_TASK,
+    _FULL_FINITE_PREFLIGHT,
+    Allocation,
+    Event,
+    ExecutionError,
+    PreparedStage,
+    Resource,
+    _ArbiterTask,
+    _binding_for,
+    _chain_callbacks,
+    _compute_pool_unit_masks,
+    _memory_binding,
+    _MemoryBindings,
+    _MemoryContext,
+    _MemoryField,
+    _MemoryLedger,
+    _MemoryTracker,
+    _PairCacheEntry,
+    _PairPlanMiss,
+    _PreparedTask,
+    _Resources,
+    _structural_value,
+    _Task,
+    _units_to_mask,
+)
+from .memory_physics import HbmBusSpec, MemoryAccessPattern
+from .state import (
+    RuntimeState,
+    _AllocationFrontier,
+    _LiveFoldBaseline,
+    _PeriodicEpoch,
+    _PeriodicLandmark,
+    _PeriodicObservation,
+    _PeriodicRun,
+    _PeriodicTask,
+    _RunId,
+    _WaveHook,
+)
+
+if TYPE_CHECKING:
+    from ..engine_periodic.detector import CycleDetector
+    from ..engine_periodic.frontier import CycleSkip
+    from .l2_residency import AdmissionMemoryView
+    from .stage import Program
 
 _PERIODIC_EPOCH_MISS_MULTIPLIER = 2
 _PERIODIC_COLD_ISSUE_MULTIPLIER = 2
@@ -200,18 +287,506 @@ def _max_cycles_within_stop(now: float, steps: tuple[float, ...], period: float,
     return lo
 
 
-def _admission_l2_digest(view) -> str:
-    """Return a deterministic digest of live L2 residency, reservations, and dirty state."""
-    fingerprint = getattr(view, "residency_fingerprint", None)
-    return fingerprint() if callable(fingerprint) else ""
+@runtime_checkable
+class _BoundMemory(Protocol):
+    @property
+    def runtime_state(self) -> Slot[RuntimeState]: ...
 
 
-def _counter_delta(current, previous):
+@runtime_checkable
+class _RuntimeMemory(Protocol):
+    def bind_runtime(self, runtime: RuntimeState, /) -> CapacityDomainState: ...
+
+
+class _MemoryGrantReceipt(TypedDict):
+    name: str
+    replica: int
+    ledger: _MemoryLedger
+    binding: dict[str, _MemoryField]
+
+
+def _counter_delta(current: Mapping[str, float], previous: Mapping[str, float]) -> dict[str, float]:
     return {key: delta for key, value in current.items() if (delta := value - previous.get(key, 0.0))}
 
 
-class _EnginePeriodicMixin:
-    def _allocation_frontier(self) -> tuple[tuple, tuple, tuple]:
+_CoupledPair = Callable[[_Resources, int, _ArbiterTask, int, _ArbiterTask], Slot[dict[str, dict[int, float]]]]
+_solve_coupled_pair: _CoupledPair = _coupled_pair
+_solve_coupled_single: _SingleRate = _coupled_single
+_solve_coupled: _CoupledRates = coupled_rates
+
+
+def _component_pair_rates(
+    resources: _Resources, first_id: int, first: _ArbiterTask,
+    second_id: int, second: _ArbiterTask,
+) -> Slot[dict[str, dict[int, float]]]:
+    return _solve_coupled_pair(resources, first_id, first, second_id, second)
+
+
+@dataclass(frozen=True, slots=True)
+class _ServiceAnchor:
+    start: float
+    frontier: float
+    active: frozenset[int]
+    resource_version: int
+    rates: dict[str, dict[int, float]]
+    owner_rates: Slot[_OwnerRates]
+    links: dict[tuple[str, int], tuple[float, float]]
+    counters: dict[str, tuple[float, float]]
+
+
+_ActiveRuns = list[tuple[_RunId, _PeriodicRun, tuple[int, ...]]]
+
+
+def _active_run_sort_key(run: tuple[_RunId, _PeriodicRun, tuple[int, ...]]) -> tuple[bool, _RunId]:
+    run_id = run[0]
+    return isinstance(run_id, str), run_id
+
+
+def _stop_window(
+    now: float, horizon: float, releases: Sequence[tuple[float, int]],
+    latency_active: set[int], tasks: Mapping[int, _Task],
+) -> float:
+    dt = horizon - now
+    if releases:
+        rel_dt = releases[0][0] - now
+        if rel_dt < dt:
+            dt = rel_dt
+    if latency_active:
+        if len(latency_active) == 1:
+            ltask = tasks[next(iter(latency_active))]
+            anchor = (ltask.first_service.value if ltask.first_service.present else None) if ltask.latency_from_first_service else ltask.event.started
+            if anchor is not None and anchor + ltask.latency > now:
+                lat_dt = anchor + ltask.latency - now
+                if lat_dt < dt:
+                    dt = lat_dt
+        else:
+            for lkey in latency_active:
+                ltask = tasks[lkey]
+                anchor = (ltask.first_service.value if ltask.first_service.present else None) if ltask.latency_from_first_service else ltask.event.started
+                if anchor is not None and anchor + ltask.latency > now:
+                    lat_dt = anchor + ltask.latency - now
+                    if lat_dt < dt:
+                        dt = lat_dt
+    return dt
+
+
+def _completed_targets(
+    until_tuple: tuple[Event, ...], pair: Slot[tuple[Event, Event]], first: bool,
+) -> tuple[tuple[Event, ...], bool]:
+    complete: tuple[Event, ...]
+    if pair.present:
+        until_two_0, until_two_1 = pair.value
+        d0 = until_two_0.done
+        d1 = until_two_1.done
+        if d0 and d1:
+            return until_tuple, True
+        if d0 or d1:
+            complete = (until_two_0,) if d0 else (until_two_1,)
+            if first:
+                return complete, True
+        else:
+            complete = ()
+    elif first:
+        complete = ()
+        for event in until_tuple:
+            if event.time is not None:
+                return tuple(ev for ev in until_tuple if ev.time is not None), True
+    else:
+        complete = tuple(ev for ev in until_tuple if ev.time is not None)
+        if len(complete) == len(until_tuple):
+            return complete, True
+    return complete, False
+
+
+DEADLINE_POLL_MASK = 255
+#: Cooperative per-candidate/outer sweep deadline.  Every pricing loop polls
+#: this value; no signal handler, thread or subprocess is involved.
+ACTIVE_DEADLINE_MONO: ContextVar[Slot[float]] = ContextVar(
+    "mindie_sim_deadline_mono", default=EMPTY_SLOT)
+
+
+def check_active_deadline() -> None:
+    deadline = ACTIVE_DEADLINE_MONO.get()
+    if deadline.present and time.monotonic() > deadline.value:
+        raise SimulationDeadlineExceeded("simulation_deadline_exceeded")
+
+
+_CACHED_MIXED_PLAN_KIND: Literal[3] = 3
+_TRIPLE_ACTIVE_COUNT = 3
+
+_PairCache = Mapping[tuple[int, int], _PairCacheEntry]
+_TaskService = tuple[int, _Task, dict[str, float]]
+_solve_fast_pair = _coupled_pair_fast
+
+_COHORT_PRUNE_FACTOR = 2
+_NATIVE_EPOCH_STEP_LIMIT = 1 << 20
+_STALL_NAME_LIMIT = 300
+_SERVICE_ROUNDING_ULPS = 4
+
+#: Default no-progress guard of one Engine advance (structural, not physics).
+DEFAULT_ZERO_PROGRESS_LIMIT = 100_000
+
+
+class PipelineCatalogSubmitter(Protocol):
+    def __call__(self, engine: Engine, program: Program, *, name: str, ready: Event, owner: str) -> Event: ...
+
+
+class SubmissionState(Protocol):
+    def clear(self) -> None: ...
+
+
+class Engine(
+    _EnginePrepareMixin, _EngineSubmitMixin, _EngineLifecycleMixin,
+    _EnginePairCachedMixin, _EnginePairFastMixin,
+    _EngineSoloStepMixin, _EngineCatalogMixin, RuntimeState,
+):
+    """One clock and one mutable causal root; see module invariants."""
+
+    submission_state: Slot[SubmissionState]
+    _sequence: int
+    _max_release: float
+    _next_launch: int
+    peak_tasks: int
+
+    def __init__(
+        self, resources: Sequence[Resource], *,
+        pools: Mapping[str, float] = MappingProxyType({}), trace_limit: int = 0,
+        pool_units: Mapping[str, int] = MappingProxyType({}),
+        zero_progress_limit: int = DEFAULT_ZERO_PROGRESS_LIMIT,
+        backend: Slot[str] = EMPTY_SLOT, accel_eager_attach: bool = False,
+        read_only: bool = False,
+        pipeline_catalog_submitter: Slot[PipelineCatalogSubmitter] = EMPTY_SLOT,
+    ) -> None:
+        if not isinstance(zero_progress_limit, int) or isinstance(
+                zero_progress_limit, bool) or zero_progress_limit < 1:
+            raise ExecutionError("zero_progress_limit_invalid")
+        resource_map = {}
+        for resource in resources:
+            if not isinstance(resource, Resource):
+                raise ExecutionError("resource_requires_Resource")
+            if resource.name in resource_map:
+                raise ExecutionError(f"resource_already_declared:{resource.name}")
+            resource_map[resource.name] = resource
+        self.submission_state = EMPTY_SLOT
+        super().__init__(
+            resources=resource_map, pools=pools or {}, trace_limit=trace_limit,
+            pool_units=pool_units or {}, zero_progress_limit=zero_progress_limit)
+        self.pipeline_catalog_submitter = pipeline_catalog_submitter
+        self._memory_context: Slot[_MemoryContext] = EMPTY_SLOT
+        self._stage_id_prepared = {}
+        self._stage_proto_prepared = {}
+        self._compiled_programs: dict[int, tuple[Program, Program]] = {}
+        self._seen_floor_peaks: set[int] = set()
+        self._next_static_id: int = 0
+        self._partial_placed_live: dict[str, int] = {}
+        self._validated_placements: dict[int, tuple[Mapping[str, Sequence[int]], dict[str, tuple[int, ...]], bool]] = {}
+        self._empty_task: _PreparedTask = _EMPTY_TASK
+        self.memory_ledger_error: Slot[str] = EMPTY_SLOT
+        from .accel_bridge import make_backend
+        acceleration, self._accel_telemetry = make_backend(
+            backend, eager_attach=bool(accel_eager_attach), read_only=read_only)
+        self._accel = acceleration
+        self._fifo_live = 0
+        self._inline_blocked = 0
+        self._fifo_names: frozenset[str] = frozenset()
+        self._fifo_resource_version = -1
+        self._native_slots: dict[int, int] = {}
+        self._native_seqs: set[int] = set()
+        self._native_active = 0
+        self._native_seeded = False
+        self._wave_recorder = EMPTY_SLOT
+        self._observers: list[EngineObserver] = []
+        self._inflight_l2_fills = {}
+        self._inflight_writebacks = {}
+        self._wave_capture = ("all_occurrences", 16 * 1024 * 1024)
+        self._admission_memory_view: Slot[AdmissionMemoryView] = EMPTY_SLOT
+        self._allocation_versions: dict[str, int] = {}
+        self._hbm_bus_aliases: dict[str, HbmBusSpec] = {}
+        self._declared_hbm_buses: dict[tuple[str, str], tuple[HbmBusSpec, Slot[str]]] = {}
+        self._explicit_hbm_bases: set[str] = set()
+        self._hbm_bus_epoch: int = 0
+        self._hbm_acct_live: int = 0
+        self._hbm_accounting_serviced: dict[str, float] = {}
+        self._service_anchor: Slot[_ServiceAnchor] = EMPTY_SLOT
+        self._periodic_runs: dict[_RunId, _PeriodicRun] = {}
+        self._periodic_tasks: dict[int, _PeriodicTask] = {}
+        self._periodic_last: Slot[_PeriodicObservation] = EMPTY_SLOT
+        self._periodic_detector: Slot[CycleDetector] = EMPTY_SLOT
+        self._periodic_stall_epoch: _PeriodicEpoch = ()
+        self._periodic_clock_step: Slot[tuple[int, float]] = EMPTY_SLOT
+        self._periodic_epoch_is_stalled: bool = False
+        self._periodic_stalled_seq: int = -1
+        self._periodic_stalled_completed: int = -1
+        self._periodic_stalled_runs_len: int = -1
+        self._periodic_stalled_detector: Slot[CycleDetector] = EMPTY_SLOT
+        self._periodic_detector_auto = False
+        self._periodic_stall_ext: int = 0
+        self._active_until: tuple[Event, ...] = ()
+        self._active_horizon: float = math.inf
+        self._deferred_wave_hooks: list[_WaveHook] = []
+        self._live_skip_safe_targets: set[int] = set()
+        self._live_read_step_rec: Slot[_LiveStepRecord] = EMPTY_SLOT
+        self._live_skip_step_vectors: dict[str, dict[str, tuple[float, ...]]] = {}
+        self._live_read_skips_applied: int = 0
+        self._live_read_skip_last_cycles: int = 0
+        self._cohort_active: int = 0
+        self._cohort_live_seqs: set[int] = set()
+        self._cohort_checked_seq: int = 0
+        self._pending_hbm_retrofits: dict[str, tuple[HbmBusSpec, bool]] = {}
+        self._discover_hbm_bus_aliases()
+        if self._accel.present and self._accel.value.mode == "c":
+            self._accel.value.try_attach(self)
+
+    def attach_wave_recorder(
+        self, recorder: EngineObserver, *,
+        capture_mode: str = "all_occurrences", byte_budget: int = 16 * 1024 * 1024,
+    ) -> None:
+        """Attach a read-only observer without altering simulation schedules."""
+        from .accel_terms import CAPTURE_MODES, MAX_OBS_BYTES
+
+        if (capture_mode not in CAPTURE_MODES or type(byte_budget) is not int
+                or not 0 <= byte_budget <= MAX_OBS_BYTES):
+            raise ValueError("invalid_wave_capture_options")
+        self._wave_capture = (capture_mode, byte_budget)
+        self._wave_recorder = Slot.of(recorder) if capture_mode != "off" else EMPTY_SLOT
+        for rname in self.resources:
+            recorder.register_pipe(rname)
+
+    def detach_wave_recorder(self) -> Slot[EngineObserver]:
+        """Detach and return any active ``WaveRecorder`` observer."""
+        recorder = self._wave_recorder
+        self._wave_recorder = EMPTY_SLOT
+        return recorder
+
+    @property
+    def admission_memory_view(self) -> Slot[AdmissionMemoryView]:
+        """Return the canonical per-die ``AdmissionMemoryView`` attached to this Engine."""
+        return self._admission_memory_view
+
+    def attach_admission_memory_view(self, view: AdmissionMemoryView) -> None:
+        """Attach the canonical per-die ``AdmissionMemoryView`` for L2 state tracking."""
+        self._admission_memory_view = Slot.of(view)
+
+    def bump_allocation_version(self, allocation_id: str) -> int:
+        """Advance and return the monotonic version counter for ``allocation_id``."""
+        key = str(allocation_id)
+        ver = self._allocation_versions.get(key, 0) + 1
+        self._allocation_versions[key] = ver
+        return ver
+
+    @property
+    def accel_backend(self) -> str:
+        status = self._accel_telemetry if not self._accel.present else self._accel.value.status()
+        backend = status["accel_backend"]
+        if not isinstance(backend, str):
+            raise ExecutionError("accel_backend_invalid")
+        return backend
+
+    @property
+    def accel_reason(self) -> JsonValue:
+        status = self._accel_telemetry if not self._accel.present else self._accel.value.status()
+        return status.get("backend_reason", JsonNull.NULL)
+
+    def accel_status(self) -> JsonObject:
+        status = dict(self._accel_telemetry)
+        if self._accel.present:
+            status.update(self._accel.value.status())
+        status["accel_backend"] = self.accel_backend
+        status["backend_reason"] = self.accel_reason
+        status.setdefault("fallback_reason", self.accel_reason)
+        # Derive Python coverage by subtracting actual native integration steps.
+        native = status.get("native_steps", 0)
+        if type(native) is not int:
+            raise ExecutionError("accel_native_step_count_invalid")
+        status["native_steps"] = native
+        status["python_steps"] = max(0, self.advance_steps - native)
+        return status
+
+    def close(self) -> None:
+        """Release the native accelerator arena and transient scheduler caches immediately."""
+        if self._accel.present:
+            self._accel_telemetry = self.accel_status()
+            self._accel.value.close()
+            self._accel = EMPTY_SLOT
+        self._service_anchor = EMPTY_SLOT
+        self.submission_state = EMPTY_SLOT
+        self._clear_prepared_caches()
+
+    def _frontier_next_release(self) -> float:
+        return self._releases[0][0] if self._releases else math.inf
+
+    def _native_deliver(self, sequence: int) -> None:
+        if self._accel.present and sequence in self._native_slots:
+            self._accel.value.deliver.append(sequence)
+
+    def _complete_native(self, task: _Task, moment: float) -> None:
+        self._complete(task, moment=Slot.of(moment), native=True)
+
+    def fifo_resource_names(self) -> frozenset[str]:
+        """Declared ``fifo`` resource names, memoized on the resource version."""
+        version = self._resource_version
+        if version != self._fifo_resource_version:
+            self._fifo_names = frozenset(
+                name for name, resource in self.resources.items()
+                if resource.policy == "fifo")
+            self._fifo_resource_version = version
+        return self._fifo_names
+
+    def task_blocks_native(self, task: _Task) -> bool:
+        """True when one live row can never be mirrored by the kernel.
+
+        A cheap, exact-at-submission predicate: allocation bookkeeping needs a
+        Python start boundary, an ordinary completion callback needs a Python
+        completion, and an occurrence row owns Python metrics.  A zero count is
+        the necessary condition for adopting a frontier, so a positive one lets
+        every later re-adoption attempt return in constant time instead of
+        auditing thousands of rows.
+        """
+        if (task.acquire or task.free or task.allocation_demands
+                or task.start_callback.present):
+            return True
+        if task.callback.present and not task.native_hook:
+            return True
+        return bool(task.metadata) and "occurrence" in task.metadata
+
+    def task_uses_fifo(self, task: _Task) -> bool:
+        """True when this row can be ordered by a FIFO resource."""
+        names = self.fifo_resource_names()
+        if not names:
+            return False
+        demand = task.demand
+        if not demand:
+            return False
+        return not names.isdisjoint(demand)
+
+    def extend(
+        self, resources: Sequence[Resource] = (), pools: Mapping[str, float] = MappingProxyType({}),
+        pool_units: Mapping[str, int] = MappingProxyType({}), *, _discover_hbm: bool = True,
+    ) -> None:
+        """Add a disjoint physical pool to the same virtual clock.
+
+        A second ``Execution``/``Memory`` binding may re-declare the exact
+        resources and pools an adopted Engine already owns.  Re-declaration is
+        accepted only when the declaration is identical; a different rate,
+        policy, unit count or capacity is still a real conflict and raises.
+        """
+        added_resource = False
+        for resource in resources:
+            existing = self.resources.get(resource.name)
+            if existing is not None:
+                if existing != resource:
+                    raise ExecutionError(
+                        f"resource_redeclared_differently:{resource.name}")
+                continue
+            self.resources[resource.name] = resource
+            self.serviced[resource.name] = self.busy_ms[resource.name] = 0
+            added_resource = True
+        for name, capacity in (pools or {}).items():
+            units = (pool_units or {}).get(name, 1)
+            if name in self.pools:
+                if self.pools[name] != capacity or self.pool_units[name] != units:
+                    raise ExecutionError(f"pool_redeclared_differently:{name}")
+                continue
+            self.pools[name] = capacity
+            self.pool_units[name] = units
+            self.allocated[name] = self.peak_allocated[name] = 0
+            self._pool_unit_masks[name] = 0
+            self._alloc_state_version += 1
+        self._seen_floor_peaks.clear()
+        self._clear_prepared_caches()
+        if added_resource and _discover_hbm:
+            self._discover_hbm_bus_aliases()
+        if (added_resource and self._accel.present
+                and self._accel.value.enabled
+                and not self._tasks and not self._native_slots):
+            self._accel.value.enabled = False
+            self._accel.value.try_attach(self)
+
+    def bind_memory(self, memory: _MemoryTracker, *, pools: Sequence[str] = ("hbm",)) -> bool:
+        """Idempotently bind the single default ledger for this Engine.
+
+        A different already-bound ledger is never overwritten; callers that
+        need PD endpoints on one Engine must submit with ``memory=`` so each
+        real task carries its own ledger. Returns True only when this Engine
+        now exposes ``memory`` as the default.
+        """
+        if self.memory.present and self.memory.value is not memory:
+            return False
+        already = (
+            self.memory.present and isinstance(memory, _BoundMemory)
+            and memory.runtime_state.present and memory.runtime_state.value is self
+        )
+        self.memory = Slot.of(memory)
+        self.memory_pools.update(str(pool) for pool in pools)
+        if self.memory_pools:
+            self._memory_pools_frozen = self._intern_pool_set(self.memory_pools)
+        self._memory_ledgers[id(memory)] = memory
+        if already:
+            # Re-binding the same ledger to the same root is a no-op: the
+            # capacity domain is already adopted and claimed here.
+            return True
+        if isinstance(memory, _RuntimeMemory):
+            try:
+                memory.bind_runtime(self)
+            except ValueError as error:
+                # A declared envelope whose fixed allocations exceed the
+                # physical die is over-subscribed, not an invalid runtime.
+                # Memory keeps its own real oom accounting; skip only the
+                # capacity domain so construction is not turned into a ledger
+                # failure. Any other binding conflict is still raised.
+                if "pool_capacity_invalid" not in str(error):
+                    raise
+                self.memory_ledger_error = Slot.of(str(error))
+        return True
+
+    def _intern_pool_set(self, pools: Iterable[str]) -> frozenset[str]:
+        """Return an Engine-owned exact ``frozenset[str]`` safe for native admission."""
+        raw_items = (pools,) if isinstance(pools, str) else tuple(pools)
+        if not raw_items:
+            return _EMPTY_FROZENSET
+        if any(type(pool) is not str for pool in raw_items):
+            return frozenset(str(pool) for pool in raw_items)
+        pool_key = tuple(sorted(set(raw_items)))
+        pools_frozen = self._engine_pool_sets.get(pool_key)
+        if pools_frozen is None:
+            pools_frozen = frozenset(pool_key)
+            if len(self._engine_pool_sets) < _ENGINE_POOL_SET_CACHE_LIMIT:
+                self._engine_pool_sets[pool_key] = pools_frozen
+                self._engine_pool_set_ids.add(id(pools_frozen))
+        return pools_frozen
+
+    @contextmanager
+    def memory_scope(
+        self, memory: Slot[_MemoryTracker] = EMPTY_SLOT, *, replica: int = 0, stage: int = 0,
+        pools: Iterable[str] = ("hbm",), bindings: _MemoryBindings = MappingProxyType({}),
+    ) -> Iterator[_MemoryContext]:
+        """Attach a real ledger and its bindings to tasks submitted inside this block."""
+        previous = self._memory_context
+        ledger = memory if memory.present else self.memory
+        if ledger.present:
+            self._memory_ledgers[id(ledger.value)] = ledger.value
+        pools_frozen = pools if type(pools) is frozenset else self._intern_pool_set(pools)
+        context = _MemoryContext(
+            ledger, pools_frozen, int(replica), int(stage), dict(bindings),
+        )
+        self._memory_context = Slot.of(context)
+        try:
+            yield context
+        finally:
+            self._memory_context = previous
+
+    def memory_grant(self, name: str) -> Slot[_MemoryGrantReceipt]:
+        """Return the live T08 binding for one granted allocation name."""
+        record = self._memory_grants.get(str(name))
+        if record is None:
+            return EMPTY_SLOT
+        receipt: _MemoryGrantReceipt = {
+            "name": str(name), "replica": record["replica"],
+            "ledger": record["ledger"], "binding": dict(record["binding"]),
+        }
+        return Slot.of(receipt)
+
+    def _allocation_frontier(self) -> _AllocationFrontier:
         """Cached ``(allocations, pools, grants)`` structural residue.
 
         Allocation occupancy and the persistent grant map only change when a
@@ -224,17 +799,19 @@ class _EnginePeriodicMixin:
         version = self._alloc_state_version
         if cached is not None and cached[0] == version:
             return cached[1], cached[2], cached[3]
-        allocation_shapes = {}
+        allocation_shapes: dict[tuple[str, float, tuple[int, ...]], int] = {}
         for item in self.allocations.values():
             allocation_shapes[(item.pool, item.size, item.units)] = (
                 allocation_shapes.get((item.pool, item.size, item.units), 0) + 1)
         allocations = tuple(sorted(
             (pool, size, units, count)
             for (pool, size, units), count in allocation_shapes.items()))
+        unit_usage: dict[str, list[tuple[int, float]]] = {}
+        for (pool, unit), amount in self.unit_allocated.items():
+            unit_usage.setdefault(pool, []).append((unit, round(amount, 12)))
         pools = tuple(sorted(
             (name, round(self.allocated.get(name, 0.0), 12),
-             tuple(sorted((unit, round(amount, 12)) for unit, amount
-                          in self.unit_allocated.get(name, {}).items())))
+             tuple(sorted(unit_usage.get(name, ()))))
             for name in self.pools))
         grants = tuple(sorted(
             (name, record["replica"],
@@ -245,7 +822,7 @@ class _EnginePeriodicMixin:
         self._periodic_alloc_cache = (version, allocations, pools, grants)
         return allocations, pools, grants
 
-    def _periodic_state(self, epoch: str | None = None) -> tuple:
+    def _periodic_state(self, epoch: str) -> tuple[Hashable, ...]:
         """Tile-index-independent exact structural view for the detector."""
         periodic_tasks = self._periodic_tasks
         periodic_runs = self._periodic_runs
@@ -254,6 +831,10 @@ class _EnginePeriodicMixin:
         digits = _TIME_ROUND_DIGITS
         task_entries = []
         for task in self._tasks.values():
+            tkey: tuple[Hashable, ...]
+            rem_tuple: tuple[tuple[str, float], ...]
+            caps_tuple: tuple[tuple[str, float], ...]
+            pl_tuple: tuple[tuple[str, tuple[int, ...]], ...]
             metadata = periodic_tasks.get(task.event.sequence)
             if metadata is not None:
                 run_id, tile, ordinal, kind = metadata
@@ -287,19 +868,19 @@ class _EnginePeriodicMixin:
             rel_dt = task.release - now
             rel_val = round_(rel_dt, digits) if rel_dt > 0.0 else 0.0
             if task.latency_from_first_service:
-                if task.first_service is None:
+                if not task.first_service.present:
                     lat_val = (
                         round_(task.latency, digits)
                         if task.latency > 0.0
-                        else (None if task.start is None else 0.0)
+                        else (None if task.event.started is None else 0.0)
                     )
                 else:
-                    lat_dt = task.first_service + task.latency - now
+                    lat_dt = task.first_service.value + task.latency - now
                     lat_val = round_(lat_dt, digits) if lat_dt > 0.0 else 0.0
-            elif task.start is None:
+            elif task.event.started is None:
                 lat_val = None
             else:
-                lat_dt = task.start + task.latency - now
+                lat_dt = task.event.started + task.latency - now
                 lat_val = round_(lat_dt, digits) if lat_dt > 0.0 else 0.0
             task_entries.append((
                 tkey, rem_tuple, task.waiting, rel_val, lat_val,
@@ -309,7 +890,7 @@ class _EnginePeriodicMixin:
         tasks = tuple(task_entries)
         runs = tuple(sorted(
             (run_id, run.get("phase_ordinal", 0), run.get("phase_end", 0),
-             tuple(run.get("slots", ())),
+             run.get("slots", ()),
              tuple(sorted((a.pool, a.size, a.units)
                           for a in run.get("persistent_allocations", ()))))
             for run_id, run in periodic_runs.items()))
@@ -319,10 +900,8 @@ class _EnginePeriodicMixin:
         # Keep the frozen 5-tuple adapter shape so engine_periodic can intern
         # the static task template. Memory budget/grants are structural too,
         # so they ride in the pool part rather than changing the outer arity.
-        pools = (*pools, ("@memory", 0.0,
-                          (((self._memory_epoch() if epoch is None else epoch), 0.0,
-                            (("grants", grants),))),))
-        return (tasks, runs, allocations, pools, releases)
+        pools_with_epoch = (*pools, ("@memory", 0.0, ((epoch, 0.0, (("grants", grants),)),)))
+        return (tasks, runs, allocations, pools_with_epoch, releases)
 
     def _memory_epoch(self) -> str:
         """Exact shared-budget generation for one settled frontier.
@@ -332,23 +911,13 @@ class _EnginePeriodicMixin:
         admission frontier invalidate the previous periodic proof.
         """
         ledgers = dict(self._memory_ledgers)
-        if self.memory is not None:
-            ledgers[id(self.memory)] = self.memory
+        if self.memory.present:
+            ledgers[id(self.memory.value)] = self.memory.value
 
-        def version(ledger):
-            value = getattr(ledger, "budget_version", None)
-            if value is not None:
-                return int(value)
-            pools = getattr(ledger, "pools", None)
-            if isinstance(pools, _AbcMapping):
-                return sum(int(getattr(pool, "budget_version", 0))
-                           for pool in pools.values())
-            return 0
-
-        parts = sorted(str(version(ledger)) for ledger in ledgers.values())
-        base = "mem:" + ":".join(parts or ("0",))
-        l2_dig = _admission_l2_digest(getattr(self, "_admission_memory_view", None))
-        return f"{base}|l2:{l2_dig}" if l2_dig else base
+        parts = [str(ledger.budget_version) for ledger in ledgers.values()]
+        base = "mem:" + ":".join(sorted(parts) or ("0",))
+        view = self._admission_memory_view.value if self._admission_memory_view.present else None
+        return f"{base}|l2:{view.residency_fingerprint()}" if view is not None else base
 
     def _progressable_periodic_run(self, periods: int) -> bool:
         """Cheap necessary condition for any further periodic evidence.
@@ -360,7 +929,7 @@ class _EnginePeriodicMixin:
         the observer must not pay a full structural validation for it.
         """
         for run in self._periodic_runs.values():
-            slots = tuple(run.get("slots", ()))
+            slots = run.get("slots", ())
             if not slots:
                 continue
             end = int(run.get("phase_end", run.get("total", 0)))
@@ -368,7 +937,7 @@ class _EnginePeriodicMixin:
                 return True
         return False
 
-    def _crossed_external_or_opaque(self, previous, stop_at: float) -> bool:
+    def _crossed_external_or_opaque(self, previous: _PeriodicObservation, stop_at: float) -> bool:
         """Did a real external task act inside the observed interval?
 
         Blocked downstream tasks (``waiting > 0``) and passive lease holders
@@ -378,7 +947,7 @@ class _EnginePeriodicMixin:
         in ``(previous_now, now]`` is tracked by a plain counter and always
         sets the flag.
         """
-        if self._external_completions > previous["external_completions"]:
+        if self._external_completions > previous.external_completions:
             return True
         if self._releases:
             stop_at = min(stop_at, self._releases[0][0])
@@ -397,10 +966,10 @@ class _EnginePeriodicMixin:
                 task = tasks.get(key)
                 if task is None or task.waiting > 0:
                     continue
-                if (task.start is not None and not task.remaining
+                if (task.event.started is not None and not task.remaining
                         and task.release > stop_at
-                        and (now >= task.start + task.latency
-                             or task.start + task.latency > stop_at)):
+                        and (now >= task.event.started + task.latency
+                             or task.event.started + task.latency > stop_at)):
                     continue
                 if bool(task.remaining) or bool(task.acquire) or bool(task.free):
                     return True
@@ -410,10 +979,10 @@ class _EnginePeriodicMixin:
             task = tasks.get(key)
             if task is None or task.waiting > 0:
                 continue
-            if (task.start is not None and not task.remaining
+            if (task.event.started is not None and not task.remaining
                     and task.release > stop_at
-                    and (now >= task.start + task.latency
-                         or task.start + task.latency > stop_at)):
+                    and (now >= task.event.started + task.latency
+                         or task.event.started + task.latency > stop_at)):
                 continue
             if bool(task.remaining) or bool(task.acquire) or bool(task.free):
                 return True
@@ -427,20 +996,21 @@ class _EnginePeriodicMixin:
         for key in self._latency_active:
             meta = periodic_tasks.get(key)
             if meta is not None:
-                run = periodic_runs.get(meta[0])
+                run_id, _, _, _ = meta
+                run = periodic_runs.get(run_id)
                 if run is not None and int(run.get("next", 0)) < int(run.get("phase_end", run.get("total", 0))):
                     continue
             task = self._tasks[key]
-            anchor = task.first_service if task.latency_from_first_service else task.start
+            anchor = (task.first_service.value if task.first_service.present else None) if task.latency_from_first_service else task.event.started
             if anchor is not None and anchor + task.latency > self.now:
                 horizon = min(horizon, anchor + task.latency)
         return horizon
 
-    def _periodic_runs_snapshot(self):
+    def _periodic_runs_snapshot(self) -> tuple[bool, int, _ActiveRuns]:
         """Single-pass summary over ``_periodic_runs`` avoiding repeated scans."""
         indexed = False
         total_slots = 0
-        active_items = []
+        active_items: _ActiveRuns = []
         for run_id, run in self._periodic_runs.items():
             if run.get("indexed") or run.get("live_read_fold"):
                 indexed = True
@@ -450,27 +1020,33 @@ class _EnginePeriodicMixin:
                 total_slots += len(slots)
                 active_items.append((run_id, run, slots))
         if len(active_items) > 1:
-            active_items.sort(key=lambda item: item[0])
+            active_items.sort(key=_active_run_sort_key)
         return indexed, total_slots, active_items
 
-    def _mark_periodic_epoch_stalled(self, detector) -> None:
+    def _mark_periodic_epoch_stalled(self, detector: CycleDetector) -> None:
         """Record an O(1) stall latch for the current active periodic epoch."""
         self._periodic_epoch_is_stalled = True
         self._periodic_stalled_seq = self._sequence
         self._periodic_stalled_completed = self.completed_count
         self._periodic_stalled_runs_len = len(self._periodic_runs)
-        self._periodic_stalled_detector = detector
+        self._periodic_stalled_detector = Slot.of(detector)
         self._periodic_stall_ext = self._external_completions
-        self._periodic_last = None
-        self._periodic_clock_step = None
+        self._periodic_last = EMPTY_SLOT
+        self._periodic_clock_step = EMPTY_SLOT
 
     def _periodic_epoch_still_stalled(self) -> bool:
         """Return True in O(1) while the stalled periodic epoch has not transitioned."""
         if not self._periodic_epoch_is_stalled:
             return False
         runs = self._periodic_runs
-        if (self._periodic_stalled_detector is not self._periodic_detector
-                or self._external_completions != self._periodic_stall_ext):
+        previous_detector = self._periodic_stalled_detector
+        active_detector = self._periodic_detector
+        same_detector = (
+            previous_detector.value is active_detector.value
+            if previous_detector.present and active_detector.present
+            else previous_detector.present == active_detector.present
+        )
+        if not same_detector or self._external_completions != self._periodic_stall_ext:
             self._periodic_epoch_is_stalled = False
             return False
         if (self._sequence == self._periodic_stalled_seq
@@ -478,7 +1054,7 @@ class _EnginePeriodicMixin:
                 and len(runs) == self._periodic_stalled_runs_len):
             return True
         epoch = self._periodic_stall_epoch
-        if epoch is None:
+        if not epoch:
             self._periodic_epoch_is_stalled = False
             return False
         active_count = 0
@@ -500,10 +1076,8 @@ class _EnginePeriodicMixin:
         self._periodic_stalled_runs_len = len(runs)
         return True
 
-    def _periodic_epoch_stalled(self, detector, active_items=None) -> bool:
+    def _periodic_epoch_stalled(self, detector: CycleDetector, active_items: _ActiveRuns) -> bool:
         """Return True once the active periodic epoch cannot match within ``max_lag``."""
-        if active_items is None:
-            _, _, active_items = self._periodic_runs_snapshot()
         epoch_key = tuple(
             (run_id, run.get("phase_ordinal", 0), run.get("phase_end", 0))
             for run_id, run, _ in active_items
@@ -530,8 +1104,8 @@ class _EnginePeriodicMixin:
             if (self._periodic_epoch_is_stalled
                     or self._periodic_stall_obs >= miss_budget
                     or self._periodic_no_issue_streak > issue_limit):
-                self._periodic_last = None
-                self._periodic_clock_step = None
+                self._periodic_last = EMPTY_SLOT
+                self._periodic_clock_step = EMPTY_SLOT
             self._periodic_epoch_is_stalled = False
             self._periodic_stall_epoch = epoch_key
             self._periodic_stall_ext = self._external_completions
@@ -552,15 +1126,9 @@ class _EnginePeriodicMixin:
         self._periodic_no_issue_streak = 0
         return False
 
-    def _ensure_periodic_detector(self, active_runs: int | None = None):
+    def _ensure_periodic_detector(self, active_runs: int) -> CycleDetector:
         """Return (or auto-size) the CycleDetector for the current active periodic run count."""
-        if active_runs is None:
-            active_runs = max(
-                1,
-                sum(1 for run in self._periodic_runs.values() if run.get("slots")),
-            )
-        else:
-            active_runs = max(1, active_runs)
+        active_runs = max(1, active_runs)
         required_lag = min(
             _MAX_PERIODIC_DETECTOR_LAG,
             max(_PERIODIC_BASE_MAX_LAG, active_runs * _PERIODIC_LAG_MULTIPLIER),
@@ -572,19 +1140,17 @@ class _EnginePeriodicMixin:
                 active_runs * _PERIODIC_HISTORY_BYTES_PER_RUN,
             ),
         )
-        detector = self._periodic_detector
+        detector = (self._periodic_detector.value if self._periodic_detector.present else None)
         if detector is None:
-            try:
-                from ..engine_periodic.detector import CycleDetector
-            except ImportError:
-                return None
+            from ..engine_periodic.detector import CycleDetector
+
             detector = CycleDetector(
                 max_lag=required_lag,
                 history_bytes_limit=required_bytes,
             )
-            self._periodic_detector = detector
+            self._periodic_detector = Slot.of(detector)
             self._periodic_detector_auto = True
-        elif getattr(self, "_periodic_detector_auto", False) and (
+        elif self._periodic_detector_auto and (
             detector.max_lag < required_lag
             or detector.history_bytes_limit < required_bytes
         ):
@@ -593,54 +1159,53 @@ class _EnginePeriodicMixin:
                 max_lag=max(detector.max_lag, required_lag),
                 history_bytes_limit=max(detector.history_bytes_limit, required_bytes),
             )
-            self._periodic_detector = detector
-            self._periodic_last = None
+            self._periodic_detector = Slot.of(detector)
+            self._periodic_last = EMPTY_SLOT
         return detector
 
-    def _periodic_wave_landmark(self, active_items=None):
+    def _periodic_wave_landmark(self, active_items: _ActiveRuns) -> _PeriodicLandmark:
         """Compute the issue-wave landmark (per-tile for 1 run; wave-aligned for >1 runs)."""
         stall_runs = max(1, len(self._periodic_stall_epoch))
         if stall_runs <= 1:
             return (self._periodic_stall_epoch, self._periodic_last_next_sum)
-        if active_items is None:
-            _, _, active_items = self._periodic_runs_snapshot()
         wave_cursor = None
         for _, run, _ in active_items:
             nxt = int(run.get("next", 0))
-            if nxt < int(run.get("phase_end", run.get("total", 0))):
-                if wave_cursor is None or nxt < wave_cursor:
-                    wave_cursor = nxt
+            if (nxt < int(run.get("phase_end", run.get("total", 0)))
+                    and (wave_cursor is None or nxt < wave_cursor)):
+                wave_cursor = nxt
         if wave_cursor is None:
             wave_cursor = self._periodic_last_next_sum
         wave_bucket = self._periodic_last_next_sum // stall_runs
         return (self._periodic_stall_epoch, wave_cursor, wave_bucket)
 
-    def _periodic_observe(self, stop_at: float):
+    def _periodic_observe(self, stop_at: float) -> Slot[CycleSkip]:
         """Read-only periodic frontier observation on the settled Engine."""
+        if self._periodic_graph_snapshot_blocked():
+            self._periodic_last = EMPTY_SLOT
+            return EMPTY_SLOT
         if not self._periodic_runs:
-            return None
+            return EMPTY_SLOT
         if len(self._tasks) > _MAX_PERIODIC_LIVE_TASKS:
-            return None
+            return EMPTY_SLOT
         if len(self._periodic_runs) > _MAX_PERIODIC_RUNS:
-            return None
+            return EMPTY_SLOT
         indexed, total_slots, active_items = self._periodic_runs_snapshot()
         if indexed:
             # G1 selects an indexed catalog by absolute panel. The ordered
             # phase cursor and cycle correspondence are only proven for the
             # legacy ordered template; G3 owns an exact indexed preflight.
             # Until then the ordinary exact Engine advance is authoritative.
-            self._periodic_last = None
-            self._periodic_detector = None
-            return None
+            self._periodic_last = EMPTY_SLOT
+            self._periodic_detector = EMPTY_SLOT
+            return EMPTY_SLOT
         # The detector validates the whole structural tuple recursively. Keep
         # this observation bounded to an active cohort that can actually be
         # compared; an oversized ordinary graph keeps the detailed Engine path
         # instead of paying O(live tasks) validation on every step.
         if total_slots > _MAX_PERIODIC_LIVE_SLOTS:
-            return None
+            return EMPTY_SLOT
         detector = self._ensure_periodic_detector(len(active_items))
-        if detector is None:
-            return None
         periods = detector.evidence_periods
         progressable = False
         for _, run, slots in active_items:
@@ -652,78 +1217,77 @@ class _EnginePeriodicMixin:
             # No run can reach the next comparable period, so no skip is
             # possible here.  Keep the measured interval baseline: the next
             # real observation then aggregates this whole span exactly.
-            return None
+            return EMPTY_SLOT
         if self._periodic_epoch_stalled(detector, active_items):
-            return None
-        if (self._periodic_last is not None
-                and self._external_completions
-                > self._periodic_last["external_completions"]):
+            return EMPTY_SLOT
+        previous = self._periodic_last
+        if previous.present and self._external_completions > previous.value.external_completions:
             # Discard the crossed interval so the next observation can start
             # fresh once external completions settle.
-            self._periodic_last = None
-            return None
-        previous = self._periodic_last
+            self._periodic_last = EMPTY_SLOT
+            return EMPTY_SLOT
         stop_at = self._periodic_stop(stop_at)
         landmark = self._periodic_wave_landmark(active_items)
-        clock_steps = None
-        if previous is not None:
-            clock_steps = previous["clock_steps"]
+        clock_steps: Slot[list[float]] = EMPTY_SLOT
+        if previous.present:
+            clock_steps = previous.value.clock_steps
             clock = self._periodic_clock_step
             active_runs = max(1, len(self._periodic_stall_epoch))
             clock_step_limit = min(
                 _MAX_PERIODIC_CLOCK_STEPS,
                 max(detector.max_lag, active_runs * _PERIODIC_CLOCK_STEPS_PER_RUN),
             )
-            if (clock_steps is not None and len(clock_steps) < clock_step_limit
-                    and clock is not None and clock[0] == self.advance_steps == previous["advance_steps"] + 1
-                    and not self._crossed_external_or_opaque(previous, stop_at)):
-                clock_steps.append(clock[1])
+            if (clock_steps.present and len(clock_steps.value) < clock_step_limit
+                    and clock.present and clock.value[0] == self.advance_steps == previous.value.advance_steps + 1
+                    and not self._crossed_external_or_opaque(previous.value, stop_at)):
+                clock_steps.value.append(clock.value[1])
             else:
-                clock_steps = None
+                clock_steps = EMPTY_SLOT
             # A valid cycle must issue tiles. Observe full structural evidence
             # at issue landmarks and retain the arithmetic of intermediate steps.
-            if landmark == previous["landmark"]:
-                previous["clock_steps"] = clock_steps
-                previous["advance_steps"] = self.advance_steps
-                return None
+            if landmark == previous.value.landmark:
+                previous.value.clock_steps = clock_steps
+                previous.value.advance_steps = self.advance_steps
+                return EMPTY_SLOT
         from ..engine_periodic.frontier import Cursor, IntervalDelta, SettledFrontier
         epoch = self._memory_epoch()
         state = self._periodic_state(epoch)
         cursors = tuple(
             Cursor(run_id, run.get("phase_ordinal", 0),
                    run.get("phase_end", 0), run.get("next", 0),
-                   run.get("finished", 0), tuple(run.get("slots", ())))
+                   run.get("finished", 0), run.get("slots", ()))
             for run_id, run in sorted(self._periodic_runs.items()))
         interval = None
-        if clock_steps:
-            issued = {
-                run_id: (run.get("next", 0) - previous["runs"].get(
+        if previous.present and clock_steps.present and clock_steps.value:
+            last = previous.value
+            issued: dict[Hashable, tuple[int, int]] = {
+                run_id: (run.get("next", 0) - last.runs.get(
                     run_id, (0, 0))[0],
-                    run.get("finished", 0) - previous["runs"].get(
+                    run.get("finished", 0) - last.runs.get(
                     run_id, (0, 0))[1])
                 for run_id, run in self._periodic_runs.items()
             }
             interval = IntervalDelta(
-                dt=max(0.0, self.now - previous["now"]),
+                dt=max(0.0, self.now - last.now),
                 issued_retired_by_run=issued,
-                sequence_count=max(0, self._sequence - previous["sequence"]),
-                service_by_resource=_counter_delta(self.serviced, previous["serviced"]),
-                busy_by_resource=_counter_delta(self.busy_ms, previous["busy"]),
-                deliveries_by_counter=_counter_delta(self.delivered, previous["delivered"]),
-                hbm_accounting=_counter_delta(self._hbm_accounting_serviced, previous["hbm_accounting"]),
-                clock_steps=tuple(clock_steps),
+                sequence_count=max(0, self._sequence - last.sequence),
+                service_by_resource=_counter_delta(self.serviced, last.serviced),
+                busy_by_resource=_counter_delta(self.busy_ms, last.busy),
+                deliveries_by_counter=_counter_delta(self.delivered, last.delivered),
+                hbm_accounting=_counter_delta(self._hbm_accounting_serviced, last.hbm_accounting),
+                clock_steps=tuple(clock_steps.value),
                 allocation_event_count=max(
                     0, self.allocation_event_count
-                    - previous["allocation_event_count"]),
-                per_unit_peaks=dict(self.peak_allocated),
+                    - last.allocation_event_count),
+                per_unit_peaks={pool: amount for pool, amount in self.peak_allocated.items()},
                 logical_completions=max(
-                    0, self.completed_count - previous["completed"]),
+                    0, self.completed_count - last.completed),
                 crossed_external_or_opaque=False,
             )
         frame = SettledFrontier(
             now=self.now, epoch=epoch, normalized_state=state,
             cursors=cursors, sequence=self._sequence)
-        skip = self._periodic_detector.observe(
+        skip = detector.observe(
             frame, interval, stop_at=stop_at)
         if skip is not None:
             self._periodic_epoch_is_stalled = False
@@ -732,20 +1296,25 @@ class _EnginePeriodicMixin:
             self._periodic_no_issue_streak = 0
         else:
             self._periodic_stall_obs += 1
-        self._periodic_last = {
-            "now": self.now, "sequence": self._sequence,
-            "serviced": dict(self.serviced), "busy": dict(self.busy_ms),
-            "delivered": dict(self.delivered), "hbm_accounting": dict(self._hbm_accounting_serviced),
-            "advance_steps": self.advance_steps, "clock_steps": [], "landmark": landmark,
-            "allocation_event_count": self.allocation_event_count,
-            "completed": self.completed_count,
-            "external_completions": self._external_completions,
-            "runs": {run_id: (run.get("next", 0), run.get("finished", 0))
-                     for run_id, run in self._periodic_runs.items()},
-        }
-        return skip
+        self._periodic_last = Slot.of(_PeriodicObservation(
+            now=self.now,
+            sequence=self._sequence,
+            serviced=dict(self.serviced),
+            busy=dict(self.busy_ms),
+            delivered=dict(self.delivered),
+            hbm_accounting=dict(self._hbm_accounting_serviced),
+            advance_steps=self.advance_steps,
+            clock_steps=Slot.of([]),
+            landmark=landmark,
+            allocation_event_count=self.allocation_event_count,
+            completed=self.completed_count,
+            external_completions=self._external_completions,
+            runs={run_id: (run.get("next", 0), run.get("finished", 0))
+                  for run_id, run in self._periodic_runs.items()},
+        ))
+        return EMPTY_SLOT if skip is None else Slot.of(skip)
 
-    def _apply_periodic_skip(self, skip) -> None:
+    def _apply_periodic_skip(self, skip: CycleSkip) -> None:
         """Apply one helper-approved skip to this Engine's live window.
 
         The helper's ``delta`` is per period; ``total_delta`` applies the exact
@@ -764,12 +1333,12 @@ class _EnginePeriodicMixin:
             dt = next_now - start_before
         else:
             next_now = start_before + dt
-        wave_rec = getattr(self, "_wave_recorder", None)
+        wave_rec = self._wave_recorder.value if self._wave_recorder.present else None
         wave_period_args = None
         if wave_rec is not None:
-            per_cycle = getattr(skip, "delta", None)
-            cycle_dt = float(per_cycle.dt) if per_cycle is not None else dt
-            cycle_count = int(getattr(skip, "cycles", 1) or 1)
+            per_cycle = skip.delta
+            cycle_dt = per_cycle.dt
+            cycle_count = skip.cycles
             svc_pat, ho_pat = wave_rec.extract_cycle_pattern(
                 start_before - cycle_dt, start_before,
             )
@@ -777,11 +1346,11 @@ class _EnginePeriodicMixin:
                 wave_period_args = (start_before, cycle_dt, cycle_count, svc_pat, ho_pat)
             elif any(
                 float(amt) > 0.0
-                for amt in dict(getattr(per_cycle, "busy_by_resource", None) or ()).values()
+                for amt in per_cycle.busy_by_resource.values()
             ):
                 raise ExecutionError("periodic_skip_missing_proved_cycle_pattern")
         self.now = next_now
-        if wave_period_args is not None:
+        if wave_rec is not None and wave_period_args is not None:
             a_ms, c_dt, c_cnt, svc_pat, ho_pat = wave_period_args
             wave_rec.on_period(
                 a_ms, c_dt, c_cnt,
@@ -813,11 +1382,12 @@ class _EnginePeriodicMixin:
                 counters[name] = _add_binary64_repeated(
                     counters.get(name, 0.0), float(amount), skip.cycles,
                 )
-        for pool, peak in dict(total.per_unit_peaks).items():
-            self.peak_allocated[pool] = max(
-                self.peak_allocated.get(pool, 0.0), float(peak))
+        for pool, peak in total.per_unit_peaks.items():
+            if not isinstance(pool, str):
+                raise ExecutionError(f"periodic_skip_pool_invalid:{pool!r}")
+            self.peak_allocated[pool] = max(self.peak_allocated.get(pool, 0.0), peak)
         for correspondence in skip.correspondence.runs:
-            run = self._periodic_runs.get(correspondence.run_id)
+            run = self._periodic_runs.get(correspondence.run_id) if isinstance(correspondence.run_id, (int, str)) else None
             if run is None:
                 continue
             run["phase_ordinal"] = correspondence.phase_ordinal
@@ -835,42 +1405,44 @@ class _EnginePeriodicMixin:
                 for tile in run["live_tiles"]))
         for sequence, (run_id, tile, ordinal, kind) in tuple(
                 self._periodic_tasks.items()):
-            correspondence = next(
+            run_match = next(
                 (item for item in skip.correspondence.runs
                  if item.run_id == run_id), None)
-            if correspondence is not None:
+            if run_match is not None:
                 self._periodic_tasks[sequence] = (
-                    run_id, tile + correspondence.tile_offset, ordinal, kind)
+                    run_id, tile + run_match.tile_offset, ordinal, kind)
         skipped_runs = {
             item.run_id
             for item in skip.correspondence.runs
             if item.tile_offset != 0
         }
-        for key, meta in self._periodic_tasks.items():
-            if meta[0] not in skipped_runs:
+        for key, (run_id, _, _, _) in self._periodic_tasks.items():
+            if run_id not in skipped_runs:
                 continue
             task = self._tasks[key]
-            if task.start is not None:
-                task.start += dt
-                task.event.started = task.start
-            if task.first_service is not None:
-                task.first_service += dt
-            if task.ready_at is not None:
-                task.ready_at += dt
-        self._periodic_last = None
+            if task.event.started is not None:
+                task.event.started += dt
+            if task.first_service.present:
+                task.first_service = Slot.of(task.first_service.value + dt)
+            if task.ready_at.present:
+                task.ready_at = Slot.of(task.ready_at.value + dt)
+        self._periodic_last = EMPTY_SLOT
 
-    def _is_live_fold_task(self, key: int, task) -> bool:
+    def _is_live_fold_task(self, key: int, task: _Task) -> bool:
         """Return True when ``task`` belongs to an active live-read-fold periodic run."""
         for run_id, run in self._periodic_runs.items():
-            if run.get("live_read_fold") and self._live_task_meta(key, task, {run_id}) is not None:
+            if run.get("live_read_fold") and self._live_task_meta(key, task, {run_id}).present:
                 return True
         return False
 
-    def _live_task_meta(self, key: int, task, skipped_runs: set):
+    def _live_task_meta(
+        self, key: int, task: _Task, skipped_runs: set[_RunId],
+    ) -> Slot[_PeriodicTask]:
         """Resolve ``(run_id, tile, ordinal, kind)`` for tracked or prefix-owned live-fold tasks."""
         meta = self._periodic_tasks.get(key)
         if meta is not None:
-            return meta if meta[0] in skipped_runs else None
+            run_id, _, _, _ = meta
+            return Slot.of(meta) if run_id in skipped_runs else EMPTY_SLOT
         ev_name = task.event.name
         for run_id in skipped_runs:
             run = self._periodic_runs.get(run_id)
@@ -880,19 +1452,19 @@ class _EnginePeriodicMixin:
                 if rest.startswith("p"):
                     sep = rest.find(":")
                     if sep > 1 and rest[1:sep].isdigit():
-                        return (run_id, int(rest[1:sep]), 0, rest[sep + 1:])
-        return None
+                        return Slot.of((run_id, int(rest[1:sep]), 0, rest[sep + 1:]))
+        return EMPTY_SLOT
 
-    def _live_frontier_exact_signature(self, skipped_runs: set) -> tuple:
+    def _live_frontier_exact_signature(self, skipped_runs: set[_RunId]) -> tuple[Hashable, ...]:
         """Exact bitwise structural frontier (NO float rounding) for live-read plateau cuts."""
         now = self.now
         periodic_runs = self._periodic_runs
         entries = []
         for key, task in self._tasks.items():
             meta = self._live_task_meta(key, task, skipped_runs)
-            if meta is None:
+            if not meta.present:
                 return ()
-            run_id, tile, ordinal, kind = meta
+            run_id, tile, ordinal, kind = meta.value
             run = periodic_runs.get(run_id)
             if run is None:
                 return ()
@@ -918,17 +1490,17 @@ class _EnginePeriodicMixin:
         return (tuple(entries), rates_sig, alloc_sig, pool_sig, grant_sig)
 
     def _live_read_skip_check_frontier(
-        self, skip, skipped_runs: set, eff_stop: float,
+        self, skip: CycleSkip, skipped_runs: set[_RunId], eff_stop: float,
     ) -> tuple[bool, float]:
         """Validate live tasks, releases, callbacks, targets, and run cursors before committing."""
         if (self._trace_maxlen != 0
-                or getattr(self, "_wave_recorder", None) is not None
-                or getattr(self, "_observers", None)
-                or getattr(self, "_inflight_l2_fills", None)
-                or getattr(self, "_inflight_writebacks", None)):
+                or self._wave_recorder.present
+                or self._observers
+                or self._inflight_l2_fills
+                or self._inflight_writebacks):
             return False, eff_stop
-        active_until = getattr(self, "_active_until", ())
-        safe_targets = getattr(self, "_live_skip_safe_targets", ())
+        active_until = self._active_until
+        safe_targets = self._live_skip_safe_targets
         for ev in active_until:
             if ev.done:
                 return False, eff_stop
@@ -936,36 +1508,36 @@ class _EnginePeriodicMixin:
                 return False, eff_stop
         for when, key in self._releases:
             task = self._tasks.get(key)
-            if task is None or self._live_task_meta(key, task, skipped_runs) is None:
+            if task is None or not self._live_task_meta(key, task, skipped_runs).present:
                 if when <= self.now:
                     return False, eff_stop
                 eff_stop = min(eff_stop, when)
         for key, task in self._tasks.items():
-            if self._live_task_meta(key, task, skipped_runs) is not None:
-                if task.callback is not None and not task.native_hook:
+            if self._live_task_meta(key, task, skipped_runs).present:
+                if task.callback.present and not task.native_hook:
                     return False, eff_stop
                 continue
             if task.waiting > 0:
-                if task.pending_preds and any(
+                if task.pending_preds.present and any(
                     (pt := self._tasks.get(ev.sequence)) is not None
-                    and self._live_task_meta(ev.sequence, pt, skipped_runs) is not None
-                    for ev in task.pending_preds
+                    and self._live_task_meta(ev.sequence, pt, skipped_runs).present
+                    for ev in task.pending_preds.value
                 ):
                     return False, eff_stop
                 continue
-            if (task.start is not None and not task.remaining
+            if (task.event.started is not None and not task.remaining
                     and task.release > eff_stop
-                    and (self.now >= task.start + task.latency or task.start + task.latency > eff_stop)):
+                    and (self.now >= task.event.started + task.latency or task.event.started + task.latency > eff_stop)):
                 continue
-            if bool(task.remaining) or bool(task.acquire) or bool(task.free) or task.callback is not None:
+            if bool(task.remaining) or bool(task.acquire) or bool(task.free) or task.callback.present:
                 return False, eff_stop
         return True, eff_stop
 
     def _try_apply_live_read_skip(
         self,
-        skip,
-        view,
-        completions: tuple[tuple[Any, int], ...],
+        skip: CycleSkip,
+        view: AdmissionMemoryView,
+        completions: tuple[tuple[MemoryAccessPattern, int], ...],
         *,
         stop_at: float,
     ) -> bool:
@@ -991,16 +1563,19 @@ class _EnginePeriodicMixin:
         for pattern, _ in completions:
             if view.pending_writebacks(pattern.die):
                 return False
-        skipped_runs = {item.run_id for item in skip.correspondence.runs if item.tile_offset != 0}
+        skipped_runs = {
+            item.run_id for item in skip.correspondence.runs
+            if item.tile_offset != 0 and isinstance(item.run_id, (int, str))
+        }
         if not skipped_runs:
             return False
-        eff_stop = min(float(stop_at), float(getattr(self, "_active_horizon", math.inf)), self._periodic_stop(float(stop_at)))
+        eff_stop = min(float(stop_at), self._active_horizon, self._periodic_stop(float(stop_at)))
         ok, eff_stop = self._live_read_skip_check_frontier(skip, skipped_runs, eff_stop)
         if not ok or eff_stop <= self.now:
             return False
         max_by_phase = skip.cycles
         for corr in skip.correspondence.runs:
-            run = self._periodic_runs.get(corr.run_id)
+            run = self._periodic_runs.get(corr.run_id) if isinstance(corr.run_id, (int, str)) else None
             if run is None:
                 return False
             if (int(run.get("phase_ordinal", 0)) != corr.phase_ordinal
@@ -1008,7 +1583,7 @@ class _EnginePeriodicMixin:
                     or int(run.get("next", 0)) != corr.next_issue_before
                     or int(run.get("finished", 0)) != corr.retired_before):
                 return False
-            stride = int(skip.tile_strides_by_run.get(corr.run_id, 0))
+            stride = int(skip.tile_strides_by_run[corr.run_id]) if corr.run_id in skip.tile_strides_by_run else 0
             if stride > 0:
                 rem_tiles = corr.phase_end_exclusive - corr.next_issue_before
                 if rem_tiles < stride:
@@ -1030,7 +1605,7 @@ class _EnginePeriodicMixin:
         if not math.isfinite(next_now) or next_now < start_before or next_now > eff_stop:
             return False
         dt = next_now - start_before
-        step_vecs = getattr(self, "_live_skip_step_vectors", None)
+        step_vecs = self._live_skip_step_vectors
         svc_steps = step_vecs.get("serviced", {}) if step_vecs else {}
         busy_steps = step_vecs.get("busy_ms", {}) if step_vecs else {}
         deliv_steps = step_vecs.get("delivered", {}) if step_vecs else {}
@@ -1080,14 +1655,16 @@ class _EnginePeriodicMixin:
             self.delivered[k] = val
         for k, val in new_hbm.items():
             self._hbm_accounting_serviced[k] = val
-        for pool, peak in dict(skip.delta.per_unit_peaks).items():
-            self.peak_allocated[pool] = max(self.peak_allocated.get(pool, 0.0), float(peak))
-        offsets_by_run: dict[Any, int] = {}
+        for pool, peak in skip.delta.per_unit_peaks.items():
+            if not isinstance(pool, str):
+                raise ExecutionError(f"periodic_skip_pool_invalid:{pool!r}")
+            self.peak_allocated[pool] = max(self.peak_allocated.get(pool, 0.0), peak)
+        offsets_by_run: dict[Hashable, int] = {}
         for corr in skip.correspondence.runs:
-            run = self._periodic_runs.get(corr.run_id)
+            run = self._periodic_runs.get(corr.run_id) if isinstance(corr.run_id, (int, str)) else None
             if run is None:
                 continue
-            stride = int(skip.tile_strides_by_run.get(corr.run_id, 0))
+            stride = int(skip.tile_strides_by_run[corr.run_id]) if corr.run_id in skip.tile_strides_by_run else 0
             offset = stride * admitted
             offsets_by_run[corr.run_id] = offset
             run["next"] = corr.next_issue_before + offset
@@ -1100,20 +1677,19 @@ class _EnginePeriodicMixin:
                 on_commit(admitted)
         for key, task in tuple(self._tasks.items()):
             meta = self._live_task_meta(key, task, skipped_runs)
-            if meta is None:
+            if not meta.present:
                 continue
-            run_id, tile, ordinal, kind = meta
-            offset = offsets_by_run.get(run_id, 0)
-            if offset:
-                self._periodic_tasks[key] = (run_id, tile + offset, ordinal, kind)
-            if task.start is not None:
-                task.start += dt
-                task.event.started = task.start
-            if task.first_service is not None:
-                task.first_service += dt
-            if task.ready_at is not None:
-                task.ready_at += dt
-        self._periodic_last = None
+            run_id, tile, ordinal, kind = meta.value
+            run_offset = offsets_by_run.get(run_id)
+            if run_offset:
+                self._periodic_tasks[key] = (run_id, tile + run_offset, ordinal, kind)
+            if task.event.started is not None:
+                task.event.started += dt
+            if task.first_service.present:
+                task.first_service = Slot.of(task.first_service.value + dt)
+            if task.ready_at.present:
+                task.ready_at = Slot.of(task.ready_at.value + dt)
+        self._periodic_last = EMPTY_SLOT
         self._live_read_skips_applied += 1
         self._live_read_skip_last_cycles = admitted
         return True
@@ -1124,26 +1700,29 @@ class _EnginePeriodicMixin:
             (rid, run) for rid, run in self._periodic_runs.items() if run.get("live_read_fold")
         ]
         if len(live_runs) != 1 or len(self._periodic_runs) != 1:
-            self._live_read_step_rec = None
+            self._live_read_step_rec = EMPTY_SLOT
             return False
         run_id, run = live_runs[0]
         if not run.get("plateau_eligible", False):
-            self._live_read_step_rec = None
+            self._live_read_step_rec = EMPTY_SLOT
             return False
         landmark = (int(run.get("finished", 0)), int(run.get("next", 0)))
         prev = run.get("_fold_prev")
+        view: AdmissionMemoryView = run["view"]
+        die = run.get("die")
+        die_filter = Slot.of(die) if isinstance(die, int) else EMPTY_SLOT
         if prev is None:
             sig = self._live_frontier_exact_signature({run_id})
             if not sig:
-                self._live_read_step_rec = None
+                self._live_read_step_rec = EMPTY_SLOT
                 return False
-            self._live_read_step_rec = {"clock": [], "serviced": {}, "busy_ms": {}, "delivered": {}, "hbm_accounting": {}}
+            self._live_read_step_rec = Slot.of({"clock": [], "serviced": {}, "busy_ms": {}, "delivered": {}, "hbm_accounting": {}})
             run["_fold_prev"] = (
                 landmark, sig, self.now, self._sequence,
                 self.allocation_event_count, self.completed_count,
                 self._external_completions, dict(self.serviced), dict(self.busy_ms),
                 dict(self.delivered), dict(self._hbm_accounting_serviced),
-                run.get("view").residency_fingerprint(run.get("die")),
+                view.residency_fingerprint(die_filter),
             )
             run["period_completions"].clear()
             if "obs_records" in run:
@@ -1153,15 +1732,13 @@ class _EnginePeriodicMixin:
             return False
         if (self._external_completions != prev[6]
                 or not run.get("plateau_eligible", False)
-                or self._live_read_step_rec is None):
-            run["_fold_prev"] = None
-            self._live_read_step_rec = None
+                or not self._live_read_step_rec.present):
+            run.pop("_fold_prev", None)
+            self._live_read_step_rec = EMPTY_SLOT
             return False
-        rec = self._live_read_step_rec
+        rec = self._live_read_step_rec.value if self._live_read_step_rec.present else None
         sig = self._live_frontier_exact_signature({run_id})
-        view = run.get("view")
-        die = run.get("die")
-        fp = view.residency_fingerprint(die)
+        fp = view.residency_fingerprint(die_filter)
         p_issued = landmark[1] - prev[0][1]
         p_retired = landmark[0] - prev[0][0]
         obs_comps = tuple(run["period_completions"])
@@ -1171,14 +1748,13 @@ class _EnginePeriodicMixin:
             rem_cycles = (int(run["phase_end"]) - landmark[1]) // p_issued
             dt_obs = self.now - prev[2]
             seq_stride = self._sequence - prev[3]
-            if rem_cycles >= 1 and dt_obs > 0.0 and seq_stride >= 1:
-                if self._try_commit_observed_live_fold(
-                    run_id, run, prev, landmark, p_issued, p_retired, rem_cycles,
-                    dt_obs, seq_stride, rec, obs_comps, view, horizon,
-                ):
-                    return True
+            if rem_cycles >= 1 and dt_obs > 0.0 and seq_stride >= 1 and self._try_commit_observed_live_fold(
+                run_id, run, prev, landmark, p_issued, p_retired, rem_cycles,
+                dt_obs, seq_stride, rec, obs_comps, view, horizon,
+            ):
+                return True
         if sig:
-            self._live_read_step_rec = {"clock": [], "serviced": {}, "busy_ms": {}, "delivered": {}, "hbm_accounting": {}}
+            self._live_read_step_rec = Slot.of({"clock": [], "serviced": {}, "busy_ms": {}, "delivered": {}, "hbm_accounting": {}})
             run["_fold_prev"] = (
                 landmark, sig, self.now, self._sequence,
                 self.allocation_event_count, self.completed_count,
@@ -1189,15 +1765,24 @@ class _EnginePeriodicMixin:
             if "obs_records" in run:
                 run["obs_records"].clear()
         else:
-            run["_fold_prev"] = None
-            self._live_read_step_rec = None
+            run.pop("_fold_prev", None)
+            self._live_read_step_rec = EMPTY_SLOT
         return False
 
     def _try_commit_observed_live_fold(
-        self, run_id, run, prev, landmark, p_issued: int, p_retired: int, rem_cycles: int,
-        dt_obs: float, seq_stride: int, rec: dict, obs_comps: tuple, view, horizon: float,
+        self, run_id: _RunId, run: _PeriodicRun, prev: _LiveFoldBaseline,
+        landmark: tuple[int, int], p_issued: int, p_retired: int, rem_cycles: int,
+        dt_obs: float, seq_stride: int, rec: _LiveStepRecord,
+        obs_comps: tuple[tuple[MemoryAccessPattern, int], ...],
+        view: AdmissionMemoryView, horizon: float,
     ) -> bool:
-        from ..engine_periodic.frontier import CycleCorrespondence, CycleSkip, IntervalDelta, RunCorrespondence, WindowTile
+        from ..engine_periodic.frontier import (
+            CycleCorrespondence,
+            CycleSkip,
+            IntervalDelta,
+            RunCorrespondence,
+            WindowTile,
+        )
 
         shifted_comps = tuple(
             (
@@ -1222,11 +1807,12 @@ class _EnginePeriodicMixin:
             hbm_accounting=_counter_delta(self._hbm_accounting_serviced, prev[10]),
             clock_steps=tuple(rec["clock"]),
             allocation_event_count=max(0, self.allocation_event_count - prev[4]),
-            per_unit_peaks=dict(self.peak_allocated),
+            per_unit_peaks={pool: amount for pool, amount in self.peak_allocated.items()},
             logical_completions=max(0, self.completed_count - prev[5]),
             crossed_external_or_opaque=False,
         )
         offset = rem_cycles * p_issued
+        offsets: dict[Hashable, int] = {run_id: offset}
         corr = CycleCorrespondence(
             runs=(RunCorrespondence(
                 run_id=run_id, phase_ordinal=int(run.get("phase_ordinal", 0)),
@@ -1235,9 +1821,9 @@ class _EnginePeriodicMixin:
                 retired_before=landmark[0], retired_after=landmark[0] + offset,
                 tile_offset=offset, finished_offset=offset,
             ),),
-            window=tuple(WindowTile(run_id, t, t + offset) for t in sorted(run.get("live_tiles", ()))),
+            window=tuple(WindowTile(run_id, t, t + offset) for t in sorted(run.get("live_tiles", set()))),
             event_sequence_offset=rem_cycles * seq_stride,
-            tile_offset_by_run={run_id: offset},
+            tile_offset_by_run=offsets,
         )
         skip = CycleSkip(
             cycles=rem_cycles, period=dt_obs,
@@ -1245,469 +1831,21 @@ class _EnginePeriodicMixin:
             seq_stride=seq_stride, delta=delta, correspondence=corr,
         )
         self._live_skip_step_vectors = {
-            k: {rk: tuple(rv) for rk, rv in v.items()}
-            for k, v in rec.items() if k != "clock"
+            "serviced": {row: tuple(values) for row, values in rec["serviced"].items()},
+            "busy_ms": {row: tuple(values) for row, values in rec["busy_ms"].items()},
+            "delivered": {row: tuple(values) for row, values in rec["delivered"].items()},
+            "hbm_accounting": {row: tuple(values) for row, values in rec["hbm_accounting"].items()},
         }
         try:
             applied = self._try_apply_live_read_skip(skip, view, shifted_comps, stop_at=horizon)
         finally:
-            self._live_skip_step_vectors = None
+            self._live_skip_step_vectors = {}
         if applied:
-            run["_fold_prev"] = None
+            run.pop("_fold_prev", None)
             run["period_completions"].clear()
-            self._live_read_step_rec = None
+            self._live_read_step_rec = EMPTY_SLOT
             return True
         return False
-
-
-from contextlib import contextmanager
-from contextvars import ContextVar
-import ctypes
-import heapq
-import math
-import time
-from typing import Any, Mapping, Sequence
-
-from ..runtime.coupled import coupled_rates, _coupled_pair_fast
-from ..ownership import unit_rates
-from .arbiter import component_rates, _fast_eligible_task
-from ._engine_hbm_bus import _hbm_entry_done_since_bind, _sync_task_hbm_accounting
-from .contracts import (
-    AllocationBinding, AllocationKey, BindingFrame, EventKey, OccurrenceKey,
-    PortBinding, Submission,
-)
-from .engine_catalog import _EngineCatalogMixin
-from .engine_lifecycle import _EngineLifecycleMixin
-from .engine_pair_cached import _EnginePairCachedMixin
-from .engine_pair_fast import _EnginePairFastMixin
-from .engine_prepare import _EnginePrepareMixin
-from .engine_solo_step import _EngineSoloStepMixin, _emit_wave_service
-from .engine_submit import _EngineSubmitMixin
-from .engine_types import (
-    Allocation, Event, ExecutionError, PreparedStage, Resource,
-    _EMPTY_CAPS, _EMPTY_FROZENSET, _EMPTY_METADATA, _EMPTY_PLACEMENT,
-    _EMPTY_TASK, _FULL_FINITE_PREFLIGHT, _PreparedTask, _Task,
-    _binding_for, _chain_callbacks, _compute_pool_unit_masks,
-    _memory_binding, _structural_value, _units_to_mask,
-)
-from .state import RuntimeState
-
-
-def _stop_window(now: float, horizon: float, releases, latency_active, tasks) -> float:
-    dt = horizon - now
-    if releases:
-        rel_dt = releases[0][0] - now
-        if rel_dt < dt:
-            dt = rel_dt
-    if latency_active:
-        if len(latency_active) == 1:
-            ltask = tasks[next(iter(latency_active))]
-            anchor = ltask.first_service if ltask.latency_from_first_service else ltask.start
-            if anchor is not None and anchor + ltask.latency > now:
-                lat_dt = anchor + ltask.latency - now
-                if lat_dt < dt:
-                    dt = lat_dt
-        else:
-            for lkey in latency_active:
-                ltask = tasks[lkey]
-                anchor = ltask.first_service if ltask.latency_from_first_service else ltask.start
-                if anchor is not None and anchor + ltask.latency > now:
-                    lat_dt = anchor + ltask.latency - now
-                    if lat_dt < dt:
-                        dt = lat_dt
-    return dt
-
-
-def _completed_targets(until_tuple, until_two_0, until_two_1, first):
-    if until_two_0 is not None:
-        d0 = until_two_0.time is not None
-        d1 = until_two_1.time is not None
-        if d0 and d1:
-            return until_tuple, True
-        if d0 or d1:
-            complete = (until_two_0,) if d0 else (until_two_1,)
-            if first:
-                return complete, True
-        else:
-            complete = ()
-    elif first:
-        complete = ()
-        for event in until_tuple:
-            if event.time is not None:
-                return tuple(ev for ev in until_tuple if ev.time is not None), True
-    else:
-        complete = tuple(ev for ev in until_tuple if ev.time is not None)
-        if len(complete) == len(until_tuple):
-            return complete, True
-    return complete, False
-
-
-DEADLINE_POLL_MASK = 255
-#: Cooperative per-candidate/outer sweep deadline.  Every pricing loop polls
-#: this value; no signal handler, thread or subprocess is involved.
-ACTIVE_DEADLINE_MONO: ContextVar[float | None] = ContextVar(
-    "mindie_sim_deadline_mono", default=None)
-
-
-def check_active_deadline() -> None:
-    deadline = ACTIVE_DEADLINE_MONO.get()
-    if deadline is not None and time.monotonic() > deadline:
-        raise SimulationDeadlineExceeded("simulation_deadline_exceeded")
-
-
-_CACHED_MIXED_PLAN_KIND = 3
-_CACHED_MIXED_REM_IDX = 6
-_TRIPLE_ACTIVE_COUNT = 3
-
-_COHORT_PRUNE_FACTOR = 2
-_NATIVE_EPOCH_STEP_LIMIT = 1 << 20
-_STALL_NAME_LIMIT = 300
-_SERVICE_ROUNDING_ULPS = 4
-
-#: Default no-progress guard of one Engine advance (structural, not physics).
-DEFAULT_ZERO_PROGRESS_LIMIT = 100_000
-
-
-class Engine(
-    _EnginePrepareMixin, _EngineSubmitMixin, _EngineLifecycleMixin,
-    _EnginePeriodicMixin, _EnginePairCachedMixin, _EnginePairFastMixin,
-    _EngineSoloStepMixin, _EngineCatalogMixin, RuntimeState,
-):
-    """One clock and one mutable causal root; see module invariants."""
-
-    def __init__(
-        self, resources: Sequence[Resource], *,
-        pools: Mapping[str, float] | None = None, trace_limit: int = 0,
-        pool_units: Mapping[str, int] | None = None,
-        zero_progress_limit: int = DEFAULT_ZERO_PROGRESS_LIMIT,
-        backend: str | None = None, accel_eager_attach: bool = False,
-    ):
-        if not isinstance(zero_progress_limit, int) or isinstance(
-                zero_progress_limit, bool) or zero_progress_limit < 1:
-            raise ExecutionError("zero_progress_limit_invalid")
-        resource_map = {}
-        for resource in resources:
-            if not isinstance(resource, Resource):
-                raise ExecutionError("resource_requires_Resource")
-            if resource.name in resource_map:
-                raise ExecutionError(f"resource_already_declared:{resource.name}")
-            resource_map[resource.name] = resource
-        super().__init__(
-            resources=resource_map, pools=pools, trace_limit=trace_limit,
-            pool_units=pool_units, zero_progress_limit=zero_progress_limit)
-        self._memory_context: dict | None = None
-        self._memory_context_fast: tuple | None = None
-        self._stage_id_prepared: dict[int, tuple[Any, _PreparedTask]] = {}
-        self._stage_proto_prepared: dict[tuple, tuple] = {}
-        self._compiled_programs: dict[int, tuple[Any, Any]] = {}
-        self._seen_floor_peaks: set[int] = set()
-        self._next_static_id: int = 0
-        self._partial_placed_live: dict[str, int] = {}
-        self._validated_placements: dict[int, tuple[Any, dict[str, tuple[int, ...]], bool]] = {}
-        self._empty_task: _PreparedTask = _EMPTY_TASK
-        self.memory_ledger_error: str | None = None
-        from .accel_bridge import make_backend
-        self._accel, self._accel_telemetry = make_backend(
-            backend, eager_attach=bool(accel_eager_attach))
-        self._fifo_live = 0
-        self._inline_blocked = 0
-        self._fifo_names: frozenset[str] = frozenset()
-        self._fifo_resource_count = -1
-        self._native_slots: dict[int, int] = {}
-        self._native_seqs: set[int] = set()
-        self._native_active = 0
-        self._native_seeded = False
-        self._wave_recorder = None
-        self._admission_memory_view = None
-        self._allocation_versions: dict[str, int] = {}
-        self._resource_version: int = 0
-        self._hbm_bus_aliases: dict[str, Any] = {}
-        self._hbm_bus_epoch: int = 0
-        self._hbm_acct_live: int = 0
-        self._hbm_accounting_serviced: dict[str, float] = {}
-        self._periodic_clock_step: tuple[int, float] | None = None
-        self._periodic_epoch_is_stalled: bool = False
-        self._periodic_stalled_seq: int = -1
-        self._periodic_stalled_completed: int = -1
-        self._periodic_stalled_runs_len: int = -1
-        self._periodic_stalled_detector: Any = None
-        self._periodic_stall_ext: int = 0
-        self._active_until: tuple[Event, ...] = ()
-        self._active_horizon: float = math.inf
-        self._deferred_wave_hooks: list[Any] = []
-        self._live_skip_safe_targets: set[int] = set()
-        self._live_read_step_rec: dict[str, Any] | None = None
-        self._live_skip_step_vectors: dict[str, Any] | None = None
-        self._live_read_skips_applied: int = 0
-        self._live_read_skip_last_cycles: int = 0
-        self._cohort_active: int = 0
-        self._cohort_live_seqs: set[int] = set()
-        self._cohort_checked_seq: int = 0
-        self._pending_hbm_retrofits: dict[str, tuple[Any, bool]] = {}
-        self._discover_hbm_bus_aliases()
-        if self._accel is not None and getattr(self._accel, "mode", "") == "c":
-            self._accel.try_attach(self)
-
-    def attach_wave_recorder(self, recorder) -> None:
-        """Attach a read-only ``WaveRecorder`` observer without altering schedules."""
-        self._wave_recorder = recorder
-        if recorder is not None:
-            for rname in self.resources:
-                recorder.register_pipe(rname)
-
-    def detach_wave_recorder(self):
-        """Detach and return any active ``WaveRecorder`` observer."""
-        recorder = self._wave_recorder
-        self._wave_recorder = None
-        return recorder
-
-    @property
-    def admission_memory_view(self):
-        """Return the canonical per-die ``AdmissionMemoryView`` attached to this Engine."""
-        return self._admission_memory_view
-
-    def attach_admission_memory_view(self, view) -> None:
-        """Attach the canonical per-die ``AdmissionMemoryView`` for L2 state tracking."""
-        self._admission_memory_view = view
-
-    def bump_allocation_version(self, allocation_id: str) -> int:
-        """Advance and return the monotonic version counter for ``allocation_id``."""
-        key = str(allocation_id)
-        ver = self._allocation_versions.get(key, 0) + 1
-        self._allocation_versions[key] = ver
-        return ver
-
-    @property
-    def accel_backend(self) -> str:
-        if self._accel is None:
-            return self._accel_telemetry["accel_backend"]
-        return self._accel.status()["accel_backend"]
-
-    @property
-    def accel_reason(self):
-        if self._accel is None:
-            return self._accel_telemetry.get("backend_reason")
-        return self._accel.status().get("backend_reason")
-
-    def accel_status(self) -> dict:
-        status = dict(self._accel_telemetry)
-        if self._accel is not None:
-            status.update(self._accel.status())
-        status["accel_backend"] = self.accel_backend
-        status["backend_reason"] = self.accel_reason
-        status["fallback_reason"] = status.get("fallback_reason", self.accel_reason)
-        # ``advance_steps`` counts every integration step of this Engine; the
-        # kernel reports how many of them it performed.  Their difference is the
-        # honest Python step count, never a build-availability guess.
-        native = int(status.get("native_steps") or 0)
-        status["native_steps"] = native
-        status["python_steps"] = max(0, int(self.advance_steps) - native)
-        status.setdefault("requested", self._accel_telemetry.get("requested"))
-        return status
-
-    def close(self) -> None:
-        """Release the native accelerator arena and transient scheduler caches immediately."""
-        if self._accel is not None:
-            self._accel_telemetry = self.accel_status()
-            self._accel.close()
-            self._accel = None
-        from .accel_terms import release_wave_context
-        release_wave_context(self)
-        self._clear_prepared_caches()
-
-    def _frontier_next_release(self) -> float:
-        return self._releases[0][0] if self._releases else math.inf
-
-    def _native_deliver(self, sequence: int) -> None:
-        if self._accel is not None and sequence in self._native_slots:
-            self._accel.deliver.append(sequence)
-
-    def _complete_native(self, task: _Task, moment: float) -> None:
-        self._complete(task, moment=moment, native=True)
-
-    def fifo_resource_names(self) -> frozenset[str]:
-        """Declared ``fifo`` resource names, memoized on the resource count."""
-        if len(self.resources) != self._fifo_resource_count:
-            self._fifo_names = frozenset(
-                name for name, resource in self.resources.items()
-                if resource.policy == "fifo")
-            self._fifo_resource_count = len(self.resources)
-        return self._fifo_names
-
-    def task_blocks_native(self, task: _Task) -> bool:
-        """True when one live row can never be mirrored by the kernel.
-
-        A cheap, exact-at-submission predicate: allocation bookkeeping needs a
-        Python start boundary, an ordinary completion callback needs a Python
-        completion, and an occurrence row owns Python metrics.  A zero count is
-        the necessary condition for adopting a frontier, so a positive one lets
-        every later re-adoption attempt return in constant time instead of
-        auditing thousands of rows.
-        """
-        if (task.acquire or task.free or task.allocation_demands
-                or task.start_callback is not None or task.latency_from_first_service):
-            return True
-        if task.callback is not None and not task.native_hook:
-            return True
-        return bool(task.metadata) and "occurrence" in task.metadata
-
-    def task_uses_fifo(self, task: _Task) -> bool:
-        """True when this row can be ordered by a FIFO resource."""
-        names = self.fifo_resource_names()
-        if not names:
-            return False
-        demand = task.demand
-        if not demand:
-            return False
-        for name in demand:
-            if name in names:
-                return True
-        return False
-
-    def extend(self, resources=(), pools=None, pool_units=None, *, _discover_hbm: bool = True):
-        """Add a disjoint physical pool to the same virtual clock.
-
-        A second ``Execution``/``Memory`` binding may re-declare the exact
-        resources and pools an adopted Engine already owns.  Re-declaration is
-        accepted only when the declaration is identical; a different rate,
-        policy, unit count or capacity is still a real conflict and raises.
-        """
-        added_resource = False
-        for resource in resources:
-            existing = self.resources.get(resource.name)
-            if existing is not None:
-                if existing != resource:
-                    raise ExecutionError(
-                        f"resource_redeclared_differently:{resource.name}")
-                continue
-            self.resources[resource.name] = resource
-            self.serviced[resource.name] = self.busy_ms[resource.name] = 0
-            added_resource = True
-        for name, capacity in (pools or {}).items():
-            units = (pool_units or {}).get(name, 1)
-            if name in self.pools:
-                if self.pools[name] != capacity or self.pool_units[name] != units:
-                    raise ExecutionError(f"pool_redeclared_differently:{name}")
-                continue
-            self.pools[name] = capacity
-            self.pool_units[name] = units
-            self.allocated[name] = self.peak_allocated[name] = 0
-            self._pool_unit_masks[name] = 0
-            self._alloc_state_version += 1
-        self._seen_floor_peaks.clear()
-        self._clear_prepared_caches()
-        if added_resource:
-            self._resource_version += 1
-            if _discover_hbm:
-                self._discover_hbm_bus_aliases()
-        if (added_resource and self._accel is not None
-                and self._accel.enabled
-                and not self._tasks and not self._native_slots):
-            self._accel.enabled = False
-            self._accel.try_attach(self)
-
-    def bind_memory(self, memory, *, pools: Sequence[str] = ("hbm",)) -> bool:
-        """Idempotently bind the single default ledger for this Engine.
-
-        A different already-bound ledger is never overwritten; callers that
-        need PD endpoints on one Engine must submit with ``memory=`` so each
-        real task carries its own ledger. Returns True only when this Engine
-        now exposes ``memory`` as the default.
-        """
-        if memory is None:
-            return self.memory is None
-        if self.memory is not None and self.memory is not memory:
-            return False
-        already = (self.memory is memory
-                   and getattr(memory, "runtime_state", None) is self)
-        self.memory = memory
-        self.memory_pools.update(str(pool) for pool in pools)
-        if self.memory_pools:
-            self._memory_pools_frozen = self._intern_pool_set(self.memory_pools)
-        self._memory_ledgers[id(memory)] = memory
-        if already:
-            # Re-binding the same ledger to the same root is a no-op: the
-            # capacity domain is already adopted and claimed here.
-            return True
-        binder = getattr(memory, "bind_runtime", None)
-        if binder is not None:
-            try:
-                binder(self)
-            except ValueError as error:
-                # A declared envelope whose fixed allocations exceed the
-                # physical die is over-subscribed, not an invalid runtime.
-                # Memory keeps its own real oom accounting; skip only the
-                # capacity domain so construction is not turned into a ledger
-                # failure. Any other binding conflict is still raised.
-                if "pool_capacity_invalid" not in str(error):
-                    raise
-                self.memory_ledger_error = str(error)
-        return True
-
-    def _intern_pool_set(self, pools: Sequence[str]) -> frozenset[str]:
-        """Return an Engine-owned exact ``frozenset[str]`` safe for native admission."""
-        raw_items = (pools,) if isinstance(pools, str) else tuple(pools)
-        if not raw_items:
-            return _EMPTY_FROZENSET
-        if any(type(pool) is not str for pool in raw_items):
-            return frozenset(str(pool) for pool in raw_items)
-        pool_key = tuple(sorted(set(raw_items)))
-        pools_frozen = self._engine_pool_sets.get(pool_key)
-        if pools_frozen is None:
-            pools_frozen = frozenset(pool_key)
-            if len(self._engine_pool_sets) < _ENGINE_POOL_SET_CACHE_LIMIT:
-                self._engine_pool_sets[pool_key] = pools_frozen
-                self._engine_pool_set_ids.add(id(pools_frozen))
-        return pools_frozen
-
-    @contextmanager
-    def memory_scope(self, memory=None, *, replica: int = 0, stage: int = 0,
-                     pools: Sequence[str] = ("hbm",), bindings=None):
-        """Attach a real ledger/binding to tasks submitted inside this block.
-
-        ``program.start``/``Stage.submit`` are T01/T10 interfaces without a
-        memory parameter. This explicit, short-lived scope is captured into
-        each ``_Task`` at submission, so later advance steps and a second
-        conductor on the same Engine cannot rewrite an earlier task's ledger.
-        """
-        previous = self._memory_context
-        previous_fast = self._memory_context_fast
-        ledger = memory if memory is not None else self.memory
-        if ledger is not None:
-            self._memory_ledgers[id(ledger)] = ledger
-        if pools.__class__ is frozenset:
-            pools_frozen = pools
-        else:
-            pools_frozen = self._intern_pool_set(pools)
-        norm_bindings = dict(bindings) if bindings else {}
-        rep_i = int(replica)
-        stg_i = int(stage)
-        context = {
-            "memory": ledger,
-            "pools": pools_frozen,
-            "replica": rep_i, "stage": stg_i,
-            "bindings": norm_bindings,
-        }
-        self._memory_context = context
-        self._memory_context_fast = (
-            ledger, pools_frozen, norm_bindings if norm_bindings else None,
-            rep_i, stg_i,
-        )
-        try:
-            yield context
-        finally:
-            self._memory_context = previous
-            self._memory_context_fast = previous_fast
-
-    def memory_grant(self, name: str) -> dict | None:
-        """Return the live T08 binding for one granted allocation name."""
-        record = self._memory_grants.get(str(name))
-        if record is None:
-            return None
-        return {
-            "name": str(name), "replica": record["replica"],
-            "ledger": record["ledger"], "binding": dict(record["binding"]),
-        }
 
     def _sync_cohort_active(self) -> int:
         """O(min(|active|, |live_cohorts|)) amortized count of active ``cohort_size > 1`` tasks."""
@@ -1717,8 +1855,8 @@ class Engine(
         tasks = self._tasks
         if cur_seq > prev_seq:
             if prev_seq == 0 or (cur_seq - prev_seq) > len(tasks):
-                for seq, task in tasks.items():
-                    if task.cohort_size > 1:
+                for seq, active_task in tasks.items():
+                    if active_task.cohort_size > 1:
                         live.add(seq)
             else:
                 for seq in range(prev_seq + 1, cur_seq + 1):
@@ -1777,34 +1915,36 @@ class Engine(
     def _rates(
         self,
         *,
-        owner_rates_out: dict[str, dict[int, tuple[tuple[int, float], ...]]] | None = None,
+        owner_rates_out: Slot[_OwnerRates] = EMPTY_SLOT,
     ) -> dict[str, dict[int, float]]:
         return component_rates(
             self.resources, self._tasks, self._active,
-            coupled_solver=coupled_rates,
+            coupled_solver=Slot.of(_solve_coupled),
+            single_solver=Slot.of(_solve_coupled_single),
+            pair_solver=Slot.of(_component_pair_rates),
             coupled_active=self._coupled_active,
             placed_active=self._placed_active,
-            allow_native=self._accel is not None,
+            allow_native=self._accel.present,
             owner_rates_out=owner_rates_out)
 
+    @memoized_operation
     def advance(
         self, *, until: Sequence[Event] = (), horizon: float = math.inf,
-        first: bool = True, max_steps: int | None = None,
+        first: bool = True, max_steps: Slot[int] = EMPTY_SLOT,
     ) -> tuple[Event, ...]:
         """[Cohesive-Pipeline] Advance to a target completion or arrival without skipping releases."""
-        if self._accel is not None and self._accel.applying:
+        if self._accel.present and self._accel.value.applying:
             raise ExecutionError("reentrant_native_call")
         if horizon < self.now:
             raise ExecutionError("time_cannot_move_backwards")
-        if max_steps is not None and (not isinstance(max_steps, int)
-                                      or isinstance(max_steps, bool)
-                                      or max_steps < 1):
-            raise ExecutionError("max_steps_invalid")
-        until_tuple = until if until.__class__ is tuple else tuple(until)
+        if max_steps.present:
+            limit = max_steps.value
+            if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+                raise ExecutionError("max_steps_invalid")
+        until_tuple = tuple(until)
         n_until = len(until_tuple)
         until_one = until_tuple[0] if n_until == 1 else None
-        until_two_0 = until_tuple[0] if n_until == 2 else None
-        until_two_1 = until_tuple[1] if n_until == 2 else None
+        until_pair = Slot.of((until_tuple[0], until_tuple[1])) if n_until == 2 else EMPTY_SLOT
         self.advance_calls += 1
         steps = 0
         active = self._active
@@ -1825,9 +1965,9 @@ class Engine(
         self._active_horizon = horizon
         try:
             while True:
-                if (steps & DEADLINE_POLL_MASK) == 0 and ACTIVE_DEADLINE_MONO.get() is not None:
+                if (steps & DEADLINE_POLL_MASK) == 0 and ACTIVE_DEADLINE_MONO.get().present:
                     check_active_deadline()
-                accel = self._accel
+                accel = self._accel.value if self._accel.present else None
                 if accel is not None and accel.start_conflict(self, until_tuple):
                     accel.disable(self, "start_boundary")
                     accel.made_progress = True
@@ -1835,10 +1975,9 @@ class Engine(
                 if until_one is not None:
                     if until_one.time is not None:
                         return until_tuple
-                    complete = ()
+                    complete: tuple[Event, ...] = ()
                 elif n_until:
-                    complete, reached = _completed_targets(
-                        until_tuple, until_two_0, until_two_1, first)
+                    complete, reached = _completed_targets(until_tuple, until_pair, first)
                     if reached:
                         return complete
                 else:
@@ -1856,7 +1995,7 @@ class Engine(
                     raise ExecutionError("execution_has_unresolved_programs")
                 if not tasks or now >= horizon:
                     return complete
-                if max_steps is not None and steps >= max_steps:
+                if max_steps.present and steps >= max_steps.value:
                     raise ExecutionError("execution_step_budget_exhausted")
                 if (self._placed_active or self._fifo_live) and self._sync_cohort_active():
                     self._settle_asymmetric_cohorts()
@@ -1869,24 +2008,25 @@ class Engine(
                         periodic_stalled = True
                     else:
                         skipped = self._periodic_observe(horizon)
-                        if skipped is not None:
-                            self._apply_periodic_skip(skipped)
+                        if skipped.present:
+                            self._apply_periodic_skip(skipped.value)
                             steps += 1
                             continue
                         periodic_stalled = self._periodic_epoch_is_stalled
-                accel = self._accel
-                if (accel is not None and self._live_read_step_rec is None
+                accel = self._accel.value if self._accel.present else None
+                if (accel is not None and not self._live_read_step_rec.present
                         and (self._native_seqs or accel.pending or accel.made_progress)):
                     consumed = accel.advance_epoch(
                         self, horizon,
-                        (max_steps - steps) if max_steps is not None else _NATIVE_EPOCH_STEP_LIMIT,
+                        (max_steps.value - steps) if max_steps.present else _NATIVE_EPOCH_STEP_LIMIT,
                         until_tuple)
                     if consumed:
                         steps += consumed
                         continue
                     if accel.made_progress:
                         continue
-                if (not self._periodic_runs or periodic_stalled) and self._live_read_step_rec is None:
+                if ((not self._periodic_runs or periodic_stalled) and not self._live_read_step_rec.present
+                        and (not active or (math.isinf(horizon) and not self._service_anchor.present))):
                     n_act = len(active)
                     if n_act == 0:
                         dt = horizon - now
@@ -1904,15 +2044,13 @@ class Engine(
                         steps += 1
                         self.now = next_time
                         continue
-                    wave_rec = self._wave_recorder
                     solo_key = 0
                     solo_task = None
                     if n_act == 1:
                         solo_key = next(iter(active))
                         solo_task = tasks[solo_key]
                     elif n_act == 2:
-                        it_a = iter(active)
-                        k0, k1 = next(it_a), next(it_a)
+                        k0, k1 = sorted(active)
                         t0, t1 = tasks[k0], tasks[k1]
                         rem0, rem1 = t0.remaining, t1.remaining
                         if not rem0:
@@ -1924,31 +2062,31 @@ class Engine(
                               and _fast_eligible_task(resources, t1)):
                             next_pair = self._step_active_pair(
                                 k0, t0, k1, t1, now, horizon, releases, latency_active,
-                                tasks, resources, pair_cache, wave_rec)
-                            if next_pair is not None:
+                                tasks, resources, pair_cache, self._wave_recorder)
+                            if next_pair.present:
                                 self.advance_steps += 1
                                 steps += 1
-                                self.now = next_pair
+                                self.now = next_pair.value
                                 continue
                     elif n_act == _TRIPLE_ACTIVE_COUNT:
                         next_triple = self._step_active_triple(
                             active, now, horizon, releases, latency_active, tasks,
-                            resources, wave_rec)
-                        if next_triple is not None:
+                            resources, self._wave_recorder)
+                        if next_triple.present:
                             self.advance_steps += 1
                             steps += 1
-                            self.now = next_triple
+                            self.now = next_triple.value
                             continue
                     if solo_task is not None and _fast_eligible_task(resources, solo_task):
-                        next_solo = _step_solo_fast(solo_key, solo_task, now, horizon, max_steps)
-                        if next_solo is not None:
+                        next_solo = _step_solo_fast(solo_key, solo_task, now, horizon)
+                        if next_solo.present:
                             if solo_task.hbm_accounting:
                                 _sync_task_hbm_accounting(self, solo_task)
                             if solo_task.deliveries:
                                 self._update_task_deliveries(solo_task)
                             self.advance_steps += 1
                             steps += 1
-                            self.now = next_solo
+                            self.now = next_solo.value
                             continue
                 next_time = self._step_shared_service(
                     now, horizon, releases, latency_active, tasks, busy_ms, serviced,
@@ -1961,11 +2099,18 @@ class Engine(
             self._active_horizon = prev_horizon
 
     def _step_active_pair(
-        self, k0, t0, k1, t1, now, horizon, releases, latency_active,
-        tasks, resources, pair_cache, wave_rec,
-    ) -> float | None:
+        self, k0: int, t0: _Task, k1: int, t1: _Task,
+        now: float, horizon: float, releases: Sequence[tuple[float, int]], latency_active: set[int],
+        tasks: Mapping[int, _Task], resources: _Resources, pair_cache: _PairCache,
+        wave_rec: Slot[EngineObserver],
+    ) -> Slot[float]:
         rem0, rem1 = t0.remaining, t1.remaining
-        p0, p1 = t0.prepared, t1.prepared
+        if t0.coupled != t1.coupled and any(name in rem1 for name in rem0):
+            # The mixed fast plan visits the coupled row first. Shared rows
+            # use the canonical sequence order across both types of consumer.
+            return EMPTY_SLOT
+        p0 = t0.prepared.value if t0.prepared.present else None
+        p1 = t1.prepared.value if t1.prepared.present else None
         if (p0 is not None and p1 is not None
                 and not t0.service and not t1.service
                 and len(rem0) == len(p0.demand)
@@ -1973,55 +2118,56 @@ class Engine(
             hit = pair_cache.get((id(p0), id(p1)))
             if hit is not None and hit[0] is p0 and hit[1] is p1:
                 cplan = hit[2]
-                if cplan.__class__ is tuple:
+                if isinstance(cplan, tuple):
                     if (cplan[0] != _CACHED_MIXED_PLAN_KIND
-                            or (rem1 if cplan[1] else rem0)[cplan[_CACHED_MIXED_PLAN_KIND]]
-                            == cplan[_CACHED_MIXED_REM_IDX]):
+                            or (rem1 if cplan[1] else rem0)[cplan[3]] == cplan[6]):
                         dt = _stop_window(now, horizon, releases, latency_active, tasks)
                         watched = (
                             ((k0, t0, dict(t0.service)), (k1, t1, dict(t1.service)))
-                            if (wave_rec is not None or t0.deliveries or t1.deliveries
+                            if (wave_rec.present or t0.deliveries or t1.deliveries
                                 or t0.hbm_accounting or t1.hbm_accounting) else ()
                         )
                         next_time = self._step_cached_pair(cplan, k0, t0, k1, t1, now, dt)
                         if watched:
                             self._emit_fast_step_observers(wave_rec, watched, now, next_time)
-                        return next_time
-                    cp_fast = _coupled_pair_fast(resources, k0, t0, k1, t1)
-                elif cplan is False:
-                    cp_fast = _coupled_pair_fast(resources, k0, t0, k1, t1)
+                        return Slot.of(next_time)
+                    cp_fast = _solve_fast_pair(resources, k0, t0, k1, t1)
+                elif cplan is _PairPlanMiss.UNCACHEABLE:
+                    cp_fast = _solve_fast_pair(resources, k0, t0, k1, t1)
                 else:
-                    cp_fast = None
+                    cp_fast = EMPTY_SLOT
             else:
-                cp_fast = _coupled_pair_fast(resources, k0, t0, k1, t1)
+                cp_fast = _solve_fast_pair(resources, k0, t0, k1, t1)
                 self._cache_pair_plan(p0, p1, t0, cp_fast)
         else:
-            cp_fast = _coupled_pair_fast(resources, k0, t0, k1, t1)
-        if cp_fast is not None:
+            cp_fast = _solve_fast_pair(resources, k0, t0, k1, t1)
+        if cp_fast.present:
             dt = _stop_window(now, horizon, releases, latency_active, tasks)
             watched = (
                 ((k0, t0, dict(t0.service)), (k1, t1, dict(t1.service)))
-                if (wave_rec is not None or t0.deliveries or t1.deliveries
+                if (wave_rec.present or t0.deliveries or t1.deliveries
                     or t0.hbm_accounting or t1.hbm_accounting) else ()
             )
-            next_time = self._step_pair_fast(cp_fast, now, dt)
+            next_time = self._step_pair_fast(cp_fast.value, now, dt)
             if watched:
                 self._emit_fast_step_observers(wave_rec, watched, now, next_time)
-            return next_time
-        return None
+            return Slot.of(next_time)
+        return EMPTY_SLOT
 
     def _step_active_triple(
-        self, active, now, horizon, releases, latency_active, tasks, resources, wave_rec,
-    ) -> float | None:
-        it_a = iter(active)
-        k0, k1, k2 = next(it_a), next(it_a), next(it_a)
+        self, active: set[int], now: float, horizon: float, releases: Sequence[tuple[float, int]],
+        latency_active: set[int], tasks: Mapping[int, _Task], resources: _Resources,
+        wave_rec: Slot[EngineObserver],
+    ) -> Slot[float]:
+        k0, k1, k2 = sorted(active)
         t0, t1, t2 = tasks[k0], tasks[k1], tasks[k2]
         rem0, rem1, rem2 = t0.remaining, t1.remaining, t2.remaining
         if not (t0.priority == t1.priority == t2.priority
                     and _fast_eligible_task(resources, t0)
                     and _fast_eligible_task(resources, t1)
                     and _fast_eligible_task(resources, t2)):
-            return None
+            return EMPTY_SLOT
+        watched: tuple[_TaskService, ...]
         if not rem0 or not rem1 or not rem2:
             if not rem0:
                 ka, ta, kb, tb = k1, t1, k2, t2
@@ -2029,19 +2175,19 @@ class Engine(
                 ka, ta, kb, tb = k0, t0, k2, t2
             else:
                 ka, ta, kb, tb = k0, t0, k1, t1
-            cp_fast = _coupled_pair_fast(resources, ka, ta, kb, tb)
-            if cp_fast is not None:
+            cp_fast = _solve_fast_pair(resources, ka, ta, kb, tb)
+            if cp_fast.present:
                 dt = _stop_window(now, horizon, releases, latency_active, tasks)
                 watched = (
                     ((ka, ta, dict(ta.service)), (kb, tb, dict(tb.service)))
-                    if (wave_rec is not None or ta.deliveries or tb.deliveries
+                    if (wave_rec.present or ta.deliveries or tb.deliveries
                         or ta.hbm_accounting or tb.hbm_accounting) else ()
                 )
-                next_time = self._step_pair_fast(cp_fast, now, dt)
+                next_time = self._step_pair_fast(cp_fast.value, now, dt)
                 if watched:
                     self._emit_fast_step_observers(wave_rec, watched, now, next_time)
-                return next_time
-            return None
+                return Slot.of(next_time)
+            return EMPTY_SLOT
         ks, ts = 0, None
         if not t0.coupled and len(rem0) == 1:
             rcand = next(iter(rem0))
@@ -2059,10 +2205,10 @@ class Engine(
                 ks, ts, rs = k2, t2, rcand
                 ka, ta, kb, tb = k0, t0, k1, t1
         if ts is not None:
-            cp_fast = _coupled_pair_fast(resources, ka, ta, kb, tb)
-            if cp_fast is not None:
-                prep_s = ts.prepared
-                if prep_s is not None and prep_s.solo_rates is not None:
+            cp_fast = _solve_fast_pair(resources, ka, ta, kb, tb)
+            if cp_fast.present:
+                prep_s = ts.prepared.value if ts.prepared.present else None
+                if prep_s is not None and prep_s.solo_rates:
                     rate_s = prep_s.solo_rates[rs]
                 else:
                     res_s = resources[rs]
@@ -2078,81 +2224,111 @@ class Engine(
                 watched = (
                     ((ka, ta, dict(ta.service)), (kb, tb, dict(tb.service)),
                      (ks, ts, dict(ts.service)))
-                    if (wave_rec is not None or ta.deliveries or tb.deliveries or ts.deliveries
+                    if (wave_rec.present or ta.deliveries or tb.deliveries or ts.deliveries
                         or ta.hbm_accounting or tb.hbm_accounting or ts.hbm_accounting) else ()
                 )
-                next_time = self._step_pair_fast(cp_fast, now, dt, ks, ts, rs, rate_s)
+                next_time = self._step_pair_fast(cp_fast.value, now, dt, ks, ts, rs, rate_s)
                 if watched:
                     self._emit_fast_step_observers(wave_rec, watched, now, next_time)
-                return next_time
-        return None
+                return Slot.of(next_time)
+        return EMPTY_SLOT
 
     def _step_shared_service(
-        self, now, horizon, releases, latency_active, tasks, busy_ms, serviced,
-        completable, completable_seen,
+        self, now: float, horizon: float, releases: Sequence[tuple[float, int]],
+        latency_active: set[int], tasks: Mapping[int, _Task], busy_ms: dict[str, float],
+        serviced: dict[str, float], completable: list[int], completable_seen: set[int],
     ) -> float:
-        wave_rec = self._wave_recorder
-        owner_rates: dict[str, dict[int, tuple[tuple[int, float], ...]]] | None = (
-            {} if wave_rec is not None else None
-        )
-        rates = self._rates(owner_rates_out=owner_rates)
-        dt = _stop_window(now, horizon, releases, latency_active, tasks)
-        stop_dt = dt
+        wave_rec = self._wave_recorder.value if self._wave_recorder.present else None
+        owner_rates: Slot[_OwnerRates] = Slot.of({}) if wave_rec is not None else EMPTY_SLOT
+        anchor = (self._service_anchor.value if self._service_anchor.present else None)
+        if anchor is not None and (
+            anchor.frontier != now or anchor.active != self._active
+            or anchor.resource_version != self._resource_version
+        ):
+            anchor = None
+        if anchor is None:
+            rates = self._rates(owner_rates_out=owner_rates)
+            base = now
+        else:
+            rates, owner_rates, base = anchor.rates, anchor.owner_rates, anchor.start
+        stop_dt = _stop_window(base, math.inf, releases, latency_active, tasks)
+        dt = stop_dt
         for name, consumers in rates.items():
             for key, rate in consumers.items():
                 if rate == 0.0:
                     raise ExecutionError(f"service_rate_underflow:{name}")
-                work_dt = tasks[key].remaining[name] / rate
+                remaining = tasks[key].remaining[name] if anchor is None else anchor.links[name, key][0]
+                work_dt = remaining / rate
                 if work_dt < dt:
                     dt = work_dt
+        clipped = horizon - base < dt
+        if clipped:
+            dt = horizon - base
         if not math.isfinite(dt):
             names = ",".join(task.event.name for task in tasks.values())
             raise ExecutionError(f"execution_stalled:{names[:_STALL_NAME_LIMIT]}")
         if self._periodic_runs and not self._periodic_epoch_is_stalled:
-            self._periodic_clock_step = (self.advance_steps + 1, dt) if dt < stop_dt else None
-        live_rec = self._live_read_step_rec
+            self._periodic_clock_step = Slot.of((self.advance_steps + 1, dt)) if dt < stop_dt else EMPTY_SLOT
+        live_rec = self._live_read_step_rec.value if self._live_read_step_rec.present else None
         if live_rec is not None:
             if dt < horizon - now and (not releases or dt < releases[0][0] - now):
                 live_rec["clock"].append(dt)
             else:
-                self._live_read_step_rec = None
+                self._live_read_step_rec = EMPTY_SLOT
                 live_rec = None
-        next_time = now + dt
+        next_time = horizon if clipped else base + dt
         if dt > 0 and next_time == now:
             next_time = math.nextafter(now, math.inf)
+        if clipped:
+            if anchor is None:
+                self._service_anchor = Slot.of(_ServiceAnchor(
+                    base, next_time, frozenset(self._active), self._resource_version, rates, owner_rates,
+                    {(name, key): (tasks[key].remaining[name], tasks[key].service.get(name, 0.0))
+                     for name, consumers in rates.items() for key in consumers},
+                    {name: (busy_ms[name], serviced[name]) for name in rates},
+                ))
+            else:
+                self._service_anchor = Slot.of(replace(anchor, frontier=next_time))
+        else:
+            self._service_anchor = EMPTY_SLOT
         resources = self.resources
         hbm_touched = None
         deliv_touched = None
         for name, consumers in rates.items():
+            if anchor is not None:
+                busy_ms[name], serviced[name] = anchor.counters[name]
             busy_ms[name] += dt
             if live_rec is not None and dt > 0.0:
                 live_rec["busy_ms"].setdefault(name, []).append(dt)
             r_units = resources[name].units
-            res_owner_weights = owner_rates.get(name) if owner_rates else None
+            res_owner_weights = owner_rates.value.get(name) if owner_rates.present else None
             for key, rate in consumers.items():
                 task = tasks[key]
-                remaining = task.remaining[name]
+                service = task.service
+                previous = service.get(name, 0.0)
+                remaining, initial_service = ((task.remaining[name], previous) if anchor is None
+                                              else anchor.links[name, key])
                 scaled = dt * rate
                 if scaled >= remaining:
                     used, residual = remaining, 0.0
                 else:
                     residual = remaining - scaled
-                    if residual <= _SERVICE_ROUNDING_ULPS * math.ulp(remaining):
+                    if not clipped and residual <= _SERVICE_ROUNDING_ULPS * math.ulp(remaining):
                         used, residual = remaining, 0.0
                     else:
                         used = scaled
-                if task.first_service is None and used > 0.0:
-                    task.first_service = now
-                service = task.service
-                service[name] = service.get(name, 0.0) + used
+                if not task.first_service.present and used > 0.0:
+                    task.first_service = Slot.of(now)
+                service[name] = initial_service + used
                 serviced[name] += used
                 if live_rec is not None and used > 0.0:
                     live_rec["serviced"].setdefault(name, []).append(used)
                 if wave_rec is not None and dt > 0.0:
                     _emit_wave_service(
-                        wave_rec, key, name, task.placement, now, next_time, used,
+                        wave_rec, key, name, task.placement, now, next_time,
+                        used if anchor is None else service[name] - previous,
                         units=r_units,
-                        owner_weights=res_owner_weights.get(key) if res_owner_weights else None,
+                        owner_weights=res_owner_weights.get(key, ()) if res_owner_weights else (),
                     )
                 if residual:
                     task.remaining[name] = residual
@@ -2194,19 +2370,18 @@ class Engine(
         if task is None:
             return {}
         slot = self._native_slots.get(event.sequence)
-        if slot is not None and self._accel is not None and self._accel.arena is not None:
+        if slot is not None and self._accel.present and self._accel.value.arena.present:
             names = tuple(task.remaining)
             n = len(names)
             buf = (ctypes.c_double * max(2 * n, 1))()
-            got = int(self._accel.arena.library.msim_ctx_export(
-                self._accel.arena.ctx, slot, buf, 2 * n))
+            got = self._accel.value.arena.value.export(slot, buf, 2 * n)
             if got == n:
                 merged = dict(task.service)
                 for idx, name in enumerate(names):
                     merged[name] = merged.get(name, 0.0) + float(buf[n + idx])
                 if task.hbm_accounting:
                     live_rem = {name: float(buf[idx]) for idx, name in enumerate(names)}
-                    credited = task.hbm_credited or {}
+                    credited = task.hbm_credited.value_or({})
                     for entry in task.hbm_accounting:
                         base = entry[0]
                         done_since = _hbm_entry_done_since_bind(live_rem, entry)
@@ -2222,22 +2397,24 @@ class Engine(
                         merged[rn] = merged.get(rn, 0.0) + amt
         return merged
 
-    def _accel_coverage(self) -> tuple[int, int, str | None]:
-        if self._accel is not None:
-            accel = self._accel
+    def _accel_coverage(self) -> tuple[int, int, Slot[str]]:
+        if self._accel.present:
+            accel = self._accel.value if self._accel.present else None
             if accel.enabled and accel.native_steps > 0:
                 reason = None
             elif accel.enabled:
                 reason = "no_native_window"
             else:
                 reason = accel.reason or accel.disabled_reason or "not_attached"
-            return accel.native_calls, accel.native_steps, reason
-        telemetry = self._accel_telemetry
-        return (telemetry.get("native_calls", 0),
-                telemetry.get("native_steps", 0),
-                telemetry.get("backend_reason"))
+            return accel.native_calls, accel.native_steps, EMPTY_SLOT if reason is None else Slot.of(reason)
+        calls = self._accel_telemetry.get("native_calls", 0)
+        steps = self._accel_telemetry.get("native_steps", 0)
+        reported_reason = self._accel_telemetry.get("backend_reason")
+        if type(calls) is not int or type(steps) is not int:
+            raise ExecutionError("accel_coverage_invalid")
+        return calls, steps, Slot.of(reported_reason) if isinstance(reported_reason, str) else EMPTY_SLOT
 
-    def summary(self) -> dict:
+    def summary(self) -> JsonObject:
         native_calls, native_steps, fallback_reason = self._accel_coverage()
         return {
             "time_ms": self.now, "serviced": dict(self.serviced),
@@ -2252,19 +2429,18 @@ class Engine(
             "peak_live_tasks": self.peak_tasks,
             "blocked_tasks": len(self._ready_heap),
             "advance_calls": self.advance_calls, "advance_steps": self.advance_steps,
-            "python_steps": max(0, int(self.advance_steps) - int(
-                (self.accel_status().get("native_steps") or 0))),
+            "python_steps": max(0, int(self.advance_steps) - int(native_steps)),
             "allocation_events": self.allocation_event_count,
             "retained_allocation_events": len(self.allocation_trace),
             "retained_trace_events": len(self.trace), "trace_dropped": self.trace_dropped,
             "accel_backend": self.accel_backend,
             "accel_reason": self.accel_reason,
             "native_calls": native_calls, "native_steps": native_steps,
-            "fallback_reason": fallback_reason,
+            "fallback_reason": fallback_reason.value if fallback_reason.present else JsonNull.NULL,
         }
 
 
-__all__ = [
+__all__ = (
     "ACTIVE_DEADLINE_MONO", "Allocation", "AllocationBinding", "AllocationKey",
     "BindingFrame", "Engine", "Event", "EventKey", "ExecutionError",
     "OccurrenceKey", "PortBinding", "PreparedStage", "Resource", "Submission",
@@ -2273,4 +2449,4 @@ __all__ = [
     "_EMPTY_TASK", "_FULL_FINITE_PREFLIGHT", "_PreparedTask", "_Task",
     "_binding_for", "_chain_callbacks", "_compute_pool_unit_masks",
     "_memory_binding", "_structural_value", "_units_to_mask",
-]
+)

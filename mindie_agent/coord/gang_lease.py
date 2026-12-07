@@ -591,6 +591,7 @@ def acquire_gang_lease(
         expires_at=earliest_expiry,
         submission_state="confirmed",
         resources_released=False,
+        health_warnings=tuple(w for m in ranked_members for w in m.receipt.health_warnings),
     )
 
 

@@ -65,7 +65,7 @@ def test_primitive_manifest_purity_and_sku_boundaries():
         assert table.envelope_sha256 == entries[sku]["envelope_sha256"]
         assert set(table.cell("P18_hccl_collective_band").modes) <= set(get_args(FabricTier))
         clock = table.provenance.silicon_fingerprint.calibration_clock_mhz
-        assert type(clock) is int and clock > 0
+        assert clock.present and type(clock.value) is int and clock.value > 0
     assert "Ascend950PR_958b" in entries["Ascend950PR_9579"]["compatible_skus"]
     assert not loader.load_primitives("Ascend950PR_958b").provenance.calibrated
     assert not loader.is_sku_compatible_with_table(loader.load_primitives("Ascend950DT_9582"), "Ascend950PR_958b")
@@ -87,8 +87,8 @@ def test_a3_hccs_receipts_and_cold_burst_geometry():
     assert two["all_gather"][-1]["bus_bytes_per_s"] == 89_510_000_000
     assert two["all_reduce"][-1]["bus_bytes_per_s"] == 81_740_000_000
     env = resolve_hardware_env("Ascend910_9382")
-    assert env.microarch.hbm_burst_granule_bytes == 128
-    assert env.microarch.l2_sector_bytes == 512
+    assert env.microarch.value.hbm_burst_granule_bytes == 128
+    assert env.microarch.value.l2_sector_bytes == 512
     surface = env.primitive_binding.strided_cold_surface
     cached, bypass = [point for point in surface if (point.row_bytes, point.stride_bytes) == (128, 4096)]
     assert cached.l2_cached and not bypass.l2_cached
@@ -102,8 +102,7 @@ def test_tilelang_and_p15_load_from_canonical_primitives():
     assert profile.ub_ceiling_bytes(uses_simt=True) == 216 * 1024
     assert profile.ub_ceiling_bytes(uses_simt=False) == 248 * 1024
     assert profile.cube_attainment("bf16") == 1
-    dispatch = resolve_hardware_env("Ascend950DT_9582").primitive_binding.dispatch_envelope
-    assert dispatch is not None
+    dispatch = resolve_hardware_env("Ascend950DT_9582").primitive_binding.dispatch_envelope.value
     assert dispatch.stars_queue_depth == 64
     assert dispatch.host_submit_ms == pytest.approx(0.00717625)
     assert dispatch.host_submit_burst_ms == pytest.approx(0.00851055)

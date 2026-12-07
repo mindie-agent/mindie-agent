@@ -36,9 +36,15 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
-import graphlib, hashlib, json
-from typing import Any, Literal, get_args
+import graphlib
+import hashlib
+import json
+from dataclasses import dataclass
+from typing import Literal, Protocol, TypeVar
+
+from mindie_agent.sim.ir.linear_sharding import AxisPartition, DirectedTransfer, ReshardStep
+from mindie_agent.sim.ir.logical_graph import SuperKernelRegionSpec as SuperKernelRegionSpec
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, JsonValue, Slot
 
 from .common import ModelingError, _int, _text
 from .parallel import ReshardAction, TensorShardingSpec
@@ -149,18 +155,36 @@ EVENT_PORT_KINDS = frozenset({
 })
 
 
-def _typed_port_tuple(value: Any, cls: type, reason: str) -> tuple:
-    if value is None:
-        return ()
-    if not isinstance(value, (tuple, list)):
+class _Port(Protocol):
+    @property
+    def name(self) -> str: ...
+
+    @property
+    def direction(self) -> str: ...
+
+    @property
+    def is_producer(self) -> bool: ...
+
+    @property
+    def is_consumer(self) -> bool: ...
+
+
+P = TypeVar("P", bound=_Port)
+
+
+def _validate_port_group(ports: tuple[P, ...], cls: type[P], group: str, names: dict[str, str]) -> None:
+    reason = f"port_set_{group}_invalid"
+    if not isinstance(ports, tuple) or not all(isinstance(port, cls) for port in ports):
         raise ModelingError(reason)
-    result = tuple(value)
-    if not all(isinstance(port, cls) for port in result):
-        raise ModelingError(reason)
-    names = [port.name for port in result]
-    if len(set(names)) != len(names):
+    group_names = [port.name for port in ports]
+    if len(set(group_names)) != len(group_names):
         raise ModelingError(f"{reason}:duplicate_port")
-    return result
+    for port in ports:
+        if not (port.is_consumer if group.endswith("_in") else port.is_producer):
+            raise ModelingError(f"port_set_direction_mismatch:{group}:{port.name}:{port.direction}")
+        if port.name in names:
+            raise ModelingError(f"port_set_name_duplicate:{port.name}:{names[port.name]}:{group}")
+        names[port.name] = group
 
 
 @dataclass(frozen=True)
@@ -205,7 +229,7 @@ class StatePortSpec:
     def is_consumer(self) -> bool:
         return self.direction in {"in", "inout"}
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> JsonObject:
         return {
             "name": self.name, "direction": self.direction,
             "representation": self.representation, "scope": self.scope,
@@ -244,8 +268,8 @@ class TensorPortSpec:
             raise ModelingError(f"tensor_port_readiness_invalid:{self.name}")
         if not isinstance(self.representation, str) or not self.representation.strip():
             raise ModelingError(f"tensor_port_representation_invalid:{self.name}")
-        for field in ("dtype", "layout_kind", "owner"):
-            if not isinstance(getattr(self, field), str):
+        for field, value in (("dtype", self.dtype), ("layout_kind", self.layout_kind), ("owner", self.owner)):
+            if not isinstance(value, str):
                 raise ModelingError(f"tensor_port_{field}_invalid:{self.name}")
         if not self.layout_kind:
             raise ModelingError(f"tensor_port_layout_kind_invalid:{self.name}")
@@ -260,7 +284,7 @@ class TensorPortSpec:
     def is_consumer(self) -> bool:
         return self.direction in {"in", "inout"}
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> JsonObject:
         return {
             "name": self.name, "direction": self.direction,
             "representation": self.representation, "dtype": self.dtype,
@@ -284,7 +308,7 @@ class EventPortSpec:
     scope: str = "stage"
     owner: str = "self"
     readiness: str = "producer_complete"
-    generation: int | None = None
+    generation: Slot[int] = EMPTY_SLOT
     optional: bool = False
 
     def __post_init__(self) -> None:
@@ -300,10 +324,10 @@ class EventPortSpec:
             raise ModelingError(f"event_port_readiness_invalid:{self.name}")
         if not isinstance(self.owner, str):
             raise ModelingError(f"event_port_owner_invalid:{self.name}")
-        if self.generation is not None and (
-                not isinstance(self.generation, int)
-                or isinstance(self.generation, bool)
-                or self.generation < 0):
+        if self.generation.present and (
+                not isinstance(self.generation.value, int)
+                or isinstance(self.generation.value, bool)
+                or self.generation.value < 0):
             raise ModelingError(f"event_port_generation_invalid:{self.name}")
         if not isinstance(self.optional, bool):
             raise ModelingError(f"event_port_optional_invalid:{self.name}")
@@ -316,11 +340,11 @@ class EventPortSpec:
     def is_consumer(self) -> bool:
         return self.direction in {"in", "inout"}
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> JsonObject:
         return {
             "name": self.name, "direction": self.direction,
             "event": self.event, "scope": self.scope, "owner": self.owner,
-            "readiness": self.readiness, "generation": self.generation,
+            "readiness": self.readiness, "generation": self.generation.value if self.generation.present else JsonNull.NULL,
             "optional": self.optional,
         }
 
@@ -329,9 +353,8 @@ class EventPortSpec:
 class PortSet:
     """The common tensor/state/event ports of one fragment.
 
-    Names are unique across all six groups.  Each group is normalised to a
-    tuple of the declared port type; a plain string or an untyped mapping is
-    rejected instead of being guessed.
+    Names are unique across all six groups. Each group is an immutable tuple
+    of the declared port type.
     """
 
     tensor_in: tuple[TensorPortSpec, ...] = ()
@@ -342,24 +365,13 @@ class PortSet:
     event_out: tuple[EventPortSpec, ...] = ()
 
     def __post_init__(self) -> None:
-        groups = (
-            ("tensor_in", TensorPortSpec), ("tensor_out", TensorPortSpec),
-            ("state_in", StatePortSpec), ("state_out", StatePortSpec),
-            ("event_in", EventPortSpec), ("event_out", EventPortSpec),
-        )
         names: dict[str, str] = {}
-        for group, cls in groups:
-            ports = _typed_port_tuple(getattr(self, group), cls,
-                                      f"port_set_{group}_invalid")
-            object.__setattr__(self, group, ports)
-            for port in ports:
-                if not (port.is_consumer if group.endswith("_in") else port.is_producer):
-                    raise ModelingError(f"port_set_direction_mismatch:{group}:{port.name}:{port.direction}")
-                if port.name in names:
-                    raise ModelingError(
-                        f"port_set_name_duplicate:{port.name}:"
-                        f"{names[port.name]}:{group}")
-                names[port.name] = group
+        _validate_port_group(self.tensor_in, TensorPortSpec, "tensor_in", names)
+        _validate_port_group(self.tensor_out, TensorPortSpec, "tensor_out", names)
+        _validate_port_group(self.state_in, StatePortSpec, "state_in", names)
+        _validate_port_group(self.state_out, StatePortSpec, "state_out", names)
+        _validate_port_group(self.event_in, EventPortSpec, "event_in", names)
+        _validate_port_group(self.event_out, EventPortSpec, "event_out", names)
 
     @property
     def names(self) -> tuple[str, ...]:
@@ -367,7 +379,7 @@ class PortSet:
             self.tensor_in, self.tensor_out, self.state_in, self.state_out,
             self.event_in, self.event_out) for port in group)
 
-    def to_dict(self) -> dict[str, list[dict[str, Any]]]:
+    def to_dict(self) -> JsonObject:
         return {
             "tensor_in": [port.to_dict() for port in self.tensor_in],
             "tensor_out": [port.to_dict() for port in self.tensor_out],
@@ -385,11 +397,17 @@ def validate_kind(kind: str) -> str:
 
 
 StateSlotKind = Literal["standard_kv", "mla_latent_rope", "swa_window", "dsa_sparse_index", "linear_conv_recurrent", "recover_ssm_ring", "engram_ple_table", "stateless_dit"]
-STATE_SLOT_KINDS = frozenset(get_args(StateSlotKind))
+STATE_SLOT_KINDS: frozenset[str] = frozenset({
+    "standard_kv", "mla_latent_rope", "swa_window", "dsa_sparse_index",
+    "linear_conv_recurrent", "recover_ssm_ring", "engram_ple_table", "stateless_dit",
+})
 _STATE_SLOT_SCOPES = frozenset({"target", "draft", "diffusion"})
 _STATE_SLOT_ACTIONS = frozenset({"read", "write", "read_write", "commit", "rollback", "none"})
 SemanticRegionKind = Literal["norm_residual", "linear_projection", "softmax_attention", "latent_attention", "linear_attention", "moe_block", "embedding_table", "vision_projector", "dit_denoise", "reshard_collective", "speculative_control"]
-SEMANTIC_REGION_KINDS = frozenset(get_args(SemanticRegionKind))
+SEMANTIC_REGION_KINDS: frozenset[str] = frozenset({
+    "norm_residual", "linear_projection", "softmax_attention", "latent_attention", "linear_attention",
+    "moe_block", "embedding_table", "vision_projector", "dit_denoise", "reshard_collective", "speculative_control",
+})
 _REGION_SCOPES = frozenset({"target", "draft", "vision", "diffusion"})
 MOE_PHASE_NAMES = ("moe_route", "cross_rank_dispatch", "grouped_expert_gemm_up", "gated_activation", "grouped_expert_gemm_down", "cross_rank_combine")
 MOE_PHASE_NAME_SET = frozenset(MOE_PHASE_NAMES)
@@ -404,16 +422,27 @@ class StateSlotRef:
     cache_producer_key: str
     state_action: Literal["read", "write", "read_write", "commit", "rollback", "none"] = "read_write"
     rollback_depth: int = 0
-    placement: TensorShardingSpec | None = None
+    placement: Slot[TensorShardingSpec] = EMPTY_SLOT
     def __post_init__(self) -> None:
-        object.__setattr__(self, "slot_id", _text(self.slot_id, "state_slot_id_invalid"))
+        if self.slot_id != _text(self.slot_id, "state_slot_id_invalid"):
+            raise ModelingError("state_slot_id_invalid")
         _int(self.native_layer, "state_slot_layer_invalid", minimum=-1)
         depth = _int(self.rollback_depth, "state_slot_rollback_depth_invalid", minimum=0)
         if self.kind not in STATE_SLOT_KINDS or self.scope not in _STATE_SLOT_SCOPES or self.state_action not in _STATE_SLOT_ACTIONS or not isinstance(self.cache_producer_key, str) or (self.cache_producer_key.strip() == "") != (self.kind == "stateless_dit"):
             raise ModelingError(f"state_slot_invalid:{self.kind!r}:{self.scope!r}:{self.cache_producer_key!r}")
-        if (depth > 0) != (self.kind == "recover_ssm_ring") or (self.placement is not None and not isinstance(self.placement, TensorShardingSpec)):
+        if (depth > 0) != (self.kind == "recover_ssm_ring") or (self.placement.present and not isinstance(self.placement.value, TensorShardingSpec)):
             raise ModelingError(f"state_slot_rollback_or_placement_invalid:{self.kind!r}:{depth}")
-        object.__setattr__(self, "cache_producer_key", self.cache_producer_key.strip())
+        if self.cache_producer_key != self.cache_producer_key.strip():
+            raise ModelingError("state_slot_cache_producer_key_invalid")
+
+    def to_dict(self) -> JsonObject:
+        return {
+            "slot_id": self.slot_id, "kind": self.kind, "scope": self.scope,
+            "native_layer": self.native_layer, "cache_producer_key": self.cache_producer_key,
+            "state_action": self.state_action, "rollback_depth": self.rollback_depth,
+            "placement": _sharding_fields(self.placement.value) if self.placement.present else JsonNull.NULL,
+        }
+
 
 @dataclass(frozen=True, slots=True)
 class SemanticRegion:
@@ -444,8 +473,26 @@ class SemanticRegion:
             raise ModelingError("semantic_region_attachments_invalid")
         if phases and (self.kind != "moe_block" or len({p for p, _ in phases}) != len(phases) or any(p not in MOE_PHASE_NAME_SET for p, _ in phases)):
             raise ModelingError(f"semantic_region_moe_phases_invalid:{self.region_id}")
-        for attr, val in (("region_id", _text(self.region_id, "semantic_region_id_invalid")), ("op_ids", ops), ("entry_op_ids", tuple(_text(x, "semantic_region_entry_op_invalid") for x in self.entry_op_ids)), ("exit_op_ids", tuple(_text(x, "semantic_region_exit_op_invalid") for x in self.exit_op_ids)), ("state_slots", slots), ("irreducible_reshards", reshards), ("moe_phase_op_ids", phases)):
-            object.__setattr__(self, attr, val)
+        if self.region_id != _text(self.region_id, "semantic_region_id_invalid") or self.op_ids != ops:
+            raise ModelingError("semantic_region_identity_requires_normalized_text")
+        for ids in (self.entry_op_ids, self.exit_op_ids):
+            for op_id in ids:
+                if op_id != _text(op_id, "semantic_region_boundary_op_invalid"):
+                    raise ModelingError("semantic_region_identity_requires_normalized_text")
+        if self.moe_phase_op_ids != phases or self.state_slots != slots or self.irreducible_reshards != reshards:
+            raise ModelingError("semantic_region_attachments_invalid")
+
+    def to_dict(self) -> JsonObject:
+        return {
+            "region_id": self.region_id, "kind": self.kind, "subgraph_kind": self.subgraph_kind,
+            "scope": self.scope, "stage": self.stage, "layer": self.layer,
+            "op_ids": list(self.op_ids), "entry_op_ids": list(self.entry_op_ids), "exit_op_ids": list(self.exit_op_ids),
+            "sibling_group_key": self.sibling_group_key,
+            "state_slots": [slot.to_dict() for slot in self.state_slots],
+            "irreducible_reshards": [_reshard_fields(action) for action in self.irreducible_reshards],
+            "moe_phase_op_ids": [[phase, list(ids)] for phase, ids in self.moe_phase_op_ids],
+        }
+
 
 @dataclass(frozen=True, slots=True)
 class SemanticRegionGraph:
@@ -460,8 +507,9 @@ class SemanticRegionGraph:
             raise ModelingError(f"semantic_graph_invalid:{self.graph_id!r}")
         if len({r.region_id for r in regs}) != len(regs) or len({s.slot_id for s in slots}) != len(slots):
             raise ModelingError(f"semantic_graph_duplicate_id:{self.graph_id}")
-        for attr, val in (("graph_id", _text(self.graph_id, "semantic_graph_id_invalid")), ("regions", regs), ("state_slots", slots)):
-            object.__setattr__(self, attr, val)
+        if (self.graph_id != _text(self.graph_id, "semantic_graph_id_invalid")
+                or self.regions != regs or self.state_slots != slots):
+            raise ModelingError(f"semantic_graph_invalid:{self.graph_id!r}")
         producers = {oid: r.region_id for r in regs for oid in (r.exit_op_ids or r.op_ids)}
         deps = {r.region_id: {producers[o] for o in r.entry_op_ids if o in producers and producers[o] != r.region_id} for r in regs}
         try:
@@ -469,4 +517,84 @@ class SemanticRegionGraph:
         except graphlib.CycleError as exc:
             raise ModelingError(f"semantic_region_graph_cycle_detected:{self.graph_id}") from exc
     def canonical_digest(self) -> str:
-        return hashlib.sha256(json.dumps(asdict(self), sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+        payload: JsonObject = {
+            "graph_id": self.graph_id, "scope": self.scope,
+            "regions": [region.to_dict() for region in self.regions],
+            "state_slots": [slot.to_dict() for slot in self.state_slots],
+        }
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=_wire_null)
+        return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _wire_null(value: JsonNull) -> None:
+    if value is not JsonNull.NULL:
+        raise TypeError(f"semantic_graph_wire_value_invalid:{value!r}")
+
+
+def _partition_fields(partition: AxisPartition) -> JsonObject:
+    width = partition.shard_width
+    width_fields: JsonValue
+    if isinstance(width, int):
+        width_fields = width
+    else:
+        width_fields = {
+            "kind": width.kind, "axis": {"entries": list(width.axis.entries)},
+            "divisor": width.divisor, "explicit": width.explicit,
+        }
+    return {
+        "tensor_dim": partition.tensor_dim, "mesh_axis": partition.mesh_axis, "shard_width": width_fields,
+        "replication_factor": partition.replication_factor, "is_partial_sum": partition.is_partial_sum,
+        "dim": {"entries": list(partition.dim.entries)}, "subgroup_stride": partition.subgroup_stride,
+        "participant_groups": [list(group) for group in partition.participant_groups],
+        "per_rank_extents": list(partition.per_rank_extents),
+    }
+
+
+def _sharding_fields(spec: TensorShardingSpec) -> JsonObject:
+    return {
+        "tensor_role": spec.tensor_role, "logical_shape": list(spec.logical_shape),
+        "partitions": [_partition_fields(partition) for partition in spec.partitions],
+        "group_ranks": list(spec.group_ranks), "mesh_axes": [[axis, width] for axis, width in spec.mesh_axes],
+        "replication_groups": [list(group) for group in spec.replication_groups],
+    }
+
+
+def _transfer_fields(transfer: DirectedTransfer) -> JsonObject:
+    return {
+        "src_rank": transfer.src_rank, "dst_rank": transfer.dst_rank, "logical_bytes": transfer.logical_bytes,
+        "wire_bytes": transfer.wire_bytes, "scale_bytes": transfer.scale_bytes,
+    }
+
+
+def _reshard_step_fields(step: ReshardStep) -> JsonObject:
+    return {
+        "collective": step.collective, "mesh_axis": step.mesh_axis, "participant_ranks": list(step.participant_ranks),
+        "tensor_dim": {"entries": list(step.tensor_dim.entries)}, "max_rank_wire_bytes": step.max_rank_wire_bytes,
+        "total_wire_bytes": step.total_wire_bytes,
+        "directed_transfers": [_transfer_fields(row) for row in step.directed_transfers],
+        "local_copy_bytes": step.local_copy_bytes, "link_tier": {"entries": list(step.link_tier.entries)},
+        "resolves_partial_sum": step.resolves_partial_sum, "reason": step.reason,
+    }
+
+
+def _reshard_fields(action: ReshardAction) -> JsonObject:
+    # Historical graph digests include the slots' physical wire shape.
+    return {
+        "kind": action.kind, "axis": action.axis, "group_width": action.group_width,
+        "directional_bytes_per_rank": action.directional_bytes_per_rank, "irreducible": action.irreducible,
+        "reason": action.reason, "op_id": action.op_id, "group_ranks": list(action.group_ranks),
+        "directed_peer_bytes": [list(row) for row in action.directed_peer_bytes],
+        "source_stage": {"entries": list(action.source_stage.entries)},
+        "destination_stage": {"entries": list(action.destination_stage.entries)},
+        "transport_rail_id": {"entries": list(action.transport_rail_id.entries)},
+        "payload_elements": {"entries": list(action.payload_elements.entries)},
+        "element_bits": {"entries": list(action.element_bits.entries)},
+        "packed_bytes": {"entries": list(action.packed_bytes.entries)},
+        "partition_shards": list(action.partition_shards), "local_copy_bytes": list(action.local_copy_bytes),
+        "peer_matrix_bytes": [list(row) for row in action.peer_matrix_bytes],
+        "source": {"entries": [_sharding_fields(spec) for spec in action.source.entries]},
+        "target": {"entries": [_sharding_fields(spec) for spec in action.target.entries]},
+        "steps": [_reshard_step_fields(step) for step in action.steps],
+        "status": action.status, "supported": action.supported, "unsupported_reason": action.unsupported_reason,
+        "total_wire_bytes_per_rank": action.total_wire_bytes_per_rank,
+    }

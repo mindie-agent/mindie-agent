@@ -10,8 +10,9 @@
 
 """Regression checks for canonical profiler helpers."""
 
-from unittest.mock import patch
+import cProfile
 
+import pytest
 from mindie_agent.profiler.abi import hardware_presets, token_budget, token_budget_formula
 from mindie_agent.profiler.analyze import accounting, anomaly_discovery
 from mindie_agent.profiler.bench import profiles
@@ -44,21 +45,23 @@ def test_mcp_envelope_helpers_have_distinct_names_and_contracts():
 
 def test_anomaly_interval_merge_validates_and_delegates():
     intervals = [[4, 5], [1.25, 2.5], [2.5, 3.75], [7, 7]]
-    with patch.object(accounting, "merge_intervals", wraps=accounting.merge_intervals) as merge:
-        assert anomaly_discovery.merge_intervals(intervals) == [(1.25, 3.75), (4.0, 5.0)]
-        merge.assert_called_once_with([(4.0, 5.0), (1.25, 2.5), (2.5, 3.75), (7.0, 7.0)])
-        for invalid in ([1], [3, 2], [1, float("inf")]):
-            try:
-                anomaly_discovery.merge_intervals([invalid])
-            except ValueError:
-                pass
-            else:
-                raise AssertionError(f"accepted invalid interval {invalid!r}")
-        assert merge.call_count == 1
+    canonical = accounting.merge_intervals([(4.0, 5.0), (1.25, 2.5), (2.5, 3.75), (7.0, 7.0)])
+    profiler = cProfile.Profile()
+    assert profiler.runcall(anomaly_discovery.merge_intervals, intervals) == canonical == [(1.25, 3.75), (4.0, 5.0)]
+    for invalid in ([1], [3, 2], [1, float("inf")]):
+        with pytest.raises(ValueError):
+            profiler.runcall(anomaly_discovery.merge_intervals, [invalid])
+    (merge_stats,) = (entry for entry in profiler.getstats() if entry.code is accounting.merge_intervals.__code__)
+    assert merge_stats.callcount == 1
+    assert intervals == [[4, 5], [1.25, 2.5], [2.5, 3.75], [7, 7]]
 
 
 def test_sim_catalog_delegates_to_hardware_presets():
-    assert sim_bridge_catalog.supported_hardware_skus() == hardware_presets.supported_hardware_skus()
-    with patch.object(hardware_presets, "supported_hardware_skus", return_value=("sentinel",)) as skus:
-        assert sim_bridge_catalog.supported_hardware_skus() == ("sentinel",)
-        skus.assert_called_once_with()
+    profiler = cProfile.Profile()
+    skus = profiler.runcall(sim_bridge_catalog.supported_hardware_skus)
+    assert skus == hardware_presets.supported_hardware_skus()
+    assert skus
+    (catalog_stats,) = (
+        entry for entry in profiler.getstats() if entry.code is hardware_presets.supported_hardware_skus.__code__
+    )
+    assert catalog_stats.callcount == 1

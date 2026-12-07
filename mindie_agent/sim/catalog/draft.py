@@ -17,12 +17,18 @@
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
 from dataclasses import replace
 
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.schema.json_codec import freeze_json_pairs
+from mindie_agent.sim.schema.json_wire import is_wire_null
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.model import ModelSpec
+from mindie_agent.sim.schema.model_types import DraftSpec, OverrideFields, QuantSpec
 
+from .draft_spec import (
+    draft_compatible_with_spec_method,
+)
 from .draft_spec import (
     optional_draft_spec as optional_draft_spec,
 )
@@ -31,28 +37,41 @@ ZERO_EXPERTS = 0
 FLOAT_WEIGHT_FORMATS = frozenset({"bf16", "fp16", "fp32", "bfloat16", "float16", "float32"})
 
 
-def _draft_layer_quant_overrides(model, quant, draft) -> dict[str, dict[str, object]]:
+def declared_draft_for_method(model: ModelSpec, method: str) -> Slot[DraftSpec]:
+    if not model.auxiliary.present or model.auxiliary.value.standalone_draft:
+        return EMPTY_SLOT
+    aux = model.auxiliary.value
+    candidates = (aux.dspark, aux.mtp) if method in {"dflash", "dspark"} else (aux.mtp,)
+    for candidate in candidates:
+        if candidate.present:
+            draft = candidate.value
+            if not draft.is_synthetic and draft_compatible_with_spec_method(draft, method):
+                draft.validate()
+                return candidate
+    return EMPTY_SLOT
+
+
+def _draft_layer_quant_overrides(model: ModelSpec, quant: QuantSpec, draft: DraftSpec) -> OverrideFields:
     """Keep only draft-scoped ``native_layers``/``draft_layers`` overrides matching declared draft plans."""
-    if not getattr(quant, "layer_quant_overrides", ()):
-        return {}
-    plans = tuple(getattr(draft, "layer_plans", ()) or ())
+    if not quant.layer_quant_overrides:
+        return ()
     draft_native_ids = {
-        str(int(getattr(plan, "native_layer_id", -1)))
-        for plan in plans
-        if getattr(plan, "scope", "") == "draft" and int(getattr(plan, "native_layer_id", -1)) >= 0
+        str(plan.native_layer_id)
+        for plan in draft.layer_plans
+        if plan.scope == "draft" and plan.native_layer_id >= 0
     }
     if not draft_native_ids:
-        return {}
+        return ()
     target_native_ids = {
-        str(int(getattr(plan, "native_layer_id", -1)))
-        for plan in (getattr(model, "layer_plans", ()) or ())
-        if getattr(plan, "scope", "") != "draft" and int(getattr(plan, "native_layer_id", -1)) >= 0
+        str(plan.native_layer_id)
+        for plan in model.layer_plans
+        if plan.scope != "draft" and plan.native_layer_id >= 0
     }
     raw = quant.layer_quant_overrides_dict()
-    kept: dict[str, dict[str, object]] = {}
+    kept = []
     for bucket in ("native_layers", "draft_layers"):
         bucket_map = raw.get(bucket)
-        if not isinstance(bucket_map, Mapping):
+        if not isinstance(bucket_map, dict):
             continue
         allowed_ids = (
             draft_native_ids - target_native_ids
@@ -62,17 +81,17 @@ def _draft_layer_quant_overrides(model, quant, draft) -> dict[str, dict[str, obj
         matched = {
             str(k): v
             for k, v in bucket_map.items()
-            if str(k) in allowed_ids and v is not None
+            if k in allowed_ids and not is_wire_null(v)
         }
         if matched:
-            kept[bucket] = matched
-    return kept
+            kept.append((bucket, freeze_json_pairs(matched)))
+    return tuple(sorted(kept))
 
 
-def _draft_scoped_overrides(quant, draft) -> dict[str, dict[str, object]]:
+def _draft_scoped_overrides(quant: QuantSpec, draft: DraftSpec) -> tuple[tuple[str, OverrideFields], ...]:
     """Extract only overrides explicitly scoped to this draft, never target roles."""
     prefix = f"{draft.weight_category}."
-    kept: dict[str, dict[str, object]] = {}
+    kept = []
     for key, raw in quant.category_overrides:
         fields = dict(raw)
         if key.startswith(prefix) or (
@@ -80,15 +99,15 @@ def _draft_scoped_overrides(quant, draft) -> dict[str, dict[str, object]]:
             and draft.kind in {"dspark", "mtp_dspark", "standalone_draft"}
             and str(fields.get("weight_format", "")).strip().lower() not in {"", *FLOAT_WEIGHT_FORMATS}
         ):
-            kept[key] = fields
-    return kept
+            kept.append((key, raw))
+    return tuple(kept)
 
 
-def _draft_declared_native_dtype(model, draft, quant) -> str:
+def _draft_declared_native_dtype(model: ModelSpec, draft: DraftSpec, quant: QuantSpec) -> str:
     raw = str(
-        getattr(draft, "activation_dtype", "")
-        or getattr(quant, "native_format", "")
-        or getattr(model, "activation_dtype", "")
+        draft.activation_dtype
+        or quant.native_format
+        or model.activation_dtype
         or ""
     ).strip().lower()
     if raw not in FLOAT_WEIGHT_FORMATS:
@@ -96,13 +115,13 @@ def _draft_declared_native_dtype(model, draft, quant) -> str:
     return raw
 
 
-def _draft_declared_kv_dtype(draft, *, fallback: str) -> str:
-    src = dict(getattr(draft, "source", ()) or ())
-    declared = str(src.get("kv_dtype") or getattr(draft, "kv_dtype", "") or "").strip().lower()
+def _draft_declared_kv_dtype(draft: DraftSpec, *, fallback: str) -> str:
+    src = dict(draft.source)
+    declared = str(src.get("kv_dtype") or "").strip().lower()
     return declared if declared else fallback
 
 
-def draft_quant(model, draft):
+def draft_quant(model: ModelSpec, draft: DraftSpec) -> QuantSpec:
     """Use the draft's declared representation in both work and residency.
 
     An explicitly all-FLOAT draft clears inherited target expert formats AND
@@ -111,9 +130,9 @@ def draft_quant(model, draft):
     float activation formats (``fp16`` / ``bf16`` / ``fp32``) and declared
     draft ``kv_dtype`` without silent BF16 coercion.
     """
-    quant = model.quant
-    if quant is None:
+    if not model.quant.present:
         raise ModelingError("draft_quant_requires_model_quant")
+    quant = model.quant.value
     from .cache_traits import independent_draft
     is_independent = independent_draft(draft)
     if is_independent and not draft.weight_category:
@@ -144,15 +163,15 @@ def draft_quant(model, draft):
     if fmt in FLOAT_WEIGHT_FORMATS:
         draft_overrides = _draft_scoped_overrides(quant, draft)
         has_quantized_draft_override = any(
-            str(fields.get("weight_format", "")).strip().lower() not in {"", *FLOAT_WEIGHT_FORMATS}
-            for fields in draft_overrides.values()
+            str(next((value for key, value in reversed(fields) if key == "weight_format"), "")).strip().lower() not in {"", *FLOAT_WEIGHT_FORMATS}
+            for _, fields in draft_overrides
         )
         if not has_quantized_draft_override:
             native_kv = _draft_declared_kv_dtype(
                 draft,
                 fallback=(
                     _draft_declared_native_dtype(model, draft, quant)
-                    if is_independent and getattr(draft, "context_projection_mode", "") == "fused_kv_bank"
+                    if is_independent and draft.context_projection_mode == "fused_kv_bank"
                     else str(quant.kv_dtype)
                 ),
             )
@@ -179,7 +198,7 @@ def draft_quant(model, draft):
         draft,
         fallback=(
             _draft_declared_native_dtype(model, draft, quant)
-            if is_independent and getattr(draft, "context_projection_mode", "") == "fused_kv_bank"
+            if is_independent and draft.context_projection_mode == "fused_kv_bank"
             else str(quant.kv_dtype)
         ),
     )
@@ -202,17 +221,18 @@ def declare_native_auxiliary_plans(model: ModelSpec) -> ModelSpec:
     consume the declared plans; nothing re-derives a donor per proposal and no
     last-layer synthesis is permitted downstream.
     """
-    aux = model.auxiliary
-    if aux is None:
+    if not model.auxiliary.present:
         return model
     from .draft_geometry import native_draft_layer_plans
-    changes = {}
-    for name in ("mtp", "dspark"):
-        spec = getattr(aux, name)
-        if spec is None or tuple(spec.layer_plans):
-            continue
-        changes[name] = replace(
-            spec, layer_plans=native_draft_layer_plans(model, spec))
-    if not changes:
+
+    def with_layer_plans(spec: Slot[DraftSpec]) -> Slot[DraftSpec]:
+        if not spec.present or spec.value.layer_plans:
+            return spec
+        return Slot.of(replace(spec.value, layer_plans=native_draft_layer_plans(model, spec.value)))
+
+    aux = model.auxiliary.value
+    mtp = with_layer_plans(aux.mtp)
+    dspark = with_layer_plans(aux.dspark)
+    if mtp is aux.mtp and dspark is aux.dspark:
         return model
-    return replace(model, auxiliary=replace(aux, **changes))
+    return replace(model, auxiliary=Slot.of(replace(aux, mtp=mtp, dspark=dspark)))

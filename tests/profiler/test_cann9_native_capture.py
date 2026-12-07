@@ -34,22 +34,24 @@ from __future__ import annotations
 import io
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
 import tarfile
+import time
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-
-from mindie_agent.core.outcome import OutcomeState
-from mindie_agent.core.process import ProcessOutcome, ProcessSpec
+from mindie_agent.core.outcome import Deadline
+from mindie_agent.core.process import ProcessSpec, run_owned
 from mindie_agent.profiler import ProfilerUsageError
 from mindie_agent.profiler import (
     __main__ as cli_root,
 )
-from mindie_agent.profiler.capture import cann_abi, native_capture
+from mindie_agent.profiler.capture import cann_abi, lease_receipt
 from mindie_agent.profiler.capture.cann_abi import (
     build_cann_runtime_env,
     discover_cann9,
@@ -145,6 +147,164 @@ def _create_synthetic_cann_tree(
     return root
 
 
+def _write_tool(path: Path, body: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def _write_capture_headers(inc: Path, mspti_include: Path) -> None:
+    (inc / "acl").mkdir(parents=True, exist_ok=True)
+    mspti_include.mkdir(parents=True, exist_ok=True)
+    (inc / "acl" / "acl_rt.h").write_text(
+        "#ifndef TEST_ACL_RT_H\n#define TEST_ACL_RT_H\n#include <stddef.h>\n#include <stdint.h>\n"
+        "typedef int aclError;\ntypedef void *aclrtStream;\ntypedef void *aclrtEvent;\ntypedef void *aclrtApiFunc;\n"
+        "typedef void *aclmdlRI;\ntypedef int aclmdlRICaptureMode;\ntypedef int aclrtMemMallocPolicy;\n"
+        "aclError aclrtSynchronizeDevice(void);\n"
+        "aclError aclrtSynchronizeStreamWithTimeout(aclrtStream stream, int32_t timeout);\n"
+        "aclError aclrtSynchronizeDeviceWithTimeout(int32_t timeout);\n"
+        "aclError aclrtSynchronizeEvent(aclrtEvent event);\n"
+        "aclError aclrtSynchronizeEventWithTimeout(aclrtEvent event, int32_t timeout);\n"
+        "aclError aclrtStreamWaitEvent(aclrtStream stream, aclrtEvent event);\n"
+        "aclError aclrtApiInjectionGetFunc(const char *n, aclrtApiFunc *o, aclrtApiFunc *c);\n"
+        "aclError aclrtApiInjectionSetFunc(const char *n, aclrtApiFunc f);\n#endif\n",
+        encoding="utf-8",
+    )
+    (inc / "acl" / "acl_prof.h").write_text(
+        "#ifndef TEST_ACL_PROF_H\n#define TEST_ACL_PROF_H\n#include <stddef.h>\n#include <stdint.h>\n"
+        "typedef struct aclprofConfig aclprofConfig;\ntypedef int aclprofAicoreMetrics;\n"
+        "typedef void aclprofAicoreEvents;\n"
+        "#define ACL_PROF_ACL_API 1ULL\n#define ACL_PROF_TASK_TIME 2ULL\n"
+        "#define ACL_PROF_AICORE_METRICS 4ULL\n#define ACL_PROF_AICPU 8ULL\n"
+        "#define ACL_PROF_HCCL_TRACE 16ULL\n#define ACL_PROF_MSPROFTX 32ULL\n"
+        "#define ACL_PROF_RUNTIME_API 64ULL\n#define ACL_PROF_OP_ATTR 128ULL\n"
+        "#define ACL_PROF_AICORE_SHAPE 256ULL\n#endif\n",
+        encoding="utf-8",
+    )
+    (mspti_include / "mspti.h").write_text(
+        "#ifndef TEST_MSPTI_H\n#define TEST_MSPTI_H\n#include <stddef.h>\n#include <stdint.h>\n"
+        "typedef int msptiResult;\n#define MSPTI_SUCCESS 0\ntypedef void *msptiSubscriberHandle;\n"
+        "typedef int msptiCallbackDomain;\ntypedef int msptiCallbackId;\ntypedef void msptiCallbackData;\n"
+        "typedef void (*msptiCallbackFunc)(void *, msptiCallbackDomain, msptiCallbackId, const msptiCallbackData *);\n"
+        "typedef void (*msptiBuffersCallbackRequestFunc)(uint8_t **, size_t *, size_t *);\n"
+        "typedef void (*msptiBuffersCallbackCompleteFunc)(uint8_t *, size_t, size_t);\n"
+        "typedef enum { MSPTI_ACTIVITY_KIND_KERNEL = 1, MSPTI_ACTIVITY_KIND_HCCL = 2, "
+        "MSPTI_ACTIVITY_KIND_COMMUNICATION = 3 } msptiActivityKind;\n"
+        "typedef struct { msptiActivityKind kind; } msptiActivity;\n"
+        "typedef struct { msptiActivityKind kind; uint64_t start; uint64_t end; struct { uint32_t streamId; } ds; "
+        "const char *type; const char *name; } msptiActivityKernel;\n"
+        "typedef struct { msptiActivityKind kind; uint64_t start; uint64_t end; struct { uint32_t streamId; } ds; "
+        "double bandWidth; const char *name; const char *commName; } msptiActivityHccl;\n"
+        "typedef struct { msptiActivityKind kind; uint64_t start; uint64_t end; struct { uint32_t streamId; } ds; "
+        "uint64_t count; const char *algType; const char *name; const char *commName; } msptiActivityCommunication;\n"
+        "#endif\n",
+        encoding="utf-8",
+    )
+
+
+def _compile_shared_library(tmp_path: Path, target: Path, source: str) -> None:
+    compiler = shutil.which("gcc") or shutil.which("cc")
+    if compiler is None:
+        pytest.skip("a C compiler is required for the ELF fixture")
+    src = tmp_path / f"{target.stem}.c"
+    src.write_text(source, encoding="utf-8")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    result = run_owned(ProcessSpec(
+        argv=(compiler, "-shared", "-fPIC", "-o", str(target), str(src)),
+        deadline=Deadline.from_timeout(10),
+    ))
+    assert result.exit_code == 0, result.stderr.decode()
+
+
+_ACL_EXPORTS = ("aclrtApiInjectionSetFunc", "aclrtApiInjectionGetFunc")
+_MSPTI_EXPORTS = (
+    "msptiSubscribe", "msptiUnsubscribe", "msptiActivityRegisterCallbacks",
+    "msptiActivityEnable", "msptiActivityDisable", "msptiActivityGetNextRecord",
+    "msptiActivityFlushAll", "msptiGetTimestamp",
+)
+_ACLPROF_EXPORTS = (
+    "aclprofInit", "aclprofFinalize", "aclprofCreateConfig",
+    "aclprofDestroyConfig", "aclprofStart", "aclprofStop",
+)
+
+
+def _elf_exports(
+    tmp_path: Path, target: Path, symbols: tuple[str, ...], *, constructor: str = "",
+) -> None:
+    # The native probe resolves ELF symbols. Capture workers in these CPU tests
+    # communicate through SHM and never invoke these vendor entry points.
+    exports = "".join(f"int {name}(void) {{ return 1; }}\n" for name in symbols)
+    _compile_shared_library(tmp_path, target, constructor + exports)
+
+
+def _create_cpu_cann_tree(tmp_path: Path) -> Path:
+    root = _create_synthetic_cann_tree(tmp_path / "cann")
+    install = discover_cann9(root)
+    _write_capture_headers(install.acl_include_dir, install.mspti_include_dir)
+    _elf_exports(tmp_path, install.libascendcl_so, _ACL_EXPORTS)
+    _elf_exports(tmp_path, install.libmspti_so, _MSPTI_EXPORTS)
+    return root
+
+
+def _cpu_capture_lease(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, workers: int = 1) -> dict:
+    """Provide local die observations and the active lease required by capture."""
+    dies = list(range(workers))
+    info = (
+        "| NPU Name | Health | Power(W) Temp(C) |\n"
+        "| Chip | Bus-Id | Aicore(%) HBM-Usage(MB) |\n"
+        "+==============================+\n"
+        + "".join(
+            f"| {die} Ascend950DT | OK | 20.0 40 |\n"
+            f"| 0 {die} | 0000:01:00.0 | 0 0 / 98304 |\n"
+            for die in dies
+        )
+        + "+==============================+\n"
+        + "".join(f"No running processes found in NPU {die}\n" for die in dies)
+    )
+    smi = _write_tool(tmp_path / "bin" / "npu-smi", f"""import sys
+if sys.argv[1:] != ["info"]:
+    sys.exit("unsupported npu-smi arguments")
+print({info!r}, end="")
+""")
+    monkeypatch.setenv("PATH", str(smi.parent), prepend=os.pathsep)
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", ",".join(map(str, dies)))
+    monkeypatch.setenv("MINDIE_LEASE_OWNER", "cpu-test")
+    return lease_receipt.parse_lease_receipt({
+        "schema_version": lease_receipt.LEASE_RECEIPT_SCHEMA,
+        "lease_id": "cpu-capture", "fence_token": 1, "coordination_epoch": 1,
+        "state": "active", "owner": "cpu-test", "resources_released": False,
+        "receipt_unconfirmed": False, "allowed_phy_ids": dies,
+        "ascend_rt_visible_devices": os.environ["ASCEND_RT_VISIBLE_DEVICES"],
+        "expires_at": (datetime.now(UTC) + timedelta(minutes=5)).isoformat(),
+    })
+
+
+def _write_capture_msprof(path: Path, calls: Path) -> Path:
+    """Expose a command-line exporter with a workload and a separate CSV export."""
+    csv = ("Op Name,Op Type,Task Type,Task Start Time(us),Task Duration(us)\n"
+           "MatMul_0,MatMul,AI_CORE,100.0,20.0\n")
+    return _write_tool(path, f"""import json
+import shlex
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+with Path({str(calls)!r}).open("a") as log:
+    log.write(json.dumps([time.monotonic(), sys.argv]) + "\\n")
+args = dict(arg.split("=", 1) for arg in sys.argv[1:])
+root = Path(args["--output"])
+if "--application" in args:
+    sys.exit(subprocess.run(shlex.split(args["--application"]), check=False).returncode)
+if args["--export"] != "on":
+    sys.exit("expected --export=on")
+output = root / "PROF_0" / "mindstudio_profiler_output"
+output.mkdir(parents=True)
+(output / "op_summary_1.csv").write_text({csv!r})
+""")
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="Native CANN discovery requires Linux")
 @pytest.mark.parametrize("version", ["8.2.RC1", "9.0.0", "9.1.0"])
 def test_older_cann_uses_msprof_without_probing_native(
@@ -154,24 +314,21 @@ def test_older_cann_uses_msprof_without_probing_native(
     install = discover_cann9(root, host_machine="aarch64")
     assert (install.major_version, install.minor_version) == parse_cann_version_tuple(version)[:2]
 
-    def unexpected_probe(*_args: object, **_kwargs: object) -> None:
-        raise AssertionError("CANN < 9.2 must use msprof without a native ABI probe")
-
-    monkeypatch.setattr(cann_abi, "run_owned", unexpected_probe)
+    calls = tmp_path / "msprof.jsonl"
+    _write_capture_msprof(install.msprof_bin, calls)
+    lease = _cpu_capture_lease(tmp_path, monkeypatch)
     cap = cann_abi.capability_matrix(install)
+    assert cap["probe_reason"] == "CANN version is below 9.2"
+    assert cap["probe_exit_code"] is None
     assert cap["native_shim"] is False
     assert cap["msprof"] == str(install.msprof_bin)
-    tool_calls: list[tuple[str, ...]] = []
 
-    def fake_capture_tool(argv, _env, deadline):
-        assert deadline > native_capture.time.monotonic()
-        tool_calls.append(tuple(argv))
-        return ProcessOutcome(OutcomeState.SUCCEEDED, 0, b"", b"", False, False, False, False, 0.0)
-
-    monkeypatch.setattr(native_capture, "_run_capture_tool", fake_capture_tool)
-    monkeypatch.setattr(native_capture, "discover_rank_sources", lambda _path: [object()])
+    workload = tmp_path / "test workload.py"
+    receipt = tmp_path / "workload.ran"
+    workload.write_text(f"from pathlib import Path\nPath({str(receipt)!r}).write_text('ran')\n")
+    started = time.monotonic()
     report = capture_profile(
-        command=["python3", "test workload.py"],
+        command=[sys.executable, str(workload)],
         cann_root=root,
         output_dir=tmp_path / "capture",
         gear="fast",
@@ -179,15 +336,19 @@ def test_older_cann_uses_msprof_without_probing_native(
         capture_timeout_s=1.0,
         export_timeout_s=3.0,
         cleanup_grace_s=0.1,
-        outer_timeout_s=2.1,
+        outer_timeout_s=5.1,
+        lease_overlay=lease,
     )
-    assert report["status"] == "completed"
+    assert report["status"] == "completed", report
     assert report["backend"] == "msprof"
     assert report["capture_tier"] == "l1"
     assert report["schema_version"] == CAPTURE_SCHEMA
-    assert [argv[0] for argv in tool_calls] == [str(install.msprof_bin)] * 2
-    assert "--application=python3 'test workload.py'" in tool_calls[0]
-    assert "--export=on" in tool_calls[1]
+    invocations = [json.loads(line) for line in calls.read_text().splitlines()]
+    assert [argv[0] for _, argv in invocations] == [str(install.msprof_bin)] * 2
+    assert f"--application={sys.executable} '{workload}'" in invocations[0][1]
+    assert "--export=on" in invocations[1][1]
+    assert started <= invocations[0][0] < started + 2.0
+    assert receipt.read_text() == "ran"
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Native CANN discovery requires Linux")
@@ -202,13 +363,17 @@ def test_cann92_native_capability_requires_runtime_symbols(
     assert parse_cann_version_tuple(install.version) == (9, 2, "1")
     assert cann_abi.capability_matrix(install)["native_shim"] is False
 
-    def successful_probe(spec: ProcessSpec) -> ProcessOutcome:
-        assert "aclrtApiInjectionSetFunc" in spec.argv[4]
-        assert "aclrtApiInjectionGetFunc" in spec.argv[4]
-        assert spec.env_unset == ("LD_PRELOAD",)
-        return ProcessOutcome(OutcomeState.SUCCEEDED, 0, b"", b"", False, False, False, False, 0.0)
-
-    monkeypatch.setattr(cann_abi, "run_owned", successful_probe)
+    _elf_exports(tmp_path, install.libascendcl_so, _ACL_EXPORTS[:1])
+    lacking_getter = cann_abi.capability_matrix(install)
+    assert lacking_getter["native_shim"] is False
+    assert "aclrtApiInjectionGetFunc" in lacking_getter["probe_stderr"]
+    _elf_exports(tmp_path, install.libascendcl_so, _ACL_EXPORTS[1:])
+    lacking_setter = cann_abi.capability_matrix(install)
+    assert lacking_setter["native_shim"] is False
+    assert "aclrtApiInjectionSetFunc" in lacking_setter["probe_stderr"]
+    _elf_exports(tmp_path, install.libascendcl_so, _ACL_EXPORTS)
+    _elf_exports(tmp_path, install.libmspti_so, _MSPTI_EXPORTS)
+    _elf_exports(tmp_path, install.libmsprofiler_so, _ACLPROF_EXPORTS)
     assert cann_abi.capability_matrix(install, gear="l0")["native_shim"] is True
     assert cann_abi.capability_matrix(install, gear="deep")["native_shim"] is True
     shape_header = install.acl_include_dir / "acl" / "acl_prof.h"
@@ -222,6 +387,11 @@ def test_cann92_native_capability_requires_runtime_symbols(
     ld_parts = env["LD_LIBRARY_PATH"].split(os.pathsep)
     assert str(install.cann_root / "tools" / "profiler" / "lib64") in ld_parts
     assert ld_parts[-1] == "/custom/lib"
+
+    monkeypatch.setenv("LD_PRELOAD", "/absent/test-preload.so")
+    fast = cann_abi.capability_matrix(install, gear="l0")
+    assert fast["native_shim"] is True
+    assert fast["probe_stderr"] == ""
 
 
 def test_timeout_arithmetic_enforces_principle_10() -> None:
@@ -478,14 +648,8 @@ def test_pipe_drainer_incomplete_window_and_shared_export_deadline(
     assert any("msprof_export_timeout_exceeded" in e for e in exp_errs)
 
     # 3. Incomplete capture window (< target_capture_steps) fails capture_profile honestly
-    stub_so = tmp_path / "stub_shim.so"
-    stub_so.write_bytes(b"\x7fELF")
-    monkeypatch.setattr('mindie_agent.profiler.capture.native_capture.discover_cann9', lambda _r=None: install)
-    monkeypatch.setattr(native_capture, "capability_matrix", lambda *_a, **_kw: {"native_shim": True})
-    monkeypatch.setattr(
-        'mindie_agent.profiler.capture.native_capture.ensure_capture_shim_binary',
-        lambda *_a, **_kw: stub_so,
-    )
+    cann_root = _create_cpu_cann_tree(tmp_path)
+    lease = _cpu_capture_lease(tmp_path, monkeypatch)
     shm_p = resolve_shm_backing_path("short_win_sess", shm_dir=tmp_path)
     with CaptureShmSession(shm_p, create=True, unlink_on_close=False) as s:
         s.configure_run(
@@ -516,6 +680,8 @@ def test_pipe_drainer_incomplete_window_and_shared_export_deadline(
 
     rep = capture_profile(
         attach_session_id="short_win_sess",
+        cann_root=cann_root,
+        lease_overlay=lease,
         shm_dir=tmp_path,
         output_dir=tmp_path / "out_short",
         gear="fast",

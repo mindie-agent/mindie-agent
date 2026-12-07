@@ -28,11 +28,14 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import replace
 
-from mindie_agent.sim.prediction.network.cost import CostModel
-from mindie_agent.sim.prediction.execution.runner import Execution
+from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+from mindie_agent.sim.ir.domain_types import SymbolName
+from mindie_agent.sim.ir.op_domain_contracts import KernelGroupBuffer, KernelGroupDeclaration
+from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.prediction.execution.operator_replay import OperatorProgramReplay
 from mindie_agent.sim.prediction.mechanism import OperatorPlan, PlannedRecipe, Work
-from mindie_agent.sim.prediction.operators.recipe_book import build_recipe_book, recipe_book_from_mapping
-from mindie_agent.sim.prediction.program import KernelProgram, RecipeBook, Stage
+from mindie_agent.sim.prediction.program import KernelProgram, Stage
+from mindie_agent.sim.prediction.program.recipes import ExecutionPrograms
 from mindie_agent.sim.prediction.structure import parse_case
 from mindie_agent.sim.schema.operators import IterationWork, OpSpec
 
@@ -71,14 +74,17 @@ def declare(raw, *, startup=3, minimum=0, match=None):
 def lower_copy(plan, model, runtime, machine):
     """Graph lowering that emits exactly one 4000-byte copy."""
     return IterationWork(
-        (copy_op(4000),), plan, 1, 1, 1, None, "prefill", "invocation_control")
+        (copy_op(4000),), plan, 1, 1, 1, Slot(), "prefill", "invocation_control")
 
 
 def phase(name, *, group="dispatch", entry=False, exit=False, **kwargs):
     """One phase of native kernel ``NativeDispatch`` inside device kernel group ``group``."""
     operation = op(name, **kwargs)
-    return replace(operation, metadata=(("device_kernel_group", {
-        "id": group, "kernel": "NativeDispatch", "entry": entry, "exit": exit}),))
+    execution = operation.execution
+    declaration = KernelGroupDeclaration(group, SymbolName("NativeDispatch"), entry, exit)
+    return operation.with_execution(replace(
+        execution, lowering=replace(execution.lowering, kernel_group=Slot.of(declaration)),
+    ))
 
 
 def fork(group="dispatch", dependency=()):
@@ -106,7 +112,7 @@ def raw_case(*, startup=0, minimum=0):
 
 def buffer_recipe(operation, geometry):
     """Vector service that holds a whole UB unit unless the group already owns it."""
-    owner = dict(operation.metadata).get("owner", 0)
+    owner = operation.sharding.ep_rank.value_or(0)
     work = Work(resources={"vector": operation.vector_ops})
 
     def program(context):
@@ -123,10 +129,13 @@ def buffer_recipe(operation, geometry):
 def group(name="group"):
     """entry(+kernel buffer on unit 0) -> first (1000 vec) -> last (2000 vec) -> exit."""
     entry = phase(name + ".entry", group=name, entry=True)
-    declaration = {**dict(entry.metadata)["device_kernel_group"],
-                   "buffers": [{"id": BUFFER, "pool": "ub", "bytes": 1024, "units": [0]}]}
-    entry = replace(entry, metadata=(("device_kernel_group", declaration),
-                                     ("invocation_class", "group_test")))
+    lowering = entry.execution.lowering
+    declaration = replace(lowering.kernel_group.value, buffers=(KernelGroupBuffer(BUFFER, "ub", 1024, (0,)),))
+    entry = entry.with_execution(replace(
+        entry.execution, lowering=replace(
+            lowering, kernel_group=Slot.of(declaration), invocation_class=Slot.of("group_test"),
+        ),
+    ))
     first = replace(phase(name + ".first", group=name, deps=(name + ".entry",),
                           stream=name + ".first"), vector_ops=1000, recipe="buffered")
     last = replace(phase(name + ".last", group=name, deps=(name + ".first",),
@@ -136,19 +145,21 @@ def group(name="group"):
 
 
 def recipes():
-    return build_recipe_book({"buffered": PlannedRecipe(buffer_recipe)})
+    return ExecutionPrograms({"buffered": PlannedRecipe(buffer_recipe)})
 
 
 def competitor(owner, *, deps=("late",)):
     """An independent 1000-op vector stream pinned to UB/vector unit ``owner``."""
-    return replace(op("competitor", deps=deps, stream="independent"), vector_ops=1000,
-                   recipe="buffered", metadata=(("owner", owner),))
+    operation = op("competitor", deps=deps, stream="independent")
+    return replace(operation, vector_ops=1000, recipe="buffered",
+                   sharding=replace(operation.sharding, ep_rank=Slot.of(owner)))
 
 
 def source_execute(case, op):
     """Run one source-lowered program released at t=7 ms; return (span, engine, op)."""
     case = parse_case(case)
-    execution = Execution(case, CostModel(case), recipes=recipe_book_from_mapping(case.runtime.kernels))
+    context = CanonicalOriginSpine.replay_context(case)
+    execution = OperatorProgramReplay(case, context.cost, bindings=context.bindings)
     op, recipe = execution.prepare(op, 0)
     context = execution._context(op, 0, None, recipe=recipe)
     engine = execution.engine

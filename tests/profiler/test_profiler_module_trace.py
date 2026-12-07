@@ -16,8 +16,6 @@ import json
 from pathlib import Path
 
 import pytest
-from tests.profiler.test_profiler_core import RANK0_ID, build_run
-
 from mindie_agent.profiler.analyze.classify import apply as classify_events
 from mindie_agent.profiler.analyze.module_trace import (
     ModuleTraceCollector,
@@ -27,92 +25,24 @@ from mindie_agent.profiler.analyze.module_trace import (
 )
 from mindie_agent.profiler.sources.events import Window
 from mindie_agent.profiler.sources.sources_db import DbSource, probe_db
+from tests.profiler.test_profiler_core import RANK0_ID, build_run
 
 
-class _Handle:
-    def __init__(self, owner, hook):
-        self.owner = owner
-        self.hook = hook
-
-    def remove(self):
-        if self.hook in self.owner.pre_hooks:
-            self.owner.pre_hooks.remove(self.hook)
-        if self.hook in self.owner.post_hooks:
-            self.owner.post_hooks.remove(self.hook)
-
-
-class _FakeTensor:
-    def __init__(self, shape, dtype="torch.float32"):
-        self.shape = tuple(shape)
-        self.dtype = dtype
-
-
-class _FakeModule:
-    def __init__(self, name, *, children=(), type_name="Linear"):
-        self._name = name
-        self._children = list(children)
-        self._type_name = type_name
-        self.pre_hooks = []
-        self.post_hooks = []
-
-    def children(self):
-        return self._children
-
-    def named_modules(self, prefix=""):
-        full = f"{prefix}.{self._name}" if prefix else self._name
-        yield full, self
-        for child in self._children:
-            yield from child.named_modules(full)
-
-    def register_forward_pre_hook(self, hook, with_kwargs=False):
-        self.pre_hooks.append(hook)
-        return _Handle(self, hook)
-
-    def register_forward_hook(self, hook, with_kwargs=False):
-        self.post_hooks.append(hook)
-        return _Handle(self, hook)
-
-    def trigger(self, inputs):
-        for hook in list(self.pre_hooks):
-            hook(self, (inputs,), {})
-        output = _FakeTensor((8, 256))
-        for hook in list(self.post_hooks):
-            hook(self, (inputs,), {}, output)
-        return output
-
-    def __repr__(self):
-        return f"_FakeModule({self._type_name})"
-
-
-class _FakeModel(_FakeModule):
-    def __init__(self, modules):
-        super().__init__("", children=modules, type_name="Sequential")
-
-
-class Linear(_FakeModule):
-    pass
-
-
-class ReLU(_FakeModule):
-    pass
-
-
-def _model():
-    return _FakeModel([
-        Linear("0"),
-        ReLU("1"),
-        Linear("2"),
-    ])
-
-
-def test_collector_records_actual_leaf_order_step_and_removes_hooks():
-    model = _model()
+def test_collector_records_actual_leaf_order_step_and_removes_hooks(monkeypatch):
+    monkeypatch.setenv("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
+    torch = pytest.importorskip("torch")
+    model = torch.nn.Sequential(
+        torch.nn.Linear(256, 256),
+        torch.nn.ReLU(),
+        torch.nn.Linear(256, 256),
+    )
     sync_calls = []
     collector = ModuleTraceCollector(model, sync=lambda: sync_calls.append(1))
     collector.attach()
     collector.set_step(7)
-    for module in model.children():
-        module.trigger(_FakeTensor((8, 256)))
+    inputs = torch.zeros((8, 256), dtype=torch.float32)
+    with torch.no_grad():
+        model(inputs)
 
     trace = collector.trace()
     assert [row["module_name"] for row in trace["records"]] == ["0", "1", "2"]
@@ -125,8 +55,8 @@ def test_collector_records_actual_leaf_order_step_and_removes_hooks():
     assert trace["records"][0]["output_tensors"] == [{"shape": [8, 256], "dtype": "torch.float32"}]
 
     collector.remove()
-    for module in model.children():
-        module.trigger(_FakeTensor((8, 256)))
+    with torch.no_grad():
+        model(inputs)
     assert len(collector.records) == 3
 
 

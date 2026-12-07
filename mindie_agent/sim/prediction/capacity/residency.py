@@ -19,49 +19,313 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
-from dataclasses import replace
+from collections.abc import Hashable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Protocol, TypeAlias, TypedDict
 
 from mindie_agent.sim.catalog.cache import local_kv_heads
+from mindie_agent.sim.catalog.config import entry_value
+from mindie_agent.sim.catalog.draft_weights import require_model_quant
+from mindie_agent.sim.catalog.expert_slots import ExpertSlotPlan
+from mindie_agent.sim.catalog.projection_placement import parameter_placement_table
 from mindie_agent.sim.catalog.speculative_state import resolve_speculative_query_tokens
-from mindie_agent.sim.catalog.weight_terms import term_bytes, term_payload_bytes
-from mindie_agent.sim.catalog.weights import layer_weight_terms, stage_weight_terms
+from mindie_agent.sim.catalog.weight_terms import (
+    WeightTerm,
+    place_weight_term,
+    term_bytes,
+    term_payload_bytes,
+)
+from mindie_agent.sim.catalog.weights import _expand_resident_terms, layer_weight_terms
+from mindie_agent.sim.ir.bindings import HBM, HOST_DRAM, SSD_NVME, StoragePoolId
+from mindie_agent.sim.ir.feature_plan import SpeculativeExecutionPolicy
+from mindie_agent.sim.ir.linear_sharding import (
+    ParameterPlacementEntry,
+    ParameterPlacementTable,
+    StorageTier,
+)
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonValue, Slot
+from mindie_agent.sim.ir.window_lag import BounceBufferLease
 from mindie_agent.sim.schema.case import Case as CaseSpec
+from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import dtype_bytes
+from mindie_agent.sim.schema.model import ModelSpec
 from mindie_agent.sim.schema.model_types import QuantSpec
+from mindie_agent.sim.schema.parallel import ParallelSpec
 
-from .contracts import MemoryPolicy
+from ..runtime.contracts import Event, LocalBoundaryToken, ReaderKey
+from ..runtime.engine_types import _MemoryField
+from .contracts import (
+    MemoryPolicy,
+    _GenerationInput,
+    _HoldBindingValue,
+    _HoldSnapshot,
+    _LedgerBoundary,
+    _PhysicalRef,
+)
+
+if TYPE_CHECKING:
+    from mindie_agent.sim.catalog.cache_pages import Allocation, AllocationPlan, CachePages
+    from mindie_agent.sim.ir.bindings import CacheDtypeBinding
+    from mindie_agent.sim.ir.linear_sharding import PerLinearShardingPolicy
+    from mindie_agent.sim.ir.total_values import JsonObject
+    from mindie_agent.sim.schema.hardware import Device, PhysicalRankMap
+    from mindie_agent.sim.schema.stack import PreparedWeightSpec
+
+    from ..evaluation import ReportValue
+    from ..runtime.contracts import (
+        AllocationBinding,
+        AllocationKey,
+        CapacityDomainState,
+        OccurrenceKey,
+        PoolKey,
+    )
+    from ..runtime.state import RuntimeState
 
 _FFN_INTERMEDIATE_TENSORS = 3
+_HOST_WEIGHT_TIERS = frozenset({"host_ddr", "host_pinned"})
+_TABLE_CATEGORIES = frozenset({"engram_table", "ple_table"})
+MEMFABRIC_ALIGNMENT_BYTES = 1 << 21
+
+
+def _aligned_bytes(payload_bytes: int, alignment_bytes: int) -> int:
+    return ((payload_bytes + alignment_bytes - 1) // alignment_bytes) * alignment_bytes
+
+
+def _wire_int(value: JsonValue | None) -> int:
+    if value is None or value is JsonNull.NULL or value == "":
+        return 0
+    if not isinstance(value, (int, float, str)):
+        raise ValueError("memory_integer_required")
+    return int(value)
+
+
+def memfabric_shared_host_bytes(key_bytes: int, value_bytes: int) -> int:
+    """One shared host allocation containing independently aligned K and V."""
+    if min(key_bytes, value_bytes) < 0:
+        raise ValueError("memory_memfabric_negative_payload")
+    alignment = MEMFABRIC_ALIGNMENT_BYTES
+    return alignment + _aligned_bytes(key_bytes, alignment) + _aligned_bytes(value_bytes, alignment)
+
+
+def _storage_pool_id(tier: str | StoragePoolId) -> StoragePoolId:
+    if isinstance(tier, StoragePoolId):
+        return tier
+    if tier in {"", "hbm"}:
+        return HBM
+    if tier in {"host", "host_dram"}:
+        return HOST_DRAM
+    if tier in {"ssd", "local_nvme"}:
+        return SSD_NVME
+    return StoragePoolId(tier)
+
+
+def _lease_pool(lease: BounceBufferLease) -> StoragePoolId:
+    return lease.storage_pool_id.value_or(StoragePoolId(lease.pool.value))
+
+
+@dataclass(frozen=True, slots=True)
+class ScheduledBounceBufferLease:
+    """Backing reserved from incoming submission through last outgoing use."""
+
+    lease: BounceBufferLease
+    acquire_ns: int
+    release_ns: int
+    replica: int = 0
+    stage: int = 0
+    rank: int = 0
+
+    def __post_init__(self) -> None:
+        if (type(self.acquire_ns) is not int or type(self.release_ns) is not int
+                or not 0 <= self.acquire_ns < self.release_ns):
+            raise ValueError("memory_bounce_invalid_lifetime")
+
+
+@dataclass(frozen=True, slots=True)
+class _StoragePoolLocation:
+    pool: StoragePoolId
+    replica: int
+    stage: int = 0
+    rank: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class _StoragePoolSpec:
+    capacity_bytes: float
+    alignment_bytes: int = 1
+
+
+@dataclass(frozen=True, slots=True)
+class StoragePoolResidency:
+    pool: StoragePoolId
+    replica: int
+    stage: int
+    rank: int
+    capacity_bytes: float
+    alignment_bytes: int
+    resident_bytes: float
+    bounce_peak_bytes: int
+
+
+def _storage_pool_specs(case: CaseSpec, policy: MemoryPolicy) -> dict[StoragePoolId, _StoragePoolSpec]:
+    """Bind declared replica-wide storage limits from the hardware topology."""
+    declared = entry_value(case.machine.topology_options, "storage_pools")
+    if not declared.present:
+        return {}
+    configured = declared.value
+    if not isinstance(configured, dict):
+        raise ValueError("memory_storage_pools_mapping_required")
+    result = {}
+    for name, raw in configured.items():
+        pool = StoragePoolId(name)
+        if pool not in policy.storage_pools:
+            raise ValueError(f"memory_storage_pool_not_declared:{name}")
+        if not isinstance(raw, dict):
+            raise ValueError(f"memory_storage_pool_spec_invalid:{name}")
+        capacity = raw.get("capacity_bytes")
+        alignment = raw.get("alignment_bytes", 1)
+        if type(capacity) is not int or capacity < 0:
+            raise ValueError(f"memory_storage_pool_capacity_invalid:{name}")
+        if type(alignment) is not int or alignment <= 0 or alignment & (alignment - 1):
+            raise ValueError(f"memory_storage_pool_alignment_invalid:{name}")
+        result[pool] = _StoragePoolSpec(capacity, alignment)
+    return result
+
+
+def _bounce_pool_peaks(
+    scheduled: Sequence[ScheduledBounceBufferLease],
+    policy_bytes: Mapping[_StoragePoolLocation, int],
+    alignment: Mapping[StoragePoolId, int],
+) -> dict[_StoragePoolLocation, int]:
+    events: dict[_StoragePoolLocation, list[tuple[int, int]]] = {}
+    for row in scheduled:
+        pool = _lease_pool(row.lease)
+        location = (
+            _StoragePoolLocation(pool, row.replica, row.stage, row.rank)
+            if pool == HBM else _StoragePoolLocation(pool, row.replica)
+        )
+        size = row.lease.slot_count * _aligned_bytes(row.lease.slot_bytes, alignment[pool])
+        endpoints = events.setdefault(location, [])
+        endpoints.extend(((row.acquire_ns, size), (row.release_ns, -size)))
+    peaks = dict(policy_bytes)
+    for location, endpoints in events.items():
+        live = peak = policy_bytes.get(location, 0)
+        # At a shared timestamp release before acquiring the next lease.
+        for _, delta in sorted(endpoints):
+            live += delta
+            peak = max(peak, live)
+        peaks[location] = peak
+    return peaks
+
+
+@dataclass(frozen=True, slots=True)
+class _PlacedWeight:
+    term: WeightTerm
+    entry: ParameterPlacementEntry
+    hbm_bytes: int
+    host_bytes: int
+    hbm_payload_bytes: int
+
+    @property
+    def is_vision(self) -> bool:
+        return (self.term.parameter_selector.scope == "vision"
+                or self.term.category == "image_token"
+                or self.term.name.startswith(("aligner_", "merger_", "projector_", "image_")))
+
+    @property
+    def is_routed_expert(self) -> bool:
+        return _is_routed_expert(self.term)
+
+
+def _is_routed_expert(term: WeightTerm) -> bool:
+    return term.category.partition(".")[0] == "routed_expert"
+
+
+@dataclass(frozen=True, slots=True)
+class _PlacedStageWeights:
+    table: ParameterPlacementTable
+    allocations: tuple[_PlacedWeight, ...]
+
+    @property
+    def hbm_bytes(self) -> int:
+        return sum(weight.hbm_bytes for weight in self.allocations)
+
+
+def place_stage_weights(memory: _MemoryState, terms: Iterable[WeightTerm], *, stage: int, rank: int) -> _PlacedStageWeights:
+    """Bill each physical backing once, including padding, scales and transforms."""
+    case = memory.case
+    parallel = case.runtime.parallel
+    node_ranks = case.machine.ranks_per_node
+    quant = require_model_quant(case.model)
+    policy = memory.sharding_policy
+    placements = []
+    representatives: dict[tuple[str, StorageTier], tuple[int, WeightTerm, ParameterPlacementEntry]] = {}
+    for term in terms:
+        for subterm, placed in _expand_resident_terms(
+            term, parallel, memory.enable_shared_expert_dp,
+            pcp_o_proj_weight_sharding=memory.enable_pcp_o_proj_weight_sharding,
+            dcp_q_replicate=memory.dcp_q_replicate, model=Slot.of(case.model),
+        ):
+            host = case.runtime.engram_cpu_offload and subterm.category in _TABLE_CATEGORIES
+            target = parallel if policy is not None and policy.resolve_rule(subterm.parameter_selector).found else placed
+            placement = place_weight_term(
+                replace(subterm, shard="replicated") if host else subterm,
+                quant, target, node_ranks, rank=rank, pp_stage=stage,
+                tier="host_ddr" if host else "hbm",
+                host_numa_owner=Slot.of(rank // node_ranks) if host else EMPTY_SLOT,
+                policy=Slot.of(policy) if policy is not None else EMPTY_SLOT,
+            )
+            if not placement.present:
+                continue
+            backing, entry = placement.value
+            key = backing.backing_alloc_id, backing.tier
+            previous = representatives.get(key)
+            if previous is None or backing.total_backing_bytes > previous[0]:
+                representatives[key] = backing.total_backing_bytes, subterm, entry
+            placements.append((backing, entry))
+    table = parameter_placement_table(placements)
+    expert_offload = memory.offload["expert_ddr_ratio"]
+    allocations = []
+    for backing in table.backing_allocs:
+        _, term, entry = representatives[backing.backing_alloc_id, backing.tier]
+        total = backing.total_backing_bytes
+        if backing.tier in _HOST_WEIGHT_TIERS:
+            host_bytes = total
+            hbm_payload = 0
+        else:
+            fraction = expert_offload if _is_routed_expert(term) else 0.0
+            host_bytes = round(total * fraction)
+            hbm_payload = entry.storage_bytes - round(entry.storage_bytes * fraction)
+        allocations.append(_PlacedWeight(term, entry, total - host_bytes, host_bytes, hbm_payload))
+    return _PlacedStageWeights(table, tuple(allocations))
 
 
 def _quant_has_expert_overrides(quant: QuantSpec | None) -> bool:
     if quant is None:
         return False
-    if getattr(quant, "expert_quant_overrides", ()):
+    if quant.expert_quant_overrides:
         return True
-    for _cat, fields in getattr(quant, "category_overrides", ()) or ():
-        if dict(fields).get("expert_quant_overrides"):
+    for _cat, fields in quant.category_overrides or ():
+        if entry_value(fields, "expert_quant_overrides").value_or(()):
             return True
     return False
 
 
-def _model_has_expert_quant_overrides(model) -> bool:
+def _model_has_expert_quant_overrides(model: ModelSpec) -> bool:
     """Return True when top-level or per-layer quantization carries per-expert overrides."""
-    quant = getattr(model, "quant", None)
+    quant = (model.quant.value if model.quant.present else None)
     if _quant_has_expert_overrides(quant):
         return True
     has_layer_ov = bool(
-        (quant is not None and getattr(quant, "layer_quant_overrides", ()))
-        or dict(getattr(model, "metadata", ()) or ()).get("layer_quant_overrides")
+        (quant is not None and quant.layer_quant_overrides)
+        or entry_value(model.metadata, "layer_quant_overrides").value_or(False)
     )
     if not has_layer_ov:
         return False
     from mindie_agent.sim.catalog.weight_layer_terms import _layer_resolved_quant
-    for plan in getattr(model, "layer_plans", ()) or ():
-        if plan.ffn == "moe" and int(plan.num_experts) > 0:
-            if _quant_has_expert_overrides(_layer_resolved_quant(model, plan)):
-                return True
+    for plan in model.layer_plans or ():
+        if (plan.ffn == "moe" and int(plan.num_experts) > 0
+                and _quant_has_expert_overrides(_layer_resolved_quant(model, plan))):
+            return True
     return False
 
 
@@ -71,34 +335,38 @@ def _expert_override_bucket_key(quant: QuantSpec | None, eid: int) -> tuple[int,
         return ()
     buckets: list[int] = []
     idx = -1
-    for pos, (indices, _fields) in enumerate(getattr(quant, "expert_quant_overrides", ()) or ()):
+    for pos, (indices, _fields) in enumerate(quant.expert_quant_overrides or ()):
         if eid in indices:
             idx = pos
             break
     buckets.append(idx)
-    for _cat, fields in getattr(quant, "category_overrides", ()) or ():
-        ov = dict(fields).get("expert_quant_overrides")
-        if not ov:
+    for _cat, fields in quant.category_overrides or ():
+        ov = entry_value(fields, "expert_quant_overrides").value_or(())
+        if not isinstance(ov, tuple) or not ov:
             continue
         c_idx = -1
-        for pos, (indices, _cfields) in enumerate(ov):
-            if eid in indices:
+        for pos, bucket in enumerate(ov):
+            if isinstance(bucket, tuple) and bucket and isinstance(bucket[0], tuple) and eid in bucket[0]:
                 c_idx = pos
                 break
         buckets.append(c_idx)
     return tuple(buckets)
 
 
+_ExpertBuckets = tuple[tuple[tuple[int, ...], int], ...]
+_ExpertRankSignature = tuple[int, int, int] | tuple[int, int, int, _ExpertBuckets, _ExpertBuckets]
+
+
 def _ep_rank_weight_signature(
-    model,
-    slot_plans: Mapping[int, object],
+    model: ModelSpec,
+    slot_plans: Mapping[int, ExpertSlotPlan],
     ep_rank: int,
     *,
     mixed_quant: bool,
     layer_quants: Mapping[int, QuantSpec] | None = None,
-) -> tuple:
+) -> tuple[_ExpertRankSignature, ...]:
     """Bit-exact deduplication signature for one EP rank's routed-expert weight profile."""
-    sig: list = []
+    sig: list[_ExpertRankSignature] = []
     for layer_idx in sorted(slot_plans):
         slots = slot_plans[layer_idx]
         base_n = int(slots.base_slots_by_rank[ep_rank])
@@ -106,7 +374,7 @@ def _ep_rank_weight_signature(
         if not mixed_quant:
             sig.append((layer_idx, base_n, extra_n))
             continue
-        lquant = (layer_quants or {}).get(layer_idx) or getattr(model, "quant", None)
+        lquant = (layer_quants or {}).get(layer_idx) or (model.quant.value if model.quant.present else None)
         base_ids, extra_ids = slots.split_expert_ids(ep_rank)
         base_hist: dict[tuple[int, ...], int] = {}
         for eid in base_ids:
@@ -124,7 +392,7 @@ def _ep_rank_weight_signature(
     return tuple(sig)
 
 
-def _offload_ratio(name: str, value) -> float:
+def _offload_ratio(name: str, value: JsonValue) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         raise ValueError(f"memory_offload_invalid_ratio:{name}:{value}")
     ratio = float(value)
@@ -135,34 +403,34 @@ def _offload_ratio(name: str, value) -> float:
 
 def _resolve_offload_ratios(case: CaseSpec, policy: MemoryPolicy) -> dict[str, float]:
     """Prefer explicit policy ratios, then the case's offload metadata."""
-    raw = dict(case.runtime.metadata).get("offload", {})
-    if raw is None:
-        raw = {}
-    if not isinstance(raw, Mapping):
+    raw = entry_value(case.runtime.metadata, "offload").value_or(JsonNull.NULL)
+    if raw is not JsonNull.NULL and not isinstance(raw, dict):
         raise ValueError("memory_offload_metadata_mapping_required")
-    metadata = dict(raw)
+    options = raw if isinstance(raw, dict) else {}
 
-    def pick(name: str) -> float:
-        declared = getattr(policy, name)
+    def pick(name: str, declared: float | None) -> float:
         if declared is not None:
             return _offload_ratio(name, declared)
-        if name in metadata:
-            return _offload_ratio(name, metadata[name])
+        if name in options:
+            return _offload_ratio(name, options[name])
         return 0.0
 
-    ratios = {name: pick(name) for name in
-              ("expert_ddr_ratio", "kvc_ddr_ratio", "kvc_ssd_ratio")}
+    ratios = {
+        "expert_ddr_ratio": pick("expert_ddr_ratio", policy.expert_ddr_ratio),
+        "kvc_ddr_ratio": pick("kvc_ddr_ratio", policy.kvc_ddr_ratio),
+        "kvc_ssd_ratio": pick("kvc_ssd_ratio", policy.kvc_ssd_ratio),
+    }
     if ratios["kvc_ddr_ratio"] + ratios["kvc_ssd_ratio"] > 1.0 + 1e-12:
         raise ValueError("memory_offload_kvc_ratios_exceed_unity")
     return ratios
 
 
 def _layer_routed_bytes_for_rank(
-    base_terms,
-    slots,
+    base_terms: Sequence[WeightTerm],
+    slots: ExpertSlotPlan,
     ep_rank: int,
     quant: QuantSpec,
-    parallel,
+    parallel: ParallelSpec,
     node_ranks: int,
     *,
     routed_budget: int,
@@ -184,7 +452,7 @@ def _layer_routed_bytes_for_rank(
             (
                 float(sum(
                     term_bytes(
-                        replace(t, count=1, resident_count=1, expert_ids=(int(eid),)),
+                        replace(t, count=1, resident_count=Slot.of(1), expert_ids=(int(eid),)),
                         quant, parallel, node_ranks,
                     )
                     for t in base_terms
@@ -201,11 +469,11 @@ def _layer_routed_bytes_for_rank(
 
 def _routed_expert_bytes_by_stage(
     case: CaseSpec, layer_stage: tuple[int, ...], *, workspace_tokens: int = 1,
-    slot_plans=None, ep_rank: int | None = None,
+    slot_plans: Mapping[int, ExpertSlotPlan] | None = None, ep_rank: int | None = None,
 ) -> tuple[list[float], list[float], list[float]]:
     """Routed-expert total, payload and active staging bytes per PP stage."""
     parallel = case.runtime.parallel
-    quant = case.model.quant or QuantSpec("bf16")
+    quant = (case.model.quant.value if case.model.quant.present else None) or QuantSpec("bf16")
     pp = max(1, parallel.pp)
     ep = max(1, int(parallel.ep))
     tokens = max(1, int(workspace_tokens))
@@ -217,7 +485,7 @@ def _routed_expert_bytes_by_stage(
              for plan in case.model.layer_plans if plan.index in slot_plans}
             if mixed_quant else None
         )
-        sig_cache: dict[tuple, tuple[list[float], list[float], list[float]]] = {}
+        sig_cache: dict[tuple[_ExpertRankSignature, ...], tuple[list[float], list[float], list[float]]] = {}
         by_rank: list[tuple[list[float], list[float], list[float]]] = []
         for rank_i in range(ep):
             sig = _ep_rank_weight_signature(
@@ -236,7 +504,10 @@ def _routed_expert_bytes_by_stage(
         best_pay: list[float] = []
         best_stg: list[float] = []
         for st in range(pp):
-            lead = max(range(ep), key=lambda r: by_rank[r][0][st])
+            def resident_bytes(rank: int, stage: int = st) -> float:
+                return by_rank[rank][0][stage]
+
+            lead = max(range(ep), key=resident_bytes)
             best_res.append(by_rank[lead][0][st])
             best_pay.append(by_rank[lead][1][st])
             best_stg.append(max(by_rank[r][2][st] for r in range(ep)))
@@ -254,7 +525,7 @@ def _routed_expert_bytes_by_stage(
                  if term.category == "routed_expert"]
         num_exp = int(plan.num_experts)
         k = min(num_exp, max(1, int(plan.top_k)))
-        ep_dp = max(1, int(getattr(parallel, "ep_dp_width", 1) or 1))
+        ep_dp = max(1, int(parallel.ep_dp_width or 1))
         routed_budget = tokens * ep_dp * k
         slots = (slot_plans or {}).get(plan.index)
         if slots is not None:
@@ -283,43 +554,13 @@ def _routed_expert_bytes_by_stage(
 
 
 
-def _weight_ledger_by_stage(
-    case: CaseSpec, layer_stage: tuple[int, ...], *, draft_kind: str,
-    include_draft: bool, include_engram_tables: bool, enable_shared_expert_dp: bool,
-    include_vision: bool | None = None,
-    enable_pcp_o_proj_weight_sharding: bool = False,
-    dcp_q_replicate: bool = False,
-    slot_plans=None, ep_rank: int | None = None,
-) -> tuple[list[float], list[float]]:
-    """Persistent weight payload and quant metadata per PP stage.
-
-    The total is checked against ``stage_weight_bytes`` for the same inputs;
-    this is a decomposition, never an alternate resident-weight quantity.
-    """
-    model, parallel = case.model, case.runtime.parallel
-    quant = model.quant or QuantSpec("bf16")
-    total_by_stage: list[float] = []
-    payload_by_stage: list[float] = []
-    for terms in stage_weight_terms(
-        model, parallel, include_draft=include_draft, draft_kind=draft_kind or None,
-        include_engram_tables=include_engram_tables, include_vision=include_vision,
-        layer_partition=layer_stage, slot_plans=slot_plans, ep_rank=ep_rank,
-        runtime=case.runtime,
-    ):
-        total = payload = 0.0
-        from mindie_agent.sim.catalog.weights import _expand_resident_terms
-        for term in terms:
-            for t_sub, placed in _expand_resident_terms(
-                term, parallel, enable_shared_expert_dp,
-                pcp_o_proj_weight_sharding=enable_pcp_o_proj_weight_sharding,
-                dcp_q_replicate=dcp_q_replicate, model=model,
-            ):
-                total += term_bytes(t_sub, quant, placed, case.machine.ranks_per_node)
-                payload += term_payload_bytes(
-                    t_sub, quant, placed, case.machine.ranks_per_node)
-        total_by_stage.append(float(total))
-        payload_by_stage.append(float(payload))
-    return total_by_stage, payload_by_stage
+def _speculative_execution_policy(runtime: Software) -> SpeculativeExecutionPolicy | None:
+    essence = runtime.engine_feature_essence
+    policy = (
+        essence.value.speculative if essence.present
+        else entry_value(runtime.metadata, "speculative_policy").value_or(JsonNull.NULL)
+    )
+    return policy if isinstance(policy, SpeculativeExecutionPolicy) else None
 
 
 def resolve_ledger_workspace_tokens(
@@ -328,48 +569,343 @@ def resolve_ledger_workspace_tokens(
     rt = case.runtime
     if str(phase) == "prefill":
         return max(1, int(rt.max_num_batched_tokens or resolved_seq))
+    policy = _speculative_execution_policy(rt)
+    if policy is not None:
+        return max(1, resolved_conc * policy.verify_query_tokens)
     q_tokens = resolve_speculative_query_tokens(rt, phase=str(phase))
-    meta = dict(rt.metadata)
-    declared = int(meta.get("draft_proposal_tokens", 0) or 0)
-    if dict(case.model.metadata).get("cache_allocator") == "paired_sfa" and declared > 0:
+    declared = _wire_int(entry_value(rt.metadata, "draft_proposal_tokens").value_or(0))
+    if entry_value(case.model.metadata, "cache_allocator").value_or("") == "paired_sfa" and declared > 0:
         q_tokens = declared + 1
     return max(1, int(resolved_conc) * max(1, int(q_tokens)))
 
 
-class _MemoryWorkspaceMixin:
-    def _max_speculative_proposals(self) -> int:
-        import json
+_RankRows = tuple[tuple[float, ...], ...]
+_HbmUsage = list[list[list[float]]]
+_HostUsage = list[float]
+_CohortRows = dict[int, _RankRows]
+_CohortOwners = dict[tuple[int, str], _CohortRows]
+_CohortHolds = dict[tuple[int, str], dict[str, tuple[_CohortRows, _CohortRows]]]
+_RangesInput = Iterable[float | Iterable[float]]
+_HoldEvent = Event | LocalBoundaryToken
+_HolderKey = tuple[int, str, Hashable] | tuple[int, str, int | str, str]
+_HolderRefs = tuple[_HolderKey, tuple[_PhysicalRef, ...]]
+_GrantBackingKey = tuple[int, str | None, str, str, int | None]
 
+
+class _GrantReader(TypedDict):
+    ref: _PhysicalRef
+    generation: int | None
+    event: _HoldEvent | None
+    storage: str | None
+    ranges: tuple[tuple[float, float], ...]
+    rank: int
+    readers: tuple[ReaderKey, ...]
+
+
+_GrantEvent: TypeAlias = _MemoryField | LocalBoundaryToken | None
+_GrantField: TypeAlias = _GrantEvent | StoragePoolId | _RangesInput
+_ReleaseField: TypeAlias = "_GrantField | Mapping[str, _HoldBindingValue | int] | _GrantReader | ReportValue"
+
+
+class _GrantBinding(TypedDict):
+    owner: str | None
+    storage: str | None
+    tier: str
+    rank: int | None
+    stage: int
+    generation: int | None
+    ranges: tuple[float | tuple[float, ...], ...] | None
+    event: _GrantEvent
+    host_bytes: float
+    physical_key: str
+
+
+class _GrantRecord(_GrantBinding):
+    replica: int
+    name: str
+    bytes: float
+    _ranges: tuple[tuple[float, float], ...]
+
+
+class _EffectBinding(TypedDict):
+    owner: str | None
+    storage: str | None
+    ranges: Sequence[tuple[float, float]]
+    generation: int | None
+    event: _HoldEvent | None
+    pool: str
+    lifetime: str
+    condition: str
+
+
+class _OnchipEffect(TypedDict):
+    pool: str
+    size: float
+    units: tuple[int, ...]
+    rank: int | None
+    lifetime: str
+    owner: str | None
+    storage: str | None
+    ranges: Sequence[tuple[float, float]]
+    generation: int | None
+    event: _HoldEvent | None
+
+
+_SharedKey = tuple[int, str] | tuple[int, str, int, str, str]
+
+
+class _SharedRecord(TypedDict):
+    stages: tuple[float, ...]
+    version: int
+    refs: int
+    owners: dict[str, int]
+    storage: str | None
+    rank: int | None
+    tier: str
+    charged: bool
+
+
+class _GrantBacking(TypedDict):
+    stages: list[float]
+    host: float
+    names: list[str]
+
+
+class _MemoryState(Protocol):
+    """Shared capacity state and the accounting hooks supplied by the ledger."""
+
+    case: CaseSpec
+    _cached_placement: PhysicalRankMap | None
+    policy: MemoryPolicy
+    pages: CachePages
+    cache_state_abi: CacheDtypeBinding | None
+    speculative_policy: SpeculativeExecutionPolicy | None
+    ledger_domain: CapacityDomainState | None
+    runtime_state: Slot[RuntimeState]
+    sparse_offload: JsonObject | None
+    width: int
+    budget_version: int
+    _ledger_serial: int
+    query_tokens: int
+    async_delayed_release_steps: int
+    async_in_flight_lookahead_steps: int
+    concurrent_workspace_copies: int
+    kvc_hbm_ratio: float
+    async_workspace_buffer_multiplier: float
+    paired_sfa: bool
+    draft_kind: str
+    vision_accounting: str
+    sharding_policy: PerLinearShardingPolicy | None
+    enable_shared_expert_dp: bool
+    enable_pcp_o_proj_weight_sharding: bool
+    dcp_q_replicate: bool
+    layers: tuple[int, ...]
+    layer_stage: tuple[int, ...]
+    c8_static_channel_scale_by_stage: tuple[int, ...]
+    _memfabric_host_rows: tuple[int, int]
+    rank_token_owners: tuple[tuple[int, int], ...] | None
+    weights: list[float]
+    weights_payload: list[float]
+    weights_quant_metadata: list[float]
+    workspace: list[float]
+    workspace_base: list[float]
+    workspace_expert_staging: list[float]
+    workspace_static_offload: list[float]
+    async_workspace: list[float]
+    temporary_dequant: list[float]
+    engram_host_dram_bytes: list[float]
+    expert_hbm_saved: list[float]
+    gross_weights: list[float]
+    routed_expert_bytes: list[float]
+    _prepared_persistent_by_stage: list[float]
+    _prepared_load_peak_by_stage: list[float]
+    capacity: list[list[float]]
+    granted: list[list[float]]
+    live: list[list[float]]
+    peak: list[list[float]]
+    peak_combined: list[list[float]]
+    peak_delayed_release: list[list[float]]
+    peak_kv_resident: list[list[float]]
+    peak_kv_staging: list[list[float]]
+    selected_reserved: list[list[float]]
+    shared_reserved: list[list[float]]
+    _base_rank_capacity: _HbmUsage
+    rank_capacity: _HbmUsage
+    rank_weights: _HbmUsage
+    rank_workspace: _HbmUsage
+    live_rank: _HbmUsage
+    peak_rank: _HbmUsage
+    selected_rank: _HbmUsage
+    shared_rank: _HbmUsage
+    granted_rank: _HbmUsage
+    reader_rank: _HbmUsage
+    staging_rank: _HbmUsage
+    host_dram_capacity: _HostUsage
+    host_dram_live: _HostUsage
+    host_dram_peak: _HostUsage
+    granted_host: _HostUsage
+    staging_live: _HostUsage
+    offload: dict[str, float]
+    _cohort_owner_ranks: _CohortOwners
+    _cohort_staging_ranks: _CohortOwners
+    _cohort_logical_owner_ranks: _CohortOwners
+    _cohort_logical_staging_ranks: _CohortOwners
+    _cohort_hold_snapshots: _CohortHolds
+    owner_ranks: dict[tuple[int, str], _RankRows]
+    logical_owner_ranks: dict[tuple[int, str], _RankRows]
+    staging_owner_ranks: dict[tuple[int, str], _RankRows]
+    logical_staging_rank: dict[tuple[int, str], _RankRows]
+    grants: dict[tuple[int, str], tuple[float, ...]]
+    owners: dict[tuple[int, str], tuple[float, ...]]
+    logical_owners: dict[tuple[int, str], tuple[float, ...]]
+    staging_owners: dict[tuple[int, str], tuple[float, ...]]
+    logical_staging_owners: dict[tuple[int, str], tuple[float, ...]]
+    grant_hosts: dict[tuple[int, str], float]
+    host_dram_owners: dict[tuple[int, str], float]
+    logical_host_owners: dict[tuple[int, str], float]
+    request_tokens: dict[tuple[int, str], int]
+    request_valid_tokens: dict[tuple[int, str], int]
+    request_query_tokens: dict[tuple[int, str], int]
+    request_versions: dict[tuple[int, str], int]
+    request_phases: dict[tuple[int, str], str]
+    _request_hold_tokens: dict[tuple[int, str], dict[str, tuple[int, int, str]]]
+    async_consumer_holds: dict[tuple[int, str], dict[str, _HoldSnapshot]]
+    _grant_readers: dict[tuple[int, str], dict[str, _GrantReader]]
+    _grant_records: dict[tuple[int, str], _GrantRecord]
+    _grant_bindings: dict[tuple[int, str], _GrantBinding]
+    grant_backings: dict[_GrantBackingKey, _GrantBacking]
+    delayed_owners: dict[tuple[int, str], tuple[int, tuple[float, ...]]]
+    retired_requests: set[tuple[int, str]]
+    release_events: list[dict[str, _ReleaseField]]
+    effect_bindings: dict[tuple[int, int, str], _EffectBinding]
+    onchip_effects: dict[tuple[int, int, str], _OnchipEffect]
+    shared_pages: dict[_SharedKey, _SharedRecord]
+    selected_plans: dict[tuple[int, int], AllocationPlan]
+    selected_items: dict[tuple[int, int], dict[str, Allocation]]
+    selected_physical: dict[tuple[int, int, str], float]
+    selected_released: set[tuple[int, int, str]]
+    _ledger_generations: dict[Hashable, int]
+    _prepared_weights: dict[str, PreparedWeightSpec]
+    _domain_shadow_grants: dict[PoolKey, tuple[AllocationKey, float]]
+    _refs: dict[_HolderKey, tuple[_PhysicalRef, ...]]
+    _typed_grants: dict[tuple[int, str], tuple[AllocationKey, ...]]
+    _storage_alignment: dict[StoragePoolId, int]
+    _storage_pool_config: dict[StoragePoolId, _StoragePoolSpec]
+    _bounce_peaks: dict[_StoragePoolLocation, int]
+    _policy_bounce_bytes: dict[_StoragePoolLocation, int]
+    _pool_capacity: dict[_StoragePoolLocation, float]
+    _scheduled_bounce: tuple[ScheduledBounceBufferLease, ...]
+
+    def _stage_dies(self, replica: int, stage: int) -> tuple[Device, ...]:
+        p = self.case.runtime.parallel
+        if not 0 <= replica < p.dp or not 0 <= stage < p.pp:
+            raise ValueError("memory_rank_plan_index_out_of_range")
+        width = p.tp * p.pcp
+        first = (replica * p.pp + stage) * width
+        return self.case.machine.dies[first:first + width]
+
+    # Physical accounting supplied by the ledger mixin.
+    def _additional_pool_usage(
+        self, extra_holders: Sequence[_HolderRefs] = (),
+    ) -> dict[_StoragePoolLocation, float]: ...
+
+    def storage_pool_residency(self) -> tuple[StoragePoolResidency, ...]: ...
+
+    def _ledger_occurrence(self, replica: int, stage: int, rank: int) -> OccurrenceKey: ...
+
+    def _ledger_boundary(self) -> _LedgerBoundary: ...
+
+    def _typed_spec_bindings(self, replica: int, spec: _GrantRecord) -> tuple[AllocationBinding, ...]: ...
+
+    def _account_rank(self, rank: int | None) -> int: ...
+
+    def _make_ref(
+        self, replica: int, *, rank: int | None, stage: int, storage: str | None,
+        tier: str | StoragePoolId, physical_key: str | None, generation: _GenerationInput,
+        size: float, ranges: _RangesInput | None = None, host_bytes: float = 0.0,
+        host_ranges: _RangesInput | None = None,
+    ) -> _PhysicalRef: ...
+
+    def _set_ref(self, holder: _HolderKey, refs: tuple[_PhysicalRef, ...]) -> None: ...
+
+    def _selected_refs(
+        self, replica: int, stage: int, items: dict[str, Allocation],
+    ) -> dict[str, _PhysicalRef]: ...
+
+    def _grant_ref(self, spec: _GrantRecord) -> _PhysicalRef: ...
+
+    def _shared_ref(self, replica: int, physical: str, record: _SharedRecord) -> tuple[_PhysicalRef, ...]: ...
+
+    def _freed_total_bytes(
+        self, before_hbm: _HbmUsage, before_host: _HostUsage,
+        after_hbm: _HbmUsage, after_host: _HostUsage,
+    ) -> float: ...
+
+    def _candidate_only_usage(self, extra_holders: Sequence[_HolderRefs]) -> tuple[_HbmUsage, _HostUsage]: ...
+
+    def _freed_replica_hbm(self, replica: int, before_hbm: _HbmUsage, after_hbm: _HbmUsage) -> float: ...
+
+    def _state_usage(
+        self, *, extra_holders: Iterable[_HolderRefs] = (), drop_holders: Iterable[_HolderKey] = (),
+        exclude_request: tuple[int, str] | None = None, request_usage: _HbmUsage | None = None,
+        staging_usage: _HbmUsage | None = None, host_request: _HostUsage | None = None,
+        include_typed_domain: bool = True, include_bounce: bool = True,
+    ) -> tuple[_HbmUsage, _HostUsage]: ...
+
+    def _additional_pool_shortfalls(
+        self, extra_holders: Sequence[_HolderRefs],
+    ) -> dict[_StoragePoolLocation, float]: ...
+
+    def _usage_budget_ok(self, hbm: _HbmUsage, host: _HostUsage) -> bool: ...
+
+    def _sync_usage(self) -> None: ...
+
+    def _rebuild_grant_backings(self) -> None: ...
+
+    def _replica_occupied(self, replica: int) -> float: ...
+
+
+class _MemoryWorkspaceMixin(_MemoryState, Protocol):
+    def _max_speculative_proposals(self) -> int:
         from mindie_agent.sim.catalog.speculative_state import resolve_speculative_proposals
+        from mindie_agent.sim.schema.common import ModelingError
+        from mindie_agent.sim.schema.json_wire import decode_json_object
         from mindie_agent.sim.schema.speculative import SpeculativeSpec
 
         runtime = self.case.runtime
-        meta = dict(getattr(runtime, "metadata", ()) or ())
-        spec_method = str(meta.get("spec_method", "") or "").strip().lower()
-        mode = str(meta.get("draft_mode", "") or "").strip().lower()
+        spec_method, mode = "", ""
+        raw_spec = None
+        for key, value in runtime.metadata:
+            if key == "spec_method":
+                spec_method = str(value or "").strip().lower()
+            elif key == "draft_mode":
+                mode = str(value or "").strip().lower()
+            elif key == "speculative":
+                raw_spec = value
         if spec_method == "none" or mode == "none":
             return 0
         proposal = int(resolve_speculative_proposals(runtime))
+        if proposal <= 0 and raw_spec:
+            spec_map = decode_json_object(raw_spec) if isinstance(raw_spec, str) else raw_spec
+            if not isinstance(spec_map, Mapping):
+                raise ModelingError("speculative_config_must_be_mapping")
+            proposal = SpeculativeSpec.from_mapping(spec_map).draft_len
         if proposal <= 0:
-            raw_spec = meta.get("speculative")
-            if raw_spec:
-                spec_map = json.loads(raw_spec) if isinstance(raw_spec, str) else raw_spec
-                proposal = int(SpeculativeSpec.from_mapping(spec_map).draft_len)
-        if proposal <= 0:
-            mtp = getattr(getattr(self.case.model, "auxiliary", None), "mtp", None)
+            auxiliary = self.case.model.auxiliary
+            mtp = auxiliary.value.mtp if auxiliary.present else EMPTY_SLOT
             non_neural = spec_method in {"ngram", "ngram_gpu"} or mode in {"ngram", "ngram_gpu"}
-            if (not non_neural and mtp is not None
-                    and (mode or spec_method or float(getattr(runtime, "mtp_acceptance_length", 1.0) or 1.0) > 1.0)):
-                proposal = int(getattr(mtp, "proposal_tokens", 0) or 0)
+            if (not non_neural and mtp.present
+                    and (mode or spec_method or float(runtime.mtp_acceptance_length.value_or(1.0)) > 1.0)):
+                proposal = int(mtp.value.proposal_tokens)
         return max(0, proposal)
 
-    def _resolve_workspace_tokens(self, tokens=None) -> int:
+    def _resolve_workspace_tokens(self, tokens: int | None = None) -> int:
         runtime = self.case.runtime
         if tokens is None:
             max_batched = int(runtime.max_num_batched_tokens)
-            max_input = int(getattr(runtime, "max_num_input_tokens", 0) or 0)
+            max_input = int(runtime.max_num_input_tokens.value_or(0))
             prefill_cap = min(max_batched, max_input) if max_input > 0 else max_batched
-            max_seqs = max(1, int(getattr(runtime, "max_num_seqs", 1) or 1))
+            max_seqs = max(1, int(runtime.max_num_seqs or 1))
             requests = self.case.workload.requests
             prefill_per_req = sorted(
                 (max(1, min(int(r.prompt_tokens), prefill_cap)) for r in requests),
@@ -410,7 +946,7 @@ class _MemoryWorkspaceMixin:
         model = self.case.model
         pp = max(1, int(self.case.runtime.parallel.pp))
         per_stage = [0.0] * pp
-        if not (self.draft_kind and model.auxiliary):
+        if not self.draft_kind or not model.auxiliary.present:
             return per_stage
         from mindie_agent.sim.catalog.draft import optional_draft_spec
         draft = optional_draft_spec(model, self.draft_kind)
@@ -429,7 +965,7 @@ class _MemoryWorkspaceMixin:
                 per_stage[stage] += per_tap
         return per_stage
 
-    def _async_inflight_workspace(self, tokens=None) -> list[float]:
+    def _async_inflight_workspace(self, tokens: int | None = None) -> list[float]:
         """Ping-pong step input/residual/output buffer retained across overlapped async steps."""
         model, runtime = self.case.model, self.case.runtime
         p = runtime.parallel
@@ -441,10 +977,10 @@ class _MemoryWorkspaceMixin:
             step_buffer = resolved * residual * dtype_bytes(model.activation_dtype)
             result[stage] = max(result[stage], step_buffer)
         tap_bytes = self._draft_tap_stage_bytes(resolved)
-        result = [value + tap for value, tap in zip(result, tap_bytes)]
+        result = [value + tap for value, tap in zip(result, tap_bytes, strict=True)]
         return [value * self.async_workspace_buffer_multiplier for value in result]
 
-    def _workspace(self, tokens=None):
+    def _workspace(self, tokens: int | None = None) -> list[float]:
         """Resident simultaneous tensors for one layer, not lifetime traffic."""
         model, runtime = self.case.model, self.case.runtime
         p = runtime.parallel
@@ -472,14 +1008,14 @@ class _MemoryWorkspaceMixin:
             stage = self.layer_stage[layer.index]
             result[stage] = max(result[stage], footprint)
         tap_bytes = self._draft_tap_stage_bytes(tokens)
-        result = [value + tap for value, tap in zip(result, tap_bytes)]
-        if model.vision:
+        result = [value + tap for value, tap in zip(result, tap_bytes, strict=True)]
+        if model.vision.present:
             from mindie_agent.sim.catalog.media import media_geometry
+            vision = model.vision.value
             for request in self.case.workload.requests:
                 if not request.media_tokens or request.media_encoded:
                     continue
-                patches, *_ = media_geometry(runtime, model.vision, request.media_tokens)
-                vision = model.vision
+                patches, _, _, _ = media_geometry(runtime, vision, request.media_tokens)
                 # Fused on-chip vision attention keeps score tiles off HBM (media.py).
                 tensors = patches * (vision.qkv_width + 2 * vision.hidden_size
                                      + 2 * vision.intermediate_size) * dtype_bytes(model.activation_dtype)

@@ -21,24 +21,49 @@
 from __future__ import annotations
 
 import math
-from types import MappingProxyType
-from typing import Callable, Mapping, Sequence
 import weakref
+from collections.abc import Hashable, Mapping, Sequence
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Protocol, Unpack, runtime_checkable
+
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 
 from ._engine_hbm_bus import (
+    HbmAccountingEntry,
     _classify_hbm_split,
-    _discover_hbm_bus_aliases,
     _expand_hbm_bus_work,
-    _hbm_bus_alias_terms,
     _is_pure_coupled_hbm_work,
-    _refresh_prepared_for_hbm_bus,
-    _retrofit_hbm_bus_tasks,
 )
 from .engine_types import (
-    Allocation, Event, ExecutionError, _EMPTY_CAPS, _EMPTY_FROZENSET,
-    _EMPTY_PLACEMENT, _EMPTY_TASK, _PreparedTask, _compute_pool_unit_masks,
+    _EMPTY_FROZENSET,
+    _EMPTY_TASK,
+    _NO_POOL_MASKS,
+    Allocation,
+    Event,
+    ExecutionError,
+    _compute_pool_unit_masks,
+    _CoupledRows,
+    _PreparationOptions,
+    _PreparedOptions,
+    _PreparedTask,
+    _SubmissionOptions,
+    _UncoupledRows,
     _units_to_mask,
 )
+from .memory_physics import HbmBusSpec
+from .stage import Stage
+from .state import RuntimeState, _CoupledService
+
+_Work = Mapping[str, float]
+_Placement = Mapping[str, Sequence[int]]
+_CohortMembers = Mapping[str, Sequence[Sequence[int]]] | Sequence[tuple[str, Sequence[Sequence[int]]]]
+_NoWork: _Work = MappingProxyType({})
+_NoPlacement: _Placement = MappingProxyType({})
+
+
+@runtime_checkable
+class _PreparedTaskSink(Protocol):
+    def _submit_prepared(self, prepared: _PreparedTask, name: str, **options: Unpack[_PreparedOptions]) -> Event: ...
 
 
 _STAGE_PREPARATION_CACHE_LIMIT = 32768
@@ -49,8 +74,8 @@ def _normalize_cohort_symmetry(
     name: str,
     placement: dict[str, tuple[int, ...]],
     cohort_size: int,
-    cohort_widened: Sequence[str] | None,
-    cohort_members: Mapping[str, Sequence[Sequence[int]]] | Sequence | None,
+    cohort_widened: Sequence[str],
+    cohort_members: _CohortMembers,
 ) -> tuple[tuple[str, ...], tuple[tuple[str, tuple[tuple[int, ...], ...]], ...]]:
     """Validate explicit cohort widening and per-member unit tuples."""
     if not cohort_widened and not cohort_members:
@@ -99,27 +124,32 @@ def _normalize_cohort_symmetry(
     return widened_tuple, members_tuple
 
 
-class _EnginePrepareMixin:
+class _EnginePrepareMixin(RuntimeState):
+    pools: dict[str, float]
+    pool_units: dict[str, int]
+    _hbm_bus_epoch: int
+    _hbm_bus_aliases: dict[str, HbmBusSpec]
+    _next_static_id: int
+    _stage_proto_prepared: dict[tuple[Hashable, ...], tuple[_Work, _Work, _Placement, _PreparedTask]]
+    _seen_floor_peaks: set[int]
+    _stage_prepared: dict[tuple[Hashable, ...], _PreparedTask]
+    _coupled_service_prepared: dict[tuple[Hashable, ...], _CoupledService]
+    _stage_id_prepared: dict[int, tuple[weakref.ReferenceType[Stage], _PreparedTask]]
+    _validated_placements: dict[int, tuple[_Placement, dict[str, tuple[int, ...]], bool]]
+
     def submit(
-        self, name: str, work: Mapping[str, float] | None = None, *,
-        after: Sequence[Event] = (), release: float | None = None,
-        latency: float = 0.0, caps: Mapping[str, float] | None = None,
-        acquire: Sequence[Allocation] = (), free: Sequence[Allocation] = (),
-        owner: str = "", metadata: Mapping | None = None,
-        on_complete: Callable[[Event], None] | None = None,
-        on_start: Callable[[Event], None] | None = None,
-        placement: Mapping[str, Sequence[int]] | None = None,
+        self, name: str, work: _Work = _NoWork, *,
+        latency: float = 0.0, caps: _Work = _NoWork, acquire: Sequence[Allocation] = (),
+        free: Sequence[Allocation] = (), placement: _Placement = _NoPlacement,
         coupled: bool = False, priority: int = 0, cohort_size: int = 1,
-        cohort_widened: Sequence[str] | None = None,
-        cohort_members: Mapping[str, Sequence[Sequence[int]]] | None = None,
-        memory=None, memory_pools: Sequence[str] | None = None,
-        memory_bindings: Mapping[str, Mapping] | None = None,
-        native_hook: bool = False,
-        deliveries: Sequence[tuple[str, float]] = (),
+        cohort_widened: Sequence[str] = (), cohort_members: _CohortMembers = (),
         latency_from_first_service: bool = False,
+        **options: Unpack[_SubmissionOptions],
     ) -> Event:
-        if (work is None and latency == 0.0 and caps is None and not acquire
-                and not free and placement is None and not coupled
+        if TYPE_CHECKING:
+            assert isinstance(self, _PreparedTaskSink)
+        if ((work is _NoWork or work is None) and latency == 0.0 and (caps is _NoWork or caps is None) and not acquire
+                and not free and (placement is _NoPlacement or placement is None) and not coupled
                 and cohort_size == 1 and not cohort_widened and not cohort_members
                 and not latency_from_first_service):
             prepared = _EMPTY_TASK
@@ -131,79 +161,75 @@ class _EnginePrepareMixin:
                 cohort_widened=cohort_widened, cohort_members=cohort_members,
                 latency_from_first_service=latency_from_first_service,
             )
-        return self._submit_prepared(
-            prepared, name, after=after, release=release, owner=owner,
-            metadata=metadata, on_complete=on_complete, on_start=on_start,
-            memory=memory, memory_pools=memory_pools,
-            memory_bindings=memory_bindings, native_hook=native_hook,
-            deliveries=deliveries,
-        )
+        return self._submit_prepared(prepared, name, **options)
 
-    def _work_placement_fast_key(self, tag: str, work, placement):
+    def _work_placement_fast_key(
+        self, tag: str, work: _Work, placement: _Placement,
+    ) -> Slot[tuple[Hashable, ...]]:
         """Return a hashable cache key for exact-typed work/placement, or None."""
         wcls = work.__class__
         if wcls is not dict and wcls is not MappingProxyType:
-            return None
+            return EMPTY_SLOT
         w_items = []
         for k, v in work.items():
             vt = type(v)
             if type(k) is not str or (vt is not float and vt is not int):
-                return None
+                return EMPTY_SLOT
             if v:
                 fv = float(v)
                 if fv < 0.0 or not math.isfinite(fv):
-                    return None
+                    return EMPTY_SLOT
                 w_items.append((k, fv))
         if not placement:
-            return (tag, tuple(w_items), ())
+            return Slot.of((tag, tuple(w_items), ()))
         pcls = placement.__class__
         if pcls is not dict and pcls is not MappingProxyType:
-            return None
-        p_items = []
+            return EMPTY_SLOT
+        p_items: list[tuple[str, tuple[int, ...]]] = []
         for k, units in placement.items():
-            if type(k) is not str or units.__class__ is not tuple:
-                return None
+            exact_tuple = type(units) is tuple
+            if type(k) is not str or not exact_tuple:
+                return EMPTY_SLOT
             for u in units:
                 if type(u) is not int:
-                    return None
-            p_items.append((k, units))
-        return (tag, tuple(w_items), tuple(p_items))
+                    return EMPTY_SLOT
+            p_items.append((k, tuple(units)))
+        return Slot.of((tag, tuple(w_items), tuple(p_items)))
 
-    def _uncoupled_fast_key(self, work, placement):
+    def _uncoupled_fast_key(self, work: _Work, placement: _Placement) -> Slot[tuple[Hashable, ...]]:
         """Return a hashable cache key for exact-typed uncoupled work/placement, or None."""
         return self._work_placement_fast_key("_u", work, placement)
 
-    def _prepare_cached_latency_only(self, name, latency, free) -> _PreparedTask | None:
+    def _prepare_cached_latency_only(self, name: str, latency: float, free: Sequence[Allocation]) -> Slot[_PreparedTask]:
         if latency < 0.0 or not math.isfinite(latency):
-            return None
-        lkey = ("_lat", type(latency), latency)
+            return EMPTY_SLOT
+        lkey = ("_lat", type(latency) is float, latency)
         cache = self._stage_prepared
         static = cache.get(lkey)
         if static is None:
-            static = self._prepare(name, None, latency=latency)
+            static = self._prepare(name, latency=latency)
             if len(cache) >= _STAGE_PREPARATION_CACHE_LIMIT:
                 cache.clear()
                 self._seen_floor_peaks.clear()
             cache[lkey] = static
         if not free:
-            return static
-        free_t = free if free.__class__ is tuple else tuple(free)
-        return self.clone_prepared_scoped(static, (), free_t)
+            return Slot.of(static)
+        free_t = tuple(free)
+        return Slot.of(self.clone_prepared_scoped(static, (), free_t))
 
     def _prepare_cached_work_task(
-        self, name, work, placement, coupled: bool, acquire,
-    ) -> _PreparedTask | None:
-        if acquire and not (isinstance(acquire, (tuple, list)) and len(acquire) == 1):
-            return None
+        self, name: str, work: _Work, placement: _Placement, coupled: bool, acquire: Sequence[Allocation],
+    ) -> Slot[_PreparedTask]:
+        if acquire and not (type(acquire) in (tuple, list) and len(acquire) == 1):
+            return EMPTY_SLOT
         aliases = self._hbm_bus_aliases
-        if aliases and work.__class__ in (dict, MappingProxyType):
-            if any(base in work for base in aliases):
-                return None
+        if aliases and work.__class__ in (dict, MappingProxyType) and any(base in work for base in aliases):
+            return EMPTY_SLOT
         wkey = self._work_placement_fast_key("_c" if coupled else "_u", work, placement)
-        if wkey is None:
-            return None
+        if not wkey.present:
+            return EMPTY_SLOT
         cache = self._stage_prepared
-        static = cache.get(wkey)
+        static = cache.get(wkey.value)
         if static is None:
             if coupled:
                 static = self._prepare(name, work, placement=placement, coupled=True)
@@ -214,17 +240,18 @@ class _EnginePrepareMixin:
             if len(cache) >= _STAGE_PREPARATION_CACHE_LIMIT:
                 cache.clear()
                 self._seen_floor_peaks.clear()
-            cache[wkey] = static
+            cache[wkey.value] = static
         if not acquire:
-            return static
-        acq_t = acquire if acquire.__class__ is tuple else tuple(acquire)
-        return self._prepare_stage_single_allocation(static, acq_t, ())
+            return Slot.of(static)
+        acq_t = tuple(acquire)
+        return Slot.of(self._prepare_stage_single_allocation(static, acq_t, ()))
 
     def _prepare_uncoupled_cached(
-        self, name, work=None, *, latency=0.0, caps=None, acquire=(), free=(),
-        placement=None, coupled=False, priority=0, cohort_size=1,
-        cohort_widened=None, cohort_members=None,
-        latency_from_first_service=False,
+        self, name: str, work: _Work = _NoWork, *, latency: float = 0.0, caps: _Work = _NoWork,
+        acquire: Sequence[Allocation] = (), free: Sequence[Allocation] = (),
+        placement: _Placement = _NoPlacement, coupled: bool = False, priority: int = 0,
+        cohort_size: int = 1, cohort_widened: Sequence[str] = (), cohort_members: _CohortMembers = (),
+        latency_from_first_service: bool = False,
     ) -> _PreparedTask:
         if (not caps and not priority and cohort_size == 1
                 and not cohort_widened and not cohort_members
@@ -232,16 +259,16 @@ class _EnginePrepareMixin:
                 and type(coupled) is bool
                 and type(latency) in (float, int)
                 and type(priority) is int and type(cohort_size) is int):
-            if work is None and not acquire and not placement and not coupled:
+            if work is _NoWork and not acquire and not placement and not coupled:
                 cached = self._prepare_cached_latency_only(name, latency, free)
-                if cached is not None:
-                    return cached
-            elif work is not None and not free and latency == 0.0:
+                if cached.present:
+                    return cached.value
+            elif work is not _NoWork and not free and latency == 0.0:
                 cached = self._prepare_cached_work_task(
                     name, work, placement, coupled, acquire,
                 )
-                if cached is not None:
-                    return cached
+                if cached.present:
+                    return cached.value
         return self._prepare(
             name, work, latency=latency, caps=caps, acquire=acquire, free=free,
             placement=placement, coupled=coupled, priority=priority,
@@ -251,30 +278,35 @@ class _EnginePrepareMixin:
         )
 
     def _prepare(
-        self, name, work=None, *, latency=0.0, caps=None, acquire=(), free=(),
-        placement=None, coupled=False, priority=0, cohort_size=1,
-        cohort_widened=None, cohort_members=None,
-        latency_from_first_service=False, static_id: int = 0,
+        self, name: str, work: _Work = _NoWork, *, latency: float = 0.0, caps: _Work = _NoWork,
+        acquire: Sequence[Allocation] = (), free: Sequence[Allocation] = (),
+        placement: _Placement = _NoPlacement, coupled: bool = False, priority: int = 0,
+        cohort_size: int = 1, cohort_widened: Sequence[str] = (), cohort_members: _CohortMembers = (),
+        latency_from_first_service: bool = False, static_id: int = 0,
     ) -> _PreparedTask:
         """Validate a template against this engine's physical resource binding."""
-        if (work is None and latency == 0 and caps is None and acquire == ()
-                and free == () and placement is None and not coupled
+        if ((work is _NoWork or work is None) and latency == 0 and (caps is _NoWork or caps is None) and acquire == ()
+                and free == () and (placement is _NoPlacement or placement is None) and not coupled
                 and cohort_size == 1 and not cohort_widened and not cohort_members
                 and not latency_from_first_service):
             return _EMPTY_TASK
-        hbm_accounting: tuple[tuple[str, float, float, float, float | None, str, float, str, float, str], ...] = ()
         if work and self._hbm_bus_aliases:
-            work, caps, hbm_accounting = _expand_hbm_bus_work(self._hbm_bus_aliases, name, work, caps)
+            work, expanded_caps, hbm_accounting = _expand_hbm_bus_work(
+                self._hbm_bus_aliases, name, work, caps,
+            )
+            caps = expanded_caps or _NoWork
             if not coupled and hbm_accounting and _is_pure_coupled_hbm_work(work, hbm_accounting):
                 coupled = True
+        else:
+            hbm_accounting = ()
         if (work is not None and not caps
                 and not acquire and not free
                 and not coupled and latency == 0.0 and not priority
                 and cohort_size == 1 and not cohort_widened and not cohort_members
                 and not latency_from_first_service):
-            if placement is None and work.__class__ is dict:
+            if (placement is _NoPlacement or placement is None) and work.__class__ is dict:
                 return self._prepare_plain_work(name, work, hbm_accounting)
-            if (placement is not None and type(latency) in (float, int)
+            if (placement is not _NoPlacement and placement is not None and type(latency) in (float, int)
                     and type(priority) is int and type(cohort_size) is int):
                 return self._prepare_placed_uncoupled(
                     name, work, placement, hbm_accounting, static_id=static_id,
@@ -296,9 +328,9 @@ class _EnginePrepareMixin:
             raise ExecutionError(f"invalid_supply_rate:{name}")
         placement, placement_stable = self._validate_placement(placement)
         norm_widened, norm_members = _normalize_cohort_symmetry(
-            name, placement, cohort_size, cohort_widened, cohort_members,
+            name, placement, cohort_size, cohort_widened or (), cohort_members or (),
         )
-        allocation_demands = {}
+        allocation_demands: dict[tuple[str, int], float] = {}
         seen_acquire: set[str] = set()
         for allocation in acquire:
             if allocation.name in seen_acquire:
@@ -315,10 +347,10 @@ class _EnginePrepareMixin:
             ):
                 raise ExecutionError(f"buffer_unit_out_of_range:{allocation.pool}")
             for unit in allocation.units:
-                key = allocation.pool, unit
-                allocation_demands[key] = allocation_demands.get(key, 0.0) + allocation.size
-        acq_t = acquire if acquire.__class__ is tuple else tuple(acquire)
-        free_t = free if free.__class__ is tuple else tuple(free)
+                pool_unit = allocation.pool, unit
+                allocation_demands[pool_unit] = allocation_demands.get(pool_unit, 0.0) + allocation.size
+        acq_t = tuple(acquire)
+        free_t = tuple(free)
         demands_t = tuple(allocation_demands.items())
         demand_keys = (frozenset(allocation_demands)
                        if allocation_demands else _EMPTY_FROZENSET)
@@ -326,19 +358,23 @@ class _EnginePrepareMixin:
                      if acq_t else _EMPTY_FROZENSET)
         fits_empty = (all(amt <= self.pools[k[0]] for k, amt in demands_t)
                       if demands_t else True)
-        c_demand = None
+        c_demand: dict[str, float] = {}
         c_cap_limit = math.inf
-        c_solo_rates = None
-        c_res_info = None
-        s_rates = None
-        u_res_info = None
+        c_solo_rates: tuple[tuple[str, float], ...] = ()
+        c_res_info: Slot[_CoupledRows] = EMPTY_SLOT
+        s_rates: dict[str, float] = {}
+        u_res_info: Slot[_UncoupledRows] = EMPTY_SLOT
         if (coupled and demands
                 and all(self.resources[k].policy != "fifo" for k in demands)):
-            c_demand, c_cap_limit, c_solo_rates, c_res_info = self._prepare_coupled_service(
+            coupled_service = self._prepare_coupled_service(
                 demands, placement, limits, cohort_size, norm_widened)
+            c_demand = coupled_service.demand
+            c_cap_limit = coupled_service.cap_limit
+            c_solo_rates = coupled_service.solo_rates
+            c_res_info = coupled_service.rows
         elif not coupled and demands:
             s_rates = {}
-            u_res_info = {}
+            u_res_info = Slot.of({})
             for k, d_val in demands.items():
                 res = self.resources[k]
                 r_rate = res.rate
@@ -357,7 +393,7 @@ class _EnginePrepareMixin:
                 uc_u = res.units if uk is None else len(uk)
                 denom_u = u_cap * uc_u
                 scale_u = d_val / denom_u if denom_u > 0.0 else 0.0
-                if u_res_info is not None and scale_u > 0.0 and math.isfinite(scale_u):
+                if u_res_info.present and scale_u > 0.0 and math.isfinite(scale_u):
                     amt_u = d_val / scale_u
                     pu_u = amt_u if uc_u == 1 else amt_u / uc_u
                     lim_u = math.inf
@@ -371,9 +407,9 @@ class _EnginePrepareMixin:
                         if c_lim_u < solo_lim:
                             solo_lim = c_lim_u
                     fu_u = solo_lim if 0.0 < solo_lim < math.inf else 0.0
-                    u_res_info[k] = (d_val, amt_u, pu_u, lim_u, amt_u * fu_u, uk)
+                    u_res_info.value[k] = (d_val, amt_u, pu_u, lim_u, amt_u * fu_u, uk or ())
                 else:
-                    u_res_info = None
+                    u_res_info = EMPTY_SLOT
         partial_placed_res = (
             frozenset(
                 key for key, units in placement.items()
@@ -406,14 +442,14 @@ class _EnginePrepareMixin:
             placement, coupled, demands_t,
             priority, cohort_size, (), (), acq_pools, static_id, fits_empty,
             c_demand, c_cap_limit, c_solo_rates, demand_keys,
-            s_rates, c_res_info, u_res_info,
+            s_rates, c_res_info, u_res_info.value_or({}),
             _compute_pool_unit_masks(acq_t), norm_widened, norm_members,
             bool(latency_from_first_service), self._hbm_bus_epoch, hbm_accounting,
             partial_placed_res, static_stable, exp_units, eff_units)
 
-    def _validate_placement(self, raw_placement) -> tuple[dict[str, tuple[int, ...]], bool]:
+    def _validate_placement(self, raw_placement: _Placement) -> tuple[dict[str, tuple[int, ...]], bool]:
         if not raw_placement:
-            return _EMPTY_PLACEMENT, True
+            return {}, True
         is_proxy = raw_placement.__class__ is MappingProxyType
         if is_proxy:
             hit = self._validated_placements.get(id(raw_placement))
@@ -428,7 +464,7 @@ class _EnginePrepareMixin:
                 raise ExecutionError(f"resource_missing:{key}")
             if type(key) is not str:
                 stable = False
-            units = raw_units if raw_units.__class__ is tuple else tuple(raw_units)
+            units = tuple(raw_units)
             n_u = len(units)
             if n_u == 1:
                 u0 = units[0]
@@ -453,13 +489,14 @@ class _EnginePrepareMixin:
         return validated, stable
 
     def _prepare_placed_uncoupled(
-        self, name, work, raw_placement, hbm_accounting, *, static_id: int = 0,
+        self, name: str, work: _Work, raw_placement: _Placement,
+        hbm_accounting: tuple[HbmAccountingEntry, ...], *, static_id: int = 0,
     ) -> _PreparedTask:
         placement, placement_stable = self._validate_placement(raw_placement)
         resources = self.resources
         demands: dict[str, float] = {}
         s_rates: dict[str, float] = {}
-        u_res_info: dict[str, tuple] | None = {}
+        u_res_info: Slot[_UncoupledRows] = Slot.of({})
         partial_list: list[str] = []
         keys_str = True
         exp_units = 0
@@ -494,31 +531,33 @@ class _EnginePrepareMixin:
             u_cap = r_rate / r_units
             denom_u = u_cap * uc_u
             scale_u = val / denom_u if denom_u > 0.0 else 0.0
-            if u_res_info is not None and scale_u > 0.0 and math.isfinite(scale_u):
+            if u_res_info.present and scale_u > 0.0 and math.isfinite(scale_u):
                 amt_u = val / scale_u
                 pu_u = amt_u if uc_u == 1 else amt_u / uc_u
                 c_lim_u = (u_cap / pu_u) if pu_u else math.inf
                 fu_u = c_lim_u if 0.0 < c_lim_u < math.inf else 0.0
-                u_res_info[key] = (val, amt_u, pu_u, math.inf, amt_u * fu_u, uk)
+                u_res_info.value[key] = (val, amt_u, pu_u, math.inf, amt_u * fu_u, uk or ())
             else:
-                u_res_info = None
+                u_res_info = EMPTY_SLOT
         partial_res = frozenset(partial_list) if partial_list else _EMPTY_FROZENSET
         return _PreparedTask(
-            demands, 0.0, _EMPTY_CAPS, (), (),
+            demands, 0.0, {}, (), (),
             placement, False, (), 0, 1, (), (), _EMPTY_FROZENSET, static_id, True,
-            None, math.inf, None, _EMPTY_FROZENSET,
-            s_rates or None, None, u_res_info or None,
-            (), (), (), False, self._hbm_bus_epoch, hbm_accounting,
+            {}, math.inf, (), _EMPTY_FROZENSET,
+            s_rates, EMPTY_SLOT, u_res_info.value_or({}),
+            _NO_POOL_MASKS, (), (), False, self._hbm_bus_epoch, hbm_accounting,
             partial_res, placement_stable and keys_str, exp_units, eff_units,
         )
 
-    def _prepare_plain_work(self, name, work, hbm_accounting) -> _PreparedTask:
+    def _prepare_plain_work(
+        self, name: str, work: _Work, hbm_accounting: tuple[HbmAccountingEntry, ...],
+    ) -> _PreparedTask:
         # Ordinary finite work on declared resources: the same checks as
         # the general path, without building the four unused structures.
         resources = self.resources
         demands = {}
         s_rates = {}
-        u_res_info = {}
+        u_res_info: Slot[_UncoupledRows] = Slot.of({})
         eff_units = 0
         for key, value in work.items():
             if not value:
@@ -540,17 +579,17 @@ class _EnginePrepareMixin:
                 pu_u = amt_u if res.units == 1 else amt_u / res.units
                 c_lim_u = (u_cap / pu_u) if pu_u else math.inf
                 fu_u = c_lim_u if 0.0 < c_lim_u < math.inf else 0.0
-                if u_res_info is not None:
-                    u_res_info[key] = (
-                        value, amt_u, pu_u, math.inf, amt_u * fu_u, None,
+                if u_res_info.present:
+                    u_res_info.value[key] = (
+                        value, amt_u, pu_u, math.inf, amt_u * fu_u, (),
                     )
             else:
-                u_res_info = None
+                u_res_info = EMPTY_SLOT
         return _PreparedTask(
-            demands, 0.0, _EMPTY_CAPS, (), (),
-            _EMPTY_PLACEMENT, False, (), 0, 1,
-            solo_rates=s_rates or None,
-            uncoupled_res_info=u_res_info or None,
+            demands, 0.0, {}, (), (),
+            {}, False, (), 0, 1,
+            solo_rates=s_rates,
+            uncoupled_res_info=u_res_info.value_or({}),
             hbm_bus_epoch=self._hbm_bus_epoch,
             hbm_accounting=hbm_accounting,
             static_stable=all(type(k) is str for k in demands),
@@ -558,23 +597,28 @@ class _EnginePrepareMixin:
             effective_units=eff_units)
 
     @staticmethod
-    def _coupled_service_cache_key(demands, placement, limits, cohort_size, norm_widened):
-        if type(cohort_size) is not int or norm_widened.__class__ is not tuple:
-            return None
+    def _coupled_service_cache_key(
+        demands: _Work, placement: _Placement, limits: _Work, cohort_size: int,
+        norm_widened: tuple[str, ...],
+    ) -> Slot[tuple[Hashable, ...]]:
+        exact_tuple = type(norm_widened) is tuple
+        if type(cohort_size) is not int or not exact_tuple:
+            return EMPTY_SLOT
         d_items = []
         for k, v in demands.items():
             if type(k) is not str or type(v) is not float:
-                return None
+                return EMPTY_SLOT
             d_items.append((k, v))
         if placement:
-            p_items = []
+            p_items: list[tuple[str, tuple[int, ...]]] = []
             for k, units in placement.items():
-                if type(k) is not str or units.__class__ is not tuple:
-                    return None
+                exact_tuple = type(units) is tuple
+                if type(k) is not str or not exact_tuple:
+                    return EMPTY_SLOT
                 if any(type(u) is not int for u in units):
-                    return None
-                p_items.append((k, units))
-            p_key = tuple(p_items)
+                    return EMPTY_SLOT
+                p_items.append((k, tuple(units)))
+            p_key: tuple[tuple[str, tuple[int, ...]], ...] = tuple(p_items)
         else:
             p_key = ()
         if limits:
@@ -582,28 +626,31 @@ class _EnginePrepareMixin:
             for k, v in limits.items():
                 vt = type(v)
                 if type(k) is not str or (vt is not float and vt is not int):
-                    return None
+                    return EMPTY_SLOT
                 l_items.append((k, float(v)))
-            l_key = tuple(l_items)
+            l_key: tuple[tuple[str, float], ...] = tuple(l_items)
         else:
             l_key = ()
         if any(type(w) is not str for w in norm_widened):
-            return None
-        return ("_cs", tuple(d_items), p_key, l_key, cohort_size, norm_widened)
+            return EMPTY_SLOT
+        return Slot.of(("_cs", tuple(d_items), p_key, l_key, cohort_size, norm_widened))
 
-    def _prepare_coupled_service(self, demands, placement, limits, cohort_size, norm_widened):
+    def _prepare_coupled_service(
+        self, demands: _Work, placement: _Placement, limits: _Work,
+        cohort_size: int, norm_widened: tuple[str, ...],
+    ) -> _CoupledService:
         cs_key = self._coupled_service_cache_key(
             demands, placement, limits, cohort_size, norm_widened,
         )
-        cache = self._stage_prepared
-        if cs_key is not None:
-            hit = cache.get(cs_key)
+        cache = self._coupled_service_prepared
+        if cs_key.present:
+            hit = cache.get(cs_key.value)
             if hit is not None:
                 return hit
-        c_demand = None
+        c_demand: dict[str, float] = {}
         c_cap_limit = math.inf
-        c_solo_rates = None
-        c_res_info = None
+        c_solo_rates: tuple[tuple[str, float], ...] = ()
+        c_res_info: Slot[_CoupledRows] = EMPTY_SLOT
         resources = self.resources
         scale0 = 0.0
         entries = []
@@ -618,7 +665,7 @@ class _EnginePrepareMixin:
             s_k = d / denom if denom > 0.0 else math.inf
             if s_k > scale0:
                 scale0 = s_k
-            entries.append((k, d, u_cap, n_u, decl))
+            entries.append((k, d, u_cap, n_u, tuple(decl) if decl is not None else ()))
         if scale0 > 0.0 and math.isfinite(scale0):
             c_demand = {k: d / scale0 for k, d, _, _, _ in entries}
             if limits:
@@ -652,17 +699,17 @@ class _EnginePrepareMixin:
                     s_k: (min2 if s_k == min1_k else min1)
                     for s_k in c_demand
                 }
-            c_res_info = (c_info_dict, c_items_tuple, c_excl_dict)
+            c_res_info = Slot.of((c_info_dict, c_items_tuple, c_excl_dict))
             if 0.0 < c_solo_limit < math.inf:
                 c_solo_rates = tuple(
                     (k, amt * c_solo_limit) for k, amt in c_items_tuple
                 )
-        result = (c_demand, c_cap_limit, c_solo_rates, c_res_info)
-        if cs_key is not None:
+        result = _CoupledService(c_demand, c_cap_limit, c_solo_rates, c_res_info)
+        if cs_key.present:
             if len(cache) >= _STAGE_PREPARATION_CACHE_LIMIT:
                 cache.clear()
                 self._seen_floor_peaks.clear()
-            cache[cs_key] = result
+            cache[cs_key.value] = result
         return result
 
     @staticmethod
@@ -684,7 +731,9 @@ class _EnginePrepareMixin:
             static.hbm_accounting, static.partial_placed_resources,
             static.static_stable, static.explicit_units, static.effective_units)
 
-    def prepared_stage(self, stage, acquire=(), free=()):
+    def prepared_stage(
+        self, stage: Stage, acquire: tuple[Allocation, ...] = (), free: tuple[Allocation, ...] = (),
+    ) -> _PreparedTask:
         """Validate one immutable Stage declaration, caching its static part.
 
         A repeated tile re-declares the same work/caps/placement geometry under
@@ -693,7 +742,7 @@ class _EnginePrepareMixin:
         each occurrence validates its own buffers against the live pool.
         """
         id_cache = self._stage_id_prepared
-        lookup_stage = getattr(stage, "_proto_stage", stage)
+        lookup_stage = stage.prototype
         hit = id_cache.get(id(lookup_stage))
         # The identity cache is a weak map: a completed tile must not stay
         # alive just because its Stage address was remembered.  A dead weakref
@@ -714,16 +763,14 @@ class _EnginePrepareMixin:
                 _EMPTY_FROZENSET, 0, True, static.coupled_demand,
                 static.coupled_cap_limit, static.coupled_solo_rates,
                 _EMPTY_FROZENSET, static.solo_rates,
-                static.coupled_res_info, static.uncoupled_res_info, (),
+                static.coupled_res_info, static.uncoupled_res_info, _NO_POOL_MASKS,
                 static.cohort_widened, static.cohort_members,
                 static.latency_from_first_service,
                 static.hbm_bus_epoch, static.hbm_accounting,
                 static.partial_placed_resources, static.static_stable,
                 static.explicit_units, static.effective_units)
-        if acquire.__class__ is not tuple:
-            acquire = tuple(acquire)
-        if free.__class__ is not tuple:
-            free = tuple(free)
+        acquire = tuple(acquire)
+        free = tuple(free)
         if not acquire:
             return _PreparedTask(
                 static.demand, static.latency, static.caps, (), free,
@@ -732,7 +779,7 @@ class _EnginePrepareMixin:
                 _EMPTY_FROZENSET, 0, True, static.coupled_demand,
                 static.coupled_cap_limit, static.coupled_solo_rates,
                 _EMPTY_FROZENSET, static.solo_rates,
-                static.coupled_res_info, static.uncoupled_res_info, (),
+                static.coupled_res_info, static.uncoupled_res_info, _NO_POOL_MASKS,
                 static.cohort_widened, static.cohort_members,
                 static.latency_from_first_service,
                 static.hbm_bus_epoch, static.hbm_accounting,
@@ -758,7 +805,7 @@ class _EnginePrepareMixin:
                     return self.clone_prepared_scoped(static, acquire, free)
             else:
                 same_shape = True
-                for a_item, s_item in zip(acquire, static_acq):
+                for a_item, s_item in zip(acquire, static_acq, strict=True):
                     if (a_item.size != s_item.size or a_item.pool != s_item.pool
                             or (a_item.units is not s_item.units
                                 and a_item.units != s_item.units)):
@@ -770,7 +817,7 @@ class _EnginePrepareMixin:
             return self._prepare_stage_single_allocation(static, acquire, free)
         pools = self.pools
         pool_units = self.pool_units
-        demands = {}
+        demands: dict[tuple[str, int], float] = {}
         seen: set[str] = set()
         for allocation in acquire:
             name = allocation.name
@@ -814,7 +861,9 @@ class _EnginePrepareMixin:
             explicit_units=static.explicit_units,
             effective_units=static.effective_units)
 
-    def _prepare_stage_single_allocation(self, static, acquire, free) -> _PreparedTask:
+    def _prepare_stage_single_allocation(
+        self, static: _PreparedTask, acquire: tuple[Allocation, ...], free: tuple[Allocation, ...],
+    ) -> _PreparedTask:
         allocation = acquire[0]
         size = allocation.size
         if size < 0 or not math.isfinite(size):
@@ -827,6 +876,7 @@ class _EnginePrepareMixin:
             raise ExecutionError(f"allocation_exceeds_capacity:{allocation.name}")
         units = allocation.units
         pu = self.pool_units[pool]
+        demands_tuple: tuple[tuple[tuple[str, int], float], ...]
         if len(units) == 1:
             u0 = units[0]
             if u0 < 0 or u0 >= pu:
@@ -837,8 +887,7 @@ class _EnginePrepareMixin:
                     or any(unit < 0 or unit >= pu for unit in units)):
                 raise ExecutionError(f"buffer_unit_out_of_range:{pool}")
             demands_tuple = tuple(((pool, unit), size) for unit in units)
-        p_masks_1 = (((pool, _units_to_mask(units)),)
-                     if size > 0 else None)
+        p_masks_1 = Slot.of(((pool, _units_to_mask(units)),)) if size > 0 else EMPTY_SLOT
         return _PreparedTask(
             static.demand, static.latency, static.caps, acquire, free,
             static.placement, static.coupled, demands_tuple,
@@ -856,14 +905,14 @@ class _EnginePrepareMixin:
             explicit_units=static.explicit_units,
             effective_units=static.effective_units)
 
-    def _prepare_static_stage(self, lookup_stage) -> _PreparedTask:
+    def _prepare_static_stage(self, lookup_stage: Stage) -> _PreparedTask:
         id_cache = self._stage_id_prepared
         stg_acq = lookup_stage.acquire
         stg_free = lookup_stage.free
-        cohort_size = getattr(lookup_stage, "cohort_size", 1)
-        cohort_widened = getattr(lookup_stage, "cohort_widened", ())
-        raw_members = getattr(lookup_stage, "cohort_members", ())
-        lffs = bool(getattr(lookup_stage, "latency_from_first_service", False))
+        cohort_size = lookup_stage.cohort_size
+        cohort_widened = lookup_stage.cohort_widened
+        raw_members = lookup_stage.cohort_members
+        lffs = bool(lookup_stage.latency_from_first_service)
         if (not stg_acq and not stg_free and not lookup_stage.caps
                 and lookup_stage.latency == 0.0 and not lookup_stage.coupled
                 and lookup_stage.priority == 0 and cohort_size == 1
@@ -873,9 +922,9 @@ class _EnginePrepareMixin:
                 and type(lookup_stage.priority) is int
                 and type(cohort_size) is int):
             ukey = self._uncoupled_fast_key(lookup_stage.work, lookup_stage.placement)
-            if ukey is not None:
+            if ukey.present:
                 cache = self._stage_prepared
-                static = cache.get(ukey)
+                static = cache.get(ukey.value)
                 if static is None:
                     static = (
                         self._prepare_plain_work(lookup_stage.name, lookup_stage.work, ())
@@ -888,15 +937,13 @@ class _EnginePrepareMixin:
                     if len(cache) >= _STAGE_PREPARATION_CACHE_LIMIT:
                         cache.clear()
                         self._seen_floor_peaks.clear()
-                    cache[ukey] = static
+                    cache[ukey.value] = static
                 if len(id_cache) >= _STAGE_PREPARATION_CACHE_LIMIT:
                     id_cache.clear()
                 id_cache[id(lookup_stage)] = (weakref.ref(lookup_stage), static)
                 return static
-        members_sig = (
-            tuple(sorted(raw_members.items()))
-            if isinstance(raw_members, Mapping) else tuple(raw_members)
-        )
+        members_sig = tuple(sorted(raw_members.items()))
+        acq_sig: tuple[tuple[str, float, tuple[int, ...]] | tuple[str, str, float, tuple[int, ...]], ...]
         if not stg_acq:
             acq_sig = ()
         elif len(stg_acq) == 1:
@@ -909,7 +956,7 @@ class _EnginePrepareMixin:
                             for a in stg_acq)
         free_sig = (tuple((a.pool, a.size, a.units) for a in stg_free)
                     if stg_free else ())
-        hbm_sig = ()
+        hbm_sig: tuple[tuple[str, str], ...] = ()
         if lookup_stage.work and self._hbm_bus_aliases:
             hbm_sig = tuple(
                 (base, _classify_hbm_split(base, lookup_stage.name, lookup_stage.work, float(amt))[0])
@@ -938,8 +985,8 @@ class _EnginePrepareMixin:
                    lookup_stage.coupled, lookup_stage.priority, cohort_size,
                    cohort_widened, members_sig, acq_sig, free_sig, lffs, hbm_sig)
             cache = self._stage_prepared
-            static_base = cache.get(key)
-            if static_base is None:
+            cached_base = cache.get(key)
+            if cached_base is None:
                 self._next_static_id += 1
                 static_base = self._prepare(
                     lookup_stage.name, lookup_stage.work,
@@ -949,14 +996,16 @@ class _EnginePrepareMixin:
                     coupled=lookup_stage.coupled,
                     priority=lookup_stage.priority,
                     cohort_size=cohort_size,
-                    cohort_widened=cohort_widened or None,
-                    cohort_members=raw_members or None,
+                    cohort_widened=cohort_widened,
+                    cohort_members=raw_members,
                     latency_from_first_service=lffs,
                     static_id=self._next_static_id)
                 if len(cache) >= _STAGE_PREPARATION_CACHE_LIMIT:
                     cache.clear()
                     self._seen_floor_peaks.clear()
                 cache[key] = static_base
+            else:
+                static_base = cached_base
             if len(proto_cache) >= _STAGE_PREPARATION_CACHE_LIMIT:
                 proto_cache.clear()
             proto_cache[proto_key] = (
@@ -991,23 +1040,14 @@ class _EnginePrepareMixin:
         id_cache[id(lookup_stage)] = (weakref.ref(lookup_stage), static)
         return static
 
-    def prepare_stage(self, name, work=None, *, latency=0.0, caps=None,
-                      acquire=(), free=(), placement=None, coupled=False,
-                      priority=0, cohort_size=1, cohort_widened=None,
-                      cohort_members=None, latency_from_first_service=False):
-        return self._prepare(
-            name, work, latency=latency, caps=caps, acquire=acquire,
-            free=free, placement=placement, coupled=coupled, priority=priority,
-            cohort_size=cohort_size, cohort_widened=cohort_widened,
-            cohort_members=cohort_members,
-            latency_from_first_service=latency_from_first_service)
+    def prepare_stage(
+        self, name: str, work: _Work = _NoWork, **options: Unpack[_PreparationOptions],
+    ) -> _PreparedTask:
+        return self._prepare(name, work, **options)
 
-    def submit_prepared(self, prepared, name: str, *, after=(), release=None,
-                        owner="", metadata=None, on_complete=None,
-                        on_start=None, memory=None, memory_pools=None,
-                        memory_bindings=None) -> Event:
-        return self._submit_prepared(
-            prepared, name, after=after, release=release, owner=owner,
-            metadata=metadata, on_complete=on_complete, on_start=on_start,
-            memory=memory, memory_pools=memory_pools,
-            memory_bindings=memory_bindings)
+    def submit_prepared(
+        self, prepared: _PreparedTask, name: str, **options: Unpack[_SubmissionOptions],
+    ) -> Event:
+        if TYPE_CHECKING:
+            assert isinstance(self, _PreparedTaskSink)
+        return self._submit_prepared(prepared, name, **options)

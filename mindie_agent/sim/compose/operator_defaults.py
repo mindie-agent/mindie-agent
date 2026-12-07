@@ -23,23 +23,68 @@
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping, MutableMapping, Sequence
 from copy import deepcopy
+from typing import TYPE_CHECKING, Protocol, TypeAlias, TypedDict, TypeGuard
 
-from mindie_agent.sim.backends.abi_registry import default_abi_registry
+from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.sim.catalog.cache_format import CacheFormat, cache_format, packed_scale_type
-from mindie_agent.sim.compose.bindings import (
-    AUTOMATIC_LOWERINGS_KEY,
-    fallback_note,
-    is_automatic_lowering,
-    selected_note,
-    with_automatic_lowering,
-)
-from mindie_agent.sim.hub.abi_resolver import mqsmla_heads_supported
-from mindie_agent.sim.schema.abi import AbiQueryKey, OperandLayout, OperandPortSig
+from mindie_agent.sim.hub.abi_resolver import mqsmla_heads_supported, resolve_abi_registry
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, Slot
+from mindie_agent.sim.schema.abi import AbiQueryKey, OperandPortSig
+from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.datapath import SourceRef
-from mindie_agent.sim.schema.model import ModelSpec
-from mindie_agent.sim.schema.stack import ManifestBinding, StackTrackSpec
+from mindie_agent.sim.schema.json_wire import project_json
+from mindie_agent.sim.schema.stack import STACK_TRACKS, ManifestBinding, StackTrackSpec
+
+_CaseValue: TypeAlias = (
+    None | JsonNull | bool | int | float | str | Sequence["_CaseValue"] | Mapping[str, "_CaseValue"]
+)
+_CaseRecord: TypeAlias = dict[str, _CaseValue]
+
+_CaseEntries: TypeAlias = Mapping[str, _CaseValue] | Iterable[tuple[str, _CaseValue]]
+
+
+class _OperatorBindings(Protocol):
+    @property
+    def AUTOMATIC_LOWERINGS_KEY(self) -> str: ...
+
+    def selected_note(self, family: str, binding: str, native_kind: str, reason: str, /) -> dict[str, str]: ...
+    def binding_note(self, family: str, reason: str, /) -> dict[str, str]: ...
+    def with_automatic_lowering(self, metadata: _CaseEntries | None, selector: str, /) -> _CaseRecord: ...
+    def is_automatic_lowering(self, metadata: _CaseEntries | None, selector: str, /) -> bool: ...
+
+
+class _ComposePeers:
+    bindings: _OperatorBindings
+
+
+_peers = _ComposePeers()
+
+
+if TYPE_CHECKING:
+    from mindie_agent.sim.schema.abi import AbiSupportVerdict, OperandLayout
+    from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
+    from mindie_agent.sim.schema.stack import StackValue
+
+    _MetadataValue: TypeAlias = (
+        _CaseValue | StackTrackSpec | ManifestBinding
+        | Mapping[str, "_MetadataValue"] | Iterable["_MetadataValue"]
+    )
+    _MetadataInput: TypeAlias = Mapping[str, _MetadataValue] | Iterable[tuple[str, _MetadataValue]]
+    _LayerPlans: TypeAlias = Iterable[LayerPlan]
+    _CachePort: TypeAlias = tuple[str, int, str, tuple[int, ...], str]
+
+
+class _CacheDeclaration(TypedDict):
+    dtype: str
+    group_size: int
+    scale_dtype: str
+
+
+class _IndexedCacheDeclaration(_CacheDeclaration):
+    packed_elements: int
+
 
 # --- A5 V4.1 packed cache ABI -------------------------------------------------
 DECLARATION_PHASE = "declaration"
@@ -54,8 +99,8 @@ V41_COMPRESSOR = "gated_ring"
 MIN_ACTIVE_DECODE_TOKENS = 1
 UNIT_CONTEXT_PARALLEL = 1
 MQSMLA_DEFAULT_PAGE_SIZE = 128
-MQSMLA_RECIPE = "aclnn_mixed_quant_sparse_flash_mla"
-MQSMLA_NATIVE = "aclnnMixedQuantSparseFlashMla"
+MQSMLA_RECIPE = "cann_mixed_quant_sparse_flash_mla"
+MQSMLA_NATIVE = cann_symbols.MixedQuantSparseFlashMla
 MQSMLA_DSL_NATIVE = "tilelang_dsl.mixed_quant_sparse_flash_mla"
 MQSMLA_DSL_MAX_PAGE_SIZE = 1024
 KV_QUANT_BF16 = 0
@@ -67,7 +112,7 @@ _MQSMLA_ADMITTED_STATUSES = frozenset({"admitted_shipping", "admitted_proposed_p
 _MQSMLA_DEFAULT_SKUS = {"A2": "ascend910b2", "A3": "ascend910_9392", "A5": "ascend950dt_9582"}
 MQSMLA_FP8_WINDOW_GROUP_SIZE = 32
 MQSMLA_FP4_COMPRESSED_GROUP_SIZE = 16
-MQSMLA_CACHE_FORMATS = {
+MQSMLA_CACHE_FORMATS: dict[str, _CacheDeclaration] = {
     "window": {"dtype": "fp8_e4m3", "group_size": MQSMLA_FP8_WINDOW_GROUP_SIZE,
                "scale_dtype": "bf16"},
     "compressed_kv": {"dtype": "fp4_e2m1", "group_size": MQSMLA_FP4_COMPRESSED_GROUP_SIZE,
@@ -77,14 +122,15 @@ MQSMLA_CACHE_FORMATS = {
 # uint8 scale per 32 values, i.e. 68 bytes for a 128-element index row.
 INDEX_PACKED_ELEMENTS = 2
 INDEX_GROUP_SIZE = 32
-V41_A5_CACHE_FORMATS = {
+_INDEX_CACHE_FORMAT: _IndexedCacheDeclaration = {
+    "dtype": "uint8",
+    "packed_elements": INDEX_PACKED_ELEMENTS,
+    "group_size": INDEX_GROUP_SIZE,
+    "scale_dtype": "uint8",
+}
+V41_A5_CACHE_FORMATS: dict[str, _CacheDeclaration] = {
     **MQSMLA_CACHE_FORMATS,
-    "index_k": {
-        "dtype": "uint8",
-        "packed_elements": INDEX_PACKED_ELEMENTS,
-        "group_size": INDEX_GROUP_SIZE,
-        "scale_dtype": "uint8",
-    },
+    "index_k": _INDEX_CACHE_FORMAT,
 }
 V41_ROTARY_SELECTOR = "v41_rotary"
 V41_ROTARY_IMPLEMENTATION = "v41_partial_rotary"
@@ -113,15 +159,39 @@ BF16_INDEX_CACHE_DTYPES = frozenset({"bf16", "bfloat16"})
 INDEX_PROBE_ROWS = 1
 
 
-def normalize_regions(raw):
+def _is_mapping(value: _MetadataValue) -> TypeGuard[Mapping[str, _MetadataValue]]:
+    return isinstance(value, Mapping)
+
+
+def _is_mutable_mapping(value: _CaseValue) -> TypeGuard[MutableMapping[str, _CaseValue]]:
+    return isinstance(value, MutableMapping)
+
+
+def _iter_values(value: _MetadataValue) -> Iterable[_MetadataValue]:
+    if isinstance(value, Iterable):
+        return value
+    raise TypeError(f"{type(value).__name__!r} object is not iterable")
+
+
+def _is_cache_region_table(
+    regions: dict[str, _CacheDeclaration],
+) -> TypeGuard[Mapping[str, Mapping[str, str | int]]]:
+    return all(
+        isinstance(value, (str, int))
+        for declaration in regions.values()
+        for value in declaration.values()
+    )
+
+
+def normalize_regions(raw: _MetadataValue) -> dict[str, _MetadataValue] | None:
     """Comparable plain mapping for a declared cache-region contract."""
-    if not isinstance(raw, Mapping):
+    if not _is_mapping(raw):
         return None
-    return {str(region): dict(declaration) if isinstance(declaration, Mapping)
+    return {str(region): dict(declaration) if _is_mapping(declaration)
             else declaration for region, declaration in raw.items()}
 
 
-def structural_v41_latent_mqa(layer_plans) -> bool:
+def structural_v41_latent_mqa(layer_plans: _LayerPlans | None) -> bool:
     """True for the declared V4.1 ``gated_ring`` window-compressed latent MQA.
 
     The leading sliding-window-only layers declare no compressor at all; every
@@ -144,8 +214,8 @@ def structural_v41_latent_mqa(layer_plans) -> bool:
     return any(plan.compressor_kind == V41_COMPRESSOR for plan in plans)
 
 
-def is_a5_v41_packed_cache_stack(*, backend, arch, layer_plans, activation_dtype,
-                                 structural_override=None) -> bool:
+def is_a5_v41_packed_cache_stack(*, backend: str, arch: str, layer_plans: _LayerPlans | None,
+                                 activation_dtype: str, structural_override: bool | None = None) -> bool:
     """A5 capability plus the structural V4.1 contract.
 
     Weight quantization is deliberately absent: ``vllm_ascend/models/
@@ -160,7 +230,7 @@ def is_a5_v41_packed_cache_stack(*, backend, arch, layer_plans, activation_dtype
     return structural_v41_latent_mqa(layer_plans)
 
 
-def packed_indexed_mla_cache_rope(model) -> int | None:
+def packed_indexed_mla_cache_rope(model: ModelSpec) -> int | None:
     """Resolve the persistent INT8 packed MLA row width, independent of phase.
 
     The native indexed decode kernel writes a 128-element group-scaled row, so
@@ -168,12 +238,12 @@ def packed_indexed_mla_cache_rope(model) -> int | None:
     layout.  This structural resolver is the single model-preparation owner of
     that persistent format.
     """
-    quant = getattr(model, "quant", None)
-    if quant is None or str(getattr(quant, "kv_dtype", "")) != INT8_KV_DTYPE:
+    quant = model.quant
+    if not quant.present or str(quant.value.kv_dtype) != INT8_KV_DTYPE:
         return None
-    if str(getattr(model, "activation_dtype", "")) != BF16_ACTIVATION:
+    if str(model.activation_dtype) != BF16_ACTIVATION:
         return None
-    layers = [plan for plan in getattr(model, "layer_plans", ())
+    layers = [plan for plan in model.layer_plans
               if plan.attention == "mla" and int(plan.index_topk) > 0]
     if not layers:
         return None
@@ -186,7 +256,7 @@ def packed_indexed_mla_cache_rope(model) -> int | None:
     return next(iter(widths)) if len(widths) == 1 else None
 
 
-def resolve_packed_indexed_mla_cache(model):
+def resolve_packed_indexed_mla_cache(model: ModelSpec) -> ModelSpec:
     """Install one persistent packed ``mla_kv`` representation on the model."""
     rope = packed_indexed_mla_cache_rope(model)
     if rope is None:
@@ -195,20 +265,20 @@ def resolve_packed_indexed_mla_cache(model):
     return with_packed_mla_cache(model, rope)
 
 
-def local_heads_supported(layer_plans, tp) -> bool:
+def local_heads_supported(layer_plans: _LayerPlans, tp: int) -> bool:
     degree = max(int(tp), 1)
     return all(mqsmla_heads_supported(plan.num_heads // degree)
                for plan in layer_plans)
 
 
-def output_groups_supported(layer_plans, tp) -> bool:
+def output_groups_supported(layer_plans: _LayerPlans, tp: int) -> bool:
     """Grouped output projection requires ``o_groups // tp > 0`` when declared."""
     degree = max(int(tp), 1)
-    return all(not int(getattr(plan, "o_groups", 0) or 0)
+    return all(not int(plan.o_groups or 0)
                or int(plan.o_groups) % degree == 0 for plan in layer_plans)
 
 
-def mqsmla_decode_policy() -> dict:
+def mqsmla_decode_policy() -> _CaseRecord:
     """Decode-only policy; every other geometry keeps analytical execution."""
     return {
         "cases": [{
@@ -222,7 +292,7 @@ def mqsmla_decode_policy() -> dict:
     }
 
 
-def automatic_mqsmla_reason(*, tp, cp, layer_plans) -> str | None:
+def automatic_mqsmla_reason(*, tp: int, cp: int, layer_plans: _LayerPlans) -> str | None:
     """Static admissibility of an automatically installed MQSMLA decode policy."""
     if int(cp) != UNIT_CONTEXT_PARALLEL:
         return CP_REASON
@@ -239,16 +309,17 @@ def mqsmla_quant_mode_of(model: ModelSpec, head_dim: int) -> int | None:
     window = cache_format(model, "window")
     compressed = cache_format(model, "compressed_kv")
     scale = packed_scale_type(window, compressed)
-    if scale is not None:
+    if scale:
         return KV_QUANT_FP8 if scale == "bf16" else KV_QUANT_MXFP8
     if window == compressed == CacheFormat("bf16"):
         return KV_QUANT_BF16
     return None
 
 
-def packed_cache_reason(model) -> str | None:
+def packed_cache_reason(model: ModelSpec) -> str | None:
     """First declared cache region that is not the A5 packed V4.1 ABI."""
-    if mqsmla_quant_mode_of(model, V41_HEAD_DIM) in {KV_QUANT_FP8, KV_QUANT_MXFP8}:
+    mode = mqsmla_quant_mode_of(model, V41_HEAD_DIM)
+    if mode in (KV_QUANT_FP8, KV_QUANT_MXFP8):
         return None
     for region, declaration in MQSMLA_CACHE_FORMATS.items():
         if cache_format(model, region) != CacheFormat(**declaration):
@@ -256,62 +327,76 @@ def packed_cache_reason(model) -> str | None:
     return None
 
 
-def _mqsmla_manifest_binding(item: ManifestBinding | Mapping) -> ManifestBinding | None:
+def _mqsmla_manifest_binding(item: _MetadataValue) -> ManifestBinding | None:
     if isinstance(item, ManifestBinding):
         return item
-    if not isinstance(item, Mapping):
+    if not _is_mapping(item):
         return None
     mechanism = str(item.get("mechanism_id") or "").strip()
     state = str(item.get("state") or "unmerged_pr").strip()
     ref = str(item.get("ref") or "").strip()
-    if not mechanism or state not in {"merged", "unmerged_pr"} or not ref:
+    if not mechanism or (state != "merged" and state != "unmerged_pr") or not ref:
         return None
     source = item.get("provenance")
-    provenance = source if isinstance(source, Mapping) else {}
+    provenance = source if _is_mapping(source) else {}
     raw_options = item.get("options") or ()
-    options = raw_options.items() if isinstance(raw_options, Mapping) else raw_options
+    pairs = raw_options.items() if _is_mapping(raw_options) else _iter_values(raw_options)
+    options = tuple(_manifest_option(pair) for pair in pairs)
     return ManifestBinding(
         mechanism_id=mechanism,
-        state=state,
+        state="merged" if state == "merged" else "unmerged_pr",
         ref=ref,
         lowering_pass_id=str(item.get("lowering_pass_id") or ""),
         provenance=SourceRef(*(str(provenance.get(key) or "") for key in (
             "repository", "revision", "relative_path", "source_sha256",
         ))),
-        archs=tuple(map(str, item.get("archs") or ())),
-        models=tuple(map(str, item.get("models") or ())),
-        options=tuple((str(key), value) for key, value in options),
-        capability_predicates=tuple(map(str, item.get("capability_predicates") or ())),
-        phase_scope=tuple(map(str, item.get("phase_scope") or ())),
+        archs=tuple(map(str, _iter_values(item.get("archs") or ()))),
+        models=tuple(map(str, _iter_values(item.get("models") or ()))),
+        options=options,
+        capability_predicates=tuple(map(str, _iter_values(item.get("capability_predicates") or ()))),
+        phase_scope=tuple(map(str, _iter_values(item.get("phase_scope") or ()))),
         notes=str(item.get("notes") or ""),
     )
 
 
-def mqsmla_resolve_abi_options(runtime_metadata, *, arch=None, sku_id=None):
-    metadata = dict(runtime_metadata or ())
-    soc = str(metadata.get("soc_arch") or metadata.get("arch_family") or arch or "A5").strip().upper()
-    sku = str(metadata.get("sku_id") or sku_id or "").strip().lower() or None
-    track_spec: StackTrackSpec | None = metadata.get("abi_track_spec")
-    report = metadata.get("feature_track_report")
-    report = report if isinstance(report, Mapping) else {}
-    spine = metadata.get("single_spine")
-    spine = spine if isinstance(spine, Mapping) else {}
-    explicit_track = (track_spec.track if track_spec else "") or metadata.get("abi_pr_track")
+def _manifest_option(pair: _MetadataValue) -> tuple[str, StackValue]:
+    key, value = _iter_values(pair)
+    try:
+        return str(key), project_json(value)
+    except ValueError as exc:
+        raise ModelingError("manifest_binding_options_invalid") from exc
+
+
+def mqsmla_resolve_abi_options(
+    runtime_metadata: _MetadataInput | None, *, arch: str | None = None, sku_id: str | None = None,
+) -> tuple[str, str | None, str, StackTrackSpec | None, tuple[ManifestBinding, ...]]:
+    fields = dict(runtime_metadata or ())
+    soc = str(fields.get("soc_arch") or fields.get("arch_family") or arch or "A5").strip().upper()
+    raw_sku = fields.get("sku_id") or sku_id
+    sku = str(raw_sku).strip().lower() or None if raw_sku else None
+    track_spec = fields.get("abi_track_spec")
+    if track_spec is not None and not isinstance(track_spec, StackTrackSpec):
+        raise TypeError("abi_track_spec must be a StackTrackSpec")
+    report = fields.get("feature_track_report")
+    report = report if _is_mapping(report) else {}
+    spine = fields.get("single_spine")
+    spine = spine if _is_mapping(spine) else {}
+    explicit_track = (track_spec.track if track_spec else "") or fields.get("abi_pr_track")
     track = str(explicit_track or (
-        "eager" if metadata.get("raw_eager") else
+        "eager" if fields.get("raw_eager") else
         report.get("feature_track") or spine.get("stack_track") or "shipping"
     )).strip().lower()
 
-    if raw_bindings := metadata.get("abi_manifest_bindings"):
-        bindings = tuple(binding for item in raw_bindings
+    if raw_bindings := fields.get("abi_manifest_bindings"):
+        bindings = tuple(binding for item in _iter_values(raw_bindings)
                          if (binding := _mqsmla_manifest_binding(item)) is not None)
     elif track_spec is not None and track_spec.active_bindings:
         bindings = tuple(track_spec.active_bindings)
     elif track in {"proposed", "target"} and report:
         active = {str(entry.get("id") or "").strip()
-                  for entry in report.get("active_mechanisms") or ()
-                  if isinstance(entry, Mapping)}
-        bindings = tuple(binding for item in report.get("unmerged_pr_mechanisms") or ()
+                  for entry in _iter_values(report.get("active_mechanisms") or ())
+                  if _is_mapping(entry)}
+        bindings = tuple(binding for item in _iter_values(report.get("unmerged_pr_mechanisms") or ())
                          if (binding := _mqsmla_manifest_binding(item)) is not None
                          and binding.mechanism_id in active)
     else:
@@ -321,13 +406,15 @@ def mqsmla_resolve_abi_options(runtime_metadata, *, arch=None, sku_id=None):
 
 def _abi_port(role: str, dtype: str, shape: tuple[int, ...], *,
               layout: OperandLayout = "ND", mode: str = "none",
-              group: tuple[int, ...] = (), scale: str = "none") -> OperandPortSig:
-    return OperandPortSig(role, dtype, layout, False, shape, mode, group, scale, ())
+              group: Sequence[int] = (), scale: str = "none") -> OperandPortSig:
+    return OperandPortSig.create(role, dtype, layout, False, shape, mode, tuple(group), scale, ())
 
 
 def _mqsmla_cache_ports(mode: int | None, page_size: int) -> tuple[OperandPortSig, OperandPortSig]:
     """Compose the paged KV signature from the declared on-device row formats."""
     fp8 = "fp8_e4m3fn"
+    window: _CachePort
+    compressed: _CachePort
     if mode is None:
         window = fp8, 544, "per_group_fp8", (MQSMLA_FP8_WINDOW_GROUP_SIZE,), "bf16"
         compressed = "fp4_e2m1", 320, "per_group_fp4", (MQSMLA_FP4_COMPRESSED_GROUP_SIZE,), "bf16"
@@ -338,7 +425,7 @@ def _mqsmla_cache_ports(mode: int | None, page_size: int) -> tuple[OperandPortSi
     else:
         window = compressed = "bf16", 2 * V41_HEAD_DIM, "dense", (), "none"
 
-    def port(role, spec):
+    def port(role: str, spec: _CachePort) -> OperandPortSig:
         dtype, width, quant, group, scale = spec
         return _abi_port(role, dtype, (1, page_size, 1, width), layout="PA_BBND",
                          mode=quant, group=group, scale=scale)
@@ -346,8 +433,11 @@ def _mqsmla_cache_ports(mode: int | None, page_size: int) -> tuple[OperandPortSi
     return port("ori_kv", window), port("cmp_kv", compressed)
 
 
-def _verify_mqsmla_decode_abi(*, soc_arch, sku_id, quant_mode, heads, compressed_cache,
-                              topk, page_size, pr_track, track_spec, manifest_bindings):
+def _verify_mqsmla_decode_abi(
+    *, soc_arch: str, sku_id: str | None, quant_mode: int | None, heads: int, compressed_cache: bool,
+    topk: int, page_size: int, pr_track: str, track_spec: StackTrackSpec | None,
+    manifest_bindings: tuple[ManifestBinding, ...],
+) -> AbiSupportVerdict:
     """Probe the sealed registry at the single-row geometry used for defaults."""
     original, compressed = _mqsmla_cache_ports(quant_mode, page_size)
     query_shape = (MIN_ACTIVE_DECODE_TOKENS, heads, V41_HEAD_DIM)
@@ -366,13 +456,16 @@ def _verify_mqsmla_decode_abi(*, soc_arch, sku_id, quant_mode, heads, compressed
     ports.extend((_abi_port("sinks", "fp32", (heads,), mode="dense"),
                   _abi_port("metadata", "int32", (_MQSMLA_METADATA_ELEMENTS,))))
     dsl = quant_mode is None
-    registry = default_abi_registry()
+    registry = resolve_abi_registry()
     snapshot = registry.get_snapshot(soc_arch)
-    key = AbiQueryKey(
-        soc_arch=soc_arch, sku_id=sku_id or _MQSMLA_DEFAULT_SKUS.get(soc_arch, _MQSMLA_DEFAULT_SKUS["A5"]),
+    query_track = next((value for value in STACK_TRACKS if value == pr_track), None)
+    if query_track is None:
+        raise ModelingError(f"abi_query_invalid_pr_track:{pr_track!r}")
+    key = AbiQueryKey.create(
+        soc_arch=snapshot.device_arch, sku_id=sku_id or _MQSMLA_DEFAULT_SKUS.get(snapshot.device_arch, snapshot.sku_id),
         abi_id=MQSMLA_DSL_NATIVE if dsl else MQSMLA_NATIVE,
         graph_motif="mixed_quant_sparse_flash_mla_dsl" if dsl else "mixed_quant_sparse_flash_mla",
-        model_scope="target", draft_quant_mode="none", pr_track=pr_track,
+        model_scope="target", draft_quant_mode="none", pr_track=query_track,
         operands=tuple(ports), outputs=(_abi_port("attn_out", "bf16", query_shape, mode="dense"),),
         rank_placement="local", world_size=1, comm_group_id="none", comm_domain_width=1,
         comm_dtype="none", reduction_kind="none", activation_kind="none", activation_params=(),
@@ -384,14 +477,15 @@ def _verify_mqsmla_decode_abi(*, soc_arch, sku_id, quant_mode, heads, compressed
     )
     providers = frozenset({"tilelang"}) if dsl else frozenset()
     return registry.verify(
-        key, track_spec=track_spec, manifest_bindings=manifest_bindings,
+        key, track_spec=Slot.of(track_spec) if track_spec is not None else EMPTY_SLOT, manifest_bindings=manifest_bindings,
         installed_providers=providers,
     )
 
 
 def mqsmla_abi_admission_reason(
-    *, arch, tp, layer_plans, runtime_metadata=None, quant_mode=None,
-    page_size=MQSMLA_DEFAULT_PAGE_SIZE, sku_id=None,
+    *, arch: str, tp: int, layer_plans: _LayerPlans | None,
+    runtime_metadata: _MetadataInput | None = None, quant_mode: int | None = None,
+    page_size: int = MQSMLA_DEFAULT_PAGE_SIZE, sku_id: str | None = None,
 ) -> str | None:
     """Verify MQSMLA ABI/track admission before installing an automatic policy."""
     plans = tuple(layer_plans or ())
@@ -424,7 +518,7 @@ def mqsmla_abi_admission_reason(
     return None
 
 
-def static_mqsmla_reason(*, arch, cp, tp, layer_plans, model) -> str | None:
+def static_mqsmla_reason(*, arch: str, cp: int, tp: int, layer_plans: _LayerPlans, model: ModelSpec) -> str | None:
     """Full static preflight for a default-installed MQSMLA decode policy."""
     if str(arch).lower() != A5_ARCH:
         return ARCH_REASON
@@ -437,19 +531,19 @@ def static_mqsmla_reason(*, arch, cp, tp, layer_plans, model) -> str | None:
     return reason or packed_cache_reason(model)
 
 
-def _effective_binding_name(entry) -> str | None:
+def _effective_binding_name(entry: _MetadataValue) -> str | None:
     """Return the effective winning implementation name from a lowering entry."""
     if isinstance(entry, str):
         text = entry.strip()
         return text or None
-    if isinstance(entry, Mapping):
+    if _is_mapping(entry):
         if "implementation" in entry and entry["implementation"] is not None:
             text = str(entry["implementation"]).strip()
             return text or None
         cases = entry.get("cases")
         if isinstance(cases, (list, tuple)) and cases:
-            for item in cases:
-                if isinstance(item, Mapping) and "binding" in item:
+            for item in _iter_values(cases):
+                if _is_mapping(item) and "binding" in item:
                     resolved = _effective_binding_name(item["binding"])
                     if resolved is not None:
                         return resolved
@@ -459,93 +553,117 @@ def _effective_binding_name(entry) -> str | None:
     return None
 
 
-def _winning_indexer_binding(lowerings: Mapping) -> str | None:
+def _winning_indexer_binding(lowerings: Mapping[str, _MetadataValue]) -> str | None:
     for selector in ("lightning_indexer", "quant_lightning_indexer", "indexed_attention", "sharedkv_attention"):
         if selector in lowerings:
             return _effective_binding_name(lowerings[selector])
     fusion = lowerings.get("native_fusion")
-    if isinstance(fusion, Mapping):
+    if _is_mapping(fusion):
         return _effective_binding_name(fusion) or "native_fusion"
     return None
 
 
-def apply_compose_v41_a5_defaults(*, model_dict, lowerings, backend, arch,
-                                 layer_plans, activation_dtype, tp, cp,
-                                 runtime_metadata=None, structural_v41=None):
+def apply_compose_v41_a5_defaults(
+    *, model_dict: MutableMapping[str, _CaseValue], lowerings: MutableMapping[str, _CaseValue],
+    backend: str, arch: str, layer_plans: _LayerPlans, activation_dtype: str, tp: int, cp: int,
+    runtime_metadata: MutableMapping[str, _CaseValue] | None = None, structural_v41: bool | None = None,
+) -> list[_CaseRecord]:
     """Attach A5 V4.1 packed cache regions and decode bindings in place.
 
     Returns the selection notes. A caller-declared ``cache_representations``
     mapping is authoritative: when it differs from the A5 packed ABI the native
     mixed-quant claim is withdrawn and the analytical path is recorded.
     """
-    notes: list[dict] = []
+    notes: list[_CaseRecord] = []
     if not is_a5_v41_packed_cache_stack(
         backend=backend, arch=arch, layer_plans=layer_plans,
         activation_dtype=activation_dtype, structural_override=structural_v41,
     ):
         return notes
-    metadata = model_dict.setdefault("metadata", {})
-    declared = normalize_regions(metadata.get("cache_representations"))
+    model_fields = model_dict.setdefault("metadata", {})
+    if not _is_mutable_mapping(model_fields):
+        raise TypeError("model metadata must be a mutable mapping")
+    declared = normalize_regions(model_fields.get("cache_representations"))
     override = (declared is not None
                 and declared != normalize_regions(V41_A5_CACHE_FORMATS))
     if declared is None:
-        metadata["cache_representations"] = deepcopy(V41_A5_CACHE_FORMATS)
+        regions = deepcopy(V41_A5_CACHE_FORMATS)
+        if not _is_cache_region_table(regions):
+            raise ModelingError("invalid_v41_cache_region_declaration")
+        model_fields["cache_representations"] = regions
     if override:
-        notes.append(fallback_note(PACKED_CACHE_FAMILY, CACHE_OVERRIDE_REASON))
+        notes.append(_analytical_selection_note(PACKED_CACHE_FAMILY, CACHE_OVERRIDE_REASON))
     if V41_ROTARY_SELECTOR in lowerings:
         eff_rotary = _effective_binding_name(lowerings[V41_ROTARY_SELECTOR])
         if eff_rotary is None or eff_rotary == "analytical":
-            notes.append(fallback_note(V41_ROTARY_SELECTOR, "explicit_analytical_preserved"))
+            notes.append(_analytical_selection_note(V41_ROTARY_SELECTOR, "explicit_analytical_preserved"))
         elif eff_rotary == V41_ROTARY_IMPLEMENTATION:
-            notes.append(selected_note(V41_ROTARY_SELECTOR, eff_rotary,
+            notes.append(_selected_note(V41_ROTARY_SELECTOR, eff_rotary,
                                        V41_ROTARY_NATIVE, "explicit_declaration_preserved"))
         else:
-            notes.append(selected_note(V41_ROTARY_SELECTOR, eff_rotary,
+            notes.append(_selected_note(V41_ROTARY_SELECTOR, eff_rotary,
                                        eff_rotary, "explicit_declaration_preserved"))
     else:
         lowerings[V41_ROTARY_SELECTOR] = V41_ROTARY_IMPLEMENTATION
-        notes.append(selected_note(V41_ROTARY_SELECTOR, V41_ROTARY_IMPLEMENTATION,
+        notes.append(_selected_note(V41_ROTARY_SELECTOR, V41_ROTARY_IMPLEMENTATION,
                                    V41_ROTARY_NATIVE, ROTARY_REASON))
     if MQSMLA_SELECTOR in lowerings:
         eff_mqsmla = _effective_binding_name(lowerings[MQSMLA_SELECTOR])
         if eff_mqsmla is None or eff_mqsmla == "analytical":
-            notes.append(fallback_note(MQSMLA_FAMILY, "explicit_analytical_preserved"))
+            notes.append(_analytical_selection_note(MQSMLA_FAMILY, "explicit_analytical_preserved"))
         elif eff_mqsmla == MQSMLA_RECIPE:
-            notes.append(selected_note(MQSMLA_FAMILY, MQSMLA_RECIPE, MQSMLA_NATIVE,
+            notes.append(_selected_note(MQSMLA_FAMILY, MQSMLA_RECIPE, MQSMLA_NATIVE,
                                        "explicit_declaration_preserved"))
         else:
-            notes.append(selected_note(MQSMLA_FAMILY, eff_mqsmla, eff_mqsmla,
+            notes.append(_selected_note(MQSMLA_FAMILY, eff_mqsmla, eff_mqsmla,
                                        "explicit_declaration_preserved"))
         return notes
     if override:
-        notes.append(fallback_note(MQSMLA_FAMILY, CACHE_OVERRIDE_REASON))
+        notes.append(_analytical_selection_note(MQSMLA_FAMILY, CACHE_OVERRIDE_REASON))
         return notes
     reason = automatic_mqsmla_reason(tp=tp, cp=cp, layer_plans=layer_plans)
     if reason is not None:
-        notes.append(fallback_note(MQSMLA_FAMILY, reason))
+        notes.append(_analytical_selection_note(MQSMLA_FAMILY, reason))
         return notes
     abi_reason = mqsmla_abi_admission_reason(
         arch=arch, tp=tp, layer_plans=layer_plans,
         runtime_metadata=runtime_metadata, quant_mode=None,
     )
     if abi_reason is not None:
-        notes.append(fallback_note(MQSMLA_FAMILY, abi_reason))
+        notes.append(_analytical_selection_note(MQSMLA_FAMILY, abi_reason))
         return notes
     lowerings[MQSMLA_SELECTOR] = mqsmla_decode_policy()
     if runtime_metadata is not None:
-        runtime_metadata[AUTOMATIC_LOWERINGS_KEY] = tuple(
-            with_automatic_lowering(runtime_metadata, MQSMLA_SELECTOR)
-            [AUTOMATIC_LOWERINGS_KEY])
-    notes.append(selected_note(MQSMLA_FAMILY, MQSMLA_RECIPE, MQSMLA_DSL_NATIVE,
+        values = automatic_metadata(runtime_metadata, MQSMLA_SELECTOR)
+        runtime_metadata.update({_peers.bindings.AUTOMATIC_LOWERINGS_KEY: tuple(_case_items(values[_peers.bindings.AUTOMATIC_LOWERINGS_KEY]))})
+    notes.append(_selected_note(MQSMLA_FAMILY, MQSMLA_RECIPE, MQSMLA_DSL_NATIVE,
                                SELECTED_REASON))
     return notes
 
 
-def automatic_metadata(metadata, selector):
+def _case_items(value: _CaseValue) -> Iterable[_CaseValue]:
+    if isinstance(value, Iterable):
+        return value
+    raise TypeError(f"{type(value).__name__!r} object is not iterable")
+
+
+def _selected_note(family: str, binding: str, native_kind: str, reason: str) -> _CaseRecord:
+    note: dict[str, str] = _peers.bindings.selected_note(family, binding, native_kind, reason)
+    return dict(note)
+
+
+def _analytical_selection_note(family: str, reason: str) -> _CaseRecord:
+    note: dict[str, str] = _peers.bindings.binding_note(family, reason)
+    return dict(note)
+
+
+def automatic_metadata(metadata: _CaseEntries | None, selector: str) -> _CaseRecord:
     """Runtime metadata declaring ``selector`` a structural default."""
-    return with_automatic_lowering(metadata, selector)
+    values: _CaseRecord = _peers.bindings.with_automatic_lowering(metadata, selector)
+    return values
 
 
-def installed_automatically(metadata, selector):
+def installed_automatically(metadata: _CaseEntries | None, selector: str) -> bool:
     """True when a structural default, not the caller, installed ``selector``."""
-    return is_automatic_lowering(metadata, selector)
+    installed: bool = _peers.bindings.is_automatic_lowering(metadata, selector)
+    return installed

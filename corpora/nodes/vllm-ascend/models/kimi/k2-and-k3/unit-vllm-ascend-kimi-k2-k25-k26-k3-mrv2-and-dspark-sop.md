@@ -27,7 +27,7 @@ provenance:
   source_locator: vllm-project/vllm-ascend@175ef4d49c2072f9233619636f0309f4f88b4e2c:vllm_ascend/models/kimi_k3.py
   source_type: architecture_and_runtime_guide
   supersedes: []
-revision: 2
+revision: 3
 schema: mindie-graded-unit/1
 tier: L2
 title: Kimi-K2-Thinking, Kimi-K2.5, Kimi-K2.6 (Eagle3/DFlash), and native multimodal
@@ -62,15 +62,15 @@ Use this SOP when deploying or debugging `Kimi-K2-Thinking`, `Kimi-K2.5`, `Kimi-
 ## Procedure
 
 1. **Deploy `Kimi-K2.5` and `Kimi-K2.6-W4A8` on Single-Node A3 (`DP4 + TP4 + EP`) or Multi-Node A2 (`Kimi-K2.6.md`):**
-   - Export `HCCL_OP_EXPANSION_MODE="AIV"`, `VLLM_ASCEND_ENABLE_MLAPO=1`, `HCCL_BUFFSIZE=600`, `OMP_NUM_THREADS=1`, and `PYTORCH_NPU_ALLOC_CONF=expandable_segments:True`.
-   - Pass `--quantization ascend --tool-call-parser kimi_k2 --reasoning-parser kimi_k2 --tensor-parallel-size 4 --data-parallel-size 4 --enable-expert-parallel --mm-processor-cache-gb 0 --mm-encoder-tp-mode data --additional-config '{"enable_balance_scheduling": true}'`.
+   - Export `HCCL_OP_EXPANSION_MODE="AIV"`, `HCCL_BUFFSIZE=600`, `OMP_NUM_THREADS=1`, and `PYTORCH_NPU_ALLOC_CONF=expandable_segments:True`.
+   - Pass `--quantization ascend --tool-call-parser kimi_k2 --reasoning-parser kimi_k2 --tensor-parallel-size 4 --data-parallel-size 4 --enable-expert-parallel --mm-processor-cache-gb 0 --mm-encoder-tp-mode data --additional-config '{"enable_mlapo": true, "enable_balance_scheduling": true}'` (setting `enable_mlapo` on applicable MLA paths).
    - For speculative decoding on `Kimi-K2.6`, use either **DFlash** (`--speculative-config '{"method": "dflash", "model": "z-lab/Kimi-K2.5-DFlash", "num_speculative_tokens": 15}'`) or **EAGLE3** (`kimi-k2.6-eagle3`). Set `--max-model-len >= 35000` during accuracy evaluation so long thinking traces do not truncate.
 2. **Operate native multimodal `Kimi-K3`, audit `BF16` latent expert headers, and wire `attn_res_fwd.fused` (`vllm_ascend/models/kimi_k3.py`):**
    - `Kimi-K3` integrates a 2D-RoPE / patch-merger vision tower (`KimiK3VisionConfig`, `KimiK3Processor`) with a hybrid language backbone combining `KimiGatedDeltaNetAttention` (`kimi_kda.py`, `kimi_kda_state.py`), `MLA` (`MultiHeadLatentAttentionWrapper`), and latent/routed `FusedMoE`.
    - `_resolve_packed_expert_weight_name` maps `_weight` to `_weight_packed` for quantized schemes, and `_routed_latent_quant_config` restricts latent MoE projection quantization to native `"ascend"` (`ModelSlim`) checkpoints while preserving lazy `meta` parameters during `_move_module_to_device`.
    - **Mixed-Precision Safetensors Header Trap:** Even when `quantization_config` declares `targets: ["Linear"]`, Kimi-K3 checkpoints store `routed_expert_down_proj` and `routed_expert_up_proj` across all 92 MoE layers in **`BF16`** (`ReplicatedLinear`, `8.80 GiB/card`), while only `experts.gate_up_proj` / `down_proj` use packed `INT4` (`w4a8_dynamic`). Always size per-card HBM from the `*.safetensors` JSON headers.
    - **Cross-Layer Delayed Residual Fusion (`attn_res_fwd.fused`):** In decode, defer the previous layer's MLP residual add (`prefix + addend`) into the next layer's entry `attn_res_fwd.fused` kernel (fusing residual add, `AttnRes` score RMSNorm/softmax/weighted sum, sublayer input RMSNorm, and optional bank writeback) while preserving raw/pre-norm auxiliary hidden states required by MLA/GQA DSpark target layers.
-   - Use the registered `kimi_k3` reasoning, tool, renderer, and structural-tag parsers (`vllm_ascend/patch/platform/patch_kimi_k3_parsers.py`, `patch_kimi_k3_renderer.py`) and pair with `VLLM_ASCEND_USE_V2_MODEL_RUNNER=1` (`MambaHybridModelState`) or DSpark when configured.
+   - Use the registered `kimi_k3` reasoning, tool, renderer, and structural-tag parsers (`vllm_ascend/patch/platform/patch_kimi_k3_parsers.py`, `patch_kimi_k3_renderer.py`) with `vllm_ascend.worker.v2.model_runner.NPUModelRunner` (`AscendKimiModelState`) or DSpark when configured.
 
 ## Verification
 

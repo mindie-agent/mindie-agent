@@ -935,15 +935,15 @@ def _is_dangerous_dev_path(raw_path: str) -> str | None:
     return norm
 
 
-def _match_npu_reset(cmd: str, args: Sequence[str]) -> tuple[DangerCategory, str, str] | None:
-    if cmd != "npu-smi" or "set" not in args:
+def _match_npu_settings(cmd: str, args: Sequence[str]) -> tuple[DangerCategory | None, str, str] | None:
+    if cmd != "npu-smi" or next((arg for arg in args if not arg.startswith("-")), None) != "set":
         return None
     for idx, tok in enumerate(args):
         if tok == "-t" and idx + 1 < len(args) and args[idx + 1] == "reset":
             return (DangerCategory.NPU_RESET, "npu_smi_set_reset", "NPU reset via npu-smi set -t reset")
         if tok in ("-t=reset", "-treset"):
             return (DangerCategory.NPU_RESET, "npu_smi_set_reset", "NPU reset via npu-smi set -t reset")
-    return None
+    return (None, "npu_smi_set", "NPU settings change via npu-smi set")
 
 
 def _match_power_lifecycle(cmd: str, args: Sequence[str]) -> tuple[DangerCategory, str, str] | None:
@@ -1078,12 +1078,12 @@ def _match_disk_format(cmd: str, args: Sequence[str]) -> tuple[DangerCategory, s
     return None
 
 
-def _match_simple_command(argv: Sequence[str]) -> tuple[DangerCategory, str, str] | None:
+def _match_simple_command(argv: Sequence[str]) -> tuple[DangerCategory | None, str, str] | None:
     if not argv:
         return None
     cmd = os.path.basename(argv[0])
     args = argv[1:]
-    for matcher in (_match_npu_reset, _match_power_lifecycle, _match_disk_format):
+    for matcher in (_match_npu_settings, _match_power_lifecycle, _match_disk_format):
         hit = matcher(cmd, args)
         if hit is not None:
             return hit

@@ -18,11 +18,26 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import TypedDict
 
 from mindie_agent.sim.schema.common import ModelingError
 
-from ..cache_path import CacheAccessGeometry, CachePolicy
-from ..engine import Event
+from ..cache_path import CacheAccessGeometry, CachePolicy, Span
+from ..engine import Allocation, Event
+
+_CacheViewValue = str | int | list[int] | list[str]
+
+
+class _StagingExport(TypedDict):
+    name: str
+    pool: str
+    size: float
+
+
+_CacheBindingValue = (
+    None | str | int | float | Event | Allocation | _StagingExport
+    | list[tuple[int, int, int, int]]
+)
 
 
 @dataclass(frozen=True)
@@ -46,9 +61,11 @@ class CacheTypedView:
     output_registered: bool = False
     padding_bytes: int = 0
 
-    def __post_init__(self):
-        for name in ("producer", "output", "dtype", "layout", "storage", "owner"):
-            if not isinstance(getattr(self, name), str):
+    def __post_init__(self) -> None:
+        for name, value in (("producer", self.producer), ("output", self.output),
+                            ("dtype", self.dtype), ("layout", self.layout),
+                            ("storage", self.storage), ("owner", self.owner)):
+            if not isinstance(value, str):
                 raise ModelingError(f"cache_typed_view_{name}_must_be_string")
         if not self.producer or not self.output:
             raise ModelingError("cache_typed_view_requires_producer_and_output")
@@ -71,7 +88,7 @@ class CacheTypedView:
                 not isinstance(item, str) for item in self.inputs):
             raise ModelingError("cache_typed_view_inputs_must_be_strings")
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, _CacheViewValue]:
         return {
             "producer": self.producer, "output": self.output,
             "dtype": self.dtype, "layout": self.layout,
@@ -99,7 +116,7 @@ class CacheAccessRequest:
     source_bytes: int = 0
     convert_ops: float = 0.0
     source_residency: str = "unresolved"
-    deps: tuple = ()
+    deps: tuple[str, ...] = ()
     producer: str = ""
     output: str = ""
     output_dtype: str = ""
@@ -107,7 +124,7 @@ class CacheAccessRequest:
     view: CacheTypedView | None = None
     source_port: str = ""
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if not isinstance(self.identity, str) or not self.identity:
             raise ModelingError("cache_access_request_identity_must_be_nonempty")
         if not isinstance(self.geometry, CacheAccessGeometry):
@@ -182,26 +199,26 @@ class CacheAccessBinding:
     layout: str
     owner: str
     rank: int | None
-    state_version: object
-    source: object
+    state_version: int
+    source: Event | None
     source_residency: str
-    grant: object
-    staging: dict | None
+    grant: Allocation | str | None
+    staging: _StagingExport | None
     started: float | None
     completed: float | None
     event: Event
-    last_use: object
+    last_use: Event | str | None
     payload_bytes: int
     scale_bytes: int
-    line_segments: tuple
-    byte_segments: tuple
+    line_segments: tuple[Span, ...]
+    byte_segments: tuple[Span, ...]
     coverage_bytes: int
     #: Exact request object token; a same-identity but different request is
     #: not allowed to dereference this receipt.
     request_token: int = 0
     padding_bytes: int = 0
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, _CacheBindingValue]:
         return {
             "occurrence": self.occurrence,
             "launch_name": self.launch_name,

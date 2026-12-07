@@ -8,26 +8,26 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Module entrypoint delegating verbatim to ``mindie_sim.cli``.
-
-[Role] Ensure ``python -I -X utf8 -m mindie_sim`` executes the exact same
-  argument route, emitter and exit codes as the ``mindie-sim`` console script.
-[Invariants] Zero duplicate parser, dispatch or I/O code resides here; re-exports
-  the live callables from ``mindie_sim.cli`` and ``mindie_sim.cli.commands``.
-[Timeouts & Locks] Pure module re-export; no I/O or locks on import.
-[Side-Effect Policy] Zero side effects on import; executes CLI only when run
-  as ``__main__``.
-"""
+"""Trace the simulator module entrypoint and delegate CLI routing to ``.cli``."""
 from __future__ import annotations
 
-from .cli import main, parser, run
+import sys
+from collections.abc import Sequence
+from functools import partial
+
+from mindie_agent.core.dfx_progress import ProgressTracker
+
+from . import dfx_trace
+from .cli import _main, parser, run
 from .cli.commands import (
-    CliUsageError,
     MAX_CLI_JSON_BYTES,
+    CliUsageError,
+    dispatch,
     emit,
     load_cli_json,
     read_json,
 )
+from .cli.parser import resolve_route
 
 __all__ = [
     "CliUsageError",
@@ -39,6 +39,28 @@ __all__ = [
     "read_json",
     "run",
 ]
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Execute the shared CLI with process-level tracing."""
+    raw = list(sys.argv[1:] if argv is None else argv)
+    head = raw[:raw.index("--")] if "--" in raw else raw
+    route, _ = resolve_route([token for token in head if token not in {"--json", "--schema"}])
+    tracker: ProgressTracker | None = None
+
+    def capture_tracker(progress: ProgressTracker) -> None:
+        nonlocal tracker
+        tracker = progress
+
+    execute = partial(dispatch, on_tracker=capture_tracker)
+    with dfx_trace.dfx_cli_scope(command=route.command) as trace:
+        try:
+            trace["exit_code"] = _main(raw, execute=execute)
+            return trace["exit_code"]
+        finally:
+            if tracker is not None:
+                dfx_trace.get_state()["phase_timings_ms"].update(tracker.stage_timings_ms())
+
 
 if __name__ == "__main__":
     raise SystemExit(main())

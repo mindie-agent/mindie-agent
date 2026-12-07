@@ -20,16 +20,29 @@ from .api import IntegrationTarget
 
 def parse_launch_script(source: str | Path) -> Any:
     """Decode launch flags and environment assignments for product callers."""
-    from mindie_agent.sim.stacks.vllm_ascend.launch_codec import VllmAscendLaunchCodec
+    from mindie_agent.sim.schema.common import ModelingError
+    from mindie_agent.sim.schema.stack import STACK_HOOKS, RuntimeStackAdapter
 
-    return VllmAscendLaunchCodec().parse_launch_config(source)
+    hooks = STACK_HOOKS.get()
+    adapter = hooks.get_adapter(hooks.default_stack_id)
+    if not isinstance(adapter, RuntimeStackAdapter) or not (codec := adapter.launch_codec).present:
+        raise ModelingError(f"launch_codec_unavailable:{hooks.default_stack_id}")
+    return codec.value.parse_launch_config(source)
 
 
 def default_hccl_expansion_mode(soc_arch: str) -> str:
-    """Project the architecture default used by the vLLM Ascend launch codec."""
-    from mindie_agent.sim.stacks.vllm_ascend.launch_codec import parse_runtime_env_semantics
+    """Read the architecture default from the serving stack's collective policy."""
+    from mindie_agent.sim.schema.common import ModelingError
+    from mindie_agent.sim.schema.stack import STACK_HOOKS
 
-    return parse_runtime_env_semantics({}, soc_arch=soc_arch).hccl_op_expansion_mode
+    hooks = STACK_HOOKS.get()
+    policy = hooks.runtime_policy(hooks.default_stack_id)
+    if not policy.collective_policy.present:
+        raise ModelingError(f"collective_policy_unavailable:{hooks.default_stack_id}")
+    resolved = policy.collective_policy.value(soc_arch)
+    if not resolved.present or "process_env_mode" not in resolved.value:
+        raise ModelingError(f"hccl_expansion_mode_unavailable:{hooks.default_stack_id}:{soc_arch}")
+    return str(resolved.value["process_env_mode"])
 
 
 def placement_target(

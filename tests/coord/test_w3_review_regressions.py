@@ -16,7 +16,6 @@ import os
 import sqlite3
 import sys
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 from mindie_agent.coord import host_queue_remote as hqr
@@ -26,6 +25,7 @@ from mindie_agent.coord.host_queue_client import (
     HostQueueError,
     LocalHostQueueTransport,
 )
+from mindie_agent.coord.machines import load_machines, upsert_machine
 from mindie_agent.coord.python_selector import compute_build_jobs
 from mindie_agent.core.outcome import PreconditionError
 
@@ -191,34 +191,39 @@ def test_compile_budget_preserves_observed_zero_available_memory(tmp_path: Path)
 
 
 @pytest.mark.tier1
-def test_w3_compile_budget_worker_cap_and_port_probe_fail_closed(tmp_path: Path) -> None:
+@pytest.mark.skipif(os.name != "posix", reason="POSIX port probe executable fixture")
+def test_w3_compile_budget_worker_cap_and_port_probe_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     sdir, db = tmp_path / "hq", tmp_path / "hq" / "queue.sqlite3"
     proc, cgroup = _compile_files(tmp_path)
-    with patch.object(os, "cpu_count", return_value=2):
-        budget = compute_build_jobs(proc_root=proc, cgroup_root=cgroup)
-        assert budget["total_workers"] == 2
-        leases = [
-            hqr.handle_request(
-                _req(db, sdir, "submit-acquire", mode="compile", compile_slots=1),
-                now=20.0 + i,
-                listening_ports=set(),
-                proc_root=str(proc),
-                cgroup_root=str(cgroup),
-            )["lease"]
-            for i in range(4)
-        ]
+    budget = compute_build_jobs(proc_root=proc, cgroup_root=cgroup, cpu_count=2)
+    assert budget["total_workers"] == 2
+    leases = [
+        hqr.handle_request(
+            _req(db, sdir, "submit-acquire", mode="compile", compile_slots=1),
+            now=20.0 + i,
+            listening_ports=set(),
+            proc_root=str(proc),
+            cgroup_root=str(cgroup),
+        )["lease"]
+        for i in range(4)
+    ]
     active = [lease for lease in leases if lease["state"] == "active"]
     assert len(active) == 1
-    assert active[0]["compile_budget"]["jobs_per_slot"] == 2
+    assert active[0]["compile_budget"]["jobs_per_slot"] == min(2, os.cpu_count() or 1)
     assert [lease["state"] for lease in leases] == ["active", "queued", "queued", "queued"]
 
     # Port probe timeout (rc=124) must fail closed instead of granting requested ports.
-    with patch.object(hqr, "_run", return_value=(124, "")):
-        res = hqr.handle_request(
-            _req(db, sdir, "submit-acquire", mode="compile", compile_slots=1, requested_ports=[31017]),
-            now=30.0,
-            compile_budget_override={"total_workers": 8, "jobs_per_slot": 1, "memory_limit_mb": 8192, "cpu_quota_cores": 8.0},
-        )
+    ss = tmp_path / "ss"
+    ss.write_text('#!/bin/sh\n[ "$*" = -ltnH ] || exit 2\nexit 124\n', encoding="utf-8")
+    ss.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+    res = hqr.handle_request(
+        _req(db, sdir, "submit-acquire", mode="compile", compile_slots=1, requested_ports=[31017]),
+        now=30.0,
+        compile_budget_override={"total_workers": 8, "jobs_per_slot": 1, "memory_limit_mb": 8192, "cpu_quota_cores": 8.0},
+    )
     assert res["lease"]["state"] == "queued"
     assert res["lease"]["service_ports"] == []
     assert res["lease"]["reason"] == "port_probe_failed"
@@ -349,20 +354,15 @@ def test_w2_patrol_009_lease_cli_host_state_dir_and_env(
 
 
 @pytest.mark.tier0
+@pytest.mark.skipif(os.name != "posix", reason="POSIX SSH executable fixture")
 def test_w4_fleet_probe_ssh_banner_resilience_fast_path_retry_and_budget(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Hardened fleet_probe SSH banner resilience: zero fast-path delay, 1 transient retry, strict outer budget."""
     import time
 
     from mindie_agent.coord import fleet_probe as fp
-    from mindie_agent.coord.api import MachineRecord
-    from mindie_agent.core.api import (
-        OutcomeState,
-        ProcessOutcome,
-        ProcessSpec,
-        new_cancellation_token,
-    )
+    from mindie_agent.core.api import new_cancellation_token
 
     ok_output = (
         "===NPU_SMI===\n"
@@ -377,34 +377,47 @@ def test_w4_fleet_probe_ssh_banner_resilience_fast_path_retry_and_budget(
         "+===========================+===============+====================================================+\n"
         "===NPU_SMI_RC===0\n"
         "===DOCKER_PS===\n"
+        "===DOCKER_PS_RC===0\n"
         "===PROC_NPU===\n"
         "===SYS===\n32\n0.50 0.40 0.30 1/100 42\nMemTotal: 65536000 kB\nMemAvailable: 32768000 kB\n"
         "===DF===\n"
         "===TOP_CPU===\n"
     )
-    host = MachineRecord(alias="ascend-a3-host-b", ssh_host="192.0.2.3")
+    upsert_machine(MachineRecord(alias="ascend-a3-host-b", ssh_host="192.0.2.3"))
+    host = load_machines().machines["ascend-a3-host-b"]
+    ssh_log = tmp_path / "ssh-timeouts"
+    probe_output = tmp_path / "probe-output"
+    probe_output.write_text(ok_output, encoding="utf-8")
+    monkeypatch.setenv("TEST_SSH_LOG", str(ssh_log))
+    monkeypatch.setenv("TEST_PROBE_OUTPUT", str(probe_output))
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+    ssh = tmp_path / "ssh"
+    ssh.write_text("""#!/bin/sh
+for arg do
+    case "$arg" in ConnectTimeout=*) printf '%s\\n' "$arg" >> "$TEST_SSH_LOG" ;; esac
+done
+cat >/dev/null
+cat "$TEST_PROBE_OUTPUT"
+""", encoding="utf-8")
+    ssh.chmod(0o755)
 
-    # (a) Fast path incurs zero extra delay and never calls time.sleep.
-    fast_calls = 0
+    # Warm one-time lazy imports and first-exec OS check for the temp fixture script before timing fast-path RTT.
+    from mindie_agent.core.api import Deadline, ProcessSpec, run_owned
 
-    def _fast_runner(rec: MachineRecord, script: str, timeout_s: float, tok: object) -> tuple[int, str, str]:
-        nonlocal fast_calls
-        del rec, script, timeout_s, tok
-        fast_calls += 1
-        return (0, ok_output, "")
+    run_owned(ProcessSpec((str(ssh),), Deadline.from_timeout(5.0), stdin_bytes=b""))
+    ssh_log.unlink(missing_ok=True)
 
-    with patch.object(fp.time, "sleep", side_effect=AssertionError("fast path must not sleep")):
-        t0 = time.monotonic()
-        snap_fast = fp.probe_hosts(
-            [host],
-            runner=_fast_runner,
-            refresh=True,
-            timeout_s=5.0,
-            cache_path=tmp_path / "cache_fast.json",
-            now_fn=lambda: 1000.0,
-        )
-        fast_elapsed = time.monotonic() - t0
-    assert fast_calls == 1
+    # (a) A successful probe takes one SSH round trip.
+    t0 = time.monotonic()
+    snap_fast = fp.probe_hosts(
+        [host],
+        refresh=True,
+        timeout_s=5.0,
+        cache_path=tmp_path / "cache_fast.json",
+        now_fn=lambda: 1000.0,
+    )
+    fast_elapsed = time.monotonic() - t0
+    assert len(ssh_log.read_text(encoding="utf-8").splitlines()) == 1
     assert snap_fast.hosts[0].reachable is True
     assert fast_elapsed < 0.25
 
@@ -499,28 +512,92 @@ def test_w4_fleet_probe_ssh_banner_resilience_fast_path_retry_and_budget(
     assert snap_budget.hosts[0].reachable is False
 
     # Verify run_probe_via_ssh ConnectTimeout leaves headroom inside timeout_s and tolerates >8.1s banners.
-    seen_argvs: list[tuple[str, ...]] = []
-
-    def _fake_run_owned(spec: ProcessSpec) -> ProcessOutcome:
-        seen_argvs.append(tuple(spec.argv))
-        return ProcessOutcome(
-            outcome=OutcomeState.SUCCEEDED,
-            exit_code=0,
-            stdout=ok_output.encode("utf-8"),
-            stderr=b"",
-            stdout_truncated=False,
-            stderr_truncated=False,
-            timed_out=False,
-            cancelled=False,
-            elapsed_ms=12.0,
-        )
-
-    with (
-        patch("mindie_agent.remote.target.discover_ssh_binary", return_value="/usr/bin/ssh"),
-        patch("mindie_agent.remote.ssh_pool.run_owned", side_effect=_fake_run_owned),
-    ):
-        rc12, _, _ = fp.run_probe_via_ssh(host, fp.FLEET_PROBE_SCRIPT, 12.0, new_cancellation_token())
-        rc6, _, _ = fp.run_probe_via_ssh(host, fp.FLEET_PROBE_SCRIPT, 6.0, new_cancellation_token())
+    rc12, _, _ = fp.run_probe_via_ssh(host, fp.FLEET_PROBE_SCRIPT, 12.0, new_cancellation_token())
+    rc6, _, _ = fp.run_probe_via_ssh(host, fp.FLEET_PROBE_SCRIPT, 6.0, new_cancellation_token())
     assert rc12 == 0 and rc6 == 0
-    assert "ConnectTimeout=10" in seen_argvs[0]
-    assert "ConnectTimeout=5" in seen_argvs[1]
+    assert ssh_log.read_text(encoding="utf-8").splitlines()[1:] == ["ConnectTimeout=10", "ConnectTimeout=5"]
+
+
+@pytest.mark.tier1
+def test_bug21_compile_budget_supports_openeuler_cgroup_v1(tmp_path: Path) -> None:
+    """BUG-21: Linux compile capacity works cleanly on openEuler 24.03 cgroup v1 hierarchies."""
+    # Case A: bounded cgroup v1 slice + unlimited parent
+    proc_a = tmp_path / "proc_a"
+    cg_a = tmp_path / "cg_a"
+    (proc_a / "self").mkdir(parents=True)
+    (proc_a / "meminfo").write_text("MemTotal:       268435456 kB\nMemAvailable:   134217728 kB\n")
+    (proc_a / "self/cgroup").write_text(
+        "12:pids:/user.slice/user-1000.slice\n"
+        "8:memory:/user.slice/user-1000.slice\n"
+        "4:cpu,cpuacct:/user.slice/user-1000.slice\n"
+    )
+    for rel, lim, use, q, p in (
+        ("memory", "9223372036854771712", "0", None, None),
+        ("memory/user.slice", "9223372036854771712", "0", None, None),
+        ("memory/user.slice/user-1000.slice", str(16 * 1024**3), str(2 * 1024**3), None, None),
+        ("cpu", None, None, "-1", "100000"),
+        ("cpu/user.slice", None, None, "-1", "100000"),
+        ("cpu/user.slice/user-1000.slice", None, None, "400000", "100000"),
+    ):
+        d = cg_a / rel
+        d.mkdir(parents=True, exist_ok=True)
+        if lim is not None:
+            (d / "memory.limit_in_bytes").write_text(lim)
+            (d / "memory.usage_in_bytes").write_text(use)
+        if q is not None:
+            (d / "cpu.cfs_quota_us").write_text(q)
+            (d / "cpu.cfs_period_us").write_text(p)
+
+    bounded = compute_build_jobs(proc_root=proc_a, cgroup_root=cg_a, cpu_count=64)
+    # 16 GiB * 0.9 - 2 GiB = 12.4 GiB -> 12697 MiB; CPU quota = 4.0 cores -> 4 workers
+    assert bounded["cpu_quota_cores"] == 4.0
+    assert bounded["memory_limit_mb"] == 12697
+    assert bounded["total_workers"] == 4
+
+    # Case B: container-mounted cgroup v1 root where /proc/self/cgroup has host subpath
+    proc_b = tmp_path / "proc_b"
+    cg_b = tmp_path / "cg_b"
+    (proc_b / "self").mkdir(parents=True)
+    (proc_b / "meminfo").write_text("MemTotal:       67108864 kB\nMemAvailable:   32768000 kB\n")
+    (proc_b / "self/cgroup").write_text("8:memory:/docker/abc\n4:cpu,cpuacct:/docker/abc\n")
+    (cg_b / "memory").mkdir(parents=True)
+    (cg_b / "cpu,cpuacct").mkdir(parents=True)
+    (cg_b / "memory/memory.limit_in_bytes").write_text("9223372036854771712")
+    (cg_b / "memory/memory.usage_in_bytes").write_text("1048576")
+    (cg_b / "cpu,cpuacct/cpu.cfs_quota_us").write_text("-1")
+    (cg_b / "cpu,cpuacct/cpu.cfs_period_us").write_text("100000")
+
+    unbounded = compute_build_jobs(proc_root=proc_b, cgroup_root=cg_b, cpu_count=16)
+    assert unbounded["cpu_quota_cores"] == 16.0
+    assert unbounded["memory_limit_mb"] == 32000
+    assert unbounded["total_workers"] == 15
+
+    # Case C: hybrid cgroup v1+v2 (0:: unified without memory/cpu + v1 memory/cpu) and ARM64 64 KiB sentinel
+    proc_c = tmp_path / "proc_c"
+    cg_c = tmp_path / "cg_c"
+    (proc_c / "self").mkdir(parents=True)
+    (proc_c / "meminfo").write_text("MemTotal:       67108864 kB\nMemAvailable:   32768000 kB\n")
+    (proc_c / "self/cgroup").write_text(
+        "0::/user.slice\n"
+        "8:memory:/user.slice\n"
+        "4:cpu,cpuacct:/user.slice\n"
+    )
+    (cg_c / "user.slice").mkdir(parents=True)
+    (cg_c / "cgroup.controllers").write_text("pids\n")
+    (cg_c / "memory/user.slice").mkdir(parents=True)
+    (cg_c / "cpu,cpuacct/user.slice").mkdir(parents=True)
+    (cg_c / "memory/memory.limit_in_bytes").write_text("9223372036854770272")
+    (cg_c / "memory/memory.usage_in_bytes").write_text("0")
+    (cg_c / "memory/user.slice/memory.limit_in_bytes").write_text("9223372036854770272")
+    (cg_c / "memory/user.slice/memory.usage_in_bytes").write_text("1048576")
+    (cg_c / "cpu,cpuacct/cpu.cfs_quota_us").write_text("-1")
+    (cg_c / "cpu,cpuacct/cpu.cfs_period_us").write_text("100000")
+    (cg_c / "cpu,cpuacct/user.slice/cpu.cfs_quota_us").write_text("600000")
+    (cg_c / "cpu,cpuacct/user.slice/cpu.cfs_period_us").write_text("100000")
+
+    hybrid = compute_build_jobs(proc_root=proc_c, cgroup_root=cg_c, cpu_count=16)
+    assert hybrid["cpu_quota_cores"] == 6.0
+    assert hybrid["memory_limit_mb"] == 32000
+    assert hybrid["total_workers"] == 6
+
+

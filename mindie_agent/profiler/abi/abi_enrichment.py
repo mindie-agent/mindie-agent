@@ -30,6 +30,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from operator import attrgetter
 from typing import Any
 
@@ -120,15 +121,29 @@ def derive_row_abi_invocation(
         if not isinstance(values, Mapping):
             raise TypeError(f"{label} must be a mapping")
         attrs.update((name, value) for name, value in values.items() if value is not None)
-    return derive_captured_abi_invocation(
+    spec = derive_captured_abi_invocation(
         **{field: _first_present(row, field, *aliases) for field, aliases in _ROW_FIELDS.items()},
         input_tensor_list_lengths=_first_present(
             row, "input_tensor_list_lengths", "inputTensorListLengths", "Input Tensor List Lengths"
         ),
+        output_tensor_list_lengths=_first_present(
+            row, "output_tensor_list_lengths", "outputTensorListLengths", "Output Tensor List Lengths"
+        ),
+        input_names=_first_present(row, "input_names", "inputNames") or (),
+        output_names=_first_present(row, "output_names", "outputNames") or (),
         explicit_attrs=attrs,
         source_origin=source_origin,
         context=context,
     )
+    # MatMulV2 exposes the cube math mode. Shape evidence alone cannot resolve it.
+    op_type = _first_present(row, "op_type", *_ROW_FIELDS["op_type"])
+    if op_type == "MatMulV2" and spec.abi_id == "aclnnMatmul":
+        updated = tuple(replace(attr, required=True) if attr.name == "cube_math_type" else attr
+                        for attr in spec.attrs)
+        missing = tuple(sorted(attr.name for attr in updated if attr.required and attr.provenance == "unobserved"))
+        status = "partial_missing_attrs" if missing and spec.status == "complete" else spec.status
+        return replace(spec, attrs=updated, missing_required_attrs=missing, status=status)
+    return spec
 
 
 def _event_source_origin(source_kind: str) -> AbiSourceOrigin:

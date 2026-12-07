@@ -6,7 +6,6 @@ conditions:
   - Atlas_A2
   - Atlas_A3
   - Ascend_950
-  - Ascend_310P
 domain_path: infer-core/optimizations/rules-communication-and-parallel/hccl-and-mc2-domains
 evidence_strength: software_contract
 id: unit-infer-core-hccl-comm-groups-mc2-domain-and-collective-prep-sop
@@ -24,7 +23,7 @@ provenance:
   source_locator: cann/cannbot-knowledge@be5882ef29fa9943305085652d2025a038ba491c:knowledge/model/inference/optimizations/experience/rules/hccl_comm_group_construction_pitfalls.md
   source_type: cannbot_optimization_rule_distillation
   supersedes: []
-revision: 1
+revision: 2
 schema: mindie-graded-unit/1
 tier: L2
 title: 'Inference optimization rules Part 3B (HCCL & MC2 Domains): Dedicated MC2 communication

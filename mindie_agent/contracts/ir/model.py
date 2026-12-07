@@ -10,7 +10,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
+from typing import TypeVar, cast
 
 from ._validate import (
     require_finite_nonneg,
@@ -22,6 +24,8 @@ from ._validate import (
     require_sorted_unique_nonneg_ints,
 )
 from .types import AttentionKind, DType, FfnKind, PrecisionSpec, StageKind
+
+_CanonicalValue = TypeVar("_CanonicalValue")
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,6 +54,20 @@ class AttentionSpec:
         if self.sliding_window is not None:
             require_pos_int(self.sliding_window, "sliding_window")
         require_finite_pos(self.norm_eps, "norm_eps")
+
+    def canonical_fields(self, encode: Callable[[object], _CanonicalValue]) -> dict[str, _CanonicalValue]:
+        return {
+            "head_dim": encode(self.head_dim),
+            "kind": encode(self.kind),
+            "norm_eps": encode(self.norm_eps),
+            "num_kv_heads": encode(self.num_kv_heads),
+            "num_q_heads": encode(self.num_q_heads),
+            "q_output_gate": encode(self.q_output_gate),
+            "qk_norm": encode(self.qk_norm),
+            "rope_dim": encode(self.rope_dim),
+            "sliding_window": encode(self.sliding_window),
+            "v_head_dim": encode(self.v_head_dim),
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,6 +105,20 @@ class MlaSpec:
             if val is not None:
                 require_pos_int(val, name)
 
+    def canonical_fields(self, encode: Callable[[object], _CanonicalValue]) -> dict[str, _CanonicalValue]:
+        return {
+            "index_head_dim": encode(self.index_head_dim),
+            "index_num_heads": encode(self.index_num_heads),
+            "index_topk": encode(self.index_topk),
+            "key_pool_compression_ratio": encode(self.key_pool_compression_ratio),
+            "kv_lora_rank": encode(self.kv_lora_rank),
+            "mla_use_nope": encode(self.mla_use_nope),
+            "q_lora_rank": encode(self.q_lora_rank),
+            "qk_nope_head_dim": encode(self.qk_nope_head_dim),
+            "qk_rope_head_dim": encode(self.qk_rope_head_dim),
+            "v_head_dim": encode(self.v_head_dim),
+        }
+
 
 @dataclass(frozen=True, slots=True)
 class GdnSpec:
@@ -107,6 +139,17 @@ class GdnSpec:
         require_pos_int(self.head_v_dim, "head_v_dim")
         require_pos_int(self.conv_kernel_size, "conv_kernel_size")
         require_pos_int(self.chunk_size, "chunk_size")
+
+    def canonical_fields(self, encode: Callable[[object], _CanonicalValue]) -> dict[str, _CanonicalValue]:
+        return {
+            "chunk_size": encode(self.chunk_size),
+            "conv_kernel_size": encode(self.conv_kernel_size),
+            "head_k_dim": encode(self.head_k_dim),
+            "head_v_dim": encode(self.head_v_dim),
+            "num_k_heads": encode(self.num_k_heads),
+            "num_v_heads": encode(self.num_v_heads),
+            "use_gate": encode(self.use_gate),
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,6 +176,17 @@ class MoeSpec:
         require_finite_pos(self.routed_scaling_factor, "routed_scaling_factor")
         require_nonneg_int(self.first_k_dense_replace, "first_k_dense_replace")
 
+    def canonical_fields(self, encode: Callable[[object], _CanonicalValue]) -> dict[str, _CanonicalValue]:
+        return {
+            "first_k_dense_replace": encode(self.first_k_dense_replace),
+            "moe_intermediate_size": encode(self.moe_intermediate_size),
+            "num_routed_experts": encode(self.num_routed_experts),
+            "num_shared_experts": encode(self.num_shared_experts),
+            "routed_scaling_factor": encode(self.routed_scaling_factor),
+            "shared_intermediate_size": encode(self.shared_intermediate_size),
+            "top_k": encode(self.top_k),
+        }
+
 
 @dataclass(frozen=True, slots=True)
 class LayerPatternSpec:
@@ -158,20 +212,36 @@ class LayerPatternSpec:
             self.attention_kind in (AttentionKind.MLA, AttentionKind.DSA_SPARSE_MLA)
             and self.mla is None
         ):
-            raise ValueError(f"attention_kind={self.attention_kind.value} requires mla: MlaSpec")
+            raise ValueError(f"attention_kind={cast(str, self.attention_kind.value)} requires mla: MlaSpec")
         if self.attention_kind is AttentionKind.GDN_LINEAR and self.gdn is None:
             raise ValueError("attention_kind=gdn_linear requires gdn: GdnSpec")
         if self.ffn_kind in (FfnKind.MOE_SWIGLU, FfnKind.SHARED_PLUS_ROUTED_MOE):
             if self.moe is None:
-                raise ValueError(f"ffn_kind={self.ffn_kind.value} requires moe: MoeSpec")
+                raise ValueError(f"ffn_kind={cast(str, self.ffn_kind.value)} requires moe: MoeSpec")
             if self.router_dtype is None:
                 raise ValueError(
-                    f"ffn_kind={self.ffn_kind.value} requires explicit router_dtype (e.g. FP32/BF16)"
+                    f"ffn_kind={cast(str, self.ffn_kind.value)} requires explicit router_dtype (e.g. FP32/BF16)"
                 )
         else:
             if self.dense_intermediate_size is None:
-                raise ValueError(f"ffn_kind={self.ffn_kind.value} requires dense_intermediate_size")
+                raise ValueError(f"ffn_kind={cast(str, self.ffn_kind.value)} requires dense_intermediate_size")
             require_pos_int(self.dense_intermediate_size, "dense_intermediate_size")
+
+    def canonical_fields(self, encode: Callable[[object], _CanonicalValue]) -> dict[str, _CanonicalValue]:
+        return {
+            "archetype_id": encode(self.archetype_id),
+            "attention": encode(self.attention),
+            "attention_kind": encode(self.attention_kind),
+            "dense_intermediate_size": encode(self.dense_intermediate_size),
+            "ffn_kind": encode(self.ffn_kind),
+            "gdn": encode(self.gdn),
+            "is_draft_layer": encode(self.is_draft_layer),
+            "layer_indices": encode(self.layer_indices),
+            "mla": encode(self.mla),
+            "moe": encode(self.moe),
+            "precision": encode(self.precision),
+            "router_dtype": encode(self.router_dtype),
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -205,6 +275,19 @@ class ModelSpec:
             raise ValueError(
                 f"layer_patterns must partition 0..{self.num_layers - 1} exactly, got {sorted(seen)}"
             )
+
+    def canonical_fields(self, encode: Callable[[object], _CanonicalValue]) -> dict[str, _CanonicalValue]:
+        return {
+            "default_precision": encode(self.default_precision),
+            "hidden_size": encode(self.hidden_size),
+            "kv_cache_dtype": encode(self.kv_cache_dtype),
+            "layer_patterns": encode(self.layer_patterns),
+            "max_position_embeddings": encode(self.max_position_embeddings),
+            "model_id": encode(self.model_id),
+            "num_layers": encode(self.num_layers),
+            "tie_word_embeddings": encode(self.tie_word_embeddings),
+            "vocab_size": encode(self.vocab_size),
+        }
 
 
 @dataclass(frozen=True, slots=True)

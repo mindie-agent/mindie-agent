@@ -11,51 +11,86 @@
 """Unique causal runtime: frozen contracts, one state root, one Engine.
 
 [Role] Public import surface for every T04 producer/consumer.
-[Invariants] Engine/Event are resolved lazily from the single runtime.engine
-  implementation; no second engine or compatibility shim is exported.
+[Invariants] Engine and Event are exported from the canonical implementation.
 [Timeouts & Locks] None.
 [Side-Effect Policy] Import only.
 """
 from __future__ import annotations
 
 from .contracts import (
-    AllocationBinding, AllocationKey, BackingKey, BindingFrame, CapacityDomainState,
-    CapTerm, CatalogGeneration, EdgeSpec, EventKey, FiniteProgramSpec, GrantResult,
-    HostProgramSpec, OccurrenceKey, PlacementSpec, PoolKey, PortBinding, PortSpec,
-    ProgramCatalog, ReaderKey, ReleaseResult, ReleaseSpec, Submission,
-    TranslationCertificate, VersionBinding, WorkTerm,
+    AllocationBinding,
+    AllocationKey,
+    BackingKey,
+    BindingFrame,
+    CapacityDomainState,
+    CapTerm,
+    CatalogGeneration,
+    EdgeSpec,
+    EventKey,
+    FiniteProgramSpec,
+    GrantResult,
+    HostProgramSpec,
+    OccurrenceKey,
+    PlacementSpec,
+    PoolKey,
+    PortBinding,
+    PortSpec,
+    ProgramCatalog,
+    ReaderKey,
+    ReleaseResult,
+    ReleaseSpec,
+    Submission,
+    TranslationCertificate,
+    VersionBinding,
+    WorkTerm,
+)
+from .engine import Allocation, Engine, Event, ExecutionError, PreparedStage, Resource
+from .l2_residency import (
+    AdmissionMemoryView,
+    DirtyWriteback,
+    bind_memory_access,
 )
 from .memory_physics import (
-    AddressRun, AddressRunPlan, AdmissionMemoryView, BoundAccess, BurstTurnRule,
-    ByteLedger, ConstraintTerm, CounterTerm, DirtyWriteback, HbmBusSpec,
-    MemoryAccessPattern, ReuseKey, VisibilityContract, bind_memory_access,
+    AddressRun,
+    AddressRunPlan,
+    BoundAccess,
+    BurstTurnRule,
+    ByteLedger,
+    ConstraintTerm,
+    CounterTerm,
+    HbmBusSpec,
+    MemoryAccessPattern,
+    ReuseKey,
+    VisibilityContract,
     burst_turnaround_efficiency,
 )
 from .prepared_terms import (
-    BoundVectorOp, VectorInstructionGroup, bind_vector_groups,
+    BoundVectorOp,
+    VectorInstructionGroup,
+    bind_vector_groups,
 )
 from .ring_buffer import (
-    DepRecord, GenerationEvents, RingBuffer, SlotGenRecord, SlotGenerationId,
+    DepRecord,
+    GenerationEvents,
+    RingBuffer,
+    SlotGenerationId,
+    SlotGenRecord,
     lower_generation,
 )
 from .tile_solver import (
-    LiveBufferSpec, OwnerPoolPeak, SubtileWaveSpec, TileCandidate,
-    TileInfeasibleError, TilePipelineSpec, TileRejection, TileShape,
-    TileSolution, solve as solve_tiles,
+    LiveBufferSpec,
+    OwnerPoolPeak,
+    SubtileWaveSpec,
+    TileCandidate,
+    TileInfeasibleError,
+    TilePipelineSpec,
+    TileRejection,
+    TileShape,
+    TileSolution,
 )
-
-_ENGINE_NAMES = frozenset({
-    "Allocation", "Engine", "Event", "ExecutionError", "Resource",
-    "PreparedStage",
-})
-
-
-def __getattr__(name):
-    if name in _ENGINE_NAMES:
-        from . import engine
-        return getattr(engine, name)
-    raise AttributeError(name)
-
+from .tile_solver import (
+    solve as solve_tiles,
+)
 
 __all__ = [
     "AddressRun", "AddressRunPlan", "AdmissionMemoryView", "Allocation",

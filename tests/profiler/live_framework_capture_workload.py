@@ -56,7 +56,6 @@ from live_framework_capture_support import (
     run_unprofiled,
     write_module_trace_evidence,
 )
-
 from mindie_agent.profiler.analyze.module_trace import ModuleTraceCollector
 from mindie_agent.profiler.capture.collector_evidence import (
     CollectorEvidenceError,
@@ -70,20 +69,6 @@ from mindie_agent.profiler.capture.framework_capture import (
     run_framework_capture,
     write_capture_result,
 )
-from mindie_agent.profiler.memory.memory_evidence import (
-    BoundedMemorySampler,
-    MemoryEvidenceError,
-    collect_runtime_memory_snapshot,
-    load_npu_module_mem_sqlite,
-    manifest_from_snapshots,
-    msprof_components_to_manifest,
-    parse_msmemscope_snapshot_csv,
-    parse_npu_module_mem_csv,
-    sampled_peak_to_snapshot,
-    take_msmemscope_snapshot,
-)
-from mindie_agent.profiler.memory.memory_profile import attribute_memory
-from mindie_agent.profiler.memory.weight_inspector import inspect_weights
 
 
 def _utc() -> str:
@@ -96,124 +81,6 @@ def _write_json(path: Path, value: dict) -> None:
     temporary.write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     os.chmod(temporary, 0o600)
     os.replace(temporary, path)
-
-
-def _snapshot(torch_npu, phase: str, device: int, errors: list[dict]) -> dict:
-    try:
-        return collect_runtime_memory_snapshot(torch_npu, device=device, phase=phase)
-    except TimeoutError:
-        raise
-    except Exception as exc:
-        errors.append({"phase": phase, "code": getattr(exc, "code", "snapshot_failed"),
-                       "message": f"{type(exc).__name__}: {exc}"})
-        return {"schema_version": "mindie-runtime-memory-snapshot/1", "phase": phase,
-                "device": device, "error": f"{type(exc).__name__}: {exc}"}
-
-
-def _run_memory_peak_sampling(
-    torch,
-    torch_npu,
-    model,
-    inputs,
-    args,
-    errors: list[dict],
-    model_state_sha256: str,
-    input_sha256: str,
-) -> dict:
-    """Run a separate, bounded memory workload with a background sampler.
-
-    This path is never entered by the timed unprofiled/profiled benchmarks.  It
-    uses the identical model state/input and records actual sample timestamps,
-    cadence, coverage, and a sampled device maximum (not an absolute peak).
-    """
-    try:
-        torch_npu.npu.synchronize()
-        sampler = BoundedMemorySampler(
-            torch_npu,
-            device=args.device,
-            interval_ms=args.memory_sampling_interval_ms,
-            max_samples=args.memory_sampling_max_samples,
-        )
-        sampler.start()
-        try:
-            for _ in range(args.memory_sampling_iterations):
-                execute_step(torch, torch_npu, model, inputs, 1)
-            torch_npu.npu.synchronize()
-        finally:
-            summary = sampler.stop()
-        summary["workload"] = {
-            "kind": "separate_memory_workload",
-            "phase": "sampled_peak",
-            "iterations": args.memory_sampling_iterations,
-            "timed_profile": False,
-            "profiled": False,
-            "model_state_sha256": model_state_sha256,
-            "input_sha256": input_sha256,
-            "same_model_and_input": True,
-            "source_note": "background sampler reads mem_get_info/memory_*; reset_peak_memory_stats is allocator-only",
-        }
-        return summary
-    except TimeoutError:
-        raise
-    except Exception as exc:
-        errors.append({
-            "code": getattr(exc, "code", "memory_peak_sampling_failed"),
-            "message": f"{type(exc).__name__}: {exc}",
-        })
-        return {
-            "schema_version": "mindie-sampled-device-memory-peak/1",
-            "status": "failed",
-            "phase": "sampled_peak",
-            "device": args.device,
-            "error": f"{type(exc).__name__}: {exc}",
-            "measurement_kind": "sampled_device_peak",
-            "is_peak": False,
-        }
-
-
-def _module_mem_evidence(capture, csv_path: str | None, errors: list[dict]) -> tuple[dict | None, dict | None]:
-    """Prefer the actual capture DB NPU_MODULE_MEM; fall back to an explicit CSV."""
-    db_path = find_capture_db(capture) if capture is not None else None
-    if db_path is not None:
-        try:
-            parsed = load_npu_module_mem_sqlite(db_path)
-            source = {
-                "kind": "npu_module_mem_sqlite",
-                "path": str(db_path),
-                "sha256": parsed["source_sha256"],
-                "schema_version": parsed["schema_version"],
-                "rows": parsed["rows"],
-                "complete": parsed["complete"],
-                "unmapped_module_ids": parsed["unmapped_module_ids"],
-                "timestamp_range_ns": parsed["timestamp_range_ns"],
-                "nonzero_components": {
-                    device: {name: values["max_bytes"] for name, values in components.items() if values["max_bytes"] > 0}
-                    for device, components in parsed["devices"].items()
-                },
-            }
-            return msprof_components_to_manifest(parsed), source
-        except TimeoutError:
-            raise
-        except Exception as exc:
-            errors.append({"code": getattr(exc, "code", "module_mem_db_failed"),
-                           "message": f"{type(exc).__name__}: {exc}"})
-    if csv_path:
-        try:
-            parsed = parse_npu_module_mem_csv(csv_path)
-            source = {
-                "kind": "npu_module_mem_csv",
-                "path": csv_path,
-                "rows": parsed["rows"],
-                "complete": parsed["complete"],
-                "unit_basis": parsed["unit_basis"],
-                "invalid_rows": parsed["invalid_rows"],
-            }
-            return msprof_components_to_manifest(parsed), source
-        except TimeoutError:
-            raise
-        except Exception as exc:
-            errors.append({"code": "module_mem_parse_failed", "message": f"{type(exc).__name__}: {exc}"})
-    return None, None
 
 
 def _tensor_digest_update(digest: hashlib._Hash, tensor) -> None:
@@ -258,29 +125,6 @@ def _correctness(torch, cpu_model, npu_model, cpu_inputs, npu_inputs, *, atol: f
         "output_shape": list(npu_output.shape),
         "output_dtype": str(npu_output.dtype).replace("torch.", ""),
     }
-
-
-def _save_safetensors(model, output_dir: Path, errors: list[dict]) -> dict | None:
-    try:
-        from safetensors.torch import save_file  # type: ignore[import-not-found]
-    except ImportError:
-        errors.append({"code": "safetensors_missing",
-                       "message": "safetensors is not installed; P3 header evidence skipped"})
-        return None
-    weights_dir = output_dir / "weights"
-    weights_dir.mkdir(parents=True, exist_ok=True)
-    target = weights_dir / "model.safetensors"
-    state = {name: tensor.detach().cpu() for name, tensor in model.state_dict().items()}
-    try:
-        save_file(state, str(target))
-    except TimeoutError:
-        raise
-    except Exception as exc:
-        errors.append({"code": "safetensors_save_failed",
-                       "message": f"{type(exc).__name__}: {exc}"})
-        return None
-    inspected = inspect_weights(weights_dir, tp=1, dp=1)
-    return inspected if inspected.get("status") in ("ok", "partial") else None
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -393,8 +237,6 @@ def main(argv: list[str] | None = None) -> int:
         "activation": args.activation,
     }
 
-    snapshots: dict[str, dict] = {}
-    snapshots["baseline"] = _snapshot(torch_npu, "baseline", args.device, errors)
     cpu_model = torch.nn.Sequential(
         torch.nn.Linear(args.hidden, args.hidden * 2),
         torch.nn.ReLU() if args.activation == "relu" else torch.nn.GELU(),
@@ -422,12 +264,6 @@ def main(argv: list[str] | None = None) -> int:
                        "message": "NPU output did not match the CPU reference on the same state/input"})
     for _ in range(2):
         execute_step(torch, torch_npu, npu_model, npu_inputs, 1)
-    snapshots["ready"] = _snapshot(torch_npu, "ready", args.device, errors)
-    if args.msmemscope:
-        try:
-            result["msmemscope_snapshot"] = take_msmemscope_snapshot(args.device, "mindie-ready")
-        except MemoryEvidenceError as exc:
-            errors.append({"code": exc.code, "message": str(exc)})
 
     unprofiled = run_unprofiled(
         torch, torch_npu, npu_model, npu_inputs, active_step_ids, args.iterations_per_step
@@ -466,52 +302,6 @@ def main(argv: list[str] | None = None) -> int:
         write_capture_result(output_dir / "capture.json", capture)
         result["capture"] = capture
     execute_step(torch, torch_npu, npu_model, npu_inputs, 1)
-    snapshots["inference_peak"] = _snapshot(torch_npu, "inference_peak", args.device, errors)
-    memory_peak = None
-    if args.memory_peak_sampling:
-        memory_peak = _run_memory_peak_sampling(
-            torch, torch_npu, npu_model, npu_inputs, args, errors,
-            model_state_sha256, input_sha256,
-        )
-        result["memory_peak_observation"] = memory_peak
-        if memory_peak.get("status") == "ok" and memory_peak.get("is_peak") is True:
-            snapshots["sampled_peak"] = sampled_peak_to_snapshot(memory_peak)
-    result["memory_snapshots"] = snapshots
-
-    weight_manifest = _save_safetensors(cpu_model, output_dir, errors)
-    if args.msmemscope_dump_csv:
-        try:
-            parsed_msmemscope = parse_msmemscope_snapshot_csv(args.msmemscope_dump_csv)
-            result["msmemscope_dump"] = {
-                "path": args.msmemscope_dump_csv,
-                "snapshot_count": len(parsed_msmemscope["snapshots"]),
-                "complete": parsed_msmemscope["complete"],
-                "invalid_rows": parsed_msmemscope["invalid_rows"],
-            }
-        except TimeoutError:
-            raise
-        except Exception as exc:
-            errors.append({"code": "msmemscope_parse_failed", "message": f"{type(exc).__name__}: {exc}"})
-    module_manifest, module_source = _module_mem_evidence(capture, args.module_mem_csv, errors)
-    result["module_mem_source"] = module_source
-    kv_cache_applicable = {"yes": True, "no": False, "unknown": None}[args.kv_cache_applicable]
-    target_phase = (
-        "sampled_peak"
-        if isinstance(memory_peak, dict)
-        and memory_peak.get("status") == "ok"
-        and memory_peak.get("is_peak") is True
-        else "inference_peak"
-    )
-    result["memory_target_phase_requested"] = target_phase
-    memory_manifest = manifest_from_snapshots(
-        snapshots, tp=1, dp=1, msprof_components_by_device=module_manifest,
-        weight_manifest=weight_manifest, kv_cache_applicable=kv_cache_applicable,
-    )
-    result["manifest"] = memory_manifest
-    result["attribution"] = attribute_memory(
-        memory_manifest, residual_target_bytes=200 * 1024 * 1024,
-        target_phase=target_phase, kv_cache_applicable=kv_cache_applicable,
-    )
 
     steps_path = output_dir / "steps.json"
     steps_document = None
@@ -670,13 +460,6 @@ def main(argv: list[str] | None = None) -> int:
     result["manifest_ready"] = bool(capture is not None and steps_document is not None and profiled)
     result["acceptance_ready"] = False
 
-    required_snapshots = ("baseline", "ready", "inference_peak")
-    memory_ok = all(
-        isinstance(snapshots.get(phase), dict)
-        and isinstance(snapshots[phase].get("device_memory"), dict)
-        and isinstance(snapshots[phase]["device_memory"].get("used_bytes"), (int, float))
-        for phase in required_snapshots
-    )
     correctness_ok = result["correctness"]["status"] == "passed"
     capture_ok = bool(args.memory_only or (capture and capture.get("status") == "ok"))
     clock_ok = bool(args.memory_only or clock_alignment.get("status") == "aligned")
@@ -693,22 +476,6 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
     )
-    if not memory_ok:
-        errors.append({"code": "memory_phases_incomplete",
-                       "message": "baseline/ready/inference_peak device memory is not all present"})
-    memory_sampling_ok = bool(
-        not args.memory_peak_sampling
-        or (
-            isinstance(memory_peak, dict)
-            and memory_peak.get("status") == "ok"
-            and memory_peak.get("is_peak") is True
-            and int(memory_peak.get("sample_count") or 0) >= 2
-            and bool(memory_peak.get("sample_window_ns"))
-        )
-    )
-    if not memory_sampling_ok:
-        errors.append({"code": "memory_peak_sampling_failed",
-                       "message": "bounded memory sampler did not produce timestamped samples"})
     if not benchmark_ok:
         errors.append({"code": "benchmark_contract_incomplete",
                        "message": "unprofiled/profiled sample counts or non-overlap windows are invalid"})
@@ -730,51 +497,18 @@ def main(argv: list[str] | None = None) -> int:
     result["step_frequency"] = step_frequency
     result["correctness_ok"] = correctness_ok
     result["capture_ok"] = capture_ok
-    result["memory_ok"] = memory_ok
     result["benchmark_ok"] = benchmark_ok
     result["clock_ok"] = clock_ok
     capture_contract_ok = bool(capture_ok and correctness_ok and benchmark_ok and clock_ok)
-    memory_target_met = bool(result["attribution"].get("target_met"))
-    attribution_device = result["attribution"]["devices"][0] if result["attribution"].get("devices") else {}
-    result["memory_acceptance"] = {
-        "scope": "evidence_collection_and_scope_not_residual_target_claim",
-        "sampled_peak_requested": bool(args.memory_peak_sampling),
-        "sampled_peak_status": memory_peak.get("status") if isinstance(memory_peak, dict) else None,
-        "sampled_peak_is_peak": memory_peak.get("is_peak") if isinstance(memory_peak, dict) else None,
-        "sample_count": memory_peak.get("sample_count") if isinstance(memory_peak, dict) else None,
-        "sample_window_ns": memory_peak.get("sample_window_ns") if isinstance(memory_peak, dict) else None,
-        "coverage_ratio": memory_peak.get("coverage_ratio") if isinstance(memory_peak, dict) else None,
-        "peak_scope": attribution_device.get("target_peak_scope"),
-        "continuous_peak": attribution_device.get("target_continuous_peak"),
-        "absolute_peak_limited": attribution_device.get("target_absolute_peak_limited"),
-        "target_phase": attribution_device.get("target_phase"),
-        "target_is_peak": attribution_device.get("target_is_peak"),
-        "target_met": memory_target_met,
-        "residual_bytes": attribution_device.get("residual", {}).get("bytes"),
-        "residual_status": attribution_device.get("residual", {}).get("status"),
-        "residual_coverage": attribution_device.get("residual", {}).get("coverage"),
-        "source_applicability": result["attribution"].get("source_applicability"),
-        "kv_cache_applicable": kv_cache_applicable,
-        "module_mem_source": module_source,
-    }
-    result["memory_acceptance_ok"] = memory_sampling_ok
     card_binding_ok = physical_card == args.device
     if not card_binding_ok:
         errors.append({"code": "physical_card_device_mismatch",
                        "message": f"physical_card={physical_card} but capture device={args.device}"})
     result["card_binding_ok"] = card_binding_ok
     result["capture_contract_ok"] = capture_contract_ok and card_binding_ok
-    result["memory_target_met"] = memory_target_met
     result["limitations"] = errors
     result["status_scope"] = "capture_and_measurement_contract"
-    if args.memory_only:
-        result["status"] = "ok" if (correctness_ok and memory_ok and memory_sampling_ok) else "failed"
-    elif result["capture_contract_ok"] and memory_ok:
-        result["status"] = "ok"
-    elif result["capture_contract_ok"] or memory_ok:
-        result["status"] = "partial"
-    else:
-        result["status"] = "failed"
+    result["status"] = "ok" if result["capture_contract_ok"] else "failed"
     result["completed_at"] = time.time()
     _write_json(output_dir / "run_manifest.json", run_manifest)
     _write_json(output_dir / "result.json", result)
@@ -786,15 +520,10 @@ def main(argv: list[str] | None = None) -> int:
         "capture_status": capture.get("status") if capture else None,
         "steps_file": result["steps_file"],
         "clock_alignment": clock_alignment.get("status"),
-        "attribution_status": result["attribution"].get("status"),
-        "target_met": result["attribution"].get("target_met"),
-        "memory_acceptance_ok": result.get("memory_acceptance_ok"),
-        "memory_target_phase": result["attribution"]["devices"][0].get("target_phase") if result["attribution"].get("devices") else None,
-        "memory_peak_sample_count": (memory_peak or {}).get("sample_count") if isinstance(memory_peak, dict) else None,
         "step_frequency": step_frequency,
         "limitations": errors,
     }, ensure_ascii=False))
-    return 0 if result["status"] == "ok" else (2 if result["status"] == "partial" else 1)
+    return 0 if result["status"] == "ok" else 1
 
 
 if __name__ == "__main__":

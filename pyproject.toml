@@ -30,8 +30,10 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
+  "mypy==2.4.1",
   "pytest>=8.3.0",
   "ruff>=0.8.0",
+  "types-PyYAML==6.0.12.20261122",
 ]
 streaming = [
   "ijson>=3.4,<4",
@@ -41,6 +43,9 @@ streaming = [
 mindie-agent = "mindie_agent.cli:main"
 mindie = "mindie_agent.cli:main"
 mindie-askpass = "mindie_agent.remote.auth:askpass_main"
+
+[project.entry-points."mindie_agent.sim.bootstrap"]
+builtin = "mindie_agent.sim.stacks.registry:register_stack_hooks"
 
 [project.urls]
 Homepage = "https://gitcode.com/Ascend/MindIE-Agent"
@@ -54,11 +59,15 @@ exclude = [
   "**/*.pyo",
   "**/.DS_Store",
   "**/AGENTS.md",
+  "/mindie_agent/knowledge/_bundled",
 ]
 
 [tool.hatch.build.targets.sdist]
-only-include = ["mindie_agent", "packages/mindie-host-js", "plugins/ssot.yaml", "plugins/templates", "skills", "pyproject.toml", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md"]
-exclude = ["**/__pycache__", "**/*.pyc", "**/*.pyo", "**/.DS_Store", "**/AGENTS.md"]
+only-include = ["mindie_agent", "packages/mindie-host-js", "plugins/ssot.yaml", "plugins/templates", "skills", "scripts/release/build_release.py", "pyproject.toml", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md"]
+exclude = ["**/__pycache__", "**/*.pyc", "**/*.pyo", "**/.DS_Store", "**/AGENTS.md", "**/test.mjs", "**/*.test.mjs", "**/node_modules", "/mindie_agent/knowledge/_bundled"]
+
+[tool.hatch.build.hooks.custom]
+path = "scripts/release/build_release.py"
 
 [tool.hatch.build.targets.wheel.force-include]
 "plugins/ssot.yaml" = "mindie_agent/install/_bundled/plugins/ssot.yaml"
@@ -79,6 +88,20 @@ src = ["mindie_agent", "tests", "scripts"]
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF100"]
 ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.11"
+mypy_path = "."
+namespace_packages = true
+explicit_package_bases = true
+ignore_missing_imports = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+no_implicit_optional = true
+check_untyped_defs = true
+show_error_codes = true
+pretty = false
+cache_dir = ".mypy_cache"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

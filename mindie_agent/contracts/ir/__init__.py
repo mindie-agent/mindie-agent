@@ -19,6 +19,15 @@ from .calibration import CalibrationSplit as CalibrationSplit
 from .calibration import RealizedMetrics as RealizedMetrics
 from .calibration import SealedCalibrationBundle as SealedCalibrationBundle
 from .calibration import SealedCalibrationOverlay as SealedCalibrationOverlay
+from .capability import CapabilityGap as CapabilityGap
+from .capability import ConditionExpr as ConditionExpr
+from .capability import FrameworkCapabilityGap as FrameworkCapabilityGap
+from .capability import MutualExclusionRule as MutualExclusionRule
+from .capability import PolicyDisposition as PolicyDisposition
+from .capability import QualificationContext as QualificationContext
+from .capability import QualifiedPolicy as QualifiedPolicy
+from .capability import ResolvedCaptureDomainBinding as ResolvedCaptureDomainBinding
+from .capability import ResolvedDeploymentBinding as ResolvedDeploymentBinding
 from .hardware import ChipArch as ChipArch
 from .hardware import CollectiveProtocolBand as CollectiveProtocolBand
 from .hardware import ComputeUnitSpec as ComputeUnitSpec
@@ -54,6 +63,7 @@ from .spine import Group as Group
 from .spine import GroupIntent as GroupIntent
 from .spine import Interval as Interval
 from .spine import KernelBinding as KernelBinding
+from .spine import LinearShardingPlan as LinearShardingPlan
 from .spine import LinkUtil as LinkUtil
 from .spine import MeasurementProvenance as MeasurementProvenance
 from .spine import MemoryComponent as MemoryComponent
@@ -96,19 +106,24 @@ from .trace import ProfileCompareResult as ProfileCompareResult
 from .trace import StepDecomposition as StepDecomposition
 from .trace import TraceSummary as TraceSummary
 from .trace import TraceWindowSpec as TraceWindowSpec
+from .types import AccuracyTier as AccuracyTier
+from .types import ArtifactRetentionClass as ArtifactRetentionClass
 from .types import AttentionKind as AttentionKind
 from .types import BoundRegime as BoundRegime
 from .types import CaptureMode as CaptureMode
 from .types import ClockSourceKind as ClockSourceKind
 from .types import CollectiveKind as CollectiveKind
 from .types import CollectiveRendezvousKind as CollectiveRendezvousKind
+from .types import DeploymentRole as DeploymentRole
 from .types import ExecBoundary as ExecBoundary
+from .types import FeatureTrack as FeatureTrack
 from .types import FfnKind as FfnKind
+from .types import HardwareLinkTier as HardwareLinkTier
 from .types import KernelBackend as KernelBackend
 from .types import KvTransferProtocol as KvTransferProtocol
-from .types import LinkTier as LinkTier
 from .types import MeasurementOrigin as MeasurementOrigin
 from .types import MeshAxis as MeshAxis
+from .types import MeshAxisName as MeshAxisName
 from .types import QualificationStatus as QualificationStatus
 from .types import QuantMode as QuantMode
 from .types import ResidencyMode as ResidencyMode
@@ -116,6 +131,9 @@ from .types import StageKind as StageKind
 from .types import TensorLayout as TensorLayout
 from .types import TensorRole as TensorRole
 from .types import TimingMode as TimingMode
+
+# Existing hardware receipts use the original topology-tier enum.
+LinkTier = HardwareLinkTier
 
 RECORDS = (
     *IR_TYPES,

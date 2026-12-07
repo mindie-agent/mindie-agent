@@ -25,10 +25,10 @@ from __future__ import annotations
 import json
 import re
 import sys
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, Literal, TextIO
+from typing import Literal, TextIO, cast
 
 from mindie_agent.core.observability import OpTraceSnapshot, record_degraded
 from mindie_agent.core.redact import redact_local, redact_text_local
@@ -145,8 +145,8 @@ class DfxTraceEvent:
     sim_provenance: SimProvenance | None = None
     profiler_integrity: ProfilerIntegrity | None = None
 
-    def to_dict(self) -> dict[str, Any]:
-        sub: dict[str, Any] | None = None
+    def to_dict(self) -> dict[str, object]:
+        sub: dict[str, object] | None = None
         if self.subprocess_summary is not None:
             sub = {
                 "argv_head": list(self.subprocess_summary.argv_head),
@@ -155,7 +155,7 @@ class DfxTraceEvent:
                 "stderr_tail": self.subprocess_summary.stderr_tail,
                 "subprocesses_count": self.subprocess_summary.subprocesses_count,
             }
-        sim_prov: dict[str, Any] | None = None
+        sim_prov: dict[str, object] | None = None
         if self.sim_provenance is not None:
             sim_prov = {
                 "calibration_source": self.sim_provenance.calibration_source,
@@ -164,7 +164,7 @@ class DfxTraceEvent:
                 "fallback_ops_total": self.sim_provenance.fallback_ops_total,
                 "backend_used": self.sim_provenance.backend_used,
             }
-        prof_int: dict[str, Any] | None = None
+        prof_int: dict[str, object] | None = None
         if self.profiler_integrity is not None:
             prof_int = {
                 "dropped_records": self.profiler_integrity.dropped_records,
@@ -210,26 +210,29 @@ class DfxTraceEvent:
             return raw
 
         # Cascade 1: trim subprocess stderr_tail
-        if isinstance(obj.get("subprocess_summary"), dict) and obj["subprocess_summary"].get("stderr_tail"):
-            obj["subprocess_summary"]["stderr_tail"] = obj["subprocess_summary"]["stderr_tail"][:64]
+        subprocess_summary = cast(dict[str, object] | None, obj.get("subprocess_summary"))
+        if isinstance(subprocess_summary, dict) and subprocess_summary.get("stderr_tail"):
+            subprocess_summary["stderr_tail"] = cast(str, subprocess_summary["stderr_tail"])[:64]
             raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
             if len(raw.encode("utf-8")) <= max_bytes:
                 return raw
 
         # Cascade 2: trim sim_provenance fallback_ops & profiler_integrity missing_ranks tails
-        if isinstance(obj.get("sim_provenance"), dict) and obj["sim_provenance"].get("fallback_ops"):
-            obj["sim_provenance"]["fallback_ops"] = obj["sim_provenance"]["fallback_ops"][:8]
+        sim_provenance = cast(dict[str, object] | None, obj.get("sim_provenance"))
+        if isinstance(sim_provenance, dict) and sim_provenance.get("fallback_ops"):
+            sim_provenance["fallback_ops"] = cast(list[str], sim_provenance["fallback_ops"])[:8]
             raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
             if len(raw.encode("utf-8")) <= max_bytes:
                 return raw
-        if isinstance(obj.get("profiler_integrity"), dict) and obj["profiler_integrity"].get("missing_ranks"):
-            obj["profiler_integrity"]["missing_ranks"] = obj["profiler_integrity"]["missing_ranks"][:8]
+        profiler_integrity = cast(dict[str, object] | None, obj.get("profiler_integrity"))
+        if isinstance(profiler_integrity, dict) and profiler_integrity.get("missing_ranks"):
+            profiler_integrity["missing_ranks"] = cast(list[int], profiler_integrity["missing_ranks"])[:8]
             raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
             if len(raw.encode("utf-8")) <= max_bytes:
                 return raw
 
         # Cascade 3: shrink degraded_reasons from tail while preserving core locator fields
-        reasons: list[str] = list(obj.get("degraded_reasons", []))
+        reasons: list[str] = list(cast(Iterable[str], obj.get("degraded_reasons", [])))
         while reasons and len(raw.encode("utf-8")) > max_bytes:
             if len(reasons) > 4:
                 reasons = [*reasons[: max(1, len(reasons) // 2)], "...(trimmed)"]
@@ -238,8 +241,8 @@ class DfxTraceEvent:
             obj["degraded_reasons"] = reasons
             raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
 
-        if len(raw.encode("utf-8")) > max_bytes and isinstance(obj.get("original_error"), str):
-            obj["original_error"] = obj["original_error"][:128]
+        if len(raw.encode("utf-8")) > max_bytes and isinstance(error := obj.get("original_error"), str):
+            obj["original_error"] = error[:128]
             raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
         return raw
 
@@ -270,7 +273,7 @@ def _is_explicit_fallback_slug(token: str) -> bool:
 
 
 def parse_degraded_reason_token(
-    raw: Any,
+    raw: object,
     *,
     component: str = "mindie_profiler",
     default_fallback: str = "in_process_native",
@@ -280,14 +283,15 @@ def parse_degraded_reason_token(
     if isinstance(raw, DegradedReason):
         return raw
     if isinstance(raw, Mapping):
+        fields = cast(Mapping[str, object], raw)
         return DegradedReason(
-            code=str(raw.get("code") or "profiler_degraded"),
-            component=str(raw.get("component") or component),
-            fallback_used=str(raw.get("fallback_used") or default_fallback),
+            code=str(fields.get("code") or "profiler_degraded"),
+            component=str(fields.get("component") or component),
+            fallback_used=str(fields.get("fallback_used") or default_fallback),
             original_error=str(
-                raw.get("original_error") or raw.get("detail") or raw.get("message") or ""
+                fields.get("original_error") or fields.get("detail") or fields.get("message") or ""
             ),
-            impact=str(raw.get("impact") or default_impact),
+            impact=str(fields.get("impact") or default_impact),
         )
     text = str(raw).strip()
     code, sep, rest = text.partition(":")
@@ -318,39 +322,41 @@ def parse_degraded_reason_token(
     )
 
 
-def _coerce_sim_provenance(raw: Any) -> SimProvenance | None:
+def _coerce_sim_provenance(raw: object) -> SimProvenance | None:
     if isinstance(raw, SimProvenance):
         return raw
     if isinstance(raw, Mapping):
-        fb = tuple(str(x) for x in raw.get("fallback_ops", ()))[:32]
+        fields = cast(Mapping[str, object], raw)
+        fb = tuple(str(x) for x in cast(Iterable[object], fields.get("fallback_ops", ())))[:32]
         return SimProvenance(
-            calibration_source=str(raw.get("calibration_source", "")),
-            calibrated_ops_ratio=float(raw.get("calibrated_ops_ratio", 0.0)),
+            calibration_source=str(fields.get("calibration_source", "")),
+            calibrated_ops_ratio=float(cast(str | int | float, fields.get("calibrated_ops_ratio", 0.0))),
             fallback_ops=fb,
-            fallback_ops_total=int(raw.get("fallback_ops_total", len(fb))),
-            backend_used=str(raw.get("backend_used", "")),
+            fallback_ops_total=int(cast(str | int | float, fields.get("fallback_ops_total", len(fb)))),
+            backend_used=str(fields.get("backend_used", "")),
         )
     return None
 
 
-def _coerce_profiler_integrity(raw: Any) -> ProfilerIntegrity | None:
+def _coerce_profiler_integrity(raw: object) -> ProfilerIntegrity | None:
     if isinstance(raw, ProfilerIntegrity):
         return raw
     if isinstance(raw, Mapping):
-        raw_ranks = tuple(int(r) for r in raw.get("missing_ranks", ()))
+        fields = cast(Mapping[str, object], raw)
+        raw_ranks = tuple(int(r) for r in cast(Iterable[str | int | float], fields.get("missing_ranks", ())))
         ranks = raw_ranks[:32]
-        raw_total = raw.get("missing_ranks_total")
+        raw_total = fields.get("missing_ranks_total")
         total = (
             int(raw_total)
             if isinstance(raw_total, int) and not isinstance(raw_total, bool)
             else len(raw_ranks)
         )
         return ProfilerIntegrity(
-            dropped_records=int(raw.get("dropped_records", 0)),
-            skipped_corrupt_lines=int(raw.get("skipped_corrupt_lines", 0)),
+            dropped_records=int(cast(str | int | float, fields.get("dropped_records", 0))),
+            skipped_corrupt_lines=int(cast(str | int | float, fields.get("skipped_corrupt_lines", 0))),
             missing_ranks=ranks,
             missing_ranks_total=max(total, len(ranks)),
-            incomplete_window=bool(raw.get("incomplete_window", False)),
+            incomplete_window=bool(fields.get("incomplete_window", False)),
         )
     return None
 
@@ -418,7 +424,7 @@ def dfx_child_env(
     return env
 
 
-def parse_dfx_trace_sentinel(stderr: str) -> dict[str, Any] | None:
+def parse_dfx_trace_sentinel(stderr: str) -> dict[str, object] | None:
     """Extract and redact the last `__MINDIE_DFX_TRACE__ <json>` sentinel line from child stderr."""
     if not stderr or DFX_TRACE_SENTINEL not in stderr:
         return None
@@ -431,12 +437,12 @@ def parse_dfx_trace_sentinel(stderr: str) -> dict[str, Any] | None:
             continue
         redacted_res, _ = redact_local(remainder)
         try:
-            parsed = json.loads(redacted_res.redacted_text)
+            parsed = cast(object, json.loads(redacted_res.redacted_text))
         except json.JSONDecodeError as exc:
             record_degraded("dfx_trace_sentinel_malformed_json", f"{type(exc).__name__}: {exc}")
             continue
         if isinstance(parsed, dict):
-            return parsed
+            return cast(dict[str, object], parsed)
     return None
 
 
@@ -457,7 +463,8 @@ def build_child_error(
 
 def build_dfx_trace_sentinel(payload: Mapping[str, object]) -> str:
     """Encode a trace payload as one sentinel-prefixed ASCII JSON line."""
-    return DFX_TRACE_SENTINEL + " " + json.dumps(dict(payload), ensure_ascii=True, allow_nan=False, separators=(",", ":")) + "\n"
+    obj: dict[str, object] = dict(payload)
+    return DFX_TRACE_SENTINEL + " " + json.dumps(obj, ensure_ascii=True, allow_nan=False, separators=(",", ":")) + "\n"
 
 
 def _write_dfx_line(line: str, stream: TextIO | None) -> str:

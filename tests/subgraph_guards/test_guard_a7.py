@@ -24,8 +24,9 @@ from mindie_agent.sim.catalog.checkpoint_reader import (
 )
 from mindie_agent.sim.catalog.npu_checkpoints import classify_weight_tensor_quant
 from mindie_agent.sim.prediction.capacity import Memory
-from mindie_agent.sim.prediction.operators.moe_transport.moe_transport import _transport_format
+from mindie_agent.sim.prediction.frontend.moe_transport_config import _transport_format
 from mindie_agent.sim.prediction.scheduler.batching import Scheduler
+from mindie_agent.sim.rewrite.template_calibration import SEALED_TILELANG_CALIBRATION
 from mindie_agent.sim.schema.datapath import datapath_for_die
 from mindie_agent.sim.templates.fuse_region import resolve_tilelang_profile
 
@@ -92,7 +93,12 @@ def test_a7_sku_quantization_and_cann_abi():
             try:
                 _case(model, hardware)
             except sim.ModelingError as exc:
-                assert str(exc).startswith(f"quant_unsupported_on_hardware:{hardware}:"), str(exc)
+                prefix = (
+                    "hw_isa_incompatible:a3:linear_method=fp8:tag=FP8_DYNAMIC:"
+                    if model == STEP_FP8 and hardware in ARCH22[1:]
+                    else f"quant_unsupported_on_hardware:{hardware}:"
+                )
+                assert str(exc).startswith(prefix), str(exc)
             else:
                 raise AssertionError(f"{hardware}: accepted Arch35 checkpoint {model}")
 
@@ -106,13 +112,14 @@ def test_a7_sku_quantization_and_cann_abi():
             ops = _graphs(case, selected_replica=0)[0]
             gmm = next(op for op in ops if op.op_id == "s0.l3.expert_up")
             assert {dtype for dtype, flops in gmm.matrix_flops if flops > 0} == {"fp8_e4m3"}, checkpoint
-            metadata = dict(gmm.metadata)
-            assert (metadata["activation_scale_format"], metadata["weight_scale_format"]) == (scale, scale), (
+            assert (gmm.quant.activation_scale_format.value, gmm.quant.weight_scale_format.value) == (scale, scale), (
                 f"{hardware}/{checkpoint}: wrong activation/weight scale ABI"
             )
-            assert metadata["activation_scale_bytes"] > 0 and not metadata["dequant_before_compute"], checkpoint
+            assert gmm.quant.activation_scale_bytes.value > 0 and not gmm.execution.matrix.value.mx_quant.value.dequant_before_compute, checkpoint
     dt = sim.parse_case(_case()).machine.dies[0]
-    tilelang, overlay = resolve_tilelang_profile(datapath_for_die(dt), backend="tilelang_simd", blockscaled=True)
+    tilelang, overlay_slot = resolve_tilelang_profile(datapath_for_die(dt), calibration_source=SEALED_TILELANG_CALIBRATION, backend="tilelang_simd", blockscaled=True)
+    assert overlay_slot.present
+    overlay = overlay_slot.value
     assert overlay.observed_silicon == DT, "Ascend950DT_tilelang lost its DT calibration"
     assert tilelang.api_tier == "tilelang_simd" and tilelang.ub_ceiling_bytes > 0, "TileLang lowering profile"
     assert 0 < overlay.cube_attainment("mxfp8", blockscaled=True) <= 1, "invalid TileLang MXFP8 attainment"
@@ -196,7 +203,7 @@ def test_a7_full_sparse_and_sliding_kv_residency():
     graph = _graphs(_case(STEP), context=4096, selected_replica=0)[0]
     sw = next(op for op in graph if op.op_id == "s0.l0.attention")
     full = next(op for op in graph if op.op_id == "s0.l3.attention")
-    assert dict(sw.metadata)["kv_sweeps"] < dict(full.metadata)["kv_sweeps"], (
+    assert sw.execution.attention.kv_sweeps.value < full.execution.attention.kv_sweeps.value, (
         "Step-5 SWA should read fewer KV rows than its indexed full layer"
     )
 
@@ -213,27 +220,28 @@ def test_a7_dp_tp_ep_and_forced_routing():
         assert tuple(graphs) == tuple(range(dp)), f"DP{dp}: incomplete replica cohort"
         for ops in graphs.values():
             attention = next(op for op in ops if op.op_id == "s0.l3.attention")
-            assert dict(attention.metadata)["request_shapes"] == ((1, 1024),) * per_rank, (
+            assert tuple(row.shape for row in attention.ports.request_shapes) == ((1, 1024),) * per_rank, (
                 f"DP{dp}/TP{tp}: attention must only see local requests"
             )
             tp_ops = [op for op in ops if op.family == "allreduce" and ".tp_attn" in op.op_id]
-            assert [dict(op.metadata)["comm_group_size"] for op in tp_ops] == (
+            assert [op.sharding.comm_group_size.value for op in tp_ops] == (
                 [tp] * 4 if tp > 1 else []
             ), f"DP{dp}/TP{tp}: wrong attention AllReduce group"
-            exchanges = [dict(op.metadata) for op in ops if op.family == "alltoall"]
-            assert [(op["group_axis"], op["comm_group_size"]) for op in exchanges] == [("ep", ep)] * 2, (
+            exchanges = [op for op in ops if op.family == "alltoall"]
+            assert [(op.sharding.group_axis.value.value, op.sharding.comm_group_size.value)
+                    for op in exchanges] == [("ep", ep)] * 2, (
                 f"DP{dp}/TP{tp}/EP{ep}: wrong dispatch/combine group"
             )
             gmm = next(op for op in ops if op.op_id == "s0.l3.expert_up")
-            routing = dict(gmm.metadata)["routing_realization"]
-            expert_rows = routing["global_expert_rows"]
+            routing = gmm.execution.moe.assignment_ledger.value
+            expert_rows = routing.global_expert_rows
             assignments = global_batch * layer.top_k
-            assert routing["basis"] == "forced_balanced_integer_counts", routing["basis"]
-            assert routing["global_tokens"] == global_batch and sum(expert_rows) == assignments, (
+            assert routing.basis == "forced_balanced_integer_counts", routing.basis
+            assert routing.global_tokens == global_batch and sum(expert_rows) == assignments, (
                 f"DP{dp}/EP{ep}: assignments must conserve global tokens × top_k"
             )
             assert all(type(rows) is int for rows in expert_rows), "routing counts must be integral"
-            assert routing["rank_assignment_rows"] == (assignments // ep,) * ep, (
+            assert routing.rank_assignment_rows == (assignments // ep,) * ep, (
                 f"DP{dp}/EP{ep}: ranks did not receive equal integer assignments"
             )
 
@@ -248,29 +256,29 @@ def test_a7_dp_tp_ep_and_forced_routing():
 def test_a7_sp_mc2_aclgraph_and_context_parallel():
     plain = _graphs(_case(max_num_seqs=4, enable_fused_mc2=0), sequences=32, selected_replica=0)[0]
     sharded = _graphs(_case(sp=True), selected_replica=0)[0]
-    sp_ops = [op for op in sharded if dict(op.metadata).get("comm_axis") == "tp_sp"]
+    sp_ops = [op for op in sharded if (op.sharding.comm_axis.value.value if op.sharding.comm_axis.present else None) == "tp_sp"]
     assert {op.family for op in sp_ops} == {"reduce_scatter", "allgather"}, "SP activation sharding pair"
-    assert all(dict(op.metadata)["comm_group_size"] == 4 for op in sp_ops), "SP must use the TP group"
-    assert not any(dict(op.metadata).get("comm_axis") == "tp_sp" for op in plain), "eager TP emitted SP"
+    assert all(op.sharding.comm_group_size.value == 4 for op in sp_ops), "SP must use the TP group"
+    assert not any((op.sharding.comm_axis.value.value if op.sharding.comm_axis.present else None) == "tp_sp" for op in plain), "eager TP emitted SP"
     assert sum(op.family == "alltoall" for op in plain) == 2, "A5 AllToAll dispatch/combine pair"
     mc2 = _graphs(_case(max_num_seqs=4, enable_fused_mc2=2), sequences=32, selected_replica=0)[0]
-    protocols = [dict(op.metadata) for op in mc2 if op.family == "mc2_protocol"]
-    assert [op["native_kind"] for op in protocols] == ["MoeDistributeDispatchV3", "MoeDistributeCombineV3"]
-    assert all(op["moe_comm_selection"]["world_size"] == 8 for op in protocols), "MC2 lost the EP cohort"
+    protocols = [op for op in mc2 if op.family == "mc2_protocol"]
+    assert [op.execution.lowering.native_kind.value.value for op in protocols] == ["MoeDistributeDispatchV3", "MoeDistributeCombineV3"]
+    assert all(op.execution.transport.value.mc2_phase.value.ep.value == 8 for op in protocols), "MC2 lost the EP cohort"
     assert not any(op.family == "alltoall" for op in mc2), "MC2 and AllToAll both charged"
 
     for mode in ("full", "none"):
         ops = _graphs(_case(graph_capture_mode=mode), selected_replica=0)[0]
-        scopes = {dict(op.metadata)["graph_replay_scope"] for op in ops
-                  if "graph_replay_scope" in dict(op.metadata)}
+        scopes = {op.capture.value.graph_replay_scope.value for op in ops
+                  if (op.capture.present and op.capture.value.graph_replay_scope.present)}
         assert scopes == {mode}, f"ACLGraph {mode}: realized replay scopes {scopes}"
     pcp = _graphs(_case(pcp=2), phase="prefill", tokens=16, context=0, selected_replica=0)[0]
     assert {op.op_id for op in pcp if op.family == "allgather"} >= {
         "s0.l0.kv_gather", "s0.l3.pcp_index_gather", "pcp_hidden_gather",
     }, "PCP must gather KV, sparse index and the final hidden rows"
     dcp = _graphs(_case(dp=1, tp=8, dcp=2), selected_replica=0)[0]
-    ops = [(op.family, dict(op.metadata)["comm_group_size"]) for op in dcp
-           if op.layer == 0 and dict(op.metadata).get("comm_axis") == "dcp"]
+    ops = [(op.family, op.sharding.comm_group_size.value) for op in dcp
+           if op.layer == 0 and (op.sharding.comm_axis.value.value if op.sharding.comm_axis.present else None) == "dcp"]
     assert ops == [("allgather", 2), ("alltoall", 2)], f"DCP replicated-KV group: {ops}"
 
 
@@ -290,14 +298,14 @@ def test_a7_speculative_verify_and_draft_topologies():
             ops = _graphs(raw, tokens=width, sequences=1)[0]
             verify = next(op for op in ops if op.op_id == "s0.l0.attention")
             write = next(op for op in ops if op.op_id == "s0.l0.cache")
-            assert dict(verify.metadata)["request_shapes"] == ((width, 1024),), f"{tag}: verify Q"
-            assert dict(write.metadata)["cache_tensor_view"]["slot_shape"] == (width,), f"{tag}: transient KV slots"
+            assert tuple(row.shape for row in verify.ports.request_shapes) == ((width, 1024),), f"{tag}: verify Q"
+            assert next(port.shape.value for port in write.ports.tensor_outputs if port.port.value == "slot_mapping") == (width,), f"{tag}: transient KV slots"
             assert sum(op.family == "acceptance" for op in ops) == 1, f"{tag}: acceptance boundary"
             attentions = [op for op in ops if op.family == "attention" and op.phase == "draft"]
-            occurrences = [(dict(op.metadata)["draft_step"], op.layer) for op in attentions]
+            occurrences = [(op.capture.value.draft_step.value, op.layer) for op in attentions]
             if method == "dspark":
                 assert occurrences == [(0, layer) for layer in range(layers)], f"{tag}: DSpark block topology"
-                assert all(dict(op.metadata)["request_shapes"] == ((proposals, 1024),)
+                assert all(tuple(row.shape for row in op.ports.request_shapes) == ((proposals, 1024),)
                            for op in attentions), f"{tag}: DSpark non-causal query width"
                 prepare = [op for op in ops if op.op_id.startswith("draft0.context_kv")]
                 assert sum(op.family == "cache_store" for op in prepare) == layers, f"{tag}: DSpark context KV"
@@ -307,11 +315,11 @@ def test_a7_speculative_verify_and_draft_topologies():
                 expected_shapes = [((width, 1024),)] + [
                     ((1, 1024 + accepted + step - 1),) for step in range(1, proposals)
                 ]
-                assert [dict(op.metadata)["request_shapes"] for op in attentions] == expected_shapes, (
+                assert [tuple(row.shape for row in op.ports.request_shapes) for op in attentions] == expected_shapes, (
                     f"{tag}: draft0 verify-width sync and serial draft rows"
                 )
                 draft0_cache = next(op for op in ops if op.op_id == "draft0.s0.l0.cache")
-                assert dict(draft0_cache.metadata)["cache_tensor_view"]["slot_shape"] == (width,), (
+                assert next(port.shape.value for port in draft0_cache.ports.tensor_outputs if port.port.value == "slot_mapping") == (width,), (
                     f"{tag}: draft0 KV sync slot width"
                 )
 
@@ -391,7 +399,7 @@ def test_a7_preserved_a5_resource_floors():
     # Preserved 16-rank MC2 dispatch/combine at 20,643,840 bytes of peer traffic per rank.
     intra = next(link for link in case.machine.links if link.name.startswith("d2d_intra_node"))
     inter = next(link for link in case.machine.links if link.name.startswith("d2d_inter_node"))
-    peer_bytes_per_ms = 7 * intra.peak_capacity_bytes_per_ms + inter.capacity_bytes_per_ms
+    peer_bytes_per_ms = 7 * intra.effective_peak_capacity_bytes_per_ms + inter.capacity_bytes_per_ms
     mc2_us = 1000 * 20_643_840 / peer_bytes_per_ms
     for operation, measured_us in (("dispatch", 99.704), ("combine", 88.495)):
         assert 0 < mc2_us <= measured_us, f"2N MC2 {operation}: floor {mc2_us} us exceeds {measured_us} us"

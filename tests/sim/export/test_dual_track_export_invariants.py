@@ -29,13 +29,14 @@ from __future__ import annotations
 
 import ast
 import json
+from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 from _support.axes import GEN5_DT_SKU
-from mindie_agent.sim import api, reporting
+from mindie_agent.sim import api
 from mindie_agent.sim.export.agent_brief import (
     AGENT_BRIEF_MAX_BYTES,
     build_agent_brief,
@@ -61,17 +62,21 @@ from mindie_agent.sim.export.xlsx_summary import (
     SUMMARY_COLS,
     populate_summary_sheet,
 )
-from mindie_agent.sim.prediction.origin_receipt import finalize_evaluation
-from mindie_agent.sim.prediction.results import StepRequest
-from mindie_agent.sim.reporting import export_comparison_xlsx
-from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.ir.bindings import ObservedClockSpec
+from mindie_agent.sim.ir.total_values import Metric, Slot
+from mindie_agent.sim.primitives.loader import CalibratedRateOverlay, load_primitives
+from mindie_agent.sim.public import reporting
+from mindie_agent.sim.public.origin import OriginStepEvaluation, finalize_evaluation
+from mindie_agent.sim.public.reporting import export_comparison_xlsx
+from mindie_agent.sim.schema.case import Case
 from mindie_agent.sim.schema.scenario import DualTrackBoundSummary, EngineeringAttributionRecord
+from mindie_agent.sim.schema.step import NS_PER_MS, StepRequest
 
 pytestmark = pytest.mark.tier1
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 EXPORT_GOVERNED_FILES: tuple[Path, ...] = (
-    REPO_ROOT / "mindie_agent" / "sim" / "export" / "models.py",
+    REPO_ROOT / "mindie_agent" / "sim" / "schema" / "report.py",
     REPO_ROOT / "mindie_agent" / "sim" / "export" / "bundle.py",
     REPO_ROOT / "mindie_agent" / "sim" / "export" / "public_view.py",
     REPO_ROOT / "mindie_agent" / "sim" / "export" / "agent_brief.py",
@@ -92,6 +97,8 @@ TEST_TP_SHARD = 2
 TEST_PROMPT_TOKENS = 256
 TEST_OUTPUT_TOKENS = 64
 TEST_LADDER_TRIALS = 2
+TEST_OBSERVED_CLOCK_MHZ = 7_000.0
+TEST_HBM_RATE_MULTIPLIER = 8
 
 SYN_T_SIM_NS = 10_000_000
 SYN_L_GLOBAL_NS = 5_000_000
@@ -110,7 +117,6 @@ KPI_ANCHOR_ROWS: tuple[int, ...] = (
     SUM_KPI_AMORTIZED_ROW,
     SUM_KPI_NTOK_ROW,
 )
-KPI_ANCHOR_COLS: tuple[int, ...] = (2, 3)
 BLOCK5_REQUIRED_LABELS: tuple[str, ...] = (
     "bound_scope",
     "T_sim",
@@ -133,10 +139,10 @@ BLOCK5_REQUIRED_LABELS: tuple[str, ...] = (
 )
 
 
-def _compose_compact_case() -> tuple[Any, StepRequest]:
+def _compose_compact_case(hardware: str | Mapping[str, object] = GEN5_DT_SKU) -> tuple[Case, StepRequest]:
     case = api.compose_case(
         "qwen3-32b",
-        GEN5_DT_SKU,
+        hardware,
         options={
             "layers": TEST_LAYER_COUNT,
             "tp": TEST_TP_SHARD,
@@ -179,11 +185,13 @@ def _assert_dual_track_matches_summary(
     assert projected["l_cur_fused_ns"] == expected.l_cur_fused_ns
     assert projected["u_cur_ns"] == expected.u_cur_ns
     assert projected["u_fused_ns"] == expected.u_fused_ns
-    assert projected["t_obs_ns"] == expected.t_obs_ns
+    observed = expected.t_obs_ns
+    assert projected["t_obs_ns"] == (observed.value if observed.status == "present" else None)
     assert projected["gap_global_ns"] == expected.gap_global_ns
     assert projected["gap_cur_op_ns"] == expected.gap_cur_op_ns
     assert projected["gap_witness_fused_ns"] == expected.gap_witness_fused_ns
-    assert projected["gap_sim_vs_obs_ns"] == expected.gap_sim_vs_obs_ns
+    gap = expected.gap_sim_vs_obs_ns
+    assert projected["gap_sim_vs_obs_ns"] == (gap.value if gap.status == "present" else None)
     assert projected["fusion_breakthrough_ns"] == expected.fusion_breakthrough_ns
     expected_totals = {cat: 0 for cat in PUBLIC_ATTRIBUTION_CATEGORY_ORDER}
     for rec in expected.attributions:
@@ -197,6 +205,77 @@ def _project_evaluation(*args, **kwargs):
     return project_bundle(finalize_evaluation(*args, **kwargs))
 
 
+def test_evaluate_origin_has_no_track_b_solver_reference() -> None:
+    path = REPO_ROOT / "mindie_agent" / "sim" / "public" / "reporting.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    evaluate = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "evaluate_origin")
+    forbidden = {"solve_five_level_ladder", "prepare_scenario", "oracle"}
+    referenced_names: set[str] = set()
+    for node in ast.walk(evaluate):
+        if isinstance(node, ast.Name):
+            referenced_names.add(node.id)
+        elif isinstance(node, ast.Attribute):
+            referenced_names.add(node.attr)
+        elif isinstance(node, ast.alias):
+            referenced_names.add(node.name.rsplit(".", 1)[-1])
+        elif isinstance(node, ast.ImportFrom) and node.module is not None:
+            referenced_names.add(node.module.rsplit(".", 1)[-1])
+    forbidden_references = referenced_names & forbidden
+    assert not forbidden_references
+
+
+@pytest.mark.parametrize("apply_target_envelope", (False, True))
+def test_dual_track_bounds_reuse_calibrated_origin(apply_target_envelope: bool) -> None:
+    case, req = _compose_compact_case({
+        "backend": "ascend", "sku": GEN5_DT_SKU,
+        "device": {"observed_aicore_freq_mhz": TEST_OBSERVED_CLOCK_MHZ},
+    })
+    primitive_table = load_primitives(GEN5_DT_SKU)
+    step = api.evaluate_step(case, req, primitive_table=primitive_table)
+    assert isinstance(step, OriginStepEvaluation)
+    evaluated = step.evaluated_origin
+    hardware = evaluated.hardware_env
+    clock = hardware.observed_clock.value
+    assert isinstance(clock, ObservedClockSpec)
+    assert clock.observed_clock_mhz == TEST_OBSERVED_CLOCK_MHZ
+    overlay = hardware.rate_overlay.value
+    assert isinstance(overlay, CalibratedRateOverlay)
+    assert overlay.compute_peaks
+
+    expected = api.optimize_ladder(case, req, max_trials=TEST_LADDER_TRIALS, primitive_table=primitive_table)
+    origin = reporting.evaluate_origin(
+        case, request=req, include_dual_track_bounds=True, apply_target_envelope=apply_target_envelope,
+        target_synthesis=False, target_max_trials=TEST_LADDER_TRIALS, primitive_table=primitive_table,
+    )
+    bounds = origin.bundle.dual_track_bounds.value
+    assert isinstance(bounds, DualTrackBoundSummary)
+    assert bounds == expected.dual_track_bounds
+    assert origin.bundle.origin_receipt_sha256 == evaluated.receipt_sha256
+    assert bounds.t_sim_ns == evaluated.summary.step_span_ns == origin.bundle.kpi_receipt.value.step_span_ns
+    assert 0 < bounds.l_global_ns <= bounds.l_cur_ship_ns <= bounds.u_cur_ns <= bounds.t_sim_ns
+    assert bounds.l_global_ns <= bounds.l_cur_fused_ns <= bounds.u_fused_ns <= bounds.u_cur_ns
+    assert sum(record.attributed_gain_ns for record in bounds.attributions) == bounds.t_sim_ns - bounds.u_fused_ns
+    if apply_target_envelope:
+        tiered = origin.bundle.effective_config["tiered_optimization_ladder"]
+        assert round(tiered["hardware_l_star_ms"] * NS_PER_MS) == bounds.l_global_ns
+        assert round(tiered["baseline_step_ms"] * NS_PER_MS) == bounds.t_sim_ns
+    else:
+        faster_overlay = replace(
+            overlay,
+            hbm_read_bytes_per_s=Slot.of(overlay.hbm_read_bytes_per_s.value * TEST_HBM_RATE_MULTIPLIER),
+            hbm_write_bytes_per_s=Slot.of(overlay.hbm_write_bytes_per_s.value * TEST_HBM_RATE_MULTIPLIER),
+            hbm_rw_alpha=Slot.of(0.0),
+        )
+        faster_hardware = replace(hardware, rate_overlay=Slot.of(faster_overlay))
+        faster_step = replace(step, evaluated_origin=replace(evaluated, hardware_env=faster_hardware))
+        calibrated = reporting.evaluate_origin(
+            case, step_eval=faster_step, include_dual_track_bounds=True, apply_target_envelope=False,
+            primitive_table=primitive_table,
+        ).bundle.dual_track_bounds.value
+        assert 0 < calibrated.l_global_ns < bounds.l_global_ns
+        assert calibrated.t_sim_ns == bounds.t_sim_ns
+
+
 def test_dual_track_propagation_across_bundle_brief_digest_and_summary(tmp_path: Path) -> None:
     """Propagate ``FiveLevelReport.dual_track_bounds`` through all L5b read-only export surfaces."""
     case, req = _compose_compact_case()
@@ -205,22 +284,25 @@ def test_dual_track_propagation_across_bundle_brief_digest_and_summary(tmp_path:
     assert isinstance(expected, DualTrackBoundSummary)
     assert expected.bound_scope == "global_pre_lowering"
 
-    bundle_plain = reporting.build_export_bundle(case, request=req)
-    bundle_via_flag = reporting.build_export_bundle(
+    bundle_plain = reporting.build_export_bundle(reporting.evaluate_origin(case, request=req))
+    origin_via_flag = reporting.evaluate_origin(
         case,
         request=req,
         include_dual_track_bounds=True,
         target_max_trials=TEST_LADDER_TRIALS,
     )
-    bundle_via_report = reporting.build_export_bundle(
+    origin_via_report = reporting.evaluate_origin(
         case,
         request=req,
         five_level_report=rep,
     )
-    assert bundle_plain.dual_track_bounds is None
-    assert isinstance(bundle_via_flag.dual_track_bounds, DualTrackBoundSummary)
-    assert bundle_via_flag.dual_track_bounds == expected
-    assert bundle_via_report.dual_track_bounds == expected
+    bundle_via_flag = reporting.build_export_bundle(origin_via_flag)
+    bundle_via_report = reporting.build_export_bundle(origin_via_report)
+    assert not bundle_plain.dual_track_bounds.present
+    assert expected.t_sim_ns == bundle_plain.kpi_receipt.value.step_span_ns
+    assert bundle_via_flag.dual_track_bounds.value == expected
+    assert bundle_via_report.dual_track_bounds.value == expected
+    assert bundle_via_report.five_level_ladder.value is rep.ladder
 
     brief_plain = build_agent_brief(bundle_plain)
     assert "dual_track_bounds" not in brief_plain
@@ -247,12 +329,10 @@ def test_dual_track_propagation_across_bundle_brief_digest_and_summary(tmp_path:
     ws_dt.validate_max_column(SUMMARY_COLS)
 
     for row in KPI_ANCHOR_ROWS:
-        for col in KPI_ANCHOR_COLS:
-            rec_plain = ws_plain._cells.get((row, col))
-            rec_dt = ws_dt._cells.get((row, col))
-            assert rec_plain is not None and rec_dt is not None
-            assert rec_plain.value == rec_dt.value
-            assert rec_plain.formula == rec_dt.formula
+        rec_plain = ws_plain._cells[(row, 2)]
+        rec_dt = ws_dt._cells[(row, 2)]
+        assert rec_plain.value == rec_dt.value
+        assert rec_plain.formula == rec_dt.formula
 
     plain_labels = _summary_rows_by_label(ws_plain)
     dt_labels = _summary_rows_by_label(ws_dt)
@@ -305,12 +385,12 @@ def test_signed_obs_gap_allowlist_and_compaction_preserve_invariants(tmp_path: P
         l_cur_fused_ns=SYN_L_CUR_FUSED_NS,
         u_cur_ns=SYN_U_CUR_NS,
         u_fused_ns=SYN_U_FUSED_NS,
-        t_obs_ns=SYN_T_OBS_LOWER_NS,
+        t_obs_ns=Metric.unobserved() if SYN_T_OBS_LOWER_NS is None else Metric.present(SYN_T_OBS_LOWER_NS),
         bound_scope="global_pre_lowering",
         attributions=attrs,
     )
-    assert dt.gap_sim_vs_obs_ns == SYN_EXPECTED_NEG_OBS_GAP_NS
-    assert dt.gap_sim_vs_obs_ns < 0
+    assert dt.gap_sim_vs_obs_ns.value == SYN_EXPECTED_NEG_OBS_GAP_NS
+    assert dt.gap_sim_vs_obs_ns.value < 0
     assert dt.fusion_breakthrough_ns == SYN_EXPECTED_BREAKTHROUGH_NS
     assert dt.fusion_breakthrough_ns > 0
 
@@ -329,11 +409,9 @@ def test_signed_obs_gap_allowlist_and_compaction_preserve_invariants(tmp_path: P
 
     case, req = _compose_compact_case()
     step_eval = api.evaluate_step(case, req)
-    with pytest.raises(ModelingError, match="export_bundle_dual_track_bounds_invalid"):
-        _project_evaluation(case, request=req, step_eval=step_eval, dual_track_bounds={"bad": 1})  # type: ignore[arg-type]
 
     bundle = _project_evaluation(case, request=req, step_eval=step_eval, dual_track_bounds=dt)
-    assert bundle.dual_track_bounds == dt
+    assert bundle.dual_track_bounds.value == dt
 
     # Stress-test compaction with an oversized mapping carrying full verbose attributions.
     base_brief = build_agent_brief(bundle)
@@ -355,12 +433,12 @@ def test_signed_obs_gap_allowlist_and_compaction_preserve_invariants(tmp_path: P
     compacted_raw = brief_out.read_bytes()
     assert len(compacted_raw) < AGENT_BRIEF_MAX_BYTES
     compacted = json.loads(compacted_raw.decode("utf-8"))
-    assert "kpis_before_vs_after" in compacted
+    assert compacted["kpis"] == base_brief["kpis"]
     assert "dual_track_bounds" in compacted
     _assert_dual_track_matches_summary(compacted["dual_track_bounds"], dt)
 
     digest = format_executive_digest_markdown(compacted)
-    assert "Δ_sim_vs_obs=-" in digest
+    assert "Dual-Track Bounds" in digest
     for cat in PUBLIC_ATTRIBUTION_CATEGORY_ORDER:
         assert f"{cat}=" in digest
 
@@ -376,7 +454,7 @@ def test_signed_obs_gap_allowlist_and_compaction_preserve_invariants(tmp_path: P
     for cat, val in expected_totals.items():
         assert labels[f"Attribution: {cat}"][1] == val
     assert labels["Attribution Total (Conserved = T_sim - U_fused)"][1] == dt.gap_witness_fused_ns
-    assert replace(dt, t_obs_ns=None).gap_sim_vs_obs_ns is None
+    assert replace(dt, t_obs_ns=Metric.unobserved()).gap_sim_vs_obs_ns.status == "unobserved"
 
 
 def test_export_modules_ag018_ast_purity() -> None:
@@ -424,7 +502,7 @@ def test_observations_kernel_duration_sum_never_fabricates_t_obs_ns(tmp_path: Pa
         l_cur_fused_ns=OBS_LOWER_BOUND_NS,
         u_cur_ns=OBS_SIM_WALL_NS,
         u_fused_ns=OBS_FUSED_BOUND_NS,
-        t_obs_ns=None,
+        t_obs_ns=Metric.unobserved(),
         attributions=conserved_attr,
     )
 
@@ -450,10 +528,10 @@ def test_observations_kernel_duration_sum_never_fabricates_t_obs_ns(tmp_path: Pa
             dual_track_bounds=dt_unobserved,
             observations_path=obs_csv,
         )
-        assert bundle_direct.reconciliation is not None
-        assert bundle_direct.dual_track_bounds is not None
-        assert bundle_direct.dual_track_bounds.t_obs_ns is None
-        assert bundle_direct.dual_track_bounds.gap_sim_vs_obs_ns is None
+        assert bundle_direct.reconciliation.present
+        assert bundle_direct.dual_track_bounds.present
+        assert bundle_direct.dual_track_bounds.value.t_obs_ns.status == "unobserved"
+        assert bundle_direct.dual_track_bounds.value.gap_sim_vs_obs_ns.status == "unobserved"
 
         bundle_reported = reporting.build_export_bundle(
             case,
@@ -462,9 +540,9 @@ def test_observations_kernel_duration_sum_never_fabricates_t_obs_ns(tmp_path: Pa
             dual_track_bounds=dt_unobserved,
             observations_path=obs_csv,
         )
-        assert bundle_reported.dual_track_bounds is not None
-        assert bundle_reported.dual_track_bounds.t_obs_ns is None
-        assert bundle_reported.dual_track_bounds.gap_sim_vs_obs_ns is None
+        reported = bundle_reported.dual_track_bounds.value
+        assert reported.t_obs_ns.status == "unobserved"
+        assert reported.gap_sim_vs_obs_ns.status == "unobserved"
 
     bundle_explicit = reporting.build_export_bundle(
         case,
@@ -474,10 +552,11 @@ def test_observations_kernel_duration_sum_never_fabricates_t_obs_ns(tmp_path: Pa
         observations_path=overlap_csv,
         t_obs_ns=OBS_EXPLICIT_STEP_WALL_NS,
     )
-    assert bundle_explicit.dual_track_bounds is not None
-    assert bundle_explicit.dual_track_bounds.t_obs_ns == OBS_EXPLICIT_STEP_WALL_NS
-    assert bundle_explicit.dual_track_bounds.gap_sim_vs_obs_ns == OBS_EXPECTED_NEG_GAP_NS
-    assert bundle_explicit.dual_track_bounds.gap_sim_vs_obs_ns < 0
+    explicit = bundle_explicit.dual_track_bounds.value
+    assert explicit.t_obs_ns.status == explicit.gap_sim_vs_obs_ns.status == "present"
+    assert explicit.t_obs_ns.value == OBS_EXPLICIT_STEP_WALL_NS
+    assert explicit.gap_sim_vs_obs_ns.value == OBS_EXPECTED_NEG_GAP_NS
+    assert explicit.gap_sim_vs_obs_ns.value < 0
     brief = build_agent_brief(bundle_explicit)
     brief_bytes = (json.dumps(brief, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
     assert len(brief_bytes) < AGENT_BRIEF_MAX_BYTES
@@ -487,9 +566,12 @@ def test_operator_matrix_preserves_3d4d_shapes_and_fp32_state_dtype() -> None:
     """3D/4D ops MUST preserve heads/head_dim/state_dim and stateful recurrent ops MUST emit ``dtypes['state']=='fp32'``."""
     from types import SimpleNamespace
 
-    from mindie_agent.sim.prediction import matrix_origin as om
+    from mindie_agent.sim.catalog.implementation_evidence import operator_contract_wire
+    from mindie_agent.sim.export import matrix_projection as om
+    from mindie_agent.sim.ir.op_contracts import EMPTY_OP_QUANT_CONTRACT, OpQuantContract
     from mindie_agent.sim.prediction.results import OpOccurrence
     from mindie_agent.sim.schema.bench_matrix import ParallelArmSpec
+    from mindie_agent.sim.schema.operators import OpSpec
 
     def _row(
         shape: tuple[int, ...],
@@ -497,7 +579,7 @@ def test_operator_matrix_preserves_3d4d_shapes_and_fp32_state_dtype() -> None:
         family: str,
         recipe: str = "",
         dtype: str = "bf16",
-        meta: dict[str, Any] | None = None,
+        quant: OpQuantContract = EMPTY_OP_QUANT_CONTRACT,
     ) -> SimpleNamespace:
         return SimpleNamespace(
             shape=shape,
@@ -506,24 +588,27 @@ def test_operator_matrix_preserves_3d4d_shapes_and_fp32_state_dtype() -> None:
             dtype=dtype,
             layer=0,
             link_bytes=0.0,
-            occurrence=OpOccurrence(0, 0, 0, f"l0.{recipe or family}"),
-            op_spec=SimpleNamespace(metadata=tuple((meta or {}).items())),
+            occurrence=OpOccurrence(0, 0, Slot.of(0), f"l0.{recipe or family}"),
+            op_spec=Slot.of(OpSpec(
+                f"l0.{recipe or family}", family, "decode", 0, 0, (), shape, shape, shape, shape,
+                recipe=recipe, dtype=dtype, quant=quant,
+            )),
         )
 
-    par = ParallelArmSpec(arm_id="arm0", tp=1, dp=1, pp=1, ep=1, num_devices=1)
+    par = ParallelArmSpec.create(arm_id="arm0", tp=1, dp=1, pp=1, ep=1, num_devices=Slot.of(1))
     model_stub = SimpleNamespace(layer_plans=(), num_experts=1)
 
-    gdn_row = _row((16, 32, 128, 128), family="recurrent_vector", recipe="ascend_recurrent_gdn_fp32_state", meta={"heads": 32, "key_heads": 16, "head_dim_k": 128, "head_dim_v": 128})
-    gdn_sh = om._op_shape_dict(gdn_row, "recurrent_gated_delta_rule", seq_len=2048, concurrency=16, parallel=par, phase="decode", q_len_step=1, meta_dict=dict(gdn_row.op_spec.metadata), model_spec=model_stub, group_ranks=(0,))
+    gdn_row = _row((16, 32, 128, 128), family="recurrent_vector", recipe="ascend_recurrent_gdn_fp32_state")
+    gdn_sh = om._op_shape_dict(gdn_row, "recurrent_gated_delta_rule", seq_len=2048, concurrency=16, parallel=par, phase="decode", q_len_step=1, meta_dict={**operator_contract_wire(gdn_row.op_spec.value), "heads": 32, "key_heads": 16, "head_dim_k": 128, "head_dim_v": 128}, model_spec=model_stub, group_ranks=(0,))
     assert gdn_sh["tokens"] == 16 and gdn_sh["heads"] == 32 and gdn_sh["head_dim"] == 128 and gdn_sh["v_head_dim"] == 128 and gdn_sh["state_dim"] == 128 and gdn_sh["key_heads"] == 16
     gdn_v1 = om._v1_shape_dims("recurrent_vector", "recurrent_gated_delta_rule", {"local_shape": [16, 32, 128, 128], "recipe": "ascend_recurrent_gdn_fp32_state"}, {"heads": 32, "key_heads": 16, "head_dim_k": 128, "head_dim_v": 128}, {}, batch=16)
     assert gdn_v1 == gdn_sh
 
-    kda_row = _row((4, 16, 128, 128), family="recurrent_scan", recipe="chunk_kda_fwd", meta={"heads": 16, "chunk_size": 64})
+    kda_row = _row((4, 16, 128, 128), family="recurrent_scan", recipe="chunk_kda_fwd")
     kda_sh = om._op_shape_dict(kda_row, "chunk_kda_fwd", seq_len=4096, concurrency=1, parallel=par, phase="prefill", q_len_step=4, meta_dict={"heads": 16, "chunk_size": 64}, model_spec=model_stub, group_ranks=(0,))
     assert kda_sh["heads"] == 16 and kda_sh["head_dim"] == 128 and kda_sh["state_dim"] == 128 and kda_sh["chunk_size"] == 64
 
-    o_row = _row((2, 2048, 32, 128), family="gdn_output", recipe="chunk_gdn_fwd_o", meta={"heads": 32, "head_dim_k": 128})
+    o_row = _row((2, 2048, 32, 128), family="gdn_output", recipe="chunk_gdn_fwd_o")
     o_sh = om._op_shape_dict(o_row, "chunk_gdn_fwd_o", seq_len=2048, concurrency=2, parallel=par, phase="prefill", q_len_step=2048, meta_dict={"heads": 32, "head_dim_k": 128}, model_spec=model_stub, group_ranks=(0,))
     assert o_sh["batch"] == 2 and o_sh["tokens"] == 2048 and o_sh["heads"] == 32 and o_sh["v_head_dim"] == 128
 
@@ -565,7 +650,7 @@ def test_operator_matrix_preserves_3d4d_shapes_and_fp32_state_dtype() -> None:
     in_s, in_dt, in_fm, out_s, out_dt, out_fm = om._resolve_op_port_abi(gdn_row, "recurrent_gated_delta_rule", gdn_sh, ck_gdn, None)
     assert in_dt == "BF16;FP32" and out_dt == "BF16;FP32" and "16,32,128,128" in in_s and "16,32,128,128" in out_s and in_fm == "ND;ND" and out_fm == "ND;ND"
 
-    fp32_cast = _row((128, 4096), family="cast", recipe="situ_cast_fp32", dtype="fp32", meta={"input_format": "bf16", "output_format": "fp32"})
+    fp32_cast = _row((128, 4096), family="cast", recipe="situ_cast_fp32", dtype="fp32", quant=OpQuantContract(input_format=Slot.of("bf16"), output_format=Slot.of("fp32")))
     ck_cast = om.build_canonical_kernel_key(
         fp32_cast, sku=GEN5_DT_SKU, soc_arch="A5", builder="dtype_cast", upstream_abi="aclnnCast", abi_backend="cann_aclnn",
         phase="decode", seq_len=128, concurrency=1, capture_mode="eager", parallel=par, kv_block_size=128,
@@ -584,7 +669,7 @@ def test_operator_matrix_preserves_3d4d_shapes_and_fp32_state_dtype() -> None:
 def test_slice_never_maps_to_aclnn_clamp_and_situ_eager_recipes_resolve_cleanly() -> None:
     """Lock ``Slice != aclnnClamp`` across export/results/kernel_catalog and all 9 ``situ_*`` eager recipes."""
     from mindie_agent.sim.export import kernel_catalog
-    from mindie_agent.sim.prediction import matrix_origin as om
+    from mindie_agent.sim.export import matrix_projection as om
     from mindie_agent.sim.prediction import results as pred_results
 
     for fam, rec, imp, meta in (

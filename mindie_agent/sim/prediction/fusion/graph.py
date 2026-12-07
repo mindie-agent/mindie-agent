@@ -22,12 +22,16 @@
 """
 from __future__ import annotations
 
-from collections import deque
-from dataclasses import dataclass
 import math
-from typing import Any, Iterable, Mapping
+from collections import deque
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from functools import cached_property
+from typing import TypedDict
 
-from mindie_agent.sim.schema.common import ModelingError, dtype_bytes as _canonical_dtype_bytes
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.common import dtype_bytes as _canonical_dtype_bytes
 
 TILE_ROWS = (1, 2, 4, 8, 16, 32, 64)
 UB_ALIGNMENT = 32
@@ -88,7 +92,7 @@ class TensorValue:
     alias_of: str | None = None
     state_key: str = ""
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if not self.value_id or not self.dtype or not self.shape:
             raise FeasibilityError("tensor_identity_and_shape_required")
         if any(dim < 0 for dim in self.shape) or self.alignment_bytes < 1:
@@ -131,7 +135,13 @@ def local_nbytes(value: TensorValue, tensor_parallel: int = 1) -> int:
     return (value.nbytes + tensor_parallel - 1) // tensor_parallel
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
+class ResourceWork:
+    resource: str
+    amount: float
+
+
+@dataclass(frozen=True, slots=True)
 class OpNode:
     """A typed semantic operator projected from one selected ``OpSpec``.
 
@@ -144,14 +154,15 @@ class OpNode:
     inputs: tuple[str, ...]
     outputs: tuple[str, ...]
     deps: tuple[str, ...] = ()
-    params: tuple[tuple[str, Any], ...] = ()
     stream: str = "main"
     stage: int = 0
     phase: str = "decode"
     collective: bool = False
     capture_boundary: str = ""
     state_effect: str = ""
-    work: tuple[tuple[str, float], ...] = ()
+    state_key: Slot[str] = EMPTY_SLOT
+    unversioned_state: bool = False
+    work: tuple[ResourceWork, ...] = ()
     family: str = ""
     source_boundary: str = ""
     dtype: str = ""
@@ -166,7 +177,7 @@ class OpNode:
     #: replace it with a synthetic fused chain.
     opaque: bool = False
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if not self.op_id or not self.kind:
             raise FeasibilityError("operator_identity_required")
         if self.resource not in {"vector", "cube", "mix", "host"}:
@@ -177,14 +188,11 @@ class OpNode:
             raise FeasibilityError(f"operator_numerical_policy_invalid:{self.op_id}")
         if self.priority < 0 or self.owner < 0:
             raise FeasibilityError(f"operator_priority_or_owner_invalid:{self.op_id}")
-        if any(amount < 0 or not math.isfinite(amount) for _, amount in self.work):
+        if any(entry.amount < 0 or not math.isfinite(entry.amount) for entry in self.work):
             raise FeasibilityError(f"operator_work_invalid:{self.op_id}")
 
-    def param(self, name: str, default: Any = None) -> Any:
-        return dict(self.params).get(name, default)
-
     def work_dict(self) -> dict[str, float]:
-        return dict(self.work)
+        return {entry.resource: entry.amount for entry in self.work}
 
 
 @dataclass(frozen=True)
@@ -193,26 +201,26 @@ class Constraint:
     status: str
     detail: str
 
-    def record(self) -> dict:
+    def record(self) -> dict[str, str]:
         return {"name": self.name, "status": self.status, "detail": self.detail}
 
 
-def state_ports(graph: "TypedGraph", op: OpNode) -> tuple[str, ...]:
+def state_ports(graph: TypedGraph, op: OpNode) -> tuple[str, ...]:
     """State-typed input/output values touched by ``op``."""
     return tuple(v for v in (*op.inputs, *op.outputs)
                  if graph.values[v].is_state or graph.values[v].role in STATE_ROLES)
 
 
-def state_keys(graph: "TypedGraph", op: OpNode) -> tuple[str, ...]:
+def state_keys(graph: TypedGraph, op: OpNode) -> tuple[str, ...]:
     keys = {graph.values[v].state_key for v in state_ports(graph, op)
             if graph.values[v].state_key}
-    key = op.param("state_key")
-    if isinstance(key, str) and key:
+    key = op.state_key.value_or("")
+    if key:
         keys.add(key)
     return tuple(sorted(keys))
 
 
-def _state_read_versions(graph: "TypedGraph", op: OpNode) -> dict[str, int | None]:
+def _state_read_versions(graph: TypedGraph, op: OpNode) -> dict[str, int | None]:
     """Version observed by each state target's read port, compared per key.
 
     A node may touch several unrelated state targets in one instruction; there
@@ -220,8 +228,7 @@ def _state_read_versions(graph: "TypedGraph", op: OpNode) -> dict[str, int | Non
     observed version so ``{a: 7, b: 1}`` never compares ``7`` with ``1``.
     """
     versions: dict[str, int | None] = {}
-    declared_key = op.param("state_key")
-    fallback = declared_key if isinstance(declared_key, str) else ""
+    fallback = op.state_key.value_or("")
     for value_id in op.inputs:
         value = graph.values[value_id]
         if not value.is_state:
@@ -235,11 +242,10 @@ def _state_read_versions(graph: "TypedGraph", op: OpNode) -> dict[str, int | Non
     return versions
 
 
-def _state_write_versions(graph: "TypedGraph", op: OpNode) -> dict[str, int | None]:
+def _state_write_versions(graph: TypedGraph, op: OpNode) -> dict[str, int | None]:
     """Version produced by each state target's write port, compared per key."""
     versions: dict[str, int | None] = {}
-    declared_key = op.param("state_key")
-    fallback = declared_key if isinstance(declared_key, str) else ""
+    fallback = op.state_key.value_or("")
     for value_id in op.outputs:
         value = graph.values[value_id]
         if not value.is_state:
@@ -253,7 +259,7 @@ def _state_write_versions(graph: "TypedGraph", op: OpNode) -> dict[str, int | No
     return versions
 
 
-def _forward_edges(graph: "TypedGraph") -> dict[str, set[str]]:
+def _forward_edges(graph: TypedGraph) -> dict[str, set[str]]:
     edges: dict[str, set[str]] = {op_id: set() for op_id in graph.ops}
     consumers: dict[str, list[str]] = {}
     for op in graph.ops.values():
@@ -270,7 +276,7 @@ def _forward_edges(graph: "TypedGraph") -> dict[str, set[str]]:
     return edges
 
 
-def _reachable(edges: Mapping[str, set[str]], starts: Iterable[str]) -> set[str]:
+def _reachable(edges: Mapping[str, Iterable[str]], starts: Iterable[str]) -> set[str]:
     seen: set[str] = set()
     stack = list(starts)
     while stack:
@@ -279,6 +285,30 @@ def _reachable(edges: Mapping[str, set[str]], starts: Iterable[str]) -> set[str]
                 seen.add(nxt)
                 stack.append(nxt)
     return seen
+
+
+_GraphStamp = tuple[
+    tuple[tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...]], ...],
+    tuple[str, ...],
+    tuple[str, ...],
+]
+
+
+class _GraphIndex(TypedDict):
+    consumers: dict[str, tuple[str, ...]]
+    successors: dict[str, tuple[str, ...]]
+    predecessors: dict[str, tuple[str, ...]]
+    fwd_edges: dict[str, tuple[str, ...]]
+    rev_edges: dict[str, tuple[str, ...]]
+    topo_order: tuple[str, ...] | None
+    topo_rank: dict[str, int] | None
+    public_set: frozenset[str]
+    value_rank: dict[str, int]
+
+
+@dataclass
+class _GraphIndexCache:
+    entry: tuple[_GraphStamp, _GraphIndex] | None = None
 
 
 @dataclass(frozen=True)
@@ -291,7 +321,7 @@ class TypedGraph:
     provenance: str = "typed_projection"
     external_inputs: tuple[str, ...] = ()
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if self.rows < 1 or not self.ops or not isinstance(self.values, Mapping):
             raise FeasibilityError("graph_requires_rows_values_and_operators")
 
@@ -335,7 +365,7 @@ class TypedGraph:
         for op in self.ops.values():
             ports = state_ports(self, op)
             stateful = bool(ports) or op.kind in STATE_KINDS
-            unversioned = bool(op.param("unversioned_state"))
+            unversioned = op.unversioned_state
             if stateful and not op.state_effect and not unversioned:
                 raise FeasibilityError(f"state_effect_missing:{op.op_id}")
             if not stateful and op.state_effect and not unversioned:
@@ -390,13 +420,14 @@ class TypedGraph:
                 for second in members:
                     if first == second or second not in reach[first]:
                         continue
-                    written = _state_write_versions(self, self.ops[first])
+                    prior_writes = _state_write_versions(self, self.ops[first])
                     reads = _state_read_versions(self, self.ops[second])
                     writes = _state_write_versions(self, self.ops[second])
                     # Check each target independently: a successor that reads
                     # ``a`` and writes ``b`` still must not move ``b`` back.
-                    for key in written.keys() & (reads.keys() | writes.keys()):
-                        version = written[key]
+                    successor_keys: set[str] = set(reads) | set(writes)
+                    for key in prior_writes.keys() & successor_keys:
+                        version = prior_writes[key]
                         if version is None:
                             continue
                         for observed in (reads.get(key), writes.get(key)):
@@ -404,6 +435,10 @@ class TypedGraph:
                                 raise FeasibilityError(
                                     "state_version_not_monotone:"
                                     f"{key}:{first}:{second}")
+
+    @cached_property
+    def _index_cache(self) -> _GraphIndexCache:
+        return _GraphIndexCache()
 
     def consumers(self, value_id: str) -> tuple[str, ...]:
         return _graph_index(self)["consumers"].get(value_id, ())
@@ -427,25 +462,27 @@ class TypedGraph:
         return ordered
 
 
-_STAMP_SLOT = 0; _INDEX_SLOT = 1
+_INDEX_SLOT = 1
 
 
-def _graph_index(graph: TypedGraph) -> dict[str, Any]:
+def _graph_index(graph: TypedGraph) -> _GraphIndex:
     stamp = (
         tuple((op_id, op.inputs, op.outputs, op.deps)
               for op_id, op in graph.ops.items()),
         tuple(graph.values.keys()),
         graph.public_outputs,
     )
-    cached = getattr(graph, "_cached_idx", None)
-    if cached is not None and cached[_STAMP_SLOT] == stamp:
-        return cached[_INDEX_SLOT]
+    cached = graph._index_cache.entry
+    if cached is not None:
+        cached_stamp, cached_index = cached
+        if cached_stamp == stamp:
+            return cached_index
     consumers_lists: dict[str, list[str]] = {}
     dep_children: dict[str, list[str]] = {}
     for op in graph.ops.values():
-        for value_id in dict.fromkeys(op.inputs):
+        for value_id in {value_id: None for value_id in op.inputs}:
             consumers_lists.setdefault(value_id, []).append(op.op_id)
-        for dep in dict.fromkeys(op.deps):
+        for dep in {dep: None for dep in op.deps}:
             if dep in graph.ops and dep != op.op_id:
                 dep_children.setdefault(dep, []).append(op.op_id)
     consumers = {vid: tuple(ops) for vid, ops in consumers_lists.items()}
@@ -496,7 +533,7 @@ def _graph_index(graph: TypedGraph) -> dict[str, Any]:
     topo_order = tuple(ordered) if len(ordered) == len(graph.ops) else None
     topo_rank = ({op_id: idx for idx, op_id in enumerate(topo_order)}
                  if topo_order is not None else None)
-    idx = {
+    idx: _GraphIndex = {
         "consumers": consumers,
         "successors": successors,
         "predecessors": predecessors,
@@ -507,7 +544,7 @@ def _graph_index(graph: TypedGraph) -> dict[str, Any]:
         "public_set": frozenset(graph.public_outputs),
         "value_rank": {vid: i for i, vid in enumerate(graph.values)},
     }
-    object.__setattr__(graph, "_cached_idx", (stamp, idx))
+    graph._index_cache.entry = (stamp, idx)
     return idx
 
 

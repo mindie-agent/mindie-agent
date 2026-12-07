@@ -24,10 +24,12 @@
 """
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
 import math
+from collections.abc import Iterable, Mapping, Sequence
 from types import MappingProxyType
+from typing import TYPE_CHECKING, TypedDict, Unpack
+
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 
 from .contracts import (
     AllocationBinding,
@@ -37,10 +39,46 @@ from .contracts import (
     EventKey,
     GrantResult,
     LocalBoundaryToken,
+    OccurrenceKey,
     PoolKey,
     ReaderKey,
     ReleaseResult,
+    _ByteRange,
+    _Grant,
 )
+from .contracts import (
+    BackingRecord as BackingRecord,
+)
+from .contracts import (
+    LedgerError as LedgerError,
+)
+from .contracts import (
+    ReaderLease as ReaderLease,
+)
+from .contracts import (
+    normalise_ranges as normalise_ranges,
+)
+from .contracts import (
+    ranges_bytes as ranges_bytes,
+)
+from .contracts import (
+    union_ranges as union_ranges,
+)
+from .engine_types import Event
+
+if TYPE_CHECKING:
+    from .state import RuntimeState
+
+_LedgerEvent = Event | EventKey | LocalBoundaryToken
+
+
+class _ReaderOptions(TypedDict, total=False):
+    expected_generation: int
+
+
+class _ReleaseOptions(_ReaderOptions, total=False):
+    after: _LedgerEvent
+
 
 __all__ = [
     "BackingRecord",
@@ -53,191 +91,32 @@ __all__ = [
 ]
 
 
-class LedgerError(ValueError):
-    """Explicit ledger protocol violation with a stable reason token."""
-
-    def __init__(self, reason: str):
-        super().__init__(reason)
-        self.reason = reason
-
-
-def normalise_ranges(
-    ranges: Iterable[object] | None,
-    *,
-    extent: float = 0.0,
-) -> tuple[tuple[int, int], ...]:
-    """Canonical sorted disjoint half-open integer byte intervals.
-
-    ``None``/empty means ``[0, floor(extent))``.  Adjacent and overlapping
-    intervals are merged; zero-width intervals are dropped.  All bounds must
-    be finite, non-negative and integral byte positions.
-    """
-    if extent < 0 or not math.isfinite(float(extent)):
-        raise LedgerError("range_extent_invalid")
-    if ranges is None:
-        limit = int(math.floor(float(extent)))
-        return ((0, limit),) if limit > 0 else ()
-    items = tuple(ranges)
-    if not items:
-        limit = int(math.floor(float(extent)))
-        return ((0, limit),) if limit > 0 else ()
-    parsed: list[tuple[int, int]] = []
-    for item in items:
-        try:
-            lo, hi = item
-        except (TypeError, ValueError):
-            raise LedgerError("range_pair_invalid") from None
-        for bound in (lo, hi):
-            if isinstance(bound, bool) or not isinstance(bound, (int, float)):
-                raise LedgerError("range_bound_invalid")
-            if not math.isfinite(float(bound)) or float(bound) < 0:
-                raise LedgerError("range_bound_invalid")
-            if float(bound) != math.floor(float(bound)):
-                raise LedgerError("range_bound_not_integral")
-        start, end = int(lo), int(hi)
-        if end < start:
-            raise LedgerError("range_reversed")
-        if end > start:
-            parsed.append((start, end))
-    if not parsed:
-        return ()
-    parsed.sort()
-    merged: list[tuple[int, int]] = []
-    for start, end in parsed:
-        if merged and start <= merged[-1][1]:
-            previous = merged[-1]
-            if end > previous[1]:
-                merged[-1] = (previous[0], end)
-        else:
-            merged.append((start, end))
-    return tuple(merged)
-
-
-def ranges_bytes(ranges: Iterable[tuple[int, int]]) -> int:
-    return sum(int(hi) - int(lo) for lo, hi in ranges)
-
-
-def union_ranges(
-    ranges: Iterable[tuple[int, int]],
-) -> tuple[tuple[int, int], ...]:
-    return normalise_ranges(ranges)
-
-
-def _event_key(state, event, *, generation: int = 0) -> EventKey:
-    if event is None:
-        raise LedgerError("event_required")
-    key = getattr(event, "key", None)
-    if isinstance(key, EventKey):
-        return key
-    sequence = getattr(event, "sequence", None)
-    if isinstance(sequence, bool) or not isinstance(sequence, int):
+def _event_key(state: RuntimeState, event: _LedgerEvent) -> EventKey:
+    if isinstance(event, EventKey):
+        return event
+    sequence = event.sequence
+    if isinstance(sequence, bool):
         raise LedgerError("event_sequence_invalid")
-    event_uid = getattr(event, "runtime_uid", None)
-    if not isinstance(event_uid, str) or not event_uid:
-        if isinstance(event, LocalBoundaryToken):
-            state_uid = str(getattr(state, "uid", "") or "")
-            if not state_uid:
-                raise LedgerError("event_runtime_uid_missing")
-            event_uid = f"local_boundary:{state_uid}"
+    event_uid = event.runtime_uid
+    if not event_uid:
+        if isinstance(event, LocalBoundaryToken) and state.uid:
+            event_uid = f"local_boundary:{state.uid}"
         else:
             raise LedgerError("event_runtime_uid_missing")
-    return EventKey(
-        runtime_uid=str(event_uid), sequence=sequence,
-        generation=int(getattr(event, "generation", generation) or generation),
-    )
+    return EventKey(runtime_uid=event_uid, sequence=sequence)
 
 
-def _event_done(event) -> bool:
-    if event is None:
-        return False
-    if bool(getattr(event, "done", False)):
-        return True
-    return getattr(event, "time", None) is not None
+def _event_done(event: _LedgerEvent) -> bool:
+    return isinstance(event, (Event, LocalBoundaryToken)) and event.done
 
 
-def _finite2(value, reason: str) -> float:
+def _finite2(value: float, reason: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise LedgerError(reason)
     number = float(value)
     if not math.isfinite(number) or number < 0.0:
         raise LedgerError(reason)
     return number
-
-
-@dataclass(slots=True)
-class BackingRecord:
-    """One physical backing: canonical union plus its live holders and active reader pins.
-
-    ``segments`` is an ordered disjoint list of ``(lo, hi)``; ``holders`` maps
-    an AllocationKey to its normalised ranges and ``reader_pins`` pins byte
-    ranges for active reader leases (including aliases). Bytes are counted once
-    per backing regardless of how many holders or readers reference the same range.
-    """
-
-    key: BackingKey
-    pool: PoolKey
-    holders: dict[AllocationKey, tuple[tuple[int, int], ...]] = field(
-        default_factory=dict)
-    reader_pins: dict[ReaderKey, tuple[tuple[int, int], ...]] = field(
-        default_factory=dict)
-    segments: tuple[tuple[int, int], ...] = ()
-    parent: AllocationKey | None = None
-
-    @property
-    def used_bytes(self) -> int:
-        return ranges_bytes(self.segments)
-
-    def coverage(self) -> int:
-        return self.used_bytes
-
-    def contains(self, ranges: tuple[tuple[int, int], ...]) -> bool:
-        return all(
-            any(start >= lo and end <= hi for lo, hi in self.segments)
-            for start, end in ranges
-        )
-
-    def rebuild(self) -> int:
-        parts = [
-            *(part for value in self.holders.values() for part in value),
-            *(part for value in self.reader_pins.values() for part in value),
-        ]
-        before = self.used_bytes
-        self.segments = union_ranges(parts)
-        return self.used_bytes - before
-
-
-@dataclass(slots=True)
-class ReaderLease:
-    key: ReaderKey
-    allocation: AllocationKey
-    backing: BackingKey | None
-    ranges: tuple[tuple[int, int], ...]
-    active: bool = True
-
-
-@dataclass(slots=True)
-class _Grant:
-    key: AllocationKey
-    pool: PoolKey
-    amount: float
-    backing: BackingKey | None
-    ranges: tuple[tuple[int, int], ...]
-    holder: str
-    access: str
-    storage: str
-    acquired_generation: int
-    acquire: bool
-    reservation_parent: AllocationKey | None
-    acquired_at: EventKey
-    last_use: EventKey | None = None
-    last_use_done: bool = False
-    pending_uses: set[EventKey] = field(default_factory=set)
-    readers: set[ReaderKey] = field(default_factory=set)
-    children: set[AllocationKey] = field(default_factory=set)
-    children_pool_bytes: float = 0.0
-    released: bool = False
-    deferred: bool = False
-
 
 
 class Ledger:
@@ -250,19 +129,16 @@ class Ledger:
 
     # ------------------------------------------------------------- domains
     @staticmethod
-    def domains(state) -> Mapping[str, CapacityDomainState]:
-        domains = getattr(state, "capacity_domains", None)
-        if domains is None:
-            raise LedgerError("runtime_state_requires_capacity_domains")
-        return domains
+    def domains(state: RuntimeState) -> dict[str, CapacityDomainState]:
+        return state.capacity_domains
 
     @classmethod
     def ensure_domain(
         cls,
-        state,
+        state: RuntimeState,
         domain_id: str,
         *,
-        capacities: Mapping[PoolKey, float] | None = None,
+        capacities: Mapping[PoolKey, float] = MappingProxyType({}),
         adopt: bool = True,
     ) -> CapacityDomainState:
         """Create/return the one domain owned by this runtime or a detached one.
@@ -273,13 +149,13 @@ class Ledger:
         if not isinstance(domain_id, str) or not domain_id:
             raise LedgerError("domain_id_invalid")
         domains = cls.domains(state)
-        runtime_uid = str(getattr(state, "uid", "") or "")
+        runtime_uid = state.uid
         domain = domains.get(domain_id)
         if domain is None:
             domain = CapacityDomainState(domain_id=domain_id)
             domains[domain_id] = domain
         owner = domain.owner_runtime_uid
-        if adopt and owner is not None and runtime_uid and owner != runtime_uid:
+        if adopt and owner and runtime_uid and owner != runtime_uid:
             raise LedgerError("memory_runtime_conflict")
         if adopt and runtime_uid:
             domain.owner_runtime_uid = runtime_uid
@@ -294,14 +170,14 @@ class Ledger:
         return domain
 
     @classmethod
-    def adopt(cls, state, domain: CapacityDomainState) -> CapacityDomainState:
+    def adopt(cls, state: RuntimeState, domain: CapacityDomainState) -> CapacityDomainState:
         """Adopt a detached Memory domain once, without copying its payload."""
         if not isinstance(domain, CapacityDomainState):
             raise LedgerError("capacity_domain_required")
         domains = cls.domains(state)
-        runtime_uid = str(getattr(state, "uid", "") or "")
+        runtime_uid = state.uid
         owner = domain.owner_runtime_uid
-        if owner is not None and runtime_uid and owner != runtime_uid:
+        if owner and runtime_uid and owner != runtime_uid:
             raise LedgerError("memory_runtime_conflict")
         existing = domains.get(domain.domain_id)
         if existing is not None and existing is not domain:
@@ -312,7 +188,7 @@ class Ledger:
         return domain
 
     @staticmethod
-    def _domain_for_pool(state, pool: PoolKey) -> CapacityDomainState:
+    def _domain_for_pool(state: RuntimeState, pool: PoolKey) -> CapacityDomainState:
         domains = Ledger.domains(state)
         exact = domains.get(pool.physical_domain)
         if exact is not None:
@@ -320,12 +196,12 @@ class Ledger:
         raise LedgerError("capacity_domain_missing")
 
     @staticmethod
-    def _find_grant(state, allocation: AllocationKey):
+    def _find_grant(state: RuntimeState, allocation: AllocationKey) -> Slot[tuple[CapacityDomainState, _Grant]]:
         for domain in Ledger.domains(state).values():
             grant = domain.grants.get(allocation)
             if grant is not None:
-                return domain, grant
-        return None, None
+                return Slot.of((domain, grant))
+        return EMPTY_SLOT
 
     @staticmethod
     def _stage_backing_delta(
@@ -338,21 +214,21 @@ class Ledger:
         deltas: dict[tuple[str, PoolKey], float],
         prepared: Sequence[tuple[CapacityDomainState, _Grant]] = (),
     ) -> None:
-        if item.backing is None:
-            if item.reservation_parent is not None:
+        if not item.backing.present:
+            if item.reservation_parent.present:
                 raise LedgerError("reservation_parent_requires_backing")
             delta = amount if item.acquire else 0.0
             slot = (domain.domain_id, item.pool)
             deltas[slot] = deltas.get(slot, 0.0) + float(delta)
             return
-        if item.backing.generation != grant.key.generation:
+        if item.backing.value.generation != grant.key.generation:
             raise LedgerError("backing_generation_mismatch")
-        record = backings.get(item.backing)
+        record = backings.get(item.backing.value)
         if record is None:
-            live = domain.backings.get(item.backing)
+            live = domain.backings.get(item.backing.value)
             if live is None:
-                record = BackingRecord(key=item.backing, pool=item.pool,
-                                       parent=item.reservation_parent)
+                record = BackingRecord(key=item.backing.value, pool=item.pool,
+                                       parent=grant.reservation_parent)
             else:
                 if live.pool != item.pool:
                     raise LedgerError("backing_pool_mismatch")
@@ -361,19 +237,19 @@ class Ledger:
                     holders=dict(live.holders),
                     reader_pins=dict(live.reader_pins),
                     segments=live.segments, parent=live.parent)
-            backings[item.backing] = record
+            backings[item.backing.value] = record
         elif record.pool != item.pool:
             raise LedgerError("backing_pool_mismatch")
-        if record.parent is not None and item.reservation_parent != record.parent:
+        if record.parent.present and grant.reservation_parent != record.parent:
             raise LedgerError("backing_parent_mismatch")
-        if item.reservation_parent is not None:
-            parent = domain.grants.get(item.reservation_parent)
+        if item.reservation_parent.present:
+            parent = domain.grants.get(item.reservation_parent.value)
             if parent is None:
                 parent = next(
-                    (g for d, g in prepared if d is domain and g.key == item.reservation_parent),
+                    (g for d, g in prepared if d is domain and g.key == item.reservation_parent.value),
                     None,
                 )
-            if parent is None or parent.backing != item.backing:
+            if parent is None or parent.backing != grant.backing:
                 raise LedgerError("reservation_parent_invalid")
             if not ranges:
                 raise LedgerError("reservation_slice_empty")
@@ -396,11 +272,11 @@ class Ledger:
     @classmethod
     def try_acquire(
         cls,
-        state,
+        state: RuntimeState,
         batch: Sequence[AllocationBinding],
         *,
-        holder,
-        at,
+        holder: str | OccurrenceKey,
+        at: _LedgerEvent,
     ) -> GrantResult:
         """Atomically acquire a complete batch or change nothing.
 
@@ -438,16 +314,14 @@ class Ledger:
                 raise LedgerError("allocation_already_granted")
             amount = _finite2(item.amount, "allocation_amount_invalid")
             ranges = normalise_ranges(item.byte_ranges, extent=amount)
-            if item.backing is not None and not isinstance(
-                    item.backing, BackingKey):
+            if item.backing.present and not isinstance(
+                    item.backing.value, BackingKey):
                 raise LedgerError("backing_key_required")
-            last_use_key = (_event_key(state, item.last_use)
-                            if item.last_use is not None else None)
-            last_use_done = (_event_done(item.last_use)
-                             if item.last_use is not None else False)
+            last_use_key = Slot.of(_event_key(state, item.last_use.value)) if item.last_use.present else EMPTY_SLOT
+            last_use_done = (_event_done(item.last_use.value)
+                             if item.last_use.present else False)
             pending_uses = (
-                {last_use_key}
-                if (last_use_key is not None and not last_use_done) else set()
+                {last_use_key.value} if last_use_key.present and not last_use_done else set()
             )
             grant = _Grant(
                 key=key,
@@ -479,15 +353,14 @@ class Ledger:
             if capacity is None:
                 capacity = math.inf
             if current + delta > float(capacity) + max(
-                    1e-9, abs(float(capacity)) * 1e-12):
-                if pool not in blocked:
-                    blocked.append(pool)
+                    1e-9, abs(float(capacity)) * 1e-12) and pool not in blocked:
+                blocked.append(pool)
         if blocked:
             return GrantResult(
                 granted=False,
                 blocked_pools=tuple(blocked),
                 epoch=min(domain.epoch for domain in domains),
-                reason="capacity_exceeded",
+                reason=Slot.of("capacity_exceeded"),
             )
 
         # Commit all components.
@@ -498,8 +371,8 @@ class Ledger:
             domain.backings[backing] = record
         for domain, grant in prepared:
             domain.grants[grant.key] = grant
-            if grant.reservation_parent is not None:
-                parent = domain.grants.get(grant.reservation_parent)
+            if grant.reservation_parent.present:
+                parent = domain.grants.get(grant.reservation_parent.value)
                 if parent is not None:
                     parent.children.add(grant.key)
         by_domain: dict[str, CapacityDomainState] = {
@@ -517,29 +390,33 @@ class Ledger:
             granted=True,
             allocations=tuple(item.key for item in items),
             epoch=min(domain.epoch for domain in domains),
-            reason="granted",
+            reason=Slot.of("granted"),
         )
 
     # ------------------------------------------------------------- readers
     @classmethod
     def retain_reader(
         cls,
-        state,
+        state: RuntimeState,
         allocation: AllocationKey,
         *,
-        reader,
-        ranges=(),
-        expected_generation: int | None = None,
+        reader: _LedgerEvent,
+        ranges: Iterable[_ByteRange] = (),
+        **options: Unpack[_ReaderOptions],
     ) -> ReaderKey:
         """Register a real reader lease before the consumer can start."""
-        domain, grant = cls._find_grant(state, allocation)
-        if grant is None or grant.released:
+        location = cls._find_grant(state, allocation)
+        if not location.present:
             raise LedgerError("allocation_not_live")
+        domain, grant = location.value
+        if grant.released:
+            raise LedgerError("allocation_not_live")
+        expected_generation = options.get("expected_generation")
         if (expected_generation is not None
                 and int(expected_generation) != int(allocation.generation)):
             raise LedgerError("generation_mismatch")
         event_key = _event_key(state, reader)
-        extent = grant.amount if grant.backing is None else 0.0
+        extent = grant.amount if not grant.backing.present else 0.0
         requested = normalise_ranges(ranges, extent=extent)
         if requested:
             if grant.ranges:
@@ -551,8 +428,8 @@ class Ledger:
                 raise LedgerError("reader_ranges_outside_allocation")
         else:
             requested = grant.ranges
-        if grant.backing is not None and requested:
-            record = domain.backings.get(grant.backing)
+        if grant.backing.present and requested:
+            record = domain.backings.get(grant.backing.value)
             if record is None:
                 raise LedgerError("backing_not_live")
             if not record.contains(requested):
@@ -567,8 +444,8 @@ class Ledger:
             key=key, allocation=allocation, backing=grant.backing,
             ranges=requested)
         grant.readers.add(key)
-        if grant.backing is not None and requested:
-            record = domain.backings[grant.backing]
+        if grant.backing.present and requested:
+            record = domain.backings[grant.backing.value]
             record.reader_pins[key] = requested
             record.rebuild()
         domain.epoch += 1
@@ -596,11 +473,12 @@ class Ledger:
         return tuple(totals.items())
 
     @classmethod
-    def retire_reader(cls, state, reader: ReaderKey) -> ReleaseResult:
+    def retire_reader(cls, state: RuntimeState, reader: ReaderKey) -> ReleaseResult:
         """End a real reader lease and complete any unblocked deferred release."""
-        domain, grant = cls._find_grant(state, reader.allocation)
-        if grant is None:
+        location = cls._find_grant(state, reader.allocation)
+        if not location.present:
             raise LedgerError("allocation_not_live")
+        domain, grant = location.value
         lease = domain.readers.get(reader)
         if lease is None or not lease.active:
             raise LedgerError("reader_not_live")
@@ -608,13 +486,13 @@ class Ledger:
         del domain.readers[reader]
         grant.readers.discard(reader)
         freed: list[tuple[PoolKey, float]] = []
-        if lease.backing is not None:
-            record = domain.backings.get(lease.backing)
+        if lease.backing.present:
+            record = domain.backings.get(lease.backing.value)
             if record is not None and reader in record.reader_pins:
                 record.reader_pins.pop(reader, None)
                 freed_bytes = -record.rebuild()
                 if not record.holders and not record.reader_pins:
-                    domain.backings.pop(lease.backing, None)
+                    domain.backings.pop(lease.backing.value, None)
                 if freed_bytes > 0:
                     current = float(domain.current.get(record.pool, 0.0))
                     domain.current[record.pool] = max(0.0, current - float(freed_bytes))
@@ -634,7 +512,7 @@ class Ledger:
         return result
 
     @classmethod
-    def settle(cls, state, completed: Iterable[object] = ()) -> tuple[ReleaseResult, ...]:
+    def settle(cls, state: RuntimeState, completed: Iterable[_LedgerEvent] = ()) -> tuple[ReleaseResult, ...]:
         """Complete deferred releases whose last-use events are really done."""
         done = set()
         for event in completed:
@@ -644,7 +522,7 @@ class Ledger:
             for grant in tuple(domain.grants.values()):
                 if grant.pending_uses and done:
                     grant.pending_uses.difference_update(done)
-                if not grant.pending_uses and grant.last_use is not None:
+                if not grant.pending_uses and grant.last_use.present:
                     grant.last_use_done = True
             progressed = True
             while progressed:
@@ -660,34 +538,35 @@ class Ledger:
     @classmethod
     def release(
         cls,
-        state,
+        state: RuntimeState,
         allocation: AllocationKey,
-        *,
-        after,
-        expected_generation: int | None = None,
+        **options: Unpack[_ReleaseOptions],
     ) -> ReleaseResult:
         """Release one allocation exactly once; stale generations are rejected."""
         if not isinstance(allocation, AllocationKey):
             raise LedgerError("allocation_key_required")
-        domain, grant = cls._find_grant(state, allocation)
-        if grant is None:
+        location = cls._find_grant(state, allocation)
+        if not location.present:
             return ReleaseResult(released=False, epoch=0)
+        domain, grant = location.value
+        expected_generation = options.get("expected_generation")
         if (expected_generation is not None
                 and int(expected_generation) != int(allocation.generation)):
             raise LedgerError("generation_mismatch")
         if grant.released:
             return ReleaseResult(released=False, epoch=domain.epoch)
+        after = options.get("after")
         if after is not None:
             after_key = _event_key(state, after)
             after_done = _event_done(after)
             if not after_done:
                 grant.pending_uses.add(after_key)
-                grant.last_use = after_key
+                grant.last_use = Slot.of(after_key)
                 grant.last_use_done = False
             else:
                 grant.pending_uses.discard(after_key)
                 if not grant.pending_uses:
-                    grant.last_use = after_key
+                    grant.last_use = Slot.of(after_key)
                     grant.last_use_done = True
         if grant.children or grant.readers or grant.pending_uses:
             grant.deferred = True
@@ -696,21 +575,21 @@ class Ledger:
         return cls._complete_release(state, domain, grant)
 
     @classmethod
-    def _complete_release(cls, state, domain, grant) -> ReleaseResult:
+    def _complete_release(cls, state: RuntimeState, domain: CapacityDomainState, grant: _Grant) -> ReleaseResult:
         if grant.released:
             return ReleaseResult(released=False, epoch=domain.epoch)
         freed: list[tuple[PoolKey, float]] = []
-        if grant.reservation_parent is not None:
-            parent = domain.grants.get(grant.reservation_parent)
+        if grant.reservation_parent.present:
+            parent = domain.grants.get(grant.reservation_parent.value)
             if parent is not None:
                 parent.children.discard(grant.key)
-            if grant.backing is not None:
-                record = domain.backings.get(grant.backing)
+            if grant.backing.present:
+                record = domain.backings.get(grant.backing.value)
                 if record is not None:
                     record.holders.pop(grant.key, None)
                     freed_bytes = -record.rebuild()
                     if not record.holders and not record.reader_pins:
-                        domain.backings.pop(grant.backing, None)
+                        domain.backings.pop(grant.backing.value, None)
                     if freed_bytes > 0:
                         current = float(domain.current.get(grant.pool, 0.0))
                         domain.current[grant.pool] = max(0.0, current - float(freed_bytes))
@@ -723,13 +602,13 @@ class Ledger:
                 freed = list(cls._merge_freed(freed, parent_result.freed_by_pool))
             return ReleaseResult(released=True, epoch=domain.epoch,
                                  freed_by_pool=tuple(freed))
-        if grant.backing is not None:
-            record = domain.backings.get(grant.backing)
+        if grant.backing.present:
+            record = domain.backings.get(grant.backing.value)
             if record is not None:
                 record.holders.pop(grant.key, None)
                 freed_bytes = -record.rebuild()
                 if not record.holders and not record.reader_pins:
-                    domain.backings.pop(grant.backing, None)
+                    domain.backings.pop(grant.backing.value, None)
                 current = float(domain.current.get(grant.pool, 0.0))
                 current = max(0.0, current - max(0.0, freed_bytes))
                 domain.current[grant.pool] = current
@@ -754,7 +633,7 @@ class Ledger:
 
     # ---------------------------------------------------------------- views
     @staticmethod
-    def usage(state) -> Mapping[str, Mapping[PoolKey, float]]:
+    def usage(state: RuntimeState) -> Mapping[str, Mapping[PoolKey, float]]:
         """Immutable public numeric snapshot; never exposes mutable maps."""
         return MappingProxyType({
             domain_id: MappingProxyType(dict(domain.current))
@@ -762,14 +641,14 @@ class Ledger:
         })
 
     @staticmethod
-    def peaks(state) -> Mapping[str, Mapping[PoolKey, float]]:
+    def peaks(state: RuntimeState) -> Mapping[str, Mapping[PoolKey, float]]:
         return MappingProxyType({
             domain_id: MappingProxyType(dict(domain.peaks))
             for domain_id, domain in Ledger.domains(state).items()
         })
 
     @staticmethod
-    def live(state, domain_id: str | None = None) -> Mapping[AllocationKey, str]:
+    def live(state: RuntimeState, domain_id: str = "") -> Mapping[AllocationKey, str]:
         domains = Ledger.domains(state)
         selected = ([domains[domain_id]] if domain_id in domains
                     else list(domains.values()))

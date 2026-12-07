@@ -16,15 +16,16 @@
 - Snapshot files carry precomputed metadata, term_freqs, closures, and file_sha256 pointers
   for the 535 L1–L4 units in the corpus, without embedding full Markdown bodies.
 - SnapshotManager.current() performs a single os.stat on active-pointer.json for lock-free hot swap,
-  and falls back to zero-disk-write in-memory loading when pointer is absent.
+  and falls back to in-memory indexing when the pointer is absent.
 - On-demand body reads always go through core.io.safe_read_bounded + SHA-256 verification + 8 MiB LRU.
 - Zero sqlite3 or state_store imports.
 [Timeouts & Locks] Lock-free pointer stat on hot reads; atomic os.replace on write_snapshot.
-[Side-Effect Policy] Read path (SnapshotManager.current / read_unit_body) performs zero disk writes.
+[Side-Effect Policy] The installed feed is materialized once per archive digest in the user KB home.
 """
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -39,15 +40,17 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, cast
 
-from mindie_agent.core.io import atomic_write_text, safe_read_bounded
+from mindie_agent.core.io import atomic_write_text, safe_read_bounded, sha256_file
 from mindie_agent.core.observability import record_degraded
-from mindie_agent.core.outcome import PreconditionError, StateCorruptError
+from mindie_agent.core.outcome import DrvFSUnsupportedError, PreconditionError, StateCorruptError
 from mindie_agent.core.platform import (
+    is_wsl_drvfs,
     resolve_data_home,
     strip_extended_path_prefix,
     to_win_extended_path,
 )
 from mindie_agent.knowledge.api import (
+    CORPUS_SCHEMA_VERSION,
     INDEX_SCHEMA_VERSION,
     ConditionalAvoidEntry,
     EvidenceStrength,
@@ -75,7 +78,12 @@ from mindie_agent.knowledge.model import (
     parse_unit_status,
     split_frontmatter,
 )
-from mindie_agent.knowledge.tokenizer import VocabBundle, default_vocab_bundle, load_vocab
+from mindie_agent.knowledge.tokenizer import (
+    VocabBundle,
+    default_vocab_bundle,
+    load_vocab,
+    load_vocab_members,
+)
 from mindie_agent.knowledge.uri import (
     MAX_UNIT_FILE_BYTES,
     derive_node_path,
@@ -110,6 +118,7 @@ COMPACT_FEED_MANIFEST_NAME: str = "compact-paths.json"
 COMPACT_FEED_SCHEMA_VERSION: str = "mindie-kb-compact-paths/1"
 LOCAL_REGISTRY_SCHEMA_VERSION: str = "mindie-local-registry/1"
 _MAX_COMPACT_MANIFEST_BYTES: int = 16 * 1024 * 1024
+_MAX_CORPUS_UNCOMPRESSED_BYTES: int = 256 * 1024 * 1024
 _COMPACT_CHUNK_BYTES: int = 65_536
 _WIN_ILLEGAL_ARCHIVE_CHARS: frozenset[str] = frozenset('<>:"|?*')
 CORPORA_EMPTY_WARNING: str = "corpora_empty"
@@ -137,57 +146,69 @@ def resolve_kb_root() -> Path:
 
 
 def _env_feeds_root() -> Path | None:
-    """Return read-only MINDIE_KB_FEEDS_ROOT override directory if set and existing."""
+    """Resolve an explicit filesystem override without using the working directory."""
     raw = os.environ.get("MINDIE_KB_FEEDS_ROOT")
     if not raw or not raw.strip():
         return None
     candidate = Path(raw.strip()).expanduser()
-    if not candidate.is_dir():
-        return None
+    if not candidate.is_absolute():
+        raise StateCorruptError(candidate, "MINDIE_KB_FEEDS_ROOT must be an absolute path")
     return candidate.resolve()
 
 
 def _repo_local_corpora_root() -> Path | None:
-    """Return in-repo ./corpora/ root when running from a source checkout with mindie-corpus/3."""
-    candidates: list[Path] = []
-    mod_path = Path(__file__).resolve()
-    if len(mod_path.parents) > 3:
-        candidates.append(mod_path.parents[2] / "corpora")
-    candidates.append(Path.cwd() / "corpora")
-    for cand in candidates:
-        try:
-            if (cand / "corpus-manifest.json").is_file() and (cand / "nodes").is_dir():
-                return cand.resolve()
-        except TimeoutError:
-            raise
-        except OSError:
-            continue
-    return None
+    """Locate the corpus alongside the source distribution containing this package."""
+    repo = Path(__file__).resolve().parents[2]
+    corpus = repo / "corpora"
+    return corpus if (repo / "pyproject.toml").is_file() and corpus.is_dir() else None
 
 
-def _read_manifest_corpus_version(feeds_root: Path) -> str:
-    corpus_version = "0.2.0"
+def _read_manifest_corpus_version(feeds_root: Path) -> str | None:
     manifest_path = feeds_root / "corpus-manifest.json"
-    if manifest_path.is_file():
-        try:
-            m_res = safe_read_bounded(manifest_path, root=feeds_root, max_bytes=16_384)
-            if not m_res.truncated:
-                manifest = json.loads(m_res.data.decode("utf-8"))
-                if isinstance(manifest, Mapping):
-                    raw_ver = str(manifest.get("corpus_version", "")).strip()
-                    if raw_ver:
-                        corpus_version = raw_ver
-        except TimeoutError:
-            raise
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
-            record_degraded("KB_MANIFEST_VERSION_UNREADABLE", f"{type(exc).__name__}: {exc}")
-    return corpus_version
+    manifest = _read_optional_state_object(manifest_path, max_bytes=16_384)
+    if manifest is None:
+        return None
+    return _manifest_corpus_version(manifest, manifest_path)
 
 
-def _read_optional_state_object(path: Path, *, max_bytes: int) -> dict[str, Any] | None:
+def _manifest_corpus_version(manifest: object, manifest_path: Path) -> str:
+    if not isinstance(manifest, dict):
+        raise StateCorruptError(manifest_path, "expected a JSON object")
+    if manifest.get("schema") != CORPUS_SCHEMA_VERSION:
+        raise StateCorruptError(manifest_path, f"expected {CORPUS_SCHEMA_VERSION} metadata")
+    version = manifest.get("corpus_version")
+    if not isinstance(version, str) or not version.strip():
+        raise StateCorruptError(manifest_path, "missing or invalid corpus_version")
+    return version.strip()
+
+
+def _stat_optional_state_path(path: Path, *, state_root: Path | None = None) -> os.stat_result | None:
+    st: os.stat_result | None = None
     try:
         st = os.lstat(to_win_extended_path(path))
-    except FileNotFoundError:
+    except FileNotFoundError as exc:
+        if os.name == "nt":
+            # Windows can report a missing child even when an ancestor is a file.
+            # Only inspect KB state. A read-only install may have no usable data directory.
+            root = path.parent if state_root is None else state_root
+            for parent in path.parents:
+                if not parent.is_relative_to(root):
+                    break
+                try:
+                    parent_stat = os.stat(to_win_extended_path(parent))
+                except FileNotFoundError:
+                    continue
+                if not stat.S_ISDIR(parent_stat.st_mode):
+                    raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), str(parent)) from exc
+                break
+    return st
+
+
+def _read_optional_state_object(
+    path: Path, *, max_bytes: int, state_root: Path | None = None
+) -> dict[str, Any] | None:
+    st = _stat_optional_state_path(path, state_root=state_root)
+    if st is None:
         return None
     if not stat.S_ISREG(st.st_mode):
         raise StateCorruptError(path, "expected a regular file")
@@ -230,21 +251,77 @@ def _require_feed_directory(root: Path, pointer_path: Path) -> None:
         raise StateCorruptError(pointer_path, f"invalid pinned feed release directory: {root}")
 
 
+def _require_feed_tree(root: Path, source: Path) -> None:
+    _require_feed_directory(root, source)
+    if not (root / "nodes").is_dir() and not (root / COMPACT_FEED_MANIFEST_NAME).is_file():
+        raise StateCorruptError(source, f"missing feed units directory or compact manifest: {root}")
+
+
+def _validate_feed_root(root: Path, source: Path, *, legacy_version: str | None = None) -> str:
+    _require_feed_tree(root, source)
+    version = _read_manifest_corpus_version(root)
+    if version is not None:
+        return version
+    # Older, unversioned pointers can pin a validated compact index without a corpus manifest.
+    if legacy_version is not None and (root / COMPACT_FEED_MANIFEST_NAME).is_file():
+        load_compact_feed_manifest(root)
+        return legacy_version
+    raise StateCorruptError(root / "corpus-manifest.json", "missing corpus manifest")
+
+
+def _materialize_bundled_feed(archive: Path, kb_root: Path) -> tuple[Path, str]:
+    cache = kb_root.resolve() / "bundled"
+    root = cache / sha256_file(archive)
+    io_root = Path(to_win_extended_path(root))
+    if io_root.exists() or io_root.is_symlink():
+        return root, _validate_feed_root(root, archive)
+
+    os.makedirs(to_win_extended_path(cache), exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".corp-", dir=to_win_extended_path(cache)) as scratch:
+        staged = Path(scratch) / "feed"
+        staged.mkdir()
+        present_dirs, files_map = _extract_tar_compact(
+            Path(to_win_extended_path(archive)), staged,
+            max_uncompressed_bytes=_MAX_CORPUS_UNCOMPRESSED_BYTES,
+        )
+        _write_compact_manifest(staged, present_dirs=present_dirs, files_map=files_map)
+        version = _validate_feed_root(staged, archive)
+        try:
+            os.rename(staged, io_root)
+        except TimeoutError:
+            raise
+        except OSError as exc:
+            if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY):
+                raise
+            # A concurrent reader already published the same archive.
+            version = _validate_feed_root(root, archive)
+    return root, version
+
+
+def _reject_wsl_drvfs(*paths: Path | None) -> None:
+    for path in paths:
+        if path is not None and is_wsl_drvfs(path):
+            raise DrvFSUnsupportedError(path, "drvfs")
+
+
 def resolve_active_feeds_root(
     kb_root: Path,
     *,
     allow_env_override: bool = True,
     allow_repo_fallback: bool = True,
+    read_only: bool = False,
 ) -> tuple[Path | None, str, str]:
-    """Resolve (feeds_root, release_sha, corpus_version) from env override, active-pointer.json, or ./corpora/."""
+    """Resolve the feed source. Read-only callers receive the bundled archive itself."""
+    _reject_wsl_drvfs(kb_root)
     if allow_env_override:
         env_root = _env_feeds_root()
         if env_root is not None:
-            return env_root, "", _read_manifest_corpus_version(env_root)
+            _reject_wsl_drvfs(env_root)
+            return env_root, "", _validate_feed_root(env_root, env_root)
 
     feeds_dir = kb_root / "feeds"
     pointer_path = feeds_dir / "active-pointer.json"
-    data = _read_optional_state_object(pointer_path, max_bytes=_MAX_POINTER_BYTES)
+    data = _read_optional_state_object(pointer_path, max_bytes=_MAX_POINTER_BYTES, state_root=kb_root)
     if data is not None:
         release_sha = _feed_pointer_sha(data, pointer_path)
         tag = release_sha[:16]
@@ -257,13 +334,33 @@ def resolve_active_feeds_root(
         if not isinstance(corpus_version, str) or not corpus_version.strip():
             raise StateCorruptError(pointer_path, "missing or invalid corpus_version")
         release_root = feeds_dir / "r" / tag
-        _require_feed_directory(release_root, pointer_path)
+        if release_root.resolve() != kb_root.resolve() / "feeds" / "r" / tag:
+            raise StateCorruptError(pointer_path, f"pinned feed release must stay inside the release directory: {release_root}")
+        version = _validate_feed_root(
+            release_root, pointer_path,
+            legacy_version=corpus_version if "schema" not in data else None,
+        )
+        if version != corpus_version:
+            raise StateCorruptError(pointer_path, f"corpus_version does not match pinned feed manifest: {release_root}")
         return release_root, release_sha, corpus_version
+
+    if allow_env_override:
+        package = Path(__file__).resolve().parent
+        bundle_dir = package.parent / "_bundled"
+        archive = bundle_dir / "corpora.tar.gz"
+        if archive.is_file():
+            if read_only:
+                return archive, "", ""
+            root, version = _materialize_bundled_feed(archive, kb_root)
+            return root, "", version
+        for bundled in (bundle_dir / "corpora", package / "_bundled" / "corpora"):
+            if bundled.exists() or bundled.is_symlink():
+                return bundled, "", _validate_feed_root(bundled, bundled)
 
     if allow_env_override and allow_repo_fallback:
         repo_root = _repo_local_corpora_root()
         if repo_root is not None:
-            return repo_root, "", _read_manifest_corpus_version(repo_root)
+            return repo_root, "", _validate_feed_root(repo_root, repo_root)
 
     return None, "", "0.2.0"
 
@@ -272,7 +369,7 @@ def migrate_feed_pointer(kb_root: Path) -> Path:
     """Install an existing legacy release at its canonical path and rewrite its active pointer."""
     feeds_dir = kb_root / "feeds"
     pointer_path = feeds_dir / "active-pointer.json"
-    data = _read_optional_state_object(pointer_path, max_bytes=_MAX_POINTER_BYTES)
+    data = _read_optional_state_object(pointer_path, max_bytes=_MAX_POINTER_BYTES, state_root=kb_root)
     if data is None:
         raise StateCorruptError(pointer_path, "no active feed pointer to migrate")
     release_sha = _feed_pointer_sha(data, pointer_path)
@@ -409,7 +506,7 @@ def _validate_archive_logical_relpath(raw_name: str) -> str | None:
             f"Archive entry contains empty or NUL path: {raw_name!r}",
             "Rebuild the archive without malformed paths.",
         )
-    normalized = strip_extended_path_prefix(raw_name).replace("\\", "/")
+    normalized = raw_name.replace("\\", "/")
     if normalized.startswith("/") or (len(normalized) >= 2 and normalized[1] == ":"):
         raise PreconditionError(
             "ARCHIVE_ABSOLUTE_PATH",
@@ -593,6 +690,98 @@ def _extract_zip_compact(
     return present_dirs, files_map
 
 
+def _validated_tar_members(
+    tf: tarfile.TarFile, max_uncompressed_bytes: int,
+) -> list[tuple[tarfile.TarInfo, str, bool]]:
+    validated: list[tuple[tarfile.TarInfo, str, bool]] = []
+    declared_total = 0
+    for member in tf:
+        if member.issym() or member.islnk() or member.isdev() or member.isfifo():
+            raise PreconditionError(
+                "ARCHIVE_SYMLINK_FORBIDDEN",
+                f"TAR archive contains forbidden link or device entry: {member.name!r}",
+                "Repackage archive with regular files and directories only.",
+            )
+        norm = _validate_archive_logical_relpath(member.name)
+        if norm is None:
+            continue
+        if member.isdir():
+            validated.append((member, norm, True))
+            continue
+        if not member.isfile() or member.sparse is not None:
+            raise PreconditionError(
+                "ARCHIVE_UNSAFE_MEMBER",
+                f"TAR archive contains unsupported entry type: {member.name!r}",
+                "Repackage archive with regular files and directories only.",
+            )
+        if member.size < 0:
+            raise PreconditionError(
+                "ARCHIVE_UNSAFE_SIZE",
+                f"TAR entry reports negative size: {member.name!r}",
+                "Verify archive integrity before extraction.",
+            )
+        declared_total += member.size
+        if declared_total > max_uncompressed_bytes:
+            raise PreconditionError(
+                "ARCHIVE_SIZE_LIMIT",
+                f"TAR declared size exceeds limit ({max_uncompressed_bytes} bytes).",
+                "Raise max_uncompressed_bytes or provide a smaller archive.",
+            )
+        validated.append((member, norm, False))
+
+    wrapper = _detect_single_wrapper([(n, d) for _, n, d in validated])
+    return [
+        (member, logical, is_dir)
+        for member, name, is_dir in validated
+        if (logical := _strip_wrapper_prefix(name, wrapper)) is not None
+    ]
+
+
+def read_bundled_feed(archive: Path) -> tuple[dict[str, GradedUnit], VocabBundle, str]:
+    """Read units and vocabulary from the wheel archive without materializing the feed."""
+    with tarfile.open(to_win_extended_path(archive), "r:gz") as tf:
+        files: dict[str, tarfile.TarInfo] = {}
+        has_vocab = False
+        for member, name, is_dir in _validated_tar_members(tf, _MAX_CORPUS_UNCOMPRESSED_BYTES):
+            has_vocab |= name == "vocab" or name.startswith("vocab/")
+            if not is_dir:
+                if name in files:
+                    raise ValueError(f"Duplicate bundled feed path: {name}")
+                files[name] = member
+
+        def read_member(member: tarfile.TarInfo, limit: int) -> bytes:
+            if member.size > limit:
+                raise ValueError(f"Bundled feed member exceeds {limit} bytes: {member.name}")
+            with tf.extractfile(member) as src:
+                return src.read()
+
+        def read(name: str, limit: int) -> bytes | None:
+            member = files.get(name)
+            return read_member(member, limit) if member is not None else None
+
+        manifest_path = archive / "corpus-manifest.json"
+        manifest = read("corpus-manifest.json", 16_384)
+        if manifest is None:
+            raise StateCorruptError(manifest_path, "missing corpus manifest")
+        version = _manifest_corpus_version(json.loads(manifest), manifest_path)
+        units: dict[str, GradedUnit] = {}
+        for name, member in files.items():
+            if not (name.startswith("nodes/") and name.endswith(".md")):
+                continue
+            validate_corpus_relpath(name)
+            data = read_member(member, MAX_UNIT_FILE_BYTES)
+            unit = parse_unit_bytes(
+                data, node_path=derive_node_path(name[len("nodes/"):]),
+                source_layer="feed", origin_tier="public", relative_path=name,
+                file_sha256=hashlib.sha256(data).hexdigest(), reject_crlf=True,
+            )
+            if unit.unit_id in units:
+                raise ValueError(f"Duplicate unit_id {unit.unit_id!r} inside feed layer: {name}")
+            units[unit.unit_id] = unit
+        vocab = load_vocab_members(lambda name, limit: read(f"vocab/{name}", limit)) if has_vocab else default_vocab_bundle()
+    return units, vocab, version
+
+
 def _extract_tar_compact(
     io_archive: Path,
     dest_root: Path,
@@ -604,47 +793,7 @@ def _extract_tar_compact(
     present_dirs: set[str] = set()
     total_written = 0
     with tarfile.open(io_archive, "r:*") as tf:
-        validated: list[tuple[tarfile.TarInfo, str, bool]] = []
-        declared_total = 0
-        for member in tf.getmembers():
-            if member.issym() or member.islnk() or member.isdev() or member.isfifo():
-                raise PreconditionError(
-                    "ARCHIVE_SYMLINK_FORBIDDEN",
-                    f"TAR archive contains forbidden link or device entry: {member.name!r}",
-                    "Repackage archive with regular files and directories only.",
-                )
-            norm = _validate_archive_logical_relpath(member.name)
-            if norm is None:
-                continue
-            if member.isdir():
-                validated.append((member, norm, True))
-                continue
-            if not member.isfile():
-                raise PreconditionError(
-                    "ARCHIVE_UNSAFE_MEMBER",
-                    f"TAR archive contains unsupported entry type: {member.name!r}",
-                    "Repackage archive with regular files and directories only.",
-                )
-            if member.size < 0:
-                raise PreconditionError(
-                    "ARCHIVE_UNSAFE_SIZE",
-                    f"TAR entry reports negative size: {member.name!r}",
-                    "Verify archive integrity before extraction.",
-                )
-            declared_total += member.size
-            if declared_total > max_uncompressed_bytes:
-                raise PreconditionError(
-                    "ARCHIVE_SIZE_LIMIT",
-                    f"TAR declared size exceeds limit ({max_uncompressed_bytes} bytes).",
-                    "Raise max_uncompressed_bytes or provide a smaller archive.",
-                )
-            validated.append((member, norm, False))
-
-        wrapper = _detect_single_wrapper([(n, d) for _, n, d in validated])
-        for member, norm, is_dir in validated:
-            logical = _strip_wrapper_prefix(norm, wrapper)
-            if logical is None:
-                continue
+        for member, logical, is_dir in _validated_tar_members(tf, max_uncompressed_bytes):
             if is_dir:
                 present_dirs.add(logical.split("/", 1)[0])
                 if logical == "vocab" or (logical.startswith("vocab/") and len(logical) <= 64):
@@ -672,7 +821,7 @@ def extract_corpora_archive_compact(
     archive_path: Path | str,
     dest_dir: Path | str,
     *,
-    max_uncompressed_bytes: int = 256 * 1024 * 1024,
+    max_uncompressed_bytes: int = _MAX_CORPUS_UNCOMPRESSED_BYTES,
 ) -> Path:
     """Extract a ZIP or TAR corpora archive directly into compact hash-bucketed paths (<= 80 chars)."""
     if max_uncompressed_bytes < 0:
@@ -899,7 +1048,7 @@ def scan_nodes_tree(
     if not nodes_dir.is_dir():
         return {}
 
-    units: dict[str, GradedUnit] = {}
+    units = {}
     md_files: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(nodes_dir, followlinks=False):
         dirnames.sort()
@@ -931,12 +1080,12 @@ def scan_nodes_tree(
             raise ValueError(
                 f"Unit file exceeds max size ({MAX_UNIT_FILE_BYTES} B): {rel_from_layer}"
             )
-        provisional_origin: OriginTier = "public" if source_layer == "feed" else "local-only"
+        node_origin: OriginTier = "public" if source_layer == "feed" else "local-only"
         unit = parse_unit_bytes(
             read_res.data,
             node_path=node_path,
             source_layer=source_layer,
-            origin_tier=provisional_origin,
+            origin_tier=node_origin,
             relative_path=rel_from_layer,
             file_sha256=read_res.sha256 or "",
             reject_crlf=True,
@@ -1009,6 +1158,7 @@ def build_snapshot(
     preloaded_vocab: VocabBundle | None = None,
 ) -> FrozenKnowledgeSnapshot:
     """Scan physically isolated feeds/ and local/ trees, validate DAG, and build snapshot."""
+    _reject_wsl_drvfs(kb_root, feeds_root, local_root)
     resolved_feeds = feeds_root
     resolved_local = local_root
     feeds_sha = ""
@@ -1022,16 +1172,8 @@ def build_snapshot(
             if cand_local.is_dir():
                 resolved_local = cand_local
 
-    if resolved_feeds is not None and corpus_version is None:
-        manifest_path = resolved_feeds / "corpus-manifest.json"
-        if manifest_path.is_file():
-            m_res = safe_read_bounded(manifest_path, root=resolved_feeds, max_bytes=16_384)
-            if not m_res.truncated:
-                manifest = json.loads(m_res.data.decode("utf-8"))
-                if isinstance(manifest, Mapping) and isinstance(
-                    manifest.get("corpus_version"), str
-                ):
-                    detected_version = manifest["corpus_version"]
+    if feeds_root is not None and corpus_version is None:
+        detected_version = _read_manifest_corpus_version(feeds_root) or detected_version
 
     if preloaded_vocab is not None:
         vocab = preloaded_vocab
@@ -1047,7 +1189,7 @@ def build_snapshot(
     if preloaded_feed_units is not None:
         feed_units = dict(preloaded_feed_units)
     elif resolved_feeds is not None:
-        _require_feed_directory(resolved_feeds, resolved_feeds)
+        _require_feed_tree(resolved_feeds, resolved_feeds)
         feed_units = scan_nodes_tree(resolved_feeds, source_layer="feed")
 
     local_units: dict[str, GradedUnit] = {}
@@ -1350,6 +1492,7 @@ def write_snapshot(
     migrating_feed_pointer: bool = False,
 ) -> Path:
     """Atomically write mindie-graded-index/3 snapshot, swap active-pointer.json, and GC old files."""
+    _reject_wsl_drvfs(snapshots_dir)
     if max_generations < 1:
         raise ValueError(f"max_generations must be >= 1, got {max_generations}")
     snapshots_dir.mkdir(parents=True, exist_ok=True)
@@ -1393,7 +1536,8 @@ def write_snapshot(
             mtime = entry.stat().st_mtime_ns
         except TimeoutError:
             raise
-        except OSError:
+        except OSError as exc:
+            record_degraded("snapshot_gc_stat_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
             continue
         candidates.append((mtime, entry))
 
@@ -1401,10 +1545,11 @@ def write_snapshot(
     extra_slots = max(0, max_generations - len(keep_names))
     for _, stale_path in candidates[extra_slots:]:
         try:
-            stale_path.unlink()
+            stale_path.unlink(missing_ok=True)
         except TimeoutError:
             raise
-        except OSError:
+        except OSError as exc:
+            record_degraded("snapshot_gc_remove_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
             continue
 
     return target_path
@@ -1480,21 +1625,20 @@ class SnapshotManager:
                 return candidate
         return None
 
-    def current(self) -> FrozenKnowledgeSnapshot:
-        """Return the active immutable snapshot via single-stat lock-free hot swap (0 disk writes)."""
+    def current(self, *, read_only: bool = False) -> FrozenKnowledgeSnapshot:
+        """Return the active immutable snapshot via single-stat lock-free hot swap."""
         if self._pinned is not None:
             return self._pinned
 
         kb_root = self._effective_kb_root()
         snapshots_dir = self._effective_snapshots_dir(kb_root)
         explicit_feeds = self._feeds_root if self._feeds_root is not None else _env_feeds_root()
+        _reject_wsl_drvfs(kb_root, snapshots_dir, explicit_feeds, self._local_root)
 
         if snapshots_dir is not None and explicit_feeds is None:
             pointer_path = snapshots_dir / "active-pointer.json"
-            try:
-                st = os.stat(to_win_extended_path(pointer_path), follow_symlinks=False)
-            except FileNotFoundError:
-                st = None
+            state_root = kb_root if self._snapshots_dir is None else snapshots_dir
+            st = _stat_optional_state_path(pointer_path, state_root=state_root)
 
             if st is not None:
                 if not stat.S_ISREG(st.st_mode):
@@ -1525,22 +1669,32 @@ class SnapshotManager:
                 self._cached = (sig, new_snap)
                 return new_snap
 
-        # Zero-disk-write build for an absent snapshot pointer or an explicit feed override.
+        # Build an in-memory snapshot for an absent pointer or an explicit feed override.
         feeds_root = explicit_feeds
+        corpus_version = None
+        if self._feeds_root is None and explicit_feeds is not None:
+            corpus_version = _validate_feed_root(explicit_feeds, explicit_feeds)
         if feeds_root is None and kb_root is not None:
-            feeds_root, _, _ = resolve_active_feeds_root(kb_root)
+            feeds_root, _, corpus_version = resolve_active_feeds_root(kb_root, read_only=read_only)
         local_root = self._resolve_local_root(kb_root)
         fallback_sig: tuple[Any, ...] = (-1, str(feeds_root or ""), str(local_root or ""))
         cached = self._cached
         if cached is not None and cached[0] == fallback_sig:
             return cached[1]
 
-        if feeds_root is not None or (
+        if read_only and feeds_root is not None and feeds_root.is_file():
+            units, vocab, version = read_bundled_feed(feeds_root)
+            new_snap = build_snapshot(
+                local_root=local_root, corpus_version=version,
+                preloaded_feed_units=units, preloaded_vocab=vocab,
+            )
+        elif feeds_root is not None or (
             local_root is not None and local_root.is_dir()
         ):
             new_snap = build_snapshot(
                 feeds_root=feeds_root,
                 local_root=local_root,
+                corpus_version=corpus_version,
             )
         else:
             new_snap = assemble_frozen_snapshot_from_indexed(

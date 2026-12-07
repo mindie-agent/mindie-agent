@@ -29,28 +29,38 @@
 """
 from __future__ import annotations
 
-import importlib
-import json
-import re
 import threading
-from collections.abc import Mapping, Sequence
-from functools import lru_cache
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from dataclasses import replace as replace_record
+from functools import cache
 from importlib import metadata as importlib_metadata
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal, Protocol, runtime_checkable
+from uuid import uuid4
 
-from mindie_agent.sim.catalog.checkpoint_reader import resolve_checkpoint_tensor_tag
+from mindie_agent.sim.feature_mechanisms import (
+    MAX_MANIFEST_BYTES as MAX_MANIFEST_BYTES,
+)
 from mindie_agent.sim.feature_mechanisms import (
     STACK_MANIFEST_SCHEMA as STACK_MANIFEST_SCHEMA,
 )
 from mindie_agent.sim.feature_mechanisms import (
     SUPPORTED_STACK_MANIFEST_SCHEMAS,
+    RuntimeStackProfile,
+    bind_runtime_profile_registry,
+    load_runtime_stack_manifest,
+    read_stack_manifest,
 )
+from mindie_agent.sim.ir.domain_types import AbiPinBinding, KernelId, StackBindingEntry
 from mindie_agent.sim.ir.hub_contracts import StackBindingPolicy
-from mindie_agent.sim.schema.checkpoint import CheckpointQuantMap, TensorQuantRule
-from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.ir.stack_protocol import AdapterEventIdentity, AdapterGenerationId
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, JsonValue, Slot
+from mindie_agent.sim.schema.checkpoint import CheckpointQuantMap
+from mindie_agent.sim.schema.common import ModelingError, capture_keys
 from mindie_agent.sim.schema.hardware import Hardware
-from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
+from mindie_agent.sim.schema.json_wire import is_wire_null, normalize_json, wire_array
+from mindie_agent.sim.schema.model import ModelSpec
 from mindie_agent.sim.schema.operators import (
     KERNEL_READINESS_VALUES,
     KernelReadiness,
@@ -62,6 +72,7 @@ from mindie_agent.sim.schema.scenario import (
     resolve_default_stack_for_domain,
 )
 from mindie_agent.sim.schema.stack import (
+    CAPTURE_MODE_TO_RUNTIME,
     CAPTURE_MODES,
     FRAMEWORK_REWRITE_KINDS,
     REWRITE_TRACKS,
@@ -76,6 +87,7 @@ from mindie_agent.sim.schema.stack import (
     IterationDecision,
     IterationSchedulerState,
     LaunchConfigCodec,
+    LaunchConfigIngress,
     RecipeLoweringBinding,
     ResolvedStackOptions,
     RewriteTrack,
@@ -84,8 +96,12 @@ from mindie_agent.sim.schema.stack import (
     SchedulerDone,
     SchedulingContract,
     StackCapabilitySpec,
+    StackHooks,
     StackLoweringPlan,
+    StackPairs,
+    StackRuntimePolicy,
     StackTrack,
+    StackValue,
     StarsSubmitPolicy,
     WaitForEvent,
     WorkloadDomain,
@@ -95,15 +111,25 @@ from mindie_agent.sim.schema.stack import (
 )
 from mindie_agent.sim.schema.workload import IterationPlan, RequestView
 
+from .protocol import (
+    ServingStackAdapter,
+    checkpoint_layer_prefix,
+    checkpoint_layer_roles,
+    positive_option_int,
+    resolve_stack_tensor_quant,
+    stack_integer,
+    stack_label,
+    stack_layer_plans,
+    stars_replay_mode,
+)
+
 STACK_ENTRY_POINT_GROUP = 'mindie_agent.sim.stacks'
-MAX_MANIFEST_BYTES = 50 * 1024 * 1024
 DEFAULT_KV_BLOCK_SIZE = 128
 DEFAULT_LATENT_PATCHES = 4096
 DEFAULT_CFG_BRANCHES = 2
 DEFAULT_TEXT_ENCODE_TOKENS = 256
 DEFAULT_FULL_CAPTURE_BUCKETS: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64, 128)
 DEFAULT_PIECEWISE_BUCKETS: tuple[int, ...] = (64, 128, 256, 512, 1024, 2048)
-EXPERT_FULL_ENUM_LIMIT = 16
 MX_BLOCK_ELEMENTS = 32
 FP8_BLOCK_ELEMENTS = 128
 INT4_GROUP_ELEMENTS = 128
@@ -112,7 +138,6 @@ FP16_SCALE_BYTES = 2
 E8M0_SCALE_BYTES = 1
 KV_CACHE_PLANES = 2
 DIFFUSION_PHASES = frozenset({"denoise_step", "vae_decode", "text_encode"})
-_EXPERT_ID_RE = re.compile(r"\.experts\.(\d+)\.")
 
 DEFAULT_DOMAIN_WORK_UNITS: Mapping[WorkloadDomain, WorkUnitKind] = {
     "llm": "prefill_decode_step",
@@ -135,14 +160,6 @@ _DOMAIN_PREFERRED_STACKS: Mapping[WorkloadDomain, tuple[str, ...]] = {
 _BASELINE_FALLBACK_ORDER: tuple[str, ...] = ("ideal-target", "raw-eager")
 _BASELINE_STACK_IDS = frozenset(_BASELINE_FALLBACK_ORDER)
 
-# (stack_id, module_path, class_name, optional)
-_BUILTIN_PLUGIN_SPECS: tuple[tuple[str, str, str, bool], ...] = (
-    ("vllm-ascend", 'mindie_agent.sim.stacks.vllm_ascend.adapter', "VllmAscendStackAdapter", True),
-    ("ideal-target", 'mindie_agent.sim.stacks.ideal_target.adapter', "IdealTargetStackAdapter", False),
-    ("raw-eager", 'mindie_agent.sim.stacks.raw_eager.adapter', "RawEagerStackAdapter", False),
-    ("diffusion-native", 'mindie_agent.sim.stacks.diffusion_native.adapter', "DiffusionNativeStackAdapter", False),
-)
-
 _ASCEND_EXACT_TOKENS = frozenset({
     "ascend", "a2", "a3", "a5", "arch20", "arch22", "arch35", "dav_3510",
 })
@@ -155,52 +172,6 @@ _NVIDIA_EXACT_TOKENS = frozenset({
 _NVIDIA_HW_PREFIXES = (
     "nvidia", "cuda", "h100", "h200", "h800", "b100", "b200", "gb200", "a100", "sm_",
 )
-_STANDARD_LAYER_ROLES: tuple[str, ...] = (
-    "self_attn.q_proj",
-    "self_attn.k_proj",
-    "self_attn.v_proj",
-    "self_attn.o_proj",
-    "mlp.gate_proj",
-    "mlp.up_proj",
-    "mlp.down_proj",
-)
-_DIT_LAYER_ROLES: tuple[str, ...] = (
-    "attn.qkv_proj",
-    "attn.o_proj",
-    "ffn.fc1",
-    "ffn.fc2",
-    "adaln.modulation",
-)
-_GQA_ATTN_ROLES: tuple[str, ...] = (
-    "self_attn.q_proj",
-    "self_attn.k_proj",
-    "self_attn.v_proj",
-    "self_attn.o_proj",
-)
-_MLA_Q_LORA_ATTN_ROLES: tuple[str, ...] = (
-    "self_attn.q_a_proj",
-    "self_attn.q_b_proj",
-    "self_attn.kv_a_proj_with_mqa",
-    "self_attn.kv_b_proj",
-    "self_attn.o_proj",
-)
-_MLA_DIRECT_ATTN_ROLES: tuple[str, ...] = (
-    "self_attn.q_proj",
-    "self_attn.kv_a_proj_with_mqa",
-    "self_attn.kv_b_proj",
-    "self_attn.o_proj",
-)
-_DENSE_MLP_ROLES: tuple[str, ...] = (
-    "mlp.gate_proj",
-    "mlp.up_proj",
-    "mlp.down_proj",
-)
-_SHARED_EXPERT_ROLES: tuple[str, ...] = (
-    "mlp.shared_experts.gate_proj",
-    "mlp.shared_experts.up_proj",
-    "mlp.shared_experts.down_proj",
-)
-_EXPERT_PROJECTION_SUFFIXES: tuple[str, ...] = ("gate_proj", "up_proj", "down_proj")
 
 
 def stack_binding_policy(
@@ -209,49 +180,43 @@ def stack_binding_policy(
     phase: Literal["prefill", "decode", "mixed", "denoise"],
     role: Literal["colocated", "pd_prefill", "pd_decode"],
     caller_pins: tuple[tuple[str, str], ...] = (),
-    max_query_tokens: int | None = None,
+    max_query_tokens: Slot[int] = EMPTY_SLOT,
 ) -> StackBindingPolicy:
     """Project active stack recipes and retain the caller's independent pins."""
     bindings = tuple(
-        (entry.selector, entry.recipe_id)
+        StackBindingEntry(entry.selector, KernelId(entry.recipe_id))
         for entry in plan.recipe_bindings
         if plan.stack_id != "raw-eager"
-        and entry.phase in {None, phase}
-        and (entry.min_query_tokens is None or (max_query_tokens is not None and max_query_tokens >= entry.min_query_tokens))
-        and (entry.max_query_tokens is None or (max_query_tokens is not None and max_query_tokens <= entry.max_query_tokens))
+        and (not entry.phase.present or entry.phase.value == phase)
+        and (not entry.min_query_tokens.present or (max_query_tokens.present and max_query_tokens.value >= entry.min_query_tokens.value))
+        and (not entry.max_query_tokens.present or (max_query_tokens.present and max_query_tokens.value <= entry.max_query_tokens.value))
     )
-    return StackBindingPolicy(plan.stack_id, phase, role, caller_pins, bindings)
+    return StackBindingPolicy(plan.stack_id, phase, role,
+                              tuple(AbiPinBinding(selector, KernelId(pin)) for selector, pin in caller_pins), bindings)
 
 
-def normalize_hardware_backend(hardware_family: str | None) -> str | None:
+def normalize_hardware_backend(hardware_family: str) -> Slot[str]:
     """Normalize a hardware family / SKU string to a canonical backend label."""
-    if hardware_family is None:
-        return None
-    raw = str(hardware_family).strip().lower()
+    raw = hardware_family.strip().lower()
     if not raw:
-        return None
+        return EMPTY_SLOT
     if raw in {"ascend", "nvidia", "generic"}:
-        return raw
+        return Slot.of(raw)
     if raw == "custom":
-        return "generic"
+        return Slot.of("generic")
     tokens = {tok for part in raw.replace("-", "_").split() for tok in part.split("_") if tok}
     if raw in _ASCEND_EXACT_TOKENS or (tokens & _ASCEND_EXACT_TOKENS) or raw.startswith(_ASCEND_HW_PREFIXES):
-        return "ascend"
+        return Slot.of("ascend")
     if raw in _NVIDIA_EXACT_TOKENS or (tokens & _NVIDIA_EXACT_TOKENS) or raw.startswith(_NVIDIA_HW_PREFIXES):
-        return "nvidia"
-    return raw
+        return Slot.of("nvidia")
+    return Slot.of(raw)
 
 
 def _canonical_alias(stack_id: str) -> str:
     return stack_id.strip().lower().replace("_", "-")
 
 
-def _validate_adapter(adapter: Any) -> StackCapabilitySpec:
-    if not isinstance(adapter, RuntimeStackAdapter):
-        raise ModelingError(
-            f"stack_adapter_protocol_invalid:{type(adapter).__name__}:"
-            "must implement RuntimeStackAdapter"
-        )
+def _simulation_capabilities(adapter: RuntimeStackAdapter) -> StackCapabilitySpec:
     cap = adapter.capabilities()
     if not isinstance(cap, StackCapabilitySpec):
         raise ModelingError(
@@ -263,373 +228,208 @@ def _validate_adapter(adapter: Any) -> StackCapabilitySpec:
 _manifest_abi_for_tag = resolve_checkpoint_tensor_abi
 
 
-def _resolve_tag_and_rule(
-    checkpoint: CheckpointQuantMap,
-    tensor_path: str,
-    *,
-    scope: str = "target",
-    source_native_layer_id: int | None = None,
-    expert_id: int | None = None,
-) -> tuple[str, TensorQuantRule | None]:
-    raw = str(tensor_path or "").strip()
-    mod_path = raw[:-len(".weight")] if raw.endswith(".weight") else raw
-    exc_or_ign = checkpoint.resolve_exception_or_ignored(
-        mod_path, scope=scope, source_native_layer_id=source_native_layer_id, expert_id=expert_id,  # type: ignore[arg-type]
-    )
-    if exc_or_ign is not None:
-        return exc_or_ign, None
-    for rule in checkpoint.rules:
-        if rule.matches(
-            mod_path, scope=scope, source_native_layer_id=source_native_layer_id, expert_id=expert_id,  # type: ignore[arg-type]
-        ):
-            return rule.raw_tag, rule
-    if mod_path != raw:
-        exc_raw = checkpoint.resolve_exception_or_ignored(
-            raw, scope=scope, source_native_layer_id=source_native_layer_id, expert_id=expert_id,  # type: ignore[arg-type]
-        )
-        if exc_raw is not None:
-            return exc_raw, None
-        for rule in checkpoint.rules:
-            if rule.matches(
-                raw, scope=scope, source_native_layer_id=source_native_layer_id, expert_id=expert_id,  # type: ignore[arg-type]
-            ):
-                return rule.raw_tag, rule
-    if checkpoint.source_format == "unquantized_native":
-        return "FLOAT", None
-    if checkpoint.source_format == "hf_quantization_config":
-        parts = set(mod_path.lower().split("."))
-        if "experts" in parts:
-            for rule in checkpoint.rules:
-                if rule.pattern == "*.experts.*":
-                    return rule.raw_tag, rule
-        for rule in checkpoint.rules:
-            if rule.pattern == "*":
-                return rule.raw_tag, rule
-    tag = resolve_checkpoint_tensor_tag(
-        checkpoint, tensor_path, scope=scope, source_native_layer_id=source_native_layer_id, expert_id=expert_id,  # type: ignore[arg-type]
-    )
-    return (tag if tag is not None else (checkpoint.model_quant_type or "FLOAT")), None
+def _wire_text(value: JsonValue) -> str:
+    return "" if is_wire_null(value) or not value else str(value).strip()
 
 
-def _expert_boundary_ids(checkpoint: CheckpointQuantMap, num_experts: int) -> tuple[int, ...]:
-    count = max(1, int(num_experts))
-    if count <= EXPERT_FULL_ENUM_LIMIT:
-        return tuple(range(count))
-    ids: set[int] = {0, 1, count - 1}
-    for exc in checkpoint.layer_exceptions:
-        for val in exc.expert_indices:
-            if 0 <= val < count:
-                ids.add(val)
-        for m in _EXPERT_ID_RE.findall(exc.pattern):
-            val = int(m)
-            if 0 <= val < count:
-                ids.add(val)
-    for entry in checkpoint.ignored_modules:
-        for m in _EXPERT_ID_RE.findall(entry):
-            val = int(m)
-            if 0 <= val < count:
-                ids.add(val)
-    for rule in checkpoint.rules:
-        for m in _EXPERT_ID_RE.findall(rule.pattern):
-            val = int(m)
-            if 0 <= val < count:
-                ids.add(val)
-        if rule.presence is not None and rule.presence.expert_indices:
-            present = [v for v in rule.presence.expert_indices if 0 <= v < count]
-            if present:
-                ids.add(min(present))
-                ids.add(max(present))
-    return tuple(sorted(ids))
-
-
-def _layer_prefix_for(checkpoint: CheckpointQuantMap, *, is_diffusion: bool) -> str:
-    if is_diffusion:
-        return "transformer_blocks"
-    for candidate in ("model.language_model.layers", "language_model.model.layers", "model.layers"):
-        marker = candidate + "."
-        if any(r.pattern.startswith(marker) for r in checkpoint.rules) or any(
-            e.pattern.startswith(marker) for e in checkpoint.layer_exceptions
-        ):
-            return candidate
-    return "model.layers"
-
-
-def _layer_roles_for(
-    plan: LayerPlan, checkpoint: CheckpointQuantMap, *, is_diffusion: bool,
-) -> list[tuple[str, int | None]]:
-    if is_diffusion:
-        return [(role, None) for role in _DIT_LAYER_ROLES]
-    attn_roles = (
-        (_MLA_Q_LORA_ATTN_ROLES if int(plan.q_lora_rank or 0) > 0 else _MLA_DIRECT_ATTN_ROLES)
-        if str(plan.attention or "").lower() == "mla"
-        else _GQA_ATTN_ROLES
-    )
-    roles: list[tuple[str, int | None]] = [(role, None) for role in attn_roles]
-    if str(plan.ffn or "").lower() == "moe" and int(plan.num_experts or 0) > 0:
-        for eid in _expert_boundary_ids(checkpoint, int(plan.num_experts)):
-            for suffix in _EXPERT_PROJECTION_SUFFIXES:
-                roles.append((f"mlp.experts.{eid}.{suffix}", eid))
-        if int(plan.num_shared_experts or 0) > 0:
-            roles.extend((role, None) for role in _SHARED_EXPERT_ROLES)
-    else:
-        roles.extend((role, None) for role in _DENSE_MLP_ROLES)
-    return roles
-
-
-def _synthesize_layer_plans(model: ModelSpec) -> tuple[LayerPlan, ...]:
-    if model.layer_plans:
-        return model.layer_plans
-    mla = model.mla
-    return tuple(
-        LayerPlan(
-            index=idx,
-            native_layer_id=idx,
-            attention=model.attention,
-            ffn=model.ffn,
-            num_heads=model.num_heads,
-            num_kv_heads=model.num_kv_heads or model.num_heads,
-            head_dim=model.head_dim,
-            q_lora_rank=mla.q_lora_rank if mla is not None else 0,
-            kv_lora_rank=mla.kv_lora_rank if mla is not None else 0,
-            qk_nope_head_dim=mla.qk_nope_head_dim if mla is not None else 0,
-            qk_rope_head_dim=mla.qk_rope_head_dim if mla is not None else 0,
-            v_head_dim=mla.v_head_dim if mla is not None else 0,
-            num_experts=model.num_experts,
-            top_k=model.top_k,
-            num_shared_experts=model.num_shared_experts,
-        )
-        for idx in range(model.layers)
-    )
-
-
-def _stars_replay_mode(
-    capture_rule: CaptureBucketRule | None, fallback_mode: CaptureMode,
-) -> Literal["eager", "captured_segment", "full_graph"]:
-    mode = capture_rule.mode if capture_rule is not None else fallback_mode
-    has_full = bool(capture_rule.full_keys) if capture_rule is not None else (mode in {"full", "full_decode_only", "full_and_piecewise"})
-    has_pw = bool(capture_rule.piecewise_keys) if capture_rule is not None else (mode in {"piecewise", "full_and_piecewise"})
-    if mode == "none":
-        return "eager"
-    if mode in {"full", "full_decode_only"}:
-        return "full_graph" if has_full else "eager"
-    if mode in {"piecewise", "full_and_piecewise"}:
-        if has_pw:
-            return "captured_segment"
-        if mode == "full_and_piecewise" and has_full:
-            return "full_graph"
-        return "eager"
-    return "eager"
-
-
-def _positive_option_int(value: Any, code: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        raise ModelingError(f"{code}:{value!r}")
-    return int(value)
-
-
-def _parse_manifest_capture_mode(raw: Any) -> tuple[CaptureMode, str]:
-    text = str(raw if raw is not None else "none").strip().lower()
-    if text == "eager":
+def _parse_manifest_capture_mode(raw: JsonValue) -> tuple[CaptureMode, str]:
+    label = "none" if is_wire_null(raw) else str(raw).strip().lower()
+    if label == "eager":
         return "none", "eager"
-    if text not in CAPTURE_MODES:
+    if label not in CAPTURE_MODES:
         raise ModelingError(f"stack_manifest_capture_mode_invalid:{raw!r}")
-    return text, ("eager" if text == "none" else text)  # type: ignore[return-value]
+    return stack_label(label, CAPTURE_MODES, "capture_mode"), ("eager" if label == "none" else label)
 
 
-def _parse_manifest_recipe_bindings(
-    raw: Any,
-) -> tuple[RecipeLoweringBinding, ...]:
-    if raw is None:
+def _manifest_pairs(raw: JsonValue, context: str) -> StackPairs:
+    if isinstance(raw, dict):
+        return tuple(sorted(raw.items()))
+    result: list[tuple[str, StackValue]] = []
+    for row in wire_array(raw, context):
+        if not isinstance(row, list) or len(row) != 2:
+            raise ModelingError(context)
+        result.append((str(row[0]), row[1]))
+    return tuple(result)
+
+
+def _manifest_int_slot(raw: JsonValue, field: str) -> Slot[int]:
+    if is_wire_null(raw):
+        return EMPTY_SLOT
+    if type(raw) is not int:
+        raise ModelingError(f"stack_manifest_integer_invalid:{field}:{raw!r}")
+    return Slot.of(raw)
+
+
+def _parse_manifest_recipe_bindings(raw: JsonValue) -> tuple[RecipeLoweringBinding, ...]:
+    if is_wire_null(raw):
         return ()
-    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
-        raise ModelingError("stack_manifest_recipe_bindings_invalid")
     out: list[RecipeLoweringBinding] = []
-    for entry in raw:
-        if not isinstance(entry, Mapping):
+    for entry in wire_array(raw, "stack_manifest_recipe_bindings_invalid"):
+        if not isinstance(entry, dict):
             raise ModelingError(f"stack_manifest_recipe_binding_entry_invalid:{entry!r}")
-        selector = str(entry.get("selector", "")).strip()
-        recipe_id = str(entry.get("recipe_id", "")).strip()
-        opts = entry.get("options", ())
+        selector = _wire_text(entry.get("selector", JsonNull.NULL))
+        recipe_id = _wire_text(entry.get("recipe_id", JsonNull.NULL))
         if not selector or not recipe_id:
             raise ModelingError("stack_manifest_recipe_binding_empty_fields")
-        frozen_opts = (
-            tuple(sorted((str(k), v) for k, v in opts.items()))
-            if isinstance(opts, Mapping)
-            else tuple((str(k), v) for k, v in opts)
-        )
-        raw_coll = entry.get("collective_policy", ())
-        frozen_coll = (
-            tuple(sorted((str(k), v) for k, v in raw_coll.items()))
-            if isinstance(raw_coll, Mapping)
-            else tuple((str(k), v) for k, v in raw_coll)
-        )
+        phase = entry.get("phase", JsonNull.NULL)
+        if not is_wire_null(phase) and not isinstance(phase, str):
+            raise ModelingError(f"stack_manifest_recipe_binding_phase_invalid:{phase!r}")
         out.append(RecipeLoweringBinding(
             selector=selector,
             recipe_id=recipe_id,
-            options=frozen_opts,
-            phase=entry.get("phase"),
-            min_query_tokens=entry.get("min_query_tokens"),
-            max_query_tokens=entry.get("max_query_tokens"),
-            collective_policy=frozen_coll,
+            options=_manifest_pairs(entry.get("options", []), "stack_manifest_recipe_options_invalid"),
+            phase=Slot.of(phase) if isinstance(phase, str) else EMPTY_SLOT,
+            min_query_tokens=_manifest_int_slot(entry.get("min_query_tokens", JsonNull.NULL), "min_query_tokens"),
+            max_query_tokens=_manifest_int_slot(entry.get("max_query_tokens", JsonNull.NULL), "max_query_tokens"),
+            collective_policy=_manifest_pairs(entry.get("collective_policy", []), "stack_manifest_collective_policy_invalid"),
         ))
     return tuple(out)
 
 
-def _validate_manifest_payload(data: Any, source_label: str) -> dict[str, Any]:
-    if not isinstance(data, Mapping):
-        raise ModelingError(f"stack_manifest_root_not_object:{source_label}")
+@dataclass(frozen=True, slots=True)
+class _ManifestDeclaration:
+    capabilities: StackCapabilitySpec
+    baseline_revision: str
+    cann_toolkit_revision: str
+    name: str
+    default_track: Slot[StackTrack]
+    allowed_rewrite_tracks: tuple[RewriteTrack, ...]
+    allowed_rewrite_classes: frozenset[KernelReadiness]
+    allowed_framework_rewrites: tuple[FrameworkRewriteKind, ...]
+    lowering_passes: tuple[str, ...]
+    recipe_bindings: tuple[RecipeLoweringBinding, ...]
+    capture_mode: CaptureMode
+    capture_mode_label: str
+    default_checkpoints: Mapping[str, str]
+    source_label: str
+
+
+def _validate_manifest_payload(data: Mapping[str, JsonValue], source_label: str) -> _ManifestDeclaration:
     schema = data.get("schema")
-    if schema not in SUPPORTED_STACK_MANIFEST_SCHEMAS:
+    if not isinstance(schema, str) or schema not in SUPPORTED_STACK_MANIFEST_SCHEMAS:
         raise ModelingError(
             f"stack_manifest_schema_invalid:{source_label}:expected={STACK_MANIFEST_SCHEMA}:got={schema!r}"
         )
-    stack_id = str(data.get("stack_id") or data.get("name") or "").strip()
+    stack_id = _wire_text(data.get("stack_id", JsonNull.NULL)) or _wire_text(data.get("name", JsonNull.NULL))
     if not stack_id:
         raise ModelingError(f"stack_manifest_stack_id_required:{source_label}")
-    manifest_rev = str(data.get("manifest_revision", "")).strip()
-    if not manifest_rev:
+    revision = data.get("manifest_revision")
+    if not isinstance(revision, str) or not revision.strip():
         raise ModelingError(f"stack_manifest_revision_required:{source_label}")
-    raw_domains = data.get("supported_domains")
-    if not isinstance(raw_domains, Sequence) or isinstance(raw_domains, (str, bytes)) or not raw_domains:
-        raise ModelingError(f"stack_manifest_domains_required:{source_label}")
-    domains: list[WorkloadDomain] = []
-    for dom in raw_domains:
-        d_str = str(dom).strip().lower()
-        if d_str not in WORKLOAD_DOMAINS:
-            raise ModelingError(f"stack_manifest_domain_invalid:{source_label}:{dom!r}")
-        domains.append(d_str)  # type: ignore[arg-type]
-    raw_units = data.get("supported_work_units")
-    if raw_units is None:
-        inferred: list[WorkUnitKind] = []
-        for dom in domains:
-            for wu in sorted(DOMAIN_WORK_UNITS[dom]):
-                if wu not in inferred:
-                    inferred.append(wu)
-        work_units = tuple(inferred)
-    else:
-        if not isinstance(raw_units, Sequence) or isinstance(raw_units, (str, bytes)) or not raw_units:
-            raise ModelingError(f"stack_manifest_work_units_invalid:{source_label}")
-        parsed_units: list[WorkUnitKind] = []
-        for wu in raw_units:
-            w_str = str(wu).strip().lower()
-            if w_str not in WORK_UNIT_KINDS:
-                raise ModelingError(f"stack_manifest_work_unit_invalid:{source_label}:{wu!r}")
-            parsed_units.append(w_str)  # type: ignore[arg-type]
-        work_units = tuple(parsed_units)
-    raw_hw = data.get("supported_hardware_backends", ("ascend", "nvidia", "generic"))
-    if not isinstance(raw_hw, Sequence) or isinstance(raw_hw, (str, bytes)) or not raw_hw:
-        raise ModelingError(f"stack_manifest_hardware_backends_invalid:{source_label}")
-    raw_phases = data.get("supported_phases")
-    if raw_phases is None:
-        phases_list: list[str] = []
-        for dom in domains:
-            for ph in _DOMAIN_DEFAULT_PHASES[dom]:
-                if ph not in phases_list:
-                    phases_list.append(ph)
-        phases = tuple(phases_list)
-    else:
-        if not isinstance(raw_phases, Sequence) or isinstance(raw_phases, (str, bytes)) or not raw_phases:
-            raise ModelingError(f"stack_manifest_phases_invalid:{source_label}")
-        phases = tuple(str(p).strip() for p in raw_phases)
-    raw_ckpts = data.get(
-        "supported_checkpoint_formats",
-        ("modelslim_description", "hf_quantization_config", "unquantized_native", "explicit_synthetic_preset"),
+
+    def labels(field: str, default: list[JsonValue]) -> tuple[str, ...]:
+        raw = data.get(field, default)
+        return tuple(str(item).strip() for item in wire_array(raw, f"stack_manifest_{field}_invalid:{source_label}"))
+
+    domains = tuple(
+        stack_label(label.lower(), WORKLOAD_DOMAINS, f"domain:{source_label}")
+        for label in labels("supported_domains", [])
     )
-    raw_tracks = data.get("supported_tracks", ("shipping",))
-    if not isinstance(raw_tracks, Sequence) or isinstance(raw_tracks, (str, bytes)) or not raw_tracks:
+    if not domains:
+        raise ModelingError(f"stack_manifest_domains_required:{source_label}")
+    if is_wire_null(data.get("supported_work_units", JsonNull.NULL)):
+        work_units = tuple(dict.fromkeys((unit for domain in domains for unit in sorted(DOMAIN_WORK_UNITS[domain])), True))
+    else:
+        work_units = tuple(
+            stack_label(label.lower(), WORK_UNIT_KINDS, f"work_unit:{source_label}")
+            for label in labels("supported_work_units", [])
+        )
+        if not work_units:
+            raise ModelingError(f"stack_manifest_work_units_invalid:{source_label}")
+    hardware = tuple(label.lower() for label in labels("supported_hardware_backends", ["ascend", "nvidia", "generic"]))
+    if not hardware:
+        raise ModelingError(f"stack_manifest_hardware_backends_invalid:{source_label}")
+    if is_wire_null(data.get("supported_phases", JsonNull.NULL)):
+        phases = tuple(dict.fromkeys((phase for domain in domains for phase in _DOMAIN_DEFAULT_PHASES[domain]), True))
+    else:
+        phases = labels("supported_phases", [])
+        if not phases:
+            raise ModelingError(f"stack_manifest_phases_invalid:{source_label}")
+    checkpoints = labels("supported_checkpoint_formats", [
+        "modelslim_description", "hf_quantization_config", "unquantized_native", "explicit_synthetic_preset",
+    ])
+    tracks = tuple(stack_label(label.lower(), STACK_TRACKS, f"track:{source_label}") for label in labels("supported_tracks", ["shipping"]))
+    if not tracks:
         raise ModelingError(f"stack_manifest_tracks_invalid:{source_label}")
-    tracks: list[StackTrack] = []
-    for tr in raw_tracks:
-        t_str = str(tr).strip().lower()
-        if t_str not in STACK_TRACKS:
-            raise ModelingError(f"stack_manifest_track_invalid:{source_label}:{tr!r}")
-        tracks.append(t_str)  # type: ignore[arg-type]
-    raw_rw_tracks = data.get("allowed_rewrite_tracks", ("config",))
-    rw_tracks: list[RewriteTrack] = []
-    for item in raw_rw_tracks:
-        r_str = str(item).strip().lower()
-        if r_str not in REWRITE_TRACKS:
-            raise ModelingError(f"stack_manifest_rewrite_track_invalid:{source_label}:{item!r}")
-        rw_tracks.append(r_str)  # type: ignore[arg-type]
-    raw_rw_classes = data.get("allowed_rewrite_classes", ("shipping",))
-    rw_classes: set[KernelReadiness] = set()
-    for item in raw_rw_classes:
-        c_str = str(item).strip().lower()
-        if c_str not in KERNEL_READINESS_VALUES:
-            raise ModelingError(f"stack_manifest_rewrite_class_invalid:{source_label}:{item!r}")
-        rw_classes.add(c_str)  # type: ignore[arg-type]
-    if "kernel_new" in rw_tracks:
-        rw_classes.add("synthesized_target")
-    if "kernel_tune" in rw_tracks:
-        rw_classes.add("tiler_extension")
-    raw_fw = data.get("allowed_framework_rewrites", ())
-    fw_rewrites: list[FrameworkRewriteKind] = []
-    for item in raw_fw:
-        f_str = str(item).strip().lower()
-        if f_str not in FRAMEWORK_REWRITE_KINDS:
-            raise ModelingError(f"stack_manifest_framework_rewrite_invalid:{source_label}:{item!r}")
-        fw_rewrites.append(f_str)  # type: ignore[arg-type]
-    cap_mode, cap_label = _parse_manifest_capture_mode(data.get("capture_mode", "none"))
-    default_ckpts_raw = data.get("default_checkpoints", {})
-    default_ckpts = (
-        {str(k): str(v) for k, v in default_ckpts_raw.items()}
-        if isinstance(default_ckpts_raw, Mapping)
+    default_track: Slot[StackTrack] = EMPTY_SLOT
+    if not is_wire_null(raw_track := data.get("default_track", JsonNull.NULL)):
+        if not isinstance(raw_track, str) or raw_track not in tracks:
+            raise ModelingError(f"stack_manifest_default_track_unsupported:{source_label}:{raw_track}")
+        default_track = Slot.of(stack_label(raw_track, STACK_TRACKS, "default_track"))
+    rewrite_tracks = tuple(
+        stack_label(label.lower(), REWRITE_TRACKS, f"rewrite_track:{source_label}")
+        for label in labels("allowed_rewrite_tracks", ["config"])
+    )
+    classes = {
+        stack_label(label.lower(), KERNEL_READINESS_VALUES, f"rewrite_class:{source_label}")
+        for label in labels("allowed_rewrite_classes", ["shipping"])
+    }
+    if "kernel_new" in rewrite_tracks:
+        classes.add("synthesized_target")
+    if "kernel_tune" in rewrite_tracks:
+        classes.add("tiler_extension")
+    if not classes:
+        classes.add("shipping")
+    framework_rewrites = tuple(
+        stack_label(label.lower(), FRAMEWORK_REWRITE_KINDS, f"framework_rewrite:{source_label}")
+        for label in labels("allowed_framework_rewrites", [])
+    )
+    capture_mode, capture_label = _parse_manifest_capture_mode(data.get("capture_mode", "none"))
+    declared_checkpoints = data.get("default_checkpoints")
+    default_checkpoints = (
+        {key: str(value) for key, value in declared_checkpoints.items()}
+        if isinstance(declared_checkpoints, dict)
         else {}
     )
-    return {
-        "schema": schema,
-        "protocol_version": str(data.get("protocol_version", STACK_ADAPTER_PROTOCOL_VERSION)),
-        "stack_id": stack_id,
-        "manifest_revision": manifest_rev,
-        "description": str(data.get("description", "")),
-        "supported_domains": tuple(domains),
-        "supported_work_units": work_units,
-        "supported_hardware_backends": tuple(str(h).strip().lower() for h in raw_hw),
-        "supported_phases": phases,
-        "supported_checkpoint_formats": tuple(str(c).strip() for c in raw_ckpts),
-        "supported_tracks": tuple(tracks),
-        "allowed_rewrite_tracks": tuple(rw_tracks),
-        "allowed_rewrite_classes": frozenset(rw_classes) or frozenset({"shipping"}),
-        "allowed_framework_rewrites": tuple(fw_rewrites),
-        "supported_recipe_ids": frozenset(str(r).strip() for r in data.get("supported_recipe_ids", ())),
-        "lowering_passes": tuple(str(p).strip() for p in data.get("lowering_passes", ())),
-        "recipe_bindings": _parse_manifest_recipe_bindings(data.get("recipe_bindings")),
-        "capture_mode": cap_mode,
-        "capture_mode_label": cap_label,
-        "has_launch_codec": False,
-        "default_checkpoints": default_ckpts,
-        "source_label": source_label,
-    }
+    capabilities = StackCapabilitySpec(
+        stack_id=stack_id,
+        manifest_revision=revision.strip(),
+        supported_domains=domains,
+        supported_work_units=work_units,
+        supported_hardware_backends=hardware,
+        supported_phases=phases,
+        supported_checkpoint_formats=checkpoints,
+        supported_tracks=tracks,
+        supported_recipe_ids=frozenset(labels("supported_recipe_ids", [])),
+        has_launch_codec=False,
+        protocol_version=str(data.get("protocol_version", STACK_ADAPTER_PROTOCOL_VERSION)),
+    )
+    return _ManifestDeclaration(
+        capabilities=capabilities,
+        baseline_revision=_wire_text(data.get("baseline_revision", JsonNull.NULL)),
+        cann_toolkit_revision=_wire_text(data.get("cann_toolkit_revision", JsonNull.NULL)),
+        name=_wire_text(data.get("name", JsonNull.NULL)) or stack_id,
+        default_track=default_track,
+        allowed_rewrite_tracks=rewrite_tracks,
+        allowed_rewrite_classes=frozenset(classes),
+        allowed_framework_rewrites=framework_rewrites,
+        lowering_passes=labels("lowering_passes", []),
+        recipe_bindings=_parse_manifest_recipe_bindings(data.get("recipe_bindings", JsonNull.NULL)),
+        capture_mode=capture_mode,
+        capture_mode_label=capture_label,
+        default_checkpoints=default_checkpoints,
+        source_label=source_label,
+    )
 
 
 class ManifestStackAdapter:
     """Declarative ``RuntimeStackAdapter`` instantiated from a JSON manifest file."""
 
-    def __init__(self, manifest: Mapping[str, Any], *, source_label: str = "manifest.json") -> None:
-        validated = _validate_manifest_payload(manifest, source_label)
-        self._spec = validated
-        self._capabilities = StackCapabilitySpec(
-            stack_id=validated["stack_id"],
-            manifest_revision=validated["manifest_revision"],
-            supported_domains=validated["supported_domains"],
-            supported_work_units=validated["supported_work_units"],
-            supported_hardware_backends=validated["supported_hardware_backends"],
-            supported_phases=validated["supported_phases"],
-            supported_checkpoint_formats=validated["supported_checkpoint_formats"],
-            supported_tracks=validated["supported_tracks"],
-            supported_recipe_ids=validated["supported_recipe_ids"],
-            has_launch_codec=False,
-            protocol_version=validated["protocol_version"],
-        )
+    def __init__(self, manifest: Mapping[str, JsonValue], *, source_label: str = "manifest.json") -> None:
+        self._spec = _validate_manifest_payload(manifest, source_label)
+        self.runtime_stack_profile = load_runtime_stack_manifest(manifest)
+        self.default_track = self._spec.default_track
+        self._capabilities = self._spec.capabilities
 
     def capabilities(self) -> StackCapabilitySpec:
         return self._capabilities
 
     def default_checkpoint_for(
         self, canonical_model: str, hardware: Hardware
-    ) -> str | None:
+    ) -> Slot[str]:
         del hardware
-        return self._spec["default_checkpoints"].get(canonical_model)
+        repo = self._spec.default_checkpoints.get(canonical_model)
+        return Slot.of(repo) if repo is not None else Slot()
 
     def resolve_options(
         self,
@@ -639,7 +439,7 @@ class ManifestStackAdapter:
         *,
         role: str,
         track: StackTrack,
-        requested_options: Mapping[str, Any],
+        requested_options: Mapping[str, JsonValue],
         field_origins: Mapping[str, str],
     ) -> ResolvedStackOptions:
         del model, hardware, parallel, field_origins
@@ -648,32 +448,32 @@ class ManifestStackAdapter:
                 f"stack_track_unsupported:stack={self._capabilities.stack_id}:track={track}"
             )
         req = dict(requested_options)
-        cap_mode: CaptureMode = "none" if track == "eager" else self._spec["capture_mode"]
+        cap_mode: CaptureMode = "none" if track == "eager" else self._spec.capture_mode
         full_keys = () if cap_mode in {"none", "piecewise"} else DEFAULT_FULL_CAPTURE_BUCKETS
-        pw_keys = () if cap_mode in {"none", "full", "full_decode_only"} else DEFAULT_PIECEWISE_BUCKETS
+        pw_keys = () if cap_mode in {"none", "full", "decode_only_graph_capture"} else DEFAULT_PIECEWISE_BUCKETS
         capture_rule = CaptureBucketRule(
             mode=cap_mode,
             full_keys=full_keys,
             piecewise_keys=pw_keys,
             fallback_mode="piecewise" if cap_mode == "full_and_piecewise" else "eager",
         )
-        raw_kv_block = req.get("kv_block_size")
+        raw_kv_block = req.get("kv_block_size", JsonNull.NULL)
         kv_block_size = (
-            _positive_option_int(raw_kv_block, "manifest_kv_block_size_invalid")
-            if raw_kv_block is not None
+            positive_option_int(raw_kv_block, "manifest_kv_block_size_invalid")
+            if not is_wire_null(raw_kv_block)
             else DEFAULT_KV_BLOCK_SIZE
         )
         dispositions = tuple((k, "accepted", "manifest_option_applied") for k in sorted(req))
-        effective: dict[str, Any] = {
-            "capture_mode": "eager" if cap_mode == "none" else self._spec["capture_mode_label"],
+        effective: JsonObject = {
+            "capture_mode": "eager" if cap_mode == "none" else self._spec.capture_mode_label,
             "kv_block_size": kv_block_size,
             "role": role,
-            "manifest_source": self._spec["source_label"],
+            "manifest_source": self._spec.source_label,
         }
         if any(k in req for k in ("latent_patches", "cfg_branches", "text_encode_tokens")):
-            patches = _positive_option_int(req.get("latent_patches", DEFAULT_LATENT_PATCHES), "diffusion_latent_patches_invalid")
-            cfg = _positive_option_int(req.get("cfg_branches", DEFAULT_CFG_BRANCHES), "diffusion_cfg_branches_invalid")
-            text_toks = _positive_option_int(req.get("text_encode_tokens", DEFAULT_TEXT_ENCODE_TOKENS), "diffusion_text_tokens_invalid")
+            patches = positive_option_int(req.get("latent_patches", DEFAULT_LATENT_PATCHES), "diffusion_latent_patches_invalid")
+            cfg = positive_option_int(req.get("cfg_branches", DEFAULT_CFG_BRANCHES), "diffusion_cfg_branches_invalid")
+            text_toks = positive_option_int(req.get("text_encode_tokens", DEFAULT_TEXT_ENCODE_TOKENS), "diffusion_text_tokens_invalid")
             effective["latent_patches"] = patches
             effective["cfg_branches"] = cfg
             effective["text_encode_tokens"] = text_toks
@@ -684,7 +484,7 @@ class ManifestStackAdapter:
             requested_mechanisms=tuple(sorted(req.items())),
             effective_mechanisms=tuple(sorted(effective.items())),
             dispositions=dispositions,
-            capture_rule=capture_rule,
+            capture_rule=Slot.of(capture_rule),
             graph_capture_mode=cap_mode,
             graph_capture_keys=full_keys,
             piecewise_capture_keys=pw_keys,
@@ -706,28 +506,31 @@ class ManifestStackAdapter:
             raise ModelingError(
                 f"stack_phase_unsupported:stack={self._capabilities.stack_id}:phase={phase}"
             )
-        native_dtype = (checkpoint.native_float_dtype or model.activation_dtype or "bf16").strip().lower()
+        native_dtype = (checkpoint.native_float_dtype or model.activation_dtype).strip().lower()
+        if not native_dtype:
+            raise ModelingError(f"stack_native_dtype_required:stack={self._capabilities.stack_id}")
         is_diffusion = phase in DIFFUSION_PHASES
-        prefix = _layer_prefix_for(checkpoint, is_diffusion=is_diffusion)
+        prefix = checkpoint_layer_prefix(checkpoint, is_diffusion=is_diffusion)
         port_abis: list[tuple[tuple[str, int, str], TensorPrecisionABI]] = []
         dispositions: list[tuple[str, str, str]] = []
-        layers = _synthesize_layer_plans(model)
+        layers = stack_layer_plans(model)
         for plan in layers:
             native_id = plan.native_layer_id if plan.native_layer_id >= 0 else plan.index
-            for logical_role, expert_id in _layer_roles_for(plan, checkpoint, is_diffusion=is_diffusion):
+            for logical_role, expert_id in checkpoint_layer_roles(plan, checkpoint, is_diffusion=is_diffusion, recurrent_roles=False):
                 tensor_path = f"{prefix}.{native_id}.{logical_role}"
-                tag, matched = _resolve_tag_and_rule(
+                tag, matched = resolve_stack_tensor_quant(
                     checkpoint,
                     tensor_path,
                     scope="target",
-                    source_native_layer_id=native_id,
+                    source_native_layer_id=Slot.of(native_id),
                     expert_id=expert_id,
+                    probe_weight_alias=False, use_synthetic_preset=False,
                 )
                 abi = _manifest_abi_for_tag(tag, native_dtype, matched)
                 port_abis.append((("target", plan.index, logical_role), abi))
                 dispositions.append((tensor_path, tag, "manifest_checkpoint_precision_honored"))
         for rule in checkpoint.rules:
-            _manifest_abi_for_tag(rule.raw_tag, native_dtype, rule)
+            _manifest_abi_for_tag(rule.raw_tag, native_dtype, Slot.of(rule))
         for exc in checkpoint.layer_exceptions:
             _manifest_abi_for_tag(exc.raw_tag, native_dtype)
         if is_diffusion:
@@ -736,7 +539,7 @@ class ManifestStackAdapter:
             rec_abis: tuple[CacheStateABI, ...] = ()
         else:
             eff = dict(options.effective_mechanisms)
-            kv_block = int(eff.get("kv_block_size") or DEFAULT_KV_BLOCK_SIZE)
+            kv_block = stack_integer(eff.get("kv_block_size") or DEFAULT_KV_BLOCK_SIZE, "manifest_kv_block_size_invalid")
             kv_abis, idx_abis, rec_abis = resolve_checkpoint_cache_abis(
                 layers, checkpoint, parallel, native_dtype,
                 role=role, phase=phase, kv_block_size=kv_block,
@@ -770,11 +573,11 @@ class ManifestStackAdapter:
             passes: tuple[str, ...] = ()
             bindings: tuple[RecipeLoweringBinding, ...] = ()
         else:
-            allowed_tracks = self._spec["allowed_rewrite_tracks"]
-            allowed_classes = self._spec["allowed_rewrite_classes"]
-            allowed_fw = self._spec["allowed_framework_rewrites"]
-            passes = self._spec["lowering_passes"]
-            bindings = self._spec["recipe_bindings"]
+            allowed_tracks = self._spec.allowed_rewrite_tracks
+            allowed_classes = self._spec.allowed_rewrite_classes
+            allowed_fw = self._spec.allowed_framework_rewrites
+            passes = self._spec.lowering_passes
+            bindings = self._spec.recipe_bindings
         scheduling = SchedulingContract(
             capture_bucket_rule=options.capture_rule,
             stars_submit_policy=(
@@ -782,7 +585,7 @@ class ManifestStackAdapter:
                     die_id=0,
                     stream_id="main",
                     owner_kind="aic",
-                    replay_mode=_stars_replay_mode(options.capture_rule, options.graph_capture_mode),
+                    replay_mode=stars_replay_mode(options.capture_rule, options.graph_capture_mode),
                 ),
             ),
             chunked_prefill_enabled=not set(self._capabilities.supported_domains).issubset({"diffusion"}),
@@ -816,7 +619,7 @@ class ManifestStackAdapter:
         if not state.ready_request_ids:
             if state.in_flight_completions:
                 next_ms = min(ts for _, ts in state.in_flight_completions)
-                return WaitForEvent(reason="completion", until_ms=next_ms)
+                return WaitForEvent(reason="completion", until_ms=Slot.of(next_ms))
             return SchedulerDone(completed_requests=len(state.request_progress))
         eff = dict(options.effective_mechanisms)
         priorities = dict(state.request_priorities)
@@ -826,13 +629,13 @@ class ManifestStackAdapter:
         used_tokens = 0
         if phase in DIFFUSION_PHASES:
             if phase == "denoise_step":
-                q_len = int(eff.get("tokens_per_denoise_step", DEFAULT_LATENT_PATCHES * DEFAULT_CFG_BRANCHES))
+                q_len = stack_integer(eff.get("tokens_per_denoise_step", DEFAULT_LATENT_PATCHES * DEFAULT_CFG_BRANCHES), "manifest_tokens_per_denoise_step_invalid")
                 exec_mode = "denoise_timestep"
             elif phase == "text_encode":
-                q_len = int(eff.get("text_encode_tokens", DEFAULT_TEXT_ENCODE_TOKENS))
+                q_len = stack_integer(eff.get("text_encode_tokens", DEFAULT_TEXT_ENCODE_TOKENS), "manifest_text_encode_tokens_invalid")
                 exec_mode = "text_encode"
             else:
-                q_len = int(eff.get("latent_patches", DEFAULT_LATENT_PATCHES))
+                q_len = stack_integer(eff.get("latent_patches", DEFAULT_LATENT_PATCHES), "manifest_latent_patches_invalid")
                 exec_mode = "vae_decode"
             for rid in state.ready_request_ids:
                 if len(views) >= state.max_num_seqs:
@@ -840,7 +643,7 @@ class ManifestStackAdapter:
                 if used_tokens + q_len > batch_budget:
                     continue
                 views.append(
-                    RequestView(
+                    RequestView.create(
                         request_id=rid,
                         q_len=q_len,
                         context=0,
@@ -856,8 +659,8 @@ class ManifestStackAdapter:
                 used_tokens += q_len
         else:
             input_budget = (
-                min(batch_budget, state.max_num_input_tokens)
-                if state.max_num_input_tokens is not None
+                min(batch_budget, state.max_num_input_tokens.value)
+                if state.max_num_input_tokens.present
                 else batch_budget
             )
             used_input_tokens = 0
@@ -887,7 +690,7 @@ class ManifestStackAdapter:
                     samples = q_len >= raw_q
                     used_input_tokens += q_len
                 views.append(
-                    RequestView(
+                    RequestView.create(
                         request_id=rid,
                         q_len=q_len,
                         context=ctx,
@@ -902,185 +705,313 @@ class ManifestStackAdapter:
         if not views:
             if state.in_flight_completions:
                 next_ms = min(ts for _, ts in state.in_flight_completions)
-                return WaitForEvent(reason="completion", until_ms=next_ms)
+                return WaitForEvent(reason="completion", until_ms=Slot.of(next_ms))
             raise ModelingError(
                 f"iteration_step_exceeds_token_budget:stack={self._capabilities.stack_id}:phase={phase}:budget={batch_budget}"
             )
         return IterationPlan(requests=tuple(views), reason="scheduled", all_request_ids=state.ready_request_ids)
 
     @property
-    def launch_codec(self) -> LaunchConfigCodec | None:
-        return None
+    def launch_codec(self) -> Slot[LaunchConfigCodec]:
+        return Slot()
 
 
-def load_manifest_stack(path: Path | str | Mapping[str, Any]) -> ManifestStackAdapter:
+def load_manifest_stack(path: Path | str | Mapping[str, JsonValue]) -> ManifestStackAdapter:
     """Load and validate a custom stack plugin from a JSON manifest file or mapping."""
     if isinstance(path, Mapping):
-        validated = _validate_manifest_payload(dict(path), "inline_manifest")
-        return ManifestStackAdapter(validated)
+        return ManifestStackAdapter(path, source_label="inline_manifest")
     manifest_path = Path(path)
-    try:
-        if not manifest_path.is_file():
-            raise ModelingError(f"stack_manifest_not_found:{manifest_path.name}")
-        size = manifest_path.stat().st_size
-        if size > MAX_MANIFEST_BYTES:
-            raise ModelingError(f"stack_manifest_too_large:{manifest_path.name}:{size}")
-        raw_text = manifest_path.read_text(encoding="utf-8")
-    except TimeoutError:
-        raise
-    except OSError as exc:
-        raise ModelingError(f"stack_manifest_read_failed:{manifest_path.name}:{exc}") from exc
-    try:
-        parsed = json.loads(raw_text)
-    except ValueError as exc:
-        raise ModelingError(f"stack_manifest_json_invalid:{manifest_path.name}:{exc}") from exc
-    return ManifestStackAdapter(parsed, source_label=manifest_path.name)
+    return ManifestStackAdapter(read_stack_manifest(manifest_path), source_label=manifest_path.name)
 
 
-def _instantiate_plugin_from_module(module_path: str, class_name: str, *, optional: bool) -> RuntimeStackAdapter | None:
-    package_root = module_path.rsplit(".", 1)[0]
+StackAdapter = RuntimeStackAdapter | ServingStackAdapter[LaunchConfigIngress]
+
+
+def _builtin_adapters() -> tuple[StackAdapter, ...]:
+    from .diffusion_native.adapter import DiffusionNativeStackAdapter
+    from .ideal_target.adapter import IdealTargetStackAdapter
+    from .raw_eager.adapter import RawEagerStackAdapter
+
     try:
-        mod = importlib.import_module(module_path)
+        from .vllm_ascend.adapter import VllmAscendStackAdapter
     except ModuleNotFoundError as exc:
-        missing = str(exc.name or "")
-        if optional and (missing in (module_path, package_root) or package_root.startswith(missing + ".")):
-            return None
-        raise
-    factory = getattr(mod, class_name, None) or getattr(mod, "create_adapter", None)
-    if factory is None or not callable(factory):
-        raise ModelingError(f"stack_plugin_factory_missing:{module_path}:{class_name}")
-    instance = factory()
-    _validate_adapter(instance)
-    return instance
+        package = "mindie_agent.sim.stacks.vllm_ascend"
+        if exc.name not in {package, f"{package}.adapter"}:
+            raise
+        return IdealTargetStackAdapter(), RawEagerStackAdapter(), DiffusionNativeStackAdapter()
+    return VllmAscendStackAdapter(), IdealTargetStackAdapter(), RawEagerStackAdapter(), DiffusionNativeStackAdapter()
+
+
+@runtime_checkable
+class _ProfileProvider(Protocol):
+    @property
+    def runtime_stack_profile(self) -> RuntimeStackProfile: ...
+
+
+@runtime_checkable
+class _PolicyProvider(Protocol):
+    def runtime_policy(self) -> StackRuntimePolicy: ...
+
+
+class _StackFactory(Protocol):
+    def __call__(self) -> StackAdapter: ...
+
+
+@dataclass(frozen=True, slots=True)
+class _StackRegistration:
+    stack_id: str
+    adapter: Slot[StackAdapter] = EMPTY_SLOT
+    simulation: Slot[StackCapabilitySpec] = EMPTY_SLOT
+    profile: Slot[RuntimeStackProfile] = EMPTY_SLOT
+    generation: Slot[AdapterGenerationId] = EMPTY_SLOT
+
+
+def _adapter_registration(adapter: StackAdapter) -> _StackRegistration:
+    capability = Slot.of(_simulation_capabilities(adapter)) if isinstance(adapter, RuntimeStackAdapter) else EMPTY_SLOT
+    if isinstance(adapter, ServingStackAdapter):
+        if any(not isinstance(value, str) or not value.strip() for value in (
+            adapter.stack_id, adapter.stack_label, adapter.default_stack_revision,
+        )):
+            raise ModelingError("serving_stack_identity_invalid")
+        if capability.present and _canonical_alias(capability.value.stack_id) != _canonical_alias(adapter.stack_id):
+            raise ModelingError(f"stack_adapter_identity_mismatch:{capability.value.stack_id}:{adapter.stack_id}")
+        stack_id = capability.value.stack_id if capability.present else adapter.stack_id
+    elif capability.present:
+        stack_id = capability.value.stack_id
+    else:
+        raise ModelingError(f"stack_adapter_protocol_invalid:{type(adapter).__name__}")
+    profile: Slot[RuntimeStackProfile] = EMPTY_SLOT
+    if isinstance(adapter, _ProfileProvider):
+        declared = adapter.runtime_stack_profile
+        if not isinstance(declared, RuntimeStackProfile):
+            raise ModelingError(f"stack_adapter_profile_invalid:{stack_id}")
+        profile = Slot.of(declared)
+    return _StackRegistration(stack_id, Slot.of(adapter), capability, profile, Slot.of(AdapterGenerationId(uuid4().hex)))
+
+
+@dataclass(frozen=True, slots=True)
+class _PendingAdapterEvent:
+    identity: AdapterEventIdentity
+    cancellation_requested: bool = False
+
+
+_EventSlot = tuple[str, str, str]
 
 
 class RuntimeStackRegistry:
-    """Thread-safe, runtime-agnostic registry of ``RuntimeStackAdapter`` plugins."""
+    """Thread-safe registration and discovery for simulation and serving adapters."""
 
     def __init__(self, *, auto_discover: bool = True) -> None:
         self._lock = threading.RLock()
-        self._adapters: dict[str, RuntimeStackAdapter] = {}
-        self._aliases: dict[str, str] = {}
-        self._auto_discover = bool(auto_discover)
+        self._entries: dict[str, _StackRegistration] = {}
+        self._candidates: dict[WorkloadDomain, tuple[StackCapabilitySpec, ...]] = {}
+        self._events: dict[_EventSlot, _PendingAdapterEvent] = {}
+        self._last_event_version: dict[_EventSlot, tuple[int, int]] = {}
+        self._auto_discover = auto_discover
         self._discovered = False
 
     def _ensure_discovered(self) -> None:
-        if self._discovered or not self._auto_discover:
-            return
         with self._lock:
             if self._discovered or not self._auto_discover:
                 return
+            discovered: dict[str, _StackRegistration] = {}
+            for adapter in _builtin_adapters():
+                entry = _adapter_registration(adapter)
+                discovered[_canonical_alias(entry.stack_id)] = entry
+            for ep in importlib_metadata.entry_points(group=STACK_ENTRY_POINT_GROUP):
+                loaded: StackAdapter | _StackFactory = ep.load()
+                if callable(loaded):
+                    entry = _adapter_registration(loaded())
+                elif isinstance(loaded, (RuntimeStackAdapter, ServingStackAdapter)):
+                    entry = _adapter_registration(loaded)
+                else:
+                    raise ModelingError(f"stack_plugin_factory_missing:{ep.name}")
+                discovered.setdefault(_canonical_alias(entry.stack_id), entry)
+            self._entries.update(discovered)
+            self._candidates.clear()
             self._discovered = True
-            for _expected_id, module_path, class_name, optional in _BUILTIN_PLUGIN_SPECS:
-                adapter = _instantiate_plugin_from_module(module_path, class_name, optional=optional)
-                if adapter is not None:
-                    self._register_locked(adapter, replace=False)
-            self._discover_entry_points_locked()
 
-    def _discover_entry_points_locked(self) -> None:
-        eps = importlib_metadata.entry_points(group=STACK_ENTRY_POINT_GROUP)
-        for ep in eps:
-            loaded = ep.load()
-            adapter = loaded() if callable(loaded) else loaded
-            _validate_adapter(adapter)
-            cap = adapter.capabilities()
-            if cap.stack_id not in self._adapters:
-                self._register_locked(adapter, replace=False)
-
-    def _register_locked(self, adapter: RuntimeStackAdapter, *, replace: bool) -> RuntimeStackAdapter:
-        cap = _validate_adapter(adapter)
-        stack_id = cap.stack_id
-        alias = _canonical_alias(stack_id)
-        existing_id = self._aliases.get(alias)
-        if existing_id is not None and not replace:
-            raise ModelingError(f"stack_already_registered:{stack_id}")
-        if existing_id is not None and existing_id != stack_id:
-            self._adapters.pop(existing_id, None)
-        self._adapters[stack_id] = adapter
-        self._aliases[alias] = stack_id
+    def register(self, adapter: StackAdapter, *, replace: bool = False) -> StackAdapter:
+        entry = _adapter_registration(adapter)
+        key = _canonical_alias(entry.stack_id)
+        self._ensure_discovered()
+        with self._lock:
+            existing = self._entries.get(key)
+            if existing is not None:
+                if existing.adapter.present and not replace:
+                    raise ModelingError(f"stack_already_registered:{entry.stack_id}")
+                self._retire_generation(key)
+                entry = replace_record(entry, profile=entry.profile if entry.profile.present else existing.profile)
+            self._entries[key] = entry
+            self._candidates.clear()
         return adapter
 
-    def register(self, adapter: RuntimeStackAdapter, *, replace: bool = False) -> RuntimeStackAdapter:
-        self._ensure_discovered()
-        with self._lock:
-            return self._register_locked(adapter, replace=replace)
-
-    def unregister(self, stack_id: str) -> RuntimeStackAdapter | None:
-        self._ensure_discovered()
-        key = str(stack_id or "").strip()
+    def register_profile(self, profile: RuntimeStackProfile) -> RuntimeStackProfile:
+        key = _canonical_alias(profile.name)
         if not key:
-            return None
-        with self._lock:
-            target = key if key in self._adapters else self._aliases.get(_canonical_alias(key))
-            if target is None:
-                return None
-            removed = self._adapters.pop(target, None)
-            self._aliases.pop(_canonical_alias(target), None)
-            return removed
-
-    def get(self, stack_id: str) -> RuntimeStackAdapter:
+            raise ModelingError("invalid_runtime_stack_profile")
         self._ensure_discovered()
-        key = str(stack_id or "").strip()
+        with self._lock:
+            entry = self._entries.get(key, _StackRegistration(profile.name))
+            self._entries[key] = replace_record(entry, profile=Slot.of(profile))
+            self._candidates.clear()
+        return profile
+
+    def lookup_profile(self, stack_id: str) -> Slot[RuntimeStackProfile]:
+        # Reading immutable packaged profiles does not require plugin discovery.
+        with self._lock:
+            entry = self._entries.get(_canonical_alias(stack_id))
+            return entry.profile if entry is not None else EMPTY_SLOT
+
+    def profile_names(self) -> tuple[str, ...]:
+        self._ensure_discovered()
+        with self._lock:
+            return tuple(entry.profile.value.name for entry in self._entries.values() if entry.profile.present)
+
+    def unregister(self, stack_id: str) -> Slot[StackAdapter]:
+        self._ensure_discovered()
+        with self._lock:
+            key = _canonical_alias(stack_id)
+            self._retire_generation(key)
+            entry = self._entries.pop(key, None)
+            self._candidates.clear()
+            return entry.adapter if entry is not None else EMPTY_SLOT
+
+    def _retire_generation(self, key: str) -> None:
+        if any(slot[0] == key for slot in self._events):
+            raise ModelingError(f"stack_generation_requires_drain_or_cancellation:{key}")
+        self._last_event_version = {
+            slot: version for slot, version in self._last_event_version.items() if slot[0] != key
+        }
+
+    def generation(self, stack_id: str) -> AdapterGenerationId:
+        self._ensure_discovered()
+        with self._lock:
+            entry = self._entries.get(_canonical_alias(stack_id))
+            if entry is None or not entry.generation.present:
+                raise ModelingError(f"stack_not_registered:{stack_id}")
+            return entry.generation.value
+
+    @staticmethod
+    def _event_slot(event: AdapterEventIdentity) -> _EventSlot:
+        return _canonical_alias(event.adapter_id), event.plane_id, event.slot_id
+
+    def begin_event(self, event: AdapterEventIdentity) -> None:
+        slot = self._event_slot(event)
+        with self._lock:
+            if self.generation(event.adapter_id) != event.generation_id:
+                raise ModelingError("stack_event_stale_generation")
+            if slot in self._events:
+                raise ModelingError("stack_event_slot_pending")
+            version = event.incarnation, event.version
+            if version <= self._last_event_version.get(slot, (-1, -1)):
+                raise ModelingError("stack_event_stale_slot_version")
+            self._events[slot] = _PendingAdapterEvent(event)
+            self._last_event_version[slot] = version
+
+    def _pending_event(self, event: AdapterEventIdentity) -> tuple[_EventSlot, _PendingAdapterEvent]:
+        slot = self._event_slot(event)
+        pending = self._events.get(slot)
+        if pending is None or pending.identity != event:
+            raise ModelingError("stack_event_callback_identity_mismatch")
+        return slot, pending
+
+    def complete_event(self, event: AdapterEventIdentity) -> None:
+        with self._lock:
+            slot, pending = self._pending_event(event)
+            if pending.cancellation_requested:
+                raise ModelingError("stack_event_awaiting_cancellation_acknowledgment")
+            del self._events[slot]
+
+    def request_cancellation(self, event: AdapterEventIdentity) -> None:
+        with self._lock:
+            slot, pending = self._pending_event(event)
+            self._events[slot] = replace_record(pending, cancellation_requested=True)
+
+    def acknowledge_cancellation(self, event: AdapterEventIdentity) -> None:
+        with self._lock:
+            slot, pending = self._pending_event(event)
+            if not pending.cancellation_requested:
+                raise ModelingError("stack_event_cancellation_not_requested")
+            del self._events[slot]
+
+    def get(self, stack_id: str) -> StackAdapter:
+        self._ensure_discovered()
+        key = _canonical_alias(stack_id)
         if not key:
             raise ModelingError("requested_stack_invalid")
         with self._lock:
-            target = key if key in self._adapters else self._aliases.get(_canonical_alias(key))
-            if target is None:
-                raise ModelingError(
-                    f"stack_not_registered:{key}:available={sorted(self._adapters)}"
-                )
-            return self._adapters[target]
+            entry = self._entries.get(key)
+            if entry is None or not entry.adapter.present:
+                raise ModelingError(f"stack_not_registered:{stack_id}:available={list(self.list_stacks())}")
+            return entry.adapter.value
 
-    def list_stacks(self, *, domain: WorkloadDomain | None = None) -> tuple[str, ...]:
+    def get_serving(self, stack_id: str) -> ServingStackAdapter[LaunchConfigIngress]:
+        adapter = self.get(stack_id)
+        if not isinstance(adapter, ServingStackAdapter):
+            raise ModelingError(f"stack_serving_protocol_unsupported:{stack_id}")
+        return adapter
+
+    def runtime_policy(self, stack_id: str) -> StackRuntimePolicy:
+        if not stack_id:
+            return StackRuntimePolicy()
         self._ensure_discovered()
-        if domain is not None and domain not in WORKLOAD_DOMAINS:
+        with self._lock:
+            entry = self._entries.get(_canonical_alias(stack_id))
+        if entry is None or not entry.adapter.present or not isinstance(adapter := entry.adapter.value, _PolicyProvider):
+            return StackRuntimePolicy()
+        policy = adapter.runtime_policy()
+        if not isinstance(policy, StackRuntimePolicy):
+            raise ModelingError(f"stack_runtime_policy_invalid:{stack_id}")
+        return policy
+
+    def list_stacks(self, *, domain: Slot[WorkloadDomain] = EMPTY_SLOT) -> tuple[str, ...]:
+        self._ensure_discovered()
+        if domain.present and domain.value not in WORKLOAD_DOMAINS:
             raise ModelingError(f"workload_domain_invalid:{domain!r}")
         with self._lock:
-            if domain is None:
-                return tuple(sorted(self._adapters))
-            return tuple(
-                sid
-                for sid in sorted(self._adapters)
-                if self._adapters[sid].capabilities().supports_domain(domain)
-            )
+            return tuple(sorted(
+                entry.stack_id for entry in self._entries.values()
+                if entry.adapter.present and (
+                    not domain.present or (entry.simulation.present and entry.simulation.value.supports_domain(domain.value))
+                )
+            ))
 
     def _ordered_candidates_for_domain(self, domain: WorkloadDomain) -> tuple[StackCapabilitySpec, ...]:
         with self._lock:
-            ordered_ids: list[str] = []
-            seen: set[str] = set()
-            for pref in _DOMAIN_PREFERRED_STACKS.get(domain, ()):
-                actual = pref if pref in self._adapters else self._aliases.get(_canonical_alias(pref))
-                if actual is not None and actual not in seen:
-                    ordered_ids.append(actual)
-                    seen.add(actual)
-            for sid in sorted(self._adapters):
-                if sid not in seen and sid not in _BASELINE_STACK_IDS:
-                    ordered_ids.append(sid)
-                    seen.add(sid)
-            for base_id in _BASELINE_FALLBACK_ORDER:
-                actual = base_id if base_id in self._adapters else self._aliases.get(_canonical_alias(base_id))
-                if actual is not None and actual not in seen:
-                    ordered_ids.append(actual)
-                    seen.add(actual)
-            return tuple(self._adapters[sid].capabilities() for sid in ordered_ids)
+            if domain not in self._candidates:
+                preferred = _DOMAIN_PREFERRED_STACKS[domain]
+                alternatives = sorted(self._entries.keys() - _BASELINE_STACK_IDS)
+                ordered = dict.fromkeys((*preferred, *alternatives, *_BASELINE_FALLBACK_ORDER), True)
+                self._candidates[domain] = tuple(
+                    entry.simulation.value for key in ordered
+                    if (entry := self._entries.get(key)) is not None and entry.simulation.present
+                )
+            return self._candidates[domain]
+
+    def _get_simulation(self, stack_id: str) -> RuntimeStackAdapter:
+        adapter = self.get(stack_id)
+        if not isinstance(adapter, RuntimeStackAdapter):
+            raise ModelingError(f"stack_simulation_protocol_unsupported:{stack_id}")
+        return adapter
 
     def resolve_for_scenario(
         self,
-        requested_stack: str | Path | Mapping[str, Any] | None = None,
+        requested_stack: Slot[str | Path | Mapping[str, JsonValue]] = EMPTY_SLOT,
         workload_domain: WorkloadDomain = "llm",
-        work_unit: WorkUnitKind | None = None,
-        hardware_family: str | None = None,
+        work_unit: Slot[WorkUnitKind] = EMPTY_SLOT,
+        hardware_family: Slot[str] = EMPTY_SLOT,
         *,
         required_phases: Sequence[str] = (),
-        checkpoint_format: str | None = None,
-        track: StackTrack | None = None,
+        checkpoint_format: Slot[str] = EMPTY_SLOT,
+        track: Slot[StackTrack] = EMPTY_SLOT,
         required_recipes: Sequence[str] = (),
     ) -> RuntimeStackAdapter:
         """Resolve ``workload_domain`` + ``work_unit`` first, then validate and return adapter."""
         if workload_domain not in WORKLOAD_DOMAINS:
             raise ModelingError(f"workload_domain_invalid:{workload_domain!r}")
         effective_unit: WorkUnitKind = (
-            DEFAULT_DOMAIN_WORK_UNITS[workload_domain] if work_unit is None else work_unit
+            work_unit.value_or(DEFAULT_DOMAIN_WORK_UNITS[workload_domain])
         )
         if effective_unit not in WORK_UNIT_KINDS:
             raise ModelingError(f"work_unit_kind_invalid:{effective_unit!r}")
@@ -1089,10 +1020,10 @@ class RuntimeStackRegistry:
                 f"workload_domain_work_unit_mismatch:domain={workload_domain}:"
                 f"work_unit={effective_unit}:allowed={sorted(DOMAIN_WORK_UNITS[workload_domain])}"
             )
-        hw_backend = normalize_hardware_backend(hardware_family)
-        if isinstance(requested_stack, Mapping) or (requested_stack is not None and str(requested_stack).strip()):
+        hw_backend = normalize_hardware_backend(hardware_family.value) if hardware_family.present else EMPTY_SLOT
+        if requested_stack.present and (isinstance(requested_stack.value, Mapping) or str(requested_stack.value).strip()):
             return self._resolve_explicit(
-                requested_stack,
+                requested_stack.value,
                 workload_domain=workload_domain,
                 work_unit=effective_unit,
                 hardware_backend=hw_backend,
@@ -1102,30 +1033,31 @@ class RuntimeStackRegistry:
                 required_recipes=required_recipes,
             )
         self._ensure_discovered()
-        candidates = self._ordered_candidates_for_domain(workload_domain)
-        chosen_id = resolve_default_stack_for_domain(
-            workload_domain,
-            work_unit=effective_unit,
-            available_stacks=candidates,
-            requested_stack=None,
-            required_phases=required_phases,
-            hardware_backend=hw_backend,
-            checkpoint_format=checkpoint_format,
-            track=track,
-            required_recipes=required_recipes,
-        )
-        return self.get(chosen_id)
+        with self._lock:
+            candidates = self._ordered_candidates_for_domain(workload_domain)
+            chosen_id = resolve_default_stack_for_domain(
+                workload_domain,
+                work_unit=Slot.of(effective_unit),
+                available_stacks=candidates,
+                requested_stack=EMPTY_SLOT,
+                required_phases=required_phases,
+                hardware_backend=hw_backend,
+                checkpoint_format=checkpoint_format,
+                track=track,
+                required_recipes=required_recipes,
+            )
+            return self._get_simulation(chosen_id)
 
     def _resolve_explicit(
         self,
-        requested_stack: str | Path | Mapping[str, Any],
+        requested_stack: str | Path | Mapping[str, JsonValue],
         *,
         workload_domain: WorkloadDomain,
         work_unit: WorkUnitKind,
-        hardware_backend: str | None,
+        hardware_backend: Slot[str],
         required_phases: Sequence[str],
-        checkpoint_format: str | None,
-        track: StackTrack | None,
+        checkpoint_format: Slot[str],
+        track: Slot[StackTrack],
         required_recipes: Sequence[str],
     ) -> RuntimeStackAdapter:
         if isinstance(requested_stack, Mapping):
@@ -1140,13 +1072,13 @@ class RuntimeStackRegistry:
             if is_manifest_path:
                 adapter = load_manifest_stack(requested_stack)
             else:
-                adapter = self.get(str(requested_stack))
+                adapter = self._get_simulation(str(requested_stack))
         cap = adapter.capabilities()
         resolve_default_stack_for_domain(
             workload_domain,
-            work_unit=work_unit,
+            work_unit=Slot.of(work_unit),
             available_stacks=(cap,),
-            requested_stack=cap.stack_id,
+            requested_stack=Slot.of(cap.stack_id),
             required_phases=required_phases,
             hardware_backend=hardware_backend,
             checkpoint_format=checkpoint_format,
@@ -1157,81 +1089,120 @@ class RuntimeStackRegistry:
 
 
 _REGISTRY_LOCK = threading.RLock()
-_DEFAULT_REGISTRY: RuntimeStackRegistry | None = None
+_DEFAULT_REGISTRY: Slot[RuntimeStackRegistry] = EMPTY_SLOT
 
 
 def default_registry() -> RuntimeStackRegistry:
     """Return the process-wide default ``RuntimeStackRegistry`` (lazily discovered)."""
     global _DEFAULT_REGISTRY
     with _REGISTRY_LOCK:
-        if _DEFAULT_REGISTRY is None:
-            _DEFAULT_REGISTRY = RuntimeStackRegistry(auto_discover=True)
-        return _DEFAULT_REGISTRY
+        if not _DEFAULT_REGISTRY.present:
+            _DEFAULT_REGISTRY = Slot.of(RuntimeStackRegistry(auto_discover=True))
+        return _DEFAULT_REGISTRY.value
 
 
 def reset_default_registry() -> RuntimeStackRegistry:
     """Reset the process-wide default registry to a freshly discovered instance."""
     global _DEFAULT_REGISTRY
     with _REGISTRY_LOCK:
-        _DEFAULT_REGISTRY = RuntimeStackRegistry(auto_discover=True)
-        return _DEFAULT_REGISTRY
+        _DEFAULT_REGISTRY = Slot.of(RuntimeStackRegistry(auto_discover=True))
+        return _DEFAULT_REGISTRY.value
 
 
 def register_stack(
-    adapter: RuntimeStackAdapter,
+    adapter: StackAdapter,
     *,
     replace: bool = False,
-    registry: RuntimeStackRegistry | None = None,
-) -> RuntimeStackAdapter:
-    """Register a ``RuntimeStackAdapter`` dynamically with zero Core edits."""
-    target = default_registry() if registry is None else registry
+    registry: Slot[RuntimeStackRegistry] = EMPTY_SLOT,
+) -> StackAdapter:
+    """Register a simulation or serving adapter under its canonical ID."""
+    target = registry.value if registry.present else default_registry()
     return target.register(adapter, replace=replace)
 
 
 def unregister_stack(
     stack_id: str,
     *,
-    registry: RuntimeStackRegistry | None = None,
-) -> RuntimeStackAdapter | None:
+    registry: Slot[RuntimeStackRegistry] = EMPTY_SLOT,
+) -> Slot[StackAdapter]:
     """Remove a registered stack adapter by ID."""
-    target = default_registry() if registry is None else registry
+    target = registry.value if registry.present else default_registry()
     return target.unregister(stack_id)
 
 
 def get_stack(
     stack_id: str,
     *,
-    registry: RuntimeStackRegistry | None = None,
-) -> RuntimeStackAdapter:
-    """Retrieve a registered ``RuntimeStackAdapter`` by ID."""
-    target = default_registry() if registry is None else registry
+    registry: Slot[RuntimeStackRegistry] = EMPTY_SLOT,
+) -> StackAdapter:
+    """Retrieve a registered adapter by ID."""
+    target = registry.value if registry.present else default_registry()
     return target.get(stack_id)
+
+
+def inspect_vendor_launch(source: str, requested_stack: Slot[str] = EMPTY_SLOT) -> Slot[JsonObject]:
+    """Inspect a vendor launch without registering a simulation adapter."""
+    from . import mindie_service_launch, sglang_launch
+
+    extractors: dict[str, tuple[Callable[[str], bool], Callable[[str], JsonObject]]] = {
+        "mindie-service": (mindie_service_launch.matches, mindie_service_launch.extract),
+        "sglang": (sglang_launch.matches, sglang_launch.extract),
+    }
+    requested = _canonical_alias(requested_stack.value) if requested_stack.present else ""
+    if requested and requested not in extractors:
+        return EMPTY_SLOT
+    matched = [name for name, (matches, _) in extractors.items() if matches(source)]
+    if requested and requested not in matched:
+        raise ModelingError(f"vendor_launch_format_mismatch:{requested}")
+    if not matched:
+        return EMPTY_SLOT
+    if len(matched) > 1 and not requested_stack.present:
+        raise ModelingError("vendor_launch_stack_ambiguous")
+    stack = requested or matched[0]
+    try:
+        facts = extractors[stack][1](source)
+    except (ValueError, TypeError) as exc:
+        raise ModelingError(f"vendor_launch_invalid:{stack}") from exc
+    return Slot.of({
+        "schema": "mindie-sim.script-audit/1", "stack_id": stack, "status": "inspection_only",
+        "capability": "stack_execution_binding_unavailable", **facts,
+    })
+
+
+def get_serving_stack(
+    stack_id: str,
+    *,
+    registry: Slot[RuntimeStackRegistry] = EMPTY_SLOT,
+) -> ServingStackAdapter[LaunchConfigIngress]:
+    """Retrieve an adapter with policy qualification and a launch codec."""
+    target = registry.value if registry.present else default_registry()
+    return target.get_serving(stack_id)
 
 
 def list_stacks(
     *,
-    domain: WorkloadDomain | None = None,
-    registry: RuntimeStackRegistry | None = None,
+    domain: Slot[WorkloadDomain] = EMPTY_SLOT,
+    registry: Slot[RuntimeStackRegistry] = EMPTY_SLOT,
 ) -> tuple[str, ...]:
     """List registered stack IDs, optionally filtered by ``WorkloadDomain``."""
-    target = default_registry() if registry is None else registry
+    target = registry.value if registry.present else default_registry()
     return target.list_stacks(domain=domain)
 
 
 def resolve_stack_for_scenario(
-    requested_stack: str | Path | Mapping[str, Any] | None = None,
+    requested_stack: Slot[str | Path | Mapping[str, JsonValue]] = EMPTY_SLOT,
     workload_domain: WorkloadDomain = "llm",
-    work_unit: WorkUnitKind | None = None,
-    hardware_family: str | None = None,
+    work_unit: Slot[WorkUnitKind] = EMPTY_SLOT,
+    hardware_family: Slot[str] = EMPTY_SLOT,
     *,
     required_phases: Sequence[str] = (),
-    checkpoint_format: str | None = None,
-    track: StackTrack | None = None,
+    checkpoint_format: Slot[str] = EMPTY_SLOT,
+    track: Slot[StackTrack] = EMPTY_SLOT,
     required_recipes: Sequence[str] = (),
-    registry: RuntimeStackRegistry | None = None,
+    registry: Slot[RuntimeStackRegistry] = EMPTY_SLOT,
 ) -> RuntimeStackAdapter:
     """Resolve and capability-validate the stack adapter for a scenario."""
-    target = default_registry() if registry is None else registry
+    target = registry.value if registry.present else default_registry()
     return target.resolve_for_scenario(
         requested_stack=requested_stack,
         workload_domain=workload_domain,
@@ -1244,60 +1215,190 @@ def resolve_stack_for_scenario(
     )
 
 
+def _lookup_runtime_profile(stack_id: str) -> Slot[RuntimeStackProfile]:
+    return default_registry().lookup_profile(stack_id)
+
+
+def _register_runtime_profile(profile: RuntimeStackProfile) -> RuntimeStackProfile:
+    return default_registry().register_profile(profile)
+
+
+def _registered_profile_names() -> tuple[str, ...]:
+    return default_registry().profile_names()
+
+
+bind_runtime_profile_registry(_lookup_runtime_profile, _register_runtime_profile, _registered_profile_names)
+
+
+_LEGACY_ASCEND_STACK = "vllm-ascend"
+
+
+def hardware_backend_for_machine(hardware: Hardware) -> str:
+    probes = (
+        hardware.arch_family, hardware.sku, hardware.name,
+        hardware.dies[0].arch_family if hardware.dies else "",
+        hardware.dies[0].compute_arch.preset if hardware.dies else "",
+    )
+    backend = normalize_hardware_backend(" ".join(str(probe or "") for probe in probes))
+    if backend.present and backend.value in {"ascend", "nvidia"}:
+        return backend.value
+    return "ascend" if backend.present and "npu" in backend.value else "generic"
+
+
+def _runtime_policy(stack_id: str) -> StackRuntimePolicy:
+    return default_registry().runtime_policy(stack_id)
+
+
+def register_stack_hooks() -> StackHooks:
+    from .vllm_ascend.launch_codec import VllmAscendLaunchCodec
+    from .vllm_ascend.wire import (
+        encode_abi_wire,
+        load_manifest_provenance_index,
+        normalize_abi_wire,
+        normalize_runtime_wire,
+    )
+
+    return StackHooks(
+        default_stack_id=_LEGACY_ASCEND_STACK,
+        get_adapter=get_stack,
+        resolve_adapter=resolve_stack_for_scenario,
+        runtime_policy=_runtime_policy,
+        hardware_backend=hardware_backend_for_machine,
+        capture_rule=runtime_capture_rule,
+        normalize_wire=normalize_runtime_wire,
+        normalize_abi_wire=normalize_abi_wire,
+        encode_abi_wire=encode_abi_wire,
+        source_index=load_manifest_provenance_index,
+        inspect_vendor_launch=inspect_vendor_launch,
+        supports_dynamic_moe_comm=VllmAscendLaunchCodec.supports_dynamic_moe_comm,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _CaptureRequest:
+    stack_id: str
+    intents: JsonObject
+    decode_requested: bool
+    draft_proposals: int
+    captured_mode: str
+    arch: str
+
+    @classmethod
+    def read(cls, fields: JsonObject) -> _CaptureRequest:
+        raw_intents = fields.pop("mechanism_lowering_intents", JsonNull.NULL)
+        normalized = normalize_json(raw_intents)
+        if is_wire_null(normalized):
+            intents: JsonObject = {}
+        elif isinstance(normalized, dict):
+            intents = normalized
+        else:
+            raise ModelingError("stack_lowering_intents_invalid")
+        decode = fields.pop("decode_capture_requested", False)
+        proposals = fields.get("draft_proposal_tokens", JsonNull.NULL)
+        return cls(
+            stack_id=_canonical_alias(_wire_text(fields.get("stack_id", JsonNull.NULL))),
+            intents=intents,
+            decode_requested=bool(decode) and not is_wire_null(decode),
+            draft_proposals=stack_integer(proposals, "draft_proposal_tokens") if proposals and not is_wire_null(proposals) else 0,
+            captured_mode=_wire_text(fields.get("captured_execution_mode", JsonNull.NULL)),
+            arch=_wire_text(fields.get("arch_family", JsonNull.NULL)),
+        )
+
+
+def _capture_keys(raw: JsonValue) -> tuple[int, ...]:
+    if not raw or is_wire_null(raw):
+        return ()
+    return tuple(stack_integer(item, "capture_key_invalid") for item in wire_array(raw, "capture_keys_invalid"))
+
+
+def runtime_capture_rule(
+    runtime: JsonObject, metadata: JsonObject, *, raw_eager: bool,
+) -> CaptureBucketRule:
+    """Decode wire capture inputs before the final stack plan is available."""
+    request = _CaptureRequest.read(metadata)
+    label = "none" if raw_eager else _wire_text(runtime.get("graph_capture_mode", JsonNull.NULL)) or "none"
+    if label not in CAPTURE_MODES:
+        raise ModelingError(f"capture_bucket_mode_invalid:{label!r}")
+    mode = stack_label(label, CAPTURE_MODES, "graph_capture_mode")
+    compilation = runtime.get("compilation_config", JsonNull.NULL)
+    adapter_policy = _runtime_policy(
+        request.stack_id or (_LEGACY_ASCEND_STACK if compilation and not is_wire_null(compilation) else ""),
+    )
+    if adapter_policy.bind_recipe_intents.present:
+        adapter_policy.bind_recipe_intents.value(runtime, request.intents, arch=request.arch)
+    if adapter_policy.decode_capture_rule.present:
+        return adapter_policy.decode_capture_rule.value(
+            runtime, mode, decode_requested=request.decode_requested and not raw_eager,
+        )
+    full = _capture_keys(runtime.get("graph_capture_keys", JsonNull.NULL)) or _capture_keys(runtime.get("graph_buckets", JsonNull.NULL))
+    if request.decode_requested and not raw_eager:
+        max_seqs = runtime.get("max_num_seqs", JsonNull.NULL)
+        sequences = stack_integer(max_seqs, "max_num_seqs") if max_seqs and not is_wire_null(max_seqs) else 1
+        return CaptureBucketRule(
+            mode="full" if mode == "full" and request.captured_mode.upper() == "FULL" else "decode_only_graph_capture",
+            full_keys=full or tuple(capture_keys(sequences, request.draft_proposals)),
+            verify_stride=1 + request.draft_proposals,
+        )
+    source_mode = next((source for source, pair in CAPTURE_MODE_TO_RUNTIME.items() if pair == (mode, request.captured_mode)), mode)
+    return CaptureBucketRule(
+        mode=source_mode,
+        full_keys=full,
+        piecewise_keys=_capture_keys(runtime.get("piecewise_capture_keys", JsonNull.NULL)),
+    )
+
+
 _MIN_REVISION_PREFIX_LEN = 8
+_cache_manifest_doc: Callable[[Callable[[str], _ManifestDeclaration]], Callable[[str], _ManifestDeclaration]] = cache
 
 
-@lru_cache(maxsize=4)
-def _read_stack_manifest_doc(stack_pkg: str = "vllm_ascend") -> Mapping[str, Any]:
-    try:
-        doc = json.loads((Path(__file__).resolve().parents[1] / "_data" / "stacks" / f"{stack_pkg}.json").read_text(encoding="utf-8"))
-    except TimeoutError:
-        raise
-    except (OSError, ValueError):
-        return {}
-    return doc if isinstance(doc, Mapping) else {}
+@_cache_manifest_doc
+def _read_stack_manifest_doc(stack_pkg: str) -> _ManifestDeclaration:
+    path = Path(__file__).resolve().parents[1] / "_data" / "stacks" / f"{stack_pkg}.json"
+    return load_manifest_stack(path)._spec
 
 
-@lru_cache(maxsize=4)
 def pinned_stack_manifest_revision(stack_pkg: str = "vllm_ascend") -> str:
-    """Return pinned ``manifest_revision`` declared in ``mindie_sim/stacks/<stack_pkg>/manifest.json``."""
-    return str(_read_stack_manifest_doc(stack_pkg).get("manifest_revision") or "").strip().lower()
+    """Return the pinned manifest revision for a packaged stack."""
+    return _read_stack_manifest_doc(stack_pkg).capabilities.manifest_revision.lower()
 
 
-@lru_cache(maxsize=4)
 def pinned_cann_toolkit_revision(stack_pkg: str = "vllm_ascend") -> str:
-    """Return pinned ``cann_toolkit_revision`` declared in ``mindie_sim/stacks/<stack_pkg>/manifest.json``."""
-    return str(_read_stack_manifest_doc(stack_pkg).get("cann_toolkit_revision") or "").strip()
+    """Return the pinned CANN toolkit revision for a packaged stack."""
+    return _read_stack_manifest_doc(stack_pkg).cann_toolkit_revision
 
 
-@lru_cache(maxsize=4)
 def pinned_stack_abi_version(stack_pkg: str = "vllm_ascend") -> str:
-    """Return canonical pinned ``cann-<ver>+<stack>@<rev8>`` identifier from the stack manifest."""
+    """Return the canonical pinned CANN and stack ABI identifier."""
     doc = _read_stack_manifest_doc(stack_pkg)
-    rev, cann_raw = str(doc.get("baseline_revision") or doc.get("manifest_revision") or "").strip().lower(), str(doc.get("cann_toolkit_revision") or "").strip()
-    cann_ver, stack_name = (cann_raw.split("-", 1)[0].strip() if cann_raw else ""), str(doc.get("name") or stack_pkg.replace("_", "-")).strip()
-    return f"cann-{cann_ver}+{stack_name}@{rev[:_MIN_REVISION_PREFIX_LEN]}" if (rev and cann_ver and stack_name) else ""
+    revision = (doc.baseline_revision or doc.capabilities.manifest_revision).lower()
+    cann_version = doc.cann_toolkit_revision.split("-", 1)[0].strip()
+    name = doc.name or stack_pkg.replace("_", "-")
+    return f"cann-{cann_version}+{name}@{revision[:_MIN_REVISION_PREFIX_LEN]}" if revision and cann_version and name else ""
 
 
 def _revisions_match(rev_a: str, rev_b: str) -> bool:
     return rev_a == rev_b or (min(len(rev_a), len(rev_b)) >= _MIN_REVISION_PREFIX_LEN and (rev_b.startswith(rev_a) or rev_a.startswith(rev_b)))
 
 
-def observation_revision_mismatch(row: Mapping[str, Any], *, stack_pkg: str = "vllm_ascend") -> str:
+def observation_revision_mismatch(row: Mapping[str, JsonValue], *, stack_pkg: str = "vllm_ascend") -> str:
     """Return non-empty mismatch reason on missing, stale, or conflicting L1-L3 build revisions."""
-    pinned = pinned_stack_manifest_revision(stack_pkg)
-    if not pinned:
-        return ""
-    payload = row.get("payload") if isinstance(row.get("payload"), Mapping) else {}
+    raw_payload = row.get("payload")
+    payload: Mapping[str, JsonValue] = raw_payload if isinstance(raw_payload, dict) else {}
     pairs: list[tuple[str, str]] = []
     for label, src in (("", row), ("payload.", payload)):
-        if (val := str(src.get("vllm_ascend_revision") or "").strip().lower()):
+        if (val := _wire_text(src.get("vllm_ascend_revision", JsonNull.NULL)).lower()):
             pairs.append((f"{label}vllm_ascend_revision", val))
-        va = src.get("stack", {}).get(stack_pkg) if isinstance(src.get("stack"), Mapping) else None
-        if isinstance(va, Mapping) and (sval := str(va.get("revision") or "").strip().lower()):
-            pairs.append((f"{label}stack.{stack_pkg}.revision", sval))
+        stacks = src.get("stack")
+        observed = stacks.get(stack_pkg) if isinstance(stacks, dict) else JsonNull.NULL
+        if isinstance(observed, dict) and (value := _wire_text(observed.get("revision", JsonNull.NULL)).lower()):
+            pairs.append((f"{label}stack.{stack_pkg}.revision", value))
+    if not pairs and _wire_text(row.get("level", JsonNull.NULL)).upper() == "L0":
+        return ""
+    pinned = pinned_stack_manifest_revision(stack_pkg)
+    if not pinned:
+        raise ModelingError(f"stack_manifest_revision_required:{stack_pkg}")
     if not pairs:
-        return "" if str(row.get("level") or "").strip().upper() == "L0" else f"missing_observation_revision:pinned={pinned[:_MIN_REVISION_PREFIX_LEN]}"
+        return f"missing_observation_revision:pinned={pinned[:_MIN_REVISION_PREFIX_LEN]}"
     f0, r0 = pairs[0]
     for fld, rev in pairs[1:]:
         if not _revisions_match(r0, rev):
@@ -1315,7 +1416,9 @@ __all__ = [
     "STACK_MANIFEST_SCHEMA",
     "ManifestStackAdapter",
     "RuntimeStackRegistry",
+    "ServingStackAdapter",
     "default_registry",
+    "get_serving_stack",
     "get_stack",
     "list_stacks",
     "load_manifest_stack",

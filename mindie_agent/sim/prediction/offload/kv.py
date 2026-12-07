@@ -17,88 +17,83 @@
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
-from typing import Any
+from collections.abc import Hashable, Iterable, Mapping, Sequence
+from typing import TypeAlias
 
-from .policy import _host_ddr_work, _submit_offload_transfer
+from mindie_agent.sim.ir.bindings import HBM, SSD_NVME, StoragePoolId
+from mindie_agent.sim.prediction.runtime.contracts import Event
+from mindie_agent.sim.schema.operators import IterationWork, OpSpec
+
 from .accesses import (
+    AccessRows,
     StateAccess,
-    _access_bytes,
     _as_accesses,
+    _tier_bytes,
     _unique_accesses,
     is_persistent_offload_access,
 )
 from .events import (
+    EventBindings,
     _access_registry,
     _accesses_for_work,
     _event_for_access,
     _event_table,
+    _EventTable,
     _has_event_bindings,
     _merge_event_tables,
     _register_access_events,
     _registered_events,
     _work_event_table,
 )
+from .policy import _OffloadExecution, _submit_tier_transfer
+
+_WriteGroups: TypeAlias = dict[tuple[Event, int], list[StateAccess]]
 
 
-def is_kv_or_state_entry_op(op: Any) -> bool:
-    if getattr(op, "layer", -1) < 0:
+def is_kv_or_state_entry_op(op: OpSpec) -> bool:
+    if op.layer < 0:
         return False
     # A draft producer can share a numeric layer index with the target.  It
     # must not enter the target layer fetch/writeback path; T04 schedules its
     # aggregate writeback separately with schedule_draft_kv_writeback.
-    if dict(getattr(op, "metadata", ()) or ()).get("producer_scope") == "draft":
+    if op.capture_replay.producer_scope == "draft":
         return False
-    return getattr(op, "family", "") in {
+    return op.family in {
         "attention", "attention_online", "mla", "mla_decode",
         "compressed_attention", "dsa", "indexer", "recurrent_scan",
         "recurrent_vector", "gdn_state", "gdn_recurrent", "kda",
         "kda_recurrent", "short_convolution", "cache_store",
-    } or getattr(op, "recipe", "") in {"short_convolution", "causal_conv1d_update"}
-
-
-def _rank_bytes(accesses) -> dict[int | None, float]:
-    by_rank: dict[int | None, float] = {}
-    for access in _unique_accesses(accesses):
-        if access.bytes > 0.0:
-            by_rank[access.rank] = by_rank.get(access.rank, 0.0) + access.bytes
-    return by_rank
+    } or op.recipe in {"short_convolution", "causal_conv1d_update"}
 
 
 def _submit_kv_tier_transfers(
-    execution: Any, stem: str, replica: int, stage: int, kv_bytes: float,
-    anchor: tuple[Any, ...], *, discount_hit: bool, direction: str = "h2d",
-    rank_bytes: Mapping[int | None, float] | None = None,
-) -> tuple[Any, ...]:
-    if kv_bytes <= 0.0:
-        return ()
+    execution: _OffloadExecution, stem: str, replica: int, stage: int,
+    accesses: Iterable[StateAccess], anchor: tuple[Event, ...], *,
+    discount_hit: bool, direction: str,
+) -> tuple[Event, ...]:
     policy = execution.offload_policy
-    scale = (1.0 - policy.mtp_kvc_hit_rate) if discount_hit else 1.0
-    hbm_res = execution.stage_names[replica, stage]["hbm"]
-    events = []
-    ddr_factor = policy.kvc_ddr_ratio * scale
-    ddr_bytes = kv_bytes * ddr_factor
-    if ddr_bytes > 0.0:
-        rank_ddr = (
-            {rank: amt * ddr_factor for rank, amt in rank_bytes.items() if amt * ddr_factor > 0.0}
-            if rank_bytes else None
-        )
-        ddr_work = _host_ddr_work(
-            execution, replica, stage, direction, ddr_bytes,
-            rank_ddr_bytes=rank_ddr,
-        )
-        events.append(_submit_offload_transfer(
-            execution.engine, f"{stem}_ddr", ddr_work,
-            after=anchor, latency_us=policy.ddr_startup_latency_us(direction),
-            owner=f"replica:{replica}", coupled=len(ddr_work) > 1))
-    ssd_bytes = kv_bytes * policy.kvc_ssd_ratio * scale
-    if ssd_bytes > 0.0:
-        ssd_res = f"{execution.namespace}offload_ssd@r{replica}:s{stage}"
-        ssd_work = {ssd_res: ssd_bytes, hbm_res: ssd_bytes}
-        events.append(_submit_offload_transfer(
-            execution.engine, f"{stem}_ssd", ssd_work,
-            after=anchor, latency_us=policy.ssd_latency_us,
-            owner=f"replica:{replica}", coupled=len(ssd_work) > 1))
+    if policy is None:
+        return ()
+    by_rank: dict[tuple[StoragePoolId, int | None, int], int] = {}
+    for access in _unique_accesses(accesses):
+        for tier, amount in _tier_bytes(access, policy, discount_hit=discount_hit).items():
+            if tier != HBM and amount:
+                key = tier, access.rank, access.state_version or 0
+                by_rank[key] = by_rank.get(key, 0) + amount
+    events: list[Event] = []
+    def tier_order(key: tuple[StoragePoolId, int | None, int]) -> tuple[str, bool, int, int]:
+        tier, rank, version = key
+        return tier.value, rank is not None, rank or 0, version
+
+    for tier, rank, version in sorted(by_rank, key=tier_order):
+        amount = by_rank[tier, rank, version]
+        suffix = "ssd" if tier == SSD_NVME else "ddr"
+        name = f"{stem}_{suffix}" if rank is None else f"{stem}_{suffix}:d{rank}"
+        if version:
+            name = f"{name}:v{version}"
+        events.append(_submit_tier_transfer(
+            execution, name, replica, stage, rank, amount, tier, direction, anchor, version=version,
+        ))
     return tuple(events)
 
 
@@ -109,23 +104,23 @@ _STATE_WRITER_FAMILIES = frozenset({
 })
 
 
-def _writer_occurrences(physical_ops) -> set[str]:
+def _writer_occurrences(physical_ops: Sequence[OpSpec]) -> set[str]:
     """Ops whose own completion can be the actual state/output writer."""
     writers: set[str] = set()
-    for op in physical_ops or ():
-        occurrence = str(getattr(op, "op_id", ""))
-        meta = dict(getattr(op, "metadata", ()) or ())
-        if (str(getattr(op, "family", "")) in _STATE_WRITER_FAMILIES
-                or meta.get("cache_kind")
-                or float(meta.get("state_write_bytes", 0.0) or 0.0) > 0.0
-                or "state_accesses" in meta
-                or "memory_accesses" in meta):
-            writers.add(occurrence)
+    for op in physical_ops:
+        execution = op.execution
+        if (op.family in _STATE_WRITER_FAMILIES
+                or execution.attention.cache_kind.present
+                or execution.recurrent.state_write_bytes.value_or(0.0) > 0
+                or any(access.direction != "read" for access in execution.memory.memory_accesses)):
+            writers.add(op.op_id)
     return writers
 
 
-def _writeback_groups(accesses, producer_done: Any, table: Mapping | None, *,
-                      explicit: bool, error: str, batch_outer: bool = False):
+def _writeback_groups(
+    accesses: Sequence[StateAccess], producer_done: Event | None, table: _EventTable | None, *,
+    explicit: bool, error: str, batch_outer: bool = False,
+) -> _WriteGroups:
     """Group pending writes by their actual producer.output Event.
 
     A single outer completion is reused only for an explicitly selected
@@ -134,12 +129,11 @@ def _writeback_groups(accesses, producer_done: Any, table: Mapping | None, *,
     unresolved; they are not sent on one early Event.
     """
     producers = {access.producer for access in accesses}
-    if (batch_outer and explicit and producer_done is not None
-            and not _has_event_bindings(table)):
+    groups: _WriteGroups = {}
+    if batch_outer and explicit and producer_done is not None and not _has_event_bindings(table):
         # The documented draft aggregate writeback is one batch-level write
         # after the last draft op; its producer handle is the batch completion,
         # not one component label.  Per-output bindings still take precedence.
-        groups: dict[tuple[Any, int], list[StateAccess]] = {}
         for access in accesses:
             groups.setdefault((producer_done, access.stage), []).append(access)
         return groups
@@ -148,7 +142,6 @@ def _writeback_groups(accesses, producer_done: Any, table: Mapping | None, *,
         and (explicit or all(access.occurrence == access.producer
                              for access in accesses))
     )
-    groups: dict[tuple[Any, int], list[StateAccess]] = {}
     unresolved: list[StateAccess] = []
     for access in accesses:
         event = _event_for_access(access, table)
@@ -164,36 +157,37 @@ def _writeback_groups(accesses, producer_done: Any, table: Mapping | None, *,
     return groups
 
 
-def _submit_writeback_groups(execution: Any, stem: str, replica: int,
-                             work: Any, groups) -> tuple[Any, ...]:
+def _submit_writeback_groups(
+    execution: _OffloadExecution, stem: str, replica: int, work: IterationWork, groups: _WriteGroups,
+    *, include_stage: bool = False,
+) -> tuple[Event, ...]:
     """Submit one tier copy set per actual producer Event and register it."""
-    if not groups:
-        return ()
-    multiple = len(groups) > 1
-    events: list[Any] = []
-    for index, ((event, stage), group) in enumerate(sorted(
-            groups.items(), key=lambda item: (item[0][1], repr(item[0][0])))):
-        write_bytes = sum(access.bytes for access in group)
-        if write_bytes <= 0.0:
-            continue
-        name = stem if not multiple else f"{stem}:{index}"
+    events: list[Event] = []
+    def producer_order(key: tuple[Event, int]) -> tuple[int, str, int]:
+        event, stage = key
+        return stage, event.runtime_uid, event.sequence
+
+    ordered = ((key, groups[key]) for key in sorted(groups, key=producer_order))
+    for index, ((event, stage), group) in enumerate(ordered):
+        base = f"{stem}:s{stage}:kv_writeback" if include_stage else stem
+        name = f"{base}:{index}" if len(groups) > 1 else base
         submitted = _submit_kv_tier_transfers(
-            execution, name, replica, stage, write_bytes, (event,),
-            discount_hit=False, direction="d2h", rank_bytes=_rank_bytes(group))
+            execution, name, replica, stage, group, (event,), discount_hit=False, direction="d2h",
+        )
         _register_access_events(execution, work, group, submitted)
         events.extend(submitted)
     return tuple(events)
 
 
 def schedule_kv_layer_offload(
-    execution: Any, prefix: str, replica: int, stage: int, layer: int,
-    work: Any, input_ready: Any, consumer_deps: tuple[Any, ...],
-    layer_entries: Mapping[int, Any], *, prev_kv_done: Any = None,
-    state_accesses: Any = None, source_ready: Any = None,
-    grant_ready: Any = None, decision: Any = None,
-) -> tuple[Any, ...]:
+    execution: _OffloadExecution, prefix: str, replica: int, stage: int, layer: int,
+    work: IterationWork, input_ready: Event, consumer_deps: tuple[Event, ...],
+    layer_entries: Mapping[int, Event], *, prev_kv_done: Event | None = None,
+    state_accesses: AccessRows | None = None, source_ready: Event | None = None,
+    grant_ready: Event | None = None, decision: Event | None = None,
+) -> tuple[Event, ...]:
     """Submit per-layer KV cache DDR/SSD fetches before the layer's attention consumer."""
-    policy = getattr(execution, "offload_policy", None)
+    policy = execution.offload_policy
     if (policy is None or (policy.kvc_ddr_ratio + policy.kvc_ssd_ratio) <= 0.0
             or not work.plan.requests):
         return ()
@@ -207,8 +201,7 @@ def schedule_kv_layer_offload(
     registry = _access_registry(execution, work)
     existing = _registered_events(execution, work, selected)
     pending = [access for access in selected if access.key not in registry]
-    kv_bytes = _access_bytes(pending, "read")
-    if kv_bytes <= 0.0:
+    if not pending:
         return existing
     mandatory = tuple(item for item in (source_ready, grant_ready, decision)
                       if item is not None)
@@ -220,22 +213,21 @@ def schedule_kv_layer_offload(
         anchor = (layer_entries.get(layer - 1, input_ready),)
     else:
         anchor = (input_ready,)
-    anchor = tuple(dict.fromkeys((*anchor, *mandatory)))
+    anchor = tuple(dict.fromkeys((*anchor, *mandatory), False))
     if prev_kv_done is not None:
-        anchor = tuple(dict.fromkeys((*anchor, prev_kv_done)))
+        anchor = tuple(dict.fromkeys((*anchor, prev_kv_done), False))
     events = _submit_kv_tier_transfers(
         execution, f"{prefix}:s{stage}.l{layer}:kv_offload", replica, stage,
-        kv_bytes, anchor, discount_hit=True, direction="h2d",
-        rank_bytes=_rank_bytes(pending))
+        pending, anchor, discount_hit=True, direction="h2d")
     _register_access_events(execution, work, pending, events)
-    return tuple(dict.fromkeys((*existing, *events)))
+    return tuple(dict.fromkeys((*existing, *events), False))
 
 
 def schedule_kv_layer_writeback(
-    execution: Any, prefix: str, replica: int, stage: int, layer: int,
-    work: Any, producer_done: Any, *, state_accesses: Any = None,
-    access_events: Any = None,
-) -> tuple[Any, ...]:
+    execution: _OffloadExecution, prefix: str, replica: int, stage: int, layer: int,
+    work: IterationWork, producer_done: Event | None, *, state_accesses: AccessRows | None = None,
+    access_events: EventBindings | None = None,
+) -> tuple[Event, ...]:
     """Submit per-layer KV/state writebacks to DDR/SSD after their writers.
 
     Each pending physical write uses the same batch's actual
@@ -243,7 +235,7 @@ def schedule_kv_layer_writeback(
     for one explicitly selected producer.  A write whose real output Event is
     not available is left unissued and unregistered for a later supplement.
     """
-    policy = getattr(execution, "offload_policy", None)
+    policy = execution.offload_policy
     if (policy is None or (policy.kvc_ddr_ratio + policy.kvc_ssd_ratio) <= 0.0
             or not work.plan.requests):
         return ()
@@ -268,14 +260,14 @@ def schedule_kv_layer_writeback(
     events = _submit_writeback_groups(
         execution, f"{prefix}:s{stage}.l{layer}:kv_writeback", replica,
         work, groups)
-    return tuple(dict.fromkeys((*existing, *events)))
+    return tuple(dict.fromkeys((*existing, *events), False))
 
 
 def schedule_draft_kv_writeback(
-    execution: Any, prefix: str, replica: int, stage: int,
-    work: Any, producer_done: Any, *, state_accesses: Any = None,
-    access_events: Any = None,
-) -> tuple[Any, ...]:
+    execution: _OffloadExecution, prefix: str, replica: int, stage: int,
+    work: IterationWork, producer_done: Event | None, *, state_accesses: AccessRows | None = None,
+    access_events: EventBindings | None = None,
+) -> tuple[Event, ...]:
     """Write actual draft-materialized rows after the draft producer completes.
 
     This is a separate producer identity from the target layer with the same
@@ -283,7 +275,7 @@ def schedule_draft_kv_writeback(
     draft op completes, not once per target layer.  ``proposal=0`` and a
     disabled prefill preparation produce no record and no event.
     """
-    policy = getattr(execution, "offload_policy", None)
+    policy = execution.offload_policy
     if (policy is None or (policy.kvc_ddr_ratio + policy.kvc_ssd_ratio) <= 0.0
             or not work.plan.requests):
         return ()
@@ -308,24 +300,24 @@ def schedule_draft_kv_writeback(
     events = _submit_writeback_groups(
         execution, f"{prefix}:s{stage}:draft_kv_writeback", replica,
         work, groups)
-    return tuple(dict.fromkeys((*existing, *events)))
+    return tuple(dict.fromkeys((*existing, *events), False))
 
 
 
 def schedule_kv_iteration_offload(
-    execution: Any, prefix: str, replica: int, work: Any, input_ready: Any,
-    physical_ops: tuple[Any, ...] | list[Any], ids: Mapping[str, Any],
+    execution: _OffloadExecution, prefix: str, replica: int, work: IterationWork, input_ready: Event,
+    physical_ops: Sequence[OpSpec], ids: Mapping[str, Event],
     scheduled_layers: set[tuple[int, int]] | None = None, *,
-    state_accesses: Any = None, scheduled_accesses: Any = None,
-    access_events: Any = None,
-) -> tuple[Any, ...]:
+    state_accesses: AccessRows | None = None, scheduled_accesses: Iterable[Hashable] | None = None,
+    access_events: EventBindings | None = None,
+) -> tuple[Event, ...]:
     """Submit fallback writebacks for real, still-unissued physical writes.
 
     The fallback uses the same per-work issued registry and the same actual
     access->producer.output Event bindings as the layer/draft paths.  It never
     substitutes an unrelated outer occurrence ID or matches Event.name.
     """
-    policy = getattr(execution, "offload_policy", None)
+    policy = execution.offload_policy
     if (policy is None or (policy.kvc_ddr_ratio + policy.kvc_ssd_ratio) <= 0.0
             or not work.plan.requests):
         return ()
@@ -334,30 +326,27 @@ def schedule_kv_iteration_offload(
         accesses = _unique_accesses(_as_accesses(state_accesses))
     else:
         base = _accesses_for_work(execution, work)
-        allowed = {str(getattr(op, "op_id", "")) for op in physical_ops}
+        allowed = {op.op_id for op in physical_ops}
         accesses = tuple(access for access in base
                          if access.occurrence in allowed)
     table = _merge_event_tables(
         _work_event_table(execution, work), _event_table(access_events))
-    submitted = {str(getattr(op, "op_id", "")) for op in physical_ops}
+    submitted = {op.op_id for op in physical_ops}
     writers = _writer_occurrences(physical_ops)
     done = set(scheduled_accesses or ()) | set(registry)
     pending = [access for access in accesses
                if access.key not in done and access.direction == "write"
                and is_persistent_offload_access(access)]
     pp = max(1, int(execution.case.runtime.parallel.pp))
-    groups: dict[tuple[Any, int], list[StateAccess]] = {}
+    groups: _WriteGroups = {}
     for access in pending:
         event = _event_for_access(access, table)
         if event is None and access.producer in ids:
             event = ids.get(access.producer)
-        if event is None and access.producer not in submitted:
-            # The declared producer is a port not submitted as its own op.
-            # Only the occurrence that is itself a real state writer can stand
-            # for that output; a generic call/outer ID cannot.
-            if (access.occurrence == access.producer
-                    or access.occurrence in writers):
-                event = ids.get(access.occurrence)
+        # Only the declared state writer can stand for an output without its own submission.
+        if (event is None and access.producer not in submitted
+                and (access.occurrence == access.producer or access.occurrence in writers)):
+            event = ids.get(access.occurrence)
         if event is None:
             # Real unissued write without its own producer.output completion:
             # preserve it for the supplement, do not emit or register it.
@@ -365,20 +354,4 @@ def schedule_kv_iteration_offload(
         stage = min(max(0, access.stage), pp - 1)
         groups.setdefault((event, stage), []).append(access)
 
-    events: list[Any] = []
-    multiple = len(groups) > 1
-    for index, ((producer_event, stage), group) in enumerate(sorted(
-            groups.items(), key=lambda item: (
-                item[0][1], repr(item[0][0])))):
-        write_bytes = sum(access.bytes for access in group)
-        if write_bytes <= 0.0:
-            continue
-        stem = f"{prefix}:s{stage}:kv_writeback"
-        if multiple:
-            stem = f"{stem}:{index}"
-        submitted_events = _submit_kv_tier_transfers(
-            execution, stem, replica, stage, write_bytes, (producer_event,),
-            discount_hit=False, direction="d2h", rank_bytes=_rank_bytes(group))
-        _register_access_events(execution, work, group, submitted_events)
-        events.extend(submitted_events)
-    return tuple(events)
+    return _submit_writeback_groups(execution, prefix, replica, work, groups, include_stage=True)

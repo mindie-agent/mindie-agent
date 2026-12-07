@@ -26,10 +26,11 @@ from typing import Any
 
 from mindie_agent.profiler.sources.events import Observation, SourceRef
 
-from .accounting import hotspot_aggregates, percentile, variant_key
+from .accounting import WindowAccounting, hotspot_aggregates, percentile, variant_key
 from .cross_rank import p50
 
 _MAX_CALL_SIGNATURE_CHARS = 512
+CLOCK_GAP_EVIDENCE_LIMIT = 64
 
 def _ms(value: int | float | None) -> float | None:
     return None if value is None else round(float(value) / 1_000_000.0, 6)
@@ -356,7 +357,7 @@ def _collect_clock_coverage(window, events) -> dict:
     return collector.send(window)
 
 
-def clock_coverage_collector(window):
+def clock_coverage_collector(window, *, unaligned_accounting: WindowAccounting | None = None):
     """Consume clipped events incrementally, then yield the window receipt."""
     event_count = 0
     mapped_events = 0
@@ -376,7 +377,7 @@ def clock_coverage_collector(window):
         nonlocal gaps_total_count
         gaps_total_count += 1
         gap_codes.add(code)
-        if len(gaps) < 64:
+        if len(gaps) < CLOCK_GAP_EVIDENCE_LIMIT:
             if event is not None:
                 detail["event_id"] = event.event_id
             gaps.append({"code": code, "scope": scope, **detail})
@@ -412,6 +413,14 @@ def clock_coverage_collector(window):
                 "event", event=event, index=index, domain=event.clock.domain,
                 start_mapped=mapped_start is not None, end_mapped=mapped_end is not None,
             )
+
+    if unaligned_accounting is not None:
+        # The CSV's unaligned clock is uniform, so only the gap evidence
+        # prefix needs event identities. All coverage totals come from the same scan.
+        gaps_total_count += unaligned_accounting.event_count - event_count
+        event_count = unaligned_accounting.event_count
+        endpoint_total = 2 * event_count
+        local_ns = unaligned_accounting.activity_sum_ns
 
     window_clock = event.clock
     window = event

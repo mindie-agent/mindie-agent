@@ -45,14 +45,25 @@ Details:
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
-from functools import lru_cache
 import hashlib
 import json
 import math
 import re
-from typing import Any
+from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence, Set
+from dataclasses import replace
+from functools import lru_cache
+from typing import TYPE_CHECKING, Protocol, TypeAlias, TypeGuard, runtime_checkable
 
+from mindie_agent.core.memo_scope import IdentityKey, _bounded_lru_cache
+from mindie_agent.sim.ir.bindings import canonical_json_value
+from mindie_agent.sim.ir.op_contracts import (
+    EMPTY_OP_PORT_CONTRACT,
+    EMPTY_OP_QUANT_CONTRACT,
+    EMPTY_OP_SHARDING_CONTRACT,
+)
+from mindie_agent.sim.ir.op_execution_contracts import EMPTY_OP_EXECUTION_CONTRACT
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.schema.operators import OpSpec
 
 #: Version tag of the physical identity projection.
 IDENTITY_VERSION = "physical-key/4"
@@ -180,32 +191,38 @@ def is_reference_key(key: str) -> bool:
 _REF_CACHE_MAXSIZE = 4096
 
 
-@lru_cache(maxsize=_REF_CACHE_MAXSIZE)
+_ReferenceNormalizer: TypeAlias = Callable[[str, int, int], str]
+_reference_cache: Callable[[_ReferenceNormalizer], _ReferenceNormalizer] = lru_cache(
+    maxsize=_REF_CACHE_MAXSIZE,
+)
+
+
+@_reference_cache
 def _normalize_reference_cached(value: str, stage: int, layer: int) -> str:
     renamed = value
     if ".l" in renamed:
-        renamed = _OCCURRENCE.sub(
-            lambda m: (f"{m.group('draft') or ''}s{int(m.group(_STAGE_GROUP)) - stage}"
-                       f".l{int(m.group(_LAYER_GROUP)) - layer}"),
-            renamed,
-        )
+        def occurrence(m: re.Match[str]) -> str:
+            return (f"{m.group('draft') or ''}s{int(m.group(_STAGE_GROUP)) - stage}"
+                    f".l{int(m.group(_LAYER_GROUP)) - layer}")
+
+        renamed = _OCCURRENCE.sub(occurrence, renamed)
     if ".layer[" in renamed:
-        renamed = _LAYER_REFERENCE.sub(
-            lambda m: (f"{m.group(_STATE_FAMILY_GROUP)}.layer["
-                       f"{int(m.group(_LAYER_REFERENCE_GROUP)) - layer}]"),
-            renamed,
-        )
+        def layer_reference(m: re.Match[str]) -> str:
+            return (f"{m.group(_STATE_FAMILY_GROUP)}.layer["
+                    f"{int(m.group(_LAYER_REFERENCE_GROUP)) - layer}]")
+
+        renamed = _LAYER_REFERENCE.sub(layer_reference, renamed)
     if "context_kv" in renamed:
-        renamed = _CONTEXT_KV_OCCURRENCE.sub(
-            lambda m: (f"{m.group('draft') or ''}context_kv"
-                       f"{int(m.group(_CONTEXT_KV_GROUP)) - layer}"),
-            renamed,
-        )
+        def context_kv(m: re.Match[str]) -> str:
+            return (f"{m.group('draft') or ''}context_kv"
+                    f"{int(m.group(_CONTEXT_KV_GROUP)) - layer}")
+
+        renamed = _CONTEXT_KV_OCCURRENCE.sub(context_kv, renamed)
     if "layer" in renamed:
-        renamed = _STATE_LAYER_TOKEN.sub(
-            lambda m: f"layer{int(m.group(_STATE_LAYER_TOKEN_GROUP)) - layer}",
-            renamed,
-        )
+        def layer_token(m: re.Match[str]) -> str:
+            return f"layer{int(m.group(_STATE_LAYER_TOKEN_GROUP)) - layer}"
+
+        renamed = _STATE_LAYER_TOKEN.sub(layer_token, renamed)
     return renamed
 
 
@@ -216,8 +233,29 @@ def normalize_reference(value: str, stage: int, layer: int) -> str:
     return _normalize_reference_cached(value, int(stage), int(layer))
 
 
-def _normalize_mapping_entry(key: Any, item: Any, stage: int,
-                             layer: int) -> tuple[str, Any]:
+_GraphValue: TypeAlias = (
+    "Hashable | Sequence[_GraphValue] | Mapping[str, _GraphValue] | Set[_GraphValue]"
+)
+_MetadataInput: TypeAlias = Mapping[str, _GraphValue] | Iterable[tuple[str, _GraphValue]] | None
+_PhysicalKey: TypeAlias = tuple[Hashable, ...]
+_ABSENT_SLOT_KEY = (("$slot", False),)
+
+
+@runtime_checkable
+class _StructuredIdentity(Protocol):
+    def to_dict(self) -> Mapping[str, _GraphValue]: ...
+
+
+def _identity_field_name(item: tuple[str, Hashable]) -> str:
+    return item[0]
+
+
+def _relative_field_name(item: tuple[str, Hashable]) -> str:
+    return item[0] if type(item[0]) is str else str(item[0])
+
+
+def _normalize_mapping_entry(key: Hashable, item: _GraphValue, stage: int,
+                             layer: int) -> tuple[str, Hashable]:
     """One mapping leaf: relative anchor for stage/layer ordinals."""
     name = key if type(key) is str else str(key)
     if type(item) is int and item >= NONNEGATIVE_ANCHOR_FLOOR:
@@ -228,77 +266,116 @@ def _normalize_mapping_entry(key: Any, item: Any, stage: int,
     return name, normalize_graph_value(item, stage, layer)
 
 
-def normalize_graph_value(value: Any, stage: int, layer: int) -> Any:
+def _graph_sequence(value: _GraphValue) -> TypeGuard[Sequence[_GraphValue]]:
+    return isinstance(value, (tuple, list))
+
+
+def _graph_mapping(value: _GraphValue) -> TypeGuard[Mapping[str, _GraphValue]]:
+    return isinstance(value, Mapping)
+
+
+def _graph_set(value: _GraphValue) -> TypeGuard[Set[_GraphValue]]:
+    return isinstance(value, (set, frozenset))
+
+
+def normalize_graph_value(value: _GraphValue, stage: int, layer: int) -> Hashable:
     """Recursively normalize declared reference leaves into a hashable value."""
-    kind = type(value)
-    if kind is str:
+    if type(value) is str:
         if ".l" not in value and "layer" not in value and "context_kv" not in value:
             return value
         return _normalize_reference_cached(value, stage, layer)
-    if kind is int or kind is float or kind is bool or value is None:
+    if type(value) is int or type(value) is float or type(value) is bool or value is None:
         return value
+    kind: type = type(value)
     if kind is tuple or kind is list:
-        return tuple(normalize_graph_value(item, stage, layer) for item in value)
+        if TYPE_CHECKING:
+            assert _graph_sequence(value)
+        sequence: Sequence[_GraphValue] = value
+        if len(sequence) == 2:
+            return (normalize_graph_value(sequence[0], stage, layer),
+                    normalize_graph_value(sequence[1], stage, layer))
+        return tuple(normalize_graph_value(item, stage, layer) for item in sequence)
     if kind is dict:
+        if TYPE_CHECKING:
+            assert _graph_mapping(value)
         if not value:
             return ()
+        if len(value) == 1:
+            if value.get("$slot") is False:
+                return _ABSENT_SLOT_KEY
+            key, item = next(iter(value.items()))
+            return (_normalize_mapping_entry(key, item, stage, layer),)
+        pairs: Iterable[tuple[str, _GraphValue]] = value.items()
         return tuple(sorted(
             (_normalize_mapping_entry(key, item, stage, layer)
-             for key, item in value.items()),
-            key=lambda item: item[0]))
+             for key, item in pairs),
+            key=_identity_field_name))
     if kind is set or kind is frozenset:
+        if TYPE_CHECKING:
+            assert _graph_set(value)
+        members: Set[_GraphValue] = value
         return frozenset(normalize_graph_value(item, stage, layer)
-                         for item in value)
+                         for item in members)
     if isinstance(value, str):
         return normalize_reference(value, stage, layer)
-    if isinstance(value, Mapping):
+    if _graph_mapping(value):
+        mapping_pairs: Iterable[tuple[str, _GraphValue]] = value.items()
         return tuple(sorted(
             (_normalize_mapping_entry(key, item, stage, layer)
-             for key, item in value.items()),
-            key=lambda item: item[0]))
-    if isinstance(value, (list, tuple)):
-        return tuple(normalize_graph_value(item, stage, layer) for item in value)
-    if isinstance(value, (set, frozenset)):
+             for key, item in mapping_pairs),
+            key=_identity_field_name))
+    if _graph_sequence(value):
+        items: Sequence[_GraphValue] = value
+        return tuple(normalize_graph_value(item, stage, layer) for item in items)
+    if _graph_set(value):
+        elements: Set[_GraphValue] = value
         return frozenset(normalize_graph_value(item, stage, layer)
-                         for item in value)
-    return value
+                         for item in elements)
+    if isinstance(value, Hashable):
+        return value
+    raise TypeError(f"graph_value_not_hashable:{type(value).__name__}")
 
 
-def _relative_state_accesses(value: Any, stage: int, layer: int) -> Any:
+def _relative_state_accesses(value: _GraphValue, stage: int, layer: int) -> Hashable:
     """Normalize the integer stage/layer leaves of declared state accesses."""
-    kind = type(value)
-    if kind is not tuple and kind is not list and not isinstance(value, (list, tuple)):
+    kind: type = type(value)
+    if kind is not tuple and kind is not list and not _graph_sequence(value):
         return normalize_graph_value(value, stage, layer)
-    entries = []
-    for item in value:
-        ikind = type(item)
+    entries: list[Hashable] = []
+    if TYPE_CHECKING:
+        assert _graph_sequence(value)
+    values: Sequence[_GraphValue] = value
+    for item in values:
+        ikind: type = type(item)
         if ikind is not dict and not isinstance(item, Mapping):
             entries.append(normalize_graph_value(item, stage, layer))
             continue
-        pairs = []
-        for key, leaf in item.items():
-            lkind = type(leaf)
-            if key == STATE_STAGE_FIELD and (lkind is int or (isinstance(leaf, int) and not isinstance(leaf, bool))):
-                pairs.append((key, int(leaf) - stage))
-            elif key == STATE_LAYER_FIELD and (lkind is int or (isinstance(leaf, int) and not isinstance(leaf, bool))):
-                pairs.append((key, int(leaf) - layer))
+        pairs: list[tuple[str, Hashable]] = []
+        if TYPE_CHECKING:
+            assert isinstance(item, Mapping)
+        fields: Mapping[str, _GraphValue] = item
+        anchors = {STATE_STAGE_FIELD: stage, STATE_LAYER_FIELD: layer}
+        for key, leaf in fields.items():
+            anchor = anchors.get(key)
+            if anchor is not None and isinstance(leaf, int) and not isinstance(leaf, bool):
+                pairs.append((key, int(leaf) - anchor))
             else:
                 pairs.append((key, normalize_graph_value(leaf, stage, layer)))
-        pairs.sort(key=lambda pair: pair[0] if type(pair[0]) is str else str(pair[0]))
+        pairs.sort(key=_relative_field_name)
         entries.append(tuple(pairs))
     return tuple(entries)
 
 
-def _normalized_metadata(metadata: Any, stage: int, layer: int) -> tuple:
+def _normalized_metadata(declarations: _MetadataInput, stage: int, layer: int) -> _PhysicalKey:
     """Hashable occurrence-relative projection of one operator's metadata."""
     stage_i = int(stage)
     layer_i = int(layer)
-    mkind = type(metadata)
-    items = (
-        metadata.items()
-        if (mkind is dict or isinstance(metadata, Mapping))
-        else (metadata if mkind is tuple else tuple(metadata or ()))
-    )
+    items: Iterable[tuple[str, _GraphValue]]
+    if type(declarations) is dict or isinstance(declarations, Mapping):
+        items = declarations.items()
+    else:
+        rows: Iterable[tuple[str, _GraphValue]] = declarations or ()
+        items = rows if type(declarations) is tuple else tuple(rows)
     normalized = []
     for key, value in items:
         name = key if type(key) is str else str(key)
@@ -310,147 +387,185 @@ def _normalized_metadata(metadata: Any, stage: int, layer: int) -> tuple:
             normalized.append((name, normalize_graph_value(value, stage_i, layer_i)))
         else:
             normalized.append((name, _hashable(value)))
-    normalized.sort(key=lambda item: item[0])
+    normalized.sort(key=_identity_field_name)
     return tuple(normalized)
 
 
-def _hashable(value: Any) -> Any:
+def _hashable(value: _GraphValue) -> Hashable:
     """Non-reference leaf projection; preserves value, only makes it hashable."""
-    kind = type(value)
-    if kind is str or kind is int or kind is float or kind is bool or value is None:
+    if type(value) is str or type(value) is int or type(value) is float or type(value) is bool or value is None:
         return value
+    kind: type = type(value)
     if kind is tuple or kind is list:
-        return tuple(_hashable(item) for item in value)
+        if TYPE_CHECKING:
+            assert _graph_sequence(value)
+        sequence: Sequence[_GraphValue] = value
+        return tuple(_hashable(item) for item in sequence)
     if kind is dict:
+        if TYPE_CHECKING:
+            assert _graph_mapping(value)
         if not value:
             return ()
+        pairs: Iterable[tuple[str, _GraphValue]] = value.items()
         return tuple(sorted(((key if type(key) is str else str(key), _hashable(item))
-                             for key, item in value.items()),
-                            key=lambda item: item[0]))
+                             for key, item in pairs),
+                            key=_identity_field_name))
     if kind is set or kind is frozenset:
-        return frozenset(_hashable(item) for item in value)
-    if isinstance(value, Mapping):
+        if TYPE_CHECKING:
+            assert _graph_set(value)
+        members: Set[_GraphValue] = value
+        return frozenset(_hashable(item) for item in members)
+    if _graph_mapping(value):
         return tuple(sorted(((str(key), _hashable(item))
                              for key, item in value.items()),
-                            key=lambda item: item[0]))
-    if isinstance(value, (list, tuple)):
-        return tuple(_hashable(item) for item in value)
-    if isinstance(value, (set, frozenset)):
-        return frozenset(_hashable(item) for item in value)
-    return value
+                            key=_identity_field_name))
+    if _graph_sequence(value):
+        items: Sequence[_GraphValue] = value
+        return tuple(_hashable(item) for item in items)
+    if _graph_set(value):
+        elements: Set[_GraphValue] = value
+        return frozenset(_hashable(item) for item in elements)
+    if isinstance(value, Hashable):
+        return value
+    raise TypeError(f"graph_value_not_hashable:{type(value).__name__}")
 
 
-_METADATA_MEMO: dict[tuple[int, int, int], tuple[Any, tuple]] = {}
 _METADATA_MEMO_LIMIT = 512
 
 
-def operator_metadata_key(metadata: Any, stage: int, layer: int) -> tuple:
+def operator_metadata_key(metadata: _MetadataInput, stage: int, layer: int) -> _PhysicalKey:
     """Canonical hashable projection of one operator's metadata."""
-    identity = (id(metadata), int(stage), int(layer))
-    hit = _METADATA_MEMO.get(identity)
-    if hit is not None and hit[0] is metadata:
-        return hit[1]
-    value = _normalized_metadata(metadata, stage, layer)
-    if len(_METADATA_MEMO) >= _METADATA_MEMO_LIMIT:
-        _METADATA_MEMO.clear()
-    _METADATA_MEMO[identity] = (metadata, value)
-    return value
+    if isinstance(metadata, tuple):
+        return _cached_metadata_key(IdentityKey(metadata), stage, layer)
+    return _normalized_metadata(metadata, stage, layer)
 
 
-def _memoized_attribute(op: Any, name: str) -> Any:
-    """Read one instance-local memo, ignoring duck-typed objects that reject it."""
-    try:
-        return getattr(op, name, None)
-    except AttributeError:
-        return None
+@_bounded_lru_cache(maxsize=_METADATA_MEMO_LIMIT)
+def _cached_metadata_key(
+    metadata: IdentityKey[tuple[tuple[str, _GraphValue], ...]], stage: int, layer: int,
+) -> _PhysicalKey:
+    return _normalized_metadata(metadata.value, stage, layer)
 
 
-def _store_attribute(op: Any, name: str, value: Any) -> None:
-    """Attach an immutable memo to one frozen occurrence, best effort."""
-    try:
-        object.__setattr__(op, name, value)
-    except (AttributeError, TypeError):
-        pass
-
-
-def _canonical_scalar(value: Any) -> Any:
+def _canonical_scalar(value: float) -> float:
     """Normalize integral floats to exact int without losing >53-bit int precision."""
     if isinstance(value, float) and math.isfinite(value) and value.is_integer():
         return int(value)
     return value
 
 
-def physical_key(op: Any) -> tuple:
+_PHYSICAL_KEY_MEMO_LIMIT = 512
+
+
+def operator_contract_key(op: OpSpec) -> _PhysicalKey:
+    """Occurrence-relative identity of the typed operator contracts."""
+    if type(op) is OpSpec:
+        return _cached_operator_contract_key(IdentityKey(op))
+    return _operator_contract_key(op)
+
+
+@_bounded_lru_cache(maxsize=_PHYSICAL_KEY_MEMO_LIMIT)
+def _cached_operator_contract_key(op: IdentityKey[OpSpec]) -> _PhysicalKey:
+    return _operator_contract_key(op.value)
+
+
+def _operator_contract_key(op: OpSpec) -> _PhysicalKey:
+    capture = op.capture
+    sharding = op.sharding
+    if sharding.collective_id.present or sharding.reverse_of_collective.present:
+        sharding = replace(sharding, collective_id=EMPTY_SLOT, reverse_of_collective=EMPTY_SLOT)
+    sections = (
+        ("semantics", op.semantics, EMPTY_SLOT),
+        ("ports", op.ports, EMPTY_OP_PORT_CONTRACT),
+        ("quant", op.quant, EMPTY_OP_QUANT_CONTRACT),
+        ("sharding", sharding, EMPTY_OP_SHARDING_CONTRACT),
+        ("execution", op.execution, EMPTY_OP_EXECUTION_CONTRACT),
+    )
+    key = [
+        (name, normalize_graph_value(canonical_json_value(value), op.stage, op.layer))
+        for name, value, empty in sections if value != empty
+    ]
+    if capture.present:
+        declaration = capture.value
+        if declaration.layer.present:
+            declaration = replace(declaration, layer=Slot.of(declaration.layer.value - op.layer))
+        key.append(("capture", normalize_graph_value(canonical_json_value(declaration), op.stage, op.layer)))
+    return tuple(key)
+
+
+def physical_key(op: OpSpec) -> tuple[Hashable, ...]:
     """Typed immutable physical identity of one operator occurrence.
 
     ``OpSpec`` is frozen: its declared work and implementation cannot change
-    for the lifetime of the instance.  The projection is therefore memoized on
-    the occurrence itself instead of being rebuilt for every reader (graph
-    execution, isolated pricing and post-processing all ask repeatedly).
+    for the lifetime of the instance. A bounded identity memo retains the
+    instance alongside its key to prevent hits after object ID reuse.
     """
-    cached = _memoized_attribute(op, "_cached_physical_key")
-    if cached is not None:
-        return cached
-    key = [IDENTITY_VERSION]
-    for field in IDENTITY_FIELDS:
-        val = getattr(op, field, None)
-        if field in _SCALAR_WORK_FIELDS and isinstance(val, (int, float)) and not isinstance(val, bool):
-            val = _canonical_scalar(val)
-        key.append(val)
-    for field in OPTIONAL_IDENTITY_FIELDS:
-        if getattr(op, field, None):
-            key.append((field, getattr(op, field)))
-    if getattr(op, "matrix_flops", ()):
+    if type(op) is OpSpec:
+        return _cached_physical_key(IdentityKey(op))
+    return _physical_key(op)
+
+
+@_bounded_lru_cache(maxsize=_PHYSICAL_KEY_MEMO_LIMIT)
+def _cached_physical_key(op: IdentityKey[OpSpec]) -> _PhysicalKey:
+    return _physical_key(op.value)
+
+
+def _physical_key(op: OpSpec) -> _PhysicalKey:
+    key: list[Hashable] = [
+        IDENTITY_VERSION,
+        op.family, op.phase, op.semantic_shape, op.local_shape, op.padded_shape,
+        op.launch_shape, _canonical_scalar(op.flops), _canonical_scalar(op.hbm_bytes),
+        _canonical_scalar(op.mte2_bytes), _canonical_scalar(op.mte3_bytes),
+        _canonical_scalar(op.vector_ops), _canonical_scalar(op.link_bytes),
+        op.link_scope, op.recipe, op.coverage, op.dtype, op.layout,
+    ]
+    for field, value in (("returns", op.returns), ("source_boundary", op.source_boundary)):
+        if value:
+            key.append((field, value))
+    matrix = tuple((row.dtype.value, row.flops) for row in op.matrix_flops_typed) or op.matrix_flops
+    if matrix:
         key.append(("matrix_flops", tuple(sorted(
             (str(name), _canonical_scalar(value))
-            for name, value in op.matrix_flops))))
-    logical_reqs = getattr(op, "logical_precision_reqs", ())
-    if logical_reqs:
+            for name, value in matrix))))
+    precisions = tuple((row.port.value, row.dtype.value) for row in op.port_precision_reqs)
+    if precisions:
         key.append(("logical_precision_reqs", tuple(sorted(
-            (str(name), str(value)) for name, value in logical_reqs))))
-    for field in OPTIONAL_STRUCTURED_IDENTITY_FIELDS:
-        structured = getattr(op, field, None)
-        if structured is not None:
-            payload = structured.to_dict() if hasattr(structured, "to_dict") else structured
+            (str(name), str(value)) for name, value in precisions))))
+    for field, structured in (
+        ("precision_abi", op.precision_abi),
+        ("kernel_binding", op.kernel_binding),
+        ("owner_schedule", op.owner_schedule),
+    ):
+        if structured.present:
+            record = structured.value
+            payload = record.to_dict() if isinstance(record, _StructuredIdentity) else canonical_json_value(record)
             key.append((field, _hashable(payload)))
-    key.append(operator_metadata_key(
-        getattr(op, "metadata", ()), int(op.stage), int(op.layer)))
-    key = tuple(key)
-    _store_attribute(op, "_cached_physical_key", key)
-    return key
+    key.extend(operator_contract_key(op))
+    return tuple(key)
 
-
-def canonical_json(key: Any) -> str:
+def canonical_json(key: _GraphValue) -> str:
     return json.dumps(key, sort_keys=True, separators=(",", ":"), default=repr,
                       ensure_ascii=False, allow_nan=False)
 
 
-_SIGNATURE_MEMO: dict[int, tuple[Any, str]] = {}
 _SIGNATURE_MEMO_LIMIT = 512
 
 
-def physical_signature(op: Any) -> str:
+def physical_signature(op: OpSpec) -> str:
     """Deterministic serialization of the physical key.
 
-    The signature is memoized on the frozen occurrence.  A short process-local
-    identity memo still covers duck-typed declarations that cannot carry an
-    instance attribute; an identity mismatch never serves a stale signature.
+    The bounded identity memo retains each occurrence alongside its signature.
     """
-    cached = _memoized_attribute(op, "_cached_physical_sig")
-    if cached is not None:
-        return cached
-    identity = id(op)
-    hit = _SIGNATURE_MEMO.get(identity)
-    if hit is not None and hit[0] is op:
-        return hit[1]
-    value = canonical_json(physical_key(op))
-    _store_attribute(op, "_cached_physical_sig", value)
-    if len(_SIGNATURE_MEMO) >= _SIGNATURE_MEMO_LIMIT:
-        _SIGNATURE_MEMO.clear()
-    _SIGNATURE_MEMO[identity] = (op, value)
-    return value
+    if type(op) is OpSpec:
+        return _cached_signature(IdentityKey(op))
+    return canonical_json(physical_key(op))
 
 
-def physical_id(op: Any) -> str:
+@_bounded_lru_cache(maxsize=_SIGNATURE_MEMO_LIMIT)
+def _cached_signature(op: IdentityKey[OpSpec]) -> str:
+    return canonical_json(_cached_physical_key(op))
+
+
+def physical_id(op: OpSpec) -> str:
     """Stable digest of the serialized physical key."""
     return hashlib.sha256(physical_signature(op).encode(ASCII)).hexdigest()

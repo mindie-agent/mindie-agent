@@ -29,6 +29,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import io
 import os
 import re
@@ -65,6 +66,8 @@ __all__ = (
     "render_image",
     "sniff_image_magic",
 )
+
+INLINE_IMAGE_MAX_BYTES = 256 * 1024
 
 ImageFormat = Literal["png", "jpeg", "webp", "gif", "bmp", "svg"]
 
@@ -433,10 +436,10 @@ def _scale_with_pillow(
     th: int,
     cropped: bool,
 ) -> bytes | None:
-    try:
-        from PIL import Image  # type: ignore[import-not-found]
-    except ImportError:
+    if importlib.util.find_spec("PIL") is None:
         return None
+    from PIL import Image  # type: ignore[import-not-found]
+
     with Image.open(io.BytesIO(data)) as img:
         work = img.crop((cx, cy, cx + cw, cy + ch)) if cropped else img
         if tw != cw or th != ch:

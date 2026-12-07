@@ -18,13 +18,32 @@
 [Side-Effect Policy] No measurements, device contexts or external effects.
 """
 
-from collections.abc import Mapping
+from __future__ import annotations
+
+from collections.abc import Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import replace
+from enum import Enum
+from typing import TYPE_CHECKING, TypedDict, TypeGuard, TypeVar, Unpack
 
+from mindie_agent.sim.ir import op_enums
+from mindie_agent.sim.ir.total_values import JsonNull, JsonObject, JsonValue, Slot
+from mindie_agent.sim.schema.case import Case, Software
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.json_codec import declared_field
+from mindie_agent.sim.schema.json_wire import normalize_json_object, wire_mapping
+from mindie_agent.sim.schema.model_types import LayerSequence
+from mindie_agent.sim.schema.operators import OpSpec
+from mindie_agent.sim.schema.physical_mechanisms import StreamPlan
+from mindie_agent.sim.schema.stack import RuntimeQuantPlan
+from mindie_agent.sim.schema.workload import RequestView
 
-from .body_defaults import TargetGraphSet, TargetOperators, effective_body_declaration
+from .body_defaults import (
+    BodySelection,
+    TargetGraphSet,
+    TargetOperators,
+    effective_body_declaration,
+)
 from .execution.cohort_traffic import bind_cohort_traffic, synchronize_moe_allgather_cohort
 from .execution.operator_replay import (
     _replay_scope as _replay_scope,
@@ -45,7 +64,13 @@ from .execution.operator_replay import (
     requires_collective_cohort as requires_collective_cohort,
 )
 from .frontend.features import FeatureConfig
-from .graph import _check_geometry, _check_positive_geometry, annotate_geometry, graph_padded_idle
+from .graph import (
+    GraphPolicy,
+    _check_geometry,
+    _check_positive_geometry,
+    annotate_geometry,
+    graph_padded_idle,
+)
 from .graph_analysis import (
     FIRST_PARTICIPANT,
     UNIFORM_COUNT_CARDINALITY,
@@ -53,13 +78,35 @@ from .graph_analysis import (
     rebind_analysis_requests,
     rebind_analysis_requests_many,
 )
-from .sharding.local_tp import local_tp_spans_dp
+from .sharding.local_tp import local_projection_policy, local_tp_spans_dp
 from .structure import parse_case, parse_model
 
+if TYPE_CHECKING:
+    from mindie_agent.sim.compose.runtime import _CaseRecord
+    from mindie_agent.sim.schema.model import ModelSpec
+    from mindie_agent.sim.schema.parallel import ParallelSpec
+    from mindie_agent.sim.schema.subgraphs import PortSet
 
-def operator_costs(case, ops, *, recipes=None, primitives=None, replay_scope=None,
-                   input_ready_ms=0, replica=0, evaluation=None, stream_plans=None,
-                   _compute_warm: bool = False, target_replicas=None):
+    from .collectives.topology import Topology
+    from .evaluation import EvaluationContext, ExecutionProgramSelection
+    from .execution.operator_replay import _OperatorCostReport
+    from .frontend.iteration import _ProgramOptions
+    from .frontend.ports import ModelProgram
+    from .program.binding import Recipe
+    from .program.primitives import PrimitiveStore
+
+
+_CaseField = TypeVar("_CaseField")
+
+
+def operator_costs(
+    case: Case | Mapping[str, _CaseField], ops: Sequence[OpSpec] | Mapping[int, Sequence[OpSpec]], *,
+    recipes: ExecutionProgramSelection | Mapping[str, Recipe] | None = None,
+    primitives: PrimitiveStore | None = None, replay_scope: str | None = None,
+    input_ready_ms: float = 0, replica: int = 0, evaluation: EvaluationContext | None = None,
+    stream_plans: Mapping[int, StreamPlan] | Sequence[StreamPlan] | None = None,
+    _compute_warm: bool = False, target_replicas: Sequence[int] | None = None,
+) -> _OperatorCostReport:
     """Price local operators or complete replica->operators cohort mappings."""
     return _operator_replay_costs(
         case, ops, recipes=recipes, primitives=primitives, replay_scope=replay_scope,
@@ -70,21 +117,29 @@ def operator_costs(case, ops, *, recipes=None, primitives=None, replay_scope=Non
 
 
 
-def _analysis_prefix_fields(case, index: int, context: int) -> dict:
-    requests = tuple(getattr(getattr(case, "workload", None), "requests", ()) or ())
+class _PrefixFields(TypedDict, total=False):
+    prefix_tokens: int
+    prefix_cache_key: str
+
+
+def _analysis_prefix_fields(case: Case, index: int, context: int) -> _PrefixFields:
+    requests = case.workload.requests
     if not requests:
         return {}
     spec = requests[index % len(requests)]
-    declared = max(0, min(int(context), int(getattr(spec, "prefix_tokens", 0) or 0)))
-    key = str(getattr(spec, "prefix_cache_key", "") or "")
+    declared = max(0, min(int(context), int(spec.prefix_tokens or 0)))
+    key = str(spec.prefix_cache_key or "")
     if not declared and not key:
         return {}
     return {"prefix_tokens": declared, "prefix_cache_key": key}
 
 
-def _selected_group(case, selected_replica=None, cohort=None):
+def _selected_group(case: Case, selected_replica: int | None = None,
+                    cohort: Sequence[int] | None = None) -> tuple[int, ...]:
     from mindie_agent.sim.prediction.execution.dispatch import cohorts
-    groups = [tuple(group) for group in cohorts(case.runtime.parallel, case.machine)]
+    groups = [tuple(group) for group in cohorts(
+        case.runtime.parallel, case.machine, sharding=local_projection_policy(case.runtime),
+    )]
     if cohort is not None:
         selected = tuple(int(value) for value in cohort)
         if selected not in groups:
@@ -101,10 +156,15 @@ def _selected_group(case, selected_replica=None, cohort=None):
     return groups[0]
 
 
-def _group_sequences(sequences, group, parallel):
+def _count_vector(sequences: int | Sequence[int]) -> TypeGuard[Sequence[int]]:
+    return isinstance(sequences, (list, tuple))
+
+
+def _group_sequences(sequences: int | Sequence[int], group: Sequence[int],
+                     parallel: ParallelSpec) -> int | tuple[int, ...]:
     if type(sequences) is int:
         return sequences
-    if not isinstance(sequences, (list, tuple)):
+    if not _count_vector(sequences):
         raise ValueError("cohort_sequences_require_positive_scalar_or_complete_nonnegative_counts")
     values = tuple(sequences)
     if len(values) == len(group):
@@ -115,41 +175,51 @@ def _group_sequences(sequences, group, parallel):
 
 
 MODEL_SCOPE = "model"
+_ReplicaViews = Mapping[int, tuple[RequestView, ...]]
+_RoutingViews = Sequence[RequestView] | Mapping[int, Sequence[RequestView]]
+_ProgramBindings = Mapping[int, tuple[tuple[RequestView, ...], tuple[RequestView, ...]]]
+_ProgramOwners = Mapping[int, tuple[int, bool]]
 
 
-class _LazyPrograms(Mapping):
+class _LazyPrograms(Mapping[int, "ModelProgram"]):
     """Replica programs rebuilt on first access, never during lowering."""
 
-    def __init__(self, seeds, bindings=None, owners=None):
+    def __init__(self, seeds: Mapping[int, ModelProgram], bindings: _ProgramBindings | None = None,
+                 owners: _ProgramOwners | None = None) -> None:
         self._seeds = dict(seeds)
         self._bindings = dict(bindings or {})
         self._owners = dict(owners or {})
-        self._cache = {}
+        self._cache: dict[int, ModelProgram] = {}
 
-    def __getitem__(self, replica):
+    def __getitem__(self, replica: int) -> ModelProgram:
         key = int(replica)
         if key in self._cache:
             return self._cache[key]
         program = self._seeds[key]
         binding = self._bindings.get(key)
         if binding is not None:
-            program = rebind_analysis_requests(program, *binding)
+            from .frontend.ports import ModelProgram
+
+            rebound = rebind_analysis_requests(program, *binding)
+            if not isinstance(rebound, ModelProgram):
+                raise ModelingError("replica_program_rebind_invalid")
+            program = rebound
         if key in self._owners:
             work = replace(program.work,
-                           ops=_rebind_ep_owner(program.work.ops,
-                                                self._owners[key]))
+                           ops=_rebind_ep_owner(program.work.ops, self._owners[key][0],
+                                                force_eplb=self._owners[key][1], model=True))
             program = replace(program, work=work)
         self._cache[key] = program
         return program
 
-    def __iter__(self):
+    def __iter__(self) -> Iterator[int]:
         return iter(self._seeds)
 
-    def __len__(self):
+    def __len__(self) -> int:
         return len(self._seeds)
 
 
-class ModelGraphSet(dict):
+class ModelGraphSet(dict[int, tuple[OpSpec, ...]]):
     """Replica graph mapping from the same Frontend.program occurrences.
 
     The mapping keeps the existing ``TargetOperators`` tuple contract.  The
@@ -158,10 +228,16 @@ class ModelGraphSet(dict):
     ``work.ops`` without rebinding every replica during lowering.
     """
 
-    def __init__(self, values, *, programs, bindings=None, owners=None,
-                 kernels, selection):
+    request_views: _ReplicaViews
+    padded_tokens: int
+    sequence_layout: str
+
+    def __init__(self, values: Mapping[int, tuple[OpSpec, ...]], *,
+                 programs: Mapping[int, ModelProgram], bindings: _ProgramBindings | None = None,
+                 owners: _ProgramOwners | None = None, kernels: JsonObject,
+                 selection: BodySelection) -> None:
         self.programs = _LazyPrograms(programs, bindings, owners)
-        self._attached = {}
+        self._attached: dict[int, ModelProgram] = {}
         self.scope = MODEL_SCOPE
         self.effective_kernels = deepcopy(kernels)
         self.default_selection = deepcopy(selection)
@@ -170,10 +246,10 @@ class ModelGraphSet(dict):
             for replica, ops in values.items())
 
     @property
-    def ports(self):
+    def ports(self) -> dict[int, PortSet]:
         return {replica: self.program(replica).ports for replica in self}
 
-    def program(self, replica=0):
+    def program(self, replica: int = 0) -> ModelProgram:
         key = int(replica)
         if key not in self._attached:
             from mindie_agent.sim.prediction.frontend.ports import program_attached_to
@@ -182,15 +258,21 @@ class ModelGraphSet(dict):
         return self._attached[key]
 
 
-_UNSET = object()
+class _CohortTokenDefault(Enum):
+    FROM_GLOBAL_VIEWS = "from_global_views"
 
 
-def target_operators(case, *, phase, tokens, context=0, sequences=1, scope="body",
-                     media_tokens_per_sequence=None, resource_fusion=True,
-                     draft_prepare=False, apply_body_defaults=True,
-                     routing_views=None, physical_rank=None, query_position=None,
-                     selected_replica=None, cohort=None, pure_model=False,
-                     layer_limit=None):
+_UNSET = _CohortTokenDefault.FROM_GLOBAL_VIEWS
+
+
+def target_operators(case: Case | Mapping[str, JsonValue], *, phase: str, tokens: int,
+                     context: int = 0, sequences: int | Sequence[int] = 1, scope: str = "body",
+                     media_tokens_per_sequence: int | None = None, resource_fusion: bool = True,
+                     draft_prepare: bool = False, apply_body_defaults: bool = True,
+                     routing_views: _RoutingViews | None = None, physical_rank: int | None = None,
+                     query_position: int | None = None, selected_replica: int | None = None,
+                     cohort: Sequence[int] | None = None, pure_model: bool = False,
+                     layer_limit: int | None = None) -> tuple[OpSpec, ...]:
     graphs = target_graphs(
         case, phase=phase, tokens=tokens, context=context, sequences=sequences, scope=scope,
         media_tokens_per_sequence=media_tokens_per_sequence, resource_fusion=resource_fusion,
@@ -207,10 +289,12 @@ def target_operators(case, *, phase, tokens, context=0, sequences=1, scope="body
     return ops
 
 
-def _dit_graphs(case, phase, tokens, sequences, context, scope, replica, cohort, rank, layer_limit, requests=()):
+def _dit_graphs(case: Case, phase: str, tokens: int, sequences: int | Sequence[int],
+                context: int, scope: str, replica: int | None, cohort: Sequence[int] | None,
+                rank: int | None, layer_limit: int | None, requests: Sequence[RequestView] = ()) -> TargetGraphSet:
     from mindie_agent.sim.schema.workload import RequestView
 
-    from .operators.diffusion.dit import DenoisingGraphs, DenoisingPlan, lower_denoiser
+    from .frontend.diffusion_builders import DenoiserGraphs, DenoiserPlan, lower_denoiser
 
     if phase != "denoise_step" or context:
         raise ModelingError(f"diffusion_requires_denoise_step_without_context:{phase}:{context}")
@@ -222,46 +306,59 @@ def _dit_graphs(case, phase, tokens, sequences, context, scope, replica, cohort,
         replicas = (replica,)
     if not replicas or any(r not in range(case.runtime.parallel.dp) for r in replicas):
         raise ModelingError("dit_replica_outside_declared_placement")
+    owner = _rank_owner(case, rank, replicas) if rank is not None else None
     counts = cohort_sequence_counts(_group_sequences(sequences, replicas, case.runtime.parallel), replicas)
     if any(v.phase != phase or v.q_len != tokens or v.context or v.draft_proposal_tokens or v.padding for v in requests):
         raise ModelingError("dit_requests_require_equal_latent_geometry_without_history")
     views = {
         r: tuple(requests) or tuple(
-            RequestView(f"video{r}:{i}", tokens, 0, False, phase, draft_verify=False, draft_prepare=False)
+            RequestView.create(f"video{r}:{i}", tokens, 0, False, phase, draft_verify=False, draft_prepare=False)
             for i in range(count)
         )
         for r, count in counts.items() if count
     }
-    plan = DenoisingPlan.from_case(case, tokens)
-    return DenoisingGraphs(case, plan, {
-        r: lower_denoiser(case, plan, requests, r, rank, layer_limit, scope)
-        for r, requests in views.items()
+    plan = DenoiserPlan.from_case(case, tokens)
+    capture = GraphPolicy()
+
+    def lower(r: int, requests: tuple[RequestView, ...]) -> tuple[OpSpec, ...]:
+        ops = lower_denoiser(case, plan, requests, r, rank if r == owner else None, layer_limit, scope)
+        if capture.boundary(case.runtime) is None:
+            return ops
+        bucket, mode = capture.select(requests, case.runtime)
+        return capture.apply(
+            ops, mode, case.runtime, pool_key=f"{phase}:{bucket}",
+            invocation_id=f"replica{r}:{requests[0].request_id}", phase=phase,
+        )
+
+    return DenoiserGraphs(case, plan, {
+        r: lower(r, requests) for r, requests in views.items()
     }, views, scope)
 
 
-def cohort_sequence_counts(sequences, participants):
+def cohort_sequence_counts(sequences: int | Sequence[int], participants: Sequence[int]) -> dict[int, int]:
     """Scalar means each DP replica; a list declares the complete EP cohort."""
     if type(sequences) is int and sequences > 0:
         return {replica: sequences for replica in participants}
-    if (not isinstance(sequences, (list, tuple)) or len(sequences) != len(participants)
+    if (not _count_vector(sequences) or len(sequences) != len(participants)
             or any(type(value) is not int or value < 0 for value in sequences)
             or not any(sequences)):
         raise ValueError("cohort_sequences_require_positive_scalar_or_complete_nonnegative_counts")
-    return dict(zip(participants, sequences, strict=False))
+    return dict(zip(participants, sequences, strict=True))
 
 
-def _check_draft_preparation(case, phase, scope, enabled):
+def _check_draft_preparation(case: Case, phase: str, scope: str, enabled: bool) -> None:
     if enabled:
         from mindie_agent.sim.catalog.draft import optional_draft_spec
         if phase != "prefill" or scope != "model":
             raise ValueError("draft_preparation_requires_prefill_model_scope")
-        mode = dict(case.runtime.metadata).get("draft_mode")
-        if not mode:
+        mode = declared_field(case.runtime.metadata, "draft_mode").value_or(JsonNull.NULL)
+        if not mode or mode == "none":
             raise ValueError("draft_preparation_requires_declared_runtime_draft_mode")
-        optional_draft_spec(case.model, mode)
+        optional_draft_spec(case.model, str(mode))
 
 
-def _slice_model_for_layer_limit(model, runtime, layer_limit):
+def _slice_model_for_layer_limit(model: ModelSpec, runtime: Software,
+                                 layer_limit: int | None) -> tuple[ModelSpec, Software]:
     """Apply ``layer_limit`` consistently to ``model`` and PP stage mapping."""
     if layer_limit is None:
         return model, runtime
@@ -272,12 +369,12 @@ def _slice_model_for_layer_limit(model, runtime, layer_limit):
     sliced_model = replace(
         model,
         layers=limit,
-        layer_plans=tuple(model.layer_plans[:limit]),
+        layer_plans=LayerSequence.from_layers(model.layer_plans[:limit]),
     )
     sliced_runtime = runtime
-    pp = int(getattr(runtime.parallel, "pp", 1) or 1)
-    if runtime.pp_layer_partition or pp > 1:
-        base_counts = runtime.pp_layer_partition or tuple(
+    pp = int(runtime.parallel.pp or 1)
+    if runtime.pp_layer_partition.value_or(()) or pp > 1:
+        base_counts = runtime.pp_layer_partition.value_or(()) or tuple(
             total_layers // pp + int(i < total_layers % pp)
             for i in range(pp)
         )
@@ -287,28 +384,41 @@ def _slice_model_for_layer_limit(model, runtime, layer_limit):
             take = min(int(count), remaining)
             sliced_counts.append(take)
             remaining -= take
-        sliced_runtime = replace(runtime, pp_layer_partition=tuple(sliced_counts))
+        sliced_runtime = replace(runtime, pp_layer_partition=Slot.of(tuple(sliced_counts)))
     return sliced_model, sliced_runtime
 
 
-def _target_ops(case, views, scope, *, global_views=None, resource_fusion=True,
-                cohort_tokens=_UNSET, phase=None, replica=0, active_rows=None,
-                source_rows_by_replica=None, routing_global_tokens=None,
-                routing_views=None, cohort_views_by_replica=None,
-                physical_rank=None, explicit_physical_rank: bool = False,
-                query_position=None,
-                model_programs=None, layer_limit=None,
-                quant_plan=None, stack_id: str = ""):
-    from mindie_agent.sim.prediction.frontend.driver import Frontend
-    from mindie_agent.sim.prediction.operators.attention.attention import AttentionPolicy
+def normalize_moe_route_for_lowering(case: Case) -> Case:
+    """Leave an undeclared effective MC2 level unset for the route selector."""
+    route = declared_field(case.runtime.metadata, "moe_route").value_or(JsonNull.NULL)
+    if not isinstance(route, Mapping) or route.get("effective_enable_fused_mc2") is not JsonNull.NULL:
+        return case
+    normalized = {name: item for name, item in route.items() if name != "effective_enable_fused_mc2"}
+    entries = tuple((key, normalized if key == "moe_route" else value) for key, value in case.runtime.metadata)
+    return replace(case, runtime=replace(case.runtime, metadata=entries))
+
+
+def _target_ops(
+    case: Case, views: tuple[RequestView, ...], scope: str, *,
+    global_views: tuple[RequestView, ...] | None = None, resource_fusion: bool = True,
+    cohort_tokens: int | _CohortTokenDefault | None = _UNSET, phase: str = "",
+    replica: int = 0, active_rows: int | None = None,
+    source_rows_by_replica: Sequence[int] | None = None, routing_global_tokens: int | None = None,
+    routing_views: Sequence[RequestView] | None = None, cohort_views_by_replica: _ReplicaViews | None = None,
+    physical_rank: int | None = None, explicit_physical_rank: bool = False,
+    query_position: int | None = None, model_programs: dict[int, ModelProgram] | None = None,
+    layer_limit: int | None = None, quant_plan: RuntimeQuantPlan | None = None, stack_id: str = "",
+) -> tuple[OpSpec, ...]:
+    from mindie_agent.sim.prediction.frontend.driver import Frontend, attention_policy_from_fields
     from mindie_agent.sim.schema.workload import IterationPlan
 
     from .implementation_selection import resolve
 
+    case = normalize_moe_route_for_lowering(case)
     features = FeatureConfig.from_runtime(
         case.runtime, case.model, machine=case.machine)
     frontend = Frontend(
-        attention_policy=AttentionPolicy(**case.runtime.attention_policy),
+        attention_policy=attention_policy_from_fields(case.runtime.attention_policy),
         features=features)
     if cohort_tokens is _UNSET:
         global_tokens = (sum(v.q_len + v.draft_proposal_tokens for v in global_views)
@@ -323,7 +433,7 @@ def _target_ops(case, views, scope, *, global_views=None, resource_fusion=True,
             global_views=global_views, resource_fusion=resource_fusion,
             replica=replica, source_rows_by_replica=source_rows_by_replica,
             routing_global_tokens=routing_global_tokens,
-            routing_views=routing_views,
+            routing_views=tuple(routing_views) if routing_views is not None else None,
             cohort_views_by_replica=cohort_views_by_replica,
             physical_rank=physical_rank,
             explicit_physical_rank=explicit_physical_rank,
@@ -333,18 +443,21 @@ def _target_ops(case, views, scope, *, global_views=None, resource_fusion=True,
         if model_programs is not None:
             model_programs[replica] = program
         work = program.work
-        result, aliases = [], {}
+        result: list[OpSpec] = []
+        aliases: dict[str, tuple[str, ...]] = {}
         for op in work.ops:
-            dependencies = tuple(dict.fromkeys(
-                parent for dep in op.deps for parent in aliases.get(dep, (dep,))))
+            dependencies = tuple({
+                parent: None for dep in op.deps for parent in aliases.get(dep, (dep,))
+            })
             if op.family in {"sampling", "token_commit"}:
                 # Draft cache preparation follows target completion, but this
                 # public boundary excludes sampling and the serving commit.
                 aliases[op.op_id] = dependencies
                 continue
-            metadata = op.metadata + (("graph_replay_scope", work.replay_scope),) \
-                if op.op_id == "iteration_input" else op.metadata
-            result.append(replace(op, deps=dependencies, metadata=metadata))
+            rebound = replace(op, deps=dependencies) if dependencies != op.deps else op
+            if op.op_id == "iteration_input":
+                rebound = _with_replay_scope(rebound, work.replay_scope)
+            result.append(rebound)
         return tuple(result)
     views = tuple(replace(v, q_len=v.q_len + v.draft_proposal_tokens) for v in views)
     bucket, replay_scope = frontend.graph.select(views, case.runtime) if views else (None, "none")
@@ -352,7 +465,10 @@ def _target_ops(case, views, scope, *, global_views=None, resource_fusion=True,
     runtime, selections = resolve(case.runtime, views, padded_tokens=padded_tokens,
                                   replay_scope=replay_scope, global_views=global_views)
     from mindie_agent.sim.prediction.frontend.features import mark_analytical_runtime
-    runtime = mark_analytical_runtime(runtime, selections)
+    runtime = mark_analytical_runtime(runtime, (
+        {"selector": str(record.get("selector")), "coverage": "analytical_semantic_work"}
+        for record in selections if record.get("coverage") == "analytical_semantic_work"
+    ))
     case = replace(case, runtime=runtime)
     from .execution.rank_ledger import selected_lane
     local, local_tokens, pcp_prefill = frontend.partition_views(
@@ -365,12 +481,12 @@ def _target_ops(case, views, scope, *, global_views=None, resource_fusion=True,
                                    global_tokens=global_tokens, global_views=global_views)
         if pcp_cohort else global_tokens
     )
-    ops, _ = frontend.body(case.model, case.runtime, local, ready="analysis_input",
+    body_ops, _ = frontend.body(case.model, case.runtime, local, ready="analysis_input",
                           tokens=local_tokens, mode=views[0].phase if views else phase,
                           global_tokens=body_global_tokens, replica=replica,
                           source_rows_by_replica=source_rows_by_replica,
                           routing_global_tokens=routing_global_tokens,
-                          routing_views=routing_views,
+                          routing_views=tuple(routing_views) if routing_views is not None else None,
                           cohort_views_by_replica=cohort_views_by_replica,
                           physical_rank=physical_rank,
                           explicit_physical_rank=explicit_physical_rank,
@@ -380,7 +496,7 @@ def _target_ops(case, views, scope, *, global_views=None, resource_fusion=True,
     # model path, including MC2's mask over padded graph inputs.
     logical_rows = (sum(v.logical_q_len for v in views) if active_rows is None
                     else int(active_rows))
-    ops = annotate_geometry(ops, active_rows=logical_rows,
+    ops = annotate_geometry(body_ops, active_rows=logical_rows,
                             physical_rows=padded_tokens)
     from .implementation_selection import LoweringRegion, lower_regions
 
@@ -398,11 +514,15 @@ def _target_ops(case, views, scope, *, global_views=None, resource_fusion=True,
         runtime=case.runtime, resource_fusion=resource_fusion)
     lowered = annotate_geometry(lowered, active_rows=logical_rows,
                                 physical_rows=padded_tokens)
-    return tuple(replace(op, metadata=op.metadata + (
-        ("graph_replay_scope", replay_scope),)) for op in lowered)
+    return tuple(_with_replay_scope(op, replay_scope) for op in lowered)
 
 
-def _media_case(case, views, scope, media_tokens):
+def _with_replay_scope(op: OpSpec, scope: str) -> OpSpec:
+    capture = op.capture_replay
+    return op.with_capture(replace(capture, graph_replay_scope=Slot.of(op_enums.parse_graph_replay_scope(scope))))
+
+
+def _media_case(case: Case, views: Sequence[RequestView], scope: str, media_tokens: int | None) -> Case:
     from mindie_agent.sim.prediction.frontend.iteration import _media_counts
 
     if scope != "model" or not any(v.phase == "prefill" for v in views):
@@ -415,52 +535,122 @@ def _media_case(case, views, scope, media_tokens):
         return case
     if not isinstance(media_tokens, int) or media_tokens < 0:
         raise ValueError("analysis_media_tokens_must_be_nonnegative_integer")
-    metadata = dict(case.runtime.metadata)
-    metadata["media_tokens_by_request"] = {view.request_id: media_tokens for view in views}
-    return replace(case, runtime=replace(case.runtime, metadata=tuple(metadata.items())))
+    declarations = {key: value for key, value in case.runtime.metadata}
+    declarations["media_tokens_by_request"] = {view.request_id: media_tokens for view in views}
+    return replace(case, runtime=replace(case.runtime, metadata=tuple(declarations.items())))
 
 
-def _rebind_ep_owner(ops, owner):
-    """Rebind the physical EP owner of a cloned probability-routed graph."""
+_SOURCE_FORCE_EPLB = "source_force_eplb_masked_integer_counts"
+_BALANCED_EXPERT_COUNTS = "forced_balanced_integer_counts"
+
+
+def _rebind_ep_owner(
+    ops: Sequence[OpSpec], owner: int, *, force_eplb: bool = False, model: bool = False,
+) -> tuple[OpSpec, ...]:
+    """Bind the destination EP bank and preserve the ordered source assignment ledger."""
+    owner_slot = Slot.of(owner)
     result = []
     for op in ops:
-        metadata = dict(op.metadata)
-        changed = False
-        if "ep_rank" in metadata:
-            metadata["ep_rank"] = int(owner)
-            changed = True
-        if (
-            "routing_price_owner" in metadata
-            and isinstance(metadata["routing_price_owner"], int)
-            and not isinstance(metadata["routing_price_owner"], bool)
-        ):
-            metadata["routing_price_owner"] = int(owner)
-            changed = True
-        if changed:
-            op = replace(op, metadata=tuple(sorted(metadata.items())))
-        result.append(op)
+        if model and not force_eplb and op.phase.startswith("draft"):
+            result.append(op)
+            continue
+        sharding, execution = op.sharding, op.execution
+        if sharding.ep_rank.present and sharding.ep_rank.value != owner:
+            sharding = replace(sharding, ep_rank=owner_slot)
+        moe = execution.moe
+        if moe.routing_price_owner.present and moe.routing_price_owner.value != owner:
+            moe = replace(moe, routing_price_owner=owner_slot)
+        ledger = moe.assignment_ledger
+        lowering = execution.lowering
+        if ledger.present and ledger.value.basis == _SOURCE_FORCE_EPLB:
+            rows = ledger.value.rank_expert_rows[owner]
+            if rows != ledger.value.local_expert_rows:
+                moe = replace(moe, assignment_ledger=Slot.of(replace(ledger.value, local_expert_rows=rows)))
+                lowering = replace(lowering, matrix_group_rows=rows)
+        if moe is not execution.moe or lowering is not execution.lowering:
+            execution = replace(execution, moe=moe, lowering=lowering)
+        result.append(replace(op, sharding=sharding, execution=execution)
+                      if sharding is not op.sharding or execution is not op.execution else op)
     return tuple(result)
 
 
-def _build_topology(case):
-    from .topology import Topology
-    try:
-        return Topology(case.machine, case.runtime.parallel)
-    except (ModelingError, ValueError, KeyError, IndexError):
-        return None
+def _force_eplb_reuse(case: Case) -> bool:
+    """The A3 DP/EP caller carries one ordered ledger for the full communicator."""
+    runtime = case.runtime
+    native = runtime.kernels.get("native_moe_protocol")
+    return (
+        runtime.kernels.get("force_eplb_source") == {"kind": "ascend_dp_ep", "global_bs": 0}
+        and isinstance(native, Mapping) and native.get("kind") == "arch22_v2_caller"
+        and runtime.routing == {"policy": "balanced"}
+        and runtime.parallel.pp == 1
+        and runtime.parallel.ep_spans_dp
+        and not runtime.kernels.get("sequence_parallel")
+        and not runtime.kernels.get("moe_token_partition")
+    )
 
 
-def _physical_rank_for(case, replica, topology=None):
+def _force_eplb_peers(
+    ops: tuple[OpSpec, ...], source: int, peers: Mapping[int, int],
+) -> tuple[int, ...]:
+    """Admit peers with equal local work and retain their actual expert order."""
+    ledgers = set()
+    for op in ops:
+        moe = op.execution.moe
+        ledger = moe.assignment_ledger
+        if not ledger.present:
+            continue
+        assignment = ledger.value
+        if assignment.basis == _BALANCED_EXPERT_COUNTS and op.phase.startswith("draft"):
+            # The draft caller may pick the heaviest lane of its TP shard.
+            # Equal banks keep both the lane choice and its tensor work stable.
+            if any(rows != assignment.local_expert_rows for rows in assignment.rank_expert_rows):
+                return ()
+            continue
+        if (
+            assignment.basis != _SOURCE_FORCE_EPLB
+            or op.family != "grouped_gemm" or op.sharding.ep_rank.value_or(-1) != source
+            or moe.routing_realization.present
+            or op.execution.lowering.matrix_group_rows != assignment.local_expert_rows
+            or assignment.local_expert_rows != assignment.rank_expert_rows[source]
+        ):
+            return ()
+        ledgers.add(assignment)
+    return tuple(
+        replica for replica, owner in peers.items()
+        if ledgers and all(
+            ledger.valid_token_rank_counts[owner] == ledger.valid_token_rank_counts[source]
+            and ledger.rank_assignment_rows[owner] == ledger.rank_assignment_rows[source]
+            and ledger.peer_assignment_rows[owner][owner] == ledger.peer_assignment_rows[source][source]
+            and sum(row > 0 for row in ledger.rank_expert_rows[owner]) == ledger.matrix_groups
+            for ledger in ledgers
+        )
+    )
+
+
+def _build_topology(case: Case) -> Topology:
+    from .collectives.topology import Topology
+    case.machine.validate_placement(case.runtime.parallel)
+    return Topology(case.machine, case.runtime.parallel)
+
+
+def _physical_rank_for(case: Case, replica: int, topology: Topology | None = None) -> int:
     active = _build_topology(case) if topology is None else topology
-    if active is None:
-        return None
-    try:
-        return active.ranks(replica, FIRST_PARTICIPANT)[FIRST_PARTICIPANT]
-    except (ModelingError, ValueError, KeyError, IndexError):
-        return None
+    stage = FIRST_PARTICIPANT
+    ranks = active.ranks(replica, stage) if replica >= 0 else ()
+    if not ranks:
+        raise ModelingError(f"analysis_stage_rank_missing:replica={replica}:stage={stage}")
+    return ranks[FIRST_PARTICIPANT]
 
 
-def _routing_views_for(value, replica):
+def _rank_owner(case: Case, rank: int, replicas: Sequence[int]) -> int:
+    topology = _build_topology(case)
+    for replica in replicas:
+        if any(rank in topology.ranks(replica, stage) for stage in range(case.runtime.parallel.pp)):
+            return replica
+    raise ModelingError(f"target_physical_rank_outside_cohort:{rank}")
+
+
+def _routing_views_for(value: _RoutingViews | None, replica: int) -> Sequence[RequestView] | None:
     if value is None:
         return None
     if isinstance(value, Mapping):
@@ -469,11 +659,13 @@ def _routing_views_for(value, replica):
 
 
 def _cohort_routing_geometry(
-    case, participants, logical_views, global_views, active_rows_by_replica,
-    allgather_padded_cohort,
-):
+    case: Case, participants: Sequence[int], logical_views: _ReplicaViews,
+    global_views: Sequence[RequestView] | None, active_rows_by_replica: Mapping[int, int],
+    allgather_padded_cohort: int | None,
+) -> _RoutingGeometry:
     padded_cohort = allgather_padded_cohort
-    sp_padding = case.runtime.kernels.get("sequence_parallel", {}).get("padding")
+    sequence_parallel = case.runtime.kernels.get("sequence_parallel")
+    sp_padding = sequence_parallel.get("padding") if isinstance(sequence_parallel, dict) else None
     if len(logical_views) > 1 and (case.runtime.routing.get("policy") == "balanced"
                                    or sp_padding == "right_to_tp"):
         from .sharding.routing import cohort_padded_tokens
@@ -489,12 +681,12 @@ def _cohort_routing_geometry(
         else (sum(active_rows_by_replica.values())
               if global_views is not None else None))
     if (len(participants) > UNIFORM_COUNT_CARDINALITY and "sequence_parallel" in case.runtime.kernels
-            and case.runtime.parallel.rank_table is None):
+            and not case.runtime.parallel.rank_table.present):
         from .graph import GraphPolicy
         from .sharding.sequence_parallel import select as select_sp
         total_global = (padded_cohort if padded_cohort is not None
                         else sum(active_rows_by_replica.values()))
-        physical_rows = []
+        physical_rows: list[int] = []
         for replica in participants:
             expanded = tuple(
                 replace(v, q_len=v.q_len + v.draft_proposal_tokens)
@@ -515,75 +707,98 @@ def _cohort_routing_geometry(
 
 
 def _can_reuse_replica_graph(
-    case, scope, counts, participants, views, routing_views, query_position,
-):
+    case: Case, scope: str, counts: Mapping[int, int],
+    routing_views: Sequence[RequestView] | Mapping[int, Sequence[RequestView]] | None,
+    query_position: int | None, *, force_eplb: bool,
+) -> bool:
+    raw_realizations = case.runtime.routing.get("realizations")
+    realizations = raw_realizations if isinstance(raw_realizations, (list, tuple)) else ()
     explicit_routing = any(
         isinstance(item, Mapping) and any(key in item for key in (
             "requests", "request_views", "expert_placement", "source_owners",
             "source_owner", "query_position"))
-        for item in (case.runtime.routing.get("realizations") or ()))
+        for item in realizations)
     return (
         case.machine.homogeneous
-        and case.runtime.parallel.rank_table is None
+        and not case.runtime.parallel.rank_table.present
         and not case.runtime.parallel.cp_spans_dp
-        and not case.runtime.kernels.get("force_eplb_source")
+        and (force_eplb or not case.runtime.kernels.get("force_eplb_source"))
         and not isinstance(routing_views, Mapping)
-        and len(set(counts.values())) <= UNIFORM_COUNT_CARDINALITY
-        and (scope != "model" or (
-            not case.runtime.routing
+        and (len(set(counts.values())) <= UNIFORM_COUNT_CARDINALITY if scope != "model" else (
+            (force_eplb or not case.runtime.routing)
+            and case.runtime.parallel.pcp == 1
             and not local_tp_spans_dp(case.runtime.parallel)
             and routing_views is None
             and query_position is None
-            and all(
-                tuple(replace(v, request_id=base.request_id)
-                      for v, base in zip(
-                          group, views[participants[FIRST_PARTICIPANT]],
-                          strict=True))
-                == views[participants[FIRST_PARTICIPANT]]
-                for group in views.values())
+            and all(layer.num_experts % case.runtime.parallel.ep == 0 for layer in case.model.layer_plans)
         ))
-        and case.runtime.routing.get("policy") != "balanced"
-        and int(getattr(case.runtime.parallel, "redundant_experts_per_rank", 0) or 0) <= 0
+        and (force_eplb or case.runtime.routing.get("policy") != "balanced")
+        and int(case.runtime.parallel.redundant_experts_per_rank or 0) <= 0
         and "expert_slot_map" not in case.runtime.routing
         and (int(case.model.num_experts) <= 0
-             or int(getattr(case.runtime.parallel, "ep", 1) or 1) <= 0
+             or int(case.runtime.parallel.ep or 1) <= 0
              or int(case.model.num_experts)
              % max(1, int(case.runtime.parallel.ep)) == 0)
-        and (int(getattr(case.runtime.parallel, "ep", 1) or 1) <= UNIFORM_COUNT_CARDINALITY
-             or len(set(getattr(case.model, "expert_routing", ()) or ())) <= UNIFORM_COUNT_CARDINALITY)
+        and (int(case.runtime.parallel.ep or 1) <= UNIFORM_COUNT_CARDINALITY
+             or len(set(case.model.expert_routing or ())) <= UNIFORM_COUNT_CARDINALITY)
         and not explicit_routing
         and not any(
             isinstance(item, Mapping) and "replica" in item
-            for item in (case.runtime.routing.get("realizations") or ())
+            for item in realizations
         )
     )
 
 
-def _ep_owner_for_replica(case, replica, topology=None):
+_RoutingGeometry = tuple[int | None, tuple[int, ...], int | None]
+
+
+def _replica_graph_groups(
+    case: Case, scope: str, counts: Mapping[int, int], participants: tuple[int, ...],
+    views: Mapping[int, tuple[RequestView, ...]],
+    routing_views: Sequence[RequestView] | Mapping[int, Sequence[RequestView]] | None,
+    query_position: int | None, ep_geometry: Mapping[int, _RoutingGeometry],
+    active_rows: Mapping[int, int],
+    *, force_eplb: bool,
+) -> tuple[tuple[int, ...], ...]:
+    if len(participants) <= UNIFORM_COUNT_CARDINALITY or not _can_reuse_replica_graph(
+        case, scope, counts, routing_views, query_position, force_eplb=force_eplb,
+    ):
+        return tuple((replica,) for replica in participants)
+    if scope != MODEL_SCOPE:
+        return (participants,)
+    groups: dict[tuple[tuple[RequestView, ...], _RoutingGeometry, int, int], list[int]] = {}
+    # Implicit ranks start at the first lane of the first stage. The caller
+    # and topology guards above exclude rank-specific routing and placement.
+    for replica in participants:
+        # State slots are local indices on this path. Keep slot, generation and
+        # publication identity in the key, including for caller-supplied views.
+        geometry = tuple(replace(view, request_id="") for view in views[replica])
+        ep_group = replica // case.runtime.parallel.ep_dp_width if force_eplb else 0
+        key = geometry, ep_geometry[replica], active_rows[replica], ep_group
+        groups.setdefault(key, []).append(replica)
+    return tuple(tuple(group) for group in groups.values())
+
+
+def _ep_owner_for_replica(case: Case, replica: int, topology: Topology | None = None) -> int:
     """Resolve ``replica``'s EP group ordinal from its physical rank position."""
-    from .execution.rank_ledger import ep_groups
-    p = case.runtime.parallel
-    phys_rank = _physical_rank_for(case, replica, topology)
-    ep_degree = max(UNIFORM_COUNT_CARDINALITY, int(p.ep))
-    if phys_rank is None:
-        return int(replica) % ep_degree
-    try:
-        _, groups = ep_groups(p, case.machine, replica, FIRST_PARTICIPANT)
-    except (ModelingError, ValueError, KeyError, IndexError):
-        return int(phys_rank) % ep_degree
-    group = next((g for g in groups if phys_rank in g), ())
-    return group.index(phys_rank) if group else int(phys_rank) % ep_degree
+    active = _build_topology(case) if topology is None else topology
+    stage = FIRST_PARTICIPANT
+    rank = _physical_rank_for(case, replica, active)
+    matches = tuple(group for group in active.groups("ep", replica, stage) if rank in group)
+    if len(matches) != 1:
+        raise ModelingError(f"analysis_ep_group_membership:replica={replica}:stage={stage}:rank={rank}")
+    return matches[0].index(rank)
 
 
 def _ep_routing_geometry_by_replica(
-    case, participants, logical_views, active_rows_by_replica,
-    allgather_padded_cohort,
-):
+    case: Case, participants: tuple[int, ...], logical_views: _ReplicaViews,
+    active_rows_by_replica: Mapping[int, int], allgather_padded_cohort: int | None,
+) -> dict[int, _RoutingGeometry]:
     """Compute EP-group-scoped routing geometry for each replica in ``participants``."""
     from .execution.rank_ledger import ep_replica_group
 
-    cache: dict[tuple[int, ...], tuple] = {}
-    by_replica: dict[int, tuple] = {}
+    cache: dict[tuple[int, ...], _RoutingGeometry] = {}
+    by_replica: dict[int, _RoutingGeometry] = {}
     for replica in participants:
         ep_reps = ep_replica_group(
             case.runtime.parallel, case.machine, participants, replica)
@@ -612,19 +827,18 @@ def _ep_routing_geometry_by_replica(
     return by_replica
 
 
-def _finalize_target_graph_set(case, graphs, views, *, scope, selection,
-                               uniform_replicas, participants, model_programs,
-                               program_bindings, program_owners,
-                               padded_tokens, layout):
+def _finalize_target_graph_set(
+    case: Case, graphs: Mapping[int, tuple[OpSpec, ...]], views: _ReplicaViews, *,
+    scope: str, selection: BodySelection, program_sources: Mapping[int, int],
+    model_programs: Mapping[int, ModelProgram], program_bindings: _ProgramBindings,
+    program_owners: _ProgramOwners, padded_tokens: int, layout: str,
+) -> TargetGraphSet | ModelGraphSet:
+    graph_set: TargetGraphSet | ModelGraphSet
     if scope == "body":
         graph_set = TargetGraphSet(graphs, kernels=case.runtime.kernels,
                                    selection=selection, scope=scope)
     else:
-        if uniform_replicas and participants:
-            base_program = model_programs[participants[0]]
-            program_seeds = {replica: base_program for replica in participants}
-        else:
-            program_seeds = dict(model_programs)
+        program_seeds = {replica: model_programs[program_sources[replica]] for replica in graphs}
         graph_set = ModelGraphSet(graphs, programs=program_seeds,
                                   bindings=program_bindings, owners=program_owners,
                                   kernels=case.runtime.kernels, selection=selection)
@@ -634,75 +848,30 @@ def _finalize_target_graph_set(case, graphs, views, *, scope, selection,
     return graph_set
 
 
-def _reuse_uniform_target_graph(
-    case, scope, phase, participants, views, logical_views,
-    active_rows_by_replica, ep_routing_by_r, cohort_topology, model_programs,
-    *, global_views, resource_fusion, routing_views, query_position, layer_limit, quant_plan, stack_id,
-):
-    program_bindings = {}
-    program_owners = {}
-    first_r = participants[FIRST_PARTICIPANT]
-    first_cohort_tokens, first_source_rows, first_routing_tokens = ep_routing_by_r[first_r]
-    base_ops = _target_ops(
-        case, views[first_r], scope, global_views=global_views,
-        resource_fusion=resource_fusion, cohort_tokens=first_cohort_tokens,
-        phase=phase, replica=first_r,
-        active_rows=active_rows_by_replica[first_r],
-        source_rows_by_replica=first_source_rows,
-        routing_global_tokens=first_routing_tokens,
-        routing_views=_routing_views_for(routing_views, first_r),
-        cohort_views_by_replica=logical_views,
-        physical_rank=_physical_rank_for(case, first_r, cohort_topology),
-        query_position=query_position,
-        model_programs=model_programs, layer_limit=layer_limit,
-        quant_plan=quant_plan, stack_id=stack_id,
-    )
-    raw_graphs = {first_r: base_ops}
-    peer_replicas = participants[UNIFORM_COUNT_CARDINALITY:]
-    rebound_by_r = (
-        rebind_analysis_requests_many(
-            base_ops, views[first_r], {r: views[r] for r in peer_replicas},
-        )
-        if (scope == "model" and peer_replicas) else {}
-    )
-    for r in peer_replicas:
-        owner_rank = _ep_owner_for_replica(case, r, cohort_topology)
-        if scope == "model":
-            # Only the graph is rebound here.  The attached program is
-            # materialized from this replica's final cohort-bound graph on
-            # first ``program(r)`` access.
-            raw_graphs[r] = _rebind_ep_owner(rebound_by_r[r], owner_rank)
-            program_bindings[r] = (views[first_r], views[r])
-            program_owners[r] = owner_rank
-        else:
-            req_ids = tuple(v.request_id for v in views[r])
-            raw_graphs[r] = _rebind_ep_owner(
-                tuple(replace(op, requests=req_ids) if op.requests else op
-                      for op in base_ops),
-                owner_rank)
-    return raw_graphs, program_bindings, program_owners
-
-
-def _resolve_target_phase(case, phase, stack_id):
+def _resolve_target_phase(case: Case, phase: str, stack_id: str) -> tuple[Case, RuntimeQuantPlan | None, str]:
     from mindie_agent.sim.compose.runtime import (
         resolve_case_contracts,
         sync_case_lowerings_from_plan,
     )
 
-    metadata = dict(case.runtime.metadata)
-    composed = metadata["single_spine"]
-    inputs = composed["contract_inputs"]
+    composed = wire_mapping(declared_field(case.runtime.metadata, "single_spine").value, "single_spine_invalid")
+    inputs = wire_mapping(composed["contract_inputs"], "single_spine_contract_inputs_missing")
     if (not stack_id and phase == inputs["eff_phase"]
-            and metadata.get("deployment_role", inputs["eff_role"]) == inputs["eff_role"]):
-        return case, None, composed["stack_id"]
+            and declared_field(case.runtime.metadata, "deployment_role").value_or(inputs["eff_role"]) == inputs["eff_role"]):
+        resolved_stack = composed["stack_id"]
+        if not isinstance(resolved_stack, str):
+            raise ModelingError("single_spine_stack_id_invalid")
+        return case, None, resolved_stack
     _, quant, lowering = resolve_case_contracts(
         case, phase=phase, stack_id=stack_id, publish_scenario=False,
     )
-    declaration = {"runtime": case.runtime.to_dict()}
+    declaration: _CaseRecord = {"runtime": case.runtime.to_dict()}
     sync_case_lowerings_from_plan(declaration, lowering)
     scoped_selectors = {"mla_prolog", "native_fusion"}
-    original = case.runtime.kernels.get("lowerings", {})
-    resolved = declaration["runtime"].get("kernels", {}).get("lowerings", {})
+    original = wire_mapping(case.runtime.kernels.get("lowerings", {}), "runtime_lowerings_invalid")
+    resolved_runtime = normalize_json_object(declaration["runtime"])
+    resolved_kernels = wire_mapping(resolved_runtime.get("kernels", {}), "runtime_kernels_invalid")
+    resolved = wire_mapping(resolved_kernels.get("lowerings", {}), "runtime_lowerings_invalid")
     case = replace(case, runtime=replace(case.runtime, kernels={
         **case.runtime.kernels, "lowerings": {
             **{name: value for name, value in original.items() if name not in scoped_selectors},
@@ -712,14 +881,18 @@ def _resolve_target_phase(case, phase, stack_id):
     return case, quant, lowering.stack_id
 
 
-def target_graphs(case, *, phase, tokens, context=0, sequences=1, scope="model",
-                  media_tokens_per_sequence=None, resource_fusion=None,
-                  draft_prepare=False, apply_body_defaults=True,
-                  padded_idle=False, routing_views=None, physical_rank=None,
-                  query_position=None, selected_replica=None, cohort=None,
-                  pure_model=False, layer_limit=None,
-                  requests=(), padded_tokens=0, layout="",
-                  quant_plan=None, stack_id: str = ""):
+def target_graphs(
+    case: Case | Mapping[str, JsonValue], *, phase: str, tokens: int, context: int = 0,
+    sequences: int | Sequence[int] = 1, scope: str = "model",
+    media_tokens_per_sequence: int | None = None, resource_fusion: bool | None = None,
+    draft_prepare: bool = False, apply_body_defaults: bool = True, padded_idle: bool = False,
+    routing_views: Sequence[RequestView] | Mapping[int, Sequence[RequestView]] | None = None,
+    physical_rank: int | None = None, query_position: int | None = None,
+    selected_replica: int | None = None, cohort: Sequence[int] | None = None,
+    pure_model: bool = False, layer_limit: int | None = None, requests: Sequence[RequestView] = (),
+    padded_tokens: int = 0, layout: str = "", quant_plan: RuntimeQuantPlan | None = None,
+    stack_id: str = "",
+) -> TargetGraphSet | ModelGraphSet:
     """One DP cohort; scalar sequences repeat, lists declare every replica.
 
     ``padded_idle`` retains the declared physical capture rows for a replica
@@ -729,17 +902,22 @@ def target_graphs(case, *, phase, tokens, context=0, sequences=1, scope="model",
     """
     case = parse_model(case) if pure_model else parse_case(case)
     if resource_fusion is None:
-        resource_fusion = dict(case.runtime.metadata).get("resource_fusion", True)
-    if quant_plan is None and dict(case.runtime.metadata).get("single_spine"):
+        resource_fusion = bool(declared_field(case.runtime.metadata, "resource_fusion").value_or(True))
+    if quant_plan is None and declared_field(case.runtime.metadata, "single_spine").value_or(False):
         case, quant_plan, stack_id = _resolve_target_phase(case, phase, stack_id)
-    if "dit_config" in dict(case.model.metadata):
+    if declared_field(case.model.metadata, "dit_config").present:
         return _dit_graphs(case, phase, tokens, sequences, context, scope,
                            selected_replica, cohort, physical_rank, layer_limit, requests)
     _check_geometry(phase, tokens, 1, context, scope)
     case, selection = effective_body_declaration(
         case, phase, tokens=tokens, scope=scope, enabled=apply_body_defaults)
     _check_draft_preparation(case, phase, scope, draft_prepare)
+    if physical_rank is not None and selected_replica is None and cohort is None:
+        selected_replica = _rank_owner(case, physical_rank, range(case.runtime.parallel.dp))
     participants = _selected_group(case, selected_replica, cohort)
+    physical_owner = _rank_owner(case, physical_rank, participants) if physical_rank is not None else None
+    if physical_owner is not None and selected_replica is not None and physical_owner != selected_replica:
+        raise ModelingError(f"target_physical_rank_outside_replica:{physical_rank}:{selected_replica}")
     explicit_requests = tuple(requests or ())
     if explicit_requests:
         counts = {replica: len(explicit_requests) for replica in participants}
@@ -774,25 +952,26 @@ def target_graphs(case, *, phase, tokens, context=0, sequences=1, scope="model",
     ep_routing_by_r = _ep_routing_geometry_by_replica(
         case, participants, logical_views, active_rows_by_replica,
         allgather_padded_cohort)
-    uniform_replicas = (
-        physical_rank is None
-        and _can_reuse_replica_graph(
-            case, scope, counts, participants, views, routing_views, query_position)
+    force_eplb = scope == MODEL_SCOPE and phase == "decode" and not resource_fusion and _force_eplb_reuse(case)
+    groups = (
+        _replica_graph_groups(case, scope, counts, participants, views, routing_views,
+                              query_position, ep_routing_by_r, active_rows_by_replica,
+                              force_eplb=force_eplb)
+        if physical_rank is None else tuple((replica,) for replica in participants)
     )
-    model_programs = {}
+    model_programs: dict[int, ModelProgram] = {}
     cohort_topology = _build_topology(case)
-    if uniform_replicas and participants:
-        raw_graphs, program_bindings, program_owners = _reuse_uniform_target_graph(
-            case, scope, phase, participants, views, logical_views,
-            active_rows_by_replica, ep_routing_by_r, cohort_topology, model_programs,
-            global_views=global_views, resource_fusion=resource_fusion, routing_views=routing_views,
-            query_position=query_position, layer_limit=layer_limit, quant_plan=quant_plan, stack_id=stack_id,
-        )
-    else:
-        program_bindings = {}
-        program_owners = {}
-        raw_graphs = {
-            r: _target_ops(case, group, scope, global_views=global_views,
+    program_bindings: dict[int, tuple[tuple[RequestView, ...], tuple[RequestView, ...]]] = {}
+    program_owners: dict[int, tuple[int, bool]] = {}
+    program_sources: dict[int, int] = {}
+    raw_graphs: dict[int, tuple[OpSpec, ...]] = {}
+    for group in groups:
+        owners = {replica: _ep_owner_for_replica(case, replica, cohort_topology) for replica in group} if len(group) > 1 else {}
+        for r in group:
+            if r in raw_graphs:
+                continue
+            program_sources[r] = r
+            base_ops = raw_graphs[r] = _target_ops(case, views[r], scope, global_views=global_views,
                            resource_fusion=resource_fusion,
                            cohort_tokens=ep_routing_by_r[r][0],
                            phase=phase, replica=r,
@@ -801,22 +980,41 @@ def target_graphs(case, *, phase, tokens, context=0, sequences=1, scope="model",
                            routing_global_tokens=ep_routing_by_r[r][2],
                            routing_views=_routing_views_for(routing_views, r),
                            cohort_views_by_replica=logical_views,
-                            physical_rank=(physical_rank if r == (participants[0] if selected_replica is None else selected_replica) and
-                                           physical_rank is not None else
+                            physical_rank=(physical_rank if r == physical_owner else
                                            _physical_rank_for(case, r, cohort_topology)),
-                            explicit_physical_rank=(physical_rank is not None and r == (participants[0] if selected_replica is None else selected_replica)),
+                            explicit_physical_rank=(r == physical_owner),
                            query_position=query_position,
                            model_programs=model_programs,
                            layer_limit=layer_limit,
                            quant_plan=quant_plan,
                            stack_id=stack_id)
-            for r, group in views.items()
-        }
+            peers = {replica: owners[replica] for replica in group if replica not in raw_graphs}
+            if force_eplb and peers:
+                peers = {replica: peers[replica] for replica in _force_eplb_peers(base_ops, owners[r], peers)}
+            if scope == MODEL_SCOPE:
+                rebound = rebind_analysis_requests_many(
+                    base_ops, views[r], {peer: views[peer] for peer in peers if views[peer] != views[r]},
+                )
+                for peer, owner in peers.items():
+                    raw_graphs[peer] = _rebind_ep_owner(rebound.get(peer, base_ops), owner,
+                                                        force_eplb=force_eplb, model=True)
+                    if peer in rebound:
+                        program_bindings[peer] = (views[r], views[peer])
+                    program_owners[peer] = (owner, force_eplb)
+            else:
+                for peer, owner in peers.items():
+                    req_ids = tuple(v.request_id for v in views[peer])
+                    raw_graphs[peer] = _rebind_ep_owner(
+                        tuple(replace(op, requests=req_ids) if op.requests else op for op in base_ops), owner)
+            program_sources.update(dict.fromkeys(peers, r))
+    uniform_replicas = len(model_programs) == UNIFORM_COUNT_CARDINALITY if scope == MODEL_SCOPE else (
+        len(groups) == UNIFORM_COUNT_CARDINALITY and len(participants) > UNIFORM_COUNT_CARDINALITY)
     from .sharding.local_tp import lower_local_projection_tp_cohort
-    graphs = bind_cohort_traffic(case, raw_graphs)
+    graphs = bind_cohort_traffic(case, {r: raw_graphs[r] for r in views})
     graphs = lower_local_projection_tp_cohort(
-        graphs, model=case.model, runtime=case.runtime, machine=case.machine)
-    reuse_mode = str(getattr(case.runtime, "homogeneous_graph_reuse", "off"))
+        graphs, model=case.model, runtime=case.runtime, machine=case.machine,
+        policy=local_projection_policy(case.runtime))
+    reuse_mode = str(case.runtime.homogeneous_graph_reuse)
     if len(graphs) > 1 and reuse_mode != "off" and not (uniform_replicas and reuse_mode == "auto"):
         # The same ordinary cohort producer proves and rebinds replicas; a
         # "require" declaration therefore fails before pricing an unproved
@@ -827,14 +1025,32 @@ def target_graphs(case, *, phase, tokens, context=0, sequences=1, scope="model",
                   for replica in graphs}
     return _finalize_target_graph_set(
         case, graphs, views, scope=scope, selection=selection,
-        uniform_replicas=uniform_replicas, participants=participants,
-        model_programs=model_programs, program_bindings=program_bindings,
+        program_sources=program_sources, model_programs=model_programs, program_bindings=program_bindings,
         program_owners=program_owners, padded_tokens=padded_tokens, layout=layout,
     )
 
 
-def model_graphs(value, *, phase, tokens, context=0, sequences=1, scope="model",
-                 selected_replica=0, cohort=None, **options):
+class _ModelGraphOptions(TypedDict, total=False):
+    media_tokens_per_sequence: int | None
+    resource_fusion: bool | None
+    draft_prepare: bool
+    apply_body_defaults: bool
+    padded_idle: bool
+    routing_views: _RoutingViews | None
+    physical_rank: int | None
+    query_position: int | None
+    layer_limit: int | None
+    requests: Sequence[RequestView]
+    padded_tokens: int
+    layout: str
+    quant_plan: RuntimeQuantPlan | None
+    stack_id: str
+
+
+def model_graphs(value: Case | Mapping[str, JsonValue], *, phase: str, tokens: int,
+                 context: int = 0, sequences: int | Sequence[int] = 1, scope: str = "model",
+                 selected_replica: int | None = 0, cohort: Sequence[int] | None = None,
+                 **options: Unpack[_ModelGraphOptions]) -> TargetGraphSet | ModelGraphSet:
     """Target graphs for a pure model declaration without a workload.
 
     The declaration supplies model/runtime/machine (or hardware); query
@@ -848,9 +1064,16 @@ def model_graphs(value, *, phase, tokens, context=0, sequences=1, scope="model",
         pure_model=True, **options)
 
 
-def model_program(value, *, phase, tokens, context=0, sequences=1,
-                  assembly="model", selected_replica=0, cohort=None,
-                  apply_body_defaults=False, **options):
+if TYPE_CHECKING:
+    class _ModelProgramOptions(_ProgramOptions, total=False):
+        layer_limit: int | None
+
+
+def model_program(value: Case | Mapping[str, JsonValue], *, phase: str, tokens: int,
+                  context: int = 0, sequences: int | Sequence[int] = 1,
+                  assembly: str = "model", selected_replica: int | None = 0,
+                  cohort: Sequence[int] | None = None, apply_body_defaults: bool = False,
+                  **options: Unpack[_ModelProgramOptions]) -> ModelProgram:
     """Assemble a pure-model forward through the existing ``Frontend.program``.
 
     This consumes explicit RequestView geometry and the selected runtime/model
@@ -858,8 +1081,7 @@ def model_program(value, *, phase, tokens, context=0, sequences=1,
     The returned ``ModelProgram`` keeps typed ports, occurrence triggers,
     replay scope and named outputs for model/body consumers.
     """
-    from mindie_agent.sim.prediction.frontend.driver import Frontend
-    from mindie_agent.sim.prediction.operators.attention.attention import AttentionPolicy
+    from mindie_agent.sim.prediction.frontend.driver import Frontend, attention_policy_from_fields
     from mindie_agent.sim.schema.workload import IterationPlan
 
     case = parse_model(value)
@@ -885,19 +1107,24 @@ def model_program(value, *, phase, tokens, context=0, sequences=1,
                           for view in views_by_replica[replica])
                     if len(participants) > 1 else None)
     if len(participants) > 1 and "cohort_views_by_replica" not in options:
-        options = {**options, "cohort_views_by_replica": views_by_replica}
+        options["cohort_views_by_replica"] = views_by_replica
     layer_limit = options.pop("layer_limit", None)
     model, runtime = _slice_model_for_layer_limit(case.model, case.runtime, layer_limit)
     features = FeatureConfig.from_runtime(runtime, model,
                                            machine=case.machine)
     frontend = Frontend(
-        attention_policy=AttentionPolicy(**runtime.attention_policy),
+        attention_policy=attention_policy_from_fields(runtime.attention_policy),
         features=features)
+    for name in ("global_views", "global_tokens", "replica"):
+        if name in options:
+            raise TypeError(f"Frontend.program() got multiple values for keyword argument '{name}'")
+    frontend_options: _ProgramOptions = options
+    frontend_options.update({
+        "global_views": global_views, "replica": selected,
+        "global_tokens": (sum(v.q_len + v.draft_proposal_tokens for v in global_views)
+                          if global_views else None),
+    })
     program = frontend.program(
-        plan, model, runtime, case.machine, assembly=assembly,
-        global_views=global_views,
-        global_tokens=(sum(v.q_len + v.draft_proposal_tokens
-                           for v in global_views) if global_views else None),
-        replica=selected, **options)
+        plan, model, runtime, case.machine, assembly=assembly, **frontend_options)
     return program
 

@@ -33,7 +33,7 @@
           "mxfp4"
         ]
       },
-      "envelope_sha256": "ce48fa4a041237fe8e79ba927dcdd2bb2aab6029b828d96e3f610e446ccb2b0e",
+      "envelope_sha256": "d17e329e524212e6250f3c1eb9d1fbf3378c2d1df416a74ee0386c7e08729df5",
       "file": "arch22_a2_910b4.json",
       "ini_sha256": "314c14eefb53807216db8ed5486367e7ad615079d613423aa66ce2a0d22c74e1",
       "sku": "Ascend910B4",
@@ -114,7 +114,7 @@
           "mxfp4"
         ]
       },
-      "envelope_sha256": "5ba786903bee5c1155c3245e01a951addb949b799f6d6f89de1aa009fd03551f",
+      "envelope_sha256": "845723aba9942688ea26dfdfc1b221a2e9c64995c83af33bbf1da9c8abac45ce",
       "file": "arch22_a3_9382.json",
       "ini_sha256": "d2d84c0ded236393ef40284673cb62bc234e503ed4f0967f31a637f965aadd29",
       "sku": "Ascend910_9382",

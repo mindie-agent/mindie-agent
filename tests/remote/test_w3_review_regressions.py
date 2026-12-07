@@ -114,6 +114,17 @@ def test_w3_artifact_stream_deadlines_manifest_and_ack(tmp_path: Path, local_wor
     assert escaped.value.code == "path_escape"
 
 
+    # An unscoped endpoint uses the artifact's parent as the direct-path boundary.
+    unscoped = TargetSpec("build.example", 22, "tester")
+    with pytest.raises(RemoteError) as manifest_error:
+        a.artifact_manifest(unscoped, str(link), pool=pool)
+    assert manifest_error.value.code == "path_escape"
+    with pytest.raises(RemoteError) as pull_error:
+        a.artifact_pull(unscoped, str(link), dest, pool=pool)
+    assert pull_error.value.code == "path_escape"
+    assert not dest.exists()
+
+
 @pytest.mark.tier1
 @pytest.mark.skipif(os.name != "posix", reason="POSIX worker file locks and permissions")
 def test_w3_rpc_worker_protocol_cas_cancel_grep_and_patch_regressions(

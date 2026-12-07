@@ -12,14 +12,17 @@
 
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal, TypedDict, TypeGuard, TypeVar, cast
 
-from .codec import CodecError, reject_duplicate_keys
+from .codec import _is_json_object, reject_duplicate_keys
 from .digest import canonical_sha256
+from .errors import CodecError
+
+_CanonicalValue = TypeVar("_CanonicalValue")
 
 CALIBRATION_BUNDLE_SCHEMAS = frozenset({"mindie-calibration-bundle/1", "mindie-calibration-bundle/2"})
 _ASCEND_SKU_ARCH = {"Ascend910B": "A2", "Ascend910_": "A3", "Ascend950DT_": "A5", "Ascend950PR_": "A5"}
@@ -50,7 +53,7 @@ class CalibrationBundleCustody:
     schema_version: str
     bundle_sha256: str
     sku_id: str
-    soc_arch: Literal["A2", "A3", "A5"]
+    soc_arch: str
     cann_version: str
     driver_version: str
     env_fingerprint_id: str
@@ -76,8 +79,19 @@ class CalibrationReceipt:
     def applied(self) -> bool:
         return self.primitives_applied or bool(self.fabric_tiers_applied)
 
+    def canonical_fields(self, encode: Callable[[object], _CanonicalValue]) -> dict[str, _CanonicalValue]:
+        return {
+            "bundle_admitted": encode(self.bundle_admitted),
+            "bundle_sha256": encode(self.bundle_sha256),
+            "driver_version": encode(self.driver_version),
+            "fabric_tiers_applied": encode(self.fabric_tiers_applied),
+            "primitives_applied": encode(self.primitives_applied),
+            "primitives_envelope_sha256": encode(self.primitives_envelope_sha256),
+            "warnings": encode(self.warnings),
+        }
 
-def canonical_bundle_sha256(doc: Mapping[str, Any]) -> str:
+
+def canonical_bundle_sha256(doc: Mapping[str, object]) -> str:
     return canonical_sha256({key: value for key, value in doc.items() if key != "bundle_sha256"})
 
 
@@ -92,13 +106,22 @@ def check_driver_quarantine(soc_arch: str, driver_version: str | None) -> None:
 def assert_no_blackbox_luts(doc: object, *, path: str = "bundle") -> None:
     match doc:
         case Mapping():
-            for key, value in doc.items():
+            for key, value in cast(Mapping[object, object], doc).items():
                 if key in FORBIDDEN_BLACKBOX_BUNDLE_KEYS and value not in (None, {}, [], ""):
                     raise ValueError(f"CALIBRATION_FIREWALL_BLACKBOX_REJECTED:{path}.{key}")
                 assert_no_blackbox_luts(value, path=f"{path}.{key}")
         case list() | tuple():
-            for index, value in enumerate(doc):
+            for index, value in enumerate(cast(list[object] | tuple[object, ...], doc)):
                 assert_no_blackbox_luts(value, path=f"{path}[{index}]")
+
+
+def _is_mapping(value: object) -> TypeGuard[Mapping[str, object]]:
+    return isinstance(value, Mapping)
+
+
+class _PrimitiveTableRef(TypedDict):
+    file: str
+    envelope_sha256: str
 
 
 def _read_member(path: Path) -> bytes:
@@ -109,13 +132,13 @@ def _read_member(path: Path) -> bytes:
     return data
 
 
-def _document(data: bytes, label: str) -> Mapping[str, Any]:
+def _document(data: bytes, label: str) -> Mapping[str, object]:
     try:
-        doc = json.loads(data, object_pairs_hook=reject_duplicate_keys)
+        doc: object = json.loads(data, object_pairs_hook=reject_duplicate_keys)
     except CodecError as exc:
         key = exc.code.removeprefix("duplicate_key:")
         raise ValueError(f"calibration_bundle_duplicate_json_key:{key}") from exc
-    if not isinstance(doc, dict):
+    if not _is_json_object(doc):
         raise ValueError(f"calibration_bundle_document_not_object:{label}")
     assert_no_blackbox_luts(doc, path=label)
     return doc
@@ -137,7 +160,7 @@ def _verify_member(path: Path, expected: str, relative: str) -> bytes:
 
 
 def _require_continuity(
-    doc: Mapping[str, Any], target: Mapping[str, Any], fingerprint: str, *, path: str,
+    doc: Mapping[str, object], target: Mapping[str, object], fingerprint: str, *, path: str,
 ) -> None:
     observed_fingerprint = doc.get("env_fingerprint_id")
     keys = ("sku", "cann_version", "driver_version")
@@ -151,7 +174,7 @@ def _require_continuity(
         raise CodecError(path, "CALIBRATION_ENVIRONMENT_CHANGED")
 
 
-def _sealed_manifest(path: Path) -> tuple[bytes, Mapping[str, Any], str, str]:
+def _sealed_manifest(path: Path) -> tuple[bytes, Mapping[str, object], str, str]:
     raw = _read_member(path)
     doc = _document(raw, "bundle")
     schema = doc.get("schema_version", doc.get("schema"))
@@ -173,14 +196,14 @@ def read_archived_calibration_manifest(manifest_path: str | Path) -> bytes:
     return raw
 
 
-def _extract_target_cann_version(target: Mapping[str, Any]) -> str:
+def _extract_target_cann_version(target: Mapping[str, object]) -> str:
     raw_cann_ver = target.get("cann_version")
     if isinstance(raw_cann_ver, str) and raw_cann_ver.strip():
         return raw_cann_ver.strip()
     raw_cann = target.get("cann")
     if isinstance(raw_cann, str) and raw_cann.strip():
         return raw_cann.strip()
-    if isinstance(raw_cann, Mapping):
+    if _is_mapping(raw_cann):
         nested_ver = raw_cann.get("version")
         if isinstance(nested_ver, str) and nested_ver.strip():
             return nested_ver.strip()
@@ -194,22 +217,32 @@ def verify_calibration_bundle(manifest_path: str | Path) -> CalibrationBundleCus
     _, doc, schema, digest = _sealed_manifest(path)
 
     target = doc.get("target_stack")
-    if not isinstance(target, dict):
+    if not _is_json_object(target):
         raise ValueError("calibration_bundle_target_stack_invalid")
-    arch = target.get("soc_arch")
+    sku = target.get("sku")
+    inferred = next(
+        (family for prefix, family in _ASCEND_SKU_ARCH.items() if isinstance(sku, str) and sku.startswith(prefix)),
+        None,
+    )
+    raw_sim_alignment = doc.get("sim_alignment")
+    refs: object = raw_sim_alignment.get("overlay_refs", {}) if _is_mapping(raw_sim_alignment) else {}
+    if not _is_mapping(refs):
+        raise ValueError("calibration_bundle_overlay_refs_invalid")
+    metadata_only_v1 = schema == "mindie-calibration-bundle/1" and doc.get("artifacts") == [] and not any(refs.values())
+    arch = target.get("soc_arch", inferred if metadata_only_v1 else None)
     if arch not in ("A2", "A3", "A5"):
         raise ValueError(f"calibration_bundle_soc_arch_invalid:{arch}")
-    for key in ("sku", "driver_version"):
-        if not isinstance(target.get(key), str) or not target[key].strip():
-            raise ValueError(f"CALIBRATION_ENVIRONMENT_UNAVAILABLE:{key}")
-    sku = target["sku"]
-    driver = target["driver_version"]
+    if not isinstance(sku, str) or not sku.strip():
+        raise ValueError("CALIBRATION_ENVIRONMENT_UNAVAILABLE:sku")
+    driver = target.get("driver_version", "" if metadata_only_v1 else None)
+    if not isinstance(driver, str) or ("driver_version" in target or not metadata_only_v1) and not driver.strip():
+        raise ValueError("CALIBRATION_ENVIRONMENT_UNAVAILABLE:driver_version")
     cann = _extract_target_cann_version(target)
+    raw_cann = target.get("cann_version")
     if schema == "mindie-calibration-bundle/2" and not (
-        isinstance(target.get("cann_version"), str) and target["cann_version"].strip()
+        isinstance(raw_cann, str) and raw_cann.strip()
     ):
         raise ValueError("CALIBRATION_ENVIRONMENT_UNAVAILABLE:cann_version")
-    inferred = next((family for prefix, family in _ASCEND_SKU_ARCH.items() if sku.startswith(prefix)), None)
     if inferred is not None and arch != inferred:
         raise ValueError(f"calibration_bundle_soc_arch_mismatch:{sku}:{arch}")
     check_driver_quarantine(arch, driver)
@@ -220,28 +253,25 @@ def verify_calibration_bundle(manifest_path: str | Path) -> CalibrationBundleCus
         raise ValueError("CALIBRATION_ENVIRONMENT_UNAVAILABLE:env_fingerprint_id")
     if len(fingerprints) == 2 and fingerprints[0] != fingerprints[1]:
         raise ValueError("CALIBRATION_ENVIRONMENT_CHANGED")
-    fingerprint = fingerprints[0] if fingerprints else ""
-    raw_sim_alignment = doc.get("sim_alignment")
-    refs = raw_sim_alignment.get("overlay_refs", {}) if isinstance(raw_sim_alignment, Mapping) else {}
-    if not isinstance(refs, Mapping):
-        raise ValueError("calibration_bundle_overlay_refs_invalid")
+    fingerprint = cast(str, fingerprints[0]) if fingerprints else ""
     if any(refs.get(name) for name in ("primitives_overlay_dir", "fabric_profile", "l0_observations")) and not cann:
         raise ValueError("CALIBRATION_ENVIRONMENT_UNAVAILABLE:cann_version")
-    continuity_target = {**target, "cann_version": cann}
+    continuity_target = {**target, "driver_version": driver, "cann_version": cann}
     raw_artifacts = doc.get("artifacts")
     if not isinstance(raw_artifacts, list):
         raise ValueError("calibration_bundle_artifacts_invalid")
     members: dict[Path, VerifiedOverlayMember] = {}
-    for artifact in raw_artifacts:
+    for artifact in cast(list[Mapping[str, object]], raw_artifacts):
         if artifact.get("location_type") == "remote_ref":
             continue
-        artifact_path = _contained(root, artifact["path"])
+        artifact_path = _contained(root, cast(str, artifact["path"]))
         if artifact_path in members:
             raise ValueError(f"calibration_bundle_member_duplicate:{artifact['path']}")
         relative = artifact_path.relative_to(root).as_posix()
-        contents = _verify_member(artifact_path, artifact["sha256"], relative)
+        checksum = cast(str, artifact["sha256"])
+        contents = _verify_member(artifact_path, checksum, relative)
         members[artifact_path] = VerifiedOverlayMember(
-            "artifact", relative, artifact_path, artifact["sha256"], len(contents),
+            "artifact", relative, artifact_path, checksum, len(contents),
         )
 
     def read_overlay(
@@ -257,9 +287,10 @@ def verify_calibration_bundle(manifest_path: str | Path) -> CalibrationBundleCus
     primitive_dir = None
     envelope = None
     if primitive_ref := refs.get("primitives_overlay_dir"):
-        primitive_dir = _contained(root, primitive_ref)
+        primitive_dir = _contained(root, cast(str, primitive_ref))
         manifest = _document(read_overlay(primitive_dir / "manifest.json", "primitives_manifest"), "primitives_manifest")
-        entry = manifest["tables"][sku]
+        tables = cast(Mapping[str, _PrimitiveTableRef], manifest["tables"])
+        entry = tables[sku]
         table_path = _contained(primitive_dir, entry["file"])
         table = _document(read_overlay(table_path, "primitives_table"), "primitives_table")
         envelope = canonical_sha256({key: value for key, value in table.items() if key != "envelope_sha256"})
@@ -268,7 +299,7 @@ def verify_calibration_bundle(manifest_path: str | Path) -> CalibrationBundleCus
         if table.get("sku") != sku:
             raise ValueError("calibration_bundle_primitive_sku_mismatch")
         provenance = table.get("provenance")
-        if not isinstance(provenance, dict):
+        if not _is_json_object(provenance):
             raise ValueError("CALIBRATION_ENVIRONMENT_UNAVAILABLE:primitive_provenance")
         _require_continuity(
             {**provenance, "sku": table["sku"], "cann_version": table.get("cann_version")},
@@ -276,11 +307,16 @@ def verify_calibration_bundle(manifest_path: str | Path) -> CalibrationBundleCus
         )
 
     fabric_path = None
-    warnings = ()
+    warnings: tuple[str, ...] = ()
     if fabric_ref := refs.get("fabric_profile"):
-        candidate = _contained(root, fabric_ref)
+        candidate = _contained(root, cast(str, fabric_ref))
         fabric = _document(read_overlay(candidate, "fabric_profile"), "fabric_profile")
-        rows = [row for tier in fabric.get("tiers", {}).values() for row in tier.get("operations", {}).values()]
+        tiers = cast(Mapping[str, Mapping[str, object]], fabric.get("tiers", {}))
+        rows = [
+            row
+            for tier in tiers.values()
+            for row in cast(Mapping[str, Mapping[str, object]], tier.get("operations", {})).values()
+        ]
         if (fabric.get("status") == "calibrated" and fabric.get("usable_for_link_override") is True
                 and rows and all(row.get("qualified") is True and row.get("timing_mode") not in (None, "", "host_fallback")
                                  for row in rows)):
@@ -292,15 +328,18 @@ def verify_calibration_bundle(manifest_path: str | Path) -> CalibrationBundleCus
     for name, reference in refs.items():
         if not reference or name in {"primitives_overlay_dir", "fabric_profile"}:
             continue
-        member = _contained(root, reference)
+        member = _contained(root, cast(str, reference))
         if name == "l0_observations":
             projection = _document(read_overlay(member, "l0_observations"), name)
             _require_continuity(projection, continuity_target, fingerprint, path="$.l0_observations")
         elif member not in members:
             raise ValueError(f"calibration_bundle_member_unsealed:{reference}")
 
+    def member_path(member: VerifiedOverlayMember) -> str:
+        return member.relative_path
+
     return CalibrationBundleCustody(
-        schema, digest, sku, arch, cann, driver, fingerprint, doc.get("stack_fingerprint", ""),
-        primitive_dir, envelope, fabric_path, tuple(sorted(members.values(), key=lambda member: member.relative_path)),
+        schema, digest, sku, arch, cann, driver, fingerprint, cast(str, doc.get("stack_fingerprint", "")),
+        primitive_dir, envelope, fabric_path, tuple(sorted(members.values(), key=member_path)),
         warnings,
     )

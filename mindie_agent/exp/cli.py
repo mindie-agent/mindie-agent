@@ -8,7 +8,7 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Lazy CLI entrypoint for `mindie-agent exp {init,propose,screen-import,record,gate,status,export}`.
+"""Lazy CLI entrypoint for the `mindie-agent exp` experiment lifecycle.
 
 [Role] Expose T0 local experiment ledger management wired directly onto L1 `core.cli_kit`
 (`AgentArgumentParser`, `--schema`, `--json`, `--input-file`, valid-JSON spill, Receipt Honesty)
@@ -29,12 +29,19 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import sqlite3
 import sys
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
+from difflib import get_close_matches
 from pathlib import Path
 from typing import Any
 
-from mindie_agent.core.artifacts import read_active_campaign
+from mindie_agent.core.artifacts import (
+    RunArtifactRef,
+    read_active_campaign,
+    read_verified_run_artifact,
+)
 from mindie_agent.core.cli_kit import (
     DEFAULT_MAX_INPUT_BYTES,
     AgentArgumentParser,
@@ -54,28 +61,33 @@ from mindie_agent.core.observability import generate_op_id
 from mindie_agent.core.outcome import (
     EffectState,
     ExitCode,
-    LockContentionError,
+    MindieCoreError,
     OutcomeState,
     SubmissionState,
 )
-from mindie_agent.core.platform import resolve_data_home, resolve_exp_ledger_path
+from mindie_agent.core.platform import resolve_exp_ledger_path
 from mindie_agent.core.result import ToolResult, attach_receipt_warning
 from mindie_agent.exp.api import (
+    EXP_RECORD_SCHEMA,
     ExperimentFingerprint,
     LoadedNativeLib,
     TrialMeasurement,
 )
 from mindie_agent.exp.evaluator import (
     UnmeasuredCompositeSpeedupError,
+    classify_record_run_status,
     parse_compare_trials,
     parse_pr_ab_trials,
     parse_run_status,
+    validate_record_evidence_schema,
 )
 from mindie_agent.exp.ledger import (
+    EvidenceIntent,
     ExperimentLedger,
+    ExperimentNotFoundError,
     build_experiment_fingerprint,
     get_run_manifest,
-    link_run_artifact,
+    normalize_conditions_tuple,
     parse_loaded_so_spec,
     sanitize_runtime_env,
 )
@@ -87,22 +99,20 @@ _default_ledger_path = resolve_exp_ledger_path
 
 
 def _make_ledger(args: argparse.Namespace) -> ExperimentLedger:
-    db_path = Path(args.ledger) if args.ledger else resolve_exp_ledger_path()
-    progress_path = Path(args.progress) if args.progress else db_path.parent / "PROGRESS.md"
-    data_home = Path(args.ledger).parent if args.ledger else None
-    return ExperimentLedger(db_path, progress_path=progress_path, data_home=data_home)
+    db_path = Path(args.ledger) if args.ledger else resolve_exp_ledger_path(args.data_home)
+    return ExperimentLedger(db_path, progress_path=args.progress, data_home=args.data_home)
 
 
 def _add_common_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
-        "--ledger",
+        "--ledger", "--db",
         default=None,
         help="Path to exp-ledger.sqlite3 (default: $MINDIE_EXP_LEDGER or $MINDIE_DATA_HOME/exp-ledger.sqlite3)",
     )
     parser.add_argument(
         "--progress",
         default=None,
-        help="Path to PROGRESS.md (default: sibling of --ledger)",
+        help="Explicit progress projection path (defaults to the campaign directory)",
     )
     parser.add_argument(
         "--json",
@@ -110,12 +120,11 @@ def _add_common_flags(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Emit single structured mindie.result/1 JSON object to stdout",
     )
-    parser.add_argument(
-        "--input-file",
-        dest="input_file",
-        default=None,
-        help="Read UTF-8/UTF-8-SIG JSON payload from file path or '-' (stdin)",
-    )
+    parser.add_argument("--data-home", type=Path, default=None, help="Override the evidence data home")
+
+
+def _add_input_file(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--input-file", help="Read JSON from a file or '-' for stdin")
 
 
 def build_parser() -> AgentArgumentParser:
@@ -134,6 +143,9 @@ def build_parser() -> AgentArgumentParser:
     p_init.add_argument("--campaign", required=True, help="Unique campaign identifier")
     p_init.add_argument("--goal", default="", help="Campaign optimization goal")
     p_init.add_argument("--metric-name", default="throughput_tok_s", help="Primary metric name")
+    p_init.add_argument("--unit", help="Primary metric unit")
+    p_init.add_argument("--target-knob", action="append", default=[], metavar="KEY=VALUE")
+    p_init.add_argument("--sim-headroom-ratio", type=float)
     p_init.add_argument(
         "--direction",
         choices=("maximize", "minimize"),
@@ -154,12 +166,16 @@ def build_parser() -> AgentArgumentParser:
     p_prop = sub.add_parser(
         "propose",
         parents=[common],
-        help="Compute source fingerprint and preview pre-submission dedup/screen/budget gate",
+        help="Persist a source and configuration fingerprint and return its experiment ID",
     )
+    _add_input_file(p_prop)
     p_prop.add_argument("--campaign", required=True, help="Campaign identifier")
     p_prop.add_argument("--repo", required=True, help="Target Git repository or worktree path")
     p_prop.add_argument("--config-key", required=True, help="Canonical runtime/model config key")
     p_prop.add_argument("--hypothesis", required=True, help="Falsifiable experiment hypothesis")
+    p_prop.add_argument("--retry-of", help="Start a new attempt for a recorded unsettled experiment")
+    p_prop.add_argument("--preview", action="store_true", help="Calculate the proposal without persisting it")
+    p_prop.add_argument("--target-knob", action="append", default=[], metavar="KEY=VALUE")
     p_prop.add_argument("--scope-json", default=None, help="Optional JSON file of scope conditions")
     p_prop.add_argument("--candidate-id", default=None, help="Optional sim screen candidate_id")
     p_prop.add_argument(
@@ -181,6 +197,7 @@ def build_parser() -> AgentArgumentParser:
         parents=[common],
         help="Import sim-screen-result/1 candidates (infra errors strictly preserved as pending)",
     )
+    _add_input_file(p_scr)
     p_scr.add_argument("--campaign", required=True, help="Campaign identifier")
     p_scr.add_argument(
         "--screen-file",
@@ -194,6 +211,7 @@ def build_parser() -> AgentArgumentParser:
         parents=[common],
         help="Run hard pre-submission gate (exit 0=submit, 3=duplicate/screened_out/budget_exhausted)",
     )
+    _add_input_file(p_gate)
     p_gate.add_argument("--campaign", required=True, help="Campaign identifier")
     p_gate.add_argument("--repo", default=None, help="Target Git repository or worktree path")
     p_gate.add_argument(
@@ -201,7 +219,10 @@ def build_parser() -> AgentArgumentParser:
         default=None,
         help="Precomputed sha256:<64hex> source digest (alternative to --repo)",
     )
-    p_gate.add_argument("--config-key", required=True, help="Canonical runtime/model config key")
+    p_gate.add_argument("--config-key", help="Canonical runtime/model config key")
+    p_gate.add_argument("--exp-id", help="Experiment ID returned by propose")
+    p_gate.add_argument("--slots", type=int, default=1, help="Number of cards reserved by this run")
+    p_gate.add_argument("--duration-seconds", type=float, help="Maximum run duration for the requested slots")
     p_gate.add_argument("--scope-json", default=None, help="Optional JSON file of scope conditions")
     p_gate.add_argument("--candidate-id", default=None, help="Optional sim screen candidate_id")
     p_gate.add_argument(
@@ -214,8 +235,13 @@ def build_parser() -> AgentArgumentParser:
     p_rec = sub.add_parser(
         "record",
         parents=[common],
-        help="Validate native library proofs, anti-multiply guard, and 4-stage AB/BA gate and commit experiment",
+        help="Commit experiment evidence and evaluate an AB/BA comparison",
+        epilog=(
+            "Guard regression limits are fractions. A regression of 0.141 is 14.1% and exceeds 0.05. "
+            "A worker load receipt identifies the run, worker PID, loaded path, and SHA-256 of the ELF."
+        ),
     )
+    _add_input_file(p_rec)
     p_rec.add_argument("--campaign", required=True, help="Campaign identifier")
     p_rec.add_argument("--exp-id", required=True, help="Unique experiment identifier")
     p_rec.add_argument(
@@ -252,19 +278,34 @@ def build_parser() -> AgentArgumentParser:
         help="Require at least one verified loaded native library SHA-256",
     )
 
-    # status
-    p_stat = sub.add_parser(
-        "status",
-        parents=[common],
-        help="Show best supported candidate, budget usage, screen queue, and stagnation verdict",
-    )
-    p_stat.add_argument("--campaign", required=True, help="Campaign identifier")
-    p_stat.add_argument(
-        "--consecutive-limit",
-        type=int,
-        default=3,
-        help="Distinct refuted source-hash threshold for algorithmic stagnation (>=3)",
-    )
+    p_rec.add_argument("--worker-load-receipt", help="Worker JSON receipt proving which ELF was loaded")
+
+    for verb, help_text in (
+        ("list", "List committed campaign experiments"),
+        ("evaluate", "Show the recorded gate verdict for each campaign experiment"),
+        ("compare", "Compare two committed experiments in the same campaign"),
+        ("promote", "Select a verified campaign experiment"),
+        ("rollback", "Restore the previous campaign selection"),
+    ):
+        command = sub.add_parser(verb, parents=[common], help=help_text)
+        command.add_argument("--campaign", required=True)
+        if verb == "compare":
+            command.add_argument("--baseline", "--baseline-exp-id", dest="baseline", required=True)
+        if verb in ("compare", "promote"):
+            command.add_argument("--exp", "--exp-id", dest="exp_id", required=True)
+
+    for verb in ("status", "campaign"):
+        p_stat = sub.add_parser(
+            verb, parents=[common],
+            help="Show best supported candidate, budget usage, screen queue, and stagnation verdict",
+        )
+        p_stat.add_argument("--campaign", required=True, help="Campaign identifier")
+        p_stat.add_argument(
+            "--consecutive-limit",
+            type=int,
+            default=3,
+            help="Distinct refuted source-hash threshold for algorithmic stagnation",
+        )
 
     # export
     p_exp = sub.add_parser(
@@ -310,17 +351,18 @@ def build_parser() -> AgentArgumentParser:
     )
     p_ver.add_argument("--exp", "--exp-id", dest="exp_id", default=None, help="Experiment identifier")
     p_ver.add_argument("--campaign", default=None, help="Campaign identifier")
-    p_ver.add_argument("--data-home", type=Path, default=None, help="Override MindIE data home directory")
+    p_ver.add_argument("--require-loaded-so", action="store_true", help="Verify a worker load receipt and its ELF bytes")
 
     # promote-to-kb
     p_prom = sub.add_parser(
         "promote-to-kb",
-        parents=[common],
         help="Promote verified experiment to local KB via kb distill",
     )
+    p_prom.add_argument("--ledger", "--db", type=Path, default=None, help="Experiment ledger path")
+    p_prom.add_argument("--data-home", type=Path, default=None, help="Override the evidence data home")
+    p_prom.add_argument("--json", dest="as_json", action="store_true", help="Emit structured JSON")
     p_prom.add_argument("--exp", "--exp-id", dest="exp_id", default=None, help="Experiment identifier")
     p_prom.add_argument("--campaign", default=None, help="Campaign identifier")
-    p_prom.add_argument("--data-home", type=Path, default=None, help="Override MindIE data home directory")
     p_prom.add_argument("--title", default=None, help="Optional title override for distilled unit")
     p_prom.add_argument("--domain", default="performance", help="Domain tag for distilled unit")
     p_prom.add_argument(
@@ -339,7 +381,7 @@ def build_parser() -> AgentArgumentParser:
     p_prom.add_argument(
         "--allow-unverified",
         action="store_true",
-        help="Allow promoting an experiment that is not yet marked distill_ready",
+        help="Allow bypassing the distill-ready policy for an experiment with verified custody",
     )
 
     return parser
@@ -348,7 +390,7 @@ def build_parser() -> AgentArgumentParser:
 def _load_scope_conditions(
     scope_json: str | None, input_file: str | None
 ) -> Mapping[str, Any] | None:
-    target = scope_json or input_file
+    target = _input_source(scope_json, input_file)
     if not target:
         return None
     data = load_json_input_file(target)
@@ -361,140 +403,162 @@ def _load_scope_conditions(
 
 
 def _extract_fingerprint_from_evidence(
-    evidence: Mapping[str, Any],
-    *,
-    cli_loaded_so: Sequence[LoadedNativeLib],
-    cli_native_libs: Sequence[str],
-    cli_repo: str | None,
+    evidence: Mapping[str, Any], *, cli_loaded_so: Sequence[LoadedNativeLib], cli_repo: str | None,
 ) -> ExperimentFingerprint:
-    fp_raw = evidence.get("fingerprint")
-    if isinstance(fp_raw, Mapping):
-        merged_libs: dict[str, LoadedNativeLib] = {}
-        raw_libs = fp_raw.get("loaded_so_sha256", evidence.get("loaded_native_libs", ()))
-        if isinstance(raw_libs, Sequence) and not isinstance(raw_libs, (str, bytes)):
-            for item in raw_libs:
-                if isinstance(item, Mapping):
-                    lib = LoadedNativeLib(
-                        path=str(item.get("path", "")),
-                        sha256=str(item.get("sha256", "")),
-                    )
-                elif isinstance(item, str):
-                    lib = parse_loaded_so_spec(item)
-                else:
-                    raise ValueError(f"Unsupported loaded_so_sha256 entry: {item!r}")
-                merged_libs[lib.path] = lib
-        for lib in cli_loaded_so:
-            merged_libs[lib.path] = lib
-
-        raw_env = fp_raw.get("redacted_env")
-        if isinstance(raw_env, Mapping):
-            redacted_env = sanitize_runtime_env({str(k): str(v) for k, v in raw_env.items()})
-        elif isinstance(raw_env, Sequence) and not isinstance(raw_env, (str, bytes)):
-            redacted_env = sanitize_runtime_env(
-                {str(pair[0]): str(pair[1]) for pair in raw_env if len(pair) == 2}
+    raw = evidence.get("fingerprint")
+    declared_config = evidence.get("config_key")
+    repo_path = _input_source(cli_repo, evidence.get("repo"))
+    if raw is None:
+        if not repo_path or type(declared_config) is not str or not declared_config.strip():
+            raise InputPayloadError(
+                "Supply a fingerprint or provide a repository and config_key.",
+                error_code="MISSING_FINGERPRINT",
             )
+        return build_experiment_fingerprint(repo_path, config_key=declared_config, loaded_native_libs=cli_loaded_so)
+    if not isinstance(raw, Mapping):
+        raise ValueError("fingerprint must be an object")
+    config = raw.get("config_key")
+    if type(config) is not str or not config.strip() or (declared_config is not None and config != declared_config):
+        raise ValueError("Record requires a consistent fingerprint config_key")
+    source, head, dirty = raw.get("source_digest"), raw.get("git_head"), raw.get("dirty")
+    if type(source) is not str or type(head) is not str or type(dirty) is not bool:
+        raise ValueError("Fingerprint requires source_digest, git_head, and a boolean dirty marker")
+    raw_libs = raw.get("loaded_so_sha256", ())
+    if not isinstance(raw_libs, (list, tuple)):
+        raise ValueError("loaded_so_sha256 must be an array")
+
+    libraries: dict[str, LoadedNativeLib] = {}
+    for item in raw_libs:
+        if isinstance(item, str):
+            lib = parse_loaded_so_spec(item)
+        elif isinstance(item, Mapping):
+            lib = LoadedNativeLib(item.get("path", ""), item.get("sha256", ""))
         else:
-            redacted_env = sanitize_runtime_env()
+            raise ValueError("Invalid loaded_so_sha256 entry")
+        if lib.path in libraries:
+            raise ValueError("Fingerprint lists a library path more than once")
+        libraries[lib.path] = lib
+    for lib in cli_loaded_so:
+        if lib.path in libraries and libraries[lib.path] != lib:
+            raise ValueError("Loaded library digest conflicts with the fingerprint")
+        libraries[lib.path] = lib
 
-        return ExperimentFingerprint(
-            source_digest=str(fp_raw.get("source_digest", "")),
-            git_head=str(fp_raw.get("git_head", "")),
-            dirty=bool(fp_raw.get("dirty", False)),
-            config_key=str(fp_raw.get("config_key", evidence.get("config_key", "default"))),
-            loaded_so_sha256=tuple(merged_libs[k] for k in sorted(merged_libs)),
-            redacted_env=redacted_env,
-            untracked_files=int(fp_raw.get("untracked_files", 0)),
-            submodules=int(fp_raw.get("submodules", 0)),
-        )
-
-    repo_path = cli_repo or evidence.get("repo")
+    counts = [raw.get(key, 0) for key in ("untracked_files", "submodules")]
+    if any(type(count) is not int or count < 0 for count in counts):
+        raise ValueError("Fingerprint file and submodule counts must be nonnegative integers")
+    fingerprint = ExperimentFingerprint(
+        source_digest=source, git_head=head, dirty=dirty, config_key=config,
+        loaded_so_sha256=tuple(libraries[k] for k in sorted(libraries)),
+        redacted_env=sanitize_runtime_env(dict(raw.get("redacted_env", ()))),
+        untracked_files=counts[0], submodules=counts[1],
+        target_knobs=normalize_conditions_tuple(raw.get("target_knobs")),
+    )
     if repo_path:
-        cfg_key = str(evidence.get("config_key", "default"))
-        return build_experiment_fingerprint(
-            str(repo_path),
-            config_key=cfg_key,
-            native_libs=cli_native_libs,
-            loaded_native_libs=cli_loaded_so,
-        )
+        observed = build_experiment_fingerprint(repo_path, config_key=config)
+        if observed.source_digest != fingerprint.source_digest or observed.git_head != fingerprint.git_head:
+            raise ValueError("Repository source does not match the evidence fingerprint")
+    return fingerprint
 
-    raise InputPayloadError(
-        "Evidence payload must contain a 'fingerprint' object or provide '--repo <path>'.",
-        error_code="MISSING_FINGERPRINT",
+
+def _input_source(*sources: str | None) -> str | None:
+    selected = [source for source in sources if source is not None]
+    if len(selected) > 1:
+        raise InputPayloadError("Conflicting input sources. Supply one source for each payload.")
+    return selected[0] if selected else None
+
+
+def _input_bytes(source: str, *, limit: int = DEFAULT_MAX_INPUT_BYTES) -> bytes:
+    if source == "-":
+        stream = getattr(sys.stdin, "buffer", sys.stdin)
+        raw = stream.read(limit + 1)
+        data = raw.encode("utf-8") if isinstance(raw, str) else raw
+        if len(data) > limit:
+            raise InputPayloadError("stdin exceeds the input size limit")
+        return data
+    path = Path(source).resolve()
+    read = safe_read_bounded(path, root=path.parent, max_bytes=limit)
+    if read.truncated:
+        raise InputPayloadError("File exceeds the input size limit")
+    return read.data
+
+
+def _json_object(data: bytes, source: str) -> Mapping[str, Any]:
+    try:
+        raw = json.loads(data.decode("utf-8-sig"))
+    except (json.JSONDecodeError, UnicodeError) as exc:
+        raise InputPayloadError(f"{source} must be valid UTF-8 JSON") from exc
+    if not isinstance(raw, Mapping):
+        raise InputPayloadError(f"{source} must contain a JSON object")
+    return raw
+
+
+def _evidence_intent(
+    ledger: ExperimentLedger, source: str, data: bytes, *, kind: str, schema: str, exp_id: str,
+    run_id: str | None = None,
+) -> EvidenceIntent:
+    digest = hashlib.sha256(data).hexdigest()
+    path = ledger.evidence_path(digest) if source == "-" else Path(source).resolve()
+    return EvidenceIntent(
+        RunArtifactRef(kind, schema, str(path), digest, "", exp_id=exp_id, run_id=run_id),
+        data if source == "-" else None,
     )
 
 
-def _read_manifest_trials(
-    exp_id: str, *, data_home: Path | None,
-) -> tuple[TrialMeasurement, ...]:
-    """Read the preferred linked measurement and verify the bytes given to its parser."""
-    manifest = get_run_manifest(exp_id, data_home=data_home)
+def _extract_trials(
+    evidence: Mapping[str, Any], *, pr_ab_file: str | None, compare_file: str | None,
+    exp_id: str, campaign_id: str, ledger: ExperimentLedger,
+) -> tuple[tuple[TrialMeasurement, ...], EvidenceIntent | None]:
+    inline_trials = bool(evidence.keys() & {"trials", "rounds", "pairs", "differences"})
+    inline_compare = bool(evidence.keys() & {"baseline_metric", "candidate_metric"})
+    if sum((inline_trials, inline_compare, pr_ab_file is not None, compare_file is not None)) > 1:
+        raise InputPayloadError("Conflicting trial sources. Supply inline trials, --pr-ab-file, or --compare-file.")
+    if pr_ab_file is not None or compare_file is not None:
+        source = pr_ab_file if pr_ab_file is not None else compare_file
+        data = _input_bytes(source)
+        raw = _json_object(data, "external trial evidence")
+        parser = parse_pr_ab_trials if pr_ab_file is not None else parse_compare_trials
+        kind, schema = ("profiler_pr_ab", "mindie-bench-pr-ab/1") if pr_ab_file is not None else (
+            "profiler_compare", "mindie-profile-diff/1",
+        )
+        return parser(raw), _evidence_intent(ledger, source, data, kind=kind, schema=schema, exp_id=exp_id)
+    if inline_trials:
+        return parse_pr_ab_trials(evidence, schema=EXP_RECORD_SCHEMA), None
+    if inline_compare:
+        return parse_compare_trials(evidence), None
+
+    manifest = get_run_manifest(exp_id, campaign_id=campaign_id, data_home=ledger.data_home)
     if manifest is None:
-        return ()
-
-    refs = tuple(reversed(manifest.refs))
-    pr_ab = next((ref for ref in refs if (
-        ref.schema == "mindie-bench-pr-ab/1" or ref.kind in ("profiler_pr_ab", "pr_ab")
-    )), None)
-    compare = next((ref for ref in refs if (
-        ref.schema in ("mindie-bench-diff/1", "mindie-profile-summary/1")
-        or ref.kind in ("profiler_compare", "profiler_diff")
-    )), None)
-    ref = pr_ab if pr_ab is not None else compare
-    if ref is None:
-        return ()
-
-    path = Path(ref.path)
-    error_code = "MEASUREMENT_ARTIFACT_INVALID"
+        return (), None
+    sources = tuple(ref for ref in manifest.refs if ref.kind in (
+        "profiler_pr_ab", "pr_ab", "profiler_compare", "profiler_diff",
+    ))
+    if len(sources) > 1:
+        raise InputPayloadError("Manifest links multiple trial sources. Select a trial file explicitly.")
+    if not sources:
+        return (), None
+    ref = sources[0]
     try:
-        evidence = safe_read_bounded(path, root=path.parent, max_bytes=DEFAULT_MAX_INPUT_BYTES)
+        verified = read_verified_run_artifact(ref, max_bytes=DEFAULT_MAX_INPUT_BYTES)
     except TimeoutError:
         raise
-    except OSError as exc:
+    except (OSError, MindieCoreError, ValueError) as exc:
         raise InputPayloadError(
-            f"Cannot read linked measurement artifact: {ref.kind}", error_code=error_code,
+            f"Linked measurement artifact failed SHA-256 custody: {exc}",
+            error_code="MEASUREMENT_ARTIFACT_INVALID",
         ) from exc
-    if evidence.truncated or hashlib.sha256(evidence.data).hexdigest() != ref.sha256:
-        raise InputPayloadError(
-            f"Linked measurement artifact exceeds its bound or fails SHA-256: {ref.kind}",
-            error_code=error_code,
-        )
-
-    try:
-        data = json.loads(evidence.data)
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-        raise InputPayloadError(
-            f"Linked measurement artifact is not valid JSON: {ref.kind}", error_code=error_code,
-        ) from exc
-    if not isinstance(data, Mapping):
-        raise InputPayloadError(
-            f"Linked measurement artifact must be a JSON object: {ref.kind}", error_code=error_code,
-        )
-    return parse_pr_ab_trials(data) if pr_ab is not None else parse_compare_trials(data)
+    raw = _json_object(verified.content, "linked trial evidence")
+    parser = parse_pr_ab_trials if ref.kind in ("profiler_pr_ab", "pr_ab") else parse_compare_trials
+    return parser(raw), EvidenceIntent(ref)
 
 
-def _extract_trials(
-    evidence: Mapping[str, Any],
-    *,
-    pr_ab_file: str | None,
-    compare_file: str | None,
-    exp_id: str | None = None,
-    data_home: Path | None = None,
-) -> tuple[TrialMeasurement, ...]:
-    if pr_ab_file:
-        data = load_json_input_file(pr_ab_file)
-        if not isinstance(data, Mapping):
-            raise InputPayloadError("--pr-ab-file must contain a JSON object")
-        return parse_pr_ab_trials(data)
-    if compare_file:
-        data = load_json_input_file(compare_file)
-        if not isinstance(data, Mapping):
-            raise InputPayloadError("--compare-file must contain a JSON object")
-        return parse_compare_trials(data)
-    if "trials" in evidence or "rounds" in evidence:
-        return parse_pr_ab_trials(evidence)
-    if "baseline_metric" in evidence and "candidate_metric" in evidence:
-        return parse_compare_trials(evidence)
-    return _read_manifest_trials(exp_id, data_home=data_home) if exp_id else ()
+def _target_knobs(items: Sequence[str]) -> dict[str, str]:
+    knobs = {}
+    for item in items:
+        key, separator, value = item.partition("=")
+        if not separator or not key or not value or key in knobs:
+            raise InputPayloadError("--target-knob requires unique KEY=VALUE entries")
+        knobs[key] = value
+    return knobs
 
 
 def _handle_init(args: argparse.Namespace, op_id: str) -> int:
@@ -503,6 +567,9 @@ def _handle_init(args: argparse.Namespace, op_id: str) -> int:
         args.campaign,
         goal=args.goal,
         metric_name=args.metric_name,
+        unit=args.unit,
+        target_knobs=_target_knobs(args.target_knob),
+        sim_headroom_ratio=args.sim_headroom_ratio,
         direction=args.direction,
         min_speedup_ratio=args.min_speedup,
         noise_margin=args.noise_margin,
@@ -538,41 +605,25 @@ def _handle_propose(args: argparse.Namespace, op_id: str) -> int:
         config_key=args.config_key,
         native_libs=args.native_lib,
         loaded_native_libs=loaded_so,
+        target_knobs=_target_knobs(args.target_knob),
     )
-    conditions = _load_scope_conditions(args.scope_json, args.input_file)
-    decision = ledger.check_presubmit_gate(
-        args.campaign,
-        source_digest=fp.source_digest,
-        config_key=args.config_key,
-        conditions=conditions,
-        candidate_id=args.candidate_id,
-    )
-    payload = {
-        "campaign_id": args.campaign,
-        "hypothesis": args.hypothesis,
-        "fingerprint": fp,
-        "gate": decision,
-    }
-    res: ToolResult[Any] = ToolResult(
-        outcome=OutcomeState.SUCCEEDED,
-        op_id=op_id,
-        payload=payload,
-        exit_code=ExitCode.OK,
-        effect_state=EffectState.NOT_APPLIED,
+    proposal = ledger.propose_experiment(
+        args.campaign, fingerprint=fp, hypothesis=args.hypothesis,
+        conditions=_load_scope_conditions(args.scope_json, args.input_file),
+        candidate_id=args.candidate_id, preview=args.preview, retry_of=args.retry_of,
     )
     return emit_tool_result(
-        res,
-        as_json=args.as_json,
-        data_home=ledger.data_home,
-        text_renderer=lambda p: (
-            f"decision={p['gate'].decision} source_digest={p['fingerprint'].source_digest} "
-            f"reason={p['gate'].reason}"
+        ToolResult(
+            outcome=OutcomeState.SUCCEEDED, op_id=op_id, payload=proposal, exit_code=ExitCode.OK,
+            effect_state=EffectState.NOT_APPLIED if args.preview else EffectState.COMPLETED,
         ),
+        as_json=args.as_json, data_home=ledger.data_home,
+        text_renderer=lambda p: f"exp_id={p.exp_id} source_digest={p.fingerprint.source_digest}",
     )
 
 
 def _handle_screen_import(args: argparse.Namespace, op_id: str) -> int:
-    target_file = args.screen_file or args.input_file
+    target_file = _input_source(args.screen_file, args.input_file)
     if not target_file:
         raise InputPayloadError(
             "screen-import requires --screen-file <path|-> or --input-file <path|->.",
@@ -602,16 +653,13 @@ def _handle_screen_import(args: argparse.Namespace, op_id: str) -> int:
 
 def _handle_gate(args: argparse.Namespace, op_id: str) -> int:
     ledger = _make_ledger(args)
-    if args.source_digest:
-        source_digest = str(args.source_digest).strip()
-    elif args.repo:
+    _input_source(args.repo, args.source_digest)
+    source_digest = args.source_digest
+    if args.repo:
+        if not args.config_key:
+            raise InputPayloadError("--repo requires --config-key")
         fp = build_experiment_fingerprint(args.repo, config_key=args.config_key)
         source_digest = fp.source_digest
-    else:
-        raise InputPayloadError(
-            "gate requires either --repo <path> or --source-digest <sha256:...>",
-            error_code="MISSING_SOURCE_TARGET",
-        )
     conditions = _load_scope_conditions(args.scope_json, args.input_file)
     decision = ledger.check_presubmit_gate(
         args.campaign,
@@ -619,7 +667,8 @@ def _handle_gate(args: argparse.Namespace, op_id: str) -> int:
         config_key=args.config_key,
         conditions=conditions,
         candidate_id=args.candidate_id,
-        force_override_screened_out=args.force_override,
+        force_override_screened_out=args.force_override, exp_id=args.exp_id,
+        slots=args.slots, duration_seconds=args.duration_seconds,
     )
     is_submit = decision.decision == "submit"
     exit_code = ExitCode.OK if is_submit else ExitCode.DOMAIN_GATE_3
@@ -630,45 +679,76 @@ def _handle_gate(args: argparse.Namespace, op_id: str) -> int:
         is_error=False,
         exit_code=exit_code,
         message=None if is_submit else decision.reason,
-        effect_state=EffectState.NOT_APPLIED,
+        effect_state=EffectState.COMPLETED if is_submit else EffectState.NOT_APPLIED,
     )
     return emit_tool_result(
         res,
         as_json=args.as_json,
         data_home=ledger.data_home,
-        text_renderer=lambda d: f"decision={d.decision} reason={d.reason}",
+        text_renderer=lambda d: f"decision={d.decision} exp_id={d.exp_id} reason={d.reason}",
     )
 
 
 def _handle_record(args: argparse.Namespace, op_id: str) -> int:
-    evidence_target = args.evidence_file or args.input_file
+    evidence_target = _input_source(args.evidence_file, args.input_file)
     if not evidence_target:
         raise InputPayloadError(
             "record requires --evidence-file <path|-> or --input-file <path|->.",
             error_code="MISSING_EVIDENCE_FILE",
         )
-    evidence = load_json_input_file(evidence_target)
-    if not isinstance(evidence, Mapping):
+    if (evidence_target, args.pr_ab_file, args.compare_file, args.worker_load_receipt).count("-") > 1:
+        raise InputPayloadError("stdin can supply only one evidence payload")
+    evidence_bytes = _input_bytes(evidence_target)
+    evidence = _json_object(evidence_bytes, "record evidence")
+    try:
+        validate_record_evidence_schema(evidence)
+    except ValueError as exc:
         raise InputPayloadError(
-            "Evidence file must contain a JSON object.",
-            error_code="INVALID_EVIDENCE_JSON",
-        )
-
+            str(exc),
+            error_code="UNSUPPORTED_EVIDENCE_SCHEMA",
+            remediation=f"Use {EXP_RECORD_SCHEMA} for the record evidence declaration.",
+        ) from exc
     ledger = _make_ledger(args)
+    ledger.resolve_evidence_home()
     cli_loaded_so = tuple(parse_loaded_so_spec(spec) for spec in args.loaded_so)
+    for lib in cli_loaded_so:
+        path = Path(lib.path).expanduser()
+        if path.exists() and (
+            not path.is_file() or sha256_file(path) != lib.sha256.removeprefix("sha256:").lower()
+        ):
+            raise ValueError(f"Local loaded library SHA-256 mismatch: {lib.path}")
     fp = _extract_fingerprint_from_evidence(
-        evidence,
-        cli_loaded_so=cli_loaded_so,
-        cli_native_libs=args.native_lib,
-        cli_repo=args.repo,
+        evidence, cli_loaded_so=cli_loaded_so, cli_repo=args.repo,
     )
-    trials = _extract_trials(
-        evidence,
-        pr_ab_file=args.pr_ab_file,
-        compare_file=args.compare_file,
-        exp_id=args.exp_id,
-        data_home=ledger.data_home,
+    trials, trial_intent = _extract_trials(
+        evidence, pr_ab_file=args.pr_ab_file, compare_file=args.compare_file,
+        exp_id=args.exp_id, campaign_id=args.campaign, ledger=ledger,
     )
+    intents = [_evidence_intent(
+        ledger, evidence_target, evidence_bytes, kind="exp_evidence",
+        schema=EXP_RECORD_SCHEMA, exp_id=args.exp_id,
+    )]
+    if trial_intent is not None:
+        intents.append(trial_intent)
+    if args.worker_load_receipt:
+        data = _input_bytes(args.worker_load_receipt)
+        worker = _json_object(data, "worker load receipt")
+        intents.append(_evidence_intent(
+            ledger, args.worker_load_receipt, data, kind="worker_load_receipt",
+            schema="mindie-worker-load-receipt/1", exp_id=args.exp_id, run_id=worker.get("run_id"),
+        ))
+    libraries = {lib.path: lib for lib in fp.loaded_so_sha256}
+    for source in args.native_lib:
+        path = str(Path(source).resolve())
+        snapshot = _input_bytes(path, limit=256 * 1024 * 1024)
+        intent = _evidence_intent(ledger, path, snapshot, kind="loaded_so", schema="elf", exp_id=args.exp_id)
+        lib = LoadedNativeLib(path, intent.ref.sha256)
+        if path in libraries and libraries[path] != lib:
+            raise ValueError("Supplied ELF bytes conflict with the fingerprint")
+        libraries[path] = lib
+        intents.append(intent)
+    fp = replace(fp, loaded_so_sha256=tuple(libraries.values()))
+
     def gate_bool(source: Mapping[str, Any], key: str) -> bool | None:
         if key not in source:
             return None
@@ -677,7 +757,9 @@ def _handle_record(args: argparse.Namespace, op_id: str) -> int:
             raise InputPayloadError(f"{key} must be a JSON boolean", error_code="INVALID_GATE_EVIDENCE")
         return value
 
-    run_status = parse_run_status(evidence.get("run_status", "unknown"), "run_status")
+    run_status = classify_record_run_status(
+        evidence, parse_run_status(evidence.get("run_status", "unknown"), "run_status"),
+    )
     compile_ok = gate_bool(evidence, "compile_ok")
     oracle_passed = gate_bool(evidence, "oracle_passed")
     gen_ok = gate_bool(evidence, "generalization_ok")
@@ -692,18 +774,20 @@ def _handle_record(args: argparse.Namespace, op_id: str) -> int:
             gen_ok = hidden_ok if gen_ok is None else gen_ok and hidden_ok
     require_paired = gate_bool(evidence, "require_paired_order")
 
-    raw_parents = evidence.get("parent_exp_ids", ())
-    parents = (
-        tuple(str(p) for p in raw_parents)
-        if isinstance(raw_parents, Sequence) and not isinstance(raw_parents, (str, bytes))
-        else ()
-    )
-    raw_run_ids = evidence.get("run_ids", ())
-    run_ids = (
-        tuple(str(r) for r in raw_run_ids)
-        if isinstance(raw_run_ids, Sequence) and not isinstance(raw_run_ids, (str, bytes))
-        else ()
-    )
+    def identifiers(key: str) -> tuple[str, ...]:
+        raw = evidence.get(key, ())
+        if not isinstance(raw, (list, tuple)) or any(type(value) is not str or not value.strip() for value in raw):
+            raise InputPayloadError(f"{key} must be an array of nonempty strings")
+        return tuple(raw)
+
+    def identifier(key: str) -> str | None:
+        value = evidence.get(key)
+        if value is not None and (type(value) is not str or not value.strip()):
+            raise InputPayloadError(f"{key} must be a nonempty string")
+        return value
+
+    parents = identifiers("parent_exp_ids")
+    run_ids = identifiers("run_ids")
 
     receipt = ledger.record_experiment(
         args.campaign,
@@ -722,28 +806,16 @@ def _handle_record(args: argparse.Namespace, op_id: str) -> int:
             if evidence.get("claimed_speedup_ratio") is not None
             else None
         ),
-        baseline_exp_id=(
-            str(evidence["baseline_exp_id"])
-            if evidence.get("baseline_exp_id") is not None
-            else None
-        ),
-        baseline_source_digest=(
-            str(evidence["baseline_source_digest"])
-            if evidence.get("baseline_source_digest") is not None
-            else None
-        ),
-        joint_measurement_digest=(
-            str(evidence["joint_measurement_digest"])
-            if evidence.get("joint_measurement_digest") is not None
-            else None
-        ),
+        baseline_exp_id=identifier("baseline_exp_id"),
+        baseline_source_digest=identifier("baseline_source_digest"),
+        joint_measurement_digest=identifier("joint_measurement_digest"),
         compile_ok=compile_ok,
         oracle_passed=oracle_passed,
         generalization_ok=gen_ok,
         ablation_retained=evidence.get("ablation_retained"),
-        require_ablation=bool(evidence.get("require_ablation", False)),
+        require_ablation=gate_bool(evidence, "require_ablation") is True,
         guard_workloads=evidence.get("guard_workloads"),
-        max_guard_regression_pct=float(evidence.get("max_guard_regression_pct", 0.0)),
+        max_guard_regression_pct=evidence.get("max_guard_regression_pct", 0.0),
         workspace_delta_bytes=(
             int(evidence["workspace_delta_bytes"])
             if evidence.get("workspace_delta_bytes") is not None
@@ -755,43 +827,18 @@ def _handle_record(args: argparse.Namespace, op_id: str) -> int:
             else None
         ),
         require_paired_order=require_paired is not False,
-        min_paired_rounds=int(evidence.get("min_paired_rounds", 1)),
-        require_loaded_so=args.require_loaded_so or bool(evidence.get("require_loaded_so", False)),
-        candidate_id=(
-            str(evidence["candidate_id"]) if evidence.get("candidate_id") is not None else None
-        ),
-        card_seconds=(
-            float(evidence["card_seconds"]) if evidence.get("card_seconds") is not None else None
-        ),
-        supersedes_exp_id=(
-            str(evidence["supersedes_exp_id"])
-            if evidence.get("supersedes_exp_id") is not None
-            else None
-        ),
+        min_paired_rounds=evidence.get("min_paired_rounds", 1),
+        require_loaded_so=args.require_loaded_so or gate_bool(evidence, "require_loaded_so") is True,
+        candidate_id=identifier("candidate_id"),
+        card_seconds=evidence.get("card_seconds"),
+        supersedes_exp_id=identifier("supersedes_exp_id"),
         new_observation=bool(evidence.get("new_observation", False)),
         divergent_layer_identified=bool(evidence.get("divergent_layer_identified", False)),
+        workload_id=identifier("workload_id"),
+        target_knobs=evidence.get("target_knobs"),
+        sim_headroom_ratio=evidence.get("sim_headroom_ratio"),
+        evidence=tuple(intents),
     )
-
-    warnings: list[str] = []
-    if receipt.progress_unconfirmed and receipt.progress_warning:
-        warnings.append(receipt.progress_warning)
-
-    # Link committed evidence file into L1 RunManifest (Receipt Honesty: never fails committed DB write).
-    if evidence_target != "-" and Path(evidence_target).is_file():
-        try:
-            link_run_artifact(
-                args.exp_id,
-                kind="exp_evidence",
-                schema="mindie-exp-record/1",
-                path=evidence_target,
-                campaign_id=args.campaign,
-                run_id=run_ids[-1] if run_ids else None,
-                data_home=ledger.data_home,
-            )
-        except TimeoutError:
-            raise
-        except (LockContentionError, OSError, ValueError) as exc:
-            warnings.append(f"run_manifest_link_failed:{exc}")
 
     res: ToolResult[Any] = ToolResult(
         outcome=OutcomeState.SUCCEEDED,
@@ -800,8 +847,8 @@ def _handle_record(args: argparse.Namespace, op_id: str) -> int:
         exit_code=ExitCode.OK,
         effect_state=EffectState.COMPLETED,
     )
-    if warnings:
-        res = attach_receipt_warning(res, "; ".join(warnings))
+    if receipt.progress_unconfirmed and receipt.progress_warning:
+        res = attach_receipt_warning(res, receipt.progress_warning)
     return emit_tool_result(
         res,
         as_json=args.as_json,
@@ -922,84 +969,57 @@ def _handle_export(args: argparse.Namespace, op_id: str) -> int:
 def _resolve_exp_and_campaign(
     exp_id: str | None, campaign_id: str | None, data_home: Path | None
 ) -> tuple[str, str]:
+    if exp_id is not None and campaign_id is not None:
+        return exp_id, campaign_id
     active = read_active_campaign(data_home=data_home) or {}
-    resolved_exp = exp_id or active.get("exp_id")
-    if not resolved_exp:
-        raise InputPayloadError(
-            "Missing --exp <exp_id> (and no active-campaign.json found).",
-            error_code="MISSING_EXP_ID",
-        )
-    manifest = get_run_manifest(resolved_exp, data_home=data_home)
-    resolved_camp = (
-        campaign_id
-        or (manifest.campaign_id if manifest is not None else None)
-        or active.get("campaign_id")
-    )
-    if not resolved_camp:
-        raise InputPayloadError(
-            f"Missing --campaign <id> for experiment {resolved_exp!r}.",
-            error_code="MISSING_CAMPAIGN",
-        )
-    return str(resolved_exp), str(resolved_camp)
+    if exp_id is not None and exp_id != active.get("exp_id"):
+        raise InputPayloadError("Supply --campaign for this experiment", error_code="MISSING_CAMPAIGN")
+    if campaign_id is not None and campaign_id != active.get("campaign_id"):
+        raise InputPayloadError("Supply --exp-id for this campaign", error_code="MISSING_EXP_ID")
+    if "exp_id" not in active or "campaign_id" not in active:
+        raise InputPayloadError("Supply --exp-id and --campaign", error_code="MISSING_EXPERIMENT_CONTEXT")
+    return active["exp_id"], active["campaign_id"]
 
 
 def _handle_verify(args: argparse.Namespace, op_id: str) -> int:
-    data_home = args.data_home or resolve_data_home()
-    exp_id, camp = _resolve_exp_and_campaign(args.exp_id, args.campaign, data_home)
-    manifest = get_run_manifest(exp_id, data_home=data_home)
-    verified = 0
-    mismatches: list[str] = []
-    for ref in (manifest.refs if manifest is not None else ()):
-        ref_path = Path(ref.path)
-        try:
-            if not ref_path.is_file():
-                mismatches.append(f"missing:{ref.kind}:{ref.path}")
-            elif sha256_file(ref_path) != ref.sha256:
-                mismatches.append(f"sha256_mismatch:{ref.kind}:{ref.path}")
-            else:
-                verified += 1
-        except TimeoutError:
-            raise
-        except OSError:
-            mismatches.append(f"unreadable:{ref.kind}:{ref.path}")
     ledger = _make_ledger(args)
-    rec = next((r for r in ledger.list_experiments(camp) if r.exp_id == exp_id), None)
-    if rec is None:
-        return emit_tool_result(
-            ToolResult(
-                outcome=OutcomeState.FAILED,
-                op_id=op_id,
-                is_error=True,
-                exit_code=ExitCode.PRECONDITION_DENIED,
-                error_code="EXPERIMENT_NOT_FOUND",
-                message=f"Experiment {exp_id!r} not found in campaign {camp!r}.",
-                effect_state=EffectState.NOT_APPLIED,
-            ),
-            as_json=args.as_json,
-        )
-    verdict = rec.gate_verdict.verdict
-    ok = (not mismatches) and verdict == "supported"
+    exp_id, camp = _resolve_exp_and_campaign(args.exp_id, args.campaign, ledger.resolve_evidence_home())
+    result = ledger.verify_experiment(camp, exp_id, require_loaded_so=args.require_loaded_so)
+    gate = result.record.gate_verdict
     payload = {
-        "exp_id": exp_id,
-        "campaign_id": camp,
-        "verdict": verdict,
-        "distill_ready": rec.gate_verdict.distill_ready,
-        "artifacts_verified": verified,
-        "artifact_mismatches": mismatches,
+        "exp_id": exp_id, "campaign_id": camp, "verdict": gate.verdict,
+        "distill_ready": gate.distill_ready and result.verified, "artifacts_verified": len(result.artifacts),
+        "artifact_mismatches": result.problems, "loaded_so_verified": result.loaded_so_verified,
     }
-    err_code = "ARTIFACT_SHA256_MISMATCH" if mismatches else (None if ok else "EXPERIMENT_NOT_SUPPORTED")
     return emit_tool_result(
         ToolResult(
-            outcome=OutcomeState.SUCCEEDED if ok else OutcomeState.FAILED,
-            op_id=op_id,
-            payload=payload,
-            is_error=not ok,
-            exit_code=ExitCode.OK if ok else ExitCode.DOMAIN_GATE_3,
-            error_code=err_code,
-            message=(f"Artifact integrity failed: {', '.join(mismatches)}" if mismatches else None),
+            outcome=OutcomeState.SUCCEEDED if result.verified else OutcomeState.FAILED,
+            op_id=op_id, payload=payload, is_error=not result.verified,
+            exit_code=ExitCode.OK if result.verified else ExitCode.DOMAIN_GATE_3,
+            error_code=("EXP_EVIDENCE_UNVERIFIED" if result.problems else "EXPERIMENT_NOT_SUPPORTED")
+            if not result.verified else None,
+            message=", ".join(result.problems) if result.problems else None,
             effect_state=EffectState.NOT_APPLIED,
         ),
         as_json=args.as_json,
+    )
+
+
+def _handle_lifecycle(args: argparse.Namespace, op_id: str) -> int:
+    ledger = _make_ledger(args)
+    verb = args.subcommand
+    if verb == "list":
+        payload = ledger.list_experiments(args.campaign)
+    elif verb == "evaluate":
+        payload = {record.exp_id: record.gate_verdict for record in ledger.list_experiments(args.campaign)}
+    elif verb == "compare":
+        payload = ledger.compare_experiments(args.campaign, args.baseline, args.exp_id)
+    else:
+        payload = ledger.select_experiment(args.campaign, args.exp_id if verb == "promote" else None)
+    effect = EffectState.COMPLETED if verb in ("promote", "rollback") else EffectState.NOT_APPLIED
+    return emit_tool_result(
+        ToolResult(outcome=OutcomeState.SUCCEEDED, op_id=op_id, payload=payload, effect_state=effect),
+        as_json=args.as_json, data_home=ledger.data_home,
     )
 
 
@@ -1031,6 +1051,22 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
     op_id = generate_op_id()
     parser = build_parser()
     leaf = resolve_subparser(parser, raw_args)
+    verbs = build_parser_schema(parser)["subcommands"]
+    leading = next((token for token in raw_args if token != "--json"), None)
+    if leading and not leading.startswith("-") and leading not in verbs:
+        close = get_close_matches(leading, verbs, n=1)
+        remediation = f"Did you mean '{close[0]}'?" if close else "Run `mindie exp --help`."
+        name = (
+            leading if close and leading.isascii() and leading.isalpha() and abs(len(leading) - len(close[0])) <= 1
+            else "supplied command"
+        )
+        return emit_error_result(
+            InputPayloadError(
+                f"Invalid experiment command {name!r}. {remediation}",
+                error_code="INVALID_ARGUMENTS", remediation=remediation,
+            ),
+            as_json=as_json, op_id=op_id,
+        )
 
     if has_schema:
         pre_args = raw_args[: raw_args.index("--")] if "--" in raw_args else raw_args
@@ -1055,8 +1091,6 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
         write_parser_schema(leaf)
         return int(ExitCode.OK)
 
-    if isinstance(leaf, AgentArgumentParser):
-        leaf._agent_json_mode = as_json
     args = parse_with_exit_guard(parser, raw_args)
     if isinstance(args, int):
         return args
@@ -1070,13 +1104,33 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
             "gate": _handle_gate,
             "record": _handle_record,
             "status": _handle_status,
+            "campaign": _handle_status,
             "export": _handle_export,
             "verify": _handle_verify,
+            "list": _handle_lifecycle,
+            "evaluate": _handle_lifecycle,
+            "compare": _handle_lifecycle,
+            "promote": _handle_lifecycle,
+            "rollback": _handle_lifecycle,
             "promote-to-kb": _handle_promote_to_kb,
         }
         return handlers[args.subcommand](args, op_id)
-    except KeyError as exc:
+    except ExperimentNotFoundError as exc:
         err: ToolResult[None] = ToolResult(
+            outcome=OutcomeState.FAILED,
+            op_id=op_id,
+            submission=SubmissionState.NOT_SENT,
+            is_error=True,
+            exit_code=ExitCode.PRECONDITION_DENIED,
+            error_code="EXPERIMENT_NOT_FOUND",
+            message=str(exc),
+            remediation=f"Check recorded experiments via `mindie exp status --campaign {exc.campaign_id}`.",
+            reportable=False,
+            effect_state=EffectState.NOT_APPLIED,
+        )
+        return emit_tool_result(err, as_json=args.as_json)
+    except KeyError as exc:
+        err = ToolResult(
             outcome=OutcomeState.FAILED,
             op_id=op_id,
             submission=SubmissionState.NOT_SENT,
@@ -1105,7 +1159,9 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
         return emit_tool_result(err, as_json=args.as_json)
     except KeyboardInterrupt:
         return emit_error_result(KeyboardInterrupt(), as_json=as_json, op_id=op_id)
-    except Exception as exc:
+    except TimeoutError as exc:
+        return emit_error_result(exc, as_json=as_json, op_id=op_id)
+    except (MindieCoreError, OSError, sqlite3.Error, TypeError, ValueError, OverflowError) as exc:
         return emit_error_result(exc, as_json=as_json, op_id=op_id)
 
 

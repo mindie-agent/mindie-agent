@@ -18,26 +18,36 @@
 """
 from __future__ import annotations
 
-from collections.abc import Hashable, Mapping
-from dataclasses import dataclass, field
-from functools import lru_cache
 import math
 import sys
+from collections.abc import Callable, Hashable, Mapping
+from dataclasses import dataclass, field
+from functools import cached_property
 from types import MappingProxyType
+from typing import Literal, Protocol, TypeVar
+
+from mindie_agent.core.memo_scope import _bounded_lru_cache
 
 from .engine_state import split_engine_state as _default_split_engine_state
 from .interner import (
-    CanonicalState,
     _DEFAULT_INTERNER,
-    _STATE_METRICS,
+    CanonicalState,
     _canonical_equal,
     _next_state_version,
+    _state_metrics,
 )
 from .snapshots import (
+    FrozenNode,
     PeriodicContractError,
+    StructuralTuple,
+    StructuralValue,
+    TupleNode,
+    _all_exact_ints,
     _check_structural,
     _first_difference,
     _freeze_snapshot,
+    _is_exact_tuple,
+    _is_sequence,
     _numeric_close,
     _require_float,
     _require_int,
@@ -45,18 +55,30 @@ from .snapshots import (
     _structural_equal,
 )
 
-_ADDITIVE_COUNTERS = (
+_AdditiveCounter = Literal["service_by_resource", "busy_by_resource", "deliveries_by_counter", "hbm_accounting"]
+_ADDITIVE_COUNTERS: tuple[_AdditiveCounter, ...] = (
     "service_by_resource", "busy_by_resource", "deliveries_by_counter", "hbm_accounting",
 )
 _CURSOR_SLOT_CACHE_ENTRIES = 128
 
 
-@lru_cache(maxsize=_CURSOR_SLOT_CACHE_ENTRIES)
-def _freeze_pair_slots(slots: tuple[int, ...]) -> tuple:
+@_bounded_lru_cache(maxsize=_CURSOR_SLOT_CACHE_ENTRIES)
+def _freeze_pair_slots(slots: tuple[int, ...]) -> TupleNode:
     return ("tuple", tuple(("int", value) for value in slots))
 
 
-def _state_equal(first: SettledFrontier, second: SettledFrontier) -> bool:
+class _StateView(Protocol):
+    @property
+    def now(self) -> float: ...
+
+    @property
+    def _canonical(self) -> CanonicalState | None: ...
+
+    @property
+    def _raw_snapshot(self) -> FrozenNode | None: ...
+
+
+def _state_equal(first: _StateView, second: _StateView) -> bool:
     left = first._canonical
     right = second._canonical
     if left is not None and right is not None:
@@ -77,7 +99,7 @@ def _state_equal(first: SettledFrontier, second: SettledFrontier) -> bool:
     return False
 
 
-def _state_difference(first: SettledFrontier, second: SettledFrontier) -> str | None:
+def _state_difference(first: _StateView, second: _StateView) -> str | None:
     left = first._canonical
     right = second._canonical
     if left is not None and right is not None:
@@ -103,7 +125,14 @@ def _state_difference(first: SettledFrontier, second: SettledFrontier) -> str | 
     return "canonical.mixed_state_form"
 
 
-def _freeze_map(name: str, value: Mapping, *, value_check) -> Mapping:
+_Key = TypeVar("_Key")
+_Value = TypeVar("_Value")
+
+
+def _freeze_map(
+    name: str, value: Mapping[_Key, _Value], *,
+    value_check: Callable[[_Key, _Value], _Value],
+) -> Mapping[_Key, _Value]:
     if not isinstance(value, Mapping):
         raise PeriodicContractError(f"periodic_{name}_invalid:{value!r}")
     frozen = {}
@@ -113,7 +142,17 @@ def _freeze_map(name: str, value: Mapping, *, value_check) -> Mapping:
 
 
 @dataclass(frozen=True)
-class Cursor:
+class _CursorFields:
+    run_id: Hashable
+    phase_ordinal: int
+    phase_end_exclusive: int
+    next_issue: int
+    retired: int
+    slots: StructuralTuple | int
+
+
+@dataclass(frozen=True)
+class Cursor(_CursorFields):
     """One active run's progress and its current structural phase class.
 
     ``slots`` must describe the live window in a tile-index-independent form
@@ -121,40 +160,53 @@ class Cursor:
     absolute counters and are deliberately excluded from the structural key.
     """
 
-    run_id: Hashable
-    phase_ordinal: int
-    phase_end_exclusive: int
-    next_issue: int
-    retired: int
-    slots: tuple | int
-
     def __post_init__(self) -> None:
-        _require_run_id(self.run_id)
+        run_id = self.run_id
+        next_issue = self.next_issue
+        retired = self.retired
+        slots = self.slots
+        _require_run_id(run_id)
         _require_int("phase_ordinal", self.phase_ordinal)
         _require_int("phase_end_exclusive", self.phase_end_exclusive)
-        _require_int("next_issue", self.next_issue)
-        _require_int("retired", self.retired)
-        if isinstance(self.slots, bool) or not isinstance(self.slots, (int, tuple)):
-            raise PeriodicContractError("periodic_cursor_slots_must_be_int_or_tuple")
-        if isinstance(self.slots, int):
-            _require_int("cursor_slots", self.slots, minimum=1)
-        elif type(self.slots) is tuple and len(self.slots) <= 2 and all(type(slot) is int for slot in self.slots):
-            object.__setattr__(self, "slots", _freeze_pair_slots(self.slots))
-        else:
-            _check_structural(self.slots, path=f"cursor[{self.run_id}].slots")
-            object.__setattr__(
-                self, "slots",
-                _freeze_snapshot(
-                    self.slots, path=f"cursor[{self.run_id}].slots"))
-        if self.next_issue < self.retired:
-            raise PeriodicContractError(f"periodic_cursor_retired_ahead:{self.run_id}")
-        # ``phase_end_exclusive`` may legitimately be behind ``next_issue``
-        # for one observation at a phase transition.  The bound calculation
-        # then yields zero cycles and the next movement stays detailed.
+        _require_int("next_issue", next_issue)
+        _require_int("retired", retired)
+        frozen_slots: int | FrozenNode
+        match slots:
+            case int() if not isinstance(slots, bool):
+                _require_int("cursor_slots", slots, minimum=1)
+                frozen_slots = slots
+            case tuple() if _is_exact_tuple(slots) and len(slots) <= 2 and _all_exact_ints(slots):
+                frozen_slots = _freeze_pair_slots(slots)
+            case tuple():
+                path = f"cursor[{run_id}].slots"
+                _check_structural(slots, path=path)
+                frozen_slots = _freeze_snapshot(slots, path=path)
+            case _:
+                raise PeriodicContractError("periodic_cursor_slots_must_be_int_or_tuple")
+        if next_issue < retired:
+            raise PeriodicContractError(f"periodic_cursor_retired_ahead:{run_id}")
+        # A phase end behind next_issue is allowed during a transition.
+        _CursorFields.__init__(self, run_id, self.phase_ordinal, self.phase_end_exclusive, next_issue, retired, frozen_slots)
+
+
+@dataclass(frozen=True, slots=True)
+class _FrontierSnapshot:
+    canonical: CanonicalState | None
+    raw: FrozenNode | None
+    form: Literal["canonical", "engine", "raw"]
 
 
 @dataclass(frozen=True)
-class SettledFrontier:
+class _SettledFrontierFields:
+    now: float
+    epoch: Hashable
+    normalized_state: StructuralTuple | CanonicalState
+    cursors: tuple[Cursor, ...]
+    sequence: int
+
+
+@dataclass(frozen=True)
+class SettledFrontier(_SettledFrontierFields):
     """A fully settled Engine landmark plus the complete structural state.
 
     ``normalized_state`` is the adapter's exact, tile-index-independent view of
@@ -165,70 +217,71 @@ class SettledFrontier:
     Engine objects and precomputed digests are rejected.
     """
 
-    now: float
-    epoch: Hashable
-    normalized_state: tuple | CanonicalState
-    cursors: tuple[Cursor, ...]
-    sequence: int
-
     def __post_init__(self) -> None:
-        object.__setattr__(self, "now", _require_float("now", self.now, allow_infinite=False))
-        if not isinstance(self.epoch, (int, str)) or isinstance(self.epoch, bool):
-            raise PeriodicContractError(f"periodic_epoch_invalid:{self.epoch!r}")
-        state = self.normalized_state
-        if isinstance(state, CanonicalState):
-            # Trusted/interned canonical input: the template was validated by
-            # StateInterner/TemplateRef; only the dynamic residue is checked.
-            if state.template.generation != self.epoch:
-                raise PeriodicContractError("periodic_canonical_generation_mismatch")
-            object.__setattr__(self, "_canonical", state)
-            object.__setattr__(self, "_raw_snapshot", None)
-            object.__setattr__(self, "_state_form", "canonical")
-            _STATE_METRICS["canonical_frames"] += 1
-        elif isinstance(state, tuple):
-            split = _default_split_engine_state(state)
-            canonical = None
-            if split is not None:
-                static, dynamic = split
-                try:
-                    template = _DEFAULT_INTERNER.intern_engine_static(
-                        static, generation=self.epoch)
-                    canonical = CanonicalState(
-                        template, dynamic,
-                        version=_next_state_version(), origin="engine")
-                except PeriodicContractError:
-                    # The restricted fast path accepted only known exact
-                    # builtin scalar/container types.  Anything else keeps the
-                    # generic validated path (which rejects rather than
-                    # storing an opaque descendant).
-                    canonical = None
-            if canonical is not None:
-                object.__setattr__(self, "_canonical", canonical)
-                object.__setattr__(self, "_raw_snapshot", None)
-                object.__setattr__(self, "_state_form", "engine")
-                _STATE_METRICS["canonical_frames"] += 1
-            else:
-                counter = [0]
-                _check_structural(state, counter=counter)
-                object.__setattr__(self, "_canonical", None)
-                object.__setattr__(
-                    self, "_raw_snapshot",
-                    _freeze_snapshot(state, path="normalized_state"))
-                object.__setattr__(self, "_state_form", "raw")
-                _STATE_METRICS["raw_frames"] += 1
-                _STATE_METRICS["raw_nodes"] += counter[0]
-        else:
-            raise PeriodicContractError("periodic_normalized_state_must_be_tuple_or_canonical")
-        if not isinstance(self.cursors, tuple):
+        now = self.now
+        epoch = self.epoch
+        normalized_state = self.normalized_state
+        cursors = self.cursors
+        sequence = self.sequence
+        now = _require_float("now", now, allow_infinite=False)
+        if not isinstance(epoch, (int, str)) or isinstance(epoch, bool):
+            raise PeriodicContractError(f"periodic_epoch_invalid:{epoch!r}")
+        _SettledFrontierFields.__init__(self, now, epoch, normalized_state, cursors, sequence)
+        # Capture the input before the caller can mutate its nested containers.
+        _ = self._snapshot
+        if not isinstance(cursors, tuple):
             raise PeriodicContractError("periodic_cursors_must_be_tuple")
         seen: set[Hashable] = set()
-        for cursor in self.cursors:
+        for cursor in cursors:
             if not isinstance(cursor, Cursor):
                 raise PeriodicContractError("periodic_cursor_type_invalid")
             if cursor.run_id in seen:
                 raise PeriodicContractError(f"periodic_duplicate_run_id:{cursor.run_id}")
             seen.add(cursor.run_id)
-        _require_int("sequence", self.sequence)
+        _require_int("sequence", sequence)
+
+    @cached_property
+    def _snapshot(self) -> _FrontierSnapshot:
+        state = self.normalized_state
+        if isinstance(state, CanonicalState):
+            if state.template.generation != self.epoch:
+                raise PeriodicContractError("periodic_canonical_generation_mismatch")
+            _state_metrics()["canonical_frames"] += 1
+            return _FrontierSnapshot(state, None, "canonical")
+        if not isinstance(state, tuple):
+            raise PeriodicContractError("periodic_normalized_state_must_be_tuple_or_canonical")
+
+        split = _default_split_engine_state(state)
+        if split is not None:
+            static, dynamic = split
+            try:
+                template = _DEFAULT_INTERNER.intern_engine_static(static, generation=self.epoch)
+                canonical = CanonicalState(template, dynamic, version=_next_state_version(), origin="engine")
+            except PeriodicContractError:
+                # Unsupported fast-path values still go through full validation.
+                pass
+            else:
+                _state_metrics()["canonical_frames"] += 1
+                return _FrontierSnapshot(canonical, None, "engine")
+        counter = [0]
+        _check_structural(state, counter=counter)
+        snapshot = _freeze_snapshot(state, path="normalized_state")
+        counts = _state_metrics()
+        counts["raw_frames"] += 1
+        counts["raw_nodes"] += counter[0]
+        return _FrontierSnapshot(None, snapshot, "raw")
+
+    @property
+    def _canonical(self) -> CanonicalState | None:
+        return self._snapshot.canonical
+
+    @property
+    def _raw_snapshot(self) -> FrozenNode | None:
+        return self._snapshot.raw
+
+    @property
+    def _state_form(self) -> str:
+        return self._snapshot.form
 
     @property
     def state_form(self) -> str:
@@ -240,7 +293,25 @@ class SettledFrontier:
 
 
 @dataclass(frozen=True)
-class IntervalDelta:
+class _IntervalDeltaFields:
+    dt: float
+    issued_retired_by_run: Mapping[Hashable, tuple[int, int]]
+    sequence_count: int
+    service_by_resource: Mapping[str, float]
+    busy_by_resource: Mapping[str, float]
+    allocation_event_count: int
+    per_unit_peaks: Mapping[Hashable, float]
+    logical_completions: int
+    crossed_external_or_opaque: bool
+    allocation_grants: int = 0
+    allocation_last_uses: int = 0
+    deliveries_by_counter: Mapping[str, float] = field(default_factory=dict)
+    hbm_accounting: Mapping[str, float] = field(default_factory=dict)
+    clock_steps: tuple[float, ...] = ()
+
+
+@dataclass(frozen=True)
+class IntervalDelta(_IntervalDeltaFields):
     """Actual measured progress between two settled frontiers.
 
     ``issued_retired_by_run`` maps every active ``run_id`` to
@@ -253,65 +324,42 @@ class IntervalDelta:
     detector: the adapter must measure it from the Engine.
     """
 
-    dt: float
-    issued_retired_by_run: Mapping
-    sequence_count: int
-    service_by_resource: Mapping
-    busy_by_resource: Mapping
-    allocation_event_count: int
-    per_unit_peaks: Mapping
-    logical_completions: int
-    crossed_external_or_opaque: bool
-    allocation_grants: int = 0
-    allocation_last_uses: int = 0
-    deliveries_by_counter: Mapping[str, float] = field(default_factory=dict)
-    hbm_accounting: Mapping[str, float] = field(default_factory=dict)
-    clock_steps: tuple[float, ...] = ()
-
     def __post_init__(self) -> None:
-        object.__setattr__(self, "dt", _require_float("interval_dt", self.dt))
-        if self.dt < 0:
-            raise PeriodicContractError(f"periodic_interval_dt_invalid:{self.dt!r}")
+        issued_retired_by_run = self.issued_retired_by_run
+        per_unit_peaks = self.per_unit_peaks
+        clock_steps = self.clock_steps
+        dt = _require_float("interval_dt", self.dt)
+        if dt < 0:
+            raise PeriodicContractError(f"periodic_interval_dt_invalid:{dt!r}")
 
-        def issued_check(key, value):
+        def issued_check(key: Hashable, value: StructuralValue) -> tuple[int, int]:
             _require_run_id(key, name="interval_run_id")
-            if not isinstance(value, (tuple, list)) or len(value) != 2:
+            if not _is_sequence(value) or len(value) != 2:
                 raise PeriodicContractError(f"periodic_interval_issued_invalid:{key!r}")
-            return (
-                _require_int("issued", value[0]),
-                _require_int("retired", value[1]),
-            )
+            return _require_int("issued", value[0]), _require_int("retired", value[1])
 
-        object.__setattr__(
-            self,
-            "issued_retired_by_run",
-            _freeze_map(
-                "issued_retired_by_run",
-                self.issued_retired_by_run,
-                value_check=issued_check,
-            ),
+        issued_retired_by_run = _freeze_map(
+            "issued_retired_by_run", issued_retired_by_run, value_check=issued_check,
         )
 
-        def amount_check(key, value):
+        def amount_check(key: str, value: float) -> float:
             if not isinstance(key, str) or not key:
                 raise PeriodicContractError(f"periodic_interval_resource_invalid:{key!r}")
             return _require_float("interval_amount", value)
 
-        for name in _ADDITIVE_COUNTERS:
-            object.__setattr__(self, name, _freeze_map(name, getattr(self, name), value_check=amount_check))
-        object.__setattr__(self, "clock_steps", tuple(_require_float("clock_step", dt) for dt in self.clock_steps))
-        if any(dt < 0 for dt in self.clock_steps):
+        service_by_resource = _freeze_map("service_by_resource", self.service_by_resource, value_check=amount_check)
+        busy_by_resource = _freeze_map("busy_by_resource", self.busy_by_resource, value_check=amount_check)
+        deliveries_by_counter = _freeze_map("deliveries_by_counter", self.deliveries_by_counter, value_check=amount_check)
+        hbm_accounting = _freeze_map("hbm_accounting", self.hbm_accounting, value_check=amount_check)
+        clock_steps = tuple(_require_float("clock_step", step) for step in clock_steps)
+        if any(step < 0 for step in clock_steps):
             raise PeriodicContractError("periodic_clock_step_negative")
 
-        def peak_check(key, value):
+        def peak_check(key: Hashable, value: float) -> float:
             _check_structural(key, path="interval_peak_key")
             return _require_float("interval_peak", value)
 
-        object.__setattr__(
-            self,
-            "per_unit_peaks",
-            _freeze_map("per_unit_peaks", self.per_unit_peaks, value_check=peak_check),
-        )
+        per_unit_peaks = _freeze_map("per_unit_peaks", per_unit_peaks, value_check=peak_check)
         _require_int("sequence_count", self.sequence_count)
         _require_int("allocation_event_count", self.allocation_event_count)
         _require_int("logical_completions", self.logical_completions)
@@ -319,6 +367,23 @@ class IntervalDelta:
         _require_int("allocation_last_uses", self.allocation_last_uses)
         if not isinstance(self.crossed_external_or_opaque, bool):
             raise PeriodicContractError("periodic_interval_crossed_flag_must_be_bool")
+        _IntervalDeltaFields.__init__(
+            self,
+            dt, issued_retired_by_run, self.sequence_count, service_by_resource, busy_by_resource,
+            self.allocation_event_count, per_unit_peaks, self.logical_completions, self.crossed_external_or_opaque,
+            self.allocation_grants, self.allocation_last_uses, deliveries_by_counter, hbm_accounting, clock_steps,
+        )
+
+    def _additive_counter(self, name: _AdditiveCounter) -> Mapping[str, float]:
+        match name:
+            case "service_by_resource":
+                return self.service_by_resource
+            case "busy_by_resource":
+                return self.busy_by_resource
+            case "deliveries_by_counter":
+                return self.deliveries_by_counter
+            case "hbm_accounting":
+                return self.hbm_accounting
 
 
 @dataclass(frozen=True)
@@ -337,17 +402,17 @@ class RunCorrespondence:
 
     def __post_init__(self) -> None:
         _require_run_id(self.run_id)
-        for name in (
-            "phase_ordinal",
-            "phase_end_exclusive",
-            "next_issue_before",
-            "next_issue_after",
-            "retired_before",
-            "retired_after",
-            "tile_offset",
-            "finished_offset",
+        for name, value in (
+            ("phase_ordinal", self.phase_ordinal),
+            ("phase_end_exclusive", self.phase_end_exclusive),
+            ("next_issue_before", self.next_issue_before),
+            ("next_issue_after", self.next_issue_after),
+            ("retired_before", self.retired_before),
+            ("retired_after", self.retired_after),
+            ("tile_offset", self.tile_offset),
+            ("finished_offset", self.finished_offset),
         ):
-            _require_int(name, getattr(self, name))
+            _require_int(name, value)
         if self.next_issue_after != self.next_issue_before + self.tile_offset:
             raise PeriodicContractError(f"periodic_correspondence_issue_mismatch:{self.run_id}")
         if self.retired_after != self.retired_before + self.tile_offset:
@@ -369,7 +434,15 @@ class WindowTile:
 
 
 @dataclass(frozen=True)
-class CycleCorrespondence:
+class _CycleCorrespondenceFields:
+    runs: tuple[RunCorrespondence, ...]
+    window: tuple[WindowTile, ...]
+    event_sequence_offset: int
+    tile_offset_by_run: Mapping[Hashable, int]
+
+
+@dataclass(frozen=True)
+class CycleCorrespondence(_CycleCorrespondenceFields):
     """How live identity maps from the observed frontier to the skipped one.
 
     Event sequences of already-submitted live tasks are *not* rewritten: they
@@ -381,43 +454,39 @@ class CycleCorrespondence:
     move.
     """
 
-    runs: tuple[RunCorrespondence, ...]
-    window: tuple[WindowTile, ...]
-    event_sequence_offset: int
-    tile_offset_by_run: Mapping
-
     def __post_init__(self) -> None:
-        if not isinstance(self.runs, tuple):
+        runs = self.runs
+        window = self.window
+        event_sequence_offset = self.event_sequence_offset
+        tile_offset_by_run = self.tile_offset_by_run
+        if not isinstance(runs, tuple):
             raise PeriodicContractError("periodic_correspondence_runs_invalid")
-        if not isinstance(self.window, tuple):
+        if not isinstance(window, tuple):
             raise PeriodicContractError("periodic_correspondence_window_invalid")
         seen: set[Hashable] = set()
-        for run in self.runs:
+        for run in runs:
             if not isinstance(run, RunCorrespondence):
                 raise PeriodicContractError("periodic_correspondence_run_invalid")
             if run.run_id in seen:
                 raise PeriodicContractError(f"periodic_correspondence_duplicate_run:{run.run_id}")
             seen.add(run.run_id)
-        for tile in self.window:
+        for tile in window:
             if not isinstance(tile, WindowTile) or tile.run_id not in seen:
                 raise PeriodicContractError("periodic_correspondence_window_invalid")
-            run = next(item for item in self.runs if item.run_id == tile.run_id)
+            run = next(item for item in runs if item.run_id == tile.run_id)
             if tile.new_tile - tile.old_tile != run.tile_offset:
                 raise PeriodicContractError(f"periodic_correspondence_window_offset:{tile.run_id}")
-        _require_int("event_sequence_offset", self.event_sequence_offset)
+        _require_int("event_sequence_offset", event_sequence_offset)
 
-        def offset_check(key, value):
+        def offset_check(key: Hashable, value: int) -> int:
             _require_run_id(key, name="correspondence_run_id")
             return _require_int("tile_offset", value)
 
-        object.__setattr__(
-            self,
-            "tile_offset_by_run",
-            _freeze_map("tile_offset_by_run", self.tile_offset_by_run, value_check=offset_check),
-        )
-        for run in self.runs:
-            if self.tile_offset_by_run[run.run_id] != run.tile_offset:
+        tile_offset_by_run = _freeze_map("tile_offset_by_run", tile_offset_by_run, value_check=offset_check)
+        for run in runs:
+            if tile_offset_by_run[run.run_id] != run.tile_offset:
                 raise PeriodicContractError(f"periodic_correspondence_offset_mismatch:{run.run_id}")
+        _CycleCorrespondenceFields.__init__(self, runs, window, event_sequence_offset, tile_offset_by_run)
 
     def run(self, run_id: Hashable) -> RunCorrespondence:
         for item in self.runs:
@@ -427,7 +496,17 @@ class CycleCorrespondence:
 
 
 @dataclass(frozen=True)
-class CycleSkip:
+class _CycleSkipFields:
+    cycles: int
+    period: float
+    tile_strides_by_run: Mapping[Hashable, int]
+    seq_stride: int
+    delta: IntervalDelta
+    correspondence: CycleCorrespondence
+
+
+@dataclass(frozen=True)
+class CycleSkip(_CycleSkipFields):
     """A bounded, exact skip description; the adapter applies it explicitly.
 
     ``delta`` is the measured delta for **one** period.  Use
@@ -435,47 +514,39 @@ class CycleSkip:
     skip.  ``tile_strides_by_run`` and ``seq_stride`` are also per period.
     """
 
-    cycles: int
-    period: float
-    tile_strides_by_run: Mapping
-    seq_stride: int
-    delta: IntervalDelta
-    correspondence: CycleCorrespondence
-
     def __post_init__(self) -> None:
-        _require_int("cycles", self.cycles, minimum=1)
-        object.__setattr__(self, "period", _require_float("period", self.period, positive=True))
+        cycles = self.cycles
+        period = self.period
+        tile_strides_by_run = self.tile_strides_by_run
+        seq_stride = self.seq_stride
+        delta = self.delta
+        correspondence = self.correspondence
+        _require_int("cycles", cycles, minimum=1)
+        period = _require_float("period", period, positive=True)
 
-        def stride_check(key, value):
+        def stride_check(key: Hashable, value: int) -> int:
             _require_run_id(key, name="skip_run_id")
             return _require_int("tile_stride", value)
 
-        object.__setattr__(
-            self,
-            "tile_strides_by_run",
-            _freeze_map(
-                "tile_strides_by_run",
-                self.tile_strides_by_run,
-                value_check=stride_check,
-            ),
-        )
-        _require_int("seq_stride", self.seq_stride, minimum=1)
-        if not isinstance(self.delta, IntervalDelta):
+        tile_strides_by_run = _freeze_map("tile_strides_by_run", tile_strides_by_run, value_check=stride_check)
+        _require_int("seq_stride", seq_stride, minimum=1)
+        if not isinstance(delta, IntervalDelta):
             raise PeriodicContractError("periodic_skip_delta_invalid")
-        if not isinstance(self.correspondence, CycleCorrespondence):
+        if not isinstance(correspondence, CycleCorrespondence):
             raise PeriodicContractError("periodic_skip_correspondence_invalid")
-        if not _numeric_close(self.delta.dt, self.period):
+        if not _numeric_close(delta.dt, period):
             raise PeriodicContractError("periodic_skip_delta_period_mismatch")
-        if set(self.tile_strides_by_run) != {run.run_id for run in self.correspondence.runs}:
+        if set(tile_strides_by_run) != {run.run_id for run in correspondence.runs}:
             raise PeriodicContractError("periodic_skip_correspondence_cohort")
-        if not any(self.tile_strides_by_run.values()):
+        if not any(tile_strides_by_run.values()):
             raise PeriodicContractError("periodic_skip_without_tile_progress")
-        if self.correspondence.event_sequence_offset != (self.cycles * self.seq_stride):
+        if correspondence.event_sequence_offset != (cycles * seq_stride):
             raise PeriodicContractError("periodic_skip_sequence_offset_mismatch")
-        for run in self.correspondence.runs:
-            stride = self.tile_strides_by_run[run.run_id]
-            if run.tile_offset != self.cycles * stride:
+        for run in correspondence.runs:
+            stride = tile_strides_by_run[run.run_id]
+            if run.tile_offset != cycles * stride:
                 raise PeriodicContractError(f"periodic_skip_tile_offset_mismatch:{run.run_id}")
+        _CycleSkipFields.__init__(self, cycles, period, tile_strides_by_run, seq_stride, delta, correspondence)
 
     def total_delta(self) -> IntervalDelta:
         """Measured per-period delta multiplied by the exact skip count."""
@@ -484,6 +555,9 @@ class CycleSkip:
             run_id: (issued * scale, retired * scale)
             for run_id, (issued, retired) in self.delta.issued_retired_by_run.items()
         }
+        def scaled(amounts: Mapping[str, float]) -> dict[str, float]:
+            return {name: amount * scale for name, amount in amounts.items()}
+
         return IntervalDelta(
             dt=self.period * scale,
             issued_retired_by_run=issued,
@@ -494,8 +568,10 @@ class CycleSkip:
             crossed_external_or_opaque=False,
             allocation_grants=self.delta.allocation_grants * scale,
             allocation_last_uses=self.delta.allocation_last_uses * scale,
-            **{field: {name: amount * scale for name, amount in getattr(self.delta, field).items()}
-               for field in _ADDITIVE_COUNTERS},
+            service_by_resource=scaled(self.delta.service_by_resource),
+            busy_by_resource=scaled(self.delta.busy_by_resource),
+            deliveries_by_counter=scaled(self.delta.deliveries_by_counter),
+            hbm_accounting=scaled(self.delta.hbm_accounting),
         )
 
 

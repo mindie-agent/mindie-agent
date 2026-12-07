@@ -4,7 +4,6 @@ conditions:
   kernel_language: ascendc
   soc:
   - Ascend950
-  - Ascend310P
   - Ascend910B
   - Ascend910_93
   - Ascend950PR
@@ -41,7 +40,7 @@ provenance:
 related:
 - unit-add-rmsnorm-dynamic-quant-rope-cache-and-grad-sop
 - unit-cannbot-dsl-matmul-and-catlass-gemm-epilogue-sop
-revision: 1
+revision: 2
 schema: mindie-graded-unit/1
 status: active
 summary: Standard operating procedure for Ascend quantization and dequantization operators,

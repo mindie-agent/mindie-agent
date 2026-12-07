@@ -18,15 +18,18 @@
 """
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from typing import Any
+from collections.abc import Iterable, Mapping, Sequence
+from types import MappingProxyType
+from typing import TypedDict
 
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.operators import StateEffect
 
-from .engine_types import Event
+from .engine_types import Event, EventCallback
 
 _DEFAULT_STATE_VERSION_LIMIT = 64
+_NO_INITIAL_VERSIONS: Mapping[str, int] = MappingProxyType({})
 
 
 class FragmentContractError(ModelingError):
@@ -37,20 +40,24 @@ class UnsupportedFragmentSemantics(FragmentContractError):
     """A declared fragment feature is not executable by this slice."""
 
 
-_MISSING = object()
 _STATE_ACTIONS_WRITE = frozenset({"write", "commit", "rollback"})
 
 
-def _nonnegative_int(name: str, value: Any) -> int:
+def _nonnegative_int(name: str, value: int) -> int:
     if not isinstance(value, int) or isinstance(value, bool) or value < 0:
         raise FragmentContractError(f"{name}_invalid:{value!r}")
     return value
 
 
-def _version(value: Any, target: str) -> int:
+def _version(value: int, target: str) -> int:
     if not isinstance(value, int) or isinstance(value, bool) or value < 0:
         raise FragmentContractError(f"state_version_invalid:{target}:{value!r}")
     return value
+
+
+class StateSnapshot(TypedDict):
+    committed: dict[str, int]
+    live: dict[str, tuple[int, ...]]
 
 
 class StateLedger:
@@ -63,22 +70,22 @@ class StateLedger:
     long request history cannot grow this ledger without bound.
     """
 
-    def __init__(self, initial: Mapping[str, int] | None = None, *,
-                 version_limit: int = _DEFAULT_STATE_VERSION_LIMIT):
+    def __init__(self, initial: Mapping[str, int] = _NO_INITIAL_VERSIONS, *,
+                 version_limit: int = _DEFAULT_STATE_VERSION_LIMIT) -> None:
         self._committed: dict[str, int] = {}
         self._live: dict[str, set[int]] = {}
         #: Runtime root that adopted this ledger; a second root is an error.
-        self.runtime_uid: str | None = None
+        self.runtime_uid: Slot[str] = EMPTY_SLOT
         self.version_limit = max(2, _nonnegative_int(
             "state_version_limit", version_limit))
         # Same-timestamp concurrent commits compete deterministically by
         # (arbiter, sequence, version); causally later commits at the same
         # timestamp supersede their ancestor commits cleanly.
         self._pending: dict[tuple[str, float], dict[int, tuple[int, str, int]]] = {}
-        self._commit_base: dict[tuple[str, float], int | None] = {}
+        self._commit_base: dict[tuple[str, float], Slot[int]] = {}
         self._committed_at_t: dict[tuple[str, float], set[int]] = {}
         self._commit_counter = 0
-        self._causal_time: float | None = None
+        self._causal_time: Slot[float] = EMPTY_SLOT
         self._live_tokens: set[int] = set()
         self._event_commits: dict[int, set[int]] = {}
         self._events_by_token: dict[int, set[int]] = {}
@@ -87,23 +94,23 @@ class StateLedger:
         self._read_ancestors: dict[int, set[int]] = {}
         self._causal_stack: list[tuple[frozenset[int], set[int], int]] = []
         self._read_stack: list[int] = []
-        for target, version in dict(initial or {}).items():
+        for target, version in dict(initial).items():
             if not isinstance(target, str) or not target:
                 raise FragmentContractError("state_target_invalid")
             value = _version(version, target)
             self._committed[target] = value
             self._live[target] = {value}
 
-    def snapshot(self) -> dict[str, Any]:
+    def snapshot(self) -> StateSnapshot:
         return {
             "committed": dict(sorted(self._committed.items())),
             "live": {target: tuple(sorted(versions))
                      for target, versions in sorted(self._live.items())},
         }
 
-    def initialize(self, initial: Mapping[str, int] | None = None) -> None:
+    def initialize(self, initial: Mapping[str, int] = _NO_INITIAL_VERSIONS) -> None:
         """Seed targets that are not yet known; a different version conflicts."""
-        for target, version in dict(initial or {}).items():
+        for target, version in dict(initial).items():
             if not isinstance(target, str) or not target:
                 raise FragmentContractError("state_target_invalid")
             value = _version(version, target)
@@ -115,8 +122,9 @@ class StateLedger:
                 raise FragmentContractError(
                     f"state_ledger_conflict:{target}:{current}:{value}")
 
-    def committed_version(self, target: str) -> int | None:
-        return self._committed.get(target)
+    def committed_version(self, target: str) -> Slot[int]:
+        version = self._committed.get(target)
+        return Slot.of(version) if version is not None else EMPTY_SLOT
 
     def live_versions(self, target: str) -> tuple[int, ...]:
         return tuple(sorted(self._live.get(target, ())))
@@ -137,7 +145,7 @@ class StateLedger:
     def _note_event_predecessors(self, event_sequence: int, after: Event | Sequence[Event]) -> None:
         if not after:
             return
-        if after.__class__ is Event:
+        if isinstance(after, Event):
             self._event_preds[event_sequence] = (after.sequence,)
             return
         preds = tuple(pred.sequence for pred in after)
@@ -160,7 +168,7 @@ class StateLedger:
             self._record_event_commits(event_sequence, ancestors, at=at)
 
     def _inherit_event_commits(
-        self, event_sequence: int, after: Event | Sequence[Event], *, at: float,
+        self, event_sequence: int, after: Event | Iterable[Event], *, at: float,
     ) -> None:
         """Propagate active same-timestamp commits from completed predecessors."""
         if not after or (not self._event_commits and not self._causal_stack):
@@ -170,7 +178,7 @@ class StateLedger:
             return
         active_seq = self._causal_stack[-1][2] if self._causal_stack else -1
         ancestors: set[int] = set()
-        if after.__class__ is Event:
+        if isinstance(after, Event):
             seq = after.sequence
             tokens = self._event_commits.get(seq)
             if tokens:
@@ -218,7 +226,7 @@ class StateLedger:
                 self._record_event_commits(wseq, tokens, at=at)
 
     def _collect_causal_ancestors(
-        self, predecessors: Sequence[Any], *, at: float,
+        self, predecessors: Sequence[Event], *, at: float,
     ) -> frozenset[int]:
         self._prune(at)
         if not predecessors or not self._event_commits:
@@ -255,7 +263,7 @@ class StateLedger:
         for seq in event_sequences:
             self._record_event_commits(seq, combined, at=at)
 
-    def _run_read_scope(self, event_sequence: int, callback, event) -> None:
+    def _run_read_scope(self, event_sequence: int, callback: EventCallback, event: Event) -> None:
         self._read_stack.append(event_sequence)
         try:
             callback(event)
@@ -263,7 +271,7 @@ class StateLedger:
             self._read_stack.pop()
 
     def _run_causal_scope(
-        self, ancestors: frozenset[int], callback, event, *, at: float,
+        self, ancestors: frozenset[int], callback: EventCallback, event: Event, *, at: float,
     ) -> frozenset[int]:
         self._prune(at)
         emitted: set[int] = set()
@@ -274,14 +282,14 @@ class StateLedger:
             self._causal_stack.pop()
         return frozenset(emitted)
 
-    def check_read(self, target: str, version: int | None, *, at: float) -> int:
+    def check_read(self, target: str, version: Slot[int], *, at: float) -> int:
         self._prune(at)
         current = self._committed.get(target)
-        if version is None:
+        if not version.present:
             if current is None:
                 raise FragmentContractError(f"state_target_uninitialized:{target}")
             return current
-        value = _version(version, target)
+        value = _version(version.value, target)
         if value == current or value in self._live.get(target, ()):
             if self._read_stack:
                 intro = self._introduced_commits.get((target, at, value))
@@ -298,7 +306,7 @@ class StateLedger:
     def apply(
         self, effects: Sequence[StateEffect], *, at: float,
         sequence: int, causal_ancestors: Sequence[int] = (),
-    ) -> dict[str, Any]:
+    ) -> StateSnapshot:
         self._prune(at)
         incoming: set[int] = {tok for tok in causal_ancestors if tok in self._live_tokens}
         if self._causal_stack:
@@ -319,9 +327,8 @@ class StateLedger:
             live = self._live.setdefault(target, set())
             if action == "write":
                 key = target, at
-                base = (self._commit_base[key]
-                        if key in self._commit_base
-                        else self._committed.get(target))
+                base = (self._commit_base[key] if key in self._commit_base
+                        else self.committed_version(target))
                 records = self._pending.get(key)
                 if records and incoming_frozen:
                     sup_versions = [
@@ -329,15 +336,15 @@ class StateLedger:
                     ]
                     if sup_versions:
                         sup_max = max(sup_versions)
-                        base = sup_max if base is None else max(base, sup_max)
+                        base = Slot.of(max(base.value_or(sup_max), sup_max))
                 current = self._committed.get(target)
-                version = effect.version
+                version = (effect.version.value if effect.version.present else None)
                 if version is None:
                     version = 1 if current is None else current + 1
                 version = _version(version, target)
-                if base is not None and version < base:
+                if base.present and version < base.value:
                     raise FragmentContractError(
-                        f"state_write_behind_committed:{target}:{version}:{base}")
+                        f"state_write_behind_committed:{target}:{version}:{base.value}")
                 if version not in live:
                     newly_written.setdefault(target, set()).add(version)
                 live.add(version)
@@ -346,7 +353,7 @@ class StateLedger:
                         f"state_live_versions_exceeded:{target}:"
                         f"{len(live)}:{self.version_limit}")
                 continue
-            version = effect.version
+            version = (effect.version.value if effect.version.present else None)
             if version is None:
                 raise FragmentContractError(f"state_effect_version_missing:{target}")
             version = _version(version, target)
@@ -382,17 +389,15 @@ class StateLedger:
         base = (
             self._commit_base[key]
             if key in self._commit_base
-            else self._committed.get(target)
+            else self.committed_version(target)
         )
         effective_prev = base
         if superseded_versions:
             sup_max = max(superseded_versions)
-            effective_prev = (
-                sup_max if effective_prev is None else max(effective_prev, sup_max)
-            )
-        if effective_prev is not None and version < effective_prev:
+            effective_prev = Slot.of(max(effective_prev.value_or(sup_max), sup_max))
+        if effective_prev.present and version < effective_prev.value:
             raise FragmentContractError(
-                f"state_commit_behind_committed:{target}:{version}:{effective_prev}")
+                f"state_commit_behind_committed:{target}:{version}:{effective_prev.value}")
         distinct_versions = {rec[0] for rec in surviving.values()} | {version}
         competing = len(distinct_versions) > 1
         has_empty_arbiter = (not arbiter) or any(
@@ -411,8 +416,8 @@ class StateLedger:
         surviving[token] = (version, arbiter, sequence)
         self._pending[key] = surviving
         hist = self._committed_at_t.setdefault(key, set())
-        if base is not None:
-            hist.add(base)
+        if base.present:
+            hist.add(base.value)
         hist.add(version)
         if len(surviving) == 1:
             self._committed[target] = version
@@ -428,24 +433,26 @@ class StateLedger:
                     self._introduced_commits.pop((target, at, old_v), None)
             self._retain(target, version, self._commit_base[key])
             return token
-        winner = max(surviving.values(),
-                     key=lambda rec: (rec[1], rec[2], rec[0]))
+        def arbitration_key(record: tuple[int, str, int]) -> tuple[str, int, int]:
+            return record[1], record[2], record[0]
+
+        winner = max(surviving.values(), key=arbitration_key)
         self._committed[target] = winner[0]
         self._retain(target, winner[0], self._commit_base[key])
         return token
 
-    def _retain(self, target: str, version: int, previous: int | None,
+    def _retain(self, target: str, version: int, previous: Slot[int],
                 *, closing: bool = False) -> None:
         live = self._live.setdefault(target, set())
         keep = {version}
-        if previous is not None and (closing or previous in live):
-            keep.add(previous)
+        if previous.present and (closing or previous.value in live):
+            keep.add(previous.value)
         if closing:
             keep.update(item for item in live if item >= version)
-        elif previous is not None:
+        elif previous.present:
             # Keep every live version at or ahead of the pre-commit base until a
             # later timestamp so same-time competing commits stay live.
-            keep.update(item for item in live if item >= previous)
+            keep.update(item for item in live if item >= previous.value)
         else:
             # Uninitialized target: defer pruning lower candidates until this
             # timestamp closes so a same-time higher-arbiter commit to a lower
@@ -458,7 +465,7 @@ class StateLedger:
         self._live[target] = keep
 
     def _prune(self, at: float) -> None:
-        if (self._causal_time == at and not self._pending
+        if (self._causal_time.present and self._causal_time.value == at and not self._pending
                 and not self._committed_at_t and not self._commit_base):
             return
         if self._pending:
@@ -478,7 +485,7 @@ class StateLedger:
                 committed = self._committed.get(target)
                 if committed is not None:
                     self._retain(target, committed, previous, closing=True)
-        if self._causal_time is None or at > self._causal_time:
+        if not self._causal_time.present or at > self._causal_time.value:
             if self._live_tokens:
                 self._live_tokens.clear()
             if self._event_commits:
@@ -489,4 +496,4 @@ class StateLedger:
                 self._introduced_commits.clear()
             if self._read_ancestors:
                 self._read_ancestors.clear()
-            self._causal_time = at
+            self._causal_time = Slot.of(at)

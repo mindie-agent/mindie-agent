@@ -61,7 +61,7 @@ from mindie_agent.core.ascend_env import candidate_cann_roots, preferred_cann_ar
 from mindie_agent.core.io import retire_to_trash, staged_atomic_publish, sweep_trash
 from mindie_agent.core.outcome import Deadline
 from mindie_agent.core.process import ProcessSpec, run_owned
-from mindie_agent.profiler.sources import _host_exec
+from mindie_agent.profiler.sources import _dfx_trace, _host_exec
 from mindie_agent.profiler.sources.events import (
     ProfilerError,
     ProfilerLockTimeoutError,
@@ -80,6 +80,18 @@ _BUILD_LOCK_NAME = ".cann_abi_build.lock"
 _SHIM_TMP_GLOBS = ("*.tmp.*", f".{_SHIM_GLOB}.*.tmp")
 _SHIM_STAGE_GLOB = f".{_SHIM_GLOB}.tmp.*"
 _BUILD_TRASH_NAME = ".cann_abi_trash"
+_INJECTION_SYMBOLS = ("aclrtApiInjectionSetFunc", "aclrtApiInjectionGetFunc")
+_PROFILER_SYMBOLS = {
+    "fast": (
+        "msptiSubscribe", "msptiUnsubscribe", "msptiActivityRegisterCallbacks",
+        "msptiActivityEnable", "msptiActivityDisable", "msptiActivityGetNextRecord",
+        "msptiActivityFlushAll", "msptiGetTimestamp",
+    ),
+    "deep": (
+        "aclprofInit", "aclprofFinalize", "aclprofCreateConfig",
+        "aclprofDestroyConfig", "aclprofStart", "aclprofStop",
+    ),
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -188,15 +200,29 @@ def _validate_cann9_root(
         ),
     )
     mspti_dirs = (resolved_root / "tools" / "mspti", arch_dir / "tools" / "mspti")
+    mspti_inc_candidates = (
+        *(path / "include" for path in mspti_dirs),
+        arch_dir / "include",
+        resolved_root / "include",
+    )
     mspti_include_dir = next(
-        (path / "include" for path in mspti_dirs if (path / "include" / "mspti.h").is_file()),
+        (inc for inc in mspti_inc_candidates if (inc / "mspti.h").is_file()),
         mspti_dirs[0] / "include",
     )
     libascendcl_so = arch_dir / "lib64" / "libascendcl.so"
     libmsprofiler_so = arch_dir / "lib64" / "libmsprofiler.so"
-    mspti_libs = tuple(path / "lib64" / "libmspti.so" for path in mspti_dirs)
+    mspti_libs = (
+        *(path / "lib64" / "libmspti.so" for path in mspti_dirs),
+        arch_dir / "lib64" / "libmspti.so",
+        resolved_root / "lib64" / "libmspti.so",
+    )
     libmspti_so = next((path for path in mspti_libs if path.is_file()), mspti_libs[0])
-    msprof_bin = resolved_root / "tools" / "profiler" / "bin" / "msprof"
+    msprof_candidates = (
+        resolved_root / "tools" / "profiler" / "bin" / "msprof",
+        arch_dir / "bin" / "msprof",
+        resolved_root / "bin" / "msprof",
+    )
+    msprof_bin = next((path for path in msprof_candidates if path.is_file()), msprof_candidates[0])
 
     return Cann9Installation(
         cann_root=resolved_root,
@@ -276,7 +302,7 @@ def capability_matrix(
     *,
     gear: str = "fast",
     allow_host_msprof: bool = True,
-    probe_timeout_s: float = 2.5,
+    probe_timeout_s: float = 10.0,
 ) -> dict[str, object]:
     """Select a backend for one gear using an isolated, bounded runtime ABI probe."""
     require_linux_capture()
@@ -302,13 +328,7 @@ def capability_matrix(
     profiler_header = acl / "acl_prof.h"
     deep = gear.strip().lower() in {"deep", "l2", "gear2", "aclprof"}
     backend = install.libmsprofiler_so if deep else install.libmspti_so
-    symbols = (
-        ("aclprofInit", "aclprofCreateConfig", "aclprofStart", "aclprofStop")
-        if deep else (
-            "msptiSubscribe", "msptiActivityRegisterCallbacks", "msptiActivityEnable",
-            "msptiActivityGetNextRecord", "msptiActivityFlushAll", "msptiGetTimestamp",
-        )
-    )
+    symbols = _PROFILER_SYMBOLS["deep" if deep else "fast"]
     paths = (
         acl / "acl_rt.h", profiler_header, install.mspti_include_dir / "mspti.h",
         install.libascendcl_so, backend,
@@ -323,6 +343,7 @@ def capability_matrix(
             return {**result, "probe_reason": f"{profiler_header} lacks ACL_PROF_AICORE_SHAPE"}
 
         probe_env = build_cann_runtime_env(install)
+        probe_env.pop("LD_PRELOAD", None)
         probe = run_owned(ProcessSpec(
             argv=(sys.executable, "-I", "-S", "-c",
                   "import ctypes, sys; lib = ctypes.CDLL(sys.argv[1]); "
@@ -465,6 +486,61 @@ def shim_source_path() -> Path:
     return path
 
 
+def validate_shim_lru_max(limit: int) -> None:
+    if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= SHIM_CACHE_MAX_ENTRIES:
+        raise ProfilerUsageError(f"--shim-lru-max must be in 1..{SHIM_CACHE_MAX_ENTRIES}, got {limit!r}")
+
+
+def _shim_sources() -> tuple[Path, bytes, bytes]:
+    source = shim_source_path()
+    header = source.with_name(SHIM_HEADER_FILENAME)
+    if not header.is_file():
+        raise ProfilerError(f"missing native capture C header: {header}")
+    source_bytes, header_bytes = source.read_bytes(), header.read_bytes()
+    if not source_bytes.strip() or not header_bytes.strip():
+        raise ProfilerError("empty packaged native capture C source or header")
+    return source, source_bytes, header_bytes
+
+
+def check_capture_shim(
+    cann_root: str | None = None, *, gear: str = "fast",
+) -> dict[str, object]:
+    """Check packaged sources offline and probe the toolkit ABI when present."""
+    from .native_capture_shm import MINDIE_CAPTURE_ABI_VERSION
+
+    source, source_bytes, header_bytes = _shim_sources()
+    symbols = (*_INJECTION_SYMBOLS, *_PROFILER_SYMBOLS[gear])
+    header_version = re.search(rb"(?m)^#define\s+MINDIE_CAPTURE_ABI_VERSION\s+(\d+)[uU]?\s*$", header_bytes)
+    if not header_version or int(header_version[1]) != MINDIE_CAPTURE_ABI_VERSION:
+        raise ProfilerError("packaged capture shim shared-memory ABI version does not match the controller")
+    if f'#include "{SHIM_HEADER_FILENAME}"'.encode() not in source_bytes:
+        raise ProfilerError("packaged capture shim source omits its ABI header")
+    if missing := [name for name in symbols if name.encode() not in source_bytes + header_bytes]:
+        raise ProfilerError(f"packaged capture shim source omits required symbols: {', '.join(missing)}")
+    result: dict[str, object] = {
+        "schema_version": "mindie-profiler-shim-check/1", "gear": gear,
+        "shim_abi_version": SHIM_ABI_VERSION,
+        "shared_memory_abi_version": MINDIE_CAPTURE_ABI_VERSION,
+        "required_symbols": list(symbols),
+        "source_sha256": {
+            source.name: hashlib.sha256(source_bytes).hexdigest(),
+            SHIM_HEADER_FILENAME: hashlib.sha256(header_bytes).hexdigest(),
+        },
+    }
+    try:
+        install = discover_cann9(cann_root)
+    except ProfilerUsageError as exc:
+        if cann_root is not None:
+            raise
+        result.update(abi_status="unavailable", native_shim=False, probe_reason=str(exc))
+    else:
+        capability = capability_matrix(install, gear=gear, allow_host_msprof=cann_root is None)
+        native = capability["native_shim"]
+        result.update(capability, abi_status="verified" if native else "failed")
+    result["ok"] = result["abi_status"] != "failed"
+    return result
+
+
 def resolve_shim_compiler(compiler: str) -> str:
     candidates = ("gcc", "cc", "clang") if compiler == "gcc" else (compiler,)
     for candidate in candidates:
@@ -514,7 +590,8 @@ def _sweep_stale_temporaries(target_dir: Path) -> None:
                     retire_to_trash(stale, trash_dir)
             except TimeoutError:
                 raise
-            except OSError:
+            except OSError as exc:
+                _dfx_trace.record_degraded("capture_shim_stale_cleanup_failed", str(exc))
                 continue
     sweep_trash(trash_dir)
 
@@ -524,7 +601,8 @@ def _is_nonempty_file(path: Path) -> bool:
         return path.is_file() and path.stat().st_size > 0
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        _dfx_trace.record_degraded("capture_shim_file_probe_failed", str(exc))
         return False
 
 
@@ -536,7 +614,8 @@ def _list_published_shims(target_dir: Path) -> list[Path]:
                 published.append(candidate)
         except TimeoutError:
             raise
-        except OSError:
+        except OSError as exc:
+            _dfx_trace.record_degraded("capture_shim_candidate_probe_failed", str(exc))
             continue
     return published
 
@@ -567,7 +646,8 @@ def _prune_shim_cache(
             return path.stat().st_mtime_ns
         except TimeoutError:
             raise
-        except OSError:
+        except OSError as exc:
+            _dfx_trace.record_degraded("capture_shim_mtime_probe_failed", str(exc))
             return 0
 
     others.sort(key=_mtime)
@@ -577,7 +657,8 @@ def _prune_shim_cache(
             victim.unlink(missing_ok=True)
         except TimeoutError:
             raise
-        except OSError:
+        except OSError as exc:
+            _dfx_trace.record_degraded("capture_shim_prune_failed", str(exc))
             continue
 
 
@@ -664,8 +745,8 @@ def _touch_shim_recency(path: Path) -> None:
         os.utime(path, None)
     except TimeoutError:
         raise
-    except OSError:
-        pass
+    except OSError as exc:
+        _dfx_trace.record_degraded("capture_shim_recency_update_failed", str(exc))
 
 
 def ensure_capture_shim_binary(
@@ -684,8 +765,7 @@ def ensure_capture_shim_binary(
     require_linux_capture()
     if not math.isfinite(timeout_s) or timeout_s <= 0:
         raise ProfilerUsageError(f"compiler timeout_s must be > 0, got {timeout_s}")
-    if not isinstance(shim_lru_max, int) or isinstance(shim_lru_max, bool) or shim_lru_max < 1:
-        raise ProfilerUsageError(f"shim_lru_max must be a positive integer, got {shim_lru_max!r}")
+    validate_shim_lru_max(shim_lru_max)
     build_deadline = Deadline.from_timeout(timeout_s, cleanup_grace_s=0.0)
     if deadline is not None:
         build_deadline = build_deadline.tighter(Deadline.from_monotonic(deadline.deadline_monotonic))
@@ -697,17 +777,8 @@ def ensure_capture_shim_binary(
         if (gear or "fast").strip().lower() in {"fast", "l0", "l1", "gear1", "mspti"}
         else "deep"
     )
-    src_path = shim_source_path()
-    hdr_path = src_path.with_name(SHIM_HEADER_FILENAME)
-    if not hdr_path.is_file():
-        raise ProfilerError(f"missing native capture C header: {hdr_path}")
-    source_bytes = (
-        gear_tag.encode("utf-8")
-        + b"\0"
-        + src_path.read_bytes()
-        + b"\0"
-        + hdr_path.read_bytes()
-    )
+    src_path, source, header = _shim_sources()
+    source_bytes = gear_tag.encode("utf-8") + b"\0" + source + b"\0" + header
     cache_key = compute_shim_cache_key(install, source_bytes, compiler=compiler, gear_tag=gear_tag)
     target_dir = (
         Path(cache_root).expanduser().resolve()

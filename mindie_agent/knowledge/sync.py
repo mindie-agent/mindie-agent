@@ -30,6 +30,7 @@ import json
 import os
 import shutil
 import stat
+import sys
 import tempfile
 import time
 import urllib.error
@@ -181,21 +182,27 @@ def _rmtree_win_safe(path: Path) -> None:
             func(target_path)
         except TimeoutError:
             raise
-        except OSError:
-            pass
+        except OSError as exc:
+            record_degraded("corpus_cleanup_failed", f"{type(exc).__name__}: {target_path}")
 
     try:
-        shutil.rmtree(ext_target, onexc=_on_rm_error)
-    except TypeError:
-        shutil.rmtree(ext_target, onerror=_on_rm_error)
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(ext_target, onexc=_on_rm_error)
+        else:
+            shutil.rmtree(ext_target, onerror=_on_rm_error)
+    except FileNotFoundError:
+        if os.path.lexists(ext_target):
+            raise
     except TimeoutError:
         raise
-    except OSError:
-        shutil.rmtree(ext_target, ignore_errors=True)
+    except OSError as exc:
+        record_degraded("corpus_cleanup_failed", f"{type(exc).__name__}: {ext_target}")
 
 
 def _validate_staged_corpus(stage_dir: Path) -> tuple[str, VocabBundle, dict[str, GradedUnit]]:
     ext_stage = Path(to_win_extended_path(stage_dir))
+    compact = load_compact_feed_manifest(stage_dir)
+    logical_paths = {physical: logical for logical, physical in compact[0].items()} if compact is not None else {}
     for dirpath, dirnames, filenames in os.walk(str(ext_stage), followlinks=False):
         for dname in dirnames:
             dpath = Path(dirpath) / dname
@@ -206,7 +213,8 @@ def _validate_staged_corpus(stage_dir: Path) -> tuple[str, VocabBundle, dict[str
             if fpath.is_symlink():
                 raise ValueError(f"Symlink forbidden in synced corpus: {fpath}")
             if fpath.suffix.lower() in _FORBIDDEN_SCRIPTS:
-                raise ValueError(f"Executable/script file forbidden in synced corpus: {fpath.name}")
+                relative = fpath.relative_to(ext_stage).as_posix()
+                raise ValueError(f"Executable/script file forbidden in synced corpus: {logical_paths.get(relative, relative)}")
 
     manifest_path = stage_dir / "corpus-manifest.json"
     if not Path(to_win_extended_path(manifest_path)).is_file():
@@ -217,7 +225,6 @@ def _validate_staged_corpus(stage_dir: Path) -> tuple[str, VocabBundle, dict[str
     manifest = json.loads(m_res.data.decode("utf-8"))
     if not isinstance(manifest, Mapping) or manifest.get("schema") != CORPUS_SCHEMA_VERSION:
         raise ValueError(f"Invalid corpus-manifest.json schema: {manifest!r}")
-    compact = load_compact_feed_manifest(stage_dir)
     compact_dirs = compact[1] if compact is not None else frozenset()
     for key in ("nodes_dir", "vocab_dir", "evidence_dir"):
         rel = str(manifest.get(key, "")).strip()
@@ -466,6 +473,6 @@ def run_sync(
     except (urllib.error.URLError, OSError, RuntimeError) as exc:
         code, message = "sync_transport_failed", str(exc)
 
-    if offline_bundle is None or db_path.exists():
+    if offline_bundle is None:
         _record_backoff(store, message, budget)
     return _fail(code, message)

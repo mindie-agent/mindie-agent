@@ -32,10 +32,11 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any
+from typing import Protocol, TypedDict, runtime_checkable
 
 from mindie_agent.sim.prediction.runtime.exposed_intervals import service_role
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.json_wire import JsonTree
 
 from ..runtime.exposed_clocks import (
     ROLE_COMMUNICATION as ROLE_COMMUNICATION,
@@ -61,6 +62,7 @@ from ..runtime.exposed_clocks import (
 from ..runtime.exposed_clocks import (
     StageDescriptor as StageDescriptor,
 )
+from ..runtime.stage import Program, Stage
 
 MEMORY_RESOURCES = frozenset({"hbm", "mte2", "mte2_aic", "mte2_aiv", "mte3"})
 COMMUNICATION_RESOURCES = frozenset({"link"})
@@ -86,13 +88,32 @@ def _resource_role(name: str) -> str:
     return ROLE_CONTROL
 
 
-def _role_times(work: Mapping[str, float], rates: Mapping[str, float]) -> dict[str, float]:
+class _RoleTimes(TypedDict):
+    cube_ms: float
+    vector_ms: float
+    memory_ms: float
+    communication_ms: float
+
+
+@runtime_checkable
+class _StagedProgram(Protocol):
+    @property
+    def stages(self) -> tuple[Stage, ...]: ...
+
+
+@runtime_checkable
+class _MinimumProvenance(Protocol):
+    @property
+    def minimum_provenance(self) -> JsonTree: ...
+
+
+def _role_times(work: Mapping[str, float], rates: Mapping[str, float]) -> _RoleTimes:
     cube = vector = memory = communication = 0.0
-    for name, amount in dict(work or {}).items():
+    for name, amount in work.items():
         value = float(amount)
         if value <= 0.0:
             continue
-        rate = float(dict(rates or {}).get(name, 0.0))
+        rate = rates.get(name, 0.0)
         if rate <= 0.0:
             raise ModelingError(f"exposed_stage_rate_missing:{name}")
         service = value / rate
@@ -113,14 +134,14 @@ def _role_times(work: Mapping[str, float], rates: Mapping[str, float]) -> dict[s
 
 
 def descriptor_for_stage(
-    stage: Any, rates: Mapping[str, float], *,
+    stage: Stage, rates: Mapping[str, float], *,
     minimum_ms: float = 0.0, minimum_opaque: bool = False,
 ) -> StageDescriptor:
     """Derive a stage descriptor from its declared work and service rates."""
-    times = _role_times(getattr(stage, "work", {}) or {}, rates)
-    latency = float(getattr(stage, "latency", 0.0) or 0.0)
+    times = _role_times(stage.work, rates)
+    latency = stage.latency
     control = float(minimum_ms or 0.0) + max(0.0, latency)
-    coupled = bool(getattr(stage, "coupled", False))
+    coupled = stage.coupled
     if coupled:
         role = ROLE_COUPLED
     elif times["cube_ms"] > 0.0:
@@ -136,23 +157,24 @@ def descriptor_for_stage(
     return StageDescriptor(
         role=role, control_ms=control,
         opaque_control_ms=(control if minimum_opaque else 0.0),
-        serial_after=tuple(getattr(stage, "after", ()) or ()),
+        serial_after=stage.after,
         **times)
 
 
 def program_descriptors(
-    program: Any, rates: Mapping[str, float], *,
+    program: Program | _StagedProgram, rates: Mapping[str, float], *,
     minimum_ms: float = 0.0,
 ) -> tuple[StageDescriptor, ...]:
     """Describe every stage of one executable program in declaration order."""
-    stages = tuple(getattr(program, "stages", ()) or ())
+    stages = program.stages if isinstance(program, _StagedProgram) else ()
     total_minimum = float(minimum_ms or 0.0)
+    minimum_opaque = isinstance(program, _MinimumProvenance) and bool(program.minimum_provenance)
     descriptors = []
     for index, stage in enumerate(stages):
         descriptors.append(descriptor_for_stage(
             stage, rates,
-            minimum_ms=(total_minimum if index == 0.0 else 0.0),
-            minimum_opaque=bool(getattr(program, "minimum_provenance", None)),
+            minimum_ms=(total_minimum if index == 0 else 0.0),
+            minimum_opaque=minimum_opaque,
         ))
     if not stages and total_minimum > 0.0:
         descriptors.append(StageDescriptor(
@@ -161,8 +183,8 @@ def program_descriptors(
 
 
 def declarations_from_program(
-    program: Any, rates: Mapping[str, float], *, minimum_ms: float = 0.0,
-) -> tuple[dict[str, Any], ...]:
+    program: Program | _StagedProgram, rates: Mapping[str, float], *, minimum_ms: float = 0.0,
+) -> tuple[dict[str, JsonTree], ...]:
     """Serializable form of every stage descriptor."""
     return tuple({
         "role": item.role,

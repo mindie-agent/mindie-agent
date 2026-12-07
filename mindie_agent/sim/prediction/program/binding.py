@@ -23,24 +23,48 @@
 """
 from __future__ import annotations
 
-import json
 import math
-from dataclasses import dataclass, field, replace
-from typing import Any, Callable, Mapping, Protocol, Sequence, runtime_checkable
+from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
+from contextlib import suppress
+from dataclasses import InitVar, dataclass, field, replace
+from enum import Enum
+from types import MappingProxyType
+from typing import (
+    TYPE_CHECKING,
+    Final,
+    Literal,
+    Protocol,
+    Self,
+    TypeAlias,
+    TypedDict,
+    runtime_checkable,
+)
 
+from mindie_agent.sim.ir.bindings import PrimitiveBandKey, PrimitiveTableBinding
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonValue, Slot
+from mindie_agent.sim.primitives.schema import PrimitiveCell, PrimitiveTable
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.datapath import DatapathCapabilitySpec
 from mindie_agent.sim.schema.hardware import NATIVE_WORK_UNITS
+from mindie_agent.sim.schema.hardware_links import TransportOptions
+from mindie_agent.sim.schema.json_codec import FrozenJsonMapping, FrozenJsonValue, freeze_json
+from mindie_agent.sim.schema.json_wire import is_wire_null, project_json
+from mindie_agent.sim.schema.operators import OpSpec, Work
 
 from ..engine import Allocation
 from ..ownership import unit_group
-from ..runtime.memory_physics import (
+from ..runtime.contracts import JsonField, project_json_fields, snapshot_json_fields
+from ..runtime.l2_residency import (
     AdmissionMemoryView,
+    bind_memory_access,
+    cache_policy_for_arch,
+    primitive_working_set_sweep,
+)
+from ..runtime.memory_physics import (
     BoundAccess,
     BurstTurnRule,
     HbmBusSpec,
     MemoryAccessPattern,
-    bind_memory_access,
-    cache_policy_for_arch,
 )
 from ..runtime.prepared_terms import (
     BoundVectorOp,
@@ -49,20 +73,185 @@ from ..runtime.prepared_terms import (
 )
 from .stages import KernelProgram, ParallelProgram, Program, Stage
 
+if TYPE_CHECKING:
+    from mindie_agent.sim.ir.feature_plan import CaptureSegmentKey
+    from mindie_agent.sim.schema.compute_arch import ComputeArchSpec
+    from mindie_agent.sim.schema.device_input import MemoryAccessBurstPenalty
+    from mindie_agent.sim.schema.invocation import InvocationTiming
+    from mindie_agent.sim.schema.physical_mechanisms import PhysicalMechanismSpec
+    from mindie_agent.sim.schema.workload import RequestView
+
+    from ..collectives.band_plan import BandCollectivePlan
+    from ..collectives.direct_peer import DirectMeshPlan
+    from ..runtime.tile_solver import LiveBufferSpec, OwnerPoolPeak
+    from ..streams import StreamOwners
+
 _MS_PER_SECOND = 1000.0
-_DATACOPY_PRIMITIVE = "P01_datacopy"
+_DATACOPY_PRIMITIVE: Final = "P01_datacopy"
 
 
-def _burst_rule(item) -> BurstTurnRule:
+_MetadataValue: TypeAlias = (
+    "CaptureSegmentKey | Hashable | Sequence[_MetadataValue] | Mapping[str, _MetadataValue]"
+)
+
+class _ServiceCurve(Protocol):
+    @property
+    def model_id(self) -> str: ...
+    @property
+    def resource(self) -> str: ...
+    @property
+    def work_unit(self) -> str: ...
+    @property
+    def boundary(self) -> str: ...
+    @property
+    def active_units(self) -> int: ...
+    def to_dict(self) -> Mapping[str, _MetadataValue]: ...
+
+
+class _ServiceRecorder(Protocol):
+    def __call__(self, curve: _ServiceCurve, basis: str, /, *, capacity_limited: bool = False) -> None: ...
+
+
+@runtime_checkable
+class _HbmAlpha(Protocol):
+    hbm_rw_alpha: float
+
+
+_TransportSlot: TypeAlias = Slot[float | str]
+_IdentityValue: TypeAlias = (
+    "TransportOptions | Mapping[str, _IdentityValue] | Sequence[_IdentityValue] "
+    "| JsonValue | FrozenJsonValue | None"
+)
+_IdentityData: TypeAlias = "_IdentityMap | _IdentitySequence | TransportOptions | JsonNull | bool | int | float | str | None"
+
+
+class _TransportProjection(TypedDict):
+    chunk_bytes: _TransportSlot
+    hop_startup_us: float
+    receive_capacity_bytes: list[list[float]]
+    receive_buffer_ids: list[list[int | str]]
+    receive_capacity_bytes_per_peer: _TransportSlot
+    receive_buffer_id: _TransportSlot
+    max_inflight_per_rank: _TransportSlot
+    max_physical_chunks: _TransportSlot
+
+
+_IdentityProjection: TypeAlias = (
+    "_IdentityValue | _TransportProjection | Mapping[str, _IdentityProjection] | Sequence[_IdentityProjection]"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _IdentityField:
+    name: str
+    value: _IdentityData
+
+
+@dataclass(frozen=True, slots=True)
+class _IdentityMap:
+    fields: tuple[_IdentityField, ...]
+    form: Literal["dict", "frozen", "readonly"] = "dict"
+
+
+@dataclass(frozen=True, slots=True)
+class _IdentitySequence:
+    items: tuple[_IdentityData, ...]
+    form: Literal["list", "tuple"]
+
+
+def _snapshot_identity(value: _IdentityValue) -> _IdentityData:
+    match value:
+        case FrozenJsonMapping():
+            return _IdentityMap(_snapshot_identity_fields(value), "frozen")
+        case dict():
+            return _IdentityMap(_snapshot_identity_fields(value))
+        case Mapping():
+            return _IdentityMap(_snapshot_identity_fields(value), "readonly")
+        case list():
+            return _IdentitySequence(tuple(_snapshot_identity(item) for item in value), "list")
+        case str():
+            return value
+        case Sequence():
+            return _IdentitySequence(tuple(_snapshot_identity(item) for item in value), "tuple")
+        case _:
+            return value
+
+
+def _snapshot_identity_fields(
+    values: Mapping[str, _IdentityValue],
+) -> tuple[_IdentityField, ...]:
+    return tuple(_IdentityField(key, _snapshot_identity(value)) for key, value in values.items())
+
+
+def _project_identity(value: _IdentityData) -> _IdentityValue:
+    match value:
+        case _IdentityMap():
+            fields = _project_identity_fields(value.fields)
+            if value.form == "frozen":
+                return FrozenJsonMapping({key: freeze_json(project_json(item)) for key, item in fields.items()})
+            if value.form == "readonly":
+                return MappingProxyType(fields)
+            return fields
+        case _IdentitySequence():
+            items = tuple(_project_identity(item) for item in value.items)
+            return list(items) if value.form == "list" else items
+        case _:
+            return value
+
+
+def _project_identity_fields(fields: tuple[_IdentityField, ...]) -> dict[str, _IdentityValue]:
+    return {row.name: _project_identity(row.value) for row in fields}
+
+
+@dataclass(frozen=True, slots=True)
+class _DerivedTransportIdentity:
+    options: _IdentityData
+
+
+@dataclass(frozen=True, slots=True)
+class _StoreQueue:
+    name: str
+    fields: tuple[JsonField, ...]
+
+
+class _RecipeInput(Enum):
+    OMITTED = 0
+
+
+def _burst_rule(item: BurstTurnRule | MemoryAccessBurstPenalty | Mapping[str, JsonValue | FrozenJsonValue]) -> BurstTurnRule:
     if isinstance(item, BurstTurnRule):
         return item
     if not isinstance(item, Mapping):
         item = item.to_dict()
-    return BurstTurnRule(
-        item.get("min_row_bytes", 0), item.get("max_row_bytes"),
-        item.get("min_stride_bytes", 0), item.get("max_stride_bytes"),
-        item["penalty_bytes"], item.get("evidence_id", ""),
-    )
+    max_row = item.get("max_row_bytes", JsonNull.NULL)
+    max_stride = item.get("max_stride_bytes", JsonNull.NULL)
+    min_row = item.get("min_row_bytes", 0)
+    min_stride = item.get("min_stride_bytes", 0)
+    if TYPE_CHECKING:
+        assert isinstance(min_row, int) and isinstance(min_stride, int)
+        assert isinstance(max_row, (int, JsonNull)) and isinstance(max_stride, (int, JsonNull))
+    if not is_wire_null(max_row):
+        if TYPE_CHECKING:
+            assert isinstance(max_row, int)
+        row_limit = Slot.of(max_row)
+    else:
+        row_limit = EMPTY_SLOT
+    if not is_wire_null(max_stride):
+        if TYPE_CHECKING:
+            assert isinstance(max_stride, int)
+        stride_limit = Slot.of(max_stride)
+    else:
+        stride_limit = EMPTY_SLOT
+    penalty = item["penalty_bytes"]
+    match item:
+        case {"evidence_id": evidence_id}:
+            pass
+        case _:
+            evidence_id = ""
+    if TYPE_CHECKING:
+        assert isinstance(penalty, (int, float))
+        assert isinstance(evidence_id, str)
+    return BurstTurnRule(min_row, row_limit, min_stride, stride_limit, penalty, evidence_id)
 
 
 def proportional_coupled_placement(
@@ -87,9 +276,8 @@ def proportional_coupled_placement(
     return aic[: groups * step_c], aiv[: groups * step_v]
 
 
-def _transport_identity(value):
+def _transport_identity(value: _IdentityValue) -> _IdentityProjection:
     """Stable T09 field projection; never stringifies or drops explicit None."""
-    from mindie_agent.sim.schema.hardware_links import TransportOptions
     if isinstance(value, TransportOptions):
         return {
             "chunk_bytes": value.chunk_bytes,
@@ -108,33 +296,41 @@ def _transport_identity(value):
             "max_physical_chunks": value.max_physical_chunks,
         }
     if isinstance(value, dict):
-        return {str(key): _transport_identity(item) for key, item in value.items()}
+        rows: Mapping[str, _IdentityValue] = value
+        return {str(key): _transport_identity(item) for key, item in rows.items()}
     return value
 
 
-def _stable_identity(value):
-    """Make a service identity JSON-serializable without default=str."""
-    from mindie_agent.sim.schema.hardware_links import TransportOptions
-    if isinstance(value, TransportOptions):
-        return _transport_identity(value)
-    if isinstance(value, dict):
-        return {str(key): _stable_identity(item) for key, item in value.items()}
-    if isinstance(value, (tuple, list)):
-        return [_stable_identity(item) for item in value]
-    if value is None or isinstance(value, (str, int, float, bool)):
-        return value
-    raise TypeError(f"service_identity_value_not_serializable:{type(value).__name__}")
+def _stable_identity(value: _IdentityValue) -> _IdentityValue:
+    """Copy service identity into JSON-shaped containers."""
+    match value:
+        case dict():
+            rows: Mapping[str, _IdentityValue] = value
+            return {str(key): _stable_identity(item) for key, item in rows.items()}
+        case list() | tuple():
+            entries: Sequence[_IdentityValue] = value
+            return [_stable_identity(item) for item in entries]
+        case float():
+            if not math.isfinite(value):
+                raise ValueError(f"service_identity_non_finite:{value!r}")
+            return value
+        case str() | int() | None:
+            return value
+        case _:
+            raise TypeError(f"service_identity_value_not_serializable:{type(value).__name__}")
 
 
-@dataclass(frozen=True)
-class RecipeContext:
-    op: object
+@dataclass(frozen=True, slots=True)
+class _RecipeContextFields:
+    """Keep the positional field order of the public RecipeContext dataclass."""
+
+    op: OpSpec | None
     work: Mapping[str, float]
     resource_names: Mapping[str, str]
     rates: Mapping[str, float]
     core_count: int
     minimum_ms: float = 0.0
-    minimum_provenance: Mapping = field(default_factory=dict)
+    minimum_fields: tuple[JsonField, ...] = ()
     setup_ms: float = 0.0
     pool_names: Mapping[str, str] = field(default_factory=dict)
     resource_units: Mapping[str, int] = field(default_factory=dict)
@@ -142,38 +338,207 @@ class RecipeContext:
     pool_units: Mapping[str, int] = field(default_factory=dict)
     service_modes: Mapping[str, tuple[str, float]] = field(default_factory=dict)
     native_work: Mapping[str, float] = field(default_factory=dict)
-    service_identity: Mapping = field(default_factory=dict)
-    record_service: Callable | None = None
+    identity_fields: tuple[_IdentityField, ...] = ()
+    record_service: _ServiceRecorder | None = None
     work_units: Mapping[str, str] = field(default_factory=lambda: dict(NATIVE_WORK_UNITS))
     service_boundary: str = "device_kernel"
     transaction_frames: Mapping[str, tuple[int, int]] = field(default_factory=dict)
-    collective_plan: Callable[[], object] | None = None
+    collective_plan: Callable[[], DirectMeshPlan | BandCollectivePlan] | None = None
     pool_capacities: Mapping[str, float] = field(default_factory=dict)
-    record_mapping: Callable | None = None
-    invocation_timing: object = None
-    store_queues: Mapping[str, Mapping] = field(default_factory=dict)
+    record_mapping: Callable[[dict[str, JsonValue]], None] | None = None
+    invocation_timing: InvocationTiming | None = None
+    queue_fields: tuple[_StoreQueue, ...] = ()
     group_buffers: tuple[str, ...] = ()
-    joint_native_service: Mapping | None = None
-    service_regime: Mapping | None = None
+    joint_service_fields: tuple[JsonField, ...] | None = None
+    regime_fields: tuple[JsonField, ...] | None = None
     mac_caps: Mapping[str, float] = field(default_factory=dict)
-    mac_service: Mapping | None = None
-    program_recipe: object = None
-    transport_options: object = None
-    transport_identity: Mapping | None = None
-    physical_mechanisms: object = None
-    compute_arch: object = None
-    datapath: object = None
-    stream_owners: object = None
-    primitive_table: object = None
+    mac_service_fields: tuple[JsonField, ...] | None = None
+    program_recipe: Recipe | None = None
+    transport_data: _IdentityData = None
+    transport_projection: _IdentityData | _DerivedTransportIdentity = None
+    physical_mechanisms: PhysicalMechanismSpec | _HbmAlpha | None = None
+    compute_arch: ComputeArchSpec | None = None
+    datapath: DatapathCapabilitySpec | None = None
+    stream_owners: StreamOwners | None = None
+    primitive_table: PrimitiveTable | PrimitiveTableBinding | None = None
     primitive_coverage_gaps: tuple[str, ...] = ()
-    declared_physical_rates: Mapping[str, Any] | None = None
-    admission_memory_view: object = None
+    physical_rate_fields: tuple[_IdentityField, ...] | None = None
+    admission_memory_view: AdmissionMemoryView | None = None
     allocation_versions: Mapping[str, int] = field(default_factory=dict)
-    requests: tuple[Any, ...] = ()
+    requests: tuple[RequestView, ...] = ()
     padded_tokens: int = 0
     layout: str = ""
     service_caps: Mapping[str, float] = field(default_factory=dict)
     phase_link_work: Mapping[str, Mapping[str, float]] = field(default_factory=dict)
+
+
+    minimum_provenance: InitVar[Mapping[str, JsonValue] | None] = field(default=None, kw_only=True)
+    service_identity: InitVar[Mapping[str, _IdentityValue] | None] = field(default=None, kw_only=True)
+    store_queues: InitVar[Mapping[str, Mapping[str, JsonValue]] | None] = field(default=None, kw_only=True)
+    joint_native_service: InitVar[Mapping[str, JsonValue] | None | _RecipeInput] = field(default=_RecipeInput.OMITTED, kw_only=True)
+    service_regime: InitVar[Mapping[str, JsonValue] | None | _RecipeInput] = field(default=_RecipeInput.OMITTED, kw_only=True)
+    mac_service: InitVar[Mapping[str, JsonValue] | None | _RecipeInput] = field(default=_RecipeInput.OMITTED, kw_only=True)
+    transport_options: InitVar[_IdentityValue | _RecipeInput] = field(default=_RecipeInput.OMITTED, kw_only=True)
+    declared_physical_rates: InitVar[Mapping[str, _IdentityValue] | None | _RecipeInput] = field(default=_RecipeInput.OMITTED, kw_only=True)
+
+
+class RecipeContext(_RecipeContextFields):
+    __slots__ = ()
+
+    def __init__(
+        self,
+        op: OpSpec | None,
+        work: Mapping[str, float],
+        resource_names: Mapping[str, str],
+        rates: Mapping[str, float],
+        core_count: int,
+        minimum_ms: float = 0.0,
+        minimum_provenance: Mapping[str, JsonValue] | None = None,
+        setup_ms: float = 0.0,
+        pool_names: Mapping[str, str] | None = None,
+        resource_units: Mapping[str, int] | None = None,
+        compute_peaks: Mapping[str, float] | None = None,
+        pool_units: Mapping[str, int] | None = None,
+        service_modes: Mapping[str, tuple[str, float]] | None = None,
+        native_work: Mapping[str, float] | None = None,
+        service_identity: Mapping[str, _IdentityValue] | None = None,
+        record_service: _ServiceRecorder | None = None,
+        work_units: Mapping[str, str] | None = None,
+        service_boundary: str = 'device_kernel',
+        transaction_frames: Mapping[str, tuple[int, int]] | None = None,
+        collective_plan: Callable[[], DirectMeshPlan | BandCollectivePlan] | None = None,
+        pool_capacities: Mapping[str, float] | None = None,
+        record_mapping: Callable[[dict[str, JsonValue]], None] | None = None,
+        invocation_timing: InvocationTiming | None = None,
+        store_queues: Mapping[str, Mapping[str, JsonValue]] | None = None,
+        group_buffers: tuple[str, ...] = (),
+        joint_native_service: Mapping[str, JsonValue] | None | _RecipeInput = _RecipeInput.OMITTED,
+        service_regime: Mapping[str, JsonValue] | None | _RecipeInput = _RecipeInput.OMITTED,
+        mac_caps: Mapping[str, float] = field(default_factory=dict),
+        mac_service: Mapping[str, JsonValue] | None | _RecipeInput = _RecipeInput.OMITTED,
+        program_recipe: Recipe | None = None,
+        transport_options: _IdentityValue | _RecipeInput = _RecipeInput.OMITTED,
+        transport_identity: _IdentityValue | _RecipeInput = _RecipeInput.OMITTED,
+        physical_mechanisms: PhysicalMechanismSpec | _HbmAlpha | None = None,
+        compute_arch: ComputeArchSpec | None = None,
+        datapath: DatapathCapabilitySpec | None = None,
+        stream_owners: StreamOwners | None = None,
+        primitive_table: PrimitiveTable | PrimitiveTableBinding | None = None,
+        primitive_coverage_gaps: tuple[str, ...] = (),
+        declared_physical_rates: Mapping[str, _IdentityValue] | None | _RecipeInput = _RecipeInput.OMITTED,
+        admission_memory_view: AdmissionMemoryView | None = None,
+        allocation_versions: Mapping[str, int] | None = None,
+        requests: tuple[RequestView, ...] = (),
+        padded_tokens: int = 0,
+        layout: str = '',
+        service_caps: Mapping[str, float] | None = None,
+        phase_link_work: Mapping[str, Mapping[str, float]] | None = None,
+        *,
+        minimum_fields: tuple[JsonField, ...] = (),
+        identity_fields: tuple[_IdentityField, ...] = (),
+        queue_fields: tuple[_StoreQueue, ...] = (),
+        joint_service_fields: tuple[JsonField, ...] | None = None,
+        regime_fields: tuple[JsonField, ...] | None = None,
+        mac_service_fields: tuple[JsonField, ...] | None = None,
+        transport_data: _IdentityData = None,
+        transport_projection: _IdentityData | _DerivedTransportIdentity = None,
+        physical_rate_fields: tuple[_IdentityField, ...] | None = None,
+    ) -> None:
+        if minimum_provenance is not None:
+            minimum_fields = snapshot_json_fields(minimum_provenance)
+        if pool_names is None:
+            pool_names = {}
+        if resource_units is None:
+            resource_units = {}
+        if compute_peaks is None:
+            compute_peaks = {}
+        if pool_units is None:
+            pool_units = {}
+        if service_modes is None:
+            service_modes = {}
+        if native_work is None:
+            native_work = {}
+        if work_units is None:
+            work_units = dict(NATIVE_WORK_UNITS)
+        if transaction_frames is None:
+            transaction_frames = {}
+        if pool_capacities is None:
+            pool_capacities = {}
+        if store_queues is not None:
+            queue_fields = tuple(_StoreQueue(name, snapshot_json_fields(values)) for name, values in store_queues.items())
+        if joint_native_service is not _RecipeInput.OMITTED:
+            joint_service_fields = None if joint_native_service is None else snapshot_json_fields(joint_native_service)
+        if service_regime is not _RecipeInput.OMITTED:
+            regime_fields = None if service_regime is None else snapshot_json_fields(service_regime)
+        if mac_service is not _RecipeInput.OMITTED:
+            mac_service_fields = None if mac_service is None else snapshot_json_fields(mac_service)
+        if transport_identity is not _RecipeInput.OMITTED:
+            transport_projection = _snapshot_identity(transport_identity)
+        if declared_physical_rates is not _RecipeInput.OMITTED:
+            physical_rate_fields = None if declared_physical_rates is None else _snapshot_identity_fields(declared_physical_rates)
+        if allocation_versions is None:
+            allocation_versions = {}
+        if service_caps is None:
+            service_caps = {}
+        if phase_link_work is None:
+            phase_link_work = {}
+        identity = _project_identity_fields(identity_fields) if service_identity is None else dict(service_identity)
+        declared_transport = identity.pop("transport_options", None)
+        if transport_options is _RecipeInput.OMITTED:
+            transport_options = _project_identity(transport_data)
+        if transport_options is None:
+            transport_options = declared_transport
+        identity_fields = _snapshot_identity_fields(identity)
+        transport_data = _snapshot_identity(transport_options)
+        _RecipeContextFields.__init__(
+            self, op, work, resource_names, rates, core_count, minimum_ms, minimum_fields, setup_ms, pool_names,
+            resource_units, compute_peaks, pool_units, service_modes, native_work, identity_fields,
+            record_service, work_units, service_boundary, transaction_frames, collective_plan, pool_capacities,
+            record_mapping, invocation_timing, queue_fields, group_buffers, joint_service_fields, regime_fields,
+            mac_caps, mac_service_fields, program_recipe, transport_data, transport_projection,
+            physical_mechanisms, compute_arch, datapath, stream_owners, primitive_table, primitive_coverage_gaps,
+            physical_rate_fields, admission_memory_view, allocation_versions, requests, padded_tokens, layout,
+            service_caps, phase_link_work,
+        )
+
+    @property
+    def minimum_provenance(self) -> Mapping[str, JsonValue]:
+        return project_json_fields(self.minimum_fields)
+
+    @property
+    def service_identity(self) -> Mapping[str, _IdentityValue]:
+        return _project_identity_fields(self.identity_fields)
+
+    @property
+    def store_queues(self) -> Mapping[str, Mapping[str, JsonValue]]:
+        return {queue.name: project_json_fields(queue.fields) for queue in self.queue_fields}
+
+    @property
+    def joint_native_service(self) -> Mapping[str, JsonValue] | None:
+        return None if self.joint_service_fields is None else project_json_fields(self.joint_service_fields)
+
+    @property
+    def service_regime(self) -> Mapping[str, JsonValue] | None:
+        return None if self.regime_fields is None else project_json_fields(self.regime_fields)
+
+    @property
+    def mac_service(self) -> Mapping[str, JsonValue] | None:
+        return None if self.mac_service_fields is None else project_json_fields(self.mac_service_fields)
+
+    @property
+    def transport_options(self) -> _IdentityValue:
+        return _project_identity(self.transport_data)
+
+    @property
+    def transport_identity(self) -> _IdentityProjection:
+        projection = self.transport_projection
+        if isinstance(projection, _DerivedTransportIdentity):
+            return _transport_identity(_project_identity(projection.options))
+        return _project_identity(projection)
+
+    @property
+    def declared_physical_rates(self) -> Mapping[str, _IdentityValue] | None:
+        return None if self.physical_rate_fields is None else _project_identity_fields(self.physical_rate_fields)
 
     def stage_caps_for(
         self,
@@ -205,16 +570,13 @@ class RecipeContext:
             raise ModelingError(f"stream_zero_{kind}_budget:wave_count")
         return (int(tiles) + active - 1) // active
 
-    def __post_init__(self):
-        identity = dict(self.service_identity)
-        transport = identity.pop("transport_options", None)
-        if self.transport_options is None and transport is not None:
-            object.__setattr__(self, "transport_options", transport)
-        object.__setattr__(self, "service_identity", identity)
-        object.__setattr__(self, "_owned_cache", {})
-
-    def for_phase(self, work, *, kernel, dtype=None, layout=None, axes=None):
+    def for_phase(
+        self, work: Work, *, kernel: str, dtype: str | None = None,
+        layout: str | None = None, axes: _IdentityValue = None,
+    ) -> Self:
         """Bind explicitly identified phase work without repeating kernel setup."""
+        if TYPE_CHECKING:
+            assert self.op is not None
         op = work.apply(self.op)
         identity = {**self.service_identity, "kernel": kernel}
         if dtype is not None:
@@ -229,54 +591,41 @@ class RecipeContext:
         if transport is None:
             transport = identity.get("transport_options")
         identity.pop("transport_options", None)
-        transport_identity = (
-            _transport_identity(transport) if transport is not None else None
+        transport_projection = (
+            _DerivedTransportIdentity(_snapshot_identity(transport)) if transport is not None else None
         )
-        identity = json.loads(json.dumps(_stable_identity(identity), allow_nan=False))
+        wire_identity = {key: _stable_identity(value) for key, value in identity.items()}
         native = {**work.resources, "cube": sum(work.matrix.values())}
         return replace(
             self, op=op, work=self.bind(work),
             native_work={role: amount for role, amount in native.items() if amount},
-            setup_ms=0, minimum_ms=0, service_identity=identity,
-            transport_options=transport, transport_identity=transport_identity,
+            setup_ms=0, minimum_ms=0, service_identity=wire_identity,
+            transport_options=transport, transport_projection=transport_projection,
             service_boundary="resource_phase", invocation_timing=None,
         )
 
-    def physical_role(self, role):
-        try:
-            return self.service_modes[role][0]
-        except KeyError:
-            return role
+    def physical_role(self, role: str) -> str:
+        return self.service_modes.get(role, (role, 0.0))[0]
 
     def service_rate(self, role: str) -> float | None:
         """Return the declared physical service rate for a named service mode."""
-        try:
-            return float(self.service_modes[role][1])
-        except KeyError:
-            return None
+        rate = self.service_modes.get(role, (role, math.nan))[1]
+        return None if math.isnan(rate) else float(rate)
 
-    def placement(self, role, units):
+    def placement(self, role: str, units: Iterable[int]) -> dict[str, tuple[int, ...]]:
         return {self.resource_names[self.physical_role(role)]: tuple(units)}
 
-    def allocate(self, name, pool, size, units):
+    def allocate(self, name: str, pool: str, size: float, units: Iterable[int]) -> Allocation:
         return Allocation(name, self.pool_names[pool], size, tuple(units))
 
-    def owned(self, owner, owners, roles):
-        cache = self._owned_cache
-        roles_key = roles if roles.__class__ is tuple else tuple(roles)
-        key = (owner, owners, roles_key)
-        hit = cache.get(key)
-        if hit is None:
-            phys_roles = {self.physical_role(role) for role in roles_key}
-            res_names = self.resource_names
-            res_units = self.resource_units
-            core_cnt = self.core_count
-            hit = tuple(
-                (res_names[role], unit_group(owner, owners, res_units.get(role, core_cnt)))
-                for role in phys_roles if role in res_names
-            )
-            cache[key] = hit
-        return dict(hit)
+    def owned(self, owner: int, owners: int, roles: Iterable[str]) -> dict[str, tuple[int, ...]]:
+        res_names = self.resource_names
+        res_units = self.resource_units
+        core_count = self.core_count
+        return {
+            res_names[role]: unit_group(owner, owners, res_units.get(role, core_count))
+            for role in {self.physical_role(role) for role in roles} if role in res_names
+        }
 
     def read_pipe(self, *, aiv: bool | None = None) -> str:
         """Declared operand-read pipe for this op's consumer owner."""
@@ -284,17 +633,48 @@ class RecipeContext:
         names = self.resource_names
         if not {"mte2_aic", "mte2_aiv"}.intersection(names):
             return "mte2"
-        declared = str(dict(self.op.metadata or {}).get("read_pipe", "") or "")
+        if TYPE_CHECKING:
+            assert self.op is not None
+        declared = self.op.execution.memory.read_pipe.text_or("")
         if declared in {"aic", "aiv"}:
             return read_role(names, aiv=0 if declared == "aiv" else None)
         if aiv is None:
-            matrix = tuple(getattr(self.op, "matrix_flops", ()) or ())
-            flops = float(getattr(self.op, "flops", 0.0) or 0.0)
-            vector = float(getattr(self.op, "vector_ops", 0.0) or 0.0)
-            aiv = not matrix and flops <= 0.0 and vector > 0.0
+            raw_flops = 0.0
+            with suppress(AttributeError):
+                raw_flops = self.op.flops
+            flops = float(raw_flops or 0.0)
+            raw_vector = 0.0
+            with suppress(AttributeError):
+                raw_vector = self.op.vector_ops
+            vector = float(raw_vector or 0.0)
+            aiv = flops <= 0.0 and vector > 0.0
         return read_role(names, aiv=0 if aiv else None)
 
-    def bind(self, work) -> dict[str, float]:
+    def _op_family(self) -> str:
+        op = self.op
+        if TYPE_CHECKING:
+            assert op is not None
+        with suppress(AttributeError):
+            return op.family
+        return ""
+
+    def _op_recipe(self) -> str:
+        op = self.op
+        if TYPE_CHECKING:
+            assert op is not None
+        with suppress(AttributeError):
+            return op.recipe
+        return ""
+
+    def _op_stream(self) -> str:
+        op = self.op
+        if TYPE_CHECKING:
+            assert op is not None
+        with suppress(AttributeError):
+            return op.stream
+        return ""
+
+    def bind(self, work: Work) -> dict[str, float]:
         """Resolve typed stage work onto shared physical resources, in ms units."""
         demand: dict[str, float] = {}
         for dtype, flops in work.matrix.items():
@@ -310,11 +690,8 @@ class RecipeContext:
         for role, amount in work.resources.items():
             if not amount:
                 continue
-            try:
-                resource, rate = self.service_modes[role]
-            except KeyError:
-                pass
-            else:
+            resource, rate = self.service_modes.get(role, (role, math.nan))
+            if not math.isnan(rate):
                 name = self.resource_names[resource]
                 amount *= self.rates[name] * _MS_PER_SECOND / rate
                 role = resource
@@ -327,8 +704,8 @@ class RecipeContext:
             if role not in self.resource_names:
                 raise ModelingError(
                     f"physical_resource_rate_missing:{role}:"
-                    f"{getattr(self.op, 'family', '')}:"
-                    f"{getattr(self.op, 'recipe', '')}"
+                    f"{self._op_family()}:"
+                    f"{self._op_recipe()}"
                 )
             name = self.resource_names[role]
             demand[name] = demand.get(name, 0) + amount
@@ -337,10 +714,19 @@ class RecipeContext:
     @property
     def effective_aic_cores(self) -> int:
         owners = self.stream_owners
-        if owners is not None and getattr(owners, "aic_limit", None) is not None:
-            return int(owners.aic_limit)
-        if self.datapath is not None and getattr(self.datapath, "aic_count", None) is not None:
-            return int(self.datapath.aic_count)
+        if owners is not None:
+            limit = None
+            with suppress(AttributeError):
+                limit = owners.aic_limit
+            if limit is not None:
+                return int(owners.aic_limit)
+        datapath = self.datapath
+        if datapath is not None:
+            count = None
+            with suppress(AttributeError):
+                count = datapath.aic_count
+            if count is not None:
+                return int(datapath.aic_count)
         return int(self.core_count)
 
     def _units_for(self, role: str, physical: str, default: int) -> int:
@@ -355,10 +741,19 @@ class RecipeContext:
     @property
     def effective_aiv_cores(self) -> int:
         owners = self.stream_owners
-        if owners is not None and getattr(owners, "aiv_limit", None) is not None:
-            return int(owners.aiv_limit)
-        if self.datapath is not None and getattr(self.datapath, "aiv_count", None) is not None:
-            return int(self.datapath.aiv_count)
+        if owners is not None:
+            limit = None
+            with suppress(AttributeError):
+                limit = owners.aiv_limit
+            if limit is not None:
+                return int(owners.aiv_limit)
+        datapath = self.datapath
+        if datapath is not None:
+            count = None
+            with suppress(AttributeError):
+                count = datapath.aiv_count
+            if count is not None:
+                return int(datapath.aiv_count)
         return self._units_for("vector", self.resource_names.get("vector", "vector"), self.core_count)
 
     def bind_coupled_stream_placement(
@@ -366,7 +761,12 @@ class RecipeContext:
     ) -> dict[str, tuple[int, ...]]:
         """Bind largest proportional AIC/AIV subset from active ``stream_owners``."""
         owners = self.stream_owners
-        if owners is None or getattr(owners, "isolation", "shared_cap") != "disjoint":
+        if owners is None:
+            return {}
+        isolation = "shared_cap"
+        with suppress(AttributeError):
+            isolation = owners.isolation
+        if isolation != "disjoint":
             return {}
         aic_name = self.resource_names.get(aic_role, aic_role)
         aiv_name = self.resource_names.get(aiv_role, aiv_role)
@@ -397,13 +797,13 @@ class RecipeContext:
         )
 
     def validate_stage_placement(
-        self, stage: Stage, *, stream_owners: Any = None, require_placement: bool = True,
+        self, stage: Stage, *, stream_owners: StreamOwners | None = None, require_placement: bool = True,
     ) -> None:
         """Validate post-binding per-owner placement and private buffer units on one ``Stage``."""
         from ..streams import MAIN_STREAM, validate_stage_owners
 
         owners = self.stream_owners if stream_owners is None else stream_owners
-        stream_id = getattr(self.op, "stream", None) or MAIN_STREAM
+        stream_id = self._op_stream() or MAIN_STREAM
         validate_stage_owners(
             stage,
             self.datapath,
@@ -417,13 +817,13 @@ class RecipeContext:
         )
 
     def validate_program_placement(
-        self, program: Any, *, stream_owners: Any = None, require_placement: bool = True,
+        self, program: Program, *, stream_owners: StreamOwners | None = None, require_placement: bool = True,
     ) -> None:
         """Validate post-binding per-owner placements and grant/release pairs on a ``Program``."""
         from ..streams import MAIN_STREAM, validate_program_owners
 
         owners = self.stream_owners if stream_owners is None else stream_owners
-        stream_id = getattr(self.op, "stream", None) or MAIN_STREAM
+        stream_id = self._op_stream() or MAIN_STREAM
         validate_program_owners(
             program,
             self.datapath,
@@ -438,41 +838,73 @@ class RecipeContext:
 
     def check_live_buffers(
         self,
-        buffers: Sequence[Any],
+        buffers: Sequence[LiveBufferSpec],
         *,
         family: str = "",
         uses_simt: bool = False,
         fused: bool = False,
         kernel_abi: str = "",
         simt_ub_carveout_bytes: int = 0,
-    ) -> tuple[Any, ...]:
+    ) -> tuple[OwnerPoolPeak, ...]:
         """Verify live on-chip/L2 buffer peaks via ``tile_solver.check_live_buffers``."""
         from ..runtime.tile_solver import check_live_buffers
 
         return check_live_buffers(
             buffers,
             self,
-            family=family or str(getattr(self.op, "family", "") or "buffers"),
+            family=family or str(self._op_family() or "buffers"),
             uses_simt=uses_simt,
             fused=fused,
             kernel_abi=kernel_abi,
             simt_ub_carveout_bytes=simt_ub_carveout_bytes,
         )
 
-    def _datacopy_cell(self):
-        cell = getattr(self.primitive_table, "cell", None)
-        if cell is not None:
-            try:
-                return cell(_DATACOPY_PRIMITIVE)
-            except ModelingError:
-                pass
-        return None
+    @property
+    def template_op(self) -> OpSpec | None:
+        return self.op if isinstance(self.op, OpSpec) else None
 
-    def _copy_rate(self, pipe, phase, count, nominal, primitive):
+    @property
+    def template_datapath(self) -> DatapathCapabilitySpec | None:
+        return self.datapath if isinstance(self.datapath, DatapathCapabilitySpec) else None
+
+    def with_service_modes(self, modes: Mapping[str, tuple[str, float]]) -> Self:
+        return replace(self, service_modes=modes)
+
+    @property
+    def primitive_sku(self) -> str:
+        table = self.primitive_table
+        if isinstance(table, PrimitiveTableBinding):
+            return table.sku_id
+        return table.sku if table is not None else ""
+
+    def working_set_sweep(self) -> Mapping[int | str, float]:
+        table = self.primitive_table
+        return primitive_working_set_sweep(Slot.of(table)) if isinstance(table, PrimitiveTable) else {}
+
+    def copy_rates(self, pipe: str, count: int, nominal: float) -> tuple[float, float]:
+        primitive = self._datacopy_cell()
+        return (
+            self._copy_rate(pipe, "hit", count, nominal, primitive),
+            self._copy_rate(pipe, "miss", count, nominal, primitive),
+        )
+
+    def _datacopy_cell(self) -> PrimitiveCell | None:
+        table = self.primitive_table
+        if table is None or isinstance(table, PrimitiveTableBinding):
+            return None
+        return table.cell(_DATACOPY_PRIMITIVE)
+
+    def _copy_rate(self, pipe: str, phase: str, count: int, nominal: float, primitive: PrimitiveCell | None) -> float:
         measured = None
+        metric = f"{pipe}_{phase}_bytes_per_s_per_core"
         if primitive is not None and primitive.supported:
-            band = primitive.metrics.get(f"{pipe}_{phase}_bytes_per_s_per_core")
-            measured = band.p50 if band is not None else None
+            band = primitive.metrics.get(metric)
+            if band is not None and band.p50.present:
+                measured = band.p50.value
+        elif isinstance(self.primitive_table, PrimitiveTableBinding):
+            lookup = self.primitive_table.lookup_band(PrimitiveBandKey(_DATACOPY_PRIMITIVE, metric))
+            if lookup.found:
+                measured = lookup.value
         if measured is not None and measured > 0:
             return float(measured) / _MS_PER_SECOND
         mode = f"{pipe}_{'l2' if phase == 'hit' else 'dram'}"
@@ -492,7 +924,7 @@ class RecipeContext:
         commit: bool = False,
     ) -> BoundAccess:
         """Bind a ``MemoryAccessPattern`` into exact 3-ledger byte accounting and row terms."""
-        pipe_role = pattern.pipe
+        pipe_role: str = pattern.pipe
         if pipe_role not in self.resource_names and pipe_role.startswith("mte2"):
             pipe_role = "mte2"
         if pipe_role not in self.resource_names:
@@ -505,13 +937,22 @@ class RecipeContext:
                     if copy_hit_bytes_per_ms is None else float(copy_hit_bytes_per_ms))
         miss_rate = (self._copy_rate(pattern.pipe, "miss", pipe_units, pipe_rate, primitive)
                      if copy_miss_bytes_per_ms is None else float(copy_miss_bytes_per_ms))
-        memory = getattr(self.datapath, "memory_access", None)
+        memory = (memory_access_entry.value if (memory_access_entry := self.datapath.memory_access).present else None) if self.datapath is not None else None
         if burst_rules is None:
-            rules = getattr(memory, "burst_turn_penalty", ())
+            rules = memory.burst_turn_penalty if memory is not None else ()
             if not rules and primitive is not None and primitive.supported:
-                rules = primitive.parameters.get("burst_turn_penalty", ())
-            burst_rules = tuple(_burst_rule(item) for item in rules)
-        arch = getattr(self.datapath, "arch_id", "generic")
+                declared_rules = primitive.parameters.get("burst_turn_penalty", ())
+                if TYPE_CHECKING:
+                    assert isinstance(declared_rules, tuple)
+                decoded: list[BurstTurnRule] = []
+                for row in declared_rules:
+                    if TYPE_CHECKING:
+                        assert isinstance(row, Mapping)
+                    decoded.append(_burst_rule(row))
+                burst_rules = tuple(decoded)
+            else:
+                burst_rules = tuple(_burst_rule(item) for item in rules)
+        arch = self.datapath.arch_id if self.datapath is not None else "generic"
         if arch != "generic":
             cache_policy_for_arch(arch, pattern.cache_policy)
         l2_row = self.resource_names.get("l2", "l2")
@@ -527,12 +968,17 @@ class RecipeContext:
                 raise ModelingError("bind_access_hbm_rate_missing")
             hbm_name = self.resource_names["hbm"]
             hbm_rate = float(self.rates[hbm_name])
-            alpha = getattr(self.physical_mechanisms, "hbm_rw_alpha", None)
+            mechanisms = self.physical_mechanisms
+            if TYPE_CHECKING:
+                assert isinstance(mechanisms, _HbmAlpha)
+            alpha: float | None = None
+            with suppress(AttributeError):
+                alpha = mechanisms.hbm_rw_alpha
             if alpha is None:
-                alpha = getattr(self.datapath, "hbm_rw_alpha", 0.0)
+                alpha = self.datapath.hbm_rw_alpha if self.datapath is not None else 0.0
                 if not alpha and primitive is not None and primitive.supported:
                     band = primitive.metrics.get("hbm_rw_alpha")
-                    alpha = band.p50 if band is not None else alpha
+                    alpha = band.p50.value_or(alpha) if band is not None else alpha
             bus = HbmBusSpec(
                 die=pattern.die,
                 read_bytes_per_ms=hbm_rate,
@@ -543,16 +989,16 @@ class RecipeContext:
                 ctr_r=f"{hbm_name}:ctr_r",
                 ctr_w=f"{hbm_name}:ctr_w",
             )
-        if memory is not None and bus.memory_access is None:
-            bus = replace(bus, memory_access=memory)
+        if memory is not None and not bus.memory_access.present:
+            bus = replace(bus, memory_access=Slot.of(memory))
         return bind_memory_access(
             pattern,
-            state=state,
+            state=Slot.of(state) if state is not None else EMPTY_SLOT,
             hbm_bus=bus,
             copy_hit_bytes_per_ms=hit_rate,
             copy_miss_bytes_per_ms=miss_rate,
             l2_bytes_per_ms=l2_rate,
-            nominal_pipe_bytes_per_ms=pipe_rate,
+            nominal_pipe_bytes_per_ms=Slot.of(pipe_rate),
             pipe_row_id=pipe_row,
             l2_row_id=l2_row,
             burst_rules=burst_rules,
@@ -577,13 +1023,11 @@ class RecipeContext:
             if rname in self.rates:
                 pipe_rates[pipe] = float(self.rates[rname])
                 res_map[pipe] = rname
-        raw_clock = (
-            clock_hz
-            if clock_hz is not None
-            else getattr(self.compute_arch, "clock_hz", None)
-        )
+        raw_clock = clock_hz
+        if raw_clock is None and self.compute_arch is not None:
+            raw_clock = (clock_hz_entry.value if (clock_hz_entry := self.compute_arch.clock_hz).present else None)
         if raw_clock is None and self.datapath is not None:
-            raw_clock = getattr(self.datapath, "clock_hz", None)
+            raw_clock = (clock_hz_entry.value if (clock_hz_entry := self.datapath.clock_hz).present else None)
         if raw_clock is None or isinstance(raw_clock, bool):
             raise ModelingError("bind_vector_clock_hz_missing")
         resolved_clock = float(raw_clock)
@@ -608,7 +1052,7 @@ class MacServiceTilingRecipe(Protocol):
     """Typed L2 contract for recipes that can rebind MAC-service tiling."""
 
     def with_mac_service_tiling(
-        self, execution: Mapping[str, Any],
+        self, execution: Mapping[str, JsonValue],
     ) -> tuple[Recipe, dict[str, int]] | None: ...
 
 
@@ -640,9 +1084,13 @@ class TransferRecipe:
             else:
                 granule = self.transaction_bytes if self.transaction_bytes is not None else 1
             paths.append(
-                FiniteTransfer({resource: amount}, granule, self.outstanding, self.response_ms)
+                FiniteTransfer(
+                    {resource: amount}, granule,
+                    Slot.of(self.outstanding) if self.outstanding is not None else EMPTY_SLOT,
+                    self.response_ms,
+                )
             )
         return KernelProgram((
             Stage("setup", latency=context.setup_ms),
-            Stage("transactions", after=("setup",), program=ParallelProgram(tuple(paths))),
+            Stage("transactions", after=("setup",), program=Slot.of(ParallelProgram(tuple(paths)))),
         ), minimum_ms=context.minimum_ms)

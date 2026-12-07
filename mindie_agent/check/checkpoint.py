@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import importlib
+import importlib.util
 import json
 import math
 import os
@@ -37,6 +37,7 @@ import time
 import zlib
 from collections import defaultdict
 from collections.abc import Callable, Mapping
+from decimal import Decimal
 from functools import lru_cache
 from importlib.resources import files
 from pathlib import Path
@@ -114,6 +115,8 @@ _DTYPE_ALIASES: dict[str, tuple[str, int]] = {
 
 
 _UNQUANTIZED_FLOAT_DTYPES: frozenset[str] = frozenset({"BF16", "F16", "F32"})
+# Number of INT4 or INT8 weights packed into one storage element.
+_PACKED_PROJECTION_FACTORS: dict[str, tuple[int, ...]] = {"I32": (8, 4), "I8": (2,), "U8": (2,)}
 _QUANT_KEYWORDS: tuple[str, ...] = (
     "W8A8",
     "W4A8",
@@ -189,6 +192,7 @@ def classify_tensor_role(name: str) -> TensorRole:
             "q_a_proj",
             "q_b_proj",
             "qkv_proj",
+            "query_key_value",
         )
     ):
         return "attention"
@@ -210,7 +214,7 @@ def _read_optional_json(path: Path) -> dict[str, Any] | None:
     read = safe_read_bounded(path, root=path.resolve().parent, max_bytes=_MAX_METADATA_JSON_BYTES)
     if read.truncated:
         raise ValueError(f"Metadata JSON exceeds {_MAX_METADATA_JSON_BYTES} bytes: {path}")
-    parsed = json.loads(read.data.decode("utf-8"))
+    parsed = json.loads(read.data.decode("utf-8-sig"))
     if not isinstance(parsed, dict):
         raise ValueError(f"Expected JSON object in {path}")
     return parsed
@@ -256,38 +260,121 @@ def _detect_declared_quantization(
     return None
 
 
-def _extract_head_dim(
-    config: Mapping[str, Any] | None,
-    attention_tensors: list[TensorMeta],
-) -> int | None:
-    if config:
-        hd = config.get("head_dim")
-        if isinstance(hd, int) and not isinstance(hd, bool) and hd > 0:
-            return hd
-        hidden = config.get("hidden_size")
-        n_heads = config.get("num_attention_heads")
-        if (
-            isinstance(hidden, int)
-            and not isinstance(hidden, bool)
-            and isinstance(n_heads, int)
-            and not isinstance(n_heads, bool)
-            and hidden > 0
-            and n_heads > 0
-            and hidden % n_heads == 0
-        ):
-            return hidden // n_heads
+def _language_config(config: Mapping[str, Any]) -> Mapping[str, Any]:
+    for key in ("decoder_config", "text_config"):
+        if (nested := config.get(key)) is not None:
+            if not isinstance(nested, Mapping):
+                raise ValueError(f"{key} must be an object")
+            return {"head_dim": config.get("head_dim"), **nested}
+    return config
 
-    for tensor in attention_tensors:
-        low = tensor.name.lower()
-        if ("q_norm" in low or "k_norm" in low) and len(tensor.shape) == 1 and tensor.shape[0] > 0:
-            return tensor.shape[0]
-    return None
+
+def _dimension(config: Mapping[str, Any], key: str) -> int | None:
+    value = config.get(key)
+    if value is not None and (type(value) is not int or value <= 0):
+        raise ValueError(f"{key} must be a positive integer")
+    return value
+
+
+def _attention_geometry(
+    config: Mapping[str, Any],
+    tensors: list[TensorMeta],
+    issues: list[PreflightIssue],
+) -> tuple[int | None, tuple[int, ...]]:
+    hidden = _dimension(config, "hidden_size")
+    heads = _dimension(config, "num_attention_heads")
+    kv_heads = _dimension(config, "num_key_value_heads")
+    if kv_heads is None:
+        kv_heads = 1 if config.get("multi_query") is True else heads
+    if heads is not None and kv_heads is not None and heads % kv_heads:
+        raise ValueError("num_key_value_heads must divide num_attention_heads")
+
+    explicit = _dimension(config, "head_dim")
+    nope = _dimension(config, "qk_nope_head_dim")
+    rope = _dimension(config, "qk_rope_head_dim")
+    value_dim = _dimension(config, "v_head_dim")
+    mla = nope is not None or rope is not None
+    if mla and (nope is None or rope is None or value_dim is None):
+        raise ValueError("MLA requires qk_nope_head_dim, qk_rope_head_dim and v_head_dim")
+
+    head_dim = explicit
+    if mla:
+        head_dim = nope + rope
+        if explicit is not None and explicit != head_dim:
+            raise ValueError("head_dim disagrees with the MLA query/key dimensions")
+    if head_dim is None and hidden is not None and heads is not None:
+        if hidden % heads:
+            raise ValueError("hidden_size must divide into heads or specify head_dim explicitly")
+        head_dim = hidden // heads
+    if head_dim is None:
+        head_dim = next(
+            (t.shape[0] for t in tensors if t.name.endswith(("q_norm.weight", "k_norm.weight"))
+             and len(t.shape) == 1 and t.shape[0] > 0),
+            None,
+        )
+
+    if head_dim is None:
+        return None, ()
+
+    v_dim = value_dim if value_dim is not None else head_dim
+    kv_rank = _dimension(config, "kv_lora_rank")
+    q_rank = _dimension(config, "q_lora_rank")
+    q_dim = head_dim * (2 if config.get("attn_output_gate") is True else 1)
+    projections = {
+        "q_proj": (heads, q_dim, hidden),
+        "k_proj": (kv_heads, head_dim, hidden),
+        "v_proj": (kv_heads, v_dim, hidden),
+    }
+    if mla:
+        projections.update({
+            "q_b_proj": (heads, head_dim, q_rank),
+            "kv_a_proj_with_mqa": (1, kv_rank + rope, hidden) if kv_rank is not None else (None, rope, hidden),
+            "kv_b_proj": (heads, nope + v_dim, kv_rank),
+        })
+    elif heads is not None and kv_heads is not None:
+        projections["qkv_proj"] = (1, heads * q_dim + kv_heads * (head_dim + v_dim), hidden)
+        projections["query_key_value"] = projections["qkv_proj"]
+
+    for tensor in tensors:
+        prefix, _, name = tensor.name.lower().rpartition(".")
+        component = prefix.rsplit(".", 1)[-1]
+        if name != "weight" or component not in projections:
+            continue
+        count, width, input_width = projections[component]
+        output_width = count * width if count is not None else None
+        shape = tensor.shape
+        if len(shape) == 2 and shape[0] > 0:
+            rows, columns = shape
+            logical_shapes = [(rows, columns)]
+            for factor in _PACKED_PROJECTION_FACTORS.get(tensor.dtype, ()):
+                logical_shapes.extend(((rows * factor, columns), (rows, columns * factor)))
+            if any(
+                (out == output_width if output_width is not None else out % width == 0)
+                and (input_width is None or inp == input_width)
+                for out, inp in logical_shapes
+            ):
+                continue
+        issues.append(PreflightIssue(
+            code="attention_projection_shape_mismatch",
+            severity="error",
+            detail=(
+                f"{tensor.name!r} has shape {shape}. Decoder geometry requires "
+                f"{count if count is not None else 'one or more'} × {width} output features "
+                f"and {input_width if input_width is not None else 'unspecified'} input features."
+            ),
+            remediation="Verify the language decoder config and restore matching projection shards.",
+        ))
+        return head_dim, ()
+
+    aligned_dims = (head_dim,) if head_dim == v_dim else (head_dim, v_dim)
+    return head_dim, aligned_dims
 
 
 def _resolve_head_dim_elem_bytes(
     dtype_override: str | None,
     config: Mapping[str, Any] | None,
     attention_dtype_bytes: Mapping[str, int],
+    issues: list[PreflightIssue] | None = None,
 ) -> int | None:
     if dtype_override is not None:
         if not isinstance(dtype_override, str):
@@ -298,12 +385,19 @@ def _resolve_head_dim_elem_bytes(
         return entry[1]
 
     if config:
-        for cfg_key in ("torch_dtype", "dtype"):
+        for cfg_key in ("dtype", "torch_dtype"):
             raw = config.get(cfg_key)
-            if isinstance(raw, str):
-                mapped = _DTYPE_ALIASES.get(raw.strip().lower())
-                if mapped is not None:
-                    return mapped[1]
+            if raw is None:
+                continue
+            mapped = _DTYPE_ALIASES.get(raw.strip().lower()) if isinstance(raw, str) else None
+            if mapped is not None:
+                return mapped[1]
+            if issues is not None:
+                issues.append(PreflightIssue(
+                    code="decoder_dtype_unsupported", severity="warning",
+                    detail=f"Decoder {cfg_key} is unsupported. Checking remaining dtype declarations and tensor headers.",
+                    remediation="Specify the actual activation dtype with --dtype if it differs from the stored weights.",
+                ))
 
     if attention_dtype_bytes:
         dominant_dtype = max(attention_dtype_bytes.items(), key=lambda kv: kv[1])[0]
@@ -372,6 +466,41 @@ def _ceil_div(numerator: int, denominator: int) -> int:
     return (numerator + denominator - 1) // denominator
 
 
+def _capacity_bytes(hbm_gb: float | None, percent: int) -> int | None:
+    if hbm_gb is None:
+        return None
+    numerator, denominator = Decimal(str(hbm_gb)).as_integer_ratio()
+    return numerator * 10_000_000 * percent // denominator
+
+
+def _check_capacity(
+    weight_bytes: int,
+    complete: bool,
+    hbm_gb: float | None,
+    limit: int | None,
+    issues: list[PreflightIssue],
+) -> bool | None:
+    if limit is None:
+        return None
+    if weight_bytes > limit:
+        issues.append(PreflightIssue(
+            code="hbm_weight_overflow", severity="error",
+            detail=f"Estimated per-die weights are {weight_bytes:,} B, above the 95% HBM limit of {limit:,} B.",
+            remediation="Increase --tp or --ep, use quantized weights, or target higher-HBM hardware.",
+        ))
+        return False
+    if not complete:
+        return None
+    warning_limit = _capacity_bytes(hbm_gb, 85)
+    if warning_limit is not None and weight_bytes > warning_limit:
+        issues.append(PreflightIssue(
+            code="hbm_weight_overflow", severity="warning",
+            detail=f"Estimated per-die weights are {weight_bytes:,} B, above 85% of the specified HBM.",
+            remediation="Increase --tp or --ep, or cap KV cache utilization.",
+        ))
+    return True
+
+
 def _check_checkpoint_local(
     model_dir: Path,
     *,
@@ -384,6 +513,7 @@ def _check_checkpoint_local(
     issues: list[PreflightIssue] = []
     missing_shards: list[str] = []
     truncated_shards: list[str] = []
+    hbm_limit = _capacity_bytes(per_die_hbm_gb, 95)
 
     if not model_dir.is_dir():
         issues.append(
@@ -408,6 +538,12 @@ def _check_checkpoint_local(
             missing_shards=(),
             truncated_shards=(),
             declared_quantization=None,
+            total_weight_bytes=0,
+            estimated_per_die_weight_bytes=0,
+            weight_totals_complete=False,
+            structurally_valid=False,
+            fits_hbm=None,
+            hbm_weight_limit_bytes=hbm_limit,
             total_weight_gib=0.0,
             estimated_per_die_weight_gib=0.0,
             head_dim=None,
@@ -451,6 +587,8 @@ def _check_checkpoint_local(
     role_bytes: dict[TensorRole, int] = defaultdict(int)
     role_dtype_bytes: dict[TensorRole, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     attention_tensors: list[TensorMeta] = []
+    language_dtype_bytes: dict[str, int] = defaultdict(int)
+    counted_shards = 0
     routed_proj_total_bytes = 0
     routed_proj_unquant_bytes = 0
     routed_unquant_shards: set[str] = set()
@@ -524,33 +662,43 @@ def _check_checkpoint_local(
 
         for tensor in header.tensors:
             start, end = tensor.data_offsets
-            nbytes = end - start
             elem_b = _SAFETENSORS_DTYPE_BYTES.get(tensor.dtype)
-            if elem_b is not None:
-                expected = math.prod(tensor.shape) * elem_b
-                if nbytes != expected:
-                    if shard_name not in truncated_shards:
-                        truncated_shards.append(shard_name)
-                    issues.append(
-                        PreflightIssue(
-                            code="tensor_byte_size_mismatch",
-                            severity="error",
-                            detail=(
-                                f"Tensor {tensor.name!r} in {shard_name} declares shape "
-                                f"{tensor.shape} ({tensor.dtype}, expected {expected} B) "
-                                f"but data_offsets span {nbytes} B."
-                            ),
-                            remediation="Re-export or re-download the corrupted checkpoint shard.",
-                            affected_shards=(shard_name,),
-                        )
-                    )
+            if elem_b is None:
+                continue
+            expected = math.prod(tensor.shape) * elem_b
+            if end - start != expected:
+                truncated_shards.append(shard_name)
+                issues.append(PreflightIssue(
+                    code="tensor_byte_size_mismatch",
+                    severity="error",
+                    detail=(
+                        f"Tensor {tensor.name!r} in {shard_name} declares shape "
+                        f"{tensor.shape} ({tensor.dtype}, expected {expected} B) "
+                        f"but data_offsets span {end - start} B."
+                    ),
+                    remediation="Re-export or re-download the corrupted checkpoint shard.",
+                    affected_shards=(shard_name,),
+                ))
+                break
+        else:
+            counted_shards += 1
+        if shard_name in truncated_shards:
+            continue
 
+        for tensor in header.tensors:
+            start, end = tensor.data_offsets
+            nbytes = end - start
             role = classify_tensor_role(tensor.name)
             role_counts[role] += 1
             role_bytes[role] += nbytes
             role_dtype_bytes[role][tensor.dtype] += nbytes
-            if role == "attention":
+            if role == "attention" and not any(
+                part in tensor.name.lower().split(".")
+                for part in ("vision_tower", "visual", "vision_model", "audio_encoder", "acoustic_tokenizer",
+                             "semantic_tokenizer", "speech_encoder")
+            ):
                 attention_tensors.append(tensor)
+                language_dtype_bytes[tensor.dtype] += nbytes
             elif role == "routed_expert" and _is_routed_weight_projection(tensor):
                 routed_proj_total_bytes += nbytes
                 if tensor.dtype in _UNQUANTIZED_FLOAT_DTYPES:
@@ -582,36 +730,6 @@ def _check_checkpoint_local(
     total_weight_gib = round(total_bytes / _GIB, 4)
     est_per_die_gib = round(total_per_die_bytes / _GIB, 4)
 
-    if per_die_hbm_gb is not None and per_die_hbm_gb > 0:
-        if est_per_die_gib > 0.95 * per_die_hbm_gb:
-            issues.append(
-                PreflightIssue(
-                    code="hbm_weight_overflow",
-                    severity="error",
-                    detail=(
-                        f"Estimated per-Die weight footprint {est_per_die_gib:.2f} GiB "
-                        f"(tp={tp_size}, ep={ep_size}) exceeds 95% of {per_die_hbm_gb:.2f} GB HBM."
-                    ),
-                    remediation=(
-                        "Increase --tp / --ep parallelism, use a quantized checkpoint, "
-                        "or target higher-HBM Ascend hardware."
-                    ),
-                )
-            )
-        elif est_per_die_gib > 0.85 * per_die_hbm_gb:
-            issues.append(
-                PreflightIssue(
-                    code="hbm_weight_overflow",
-                    severity="warning",
-                    detail=(
-                        f"Estimated per-Die weight footprint {est_per_die_gib:.2f} GiB "
-                        f"(tp={tp_size}, ep={ep_size}) exceeds 85% of {per_die_hbm_gb:.2f} GB HBM, "
-                        "leaving tight headroom for KV cache and activations."
-                    ),
-                    remediation="Consider increasing --tp / --ep or capping KV cache utilization.",
-                )
-            )
-
     if declared_quant is not None and routed_proj_total_bytes > 0:
         unquant_ratio = routed_proj_unquant_bytes / routed_proj_total_bytes
         if unquant_ratio > 0.50 or routed_proj_unquant_bytes > 0:
@@ -637,40 +755,48 @@ def _check_checkpoint_local(
                 )
             )
 
-    head_dim = _extract_head_dim(config, attention_tensors)
-    head_dim_elem_bytes = _resolve_head_dim_elem_bytes(
-        dtype, config, role_dtype_bytes.get("attention", {})
-    )
+    head_dim: int | None = None
+    elem_bytes: int | None = None
+    alignment_dims: tuple[int, ...] = ()
+    try:
+        language = _language_config(config if config is not None else {})
+        elem_bytes = _resolve_head_dim_elem_bytes(dtype, language, language_dtype_bytes, issues)
+        head_dim, alignment_dims = _attention_geometry(language, attention_tensors, issues)
+    except ValueError as exc:
+        issues.append(PreflightIssue(
+            code="invalid_attention_geometry", severity="error", detail=str(exc),
+            remediation="Correct the language decoder dimensions in config.json.",
+        ))
+
     ub_32b_aligned: bool | None = None
-    if shard_names and (head_dim is None or head_dim_elem_bytes is None):
+    if shard_names and (head_dim is None or elem_bytes is None) and not any(
+        issue.code == "invalid_attention_geometry" for issue in issues
+    ):
         issues.append(PreflightIssue(
             code="ascend_ub_alignment_unavailable", severity="error",
-            detail=f"Cannot verify Ascend UB alignment with head_dim={head_dim} and elem_bytes={head_dim_elem_bytes}.",
+            detail=f"Cannot verify Ascend UB alignment with head_dim={head_dim} and elem_bytes={elem_bytes}.",
             remediation="Provide attention head geometry and a supported activation dtype.",
         ))
-    elif head_dim is not None and head_dim_elem_bytes is not None:
-        stride_bytes = head_dim * head_dim_elem_bytes
-        ub_32b_aligned = (stride_bytes % 32) == 0
-        if not ub_32b_aligned:
-            aligned_stride = math.ceil(stride_bytes / 32) * 32
-            padded_head_dim = aligned_stride // head_dim_elem_bytes
-            issues.append(
-                PreflightIssue(
-                    code="ascend_ub_32b_unaligned",
-                    severity="error",
-                    detail=(
-                        f"head_dim={head_dim} with elem_bytes={head_dim_elem_bytes} "
-                        f"produces {stride_bytes}B row stride, which is not 32B-aligned "
-                        "for Ascend Unified Buffer (UB)."
-                    ),
-                    remediation=(
-                        f"Pad head_dim from {head_dim} to {padded_head_dim} "
-                        f"({aligned_stride}B) or verify FIA/AscendC custom kernel alignment support."
-                    ),
-                )
-            )
+    elif elem_bytes is not None and alignment_dims:
+        unaligned = tuple(dim for dim in alignment_dims if dim * elem_bytes % 32)
+        ub_32b_aligned = not unaligned
+        for dim in unaligned:
+            stride_bytes = dim * elem_bytes
+            aligned_stride = _ceil_div(stride_bytes, 32) * 32
+            issues.append(PreflightIssue(
+                code="ascend_ub_32b_unaligned",
+                severity="error",
+                detail=f"head_dim={dim} with elem_bytes={elem_bytes} produces a {stride_bytes} B row stride.",
+                remediation=(
+                    f"Pad head_dim to {aligned_stride // elem_bytes} ({aligned_stride} B) "
+                    "or verify FIA/AscendC custom kernel alignment support."
+                ),
+            ))
 
-    valid = not any(item.severity == "error" for item in issues)
+    structurally_valid = not any(item.severity == "error" for item in issues)
+    totals_complete = bool(shard_names) and counted_shards == len(shard_names) and not truncated_shards
+    fits_hbm = _check_capacity(total_per_die_bytes, totals_complete, per_die_hbm_gb, hbm_limit, issues)
+    valid = structurally_valid and fits_hbm is not False
     return CheckpointPreflightReport(
         schema="mindie-checkpoint-preflight/1",
         valid=valid,
@@ -685,10 +811,16 @@ def _check_checkpoint_local(
         missing_shards=tuple(missing_shards),
         truncated_shards=tuple(truncated_shards),
         declared_quantization=declared_quant,
+        total_weight_bytes=total_bytes,
+        estimated_per_die_weight_bytes=total_per_die_bytes,
+        weight_totals_complete=totals_complete,
+        structurally_valid=structurally_valid,
+        fits_hbm=fits_hbm,
+        hbm_weight_limit_bytes=hbm_limit,
         total_weight_gib=total_weight_gib,
         estimated_per_die_weight_gib=est_per_die_gib,
         head_dim=head_dim,
-        head_dim_elem_bytes=head_dim_elem_bytes,
+        head_dim_elem_bytes=elem_bytes,
         ub_32b_aligned=ub_32b_aligned,
         role_breakdown=tuple(breakdown),
         issues=tuple(issues),
@@ -700,7 +832,7 @@ _CHECKPOINT_RUNTIME_MODULES = (
     "core.outcome", "core.platform", "core.result", "core.process", "core.io",
     "core.safetensors_header", "check.api", "check.checkpoint",
 )
-_MAX_CHECKPOINT_RUNTIME_BYTES = 256 * 1024
+_MAX_CHECKPOINT_RUNTIME_BYTES = 272 * 1024
 MAX_REMOTE_CHECKPOINT_SCRIPT_BYTES = 80 * 1024
 
 _REMOTE_CHECKPOINT_RUNTIME = """
@@ -709,7 +841,7 @@ import base64, builtins, dataclasses, functools, hashlib, json, pathlib, sys, ty
 def run(payload):
     if sys.version_info < (3, 11):
         raise RuntimeError("The MindIE checkpoint helper requires Python 3.11 or newer")
-    packed = base64.b64decode(_RUNTIME, validate=True)
+    packed = base64.b85decode(_RUNTIME)
     if hashlib.sha256(packed).hexdigest() != _RUNTIME_SHA256:
         raise RuntimeError("Checkpoint runtime failed SHA-256 validation")
     decoder = zlib.decompressobj()
@@ -782,7 +914,7 @@ def _build_remote_checkpoint_runtime(mode: str) -> str:
         f"_RUNTIME_LIMIT = {_MAX_CHECKPOINT_RUNTIME_BYTES}\n"
         f"_RESULT_LIMIT = {MAX_REMOTE_SCAN_WIRE_BYTES}\n"
         f"_RUNTIME_SHA256 = {hashlib.sha256(packed).hexdigest()!r}\n"
-        f"_RUNTIME = {base64.b64encode(packed)!r}\n"
+        f"_RUNTIME = {base64.b85encode(packed)!r}\n"
         + _REMOTE_CHECKPOINT_RUNTIME
     )
     if len(script.encode("utf-8")) > MAX_REMOTE_CHECKPOINT_SCRIPT_BYTES:
@@ -796,10 +928,9 @@ def build_remote_checkpoint_script() -> str:
 
 
 def _resolve_default_remote_runner() -> RemoteCheckpointRunner | None:
-    try:
-        remote_mod = importlib.import_module("mindie_agent.remote")
-    except ImportError:
+    if importlib.util.find_spec("mindie_agent.remote") is None:
         return None
+    remote_mod = importlib.import_module("mindie_agent.remote")
     runner = getattr(remote_mod, "run_remote_python_json", None)
     return runner if callable(runner) else None
 
@@ -813,8 +944,20 @@ def _decode_remote_checkpoint_report(
     ep_size: int,
     per_die_hbm_gb: float | None,
 ) -> CheckpointPreflightReport:
-    if data.get("schema") != "mindie-checkpoint-preflight/1" or type(data.get("valid")) is not bool:
+    if (
+        data.get("schema") != "mindie-checkpoint-preflight/1"
+        or any(type(data.get(key)) is not bool for key in ("valid", "structurally_valid", "weight_totals_complete"))
+        or any(type(data.get(key)) is not int or data[key] < 0 for key in (
+            "total_weight_bytes", "estimated_per_die_weight_bytes",
+        ))
+        or "fits_hbm" not in data or (data["fits_hbm"] is not None and type(data["fits_hbm"]) is not bool)
+        or "hbm_weight_limit_bytes" not in data
+        or data["hbm_weight_limit_bytes"] != _capacity_bytes(per_die_hbm_gb, 95)
+    ):
         raise ValueError("Invalid remote checkpoint preflight document")
+
+    if data["valid"] != (data["structurally_valid"] and data["fits_hbm"] is not False):
+        raise ValueError("Remote checkpoint verdict contradicts the structural or capacity result")
     raw_issues = data["issues"]
     if not isinstance(raw_issues, (list, tuple)) or not all(isinstance(item, Mapping) for item in raw_issues):
         raise ValueError("Remote checkpoint preflight issues must be an array of objects")
@@ -859,7 +1002,13 @@ def _decode_remote_checkpoint_report(
         missing_shards=tuple(str(s) for s in data.get("missing_shards", ())),
         truncated_shards=tuple(str(s) for s in data.get("truncated_shards", ())),
         declared_quantization=data.get("declared_quantization"),
-        total_weight_gib=float(data.get("total_weight_gib", 0.0)),
+        total_weight_bytes=data["total_weight_bytes"],
+        estimated_per_die_weight_bytes=data["estimated_per_die_weight_bytes"],
+        weight_totals_complete=data["weight_totals_complete"],
+        structurally_valid=data["structurally_valid"],
+        fits_hbm=data["fits_hbm"],
+        hbm_weight_limit_bytes=data["hbm_weight_limit_bytes"],
+        total_weight_gib=float(data["total_weight_gib"]),
         estimated_per_die_weight_gib=float(data.get("estimated_per_die_weight_gib", 0.0)),
         head_dim=data.get("head_dim"),
         head_dim_elem_bytes=data.get("head_dim_elem_bytes"),
@@ -883,8 +1032,8 @@ def check_checkpoint(
         raise ValueError(f"tp_size must be >= 1, got {tp_size}")
     if ep_size < 1:
         raise ValueError(f"ep_size must be >= 1, got {ep_size}")
-    if per_die_hbm_gb is not None and per_die_hbm_gb <= 0:
-        raise ValueError(f"per_die_hbm_gb must be > 0, got {per_die_hbm_gb}")
+    if per_die_hbm_gb is not None and (not math.isfinite(per_die_hbm_gb) or per_die_hbm_gb <= 0):
+        raise ValueError(f"per_die_hbm_gb must be finite and > 0, got {per_die_hbm_gb}")
 
     _resolve_head_dim_elem_bytes(dtype, None, {})
 
@@ -932,6 +1081,12 @@ def check_checkpoint(
             missing_shards=(),
             truncated_shards=(),
             declared_quantization=None,
+            total_weight_bytes=0,
+            estimated_per_die_weight_bytes=0,
+            weight_totals_complete=False,
+            structurally_valid=False,
+            fits_hbm=None,
+            hbm_weight_limit_bytes=_capacity_bytes(per_die_hbm_gb, 95),
             total_weight_gib=0.0,
             estimated_per_die_weight_gib=0.0,
             head_dim=None,

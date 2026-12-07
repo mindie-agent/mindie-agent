@@ -42,7 +42,7 @@ related:
 - unit-moe-dispatch-gmm-combine-and-alltoallv-routing-sop
 - unit-mhc-pre-post-sinkhorn-knopp-and-engram-gate-fusion-sop
 - unit-ascendc-shmem-symmetric-memory-and-hccl-communication-sop
-revision: 1
+revision: 2
 schema: mindie-graded-unit/1
 status: active
 summary: Standard operating procedure and operator contract guide for the CANN Transformer
@@ -114,13 +114,13 @@ Apply this SOP when selecting, integrating, or customizing CANN `ops-transformer
 
 ## Verification & Checks
 
-1. **`aclTensor` Physical Storage Shape vs View Shape (`561103`)**:
-   - Before invoking any `aclnn*GetWorkspaceSize`, verify whether input tensors are non-contiguous PyTorch views (e.g., `q, k, v = qkv.chunk(3, dim=-1)` where `storage_offset` and `stride` differ from a contiguous tensor). Only operators that explicitly declare strided view support in their `OpParamDef` can consume non-contiguous views directly; otherwise fuse the split into `qkv_rms_norm_rope_cache` or materialize contiguous slices.
+1. **Non-Contiguous Views & ACLNN Error Codes (`561103` / `561002` / `161002`)**:
+   - Before invoking any `aclnn*GetWorkspaceSize`, verify whether input tensors are non-contiguous PyTorch views (e.g., `q, k, v = qkv.chunk(3, dim=-1)` where `storage_offset` and `stride` differ from a contiguous tensor). Only operators that explicitly declare strided view support in their `OpParamDef` can consume non-contiguous views directly; otherwise fuse the split into `qkv_rms_norm_rope_cache` or materialize contiguous slices. Note that in ACLNN return codes, `561103` is `ACLNN_ERR_INNER_NULLPTR`, `561002` is `ACLNN_ERR_INNER_TILING_ERROR`, and `161002` is parameter validation failure—always read the operator-specific diagnostic to identify the exact mask or shape error.
 2. **`softmax_max` / `softmax_sum` 8-Element Per-Row Stride in `FlashAttentionScore`**:
    - Note that CANN `FlashAttentionScore` stores `softmax_max` and `softmax_sum` with trailing dimension `8` (replicated across an entire 32B datablock of 8 `float32` elements per `(B, N, S)` row for hardware `Brcb` compatibility); never pass a `[B, N, S, 1]` buffer when `[B, N, S, 8]` is required by the ACLNN contract.
 
 ## Failure Modes & Fallbacks
 
-- **Symptom**: `EZ9999` / `561002` parameter validation error in `aclnnFlashAttentionScore` when `sparseMode = 3`.
+- **Symptom**: `EZ9999` / `161002` (parameter validation) or `561002` (inner tiling error) in `aclnnFlashAttentionScore` when `sparseMode = 3`.
   - **Root Cause**: Passing a per-head or non-`2048x2048` `attenMask` tensor when `sparseMode` $\in \{2, 3, 4\}$ mandates the compressed `[2048, 2048]` `bool`/`uint8` mask shape.
   - **Fix**: Allocate a single static `[2048, 2048]` upper-right (`logical_not(tril)`) boolean mask tensor on NPU and share it across all layers with `sparseMode = 3`.

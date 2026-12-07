@@ -13,24 +13,24 @@
 from __future__ import annotations
 
 import copy
+import cProfile
 import hashlib
 import json
 import os
 from pathlib import Path
 from pathlib import Path as _ArchivePath
-from unittest.mock import patch
 
 import pytest
 import pytest as _archive_pytest
-from tests.profiler.test_profiler_core import RANK0_ID, build_run
-
 from mindie_agent.profiler.capture.framework_capture import build_capture_plan
 from mindie_agent.profiler.compare.compare_acceptance import (
     ACCEPTANCE_SCHEMA,
+    _edit_distance,
     classify_operator_sequence,
     main,
     run_acceptance,
 )
+from tests.profiler.test_profiler_core import RANK0_ID, build_run
 
 C4_ROOT = Path(__file__).resolve().parent / "fixtures" / "profiler_core" / "c2_a2"
 SOURCE_TELEMETRY = C4_ROOT / "source.telemetry.json"
@@ -468,14 +468,25 @@ def test_actual_sequence_identical_skips_dp_and_real_one_token_change_is_small()
     sequence = baseline["structure"]["operator_sequence"]
     assert len(sequence) >= 1000
 
-    with patch(
-        'mindie_agent.profiler.compare.compare_acceptance._edit_distance',
-        side_effect=AssertionError("DP must not run for identical sequences"),
-    ):
-        identical = classify_operator_sequence(
-            {"structure": {"operator_sequence": sequence}},
-            {"structure": {"operator_sequence": sequence}},
-        )
+    _assert_single_change_after_identical_sequence(sequence)
+
+
+def test_long_identical_sequence_and_one_change_without_archive():
+    sequence = [
+        STRUCTURE["operator_sequence"][index % len(STRUCTURE["operator_sequence"])]
+        for index in range(4096)
+    ]
+    _assert_single_change_after_identical_sequence(sequence)
+
+
+def _assert_single_change_after_identical_sequence(sequence):
+    classifier = cProfile.Profile()
+    identical = classifier.runcall(
+        classify_operator_sequence,
+        {"structure": {"operator_sequence": sequence}},
+        {"structure": {"operator_sequence": sequence}},
+    )
+    assert all(entry.code != _edit_distance.__code__ for entry in classifier.getstats())
 
     assert identical["classification"] == "identical"
     assert identical["edit_distance"] == 0

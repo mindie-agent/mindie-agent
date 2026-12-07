@@ -30,6 +30,7 @@ from mindie_agent.core.api import (
     ProcessSpec,
     RequestContext,
     new_cancellation_token,
+    pid_is_alive,
     run_owned,
 )
 from mindie_agent.core.locks import is_generation_in_use, try_acquire_generation_retirement_lease
@@ -646,17 +647,11 @@ def test_router_security_guards_receipt_honesty_and_lanes(monkeypatch: pytest.Mo
 
 
 @pytest.mark.tier1
-def test_live_wave1_knowledge_and_remote_wiring(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify real InProcessKernelExecutor calls Wave-1 knowledge & remote modules (no stubs)."""
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setenv("MINDIE_CONFIG_HOME", str(tmp_path / "cfg"))
-    monkeypatch.setenv("MINDIE_DATA_HOME", str(tmp_path / "data"))
-    monkeypatch.setenv("REMOTE_DEV_AUTH_DIR", str(tmp_path / "auth"))
+def test_live_wave1_knowledge_and_remote_wiring(tmp_path: Path, remote_kernel: InProcessKernelExecutor) -> None:
 
     from mindie_agent.knowledge.api import GradedUnit, UnitIdentity, UnitProvenance, UnitTriggers
     from mindie_agent.knowledge.query_engine import create_read_engine
     from mindie_agent.knowledge.snapshot import build_frozen_snapshot
-    from mindie_agent.remote.api import RpcResponse
 
     unit = GradedUnit(
         identity=UnitIdentity(unit_id="unit-aclgraph-capture-guard", revision=1, node_path="vllm-ascend/aclgraph"),
@@ -678,42 +673,9 @@ def test_live_wave1_knowledge_and_remote_wiring(tmp_path: Path, monkeypatch: pyt
     snap = build_frozen_snapshot((unit,), corpus_version="0.2.0-test", keep_inline_bodies=True)
     kb_engine = create_read_engine(snapshot=snap)
 
-    class _FakeRpcPool:
-        def call_builtin(self, spec: Any, method: str, params: dict[str, Any], **kwargs: Any) -> RpcResponse:
-            del spec, kwargs
-            if method == "read":
-                if str(params["path"]).endswith(".png"):
-                    # Minimal 1x1 PNG bytes via RPC_BIN
-                    png_1x1 = (
-                        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
-                        b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0"
-                        b"\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0\x00\x00\x00\x00IEND\xaeB`\x82"
-                    )
-                    return RpcResponse(req_id=1, ok=True, result={"kind": "image", "size": len(png_1x1), "mime": "image/png"}, binary_data=png_1x1)
-                return RpcResponse(req_id=1, ok=True, result={"kind": "text", "path": params["path"], "content": "hello\n", "truncated": False, "size": 6, "ino": 1, "mtime_ns": 1})
-            if method == "write":
-                return RpcResponse(req_id=2, ok=True, result={"path": params["path"], "bytes_written": len(params["content"]), "sha256": None, "size": len(params["content"]), "ino": 1, "mtime_ns": 2})
-            if method == "edit":
-                return RpcResponse(req_id=3, ok=True, result={"path": params["path"], "replacements": 1, "sha256": None, "size": 6, "ino": 1, "mtime_ns": 3})
-            if method == "apply_patch":
-                return RpcResponse(req_id=4, ok=True, result={"files_changed": ["/workspace/test.py"], "applied_files": ["/workspace/test.py"]})
-            if method == "glob":
-                exts = tuple("." + str(e).lstrip(".") for e in (params.get("extensions") or ()))
-                files = [m for m in ("a.py", "b.txt") if not exts or m.endswith(exts)]
-                return RpcResponse(req_id=5, ok=True, result={"matches": files, "total_matched": len(files), "truncated": False})
-            if method == "grep":
-                return RpcResponse(req_id=6, ok=True, result={"matches": [{"path": "a.py", "line": 1, "text": "hello"}], "total_matches": 1, "output_mode": "content", "truncated": False})
-            if method == "ls":
-                return RpcResponse(req_id=7, ok=True, result={"entries": [{"name": "a.py", "type": "file"}], "count": 1, "truncated": False})
-            if method == "subreaper.exec_fast":
-                return RpcResponse(req_id=8, ok=True, result={"mode": "fast_done", "state": "failed", "exit_code": 1, "stdout": "out", "stderr": "err", "job_id": params["job_id"]})
-            if method == "subreaper.status":
-                return RpcResponse(req_id=9, ok=True, result={"job_id": params["job_id"], "state": "running"})
-            return RpcResponse(req_id=10, ok=True, result={"ok": True})
-
-    executor = InProcessKernelExecutor(kb_engine=kb_engine, rpc_pool=_FakeRpcPool())
-    router = MCPRouter(executor=executor)
-    router.bind_session(resolve_host_session(cli_host="agy", expose_admin=True))
+    session = resolve_host_session(cli_host="agy", expose_admin=True)
+    router = MCPRouter(executor=InProcessKernelExecutor(kb_engine=kb_engine))
+    router.bind_session(session)
 
     # 1. Real Wave-1 kb_query + kb_explain
     q_res = router.call_tool("kb_query", {"query": "aclgraph capture", "conditions": {"chip": "910B"}})
@@ -728,48 +690,63 @@ def test_live_wave1_knowledge_and_remote_wiring(tmp_path: Path, monkeypatch: pyt
     e_body = json.loads(e_res["content"][0]["text"])
     assert e_body["units"][0]["body"].startswith("Always warm up")
 
-    # 2. Real Wave-1 remote_read (text + 1-RTT image), write, edit, glob, grep, ls, bash, job
-    tgt = "user@127.0.0.1:22"
-    r_res = router.call_tool("remote_read_file", {"Path": "/workspace/test.py", "target": tgt})
-    assert r_res["isError"] is False
+    router = MCPRouter(executor=remote_kernel)
+    router.bind_session(session)
+    target = {"target": "worker"}
+    source = tmp_path / "test.py"
+    source.write_text("hello\n", encoding="utf-8")
+    image = tmp_path / "plot.png"
+    image.write_bytes(bytes.fromhex(
+        "89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de"
+        "0000000c49444154789c63f8cfc000000301010018dd8db00000000049454e44ae426082"
+    ))
+
+    r_res = router.call_tool("remote_read_file", {"Path": str(source), **target})
+    assert r_res["isError"] is False, r_res
     assert json.loads(r_res["content"][0]["text"])["content"] == "hello\n"
 
-    img_res = router.call_tool("remote_read_file", {"Path": "/workspace/plot.png", "target": tgt})
-    assert img_res["isError"] is False
+    img_res = router.call_tool("remote_read_file", {"Path": str(image), **target})
+    assert img_res["isError"] is False, img_res
     assert img_res["content"][0]["type"] == "image"
     assert img_res["content"][0]["mimeType"] == "image/png"
 
-    w_res = router.call_tool("remote_write_file", {"Path": "/workspace/new.py", "Content": "x=1\n", "target": tgt})
-    assert w_res["isError"] is False
+    new_file = tmp_path / "new.py"
+    w_res = router.call_tool("remote_write_file", {"Path": str(new_file), "Content": "x=1\n", **target})
+    assert w_res["isError"] is False, w_res
+    assert new_file.read_text(encoding="utf-8") == "x=1\n"
 
-    ed_res = router.call_tool("remote_edit_file", {"Path": "/workspace/test.py", "Target": "hello", "Replacement": "world", "target": tgt})
-    assert ed_res["isError"] is False
+    ed_res = router.call_tool("remote_edit_file", {
+        "Path": str(source), "Target": "hello", "Replacement": "world", **target,
+    })
+    assert ed_res["isError"] is False, ed_res
+    assert source.read_text(encoding="utf-8") == "world\n"
 
-    g_res = router.call_tool(
-        "remote_find_by_name",
-        {"Pattern": "*", "SearchDirectory": "/workspace", "Extensions": [".py"], "target": tgt},
-    )
-    assert g_res["isError"] is False
-    assert json.loads(g_res["content"][0]["text"])["matches"] == ["a.py"]
+    g_res = router.call_tool("remote_find_by_name", {
+        "Pattern": "*", "SearchDirectory": str(tmp_path), "Extensions": [".py"], **target,
+    })
+    assert g_res["isError"] is False, g_res
+    assert {match["rel_path"] for match in json.loads(g_res["content"][0]["text"])["matches"]} == {"new.py", "test.py"}
 
-    gr_res = router.call_tool("remote_grep_search", {"Query": "hello", "SearchPath": "/workspace", "target": tgt})
-    assert gr_res["isError"] is False
+    gr_res = router.call_tool("remote_grep_search", {"Query": "world", "SearchPath": str(tmp_path), **target})
+    assert gr_res["isError"] is False, gr_res
+    assert json.loads(gr_res["content"][0]["text"])["total_matches"] == 1
 
-    ls_res = router.call_tool("remote_list_dir", {"DirectoryPath": "/workspace", "target": tgt})
-    assert ls_res["isError"] is False
+    ls_res = router.call_tool("remote_list_dir", {"DirectoryPath": str(tmp_path), **target})
+    assert ls_res["isError"] is False, ls_res
+    assert json.loads(ls_res["content"][0]["text"])["count"] >= 3
 
-    # Non-zero exit_code from real Wave-1 remote_bash preserves isError=False and projects TaskId!
-    b_res = router.call_tool("remote_run_command", {"CommandLine": "echo hi; exit 1", "target": tgt})
-    assert b_res["isError"] is False
+    b_res = router.call_tool("remote_run_command", {"CommandLine": "echo hi; exit 1", **target})
+    assert b_res["isError"] is False, b_res
     b_body = json.loads(b_res["content"][0]["text"])
-    assert b_body["exit_code"] == 1 and "TaskId" in b_body
+    assert b_body["exit_code"] == 1 and b_body["stdout"] == "hi\n" and "TaskId" in b_body
 
-    # Real Wave-1 remote_job(list)
-    jl_res = router.call_tool("remote_manage_task", {"Action": "list", "target": tgt})
-    assert jl_res["isError"] is False
+    jl_res = router.call_tool("remote_manage_task", {"Action": "list", **target})
+    assert jl_res["isError"] is False, jl_res
+    jobs = json.loads(jl_res["content"][0]["text"])
+    assert jobs["jobs"] == [] and jobs["targets_probed"] == 1
 
     # 3. Real Wave-1 command_policy check via remote_bash (blocks destructive command at 0 RTT!)
-    d_res = router.call_tool("remote_run_command", {"CommandLine": "reboot", "target": tgt})
+    d_res = router.call_tool("remote_run_command", {"CommandLine": "reboot", **target})
     assert d_res["isError"] is True
     assert json.loads(d_res["content"][0]["text"])["submission_state"] == "not_sent"
 
@@ -789,7 +766,7 @@ def test_stdio_server_dual_framing_bom_malformed_and_resources_removed() -> None
     cl_init = _encode_cl({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"clientInfo": {"name": "claude-code"}}})
     jsonl_ping = bom + _encode_jsonl({"jsonrpc": "2.0", "id": 2, "method": "ping"})
     bad_json = b"{not-json}\n"
-    bad_cl = f"Content-Length: {MAX_FRAME_BYTES + 10}\r\n\r\n".encode("ascii")
+    bad_cl = f"Content-Length: {MAX_FRAME_BYTES + 1}\r\n\r\n".encode("ascii") + b" " * (MAX_FRAME_BYTES + 1)
     res_list = _encode_cl({"jsonrpc": "2.0", "id": 3, "method": "resources/list"})
     bad_id = _encode_jsonl({"jsonrpc": "2.0", "id": True, "method": "ping"})
     final_ping = _encode_jsonl({"jsonrpc": "2.0", "id": 4, "method": "ping"})
@@ -939,6 +916,83 @@ def test_stdio_server_concurrency_nonblocking_cancellation_and_inuse_lease(tmp_p
     t.join(timeout=5.0)
     assert not t.is_alive()
     assert is_generation_in_use(tmp_path) is False, ".inuse lease must release on EOF"
+
+
+@pytest.mark.tier1
+def test_stdio_remote_bash_caps_mutations_and_cancels_process_trees(
+    tmp_path: Path, remote_kernel: InProcessKernelExecutor, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("MINDIE_MCP_MUT_WORKERS", "16")
+    pipe_in, pipe_out = _PipeReader(), _PipeWriter()
+    srv = MCPStdioServer(
+        in_stream=pipe_in, out_stream=pipe_out, cli_host="dsh", executor=remote_kernel,
+        data_home=tmp_path / "data", enable_update_check=False, eof_drain_s=0.0,
+    )
+    thread = threading.Thread(target=srv.serve, daemon=True)
+    thread.start()
+
+    def send(method: str, *, req_id: int | None = None, **params: Any) -> None:
+        message = {"jsonrpc": "2.0", "method": method, "params": params}
+        if req_id is not None:
+            message["id"] = req_id
+        pipe_in.feed(_encode_jsonl(message))
+
+    def run_bash(req_id: int, **params: Any) -> None:
+        command = f'sleep 30 & printf "%s %s\\n" "$$" "$!" > pids-{req_id}; wait'
+        send("tools/call", req_id=req_id, name="remote_bash", **params, arguments={
+            "command": command, "yield_ms": 30_000, "confirm": True,
+        })
+
+    def cancel(req_id: int) -> None:
+        send("notifications/cancelled", requestId=req_id)
+
+    try:
+        run_bash(300)
+        run_bash(301, _meta={"turn_id": "meta-turn"}, turn_id="fallback-turn")
+        run_bash(302, turn_id="fallback-turn")
+        run_bash(303)
+        markers = {rid: tmp_path / f"pids-{rid}" for rid in range(300, 304)}
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline and not all(marker.exists() for marker in markers.values()):
+            time.sleep(0.02)
+        processes = {rid: tuple(map(int, marker.read_text().split())) for rid, marker in markers.items()}
+        for pids in processes.values():
+            assert len(pids) == 2 and all(map(pid_is_alive, pids))
+
+        run_bash(304)
+        send("ping", req_id=21)
+        send("tools/list", req_id=22)
+        send("tools/call", req_id=23, name="remote_read", arguments={"path": "pids-303"})
+        by_id = {m["id"]: m["result"] for m in pipe_out.wait_for_frames(4)}
+        assert set(by_id) == {304, 21, 22, 23}
+        assert json.loads(by_id[304]["content"][0]["text"])["error_code"] == "mcp_pool_saturated"
+        assert by_id[21] == {}
+        assert len(by_id[22]["tools"]) == 11
+        assert "mindie_interrupt" not in {tool["name"] for tool in by_id[22]["tools"]}
+        assert by_id[23]["isError"] is False
+        assert not (tmp_path / "pids-304").exists()
+        assert all(pid_is_alive(pid) for pids in processes.values() for pid in pids)
+
+        cancel(300)
+        send("tools/call", req_id=24, name="mindie_interrupt", arguments={"turn_id": "meta-turn"})
+        send("tools/call", req_id=25, name="mindie_interrupt", arguments={"turn_id": "fallback-turn"})
+        by_id = {m["id"]: m["result"] for m in pipe_out.wait_for_frames(9)}
+        for interrupt, interrupted in ((24, 301), (25, 302)):
+            body = json.loads(by_id[interrupt]["content"][0]["text"])
+            assert body == {"interrupted": [interrupted], "count": 1, "failures": []}
+        for rid in (300, 301, 302):
+            body = json.loads(by_id[rid]["content"][0]["text"])
+            assert body["error_code"] == "rpc_cancelled_in_flight"
+            assert body["details"]["cancellation_cleanup"] == {"state": "killed", "drained_clean": True}
+            assert not any(map(pid_is_alive, processes[rid]))
+        assert 303 not in by_id and all(map(pid_is_alive, processes[303]))
+        cancel(303)
+        assert {m["id"] for m in pipe_out.wait_for_frames(10)} == set(by_id) | {303}
+        assert not any(map(pid_is_alive, processes[303]))
+    finally:
+        pipe_in.close_write()
+        thread.join(timeout=6.0)
+        assert not thread.is_alive()
 
 
 @pytest.mark.tier1

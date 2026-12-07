@@ -10,6 +10,7 @@
 
 """Verify the exact runtime JSON inventory in source and distribution artifacts."""
 
+
 import argparse
 import hashlib
 import json
@@ -25,7 +26,7 @@ from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[2]
 ASSET_ROOTS = ("mindie_agent/sim/", "mindie_agent/profiler/")
-BASELINE_ASSET_COUNT = 65
+BASELINE_ASSET_COUNT = 73
 _MISMATCH_PATH_RE = re.compile(r"(?:asset seal mismatch at|Delta base digest mismatch at)\s+(\S+)")
 
 
@@ -179,11 +180,12 @@ def _reseal_abi_matrix_payload_sha256(repo: Path, asset_path: Path) -> tuple[str
         ABI_MATRIX_SCHEMA,
         AbiCatalogSnapshot,
     )
+    from mindie_agent.sim.schema.json_wire import plain_json_object
 
     if schema not in {ABI_CATALOG_SCHEMA, ABI_MATRIX_SCHEMA}:
         return None
     entries = tuple(_parse_entry(item, versioned=(schema == ABI_MATRIX_SCHEMA)) for item in raw["entries"])
-    snapshot = AbiCatalogSnapshot(
+    snapshot = AbiCatalogSnapshot.create(
         device_arch=raw["device_arch"],
         sku_id=str(raw["sku_id"]),
         stack_or_cann_version=str(raw["stack_or_cann_version"]),
@@ -191,7 +193,7 @@ def _reseal_abi_matrix_payload_sha256(repo: Path, asset_path: Path) -> tuple[str
         schema_version=schema,
         payload_sha256="",
     )
-    rendered = (json.dumps(snapshot.to_dict(), indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    rendered = (json.dumps(plain_json_object(snapshot.to_dict()), indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     _write_bytes_atomic(asset_path, rendered)
     return snapshot.device_arch, snapshot.payload_sha256
 
@@ -369,6 +371,12 @@ def main():
         help="Optional production test reference for new delta.",
     )
     options = parser.parse_args()
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from mindie_agent.sim.backends.abi_registry import load_abi_snapshots
+    from mindie_agent.sim.ir.total_values import Slot
+    from mindie_agent.sim.schema.common import ModelingError
+
     if options.reseal and (not options.reason or not options.reason.strip()):
         parser.exit(
             2,
@@ -396,6 +404,7 @@ def main():
             for p in (options.repo / root).rglob("*.json")
         )
         verify(expected, names, lambda name: (options.repo / name).read_bytes(), "checkout")
+        load_abi_snapshots(Slot.of(options.repo / ASSET_ROOTS[0] / "_data" / "abi"))
         if options.wheel:
             with zipfile.ZipFile(options.wheel) as wheel:
                 verify(
@@ -408,13 +417,9 @@ def main():
             verify_sdist(expected, options.sdist)
     except TimeoutError:
         raise
-    except (OSError, KeyError, ValueError, tarfile.TarError, zipfile.BadZipFile, Exception) as exc:
-        if type(exc).__name__ == "ModelingError" or isinstance(
-            exc, (OSError, KeyError, ValueError, tarfile.TarError, zipfile.BadZipFile)
-        ):
-            hint = _format_fail_hint(exc)
-            parser.exit(1, f"ASSET_SHA256_VERDICT=FAIL {exc}{hint}\n")
-        raise
+    except (ModelingError, OSError, KeyError, ValueError, tarfile.TarError, zipfile.BadZipFile) as exc:
+        hint = _format_fail_hint(exc)
+        parser.exit(1, f"ASSET_SHA256_VERDICT=FAIL {exc}{hint}\n")
     print(
         f"ASSET_SHA256_VERDICT=PASS {len(expected)}/{len(expected)} paths, {deltas} approved delta(s)"
     )

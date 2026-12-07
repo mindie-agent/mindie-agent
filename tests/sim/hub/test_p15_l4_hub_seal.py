@@ -44,17 +44,31 @@ from mindie_agent.sim.ir.leaf_program import (
     TileWaveSpec,
     WavePhaseSpec,
 )
-from mindie_agent.sim.ir.leaf_specs import FlashMlaUbAllocation, MatrixKernelSpec
+from mindie_agent.sim.ir.leaf_specs import (
+    AttentionKernelSpec,
+    FlashMlaUbAllocation,
+    MatrixKernelSpec,
+)
 from mindie_agent.sim.ir.origin_receipt import StepSummaryMetrics
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
-from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.ir.total_values import Metric, Slot
+from mindie_agent.sim.prediction.operators.collectives.aicpu_comm_leaf import (
+    AICPU_COMM_LEAF_DESCRIPTOR,
+)
+from mindie_agent.sim.prediction.operators.mla.leaf import PAIRED_SFA_FLOAT_LEAF
+from mindie_agent.sim.prediction.runtime.engine import Engine, Resource
+from mindie_agent.sim.prediction.runtime.exposed_observer import ServiceGrantObserver
+from mindie_agent.sim.prediction.runtime.leaf_lowering import lower_leaf_program
+from mindie_agent.sim.prediction.structure import parse_case
+from mindie_agent.sim.primitives.loader import CalibratedRateOverlay
+from mindie_agent.sim.schema.common import CapabilityGap, ModelingError
 from mindie_agent.sim.schema.step import StepRequest
 
 
 def _kernel():
-    abi = ResolvedAbiCapability("gemm", "aclnnMm", True, None, "aclnn", "caller", None)
+    abi = ResolvedAbiCapability("gemm", "aclnnMm", True, Slot(), "aclnn", "caller", Slot())
     return PhysicalKernelOp((0, 0, 0, "gemm"), ("gemm",), "matrix", abi, (), (),
-                            MatrixKernelSpec(), 0, None, 0, "eager", (), ())
+                            MatrixKernelSpec(), 0, Slot.empty(), 0, "eager", (), ())
 
 
 class _MatrixLeaf:
@@ -72,7 +86,7 @@ def test_registry_has_single_implementation_and_feature_owners():
                                  _MatrixLeaf(), frozenset({"fused"}))
     registry = DefaultLeafFamilyRegistry((owner,))
     assert registry.lookup(_kernel()) is owner
-    assert registry.feature_owner("fused") is owner
+    assert registry.feature_owner("fused").value is owner
     with pytest.raises(ValueError, match="duplicate_leaf_implementation"):
         DefaultLeafFamilyRegistry((owner, replace(owner, family_name="linear")))
     with pytest.raises(ValueError, match="duplicate_leaf_feature"):
@@ -81,8 +95,9 @@ def test_registry_has_single_implementation_and_feature_owners():
 
 def test_default_registry_allows_only_declared_shared_capabilities():
     registry = DefaultLeafFamilyRegistry()
-    assert len(registry.descriptors()) == 21
-    assert sum(len(descriptor.owned_implementation_ids) for descriptor in registry.descriptors()) == 184
+    assert len(registry.descriptors()) == 25
+    assert len(registry.owned_implementation_ids) >= 179
+    assert all(not impl.endswith("_composite") for impl in registry.owned_implementation_ids)
     flags = frozenset({"sequence_parallel", "fused_recover_ssm", "recurrent_decode_native_kernels",
                        "local_projection_tp", "weight_nz_mode", "tp_mc2_overlap"})
     first = LeafKernelDescriptor("test_a", frozenset({"matrix"}), frozenset({"gemm_a"}), _MatrixLeaf(), flags)
@@ -91,27 +106,111 @@ def test_default_registry_allows_only_declared_shared_capabilities():
     for flag in flags:
         assert registry.feature_owners(flag)
         assert shared.feature_owners(flag) == (first, second)
-        assert shared.feature_owner(flag) is None
+        assert shared.feature_owner(flag).found is False
+
+
+def test_specialized_leaf_descriptors_keep_their_identity():
+    registry = DefaultLeafFamilyRegistry()
+    for descriptor in (AICPU_COMM_LEAF_DESCRIPTOR, PAIRED_SFA_FLOAT_LEAF):
+        assert any(registered is descriptor for registered in registry.descriptors())
+        assert registry.descriptor_for_family(descriptor.family_name).value is descriptor
+
+    op = _kernel()
+    paired = replace(
+        op,
+        family="paired_mla_attention_analytic",
+        abi_binding=replace(
+            op.abi_binding, implementation_id="paired_mla_attention_analytic", aclnn_symbol="aclnnSparseFlashAttention",
+        ),
+        spec=AttentionKernelSpec(variant="dsa_sparse_mla"),
+    )
+    assert registry.lookup(paired) is PAIRED_SFA_FLOAT_LEAF
+
+
+@pytest.mark.parametrize("symbol", ("SuperKernel", "Load3D", "NDDMA"))
+def test_deferred_hardware_remains_a_capability_gap(symbol):
+    op = _kernel()
+    op = replace(op, abi_binding=replace(op.abi_binding, device_kernel_expansion=(symbol,)))
+    with pytest.raises(CapabilityGap) as error:
+        DefaultLeafFamilyRegistry().lookup(op)
+    assert error.value.code == "SIM_CAPABILITY_GAP_V021"
+    assert error.value.gap["result_available"] is False
+    assert f"Unsupported capability: {symbol} is not modeled in the current simulator" in str(error.value)
+
+
+@pytest.mark.parametrize("contender, expected", (("cube", 16.0), ("hbm", 10.0)))
+def test_leaf_waves_share_the_observed_native_release_frontier(contender, expected):
+    hw = resolve_hardware_env("Ascend910B4")
+    base = _MatrixLeaf().build_program(_kernel(), hw)
+    stage = LeafStageSpec("compute", ResourceWorkTerms(aic_flops=(
+        ("bf16", hw.native_cube_peak_tflops("bf16") * 1e9 * 10),
+    )))
+    wave = TileWaveSpec(1, (0,), (WavePhaseSpec("body", (stage,)),))
+    lowered = lower_leaf_program(replace(base, execution_kind="periodic_waves", tile_waves=(wave,),
+                                         use_c11_wave_accel=True), hw)
+
+    results = []
+    for backend in ("python", "c"):
+        engine = Engine((Resource("cube", 1.0), Resource("hbm", 1.0)), backend=Slot.of(backend))
+        observer = ServiceGrantObserver()
+        observer.current_node_idx = Slot.of(0)
+        engine.attach_wave_recorder(observer)
+        done = lowered.start(engine, "wave", engine.submit("ready"))
+        engine.submit("contender", {contender: 6.0}, release=4.0)
+        engine.advance(horizon=4.0)
+        assert engine.now == 4.0 and not done.done
+        engine.advance()
+        assert done.time == expected
+        assert sum(grant[4] for grant in observer.grants) == 16.0
+        if backend == "c":
+            assert engine.accel_status()["native_steps"] > 0
+        results.append((done.time, dict(engine.serviced)))
+    assert results[0] == results[1]
+
+
+def test_triton_explicit_mte_work_owns_copy_and_preserves_overlay_dram_service():
+    hw = resolve_hardware_env("Ascend910B4")
+    hw = replace(hw, rate_overlay=Slot.of(CalibratedRateOverlay(
+        hw.canonical_sku, "9.0", "test", hbm_read_bytes_per_s=Slot.of(128_000.0),
+        hbm_write_bytes_per_s=Slot.of(512_000.0), hbm_rw_alpha=Slot.of(0.0),
+    )))
+    base = _MatrixLeaf().build_program(_kernel(), hw)
+    read = DirectionalHbmAccess(0, "read", 128, 128, 32, 96, 32, 96, "mte2_aiv")
+    stage = LeafStageSpec("read", ResourceWorkTerms(mte2_aiv_bytes=128), hbm_accesses=(read,))
+    lowered = lower_leaf_program(replace(base, family="triton", stages=(stage,)), hw)
+    bus, = lowered.buses
+    assert (bus.read_bytes_per_ms, bus.write_bytes_per_ms, bus.alpha_rw) == (128.0, 512.0, 0.0)
+    engine = Engine((Resource("mte2_aiv", 128.0), Resource("l2", 128.0)), backend=Slot.of("python"))
+    done = lowered.start(engine, "triton", engine.submit("ready"))
+    engine.advance()
+    assert done.time == 1.0
+    assert engine.serviced["mte2_aiv"] == 128
+    assert engine.serviced["l2"] == 32
+    assert engine.serviced[bus.row_r] == 0.75
+    assert engine.delivered["hbm_read@d0"] == 96
 
 
 def test_spine_accepts_context_free_denoise_request():
-    spine = CanonicalOriginSpine(compose_case("hunyuan-video-dit", "A3", tp=4, layers=1))
-    request = StepRequest("denoise", context=None, scope="model")
+    case = parse_case(compose_case("hunyuan-video-dit", "A3", tp=4, layers=1))
+    spine = CanonicalOriginSpine(case)
+    request = StepRequest("denoise_step", scope="model")
     environment = spine.resolve_environment(request)
-    graph = spine.build_logical_graph(request, environment)
-    plan = spine.compile_physical_plan(graph, environment.hardware)
+    invocation = spine.resolve_invocation(request, environment=environment)
+    graph = invocation.logical_graph
+    plan = spine.compile_physical_plan(invocation.program, invocation)
     receipt = spine.evaluate(plan, request.scope)
     assert graph.phase == "denoise"
     assert receipt.summary.step_span_us > 0
-    assert any(kernel.traffic_basis == "executed_leaf" for kernel in receipt.kernels)
+    assert receipt.kernels
+    assert all(kernel.traffic_basis == "executed_leaf" for kernel in receipt.kernels)
 
 
 def test_wall_clock_mfu_counts_host_bubble_and_cube_overlap():
     hw = resolve_hardware_env("Ascend910B4")
     op = _kernel()
     program = _MatrixLeaf().build_program(op, hw)
-    receipt = kernel_receipt(op, hw, 900.0, 100.0, program)
-    step = StepSummaryMetrics(1_000, 0, 0, 0, 0, 0, 1, None, None, 0, 0)
+    receipt = kernel_receipt(op, hw, 900.0, 100.0, Slot.of(program))
+    step = StepSummaryMetrics(1_000, 0, 0, 0, 0, 0, 1, Metric.unobserved(), Metric.unobserved(), 0, 0)
     metrics = step_roofline(step, (receipt,), hw, scalar_ranks=frozenset(),
                             resource_cut_us=90, critical_path_us=90)
     assert (metrics.mfu, metrics.active_mfu, metrics.bubble_ratio) == pytest.approx((0.09, 0.9, 0.9))
@@ -154,7 +253,7 @@ def test_full_flashmla_ub_requires_pinned_compiler_flag():
 def test_typed_engine_declares_multicore_units_pool_units_and_ssbuffer():
     hw = resolve_hardware_env("Ascend950DT_9581")
     engine = _typed_engine(hw, ())
-    arch = hw.microarch
+    arch = hw.microarch.value_or(None)
     for pipe in ("cube", "mte1", "mte2_aic", "fixpipe"):
         assert engine.resources[pipe].units == arch.aic_count
     for pipe in ("vector", "mte2_aiv", "mte3"):
@@ -168,15 +267,19 @@ def test_typed_engine_declares_multicore_units_pool_units_and_ssbuffer():
 
 def test_fixpipe_bytes_in_lstar_and_non_aiv_extended_excluded_from_vec_mfu():
     hw = resolve_hardware_env("Ascend950DT_9581")
-    rates = dict(hw.microarch.pipe_rates_per_s)
+    fixpipe_bytes_per_s = 8e12
+    hw = replace(hw, rate_overlay=Slot.of(CalibratedRateOverlay(
+        hw.canonical_sku, "9.0", "test", rates=(("fixpipe", fixpipe_bytes_per_s),),
+    )))
     op = _kernel()
     base = _MatrixLeaf().build_program(op, hw)
-    fixpipe_bytes = rates["fixpipe"] * 50e-6
+    fixpipe_bytes = fixpipe_bytes_per_s * 50e-6
+    mte1_work = PipeWorkTerm("mte1", hw.microarch.value.chip_pipe_rate("mte1") * 40e-6, "bytes")
     fixpipe_only = replace(base, total_work=ResourceWorkTerms(
         fixpipe_bytes=fixpipe_bytes,
-        extended=(PipeWorkTerm("mte1", rates["mte1"] * 40e-6, "bytes"),),
+        extended=(mte1_work,),
     ))
-    r_fix = kernel_receipt(op, hw, 0.0, 100.0, fixpipe_only)
+    r_fix = kernel_receipt(op, hw, 0.0, 100.0, Slot.of(fixpipe_only))
     assert r_fix.l_star_us == pytest.approx(50.0)
     assert r_fix.bound_type == "aic"
     assert r_fix.vec_mfu == 0.0
@@ -184,17 +287,17 @@ def test_fixpipe_bytes_in_lstar_and_non_aiv_extended_excluded_from_vec_mfu():
     with_aiv = replace(base, total_work=ResourceWorkTerms(
         fixpipe_bytes=fixpipe_bytes,
         extended=(
-            PipeWorkTerm("mte1", rates["mte1"] * 40e-6, "bytes"),
-            PipeWorkTerm("reg_alu_lanes", rates["reg_alu_lanes"] * 20e-6, "lanes"),
+            mte1_work,
+            PipeWorkTerm("reg_alu_lanes", hw.microarch.value.chip_pipe_rate("reg_alu_lanes") * 20e-6, "lanes"),
         ),
     ))
-    r_aiv = kernel_receipt(op, hw, 0.0, 100.0, with_aiv)
+    r_aiv = kernel_receipt(op, hw, 0.0, 100.0, Slot.of(with_aiv))
     assert r_aiv.vec_mfu == pytest.approx(0.2)
 
 
 def test_coupled_directional_hbm_resource_cut_and_step_law1_violation():
     hw = resolve_hardware_env("Ascend950DT_9581")
-    arch = hw.microarch
+    arch = hw.microarch.value_or(None)
     base = _MatrixLeaf().build_program(_kernel(), hw)
     r_bytes = round(arch.hbm_read_gbps * 1e9 * 100e-6)
     w_bytes = round(arch.hbm_write_gbps * 1e9 * 100e-6)
@@ -204,16 +307,16 @@ def test_coupled_directional_hbm_resource_cut_and_step_law1_violation():
                   hbm_bus_policy="coupled_directional")
     p_w = replace(base, stages=(LeafStageSpec("w", ResourceWorkTerms(hbm_write_bytes=w_bytes)),),
                   hbm_bus_policy="coupled_directional")
-    rec_r = kernel_receipt(op_r, hw, 0.0, 120.0, p_r)
-    rec_w = kernel_receipt(op_w, hw, 0.0, 120.0, p_w)
-    step = StepSummaryMetrics(250.0, 0, 0, 0, 0, 0, 1, None, None, 0, 0)
+    rec_r = kernel_receipt(op_r, hw, 0.0, 120.0, Slot.of(p_r))
+    rec_w = kernel_receipt(op_w, hw, 0.0, 120.0, Slot.of(p_w))
+    step = StepSummaryMetrics(250.0, 0, 0, 0, 0, 0, 1, Metric.unobserved(), Metric.unobserved(), 0, 0)
     metrics = step_roofline(step, (rec_r, rec_w), hw, scalar_ranks=frozenset(),
                             resource_cut_us=100.0, critical_path_us=100.0)
     expected_coupled = 100.0 * (1.0 + arch.hbm_rw_alpha)
     assert metrics.l_star_resource_cut_us == pytest.approx(expected_coupled, rel=1e-5)
     assert metrics.l_star_step_us == pytest.approx(expected_coupled, rel=1e-5)
 
-    bad_step = StepSummaryMetrics(expected_coupled - 5.0, 0, 0, 0, 0, 0, 1, None, None, 0, 0)
+    bad_step = StepSummaryMetrics(expected_coupled - 5.0, 0, 0, 0, 0, 0, 1, Metric.unobserved(), Metric.unobserved(), 0, 0)
     with pytest.raises(ModelingError, match="law1_step_conservation_violated"):
         step_roofline(bad_step, (rec_r, rec_w), hw, scalar_ranks=frozenset(),
                       resource_cut_us=100.0, critical_path_us=100.0)

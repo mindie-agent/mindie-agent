@@ -74,7 +74,16 @@ from mindie_agent.sim.public.sdk import (
     optimize_ladder as optimize_ladder,
 )
 from mindie_agent.sim.public.sdk import (
-    reconcile_campaign as reconcile_campaign,
+    project_expected_step_plan as project_expected_step_plan,
+)
+from mindie_agent.sim.public.sdk import (
+    project_observed_capture_pair as project_observed_capture_pair,
+)
+from mindie_agent.sim.public.sdk import (
+    project_observed_step_bundle as project_observed_step_bundle,
+)
+from mindie_agent.sim.public.sdk import (
+    reconcile_four_layer as reconcile_four_layer,
 )
 from mindie_agent.sim.public.sdk import (
     resolve_layer_geometry as resolve_layer_geometry,

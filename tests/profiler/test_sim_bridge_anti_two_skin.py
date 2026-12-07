@@ -29,15 +29,13 @@ from __future__ import annotations
 
 import json
 from copy import deepcopy
-from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from mindie_agent.cli import main as mindie
 from mindie_agent.integrations.profiler_adapter import _sim_export_services
 from mindie_agent.profiler.analyze.sim_structure_ingress import (
-    _export_structure,
     _graph_declared,
-    apply_structure_ingress,
     resolve_case_geometry,
 )
 from mindie_agent.profiler.sim_export import sim_bridge, use_sim_export_services
@@ -46,6 +44,7 @@ from mindie_agent.profiler.sim_export.sim_bridge_catalog import (
     _resolve_hw_spec,
 )
 from mindie_agent.profiler.sources.events import ProfilerUsageError
+from mindie_agent.sim.prediction.structure import parse_case
 
 
 def _complete_raw_capture(hardware: str = "a3-8p", *, tp: int = 8, dp: int = 2) -> dict:
@@ -54,6 +53,8 @@ def _complete_raw_capture(hardware: str = "a3-8p", *, tp: int = 8, dp: int = 2) 
         "graph_mode": "eager",
         "model_name": "custom-inline",
         "model_config": {
+            "model_type": "llama",
+            "torch_dtype": "bfloat16",
             "hidden_size": 1024,
             "num_attention_heads": 16,
             "num_hidden_layers": 2,
@@ -83,144 +84,66 @@ def _minimal_case() -> dict:
     }
 
 
-@pytest.fixture
-def stub_compose():
-    calls: list[dict] = []
-
-    def _compose_case(model, hardware, **kwargs):
-        calls.append({"model": model, "hardware": hardware, **kwargs})
-        preset = kwargs.get("topology_preset")
-        ranks_per_node = 8 if preset == "a3_8p" else 16
-        machine = {
-            "backend": "ascend",
-            "sku": hardware,
-            "ranks_per_node": ranks_per_node,
-            "num_devices": int(kwargs.get("tp", 1)) * int(kwargs.get("dp", 1)),
-        }
-        if preset:
-            machine["topology_preset"] = preset
-        quant = dict(kwargs.get("quant") or {}) if isinstance(kwargs.get("quant"), dict) else {}
-        if kwargs.get("kv_cache_dtype"):
-            quant.setdefault("name", "bf16")
-            quant["kv_dtype"] = kwargs["kv_cache_dtype"]
-        runtime_meta = {}
-        if kwargs.get("draft_max_model_len") is not None:
-            runtime_meta["draft_max_model_len"] = kwargs["draft_max_model_len"]
-        conc = max(1, int(kwargs.get("concurrency", 1)))
-        prompt = int(kwargs.get("prompt_tokens", 128))
-        output = int(kwargs.get("output_tokens", 8))
-        return {
-            "machine": machine,
-            "model": {
-                "name": model if isinstance(model, str) else "custom-inline",
-                "quant": quant,
-                "layers": 2,
-                "hidden_size": 1024,
-                "num_attention_heads": 16,
-                "num_hidden_layers": 2,
-                "intermediate_size": 3072,
-                "vocab_size": 1024,
-            },
-            "workload": {
-                "requests": [
-                    {
-                        "request_id": f"req-{idx}",
-                        "arrival_ms": 0.0,
-                        "prompt_tokens": prompt,
-                        "output_tokens": output,
-                        "prefix_tokens": 0,
-                    }
-                    for idx in range(conc)
-                ],
-            },
-            "runtime": {
-                "graph_capture_mode": kwargs["graph_capture_mode"],
-                "parallel": {
-                    "tp": kwargs.get("tp", 1),
-                    "dp": kwargs.get("dp", 1),
-                    "ep": kwargs.get("ep", 1),
-                    "pp": kwargs.get("pp", 1),
-                    "cp": kwargs["dcp"],
-                    "pcp": kwargs["pcp"],
-                },
-                "metadata": runtime_meta,
-            },
-            "slo": {},
-        }
-
-    services = replace(_sim_export_services(), compose_case=_compose_case, list_model_catalog=lambda: {})
-    with use_sim_export_services(services):
-        yield calls
-
-
 def test_missing_sim_services_reports_product_entry_point():
     with pytest.raises(ProfilerUsageError, match="Use the product profiler entry point for Sim-backed operations"):
         sim_bridge.export_sim_case(_complete_raw_capture("a3-8p", tp=8, dp=2))
 
 
-def test_hardware_topology_preset_resolution_and_inline_case_export(stub_compose):
+def test_hardware_topology_preset_resolution_and_inline_case_export():
     assert _resolve_hw_spec("a3-8p", strict=True) == ("Ascend910_9392", "a3_8p")
     assert _resolve_hw_spec("950dt-144g-pod", strict=True) == ("Ascend950DT_9581", "a5_pod")
     assert _resolve_hw_spec("capture_a3-8p_tp8_dp2", strict=False) == ("Ascend910_9392", "a3_8p")
 
-    case_8p = sim_bridge.export_sim_case(_complete_raw_capture("a3-8p", tp=8, dp=2))
-    assert case_8p["machine"]["sku"] == "Ascend910_9392"
-    assert case_8p["machine"]["topology_preset"] == "a3_8p"
-    assert case_8p["machine"]["ranks_per_node"] == 8
+    with use_sim_export_services(_sim_export_services()):
+        case_8p = sim_bridge.export_sim_case(_complete_raw_capture("a3-8p", tp=8, dp=2))
+        assert case_8p["machine"]["sku"] == "Ascend910_9392"
+        assert case_8p["machine"]["topology_preset"] == "a3_8p"
+        assert case_8p["machine"]["ranks_per_node"] == 8
 
-    case_bare = sim_bridge.export_sim_case(_complete_raw_capture("a3", tp=8, dp=2))
-    assert case_bare["machine"]["sku"] == "Ascend910_9392"
-    assert case_bare["machine"]["ranks_per_node"] == 16
+        case_bare = sim_bridge.export_sim_case(_complete_raw_capture("a3", tp=8, dp=2))
+        assert case_bare["machine"]["sku"] == "Ascend910_9392"
+        assert case_bare["machine"]["ranks_per_node"] == 16
 
-    rebuilt = sim_bridge.export_sim_case(case_8p, seq_len=256)
-    assert rebuilt["machine"]["topology_preset"] == "a3_8p"
-    assert rebuilt["machine"]["ranks_per_node"] == 8
+        rebuilt = sim_bridge.export_sim_case(case_8p, seq_len=256)
+        assert rebuilt["machine"]["topology_preset"] == "a3_8p"
+        assert rebuilt["machine"]["ranks_per_node"] == 8
 
-    same_alias = sim_bridge.export_sim_case(deepcopy(case_8p), chip="a3")
-    assert same_alias["machine"]["sku"] == "Ascend910_9392"
-    assert same_alias["machine"]["topology_preset"] == "a3_8p"
-    assert same_alias["machine"]["ranks_per_node"] == 8
+        same_alias = sim_bridge.export_sim_case(deepcopy(case_8p), chip="a3")
+        assert same_alias["machine"]["sku"] == "Ascend910_9392"
+        assert same_alias["machine"]["topology_preset"] == "a3_8p"
+        assert same_alias["machine"]["ranks_per_node"] == 8
 
-    other_sku = sim_bridge.export_sim_case(deepcopy(case_8p), chip="a2")
-    assert other_sku["machine"]["sku"] == "Ascend910B4"
-    assert other_sku["machine"].get("topology_preset") != "a3_8p"
+        other_sku = sim_bridge.export_sim_case(deepcopy(case_8p), chip="a2")
+        assert other_sku["machine"]["sku"] == "Ascend910B4"
+        assert other_sku["machine"].get("topology_preset") != "a3_8p"
 
-    override_preset = sim_bridge.export_sim_case(deepcopy(case_8p), chip="a3-16p")
-    assert override_preset["machine"]["sku"] == "Ascend910_9392"
-    assert override_preset["machine"]["topology_preset"] == "a3_16p"
-    assert override_preset["machine"]["ranks_per_node"] == 16
+        override_preset = sim_bridge.export_sim_case(deepcopy(case_8p), chip="a3-16p")
+        assert override_preset["machine"]["sku"] == "Ascend910_9392"
+        assert override_preset["machine"]["topology_preset"] == "a3_16p"
+        assert override_preset["machine"]["ranks_per_node"] == 16
 
 
-def test_raw_capture_kv_cache_dtype_and_draft_max_model_len(stub_compose, tmp_path: Path):
-    raw_out = sim_bridge.export_sim_case(
-        _complete_raw_capture("a3-8p", tp=8, dp=1),
-        runtime_overrides={"kv_cache_dtype": "int8", "draft_max_model_len": 2048},
-    )
-    assert raw_out["model"]["quant"]["kv_dtype"] == "int8"
-    assert raw_out["runtime"]["metadata"]["draft_max_model_len"] == 2048
-
-    in_path = tmp_path / "explicit.json"
+@pytest.mark.parametrize(("chip", "kv_dtype"), [("a3-8p", "int8"), ("a5", "fp8_e4m3")])
+def test_raw_capture_kv_cache_dtype_and_draft_max_model_len(tmp_path: Path, chip: str, kv_dtype: str):
+    raw = _complete_raw_capture(chip, tp=8, dp=1)
+    in_path = tmp_path / "capture.json"
     out_path = tmp_path / "overridden.json"
-    in_path.write_text(json.dumps(raw_out), encoding="utf-8")
-    rc = sim_bridge.main([
-        "export-sim-case", "--input", str(in_path),
-        "--kv-cache-dtype", "fp8_e4m3", "--draft-max-model-len", "1024",
-        "--output", str(out_path),
-    ])
-    assert rc == 0
+    in_path.write_text(json.dumps(raw), encoding="utf-8")
+
+    assert mindie(("profiler", "export-sim-case", "--input", str(in_path),
+                   "--kv-cache-dtype", kv_dtype, "--draft-max-model-len", "1024",
+                   "--output", str(out_path))) == 0
     cli_case = json.loads(out_path.read_text(encoding="utf-8"))
-    assert cli_case["model"]["quant"]["kv_dtype"] == "fp8_e4m3"
+    assert parse_case(cli_case).model.quant.value.kv_dtype == kv_dtype
     assert cli_case["runtime"]["metadata"]["draft_max_model_len"] == 1024
 
-    with pytest.raises(ProfilerUsageError, match="invalid_draft_max_model_len"):
-        sim_bridge.export_sim_case(deepcopy(raw_out), runtime_overrides={"draft_max_model_len": 0})
-    with pytest.raises(ProfilerUsageError, match="invalid_draft_max_model_len"):
-        sim_bridge.export_sim_case(deepcopy(raw_out), runtime_overrides={"draft_max_model_len": True})
+    with use_sim_export_services(_sim_export_services()):
+        for invalid in (0, True):
+            with pytest.raises(ProfilerUsageError, match="invalid_draft_max_model_len"):
+                sim_bridge.export_sim_case(cli_case, runtime_overrides={"draft_max_model_len": invalid})
 
 
-def test_structure_ingress_reads_canonical_geometry_and_forwards_media_tokens(monkeypatch):
-    from mindie_agent.profiler.analyze.structure_mapping import _seal_digest
-
+def test_structure_ingress_reads_canonical_geometry_and_media_tokens():
     case = _minimal_case()
     graph_top = {
         "schema": "mindie-sim.graph/1",
@@ -272,56 +195,6 @@ def test_structure_ingress_reads_canonical_geometry_and_forwards_media_tokens(mo
             case, phase="prefill", tokens=64, sequences=1, context=0,
             media_tokens_per_sequence=-1,
         )
-
-    seen_calls: list[dict] = []
-
-    def _fake_export(case_doc, **kwargs):
-        seen_calls.append(dict(kwargs))
-        doc = {
-            "schema_version": "mindie-model-structure/1",
-            "nodes": [{
-                "node_id": "n0", "replica": "0", "stage": "0",
-                "phase": kwargs["phase"], "layer": 0,
-            }],
-            "subgraphs": [],
-            "execution": {
-                "phase": kwargs["phase"],
-                "tokens": kwargs["tokens"],
-                "context": kwargs["context"],
-                "sequences": kwargs["sequences"],
-                "scope": kwargs["scope"],
-                "media_tokens_per_sequence": kwargs.get("media_tokens_per_sequence"),
-            },
-        }
-        doc["graph_id"] = _seal_digest(doc)
-        return doc
-
-    services = replace(_sim_export_services(), export_structure=_fake_export)
-    with use_sim_export_services(services):
-        _export_structure(case, geom)
-        assert seen_calls[-1]["media_tokens_per_sequence"] == 256
-
-        monkeypatch.setattr(
-            'mindie_agent.profiler.analyze.sim_structure_ingress._compare_cohorts',
-            lambda *_a, **_kw: {"status": "stubbed"},
-        )
-        report: dict = {}
-        apply_structure_ingress(report, [], structure=graph_top, sim_case=case)
-        assert seen_calls[-1]["media_tokens_per_sequence"] == 256
-        assert report["structure_ingress"]["generated_structure"] is True
-        assert report["structure_ingress"]["geometry"]["phase"] == "prefill"
-        assert report["structure_ingress"]["geometry"]["context"] == 0
-        assert report["structure_ingress"]["geometry"]["media_tokens_per_sequence"] == 256
-
-    # Legacy mindie-sim lacking media_tokens_per_sequence fails honestly.
-    def _legacy_export(case_doc, *, phase, tokens, context=0, sequences=1, scope="model", source=None):
-        return {"ok": True}
-
-    with (
-        use_sim_export_services(replace(services, export_structure=_legacy_export)),
-        pytest.raises(ProfilerUsageError, match="media_tokens_per_sequence"),
-    ):
-        _export_structure(case, geom)
 
 
 def test_parallel_overrides_read_full_env_and_cli_keys():

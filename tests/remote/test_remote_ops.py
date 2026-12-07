@@ -13,12 +13,14 @@
 from __future__ import annotations
 
 import ast
+import base64
 import concurrent.futures
 import contextlib
 import hashlib
 import io
 import json
 import os
+import posixpath
 import re
 import shlex
 import shutil
@@ -93,7 +95,16 @@ from mindie_agent.remote import (
     stop_remote_job,
 )
 from mindie_agent.remote import rpc_worker as rw_mod
-from mindie_agent.remote.target import clear_caches, clear_target_resolvers, upsert_job_state
+from mindie_agent.remote.artifact_stream import ArtifactStream
+from mindie_agent.remote.cli import run as run_remote_cli
+from mindie_agent.remote.ops_files import ensure_rpc_pool
+from mindie_agent.remote.ops_search import DEFAULT_SENSITIVE_PATTERNS, is_sensitive_rel_path
+from mindie_agent.remote.target import (
+    clear_caches,
+    clear_target_resolvers,
+    resolve_target,
+    upsert_job_state,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 RPC_WORKER_PATH = REPO_ROOT / "mindie_agent" / "remote" / "rpc_worker.py"
@@ -148,7 +159,7 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Pa
     state = tmp_path / "state"
     locks = tmp_path / "locks"
     # Keep AF_UNIX socket directory strictly under macOS 104-byte sun_path limit
-    sr_run = Path(tempfile.mkdtemp(prefix="msr-", dir="/tmp"))
+    sr_run = Path(tempfile.mkdtemp(prefix="msr-", dir=None if sys.platform == "win32" else "/tmp"))
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
@@ -574,6 +585,221 @@ def test_ops_files_multi_edit_line_delta_crlf_and_ls_preview(
 # 4. ops_patch: Freeform + Unified Diff + Move mode + Atomic Rollback
 # ---------------------------------------------------------------------------
 @pytest.mark.tier1
+@pytest.mark.parametrize(
+    ("initial", "hunk", "expected", "digest", "unified"),
+    [
+        pytest.param(
+            b"\xef\xbb\xbfalpha\r\nbravo\r\n", "@@\n-alpha\n+omega\n",
+            b"\xef\xbb\xbfomega\r\nbravo\r\n",
+            "8a2cbfd4fddb0a85cf2231c242285baacf929dc3725107f6c06dd72b1b1230d8", False, id="bom-freeform",
+        ),
+        pytest.param(
+            b"\xef\xbb\xbfalpha\r\nbravo\r\n", "@@ -1,2 +1,2 @@\n-alpha\n+omega\n bravo\n",
+            b"\xef\xbb\xbfomega\r\nbravo\r\n",
+            "8a2cbfd4fddb0a85cf2231c242285baacf929dc3725107f6c06dd72b1b1230d8", True, id="bom-unified",
+        ),
+        pytest.param(
+            b"\xef\xbb\xbfalpha\r\nbravo\r\n\x00\xff\xfe\x80A\r\n", "@@\n-bravo\n+delta\n",
+            b"\xef\xbb\xbfalpha\r\ndelta\r\n\x00\xff\xfe\x80A\r\n",
+            "2fb182baa31e5bcef9696d40864d9348b8fb7bfe8cd2f507d6540ce74b2428d9", False, id="binary",
+        ),
+        pytest.param(
+            b"\xef\xbb\xbfalpha\r\nbravo\r\nuntouched LF\n", "@@\n-bravo\n+delta\n",
+            b"\xef\xbb\xbfalpha\r\ndelta\r\nuntouched LF\n",
+            "00f296ac9d17e0f74658366b967f0db646b6790b3bc804107cb2b9314bcbaaa5", False, id="mixed-newlines",
+        ),
+        pytest.param(
+            b"\xef\xbb\xbfalpha\r\nbravo\r\nuntouched LF\n",
+            "@@ -2,2 +2,2 @@\n-bravo\n+delta\n untouched LF\n",
+            b"\xef\xbb\xbfalpha\r\ndelta\r\nuntouched LF\n",
+            "00f296ac9d17e0f74658366b967f0db646b6790b3bc804107cb2b9314bcbaaa5", True, id="mixed-context",
+        ),
+        pytest.param(
+            b"head\r\nold\ntail\r\n", "@@ -1,3 +1,3 @@\n head\r\n-old\n+new\r\n tail\r\n",
+            b"head\r\nnew\r\ntail\r\n",
+            "bf07e06c7577a2b0f956f0609ef8e7cd17fa12a841e503c851ba54ae49742868", True, id="explicit-crlf",
+        ),
+        pytest.param(
+            b"head\r\nold\r\ntail\r\n", "@@ -1,3 +1,3 @@\n head\r\n-old\r\n+new\n tail\r\n",
+            b"head\r\nnew\ntail\r\n",
+            "31ad117114688c0616b992243214e230a56c1cb0f33ac5ccb69026783ed48eb0", True, id="explicit-lf",
+        ),
+        pytest.param(
+            b"head\r\nold\ntail\r\n", "@@ -1,3 +1,3 @@\n head\r\n-old\n+old\r\n tail\r\n",
+            b"head\r\nold\r\ntail\r\n",
+            "d51e46d6b28165f869111046d39d2262fe9bf9939368a50e33c2f1d8d69da332", True, id="crlf-only",
+        ),
+        pytest.param(
+            b"head\nold", "@@ -1,2 +1,2 @@\n head\n-old\n\\\\ No newline at end of file\n"
+            "+new\n\\\\ No newline at end of file\n",
+            b"head\nnew",
+            "b3ef3401d516353b8de7120d401decbb1155380615270cd033f300b4488d2afb", True, id="audit-no-newline",
+        ),
+        pytest.param(
+            b"head\nold", "@@ -1,2 +1,3 @@\n head\n old\n\\ No newline at end of file\n"
+            "+added\n\\ No newline at end of file\n",
+            b"head\nold\nadded",
+            "cfed8e5e9ba9b675aceb4ef0ce7eb8bd1b90ff14d2185098a49e4596e3fc8b3a", True, id="append-unterminated",
+        ),
+        pytest.param(
+            b"head\nold", "@@ -1,2 +1,2 @@\r\n head\r\n-old\r\n\\ No newline at end of file\r\n"
+            "+new\r\n\\ No newline at end of file\r\n",
+            b"head\nnew",
+            "b3ef3401d516353b8de7120d401decbb1155380615270cd033f300b4488d2afb", True, id="crlf-transport-no-newline",
+        ),
+        pytest.param(
+            b"head\nold\n", "@@ -1,2 +1,2 @@\n head\n-old\n+old\n\\ No newline at end of file\n",
+            b"head\nold",
+            "8ee0d1d5280dcef4ccb01a4e5617fc7bba158415a0c2382da7dc65f975808e85", True, id="remove-newline",
+        ),
+        pytest.param(
+            b"head\nold\ntail", "@@\n-old\n+new\n tail\n*** End of File\n",
+            b"head\nnew\ntail",
+            "ad5a5b7e693f391ff4e79107a4a9ea014382959e92c708f2a0a3ab86738ae767", False, id="freeform-eof",
+        ),
+    ],
+)
+def test_remote_patch_preserves_untouched_bytes(
+    local_worker_pool: tuple[RpcConnectionPool, str, Path],
+    initial: bytes,
+    hunk: str,
+    expected: bytes,
+    digest: str,
+    unified: bool,
+) -> None:
+    pool, target, workspace = local_worker_pool
+    path = workspace / "fidelity.txt"
+    path.write_bytes(initial)
+    patch_text = (
+        f"--- a/fidelity.txt\n+++ b/fidelity.txt\n{hunk}" if unified
+        else f"*** Begin Patch\n*** Update File: fidelity.txt\n{hunk}*** End Patch\n"
+    )
+    result = remote_apply_patch(RemoteApplyPatchRequest(patch=patch_text, target=target), pool=pool)
+    assert result.outcome == OutcomeState.SUCCEEDED
+    assert result.submission == SubmissionState.COMMITTED
+    (change,) = result.payload["files_changed"]
+    assert (change["action"], change["size"], change["sha256"]) == ("update", len(expected), digest)
+    assert path.read_bytes() == expected
+    path.write_bytes(initial)
+    apply_patch_local(patch_text, root=str(workspace), cwd=str(workspace), lock_dir=workspace / "locks")
+    assert path.read_bytes() == expected
+
+
+@pytest.mark.tier1
+def test_unified_patch_requires_context_when_original_has_multiple_lines(local_worker_pool) -> None:
+    pool, target, workspace = local_worker_pool
+    path = workspace / "context.txt"
+    patch = "--- a/context.txt\n+++ b/context.txt\n@@ -2,2 +2,2 @@\n-one\n-two\n+ONE\n+TWO\n"
+    original = b"head\none\ntwo\ntail\n"
+    path.write_bytes(original)
+    result = remote_apply_patch(RemoteApplyPatchRequest(patch=patch, target=target), pool=pool)
+    assert result.error_code == "patch_empty_context"
+    assert result.submission is SubmissionState.NOT_SENT
+    with pytest.raises(RemoteError) as local_error:
+        apply_patch_local(patch, root=str(workspace), cwd=str(workspace), lock_dir=workspace / "locks")
+    assert local_error.value.code == "patch_empty_context"
+    assert path.read_bytes() == original
+
+
+@pytest.mark.tier1
+@pytest.mark.parametrize(("original", "hunk"), [
+    (b"", "@@ -0,0 +1 @@\n+updated\n"),
+    (b"old\n", "@@ -1 +1 @@\n-old\n+updated\n"),
+])
+def test_unified_patch_can_replace_empty_and_single_line_files(local_worker_pool, original, hunk) -> None:
+    pool, target, workspace = local_worker_pool
+    path = workspace / "whole.txt"
+    patch = f"--- a/whole.txt\n+++ b/whole.txt\n{hunk}"
+    path.write_bytes(original)
+    result = remote_apply_patch(RemoteApplyPatchRequest(patch=patch, target=target), pool=pool)
+    assert result.outcome is OutcomeState.SUCCEEDED
+    assert path.read_bytes() == b"updated\n"
+    path.write_bytes(original)
+    apply_patch_local(patch, root=str(workspace), cwd=str(workspace), lock_dir=workspace / "locks")
+    assert path.read_bytes() == b"updated\n"
+
+
+@pytest.mark.tier1
+@pytest.mark.parametrize("as_json", [False, True])
+def test_remote_read_small_rpc_image_stays_inline(local_worker_pool, capsys, as_json) -> None:
+    pool, target, workspace = local_worker_pool
+    path = workspace / "image.png"
+    image = _make_png(1, 1).ljust(256 * 1024, b"\0")
+    path.write_bytes(image)
+    args = ["read", "--target", target, "--path", str(path)]
+    if as_json:
+        args.append("--json")
+    assert cli_run(args, pool=pool) == ExitCode.OK
+    output = json.loads(capsys.readouterr().out)
+    if as_json:
+        assert output["spill"] is None
+        output = output["payload"]
+    assert output["transport"] == "rpc_bin"
+    assert base64.b64decode(output["base64_data"]) == image
+    assert not (Path(os.environ["MINDIE_DATA_HOME"]) / "spills").exists()
+
+
+@pytest.mark.tier1
+def test_remote_probe_inspects_symlinked_virtualenv(local_worker_pool, tmp_path) -> None:
+    import venv
+
+    pool, target, _ = local_worker_pool
+    base_python = Path(sys.executable).resolve()
+    env_root = tmp_path / "venv"
+    venv.EnvBuilder(symlinks=True).create(env_root)
+    venv_python = env_root / "bin" / "python3"
+    assert venv_python.resolve() == base_python
+    site = env_root / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
+    metadata = site / "probe_fixture-1.0.dist-info"
+    metadata.mkdir()
+    (metadata / "METADATA").write_text("Name: probe-fixture\nVersion: 1.0\n", encoding="utf-8")
+    result = remote_probe(
+        target=target,
+        python_candidates=(str(base_python), str(venv_python)),
+        required_distributions=("probe-fixture",),
+        pool=pool,
+    )
+    assert result.status == "selected"
+    assert result.selected_python == str(venv_python)
+
+
+@pytest.mark.tier1
+def test_remote_edit_preserves_binary_tail(local_worker_pool: tuple[RpcConnectionPool, str, Path]) -> None:
+    pool, target, workspace = local_worker_pool
+    path = workspace / "edit.txt"
+    path.write_bytes(b"\xef\xbb\xbfalpha\r\nbravo\r\n\x00\xff\xfe\x80A\r\n")
+    result = remote_edit(RemoteEditRequest(
+        path=str(path), target=target, edits=(EditHunk(old_string="bravo", new_string="delta"),),
+        normalize_crlf=False,
+    ), pool=pool)
+    assert result.outcome == OutcomeState.SUCCEEDED
+    assert result.submission == SubmissionState.COMMITTED
+    assert result.payload["replacements"] == 1
+    assert result.payload["sha256"] == "2fb182baa31e5bcef9696d40864d9348b8fb7bfe8cd2f507d6540ce74b2428d9"
+    assert path.read_bytes() == b"\xef\xbb\xbfalpha\r\ndelta\r\n\x00\xff\xfe\x80A\r\n"
+
+
+@pytest.mark.tier1
+def test_remote_patch_file_preserves_explicit_crlf(
+    local_worker_pool: tuple[RpcConnectionPool, str, Path], tmp_path: Path,
+) -> None:
+    pool, target, workspace = local_worker_pool
+    path = workspace / "target.txt"
+    path.write_bytes(b"head\r\nold\ntail\r\n")
+    patch_file = tmp_path / "change.patch"
+    patch_file.write_bytes(
+        b"--- a/target.txt\n+++ b/target.txt\n@@ -1,3 +1,3 @@\n head\r\n-old\n+new\r\n tail\r\n"
+    )
+    status = run_remote_cli(
+        ("apply-patch", "--target", target, "--patch-file", str(patch_file), "--json"), pool=pool,
+    )
+    assert status == 0
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == (
+        "bf07e06c7577a2b0f956f0609ef8e7cd17fa12a841e503c851ba54ae49742868"
+    )
+
+
+@pytest.mark.tier1
 def test_ops_patch_freeform_unified_and_atomic_rollback(
     local_worker_pool: tuple[RpcConnectionPool, str, Path],
     isolated_env: Path,
@@ -998,7 +1224,6 @@ def test_ops_exec_policy_fastlane_background_gated_exit_hooks_and_probe(
     assert st_res.payload["job_id"] == bg_job_id
     assert st_res.payload["state"] is JobLifecycleState.RUNNING
 
-    # Seed a terminal job locally and confirm `list` does 0 probes for terminal + batches active
     spec = TargetSpec(host="127.0.0.1", port=2222, user="tester", cwd=str(workspace))
     ep_key = endpoint_key_for_target(spec)
     upsert_job_state(
@@ -1006,15 +1231,16 @@ def test_ops_exec_policy_fastlane_background_gated_exit_hooks_and_probe(
         state_dir=state_dir,
     )
     list_res = remote_job(
-        RemoteJobRequest(action=JobAction.LIST, target=target_str, active_only=False),
+        RemoteJobRequest(action=JobAction.LIST, target=target_str),
         pool=pool,
         state_dir=state_dir,
         subreaper_run_dir=sr_run,
         subreaper_jobs_dir=sr_jobs,
     )
     assert not list_res.is_error and list_res.payload is not None
-    job_ids_listed = {j["job_id"] for j in list_res.payload["jobs"]}
-    assert bg_job_id in job_ids_listed and "job_done_local" in job_ids_listed
+    assert [job["job_id"] for job in list_res.payload["jobs"]] == [bg_job_id]
+    assert list_res.payload["scope"] == "tracked"
+    assert list_res.payload["remote_verified"] is True
     assert list_res.payload["targets_probed"] == 1
 
     stop_res = remote_job(
@@ -1073,29 +1299,6 @@ def test_ops_exec_policy_fastlane_background_gated_exit_hooks_and_probe(
     )
     assert not out_inter.is_error and out_inter.payload is not None
     assert "你好-utf8-stdin" in out_inter.payload["stdout"]
-
-    # 3c. Unreachable host in `list` degrades that host's active job to `stale`.
-    offline = TargetSpec("192.0.2.99", 2222, "ghost")
-    upsert_job_state(
-        RemoteJobState(
-            job_id="job_offline_host",
-            target_key=endpoint_key_for_target(offline),
-            state=JobLifecycleState.RUNNING,
-        ),
-        target=offline,
-        state_dir=state_dir,
-    )
-    bad_pool = RpcConnectionPool(connector=lambda *a, **kw: (_ for _ in ()).throw(OSError("host down")))
-    list_stale = remote_job(
-        RemoteJobRequest(action=JobAction.LIST, active_only=False),
-        pool=bad_pool,
-        state_dir=state_dir,
-    )
-    assert not list_stale.is_error and list_stale.payload is not None
-    by_id = {j["job_id"]: j for j in list_stale.payload["jobs"]}
-    assert by_id["job_offline_host"]["state"] == "stale"
-    assert by_id["job_offline_host"]["stale_warning"] is not None
-    assert by_id["job_done_local"]["state"] == "completed"
 
     # 4. Two-phase prepare_gated_job -> go_gated_job with a deployed HostQueue release helper
     from mindie_agent.coord import host_queue_remote as hqr
@@ -1209,6 +1412,10 @@ def test_ops_exec_policy_fastlane_background_gated_exit_hooks_and_probe(
     assert final_st.exit_hooks_receipt is not None
     (receipt,) = final_st.exit_hooks_receipt["hooks"]
     assert receipt["hook_id"] == hook.hook_id and receipt["status"] == "ok"
+    detail = json.loads(receipt["detail"])
+    assert detail["coordination_epoch"] == hook.coordination_epoch
+    assert detail["lease"]["lease_id"] == hook.lease_id
+    assert detail["lease"]["fence_token"] == hook.fence_token
     conn_sql = open_database(db_path, policy=SqlitePolicy(readonly=True))
     assert conn_sql is not None
     with contextlib.closing(conn_sql):
@@ -1268,6 +1475,116 @@ def test_remote_edit_usage_errors_agree_across_surfaces(
     assert mcp_error["error_code"] == cli_error["error_code"] == invalid_target.error_code == "target_port_required"
     assert mcp_error["details"]["exit_code"] == cli_error["exit_code"] == ExitCode.USAGE_ERROR
     assert path.read_text(encoding="utf-8") == "original\n"
+
+
+@pytest.mark.tier1
+@pytest.mark.parametrize("raw", [
+    "设备编号,耗时\r\n".encode() + b"0,42\r\n" * 150,
+    b"\xef\xbb\xbffirst\r\nsecond\nthird\rfourth",
+    b"",
+])
+def test_remote_cli_write_content_file_bytes(local_worker_pool, isolated_env, capsys, raw):
+    pool, target, workspace = local_worker_pool
+    source = isolated_env / "轨迹.csv"
+    source.write_bytes(raw)
+    remote = workspace / source.name
+    target_args = ["--target", target, "--json"]
+
+    assert cli_run(["write", *target_args, "--path", str(remote), "--content-file", str(source)], pool=pool) == 0
+    assert json.loads(capsys.readouterr().out)["is_error"] is False
+    assert remote.read_bytes() == raw
+
+    assert cli_run(["artifact", "manifest", *target_args, "--remote-path", str(remote)], pool=pool) == 0
+    manifest = json.loads(capsys.readouterr().out)
+    assert manifest["entries"][0]["sha256"] == hashlib.sha256(raw).hexdigest()
+    assert manifest["entries"][0]["size"] == len(raw)
+
+    pulled = isolated_env / "pulled.csv"
+    assert cli_run([
+        "artifact", "pull", *target_args, "--remote-path", str(remote), "--local-path", str(pulled),
+    ], pool=pool) == 0
+    assert json.loads(capsys.readouterr().out)["total_bytes"] == len(raw)
+    assert pulled.read_bytes() == raw
+
+
+@pytest.mark.tier1
+def test_remote_cli_rejects_invalid_content_file_before_ssh(local_worker_pool, isolated_env, capsys):
+    pool, target, workspace = local_worker_pool
+    source = isolated_env / "invalid.txt"
+    source.write_bytes(b"first\r\n\xff\r\n")
+    remote = workspace / source.name
+    assert cli_run([
+        "write", "--target", target, "--path", str(remote), "--content-file", str(source), "--json",
+    ], pool=pool) == ExitCode.USAGE_ERROR
+    assert json.loads(capsys.readouterr().out)["error_code"] == "INVALID_ARGUMENTS"
+    assert pool.pool_size() == 0
+    assert not remote.exists()
+
+
+@pytest.mark.tier0
+@pytest.mark.parametrize("path", [
+    "~/.ssh/id_fixture", "/home/example/.ssh/id_fixture", "/etc/./shadow", "//etc/gshadow",
+    "/tmp/project/../.env", "/tmp/project/.aws/subdir/config",
+])
+def test_sensitive_path_is_blocked_locally(path, local_worker_pool, capsys):
+    pool, _, _ = local_worker_pool
+    assert DEFAULT_SENSITIVE_PATTERNS == rw_mod.DEFAULT_SENSITIVE_PATTERNS
+    assert is_sensitive_rel_path(posixpath.normpath(path))
+    assert rw_mod._is_sensitive_rel_path(posixpath.normpath(path))
+    assert cli_run([
+        "read", "--target", "tester@127.0.0.1:2222", "--path", path, "--json",
+    ], pool=pool) == ExitCode.PRECONDITION_DENIED
+    response = json.loads(capsys.readouterr().out)
+    assert response["error_code"] == "sensitive_path_blocked"
+    assert response["submission"] == "not_sent"
+    assert pool.pool_size() == 0
+
+
+@pytest.mark.tier1
+def test_shipped_read_workers_check_resolved_paths(loopback_ssh, isolated_env, capsys):
+    target = "tester@127.0.0.1:2222"
+    spec = resolve_target(target)
+    pool = ensure_rpc_pool()
+    keys = isolated_env / ".ssh"
+    keys.mkdir()
+    dummy = keys / "id_fixture"
+    dummy.write_bytes(b"disposable credential fixture\n")
+    visible = isolated_env / "visible.txt"
+    visible.symlink_to(dummy)
+
+    for op in ("read", "read_bytes"):
+        response = pool.call_builtin(spec, op, {"path": str(visible)})
+        assert response.error_code == "sensitive_path_blocked"
+        assert response.binary_data == b""
+        assert not response.result
+    assert cli_run(["read", "--target", target, "--path", str(visible), "--json"], pool=pool) == 10
+    assert json.loads(capsys.readouterr().out)["error_code"] == "sensitive_path_blocked"
+    with pytest.raises(RemoteError, match="sensitive path is blocked") as error:
+        remote_read_bytes(spec, str(visible), pool=pool)
+    assert error.value.code == "sensitive_path_blocked"
+
+    workspace = isolated_env / "project"
+    workspace.mkdir()
+    outside = workspace / "outside.txt"
+    outside.symlink_to(dummy)
+    response = pool.call_builtin(spec, "read", {"path": str(outside), "root": str(workspace)})
+    assert response.error_code == "path_escape"
+
+    # The streaming request must check again if the path changes after the RPC.
+    large = isolated_env / "large.txt"
+    original = b"x" * (rw_mod.TIER_BYTES_THRESHOLD + 1)
+    large.write_bytes(original)
+    visible.unlink()
+    visible.symlink_to(large)
+    data, meta = remote_read_bytes(spec, str(visible), pool=pool)
+    assert data == original and meta["transport"] == "artifact_stream"
+    initial = pool.call_builtin(spec, "read_bytes", {"path": str(visible)})
+    assert initial.ok and initial.result["needs_stream"]
+    visible.unlink()
+    visible.symlink_to(dummy)
+    with ArtifactStream.open_ssh(spec) as stream, pytest.raises(RemoteError) as error:
+        stream.pull_single_to_bytes(str(visible))
+    assert error.value.code == "sensitive_path_blocked"
 
 
 @pytest.mark.tier1
@@ -1332,7 +1649,7 @@ def test_remote_cli_commands_and_file_inputs(
     assert rc_deny == int(ExitCode.PRECONDITION_DENIED)
     assert out_deny["is_error"] is True
 
-    # 6. `--input-file` JSON payload support on `ls` + `glob` + `grep` (rg when installed, fail-closed otherwise)
+    # 6. `--input-file` JSON payload support on `ls` + `glob` + `grep`.
     glob_json = isolated_env / "glob_req.json"
     glob_json.write_text(json.dumps({"target": target_str, "path": str(workspace), "pattern": "*.txt"}), encoding="utf-8")
     rc_gl = cli_run(["glob", "--input-file", str(glob_json), "--json"], pool=pool)
@@ -1340,15 +1657,13 @@ def test_remote_cli_commands_and_file_inputs(
     assert rc_gl == 0 and any(m["path"].endswith("cli_doc.txt") for m in out_gl["payload"]["matches"])
     in_json = isolated_env / "grep_req.json"
     in_json.write_text(
-        json.dumps({"target": target_str, "path": str(workspace), "pattern": "BETA_CLI", "output_mode": "files"}),
+        json.dumps({"target": target_str, "path": str(workspace), "pattern": "BETA_CLI", "output_mode": "files_with_matches"}),
         encoding="utf-8",
     )
     rc_gr = cli_run(["grep", "--input-file", str(in_json), "--json"], pool=pool)
     out_gr = json.loads(capsys.readouterr().out)
-    if shutil.which("rg") is not None:
-        assert rc_gr == 0 and "cli_doc.txt" in out_gr["payload"]["files"]
-    else:
-        assert rc_gr == 1 and out_gr["error_code"] == "grep_dependency_unavailable"
+    assert rc_gr == 0
+    assert "cli_doc.txt" in out_gr["payload"]["files"]
 
 
 @pytest.mark.tier1

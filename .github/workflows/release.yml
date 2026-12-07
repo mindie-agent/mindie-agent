@@ -1,6 +1,6 @@
 name: MindIE-Agent Release
 
-on:
+"on":
   push:
     tags:
       - "v*"
@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   verify-and-build-release:
-    name: Build & Verify Release Artifacts (R3 + R7 + 9 CI Gates)
+    name: Build & Verify Release Artifacts (B4 + R3 + R7)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -43,6 +43,22 @@ jobs:
           python3 scripts/ci/check_license_headers.py
           python3 corpora/scripts/publication_check.py --root corpora
           node --test packages/mindie-host-js/test.mjs
+      - name: Verify signed release receipt
+        env:
+          B4_RELEASE_RECEIPT_B64: ${{ vars.B4_RELEASE_RECEIPT_B64 }}
+          B4_RELEASE_SIGNATURE_B64: ${{ vars.B4_RELEASE_SIGNATURE_B64 }}
+          B4_RELEASE_ALLOWED_SIGNERS: ${{ vars.B4_RELEASE_ALLOWED_SIGNERS }}
+        run: |
+          release_sha="$(git rev-parse "${GITHUB_SHA}^{commit}")"
+          test "$(git rev-parse HEAD)" = "$release_sha"
+          python3 scripts/ci/check_release_host_safety.py --verify-release-receipt "$release_sha"
+          python3 tests/sim/test_release_acceptance_matrix.py --require-sealed-r3
+      - name: Run required host safety checks
+        run: python3 scripts/ci/check_release_host_safety.py
+      - name: Verify B4 export visuals and sealed assets
+        run: |
+          python3 scripts/ci/verify_sim_export_visuals.py --docs-only
+          python3 scripts/ci/check_data_sha256.py
       - name: Stage core dependency wheels (PyYAML + packaging)
         run: |
           mkdir -p dist/dep-wheels

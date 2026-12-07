@@ -1,0 +1,97 @@
+{
+  "schema_version": "sim.workload_dist/2",
+  "profile_id": "long_context_rag",
+  "arrival_scv": 1.0,
+  "buckets": [
+    {
+      "bucket_id": "short",
+      "weight": 0.45,
+      "session_turns": [
+        {
+          "turn_index": 0,
+          "isl_new_tokens": 16384,
+          "osl_tokens": 384
+        }
+      ],
+      "history_policy": "append",
+      "prefix_working_set": {
+        "tree_levels": [
+          {
+            "level_id": "system",
+            "token_length": 1024,
+            "cardinality_m": 1,
+            "zipf_s": 0.0,
+            "reuse_scope": "global"
+          },
+          {
+            "level_id": "documents",
+            "token_length": 8192,
+            "cardinality_m": 200,
+            "zipf_s": 1.05,
+            "reuse_scope": "tenant"
+          }
+        ]
+      }
+    },
+    {
+      "bucket_id": "medium",
+      "weight": 0.4,
+      "session_turns": [
+        {
+          "turn_index": 0,
+          "isl_new_tokens": 49152,
+          "osl_tokens": 640
+        }
+      ],
+      "history_policy": "append",
+      "prefix_working_set": {
+        "tree_levels": [
+          {
+            "level_id": "system",
+            "token_length": 1024,
+            "cardinality_m": 1,
+            "zipf_s": 0.0,
+            "reuse_scope": "global"
+          },
+          {
+            "level_id": "documents",
+            "token_length": 8192,
+            "cardinality_m": 200,
+            "zipf_s": 1.05,
+            "reuse_scope": "tenant"
+          }
+        ]
+      }
+    },
+    {
+      "bucket_id": "long",
+      "weight": 0.15,
+      "session_turns": [
+        {
+          "turn_index": 0,
+          "isl_new_tokens": 98304,
+          "osl_tokens": 1024
+        }
+      ],
+      "history_policy": "append",
+      "prefix_working_set": {
+        "tree_levels": [
+          {
+            "level_id": "system",
+            "token_length": 1024,
+            "cardinality_m": 1,
+            "zipf_s": 0.0,
+            "reuse_scope": "global"
+          },
+          {
+            "level_id": "documents",
+            "token_length": 8192,
+            "cardinality_m": 200,
+            "zipf_s": 1.05,
+            "reuse_scope": "tenant"
+          }
+        ]
+      }
+    }
+  ]
+}

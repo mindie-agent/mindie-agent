@@ -26,14 +26,15 @@ import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 
+from mindie_agent.sim.ir.total_values import JsonValue
 from mindie_agent.sim.schema.common import ModelingError
 
 _DIRECTIONS = frozenset({"forward", "transpose"})
 _KINDS = frozenset({"uniform_peers", "matrix", "two_tier"})
 
 
-def _number(value, reason):
-    if isinstance(value, bool):
+def _number(value: JsonValue | None, reason: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
         raise ValueError(reason)
     try:
         result = float(value)
@@ -54,9 +55,7 @@ class PeerTraffic:
     direction: str = "forward"
 
     @classmethod
-    def from_mapping(cls, raw, size):
-        from mindie_agent.sim.schema.common import ModelingError
-
+    def from_mapping(cls, raw: Mapping[str, JsonValue], size: int) -> PeerTraffic:
         if (not isinstance(size, int) or isinstance(size, bool) or size < 1):
             raise ModelingError(f"peer_traffic_group_size_invalid:{size}")
         if not isinstance(raw, Mapping):
@@ -68,14 +67,14 @@ class PeerTraffic:
         if unknown:
             raise ModelingError(f"peer_traffic_unknown_field:{unknown[0]}")
         kind = raw.get("kind")
-        if kind not in _KINDS:
+        if not isinstance(kind, str) or kind not in _KINDS:
             raise ModelingError(f"peer_traffic_kind_unsupported:{kind}")
         direction = raw.get("direction", "forward")
-        if direction not in _DIRECTIONS:
+        if not isinstance(direction, str) or direction not in _DIRECTIONS:
             raise ModelingError(
                 f"peer_traffic_direction_unsupported:{direction}")
 
-        def values(items, label):
+        def values(items: JsonValue, label: str) -> tuple[float, ...]:
             if not isinstance(items, (list, tuple)) or len(items) != size:
                 raise ModelingError(f"peer_traffic_{label}_shape_invalid:{size}")
             return tuple(_number(value, f"peer_traffic_{label}_value_invalid:{value}")
@@ -125,7 +124,7 @@ class PeerTraffic:
             if not isinstance(rows, (list, tuple)) or len(rows) != size:
                 raise ModelingError(f"peer_traffic_matrix_shape_invalid:{size}")
             cells = []
-            for source, row in enumerate(rows):
+            for source_index, row in enumerate(rows):
                 if not isinstance(row, (list, tuple)) or len(row) != size:
                     raise ModelingError(
                         f"peer_traffic_matrix_shape_invalid:{size}")
@@ -133,9 +132,9 @@ class PeerTraffic:
                     cell = _number(
                         value,
                         f"peer_traffic_payload_value_invalid:{value}")
-                    if source == destination and cell:
+                    if source_index == destination and cell:
                         raise ModelingError(
-                            f"peer_traffic_diagonal_must_be_zero:{source}")
+                            f"peer_traffic_diagonal_must_be_zero:{source_index}")
                     cells.append(cell)
             return cls(kind, size, tuple(cells), direction)
         except ModelingError:
@@ -143,15 +142,13 @@ class PeerTraffic:
         except ValueError as error:
             raise ModelingError(str(error)) from None
 
-    def _index(self, index, label):
-        from mindie_agent.sim.schema.common import ModelingError
-
+    def _index(self, index: int, label: str) -> int:
         if (not isinstance(index, int) or isinstance(index, bool)
                 or not 0 <= index < self.size):
             raise ModelingError(f"peer_traffic_{label}_index_invalid:{index}")
         return index
 
-    def payload(self, source_index, destination_index):
+    def payload(self, source_index: int, destination_index: int) -> float:
         """Useful bytes from one physical-group-relative source to destination."""
         source = self._index(source_index, "source")
         destination = self._index(destination_index, "destination")
@@ -179,7 +176,7 @@ class PeerTraffic:
             (source, destination) if forward else (destination, source))
         return self.values[original_source * self.size + original_destination]
 
-    def row_total(self, source_index):
+    def row_total(self, source_index: int) -> float:
         """Total off-diagonal useful bytes sent by one forward/transpose source."""
         source = self._index(source_index, "source")
         if self.size == 1:
@@ -215,7 +212,7 @@ class PeerTraffic:
             for original_source in range(self.size)
             if original_source != source)
 
-    def transposed(self):
+    def transposed(self) -> PeerTraffic:
         """Read the reversed original cell without materializing a dense uniform."""
         return PeerTraffic(
             self.kind, self.size, self.values,
@@ -223,19 +220,28 @@ class PeerTraffic:
         )
 
 
-def _declared_peer_traffic(metadata, size):
-    if "peer_traffic" not in metadata:
-        return None
-    return PeerTraffic.from_mapping(metadata["peer_traffic"], size)
+def _declared_peer_traffic(
+    metadata: Mapping[str, JsonValue | Mapping[str, JsonValue]], size: int,
+) -> PeerTraffic | None:
+    match metadata:
+        case {"peer_traffic": Mapping() as traffic}:
+            return PeerTraffic.from_mapping(traffic, size)
+        case {"peer_traffic": _}:
+            raise ModelingError("peer_traffic_must_be_mapping")
+    return None
 
 
-def _peer_totals_match(actual, declared):
+def _peer_totals_match(actual: float, declared: float) -> bool:
     return math.isclose(actual, declared, abs_tol=1e-9, rel_tol=1e-12)
 
 
-def _peer_declared_volume(peer, metadata, index):
+def _peer_declared_volume(peer: PeerTraffic, metadata: Mapping[str, JsonValue], index: int) -> float:
     """A representative source invocation may declare the whole-group mean."""
-    basis = metadata.get("peer_volume_basis", "per_rank")
+    match metadata:
+        case {"peer_volume_basis": declared}:
+            basis = declared
+        case _:
+            basis = "per_rank"
     if basis == "per_rank":
         return peer.row_total(index)
     if basis == "group_mean":

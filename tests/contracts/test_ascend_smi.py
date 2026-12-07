@@ -18,6 +18,7 @@
 import pytest
 from mindie_agent.contracts import parse_npu_smi_info
 from mindie_agent.contracts.ascend_smi import SmiDeviceObservation, SmiProcessObservation
+from mindie_agent.coord.npu_smi_parser import parse_npu_smi
 
 pytestmark = pytest.mark.tier0
 
@@ -151,3 +152,43 @@ def test_a3_910c_dual_die(
         (device.npu_id, device.soc_name, device.hbm_used_mb, device.aicore_util_pct)
         for device in info.devices
     ] == [(3, "Ascend910C", 50, 6), (3, "Ascend910C", 20, None)]
+
+
+def test_a5_25_6_rc1_live_npu_util_multiword_header_and_coord_parser() -> None:
+    live_raw = """
++---------------------------------------------------------------------------------------------------+
+| npu-smi 25.6.rc1               Version: 25.6.rc1                                                  |
++---------------------------+---------------+-------------------------------------------------------+
+| NPU ID | Name             | Health        | Power(W)    Temp(C)           Hugepages-Usage(page) |
+|        |                  | Bus-Id        | NPU Util(%)           Memory-Usage(MB)         HBM-Usage(MB)         |
++===========================+===============+=======================================================+
+| 0      | Ascend950DT      | OK            | 112.4       41                0     / 0               |
+|        |                  | NA            | 0                     0     / 0                4802  / 98304         |
++===========================+===============+=======================================================+
+| No running processes found in NPU 0                                                               |
++---------------------------------------------------------------------------------------------------+
+"""
+    info = parse_npu_smi_info(live_raw)
+    (device,) = info.devices
+    assert device == SmiDeviceObservation(
+        npu_id=0,
+        chip_id=0,
+        phy_id=0,
+        soc_name="Ascend950DT",
+        health="OK",
+        temp_c=41,
+        power_w=112.4,
+        aicore_util_pct=0,
+        hbm_used_mb=4802,
+        hbm_total_mb=98304,
+        has_explicit_phy_id=False,
+        memory_counter_error=None,
+    )
+    (coord_dev,) = parse_npu_smi(live_raw)
+    assert coord_dev.chip_family == "A5"
+    assert coord_dev.soc_name == "Ascend950DT"
+    assert (coord_dev.aicore_util_pct, coord_dev.hbm_used_mb, coord_dev.hbm_total_mb) == (
+        0, 4802, 98304,
+    )
+    assert coord_dev.vram_free_observed is True
+    assert coord_dev.busy_exclusive is False

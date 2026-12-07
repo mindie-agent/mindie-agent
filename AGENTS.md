@@ -1,30 +1,29 @@
 # MindIE-Agent — AI-Agent & Contributor Charter
 
-Single-package Ascend NPU engineering platform (`mindie_agent/`, Python `>=3.11`, `MulanPSL-2.0`).
-Runtime dependencies are strictly `PyYAML>=6.0,<7` and `packaging>=24.0` (`<= 12 MiB` wheel).
+Single-package Ascend NPU AI infrastructure platform (`mindie_agent/`, Python `>=3.11`, `MulanPSL-2.0`).
+Runtime dependencies stay purely `PyYAML>=6.0,<7` and `packaging>=24.0` (`<= 12 MiB` compressed wheel).
 
-## Layering & Acyclic Dependency Rules (Hard)
-- **Shared Foundation**: `contracts/` (strictly Python stdlib only) and `core/` (`contracts`, `core` only; zero upward imports).
-- **L2 Services**: `remote`, `knowledge`, `coord` (`-> remote`), `diagnostics` (`-> remote`), `check` (`-> remote`), `debugger` (`-> remote`), `offload` (`-> remote, coord`).
-- **Engines & Orchestration**: `profiler/` and `sim/` may import only `contracts/`, `core/`, and themselves; `integrations/` is the sole cross-engine layer and MUST import `sim`/`profiler` lazily inside call sites; `exp/` (`-> lower, integrations`) and `workflows/` (`-> lower, exp, integrations`) sit above services.
-- **L3 Outer Surfaces**: `cli/` (`mindie-agent` / `mindie`), `mcp/` (11 default zero-binding tools + opt-in `--surface workflow`), and `install/` + `plugins/ssot.yaml` + `packages/mindie-host-js/` (8 hosts: 7 zero-hook + Codex 1 Interrupt).
-- Control-plane packages MUST NEVER import `torch`/`torch_npu`. Zero local daemons, zero OS schedulers, and zero runtime mutation of immutable `_data/*.json` assets.
+## Single-Package Acyclic Architecture
+- **Shared Foundation**: `contracts/` (Python stdlib only) and `core/` (`contracts`, `core` only).
+- **Domain Services**: `remote`, `knowledge`, `coord` (`-> remote`), `diagnostics` (`-> remote`), `check` (`-> remote`), `debugger` (`-> remote`), `offload` (`-> remote, coord`).
+- **Isolated Engines & Orchestration**: `profiler/` and `sim/` import only `contracts/`, `core/`, and themselves; `integrations/` bridges engines via lazy in-function imports; `exp/` (`-> lower, integrations`) and `workflows/` (`-> lower, exp, integrations`) orchestrate above services.
+- **Client & Protocol Surfaces**: `cli/` (`mindie-agent` / `mindie`, 22 canonical subcommands), `mcp/` (`--surface all` 11 default tools; `--surface all,workflow` adds `mindie_workflow`), and `install/` + `plugins/ssot.yaml` + `packages/mindie-host-js/` (8 hosts: 7 zero-hook + Codex `Interrupt`).
+- Keep control-plane modules pure Python (`torch`/`torch_npu` run only inside target NPU workloads), stateless on the local host (on-demand CLI/MCP execution), and backed by sealed `_data/*.json` inventories (`scripts/ci/l4_asset_deltas.json`).
 
-## Contracts & Coding Discipline
-- Use `@dataclass(frozen=True, slots=True)` and `Literal`/`Enum` in `<pkg>/api.py` and `contracts/`; never smuggle state through bare `dict[str, Any]`.
-- Delete superseded code/tests directly (subtraction-first); every production module must be reachable from declared production entrypoints (`check_monorepo_isolation.py`).
-- Route subprocesses via `core.process`, SQLite via `core.sqlite.open_database` (WAL + `busy_timeout=5000`, rejects WSL2 DrvFS), network/TLS via `core.net`; ban raw `os.kill(pid, 0)` and Windows `os.execv`/`os.execve`; place `except TimeoutError: raise` before `except OSError:`.
-- Keep commits LF-only with a signed Ascend CLA author email, explicit `git add <paths>`, zero `uv.lock`/untracked files, and `origin` push disabled.
+## Contracts, Copyright & Bilingual Doc Discipline
+- Define cross-package contracts with `@dataclass(frozen=True, slots=True)` and `Literal`/`Enum` in `contracts/` and `<pkg>/api.py` (`profiler/__init__.py` `_LAZY_EXPORTS` + C7 schema for `profiler/`).
+- Apply subtraction-first hygiene so every production module stays reachable from declared entrypoints (`scripts/ci/check_monorepo_isolation.py`) and explicit errors/warnings surface cleanly (`scripts/ci/check_no_silent_fallback.py`).
+- Route subprocesses via `core.process`, SQLite via `core.sqlite.open_database` (WAL + `busy_timeout=5000`), and HTTP/TLS via `core.net`; place `except TimeoutError: raise` before `except OSError:`.
+- **Copyright & License (Hard)**: Stamp Mulan PSL v2 headers on source files, keep `THIRD_PARTY_NOTICES.md` synchronized, and MUST NEVER copy, vendor, or bundle restricted proprietary CANN SDK headers, closed-source binaries, or unattributed third-party code (`scripts/ci/check_cann_firewall.py`).
+- Keep paired `.md` and `.en.md` living docs synchronized with 1:1 `##` H2 counts, `docs/glossary.md` terminology, and RFC 5737 / `.example` placeholders.
+- Commit LF-only files with a signed Ascend CLA email and explicit `git add <paths>`, keeping remote push opt-in on user request.
 
-## Fast Local Verification & Living Docs
-- Isolate `HOME`/`USERPROFILE`/`APPDATA`/`LOCALAPPDATA`/`XDG_*`/`MINDIE_*`/`UV_CACHE_DIR`/`TMPDIR` in tests (`tests/conftest.py`).
-- Run affected Tier 0/1 `pytest`, `ruff check mindie_agent scripts tests`, and core static CI gates before handoff:
+## Scoped Subtree Charters & Fast Verification
+- Scoped charters: [contracts](mindie_agent/contracts/AGENTS.md), [remote](mindie_agent/remote/AGENTS.md), [coord](mindie_agent/coord/AGENTS.md), [profiler](mindie_agent/profiler/AGENTS.md), [sim](mindie_agent/sim/AGENTS.md) ([prediction](mindie_agent/sim/prediction/AGENTS.md), [operators](mindie_agent/sim/prediction/operators/AGENTS.md), [runtime](mindie_agent/sim/prediction/runtime/AGENTS.md), [catalog](mindie_agent/sim/catalog/AGENTS.md), [stacks](mindie_agent/sim/stacks/AGENTS.md), [export](mindie_agent/sim/export/AGENTS.md)), [tests](tests/AGENTS.md), [corpora](corpora/AGENTS.md).
+- Isolate `HOME`/`USERPROFILE`/`APPDATA`/`LOCALAPPDATA`/`XDG_*`/`MINDIE_*`/`UV_CACHE_DIR`/`TMPDIR` in tests (`tests/conftest.py`), and run diff-scoped gates before handoff:
   ```bash
-  python3 scripts/ci/check_docs_and_agents.py && python3 scripts/ci/check_lf_eol.py
-  python3 scripts/ci/check_monorepo_isolation.py && python3 scripts/ci/check_data_sha256.py
-  python3 scripts/ci/check_no_raw_kill0.py && python3 scripts/ci/check_win_no_window.py
-  python3 scripts/ci/check_timeout_before_oserror.py && python3 scripts/ci/check_cross_platform_safety.py
-  python3 scripts/ci/check_dfx_no_silent_suppression.py && python3 scripts/ci/check_enterprise_net_invariants.py
-  python3 scripts/ci/check_license_headers.py
+  python3 scripts/ci/pre_gate_check.py --base HEAD~1
+  python3 scripts/ci/select_tests.py --base HEAD~1
+  python3 scripts/ci/sim/check_arch_governance.py --strict  # when mindie_agent/sim/ changes
   ```
-- Docs: [Architecture](docs/architecture.md), [CLI & MCP](docs/cli-and-mcp.md), [Install & Update](docs/install-and-update.md), [Verification](docs/verification-4machines.md), [Privacy & Security](docs/privacy-and-security.md), [Release Process](docs/release-process.md), [Release Notes](docs/release-notes-v0.2.0-rc1.md).
+- Docs: [Portal](docs/README.md), [Contributing](CONTRIBUTING.md), [Architecture](docs/architecture.md), [CLI & MCP](docs/cli-and-mcp.md), [Install & Update](docs/install-and-update.md), [Glossary](docs/glossary.md), [Doc Governance](docs/doc-governance.md), [Verification](docs/verification.md), [Privacy & Security](docs/privacy-and-security.md), [Release Process](docs/release-process.md).

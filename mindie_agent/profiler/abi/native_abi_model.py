@@ -37,8 +37,11 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Mapping, Sequence
+from typing import Any
+
+from mindie_agent.profiler.sources import _dfx_trace
 
 from .op_api_registry import catalog_operator
 
@@ -154,7 +157,8 @@ def _elements(shape: Any) -> int:
     for dim in shape:
         try:
             value = int(dim)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError) as exc:
+            _dfx_trace.record_degraded("native_abi_dimension_invalid", str(exc))
             return 0
         if value <= 0:
             return 0
@@ -166,14 +170,6 @@ def _slot_bytes(tensor: Mapping[str, Any]) -> int:
     if tensor.get("present") is False:
         return 0
     return math.ceil(_elements(tensor.get("shape")) * _dtype_bytes(tensor.get("dtype")))
-
-
-def _as_float(value: Any) -> float:
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return 0.0
-    return number if math.isfinite(number) else 0.0
 
 
 _CANONICAL_KERNEL_CATALOG_ALIASES: dict[str, tuple[str, ...]] = {
@@ -367,7 +363,8 @@ def _gemm_geometry(tensors: Mapping[str, Mapping[str, Any]],
         a, b, out = [
             tuple(int(d) for d in t["shape"]) for t in operands
         ]
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError) as exc:
+        _dfx_trace.record_degraded("native_gemm_geometry_invalid", str(exc))
         return None
     if any(len(s) < 2 or any(d <= 0 for d in s) for s in (a, b, out)):
         return None
@@ -380,9 +377,9 @@ def _gemm_geometry(tensors: Mapping[str, Mapping[str, Any]],
     width = max(len(a), len(b)) - _RANK_OFFSET
     ab = (1,) * (width - len(a[:-_RANK_OFFSET])) + a[:-_RANK_OFFSET]
     bb = (1,) * (width - len(b[:-_RANK_OFFSET])) + b[:-_RANK_OFFSET]
-    if any(x != y and x != 1 and y != 1 for x, y in zip(ab, bb)):
+    if any(x != y and x != 1 and y != 1 for x, y in zip(ab, bb, strict=True)):
         return None
-    batch = tuple(max(x, y) for x, y in zip(ab, bb))
+    batch = tuple(max(x, y) for x, y in zip(ab, bb, strict=True))
     if a[-1] != b[-_RANK_OFFSET] or out != (*batch, a[-_RANK_OFFSET], b[-1]):
         return None
     return math.prod(out[:-1]), a[-1], out[-1]
@@ -427,7 +424,7 @@ def _matrix_groups(tensors: Mapping[str, Mapping[str, Any]],
         return 1
     ab = (1,) * (width - len(a[:-_RANK_OFFSET])) + a[:-_RANK_OFFSET]
     bb = (1,) * (width - len(b[:-_RANK_OFFSET])) + b[:-_RANK_OFFSET]
-    batch = tuple(max(x, y) for x, y in zip(ab, bb))
+    batch = tuple(max(x, y) for x, y in zip(ab, bb, strict=True))
     right_groups = math.prod(bb)
     return right_groups if right_groups > 1 and right_groups == math.prod(batch) else 1
 

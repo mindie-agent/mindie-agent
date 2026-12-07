@@ -24,6 +24,10 @@ from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, Protocol
 
+from mindie_agent.contracts.calibration_custody import (
+    CALIBRATION_BUNDLE_SCHEMAS,
+    assert_no_blackbox_luts,
+)
 from mindie_agent.core.io import safe_read_bounded, staged_atomic_publish
 from mindie_agent.core.outcome import PreconditionError
 
@@ -61,7 +65,10 @@ def read_calibration_manifest(
     calibration_bundle: Path | str, *, failure: _Failure,
 ) -> tuple[dict[str, Any], Path]:
     raw_path = Path(calibration_bundle).expanduser()
-    manifest = raw_path / "calibration_bundle.v1.json" if raw_path.is_dir() else raw_path
+    manifest = raw_path
+    if raw_path.is_dir():
+        latest = raw_path / "calibration_bundle.v2.json"
+        manifest = latest if latest.is_file() else raw_path / "calibration_bundle.v1.json"
     try:
         if not manifest.is_file():
             raise failure(
@@ -88,14 +95,18 @@ def read_calibration_manifest(
             error_code="CALIBRATION_BUNDLE_TOO_LARGE",
         )
     try:
-        doc = json.loads(result.data.decode("utf-8"))
+        doc = json.loads(result.data.decode("utf-8-sig"))
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise failure(f"Invalid JSON in calibration bundle {manifest}: {exc}") from exc
     if not isinstance(doc, dict):
         raise failure(f"Calibration bundle {manifest} must contain a JSON object.")
     schema = str(doc.get("schema") or doc.get("schema_version") or "").strip()
-    if schema and schema != CALIBRATION_BUNDLE_SCHEMA:
-        raise failure(f"Unsupported calibration bundle schema {schema!r}; expected {CALIBRATION_BUNDLE_SCHEMA!r}.")
+    if schema not in CALIBRATION_BUNDLE_SCHEMAS:
+        raise failure(f"Unsupported calibration bundle schema {schema!r}.")
+    try:
+        assert_no_blackbox_luts(doc)
+    except ValueError as exc:
+        raise failure(str(exc), error_code="CALIBRATION_FIREWALL_BLACKBOX_REJECTED") from exc
     return doc, manifest
 
 
@@ -259,19 +270,6 @@ def collect_calibration_bundle_members(
             candidate, norm_rel, bundle_root_resolved, staged_files, field_name=field_name, failure=failure
         )
 
-    # 1. Resource service profile overlay
-    raw_rsp = overlay_refs.get("resource_services_profile")
-    if raw_rsp is not None:
-        _stage_file_member(raw_rsp, field_name="overlay_refs.resource_services_profile", required=True)
-    elif not isinstance(doc.get("resource_service_profile"), Mapping):
-        default_rsp = bundle_dir / "sim_overlay" / "resource_services.json"
-        if default_rsp.exists() or default_rsp.is_symlink():
-            _stage_file_member(
-                "sim_overlay/resource_services.json",
-                field_name="sim_overlay/resource_services.json",
-                required=True,
-            )
-
     # 2. Fabric (HCCL) profile overlay
     raw_fab = overlay_refs.get("fabric_profile")
     if raw_fab is not None:
@@ -307,7 +305,7 @@ def collect_calibration_bundle_members(
                 )
 
     # 4. Any additional declared overlay_refs entries
-    known_overlay_keys = {"resource_services_profile", "fabric_profile", "primitives_overlay_dir"}
+    known_overlay_keys = {"fabric_profile", "primitives_overlay_dir"}
     for extra_key, extra_val in sorted(overlay_refs.items()):
         if extra_key in known_overlay_keys or extra_val is None:
             continue

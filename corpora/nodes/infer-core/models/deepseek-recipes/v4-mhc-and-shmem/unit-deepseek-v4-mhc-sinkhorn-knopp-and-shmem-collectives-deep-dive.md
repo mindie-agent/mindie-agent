@@ -23,7 +23,7 @@ provenance:
   source_locator: cann/cann-recipes-infer@3c9266727c2a25bd17d503ad37d189a134ff364b:docs/models/deepseek_v4/deepseek_v4_mHC_guide.md
   source_type: code
   supersedes: []
-revision: 1
+revision: 2
 schema: mindie-graded-unit/1
 summary: Deep-dive implementation guide for DeepSeek-V4 Manifold-Constrained Hyper-Connections
   (`deepseek_v4_mHC_guide.md`) and SHMEM symmetric memory collectives (`deepseek_v4_shmem_guide.md`).
@@ -52,9 +52,9 @@ In standard Hyper-Connections (`HC`), unconstrained learnable residual matrices 
 1. **Dynamic Coefficient Generation**:
    - Flattens the $n$-stream hidden state $x_l \in \mathbb{R}^{B \times S \times n \times C}$ ($n=4$) to $\tilde{x}_l \in \mathbb{R}^{B \times S \times (nC)}$ and computes $\hat{x}_l = \text{RMSNorm}(\tilde{x}_l)$.
    - Projects $\hat{x}_l$ via a small fused linear layer $\Phi_l \in \mathbb{R}^{(nC) \times (2n + n^2)}$ (`32` outputs for $n=4$) with learned gating scalars $\alpha_l^{\text{pre}}, \alpha_l^{\text{post}}, \alpha_l^{\text{res}}$ and bias $b_l$:
-     $$H_l^{\text{pre}} = 2 \cdot \sigma(\tilde{H}_l^{\text{pre}}), \quad H_l^{\text{post}} = 2 \cdot \sigma(\tilde{H}_l^{\text{post}}), \quad M^{(0)} = \exp(\tilde{H}_l^{\text{res}})$$
+     $$H_l^{\text{pre}} = \sigma(\tilde{H}_l^{\text{pre}}) + \epsilon_{\text{hc}}, \quad H_l^{\text{post}} = 2 \cdot \sigma(\tilde{H}_l^{\text{post}}), \quad M^{(0)} = \operatorname{softmax}_{\text{row}}(\tilde{H}_l^{\text{res}}) + \epsilon_{\text{hc}}$$
 2. **In-UB Sinkhorn-Knopp Projection ($t = 1 \dots 20$)**:
-   - Iteratively normalizes rows and columns in `FP32` registers/UB without touching HBM:
+   - Iteratively normalizes rows and columns in `FP32` registers/UB with the operator's configured numerical epsilon $\epsilon$ without touching HBM:
      $$M^{(t)} = \mathcal{T}_{\text{col}}\big(\mathcal{T}_{\text{row}}(M^{(t-1)})\big), \quad H_l^{\text{res}} = M^{(20)}$$
 3. **Stream Contraction & Expansion Fusion**:
    - `mhc_pre_op` outputs both the contracted layer input $x_{\text{in}} = \sum_{i=1}^n H_{l,i}^{\text{pre}} x_{l,i} \in \mathbb{R}^{B \times S \times C}$ and the doubly stochastic matrix $H_l^{\text{res}}$.

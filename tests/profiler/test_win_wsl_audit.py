@@ -11,28 +11,51 @@
 """Regression tests for Windows CP936/CREATE_NO_WINDOW, WSL2 native lookup, and TimeoutError honesty."""
 from __future__ import annotations
 
-import contextlib
+import ast
+import errno
+import inspect
 import io
 import os
+import shutil
+import signal
 import sqlite3
-import subprocess
 import sys
+import tarfile
 import time
+from contextlib import closing
 from pathlib import Path
-from unittest import mock
+from textwrap import dedent
 
 import pytest
-from tests.profiler import vllm_online_evidence
-
+from mindie_agent.core import platform, process
+from mindie_agent.core.outcome import Deadline
+from mindie_agent.core.process import ProcessSpec, SpawnSpec, run_owned, spawn_owned
 from mindie_agent.profiler.abi import kernel_inventory
 from mindie_agent.profiler.capture import native_capture_shm
-from mindie_agent.profiler.sources import _host_exec, storage_locks
+from mindie_agent.profiler.sources import _host_exec, atomic_io, storage_locks
+from mindie_agent.profiler.sources.errors import ProfilerLockTimeoutError, ProfilerUsageError
+from tests.profiler import vllm_online_evidence
 
 
-def test_normalize_git_repo_arg_strips_only_safe_extended_prefixes(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(_host_exec, "_IS_WINDOWS_OVERRIDE", True)
-    assert _host_exec.normalize_git_repo_arg(r"\\?\C:\Work\张三\repo") == r"C:\Work\张三\repo"
-    assert _host_exec.normalize_git_repo_arg(r"\\?\UNC\server\share\repo") == r"\\server\share\repo"
+def _function_ast(path: str, name: str) -> ast.FunctionDef:
+    return next(
+        node for node in ast.parse(Path(path).read_text(encoding="utf-8")).body
+        if isinstance(node, ast.FunctionDef) and node.name == name
+    )
+
+
+def _executable(path: Path) -> Path:
+    path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def test_normalize_git_repo_arg_strips_only_safe_extended_prefixes() -> None:
+    drive = r"\\?\C:\Work\张三\repo"
+    unc = r"\\?\UNC\server\share\repo"
+    expected = (r"C:\Work\张三\repo", r"\\server\share\repo") if os.name == "nt" else (drive, unc)
+    assert _host_exec.normalize_git_repo_arg(drive) == expected[0]
+    assert _host_exec.normalize_git_repo_arg(unc) == expected[1]
     for unsafe in (
         r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\repo",
         r"\\?\C:\Work\张三\repo.",
@@ -43,301 +66,354 @@ def test_normalize_git_repo_arg_strips_only_safe_extended_prefixes(monkeypatch: 
         r"\\?\C:\dir/sub\repo",
     ):
         assert _host_exec.normalize_git_repo_arg(unsafe) == unsafe
+    assert _host_exec._valid_win32_components(["Work", "张三", "repo"]) is True
+    assert _host_exec._valid_win32_components(["server", "share", "aux.txt"]) is False
+    assert _host_exec._valid_win32_components(["dir", "..", "repo"]) is False
 
 
 def test_utf8_python_env_overrides_inherited_cp936() -> None:
-    env = _host_exec.utf8_python_env({"PYTHONIOENCODING": "cp936", "PYTHONUTF8": "0"})
+    inherited = {"PYTHONIOENCODING": "cp936", "PYTHONUTF8": "0"}
+    env = _host_exec.utf8_python_env(inherited)
     assert env["PYTHONUTF8"] == "1"
     assert env["PYTHONIOENCODING"] == "utf-8"
-    child_env = _host_exec.utf8_python_env({**os.environ, "PYTHONIOENCODING": "cp936", "PYTHONUTF8": "0"})
-    proc = subprocess.run(
-        [sys.executable, "-c", "import sys; sys.stdout.write('昇腾算子分析\\n')"],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        timeout=10.0,
-        check=True,
-        env=child_env,
-        **_host_exec.no_window_kwargs(),
-    )
-    assert proc.stdout.strip() == "昇腾算子分析"
+    assert inherited == {"PYTHONIOENCODING": "cp936", "PYTHONUTF8": "0"}
+    outcome = run_owned(ProcessSpec(
+        argv=(sys.executable, "-c",
+              "import sys; print(sys.flags.utf8_mode); print(sys.stdout.encoding); print('昇腾算子分析')"),
+        env_overrides=tuple(env.items()),
+        deadline=Deadline.from_timeout(5.0),
+    ))
+    assert outcome.exit_code == 0
+    assert outcome.stdout.decode("utf-8").splitlines() == ["1", "utf-8", "昇腾算子分析"]
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlink and PATH semantics")
 def test_host_exec_explicit_relpath_symlink_dotdot_and_pe_edge_cases(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    if os.name == "nt":
-        pytest.skip("POSIX/WSL2 symlink/mountinfo and PATH edge-case test")
     ext4_root = tmp_path / "ext4"
     ext4_sub = ext4_root / "sub"
     decoy_bin = ext4_root / "bin"
     drv_dir = tmp_path / "mnt_c"
     ext4_sub.mkdir(parents=True)
     decoy_bin.mkdir()
-    drv_dir.mkdir()
-
-    decoy_git = decoy_bin / "git"
-    decoy_git.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    decoy_git.chmod(0o755)
+    (drv_dir / "nested").mkdir(parents=True)
+    decoy_git = _executable(decoy_bin / "git")
+    link = ext4_sub / "escape"
+    link.symlink_to(drv_dir / "nested", target_is_directory=True)
 
     mountinfo = tmp_path / "mountinfo"
     mountinfo.write_text(
-        f"30 1 8:1 / {tmp_path} rw,relatime - ext4 /dev/sdb rw\n"
+        "30 1 8:1 / / rw,relatime - ext4 /dev/sdb rw\n"
         f"40 30 0:35 / {drv_dir.resolve()} rw,noatime - 9p drvfs rw,aname=drvfs\n",
         encoding="utf-8",
     )
-    monkeypatch.setattr(_host_exec, "_MOUNTINFO_PATH", str(mountinfo))
-    link = ext4_sub / "escape"
-    link.symlink_to(drv_dir / "nested")
-    assert _host_exec.is_wsl_drvfs(f"{link}/../tool") is True
-    # Must NOT collapse escape/.. lexically to ext4_root/bin where decoy_git lives:
-    assert _host_exec.which_native("git", path=f"{ext4_sub}/escape/../bin") is None
+    monkeypatch.setenv("WSL_DISTRO_NAME", "test-distro")
+    escaped = f"{link}/../tool"
+    assert _host_exec._strict_realpath(escaped) == str(drv_dir / "tool")
+    assert platform.is_wsl_drvfs(escaped, mountinfo_path=mountinfo) is True
+    assert platform.is_wsl_drvfs(decoy_git, mountinfo_path=mountinfo) is False
+    assert _host_exec.which_native("git", path=str(decoy_bin)) == str(decoy_git)
+    assert _host_exec.which_native("git", path=f"{link}/../bin") is None
 
     large_pe = tmp_path / "large_pe"
     buf = bytearray(0x1400)
     buf[0:2] = b"MZ"
     buf[0x3C:0x40] = (0x1200).to_bytes(4, "little")
     buf[0x1200:0x1204] = b"PE\x00\x00"
-    large_pe.write_bytes(bytes(buf))
+    large_pe.write_bytes(buf)
     assert _host_exec.is_pe_executable(large_pe) is True
+    large_pe.write_bytes(buf[:0x1200])
+    assert _host_exec.is_pe_executable(large_pe) is False
 
     cwd_dir = tmp_path / "cwd"
-    def_dir = tmp_path / "defbin"
     cwd_dir.mkdir()
-    def_dir.mkdir()
-    for folder, name in ((cwd_dir, "git"), (cwd_dir, "gcc"), (def_dir, "git")):
-        tool = folder / name
-        tool.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-        tool.chmod(0o755)
+    _executable(cwd_dir / "git")
+    _executable(cwd_dir / "gcc")
     monkeypatch.chdir(cwd_dir)
-    assert _host_exec.which_native("./gcc") == "./gcc"
-    monkeypatch.setattr(_host_exec.os, "defpath", str(def_dir))
     monkeypatch.setenv("PATH", "")
+    assert _host_exec.which_native("./gcc") == "./gcc"
     assert _host_exec.which_native("git") is None
     assert _host_exec.which_native("git", path=".") == str(cwd_dir / "git")
     monkeypatch.delenv("PATH", raising=False)
-    assert _host_exec.which_native("git") == str(def_dir / "git")
+    assert _host_exec.which_native("git") == shutil.which("git", path=os.defpath)
 
 
 def test_which_native_skips_pe_and_preserves_timeout_on_posix_and_windows(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    win_dir = tmp_path / "win_bin"
-    win_dir.mkdir()
-    git_exe = win_dir / "git.exe"
-    git_exe.write_bytes(b"MZ" + b"\x00" * 62)
-
-    monkeypatch.setattr(_host_exec, "_IS_WINDOWS_OVERRIDE", True)
-    monkeypatch.setenv("PATHEXT", ".COM;.EXE;.BAT;.CMD")
-    resolved_win = _host_exec.which_native("git", path=f'"{win_dir}"')
-    assert resolved_win is not None and resolved_win.lower().endswith("git.exe")
-    with (
-        mock.patch('mindie_agent.profiler.sources._host_exec.os.stat', side_effect=TimeoutError("win stat deadline")),
-        pytest.raises(TimeoutError, match="win stat deadline"),
-    ):
-        _host_exec.which_native("git", path=str(win_dir))
-
-    monkeypatch.setattr(_host_exec, "_IS_WINDOWS_OVERRIDE", None)
-    if os.name == "nt":
-        return
-
-    pe_dir = tmp_path / "mnt_c_bin"
-    lin_dir = tmp_path / "usr_bin"
+    pe_dir = tmp_path / "Windows tools"
     pe_dir.mkdir()
-    lin_dir.mkdir()
-    pe_git = pe_dir / "git"
+    git_exe = pe_dir / "git.exe"
     pe_bytes = bytearray(128)
     pe_bytes[0:2] = b"MZ"
     pe_bytes[0x3C:0x40] = (64).to_bytes(4, "little")
     pe_bytes[64:68] = b"PE\x00\x00"
-    pe_git.write_bytes(bytes(pe_bytes))
-    pe_git.chmod(0o755)
-    elf_git = lin_dir / "git"
-    elf_git.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    elf_git.chmod(0o755)
+    git_exe.write_bytes(pe_bytes)
+    monkeypatch.setenv("PATHEXT", ".COM;.EXE;.BAT;.CMD")
 
-    assert _host_exec.which_native("git", path=f"{pe_dir}:{lin_dir}") == str(elf_git)
-    assert _host_exec.which_native("git", path=str(pe_dir)) is None
-    with (
-        mock.patch('mindie_agent.profiler.sources._host_exec.os.stat', side_effect=TimeoutError("posix stat deadline")),
-        pytest.raises(TimeoutError, match="posix stat deadline"),
-    ):
-        _host_exec.which_native("git", path=str(lin_dir))
+    assert _host_exec._which_windows("git", path=f'"{pe_dir}"') == str(git_exe)
+    assert _host_exec._which_windows("git", path="") is None
+    if sys.platform == "win32":
+        assert _host_exec.which_native("git", path=f'"{pe_dir}"') == str(git_exe)
+    else:
+        lin_dir = tmp_path / "native_bin"
+        lin_dir.mkdir()
+        native_git = _executable(lin_dir / "git")
+        pe_git = pe_dir / "git"
+        pe_git.write_bytes(pe_bytes)
+        pe_git.chmod(0o755)
+        assert _host_exec.which_native("git", path=os.pathsep.join(map(str, (pe_dir, lin_dir)))) == str(native_git)
+        assert _host_exec.which_native("git", path=str(pe_dir)) is None
+        assert _host_exec.which_native(str(pe_git)) is None
+        assert _host_exec.which_native("git.exe", path=str(pe_dir)) is None
 
-
-def _pid_alive(pid: int) -> bool:
-    if os.name == "nt":
-        res = subprocess.run(
-            ["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=5.0,
-            check=False,
-            **_host_exec.no_window_kwargs(),
-        )
-        return f'"{pid}"' in res.stdout
-    try:
-        fields = (Path("/proc") / str(pid) / "stat").read_text().split(")", 1)[1].split()
-    except (OSError, IndexError):
-        fields = []
-    if fields and fields[0] == "Z":
-        return False
-    return storage_locks.process_exited(pid) is not True
+    probe = _function_ast(_host_exec.__file__, "_is_regular_file")
+    stat_probe = next(node for node in probe.body if isinstance(node, ast.Try))
+    assert [ast.unparse(handler.type) for handler in stat_probe.handlers] == ["TimeoutError", "OSError"]
+    assert isinstance(stat_probe.handlers[0].body[0], ast.Raise)
 
 
-def test_terminate_process_group_reaps_parent_and_child() -> None:
+def test_terminate_process_group_reaps_parent_and_child(tmp_path: Path) -> None:
+    ready = tmp_path / "child.pid"
     code = (
-        "import subprocess, sys, time\n"
+        "import pathlib, subprocess, sys, time\n"
         "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
-        "print(child.pid, flush=True)\n"
+        "pathlib.Path(sys.argv[1]).write_text(str(child.pid), encoding='ascii')\n"
         "time.sleep(30)\n"
     )
-    proc = subprocess.Popen(
-        [sys.executable, "-c", code],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        **({"creationflags": _host_exec.CREATE_NO_WINDOW} if os.name == "nt" else {"start_new_session": True}),
+    with _host_exec.popen_subprocess(
+        [sys.executable, "-c", code, str(ready)],
+        new_process_group=True,
+        **({"start_new_session": True} if os.name != "nt" else {}),
+    ) as parent:
+        cleanup_needed = True
+        try:
+            until = time.monotonic() + 5.0
+            while time.monotonic() < until and (not ready.is_file() or ready.stat().st_size == 0):
+                time.sleep(0.01)
+            child_pid = int(ready.read_text(encoding="ascii"))
+            assert parent.poll() is None
+            assert process.pid_is_alive(child_pid)
+            receipt = vllm_online_evidence.terminate_process_group(parent, grace_s=3.0, kill_timeout_s=3.0)
+            cleanup_needed = False
+            assert receipt["term_sent"] is True
+            assert receipt["cleanup_error"] is None
+            assert receipt["pid"] == parent.pid
+            assert receipt["exit_code"] is not None
+            assert receipt["exit_code"] == parent.poll()
+            if os.name != "nt":
+                assert receipt["exit_code"] == -signal.SIGTERM
+            else:
+                assert receipt["kill_sent"] is True
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and process.pid_is_alive(child_pid):
+                time.sleep(0.02)
+            assert not process.pid_is_alive(child_pid)
+        finally:
+            if cleanup_needed:
+                vllm_online_evidence.terminate_process_group(parent, grace_s=1.0, kill_timeout_s=1.0)
+
+
+def test_capture_shm_controller_lock_cleanup_on_unlock_timeout(tmp_path: Path) -> None:
+    shm_file = tmp_path / "capture.shm"
+    lock_path = tmp_path / ".capture.shm.ctl.lock"
+    with native_capture_shm.CaptureShmSession(
+        shm_file, create=True, unlink_on_close=True, exclusive_controller=True,
+    ) as session:
+        key = str(shm_file.resolve())
+        assert key in native_capture_shm._ACTIVE_CONTROLLERS
+        assert lock_path.is_file()
+        data_fd, lock_fd = session._fd, session._ctl_lock_fd
+        assert data_fd is not None and lock_fd is not None
+        code = (
+            "import sys\n"
+            "from mindie_agent.profiler.sources.storage_locks import exclusive_lock\n"
+            "with exclusive_lock(sys.argv[1], timeout_s=0.1, require_os=True):\n"
+            "    print('unexpected controller lock acquisition')\n"
+        )
+        probe = run_owned(ProcessSpec(
+            argv=(sys.executable, "-B", "-c", code, str(lock_path)),
+            cwd=Path(__file__).resolve().parents[2], deadline=Deadline.from_timeout(5.0),
+        ))
+        assert probe.exit_code == 1
+        assert b"ProfilerLockTimeoutError: timed out" in probe.stderr
+        assert probe.stdout == b""
+        with pytest.raises(ProfilerUsageError, match="already has an active controller"):
+            native_capture_shm.CaptureShmSession(
+                shm_file, create=False, unlink_on_close=False, exclusive_controller=True,
+            )
+    for fd in (data_fd, lock_fd):
+        with pytest.raises(OSError) as error:
+            os.fstat(fd)
+        assert error.value.errno == errno.EBADF
+    assert key not in native_capture_shm._ACTIVE_CONTROLLERS
+    assert not shm_file.exists()
+    assert not lock_path.exists()
+
+    with native_capture_shm.CaptureShmSession(
+        shm_file, create=True, unlink_on_close=True, exclusive_controller=True,
+    ) as replacement:
+        assert replacement.view.header.magic == native_capture_shm.MINDIE_CAPTURE_MAGIC
+
+    release = ast.parse(dedent(inspect.getsource(native_capture_shm.CaptureShmSession._release_controller_lock)))
+    unlocked = next(
+        node for node in ast.walk(release)
+        if isinstance(node, ast.Try) and ast.unparse(node.body[0]) == "unlock_fd(lfd)"
     )
-    child_pid: int | None = None
-    try:
-        assert proc.stdout is not None
-        line = proc.stdout.readline().strip()
-        child_pid = int(line)
-        receipt = vllm_online_evidence.terminate_process_group(proc, grace_s=3.0, kill_timeout_s=3.0)
-        assert receipt["term_sent"] is True
-        assert proc.poll() is not None
-        deadline = time.monotonic() + 3.0
-        while time.monotonic() < deadline and _pid_alive(child_pid):
-            time.sleep(0.05)
-        assert not _pid_alive(child_pid)
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=3.0)
-        if child_pid is not None and _pid_alive(child_pid):
-            with contextlib.suppress(OSError):
-                os.kill(child_pid, 9)
-        if proc.stdout:
-            proc.stdout.close()
-        if proc.stderr:
-            proc.stderr.close()
+    assert ast.unparse(unlocked.finalbody[0]) == "close_lock_fd(lfd)"
+    cleanup = release.body[0].body[0]
+    assert isinstance(cleanup, ast.Try)
+    assert "_ACTIVE_CONTROLLERS.discard(self._ctl_lock_key)" in ast.unparse(cleanup.finalbody[0])
 
 
-def test_capture_shm_controller_lock_cleanup_on_unlock_timeout(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    shm_file = tmp_path / "cap_test.shm"
-    session = native_capture_shm.CaptureShmSession(
-        shm_file, create=True, unlink_on_close=True, exclusive_controller=True
+@pytest.mark.skipif(os.name == "nt", reason="Cross-process contention test uses POSIX flock")
+def test_controller_open_failure_rolls_back_registration_after_os_contention(tmp_path: Path) -> None:
+    path = tmp_path / "capture.shm"
+    lock = tmp_path / ".capture.shm.ctl.lock"
+    ready = tmp_path / "held"
+    command = (
+        sys.executable, "-c",
+        "import fcntl, pathlib, sys\n"
+        "with open(sys.argv[1], 'wb') as handle:\n"
+        "    fcntl.flock(handle, fcntl.LOCK_EX)\n"
+        "    pathlib.Path(sys.argv[2]).touch()\n"
+        "    sys.stdin.read()\n",
+        str(lock), str(ready),
     )
-    lock_key = session._ctl_lock_key
-    assert lock_key in native_capture_shm._ACTIVE_CONTROLLERS
-    closed_fds: list[int] = []
-    real_close = os.close
-
-    def tracking_close(fd: int) -> None:
-        closed_fds.append(fd)
-        real_close(fd)
-
-    monkeypatch.setattr(native_capture_shm.os, "close", tracking_close)
-    if os.name == "nt":
-        import msvcrt
-
-        monkeypatch.setattr(msvcrt, "locking", mock.Mock(side_effect=TimeoutError("unlock timeout")))
-    else:
-        import fcntl
-
-        monkeypatch.setattr(fcntl, "flock", mock.Mock(side_effect=TimeoutError("unlock timeout")))
-    with pytest.raises(TimeoutError, match="unlock timeout"):
-        session.close()
-    assert len(closed_fds) >= 2
-    assert lock_key not in native_capture_shm._ACTIVE_CONTROLLERS
+    with spawn_owned(SpawnSpec(argv=command)) as child:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not ready.is_file():
+            time.sleep(0.01)
+        assert ready.is_file()
+        with pytest.raises(ProfilerUsageError, match="already has an active controller"):
+            native_capture_shm.CaptureShmSession(path, create=True, unlink_on_close=True, exclusive_controller=True)
+        assert str(path.resolve()) not in native_capture_shm._ACTIVE_CONTROLLERS
+        assert not path.exists()
+        with (
+            pytest.raises(ProfilerLockTimeoutError, match="timed out"),
+            storage_locks.exclusive_lock(lock, timeout_s=0.05, require_os=True),
+        ):
+            pytest.fail("acquired a controller lock held by another process")
+        assert child.stdin is not None
+        child.stdin.close()
+        assert child.wait(timeout=5) == 0
+    with native_capture_shm.CaptureShmSession(path, create=True, unlink_on_close=True, exclusive_controller=True):
+        assert path.is_file()
 
 
-def test_kernel_inventory_invalidates_archive_before_propagating_timeout(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    archive = tmp_path / "sample.tar"
-    archive.write_bytes(b"v1")
-    csv_header = "Device_id,Name,Type,Start Time(us),Duration(us),Stream Id,Task Id,Context Id\n"
-    row_a = csv_header + "0,MatMulV2,MatMul,10.0,5.0,1,1,1\n"
-    row_b = csv_header + "0,Add,Vector,20.0,3.0,1,2,1\n"
-    monkeypatch.setattr(kernel_inventory, "discover", lambda roots: [archive])
-    monkeypatch.setattr(
-        kernel_inventory,
-        "source_streams",
-        lambda p: [("a.csv", io.StringIO(row_a)), ("b.csv", io.StringIO(row_b))],
-    )
+def _write_archive(path: Path, *, first_row: str) -> None:
+    header = "Device_id,Name,Type,Start Time(us),Duration(us),Stream Id,Task Id,Context Id\n"
+    with tarfile.open(path, "w:gz") as archive:
+        for name, row in {
+            "rank_0/kernel_details.csv": first_row,
+            "rank_1/kernel_details.csv": "1,Add,Vector,20.0,3.0,1,2,1\n",
+        }.items():
+            payload = (header + row).encode("utf-8")
+            member = tarfile.TarInfo(name)
+            member.size = len(payload)
+            archive.addfile(member, io.BytesIO(payload))
+
+
+def test_kernel_inventory_invalidates_archive_before_propagating_timeout(tmp_path: Path) -> None:
+    archive = tmp_path / "sample.tar.gz"
     out_dir = tmp_path / "out"
-    kernel_inventory.build_inventory({"roots": [str(archive)]}, out_dir, timeout_s=5.0)
+    manifest = {
+        "roots": [str(archive)],
+        "contexts": [{
+            "prefix": str(tmp_path),
+            "context": {"hardware_key": "Ascend950", "environment_key": "csv-fixture", "split": "unassigned"},
+        }],
+    }
+    first_row = "0,MatMulV2,MatMul,10.0,5.0,1,1,1\n"
+    _write_archive(archive, first_row=first_row)
+    baseline = kernel_inventory.build_inventory(manifest, out_dir, timeout_s=5.0)
+    assert baseline["failures"] == []
+    assert baseline["source_actions"] == {"completed": 2, "reused": 0}
+    members = {"rank_0/kernel_details.csv", "rank_1/kernel_details.csv"}
+    with closing(sqlite3.connect(out_dir / "kernels.sqlite")) as conn:
+        assert conn.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+        assert dict(conn.execute("SELECT member, status FROM sources")) == dict.fromkeys(members, "completed")
+        assert conn.execute("SELECT COUNT(*) FROM events").fetchone() == (2,)
+        assert conn.execute("SELECT COUNT(*) FROM costs").fetchone() == (2,)
 
-    archive.write_bytes(b"v2-longer")
+        # The header-only first member finishes before the deadline check on
+        # the second member's first row. The whole archive must be invalidated.
+        _write_archive(archive, first_row="")
+        failed = kernel_inventory.build_inventory(manifest, out_dir, timeout_s=0.0)
+        reason = "kernel inventory: source exceeded 0s"
+        assert failed["failures"] == [{"source": str(archive), "error": reason}]
+        assert failed["source_actions"] == {"completed": 1, "reused": 0}
+        assert dict(conn.execute("SELECT member, status FROM sources")) == dict.fromkeys(members, "failed")
+        assert conn.execute("SELECT DISTINCT error FROM sources").fetchall() == [(reason,)]
+        assert conn.execute("SELECT COUNT(*) FROM costs").fetchone() == (0,)
+        assert conn.execute("SELECT COUNT(*) FROM events").fetchone() == (0,)
+        assert conn.execute("SELECT COUNT(*) FROM event_sources").fetchone() == (0,)
+        _write_archive(archive, first_row=first_row)
+        recovered = kernel_inventory.build_inventory(manifest, out_dir, timeout_s=5.0)
+        assert recovered["source_actions"] == {"completed": 2, "reused": 0}
+        assert recovered["failures"] == []
+        assert conn.execute("SELECT COUNT(*) FROM costs").fetchone() == (2,)
 
-    def interrupted_streams(_p: Path):
-        yield ("a.csv", io.StringIO(csv_header + "0,MatMulV2,MatMul,10.0,9.0,1,1,1\n"))
-        raise TimeoutError("inventory deadline")
-
-    monkeypatch.setattr(kernel_inventory, "source_streams", interrupted_streams)
-    with pytest.raises(TimeoutError, match="inventory deadline"):
-        kernel_inventory.build_inventory({"roots": [str(archive)]}, out_dir, timeout_s=5.0)
-
-    with sqlite3.connect(out_dir / "kernels.sqlite") as conn:
-        statuses = dict(conn.execute("SELECT member, status FROM sources").fetchall())
-        cost_rows = conn.execute("SELECT COUNT(*) FROM costs").fetchone()[0]
-    assert statuses == {"a.csv": "failed", "b.csv": "failed"}
-    assert cost_rows == 0
+    # The CSV budget reports ProfilerQueryError. Filesystem TimeoutError must
+    # instead escape build_inventory after the same archive-wide cleanup.
+    inventory = _function_ast(kernel_inventory.__file__, "build_inventory")
+    timeout_handler = next(
+        node for node in ast.walk(inventory)
+        if isinstance(node, ast.ExceptHandler) and ast.unparse(node.type) == "TimeoutError"
+    )
+    cleanup, reraised = timeout_handler.body
+    assert ast.unparse(cleanup) == "_invalidate_source_archive(connection, path, str(exc))"
+    assert isinstance(reraised, ast.Raise) and reraised.exc is None
 
 
-def test_atomic_io_purges_recycled_committed_inodes_and_handles_nt_branches(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from mindie_agent.profiler.sources import atomic_io as checked_io
+def test_atomic_io_purges_recycled_committed_inodes_and_handles_nt_branches(tmp_path: Path) -> None:
+    target = tmp_path / "index.json"
+    installed: list[tuple[int, int]] = []
+    assert atomic_io.safe_write_bytes(target, b'{"v":1}\n', installed_out=installed) is True
+    assert installed == [atomic_io.inode_of(target)]
+    assert atomic_io.safe_write_bytes(target, b'{"v":2}\n', protected=set(installed)) is False
+    assert atomic_io.read_regular_bytes(target) == b'{"v":1}\n'
+    assert atomic_io.safe_write_bytes(target, b'{"v":2}\n') is True
+    assert atomic_io.read_regular_bytes(target) == b'{"v":2}\n'
+    assert atomic_io.inode_of(target) != installed[0]
 
-    # 1. Simulate ext4 recycling a deleted CAS file's (st_dev, st_ino) on a fresh O_CREAT|O_EXCL write.
-    recycled_target = tmp_path / "index.json"
-    real_open = os.open
-    seeded_inodes: list[tuple[int, int]] = []
+    anchor, relative = atomic_io._anchor_for(tmp_path)
+    assert anchor.joinpath(*relative) == tmp_path
+    link = tmp_path / "linked.json"
+    atomic_io._link_nofollow(target, link)
+    assert os.path.samefile(target, link)
+    assert atomic_io.read_regular_bytes(link) == b'{"v":2}\n'
 
-    def open_and_seed_stale_commit(path: object, flags: int, *args: object, **kwargs: object) -> int:
-        fd = real_open(path, flags, *args, **kwargs)
-        if flags & os.O_EXCL:
-            st = os.fstat(fd)
-            stale = (st.st_dev, st.st_ino)
-            seeded_inodes.append(stale)
-            with checked_io._OWNERSHIP_LOCK:
-                checked_io._COMMITTED_INODES.add(stale)
-        return fd
+    publish = _function_ast(atomic_io.__file__, "safe_write_bytes")
+    sole_link = next(
+        node for node in ast.walk(publish)
+        if isinstance(node, ast.If) and ast.unparse(node.test) == "temp_info.st_nlink == 1"
+    )
+    assert "_COMMITTED_INODES.discard(temp_inode)" in ast.unparse(sole_link)
+    assert "protected_set.discard(temp_inode)" in ast.unparse(sole_link)
+    assert not list(tmp_path.glob("*.tmp"))
 
-    with monkeypatch.context() as patcher:
-        patcher.setattr(os, "open", open_and_seed_stale_commit)
-        assert checked_io.safe_write_bytes(recycled_target, b'{"v":1}\n') is True
-    assert seeded_inodes
-    assert seeded_inodes[0] not in checked_io._COMMITTED_INODES
-    assert checked_io.safe_write_bytes(recycled_target, b'{"v":2}\n', protected=set(checked_io._COMMITTED_INODES)) is True
-    assert checked_io.read_regular_bytes(recycled_target) == b'{"v":2}\n'
 
-    # 2. Verify Windows (os.name == "nt") branches in _link_nofollow, _anchor_for, and safe_write_bytes.
-    link_kwargs_seen: list[dict[str, object]] = []
-    real_link = os.link
+@pytest.mark.tier1
+@pytest.mark.skipif(os.name == "nt", reason="POSIX directory symlinks without elevated Windows privileges")
+def test_bug91_atomic_io_anchors_darwin_system_symlinks_while_blocking_child_symlinks(tmp_path: Path) -> None:
+    target = tmp_path / "nested" / "repro.py"
+    assert atomic_io.safe_write_bytes(target, b"print('ok')\n") is True
+    assert atomic_io.read_regular_bytes(target) == b"print('ok')\n"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    evil = tmp_path / "evil_sym"
+    evil.symlink_to(outside, target_is_directory=True)
+    assert atomic_io.validate_directory(evil) is False
+    assert atomic_io.safe_write_bytes(evil / "escaped.py", b"bad\n") is False
+    assert not (outside / "escaped.py").exists()
 
-    def recording_link(src: object, dst: object, **kwargs: object) -> None:
-        link_kwargs_seen.append(dict(kwargs))
-        real_link(src, dst, **kwargs)
-
-    with monkeypatch.context() as patcher:
-        patcher.setattr(checked_io, "_IS_WIN", True)
-        patcher.setattr(checked_io, "_WIN_BIN", 0)
-        patcher.setattr(os, "link", recording_link)
-        anchor = checked_io._anchor_for(tmp_path)
-        assert anchor is not None
-        src_f = tmp_path / "nt_src.txt"
-        dst_f = tmp_path / "nt_dst.txt"
-        assert checked_io.safe_write_bytes(src_f, b"nt-bytes") is True
-        assert checked_io.read_regular_bytes(src_f) == b"nt-bytes"
-        checked_io._link_nofollow(src_f, dst_f)
-        assert link_kwargs_seen == [{}]
-        assert dst_f.read_bytes() == b"nt-bytes"
+    if sys.platform == "darwin":
+        assert atomic_io._anchor_for(Path("/var/folders/ab/cd/T/tmp99/sub")) == (
+            Path("/var"), ("folders", "ab", "cd", "T", "tmp99", "sub"),
+        )
+        assert atomic_io._anchor_for(Path("/etc/mindie/sub")) == (Path("/etc"), ("mindie", "sub"))
+        assert atomic_io.validate_directory(Path("/var"), forbidden=(Path("/var"),)) is False
+    else:
+        assert atomic_io._anchor_for(evil) == (Path("/"), evil.parts[1:])

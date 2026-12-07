@@ -49,8 +49,10 @@ from mindie_agent.coord.api import (
     ContainerProvisionReceipt,
     ContainerProvisionSpec,
     MachineRecord,
+    RunningContainer,
 )
 from mindie_agent.coord.continuation import project_continuation
+from mindie_agent.coord.fleet_probe import DOCKER_PS_COMMAND, parse_docker_ps
 from mindie_agent.coord.identity import default_container_name, resolve_owner
 from mindie_agent.coord.image_resolver import (
     LocalImageEntry,
@@ -118,6 +120,7 @@ MESH_MAX_CONCURRENCY: int = 8
 
 ASCEND_ENV_PROFILE_PATH: str = "/etc/profile.d/mindie-ascend-env.sh"
 PIP_CONSTRAINT_PATH: str = "/etc/mindie-pip-constraints.txt"
+_PROVISION_READY_PATH = "/etc/mindie-container-ready"
 DEFAULT_CCACHE_CONTAINER_DIR: str = "/var/cache/mindie-ccache"
 DEFAULT_COMPILE_CACHE_CONTAINER_DIR: str = "/var/cache/mindie-compile"
 
@@ -259,6 +262,8 @@ def run_remote_sh_via_ssh(
     if outcome.cancelled:
         return (130, stdout, stderr or "ssh command cancelled")
     rc = 0 if outcome.outcome is OutcomeState.SUCCEEDED else (outcome.exit_code or 1)
+    if outcome.stdout_truncated:
+        return (1, stdout, "SSH command output exceeded the capture limit")
     return (rc, stdout, stderr)
 
 
@@ -394,9 +399,16 @@ def build_fast_reuse_probe_script(
     *,
     probe_python: bool = False,
     python_path: str | None = None,
+    require_provision_ready: bool = False,
 ) -> str:
     """Build the ~0.6 KiB 1-RTT non-root `docker inspect` fast reuse probe (zero `ss -ltnpH`)."""
     quoted = shlex.quote(container_name)
+    exec_probe = (
+        'CID=${INSPECT_OUT%%|*}\n'
+        f'READY=$(docker exec "$CID" cat {_PROVISION_READY_PATH} 2>&1) && [ "$READY" = "$CID" ]\n'
+        if require_provision_ready
+        else 'docker exec "$CNAME" true 2>&1\n'
+    )
     script = (
         "#!/bin/sh\n"
         "# 1-RTT Non-Root Fast Reuse Probe (~0.6 KiB, zero `ss -ltnpH`)\n"
@@ -414,7 +426,7 @@ def build_fast_reuse_probe_script(
         "  esac\n"
         "fi\n"
         'echo "INSPECT=$INSPECT_OUT"\n'
-        'docker exec "$CNAME" true 2>&1\n'
+        f"{exec_probe}"
         'EXEC_CODE=$?\n'
         'echo "EXEC_RC=$EXEC_CODE"\n'
     )
@@ -560,7 +572,7 @@ def evaluate_fast_reuse(
     ):
         mismatches.append(f"machine_type={machine_type!r} != expected={expected_machine_type!r}")
     if running and not exec_ok:
-        mismatches.append("docker exec probe failed (EXEC_RC != 0)")
+        mismatches.append("container provisioning readiness probe failed (EXEC_RC != 0)")
 
     if mismatches:
         return FastReuseDecision(
@@ -640,7 +652,10 @@ def build_provision_script(
         else ""
     )
 
-    device_test_flag = "1" if spec.device_test else "0"
+    device_smoke = (
+        'docker exec "$CNAME" timeout 15 "$PY_PATH" -c "import torch,torch_npu;print(torch_npu.npu.device_count())" >/dev/null 2>&1 || SMOKE_OK=0\n'
+        if spec.device_test else ""
+    )
 
     script = (
         "#!/bin/sh\n"
@@ -673,6 +688,8 @@ def build_provision_script(
         '--label "com.mindie.machine_type=$CHIP" '
         '--label "com.mindie.image=$IMAGE" '
         '"$IMAGE" tail -f /dev/null)\n'
+        'trap \'docker rm -f "$CID" >/dev/null\' 0\n'
+        "trap 'exit 1' HUP INT TERM\n"
         # Inject /etc/profile.d/mindie-ascend-env.sh (preserves pip.conf & PIP_INDEX_URL)
         f'docker exec -i "$CNAME" sh -c \'cat > {ASCEND_ENV_PROFILE_PATH} && chmod 0644 {ASCEND_ENV_PROFILE_PATH}\' <<\'MINDIE_ENV_EOF\'\n'
         f"{profile_content}"
@@ -697,9 +714,9 @@ def build_provision_script(
         "drv=os.path.isdir(\"/usr/local/Ascend/driver\");"
         "pkgs={d.metadata.get(\"Name\",\"\").lower() for d in m.distributions() if d.metadata};"
         "print(1 if (drv or bool(pkgs)) else 0)' 2>/dev/null || echo 0)\n"
-        f'if [ "{device_test_flag}" = "1" ]; then\n'
-        '  docker exec "$CNAME" timeout 15 "$PY_PATH" -c "import torch,torch_npu;print(torch_npu.npu.device_count())" >/dev/null 2>&1 || SMOKE_OK=0\n'
-        "fi\n"
+        f"{device_smoke}"
+        # Stamp the running container ID only after setup has finished.
+        f'printf \'%s\\n\' "$CID" | docker exec -i "$CID" sh -c \'cat > {_PROVISION_READY_PATH}\'\n'
         # Emit structured JSON sentinel
         'printf \'%s{"success":true,"container_id":"%s","container_name":"%s","python_path":"%s",'
         '"smoke_verified":%s,"ssh_port":%s,"ccache_dir":"%s","compile_cache_root":"%s",'
@@ -709,6 +726,7 @@ def build_provision_script(
         "null "
         f'"{DEFAULT_CCACHE_CONTAINER_DIR}" "{DEFAULT_COMPILE_CACHE_CONTAINER_DIR}" '
         f'"{PIP_CONSTRAINT_PATH}"\n'
+        "trap - 0 HUP INT TERM\n"
     )
 
     encoded_len = len(script.encode("utf-8"))
@@ -880,7 +898,7 @@ def provision_container(
     t_reuse_start = time.perf_counter()
     reuse_rc, reuse_out, reuse_err = exec_runner(
         rec,
-        build_fast_reuse_probe_script(container_name),
+        build_fast_reuse_probe_script(container_name, require_provision_ready=True),
         min(FAST_REUSE_TIMEOUT_S, timeout_s),
         cancel_token,
     )
@@ -1072,8 +1090,36 @@ def provision_container(
     )
 
 
-def inspect_container(
+def list_containers(
     host_alias: str,
+    *,
+    registry: MachinesRegistry,
+    runner: CommandRunner | None = None,
+    timeout_s: float = FAST_REUSE_TIMEOUT_S,
+) -> tuple[RunningContainer, ...]:
+    """List the running Docker containers in the host namespace."""
+    rec, _ = _resolve_machine_for_container(
+        host_alias, registry=registry, machines_path=None, config_home=None,
+    )
+    exec_runner = runner or run_remote_sh_via_ssh
+    try:
+        rc, out, err = exec_runner(rec, f"exec {DOCKER_PS_COMMAND}\n", timeout_s, new_cancellation_token())
+        if rc:
+            raise ContainerProvisionError(
+                "container_list_failed", f"Docker inventory command exited with code {rc}: {err.strip()}",
+                details={"exit_status": rc, "stderr": err},
+            )
+        return parse_docker_ps(out)
+    except TimeoutError as exc:
+        raise ContainerProvisionError("container_list_failed", str(exc), "",
+                                      exit_code=ExitCode.RUNTIME_ERROR) from exc
+    except (OSError, ValueError, RemoteError) as exc:
+        raise ContainerProvisionError("container_list_failed", str(exc), "",
+                                      exit_code=ExitCode.RUNTIME_ERROR) from exc
+
+
+def inspect_container(
+    host_alias: str | MachineRecord,
     *,
     container_name: str | None = None,
     registry: MachinesRegistry | None = None,
@@ -1083,9 +1129,12 @@ def inspect_container(
     timeout_s: float = FAST_REUSE_TIMEOUT_S,
 ) -> ContainerInspectResult:
     """Read-only 1-RTT non-root `docker inspect` verification of a remote container."""
-    rec, _ = _resolve_machine_for_container(
-        host_alias, registry=registry, machines_path=machines_path, config_home=config_home
-    )
+    if isinstance(host_alias, MachineRecord):
+        rec = host_alias
+    else:
+        rec, _ = _resolve_machine_for_container(
+            host_alias, registry=registry, machines_path=machines_path, config_home=config_home,
+        )
     target_name = container_name or (rec.container.name if rec.container is not None else None)
     if not target_name:
         raise ContainerProvisionError(

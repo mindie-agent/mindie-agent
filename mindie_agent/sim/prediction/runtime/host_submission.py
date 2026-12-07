@@ -48,17 +48,32 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
-from typing import Any
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, runtime_checkable
 
-from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.ir.affine_legalize import is_dense_bits
+from mindie_agent.sim.ir.bindings import DispatchEnvelopeSpec, PrimitiveTableBinding
+from mindie_agent.sim.ir.domain_types import SubmissionScheduleSpec
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonValue, Slot
+from mindie_agent.sim.schema.case import Software
+from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.device_input import StarsSpec
+from mindie_agent.sim.schema.json_codec import FrozenJsonValue
+from mindie_agent.sim.schema.json_wire import JsonTree
+from mindie_agent.sim.schema.operators import OpSpec
+from mindie_agent.sim.schema.workload import RequestView
 
-from ..engine import Allocation, Event, Resource
+from ..engine import Allocation, Engine, Event, Resource
+from .split_barrier import host_transfer_demand
+
+if TYPE_CHECKING:
+    from mindie_agent.sim.schema.hardware import Device, Hardware
 
 MS_PER_S = 1000.0
 NS_PER_MS = 1_000_000.0
 NS_PER_US = 1000.0
+US_PER_MS = 1000.0
+STARS_CREDITS_PER_DIE = 64
 P15_PRIMITIVE_ID = "P15_rts_stars"
 _P15_OWNER_ALL = "all"
 ZERO_KERNEL_VIEW_FAMILIES = frozenset({
@@ -69,37 +84,201 @@ _ZERO_WORK_FIELDS = (
     "flops", "hbm_bytes", "mte2_bytes", "mte3_bytes", "vector_ops", "link_bytes",
 )
 _ZERO_META_WORK_KEYS = ("mte1_bytes", "fixpipe_bytes")
+_INT32_BYTES = 4
+_FIA_QUERY_OFFSETS_EXTRA = 2
 
 
-@dataclass(frozen=True)
-class SubmissionPolicy:
-    graph_replay_ms: float | None = None
-    scheduler_ms: float = 0
-    completion_ms: float = 0
-    kernel_launch_ms: float | None = None
-    piecewise_sync_ms: float = 0.0
-    framework_dispatch_ms: float = 0.0
-    graph_replay_host_ms: float = 0.0
+def _stars_is_noop_placeholder(spec: StarsSpec) -> bool:
+    """True only for the uncalibrated default profile placeholder."""
+    return (
+        float(spec.issue_interval_us) == 0.0
+        and float(spec.first_issue_us) == 0.0
+        and str(spec.release_policy) == "descriptor_ready"
+        and int(spec.queue_depth) >= STARS_CREDITS_PER_DIE
+        and spec.evidence_id == "pending_raw_dispatch_trace"
+    )
 
-    def launch_ms(self, dies, *, captured=False, envelope=None, burst=False):
-        """Resolve one host enqueue from explicit overrides or the bound P15 envelope."""
-        device_default = max(d.launch_us for d in dies) / MS_PER_S
-        eager = self.kernel_launch_ms
-        if eager is None:
-            if envelope is not None and envelope.host_submit_ms:
-                eager = (envelope.host_submit_burst_ms if burst and envelope.task_queue_level and envelope.host_submit_burst_ms
-                         else envelope.host_submit_ms)
-            else:
-                eager = device_default
+
+def _calibrated_stars_spec(spec: StarsSpec, envelope: DispatchEnvelopeSpec) -> StarsSpec:
+    """Separate STARS descriptor cadence from the captured graph host enqueue."""
+    interval = envelope.issue_interval_ms
+    measured_interval = interval
+    first = envelope.aiv_first_issue_ms or interval
+    if envelope.issue_interval_includes_min_kernel:
+        interval = (max(0.0, interval - envelope.min_kernel_floor_ms)
+                    if envelope.min_kernel_floor_ms else min(interval, first))
+    return replace(
+        spec,
+        queue_depth=envelope.stars_queue_depth,
+        issue_interval_us=interval * US_PER_MS,
+        first_issue_us=max(0.0, first - measured_interval) * US_PER_MS,
+        evidence_id=envelope.provenance,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class RunnerTransfers:
+    """Host buffers used by the v2 decoder input preparation and consumer."""
+
+    index_bytes: int
+    query_offsets_bytes: int
+    logits_offsets_bytes: int
+    state_bytes: int
+
+    @classmethod
+    def for_decode(cls, runtime: Software, requests: tuple[RequestView, ...]) -> RunnerTransfers:
+        active = sum(not view.padding for view in requests)
+        speculative = any(view.draft_proposal_tokens for view in requests if not view.padding)
+        # model_runner.py:_prepare_inputs_impl copies the entire allocated
+        # query_start_loc array, while idx_mapping and cu_num_logits use live requests.
+        proposal = legacy_proposal = skip_cpu_sync = False
+        for name, value in runtime.metadata:
+            if name == "draft_proposal_tokens":
+                proposal = bool(value)
+            elif name == "num_speculative_tokens":
+                legacy_proposal = bool(value)
+            elif name == "skip_spec_cpu_length_sync":
+                skip_cpu_sync = bool(value)
+        speculator = speculative or proposal or legacy_proposal
+        return cls(
+            active * _INT32_BYTES,
+            (runtime.max_num_seqs + _FIA_QUERY_OFFSETS_EXTRA) * _INT32_BYTES,
+            (active + 1) * _INT32_BYTES if speculative else 0,
+            runtime.max_num_seqs * _INT32_BYTES
+            if speculator and (runtime.parallel.pp > 1 or not skip_cpu_sync) else 0,
+        )
+
+
+def submit_runner_transfer(engine: Engine, machine: Hardware, die: Device, name: str, direction: Literal["h2d", "d2h"],
+                           byte_count: int, after: tuple[Event, ...]) -> Event:
+    """Transfer through the die's DMA channel and its shared root complex."""
+    demand = host_transfer_demand(machine, die, direction, byte_count)
+    return engine.submit(name, demand, after=after)
+
+
+def requires_pre_replay_sync(runtime: Software, mode: str, *, draft: bool) -> bool:
+    """The legacy full-graph wrapper fences the current stream before replay."""
+    if mode != "aclgraph_full":
+        return False
+    runner_v2 = True
+    enpu = False
+    spec_method = draft_mode = ""
+    for name, value in runtime.metadata:
+        if name == "model_runner_v2":
+            runner_v2 = bool(value)
+        elif name == "enable_enpu":
+            enpu = bool(value)
+        elif name == "spec_method":
+            spec_method = value if isinstance(value, str) else ""
+        elif name == "draft_mode":
+            draft_mode = value if isinstance(value, str) else ""
+    return not runner_v2 and not enpu and not (draft and (spec_method or draft_mode) in {"eagle", "eagle3"})
+
+
+@dataclass(frozen=True, slots=True)
+class SubmissionPolicy(SubmissionScheduleSpec):
+    @classmethod
+    def from_schedule(
+        cls, spec: SubmissionScheduleSpec | tuple[tuple[str, JsonValue], ...],
+    ) -> SubmissionPolicy:
+        if isinstance(spec, tuple):
+            return cls.from_options(dict(spec))
+        return cls(spec.graph_replay_ms, spec.scheduler_ms, spec.completion_ms, spec.kernel_launch_ms,
+                   spec.piecewise_sync_ms, spec.framework_dispatch_ms, spec.graph_replay_host_ms, spec.device_only)
+
+    def launch_ms(
+        self, dies: Iterable[Device], *, captured: bool = False,
+        envelope: Slot[DispatchEnvelopeSpec] = EMPTY_SLOT, burst: bool = False,
+    ) -> float:
+        """Return the total host cost at the declared submission boundary."""
+        return sum(self.host_launch_terms(
+            captured=captured, envelope=envelope, burst=burst,
+            device_default=max((d.launch_us for d in dies), default=0.0) / MS_PER_S,
+        ))
+
+    def host_launch_terms(
+        self, *, captured: bool = False, envelope: Slot[DispatchEnvelopeSpec] = EMPTY_SLOT, burst: bool = False,
+        device_default: float = 0.0, eager_default: Slot[float] = EMPTY_SLOT,
+        replay_default: Slot[float] = EMPTY_SLOT, device_boundary: bool = False,
+        framework_default: Slot[float] = EMPTY_SLOT, piecewise: bool = False,
+    ) -> tuple[float, float]:
+        """Resolve framework dispatch and host enqueue in milliseconds."""
+        if self.kernel_launch_ms.present:
+            eager = self.kernel_launch_ms.value
+        elif envelope.present and envelope.value.host_submit_ms:
+            dispatch = envelope.value
+            eager = (dispatch.host_submit_burst_ms
+                     if burst and not captured and dispatch.task_queue_level and dispatch.host_submit_burst_ms
+                     else dispatch.host_submit_ms)
+        else:
+            eager = eager_default.value_or(device_default)
         if not captured:
-            return eager + self.framework_dispatch_ms
-        if self.graph_replay_ms is not None:
-            replay = self.graph_replay_ms
-        elif envelope is not None and envelope.npugraph_issue_ms:
-            replay = envelope.npugraph_issue_ms
+            framework = self.framework_dispatch_ms
+            if not framework.value_or(0.0) and framework_default.present:
+                framework = framework_default
+            if not framework.present and not (self.device_only or device_boundary):
+                raise ModelingError("framework_dispatch_ms_or_device_only_boundary_required")
+            return framework.value_or(0.0), eager
+        if self.graph_replay_ms.present:
+            replay = self.graph_replay_ms.value
+        elif replay_default.present:
+            replay = replay_default.value
+        elif envelope.present and envelope.value.npugraph_issue_ms:
+            replay = envelope.value.npugraph_issue_ms
         else:
             replay = eager
-        return replay + self.graph_replay_host_ms
+        # Piecewise capture enters the compiled callable and graph wrapper per segment.
+        if piecewise and not self.graph_replay_host_ms:
+            return self.framework_dispatch_ms.value_or(0.0) or framework_default.value_or(0.0), replay
+        return self.graph_replay_host_ms, replay
+
+
+def submission_policy_for(fields: Mapping[str, JsonTree]) -> SubmissionPolicy:
+    return SubmissionPolicy.from_options(fields)
+
+
+def framework_dispatch_proxy_ms(envelope: Slot[DispatchEnvelopeSpec]) -> float:
+    """Resolve the available P15 host-path contrast as a frontend service proxy."""
+    if not envelope.present or not envelope.value.host_submit_ms:
+        return 0.0
+    dispatch = envelope.value
+    # P15 has no isolated Python timer. Use eager minus replay, or the
+    # sustained-minus-single host contrast when replay is unsealed.
+    if dispatch.npugraph_issue_ms:
+        return max(0.0, dispatch.host_submit_ms - dispatch.npugraph_issue_ms)
+    return max(0.0, dispatch.host_submit_burst_ms - dispatch.host_submit_ms)
+
+
+def _wire_time(event: Event) -> float | JsonNull:
+    moment = event.time
+    return moment if moment is not None else JsonNull.NULL
+
+
+class _HostSubmitTiming(TypedDict):
+    replica: int
+    stage: int
+    start_ms: float | JsonNull
+
+
+class _ScheduledIterationTiming(TypedDict):
+    replica: int
+    iteration: int
+    start_ms: float
+    end_ms: float
+    duration_ms: float
+    mode: str
+    valid_tokens: int
+    padded_tokens: int
+    graph_bucket: int | JsonNull
+    replay_scope: str
+    operators: int
+    device_end_ms: float | JsonNull
+    host_result_ready_ms: float | JsonNull
+    implementation_selections: list[dict[str, JsonValue]]
+    host_submits: list[_HostSubmitTiming]
+    declared_commit_ms: dict[str, float | JsonNull]
+    fallback_commit_ms: dict[str, float | JsonNull]
+    offload_release_ms: float | JsonNull
 
 
 @dataclass
@@ -111,68 +290,93 @@ class ScheduledIteration:
     mode: str
     valid_tokens: int
     padded_tokens: int
-    graph_bucket: int | None
+    graph_bucket: Slot[int]
     replay_scope: str
     operators: int
     commits: Mapping[str, Event]
     device_complete: Event
     host_results: Mapping[str, Event]
     client_deliveries: Mapping[str, Event]
-    implementation_selections: tuple[dict, ...] = ()
+    implementation_selections: tuple[dict[str, JsonValue], ...] = ()
     host_submits: tuple[tuple[int, int, Event], ...] = ()
     declared_commits: Mapping[str, Event] = field(default_factory=dict)
     fallback_commits: Mapping[str, Event] = field(default_factory=dict)
-    offload_release: Event | None = None
+    offload_release: Slot[Event] = EMPTY_SLOT
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> _ScheduledIterationTiming:
+        end_ms = self.completion.time
+        if end_ms is None:
+            raise ModelingError("scheduled_iteration_incomplete")
         return {
             "replica": self.replica, "iteration": self.iteration,
-            "start_ms": self.start_ms, "end_ms": self.completion.time,
-            "duration_ms": self.completion.time - self.start_ms,
+            "start_ms": self.start_ms, "end_ms": end_ms,
+            "duration_ms": end_ms - self.start_ms,
             "mode": self.mode, "valid_tokens": self.valid_tokens,
-            "padded_tokens": self.padded_tokens, "graph_bucket": self.graph_bucket,
+            "padded_tokens": self.padded_tokens, "graph_bucket": self.graph_bucket.value if self.graph_bucket.present else JsonNull.NULL,
             "replay_scope": self.replay_scope, "operators": self.operators,
-            "device_end_ms": self.device_complete.time,
-            "host_result_ready_ms": max((event.time for event in self.host_results.values()), default=None),
+            "device_end_ms": _wire_time(self.device_complete),
+            "host_result_ready_ms": max(
+                (time for event in self.host_results.values() if (time := event.time) is not None), default=JsonNull.NULL,
+            ),
             "implementation_selections": list(self.implementation_selections),
             "host_submits": [
-                {"replica": replica, "stage": stage, "start_ms": event.time}
+                {"replica": replica, "stage": stage, "start_ms": _wire_time(event)}
                 for replica, stage, event in self.host_submits],
             "declared_commit_ms": {
-                request: event.time for request, event in self.declared_commits.items()},
+                request: _wire_time(event) for request, event in self.declared_commits.items()},
             "fallback_commit_ms": {
-                request: event.time for request, event in self.fallback_commits.items()},
+                request: _wire_time(event) for request, event in self.fallback_commits.items()},
             "offload_release_ms": (
-                None if self.offload_release is None else self.offload_release.time),
+                _wire_time(self.offload_release.value) if self.offload_release.present else JsonNull.NULL),
         }
 
 
-def is_zero_kernel_view(op) -> bool:
-    """True for zero-kernel views, aliases, and internal non-kernel stages."""
-    family = str(getattr(op, "family", "") or "").strip().lower()
-    if family in ZERO_KERNEL_VIEW_FAMILIES:
+def is_zero_kernel_view(op: OpSpec) -> bool:
+    """True for dense zero-kernel views, aliases, and internal non-kernel stages (INV-AFFINE-BIT-LEGALIZATION)."""
+    family = op.family.strip().lower()
+    strided = op.layout.strip().lower() == "strided"
+    if strided or family in {"slice_view", "tensor_view"}:
+        if op.ports.materialized.value_or(False):
+            return False
+        declared = op.ports.source_layout
+        if not declared.present and op.ports.alias_of.present:
+            declared = op.ports.output_layout
+        if declared.present:
+            source = declared.value
+            shape = source.shape.value_or(op.local_shape)
+            quant = op.quant
+            src_dtype = quant.input_dtype.value.value if quant.input_dtype.present else quant.input_format.text_or(op.dtype)
+            dst_dtype = quant.output_dtype.value.value if quant.output_dtype.present else quant.output_format.text_or(op.dtype)
+            if src_dtype.casefold() != dst_dtype.casefold():
+                return False
+            elem_bits = int(8 * dtype_bytes(dst_dtype))
+            # Source strides and offsets are declared in elements. Packed
+            # sub-byte consumers still need a byte-addressable starting point.
+            if source.strides or not shape:
+                return (source.offset * elem_bits % max(8, elem_bits) == 0
+                        and is_dense_bits(shape, tuple(stride * elem_bits for stride in source.strides), elem_bits))
+            return not strided and source.offset * elem_bits % max(8, elem_bits) == 0
+        if strided:
+            return False
+    if family in ZERO_KERNEL_VIEW_FAMILIES or op.ports.alias_of.present:
         return True
-    meta = dict(getattr(op, "metadata", ()) or ())
-    if meta.get("zero_kernel_view") or meta.get("is_view") or meta.get("graph_alias"):
+    lowering = op.execution.lowering
+    if lowering.launch_count.value_or(-1) == 0:
         return True
-    if "kernel_count" in meta and int(meta["kernel_count"]) == 0:
-        return True
-    if meta.get("internal_stage_only"):
-        return True
-    if family == "tensor_view" and not meta.get("materialized"):
-        matrix_flops = getattr(op, "matrix_flops", ()) or ()
-        has_matrix = any(float(amount or 0.0) != 0.0 for _, amount in matrix_flops)
-        has_meta_work = any(float(meta.get(key, 0.0) or 0.0) != 0.0 for key in _ZERO_META_WORK_KEYS)
-        res_work = meta.get("resource_work")
-        has_res_work = isinstance(res_work, Mapping) and any(
-            float(val or 0.0) != 0.0 for val in res_work.values()
-        )
-        if not has_matrix and not has_meta_work and not has_res_work and all(
-            float(getattr(op, key, 0.0) or 0.0) == 0.0 for key in _ZERO_WORK_FIELDS
-        ):
-            return True
-    return False
-
+    if family != "tensor_view" or op.ports.materialized.value_or(False):
+        return False
+    if lowering.resource_work.present:
+        work = lowering.resource_work.value
+        if (any((work.aiv_ops, work.mte1_bytes, work.mte2_aic_bytes, work.mte2_aiv_bytes,
+                 work.mte3_bytes, work.fixpipe_bytes, work.hbm_read_bytes, work.hbm_write_bytes,
+                 work.l2_bytes, work.hccl_bytes, work.aicpu_ms))
+                or any(amount for _, amount in (*work.aic_flops, *work.aiv_ops_by_dtype))
+                or any(term.amount for term in work.extended)
+                or any(term.byte_count for term in work.fabric_work)):
+            return False
+    return not any((op.execution.memory.mte1_bytes.value_or(0.0),
+                    op.quant.fixpipe_bytes.value_or(0.0), op.flops, op.hbm_bytes,
+                    op.mte2_bytes, op.mte3_bytes, op.vector_ops, op.link_bytes))
 
 def _merge_ns_intervals(intervals: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
     cleaned = sorted((int(a), int(b)) for a, b in intervals if int(b) > int(a))
@@ -262,51 +466,52 @@ class StarsDescriptorRecord:
     descriptor_id: StarsDescriptorId
     lane_index: int
     issue_duration_ms: float
-    issue_start_event: Event | None
-    issue_done_event: Event | None
-    kernel_start_event: Event | None = None
-    kernel_done_event: Event | None = None
-    retired_issue_interval_ms: tuple[float, float] | None = None
-    retired_compute_interval_ms: tuple[float, float] | None = None
+    issue_start_event: Slot[Event]
+    issue_done_event: Slot[Event]
+    kernel_start_event: Slot[Event] = EMPTY_SLOT
+    kernel_done_event: Slot[Event] = EMPTY_SLOT
+    retired_issue_interval_ms: Slot[tuple[float, float]] = EMPTY_SLOT
+    retired_compute_interval_ms: Slot[tuple[float, float]] = EMPTY_SLOT
 
     @property
-    def issue_interval_ms(self) -> tuple[float, float] | None:
-        if self.retired_issue_interval_ms is not None:
+    def issue_interval_ms(self) -> Slot[tuple[float, float]]:
+        if self.retired_issue_interval_ms.present:
             return self.retired_issue_interval_ms
-        if self.issue_done_event is None or self.issue_done_event.time is None:
-            return None
-        end_ms = float(self.issue_done_event.time)
-        start_ms = max(0.0, end_ms - self.issue_duration_ms)
-        if self.issue_start_event is not None and self.issue_start_event.time is not None:
-            start_ms = max(start_ms, float(self.issue_start_event.time))
-        return (start_ms, end_ms)
+        end_ms = _event_time(self.issue_done_event)
+        if not end_ms.present:
+            return EMPTY_SLOT
+        start_ms = max(0.0, end_ms.value - self.issue_duration_ms)
+        issue_started = _event_time(self.issue_start_event)
+        return Slot.of((max(start_ms, issue_started.value_or(start_ms)), end_ms.value))
 
     @property
-    def compute_interval_ms(self) -> tuple[float, float] | None:
-        if self.retired_compute_interval_ms is not None:
+    def compute_interval_ms(self) -> Slot[tuple[float, float]]:
+        if self.retired_compute_interval_ms.present:
             return self.retired_compute_interval_ms
-        if self.kernel_done_event is None or self.kernel_done_event.time is None:
-            return None
-        end_ms = float(self.kernel_done_event.time)
-        if self.kernel_start_event is not None and self.kernel_start_event.time is not None:
-            start_ms = float(self.kernel_start_event.time)
-        elif self.issue_done_event is not None and self.issue_done_event.time is not None:
-            start_ms = float(self.issue_done_event.time)
-        else:
-            start_ms = 0.0
-        return (start_ms, end_ms)
+        end_ms = _event_time(self.kernel_done_event)
+        if not end_ms.present:
+            return EMPTY_SLOT
+        start_ms = _event_time(self.kernel_start_event)
+        if not start_ms.present:
+            start_ms = _event_time(self.issue_done_event)
+        return Slot.of((start_ms.value_or(0.0), end_ms.value))
 
-    def retire(self) -> tuple[tuple[float, float] | None, tuple[float, float] | None]:
+    def retire(self) -> tuple[Slot[tuple[float, float]], Slot[tuple[float, float]]]:
         """Snapshot numeric intervals and release all live Engine Event handles."""
         issue_iv = self.issue_interval_ms
         comp_iv = self.compute_interval_ms
         self.retired_issue_interval_ms = issue_iv
         self.retired_compute_interval_ms = comp_iv
-        self.issue_start_event = None
-        self.issue_done_event = None
-        self.kernel_start_event = None
-        self.kernel_done_event = None
+        self.issue_start_event = EMPTY_SLOT
+        self.issue_done_event = EMPTY_SLOT
+        self.kernel_start_event = EMPTY_SLOT
+        self.kernel_done_event = EMPTY_SLOT
         return issue_iv, comp_iv
+
+
+def _event_time(event: Slot[Event]) -> Slot[float]:
+    time_ms = event.value.time if event.present else None
+    return EMPTY_SLOT if time_ms is None else Slot.of(time_ms)
 
 
 @dataclass(frozen=True, slots=True)
@@ -340,50 +545,81 @@ class StarsLaunchEligibility:
         return self.first_issue_total_ns / NS_PER_MS
 
 
-def _extract_p15_cell(table_or_ctx: Any):
-    table = (
-        table_or_ctx
-        if hasattr(table_or_ctx, "cell")
-        else getattr(table_or_ctx, "primitive_table", None)
-    )
-    if table is None or not hasattr(table, "cell"):
-        return None
-    try:
-        return table.cell(P15_PRIMITIVE_ID)
-    except ModelingError:
-        return None
+class _P15Metric(Protocol):
+    @property
+    def p50(self) -> Slot[float]: ...
 
 
-def _read_p15_metric_ns(cell: Any, metric: str, default_ns: float, metric_reader: Any) -> float | None:
-    if metric_reader is not None:
-        return float(metric_reader(metric, default_ns))
+class _P15Cell(Protocol):
+    @property
+    def parameters(self) -> Mapping[str, FrozenJsonValue]: ...
+    @property
+    def metrics(self) -> Mapping[str, _P15Metric]: ...
+
+
+@runtime_checkable
+class _PrimitiveCellLookup(Protocol):
+    def cell(self, primitive_id: str, /) -> _P15Cell: ...
+
+
+class _RecipeContextView(Protocol):
+    @property
+    def primitive_table(self) -> _PrimitiveCellLookup | PrimitiveTableBinding | None: ...
+
+
+def _extract_p15_cell(table_or_ctx: Slot[_PrimitiveCellLookup | _RecipeContextView]) -> Slot[_P15Cell]:
+    if not table_or_ctx.present:
+        return EMPTY_SLOT
+    source = table_or_ctx.value
+    table = source if isinstance(source, _PrimitiveCellLookup) else source.primitive_table
+    if not isinstance(table, _PrimitiveCellLookup):
+        return EMPTY_SLOT
+    return Slot.of(table.cell(P15_PRIMITIVE_ID))
+
+
+def _p15_parameters(cell: Slot[_P15Cell]) -> Mapping[str, FrozenJsonValue]:
+    if not cell.present:
+        return {}
+    parameters: Mapping[str, FrozenJsonValue] = cell.value.parameters
+    return parameters
+
+
+class _MetricReader(Protocol):
+    def __call__(self, metric: str, default: float = ..., /) -> float: ...
+
+
+def _read_p15_metric_ns(
+    cell: _P15Cell, metric: str, default_ns: float, metric_reader: Slot[_MetricReader],
+) -> Slot[float]:
+    if metric_reader.present:
+        return Slot.of(float(metric_reader.value(metric, default_ns)))
     band = cell.metrics.get(metric)
-    if band is None or band.p50 is None:
-        return None
-    val = float(band.p50)
-    return val if val > 0.0 else None
+    if band is None or not band.p50.present:
+        return EMPTY_SLOT
+    val = band.p50.value
+    return Slot.of(val) if val > 0.0 else EMPTY_SLOT
 
 
 def resolve_stars_launch_eligibility(
-    table_or_ctx: Any,
+    table_or_ctx: Slot[_PrimitiveCellLookup | _RecipeContextView],
     *,
     owner_kind: str = "aiv",
     submission_mode: str = "eager",
     has_kernel_work: bool = True,
-    declared_spec: StarsSpec | None = None,
-    metric_reader: Any = None,
+    declared_spec: Slot[StarsSpec] = EMPTY_SLOT,
+    metric_reader: Slot[_MetricReader] = EMPTY_SLOT,
 ) -> StarsLaunchEligibility:
     """Single canonical resolver for P15 STARS first-issue and interval eligibility."""
     norm_owner = str(owner_kind or "aic").strip().lower()
     norm_mode = str(submission_mode or "eager").strip().lower()
     declared_interval_ns = (
-        float(declared_spec.issue_interval_us) * NS_PER_US if declared_spec is not None else 0.0
+        float(declared_spec.value.issue_interval_us) * NS_PER_US if declared_spec.present else 0.0
     )
     declared_first_ns = (
-        float(declared_spec.first_issue_us) * NS_PER_US if declared_spec is not None else 0.0
+        float(declared_spec.value.first_issue_us) * NS_PER_US if declared_spec.present else 0.0
     )
-    cell = _extract_p15_cell(table_or_ctx)
-    if cell is None:
+    cell_result = _extract_p15_cell(table_or_ctx)
+    if not cell_result.present:
         total_ns = declared_interval_ns + declared_first_ns if declared_first_ns > 0.0 else 0.0
         return StarsLaunchEligibility(
             issue_interval_eligible=declared_interval_ns > 0.0,
@@ -394,13 +630,14 @@ def resolve_stars_launch_eligibility(
             owner_kind=norm_owner,
             submission_mode=norm_mode,
         )
-    params = cell.parameters or {}
+    cell = cell_result.value
+    params: Mapping[str, FrozenJsonValue] = cell.parameters
     interval_inc = bool(params.get("issue_interval_includes_min_kernel", False))
     first_inc = bool(params.get("first_issue_includes_min_kernel", False))
     measured_owner = str(params.get("issue_interval_owner") or _P15_OWNER_ALL).strip().lower()
     interval_metric = "npugraph_issue_ns" if norm_mode == "aclgraph" else "issue_interval_ns"
     interval_band = cell.metrics.get(interval_metric)
-    interval_measured = interval_band is not None and interval_band.p50 is not None
+    interval_measured = interval_band is not None and interval_band.p50.present
     interval_allowed = (
         not (has_kernel_work and interval_inc)
         and (
@@ -410,7 +647,7 @@ def resolve_stars_launch_eligibility(
     )
     if interval_allowed:
         read_interval = _read_p15_metric_ns(cell, interval_metric, declared_interval_ns, metric_reader)
-        interval_ns = declared_interval_ns if read_interval is None else read_interval
+        interval_ns = read_interval.value_or(declared_interval_ns)
     else:
         interval_ns = declared_interval_ns
 
@@ -418,14 +655,14 @@ def resolve_stars_launch_eligibility(
     first_allowed = not (has_kernel_work and first_inc)
     first_total_ns = 0.0
     if first_allowed and first_metric in cell.metrics:
-        if metric_reader is not None:
-            first_total_ns = float(metric_reader(first_metric))
+        if metric_reader.present:
+            first_total_ns = float(metric_reader.value(first_metric))
             first_extra_ns = max(0.0, first_total_ns - interval_ns)
         else:
-            measured_first = _read_p15_metric_ns(cell, first_metric, 0.0, None)
-            if measured_first is not None:
-                first_total_ns = measured_first
-                first_extra_ns = max(0.0, measured_first - interval_ns)
+            measured_first = _read_p15_metric_ns(cell, first_metric, 0.0, EMPTY_SLOT)
+            if measured_first.present:
+                first_total_ns = measured_first.value
+                first_extra_ns = max(0.0, first_total_ns - interval_ns)
             else:
                 first_extra_ns = declared_first_ns
                 first_total_ns = (
@@ -450,17 +687,40 @@ def resolve_stars_launch_eligibility(
     )
 
 
+
+def net_stars_pacing(
+    envelope: Slot[DispatchEnvelopeSpec], table: Slot[_PrimitiveCellLookup], *,
+    owner_kind: str, minimum_already_billed: bool = True,
+) -> tuple[float, float]:
+    """Return issue interval and idle startup after removing the billed kernel floor."""
+    if not envelope.present:
+        return 0.0, 0.0
+    dispatch = envelope.value
+    cell = _extract_p15_cell(table)
+    params = _p15_parameters(cell)
+    minimum = dispatch.min_kernel_floor_ms if minimum_already_billed else 0.0
+    interval = dispatch.issue_interval_ms
+    if params.get("issue_interval_includes_min_kernel", dispatch.issue_interval_includes_min_kernel):
+        interval = max(0.0, interval - minimum)
+    if params.get("issue_interval_owner", _P15_OWNER_ALL) not in (_P15_OWNER_ALL, owner_kind):
+        interval = 0.0
+    first = dispatch.aic_first_issue_ms if owner_kind == "aic" else dispatch.aiv_first_issue_ms
+    if params.get("first_issue_includes_min_kernel", False):
+        first = max(0.0, first - minimum)
+    return interval, first
+
+
 def p15_first_issue_ms(
-    table_or_ctx: Any, *, owner_kind: str = "aiv", has_kernel_work: bool = True,
+    table_or_ctx: _PrimitiveCellLookup | _RecipeContextView, *, owner_kind: str = "aiv", has_kernel_work: bool = True,
 ) -> float:
     """Return dispatch-only P15 first-issue latency in ms (0.0 when kernel-inclusive or absent)."""
     return resolve_stars_launch_eligibility(
-        table_or_ctx, owner_kind=owner_kind, has_kernel_work=has_kernel_work,
+        Slot.of(table_or_ctx), owner_kind=owner_kind, has_kernel_work=has_kernel_work,
     ).first_issue_total_ms
 
 
 def p15_issue_interval_ms(
-    table_or_ctx: Any,
+    table_or_ctx: _PrimitiveCellLookup | _RecipeContextView,
     *,
     owner_kind: str = "aiv",
     submission_mode: str = "eager",
@@ -468,7 +728,7 @@ def p15_issue_interval_ms(
 ) -> float:
     """Return dispatch-only P15 issue-interval latency in ms (0.0 when kernel-inclusive or absent)."""
     return resolve_stars_launch_eligibility(
-        table_or_ctx,
+        Slot.of(table_or_ctx),
         owner_kind=owner_kind,
         submission_mode=submission_mode,
         has_kernel_work=has_kernel_work,
@@ -484,16 +744,16 @@ class StarsDescriptorQueue:
         *,
         die_id: int = 0,
         namespace: str = "",
-        controller_id: str | None = None,
+        controller_id: str = "",
         first_issue_includes_min_kernel: bool = False,
         issue_interval_includes_min_kernel: bool = False,
-        primitive_table: Any = None,
-    ):
+        primitive_table: Slot[_PrimitiveCellLookup] = EMPTY_SLOT,
+    ) -> None:
         self.spec = spec
         self.die_id = int(die_id)
         self.namespace = str(namespace)
-        p15_cell = _extract_p15_cell(primitive_table) if primitive_table is not None else None
-        p15_params = (p15_cell.parameters or {}) if p15_cell is not None else {}
+        p15_cell = _extract_p15_cell(primitive_table)
+        p15_params = _p15_parameters(p15_cell)
         self.first_issue_includes_min_kernel = bool(
             first_issue_includes_min_kernel
             or p15_params.get("first_issue_includes_min_kernel", False)
@@ -512,6 +772,8 @@ class StarsDescriptorQueue:
             for idx in range(int(spec.lanes))
         )
         self.credit_pool = f"{self.namespace}stars:{self.scope_key}:credits"
+        self._ready_lane_tails: list[Slot[Event]] = [EMPTY_SLOT for _ in self.lane_names]
+        self._ready_ordinal = 0
         self._ordinal = 0
         self._descriptor_count = 0
         self._replay_first_charged: set[tuple[int, int]] = set()
@@ -526,6 +788,48 @@ class StarsDescriptorQueue:
         self._folded_comp_ns: int = 0
         self._folded_uncovered_ns: int = 0
 
+    @classmethod
+    def for_physical_die(cls, die: int) -> StarsDescriptorQueue:
+        queue = cls(StarsSpec("die", STARS_CREDITS_PER_DIE, 1, 0.0, 0.0,
+                              "stream_predecessor_done", P15_PRIMITIVE_ID), die_id=die)
+        queue.lane_names = (f"die:{die}:stars_sq",)
+        queue.credit_pool = f"die:{die}:stars_credits"
+        return queue
+
+    def submit_ready(
+        self, engine: Engine, name: str, ready: Event, completed: Event, *,
+        interval_ms: float, first_ms: float,
+    ) -> tuple[Event, Event]:
+        """Issue in readiness order, holding one credit until device completion."""
+        credit = Allocation(f"{name}:credit", self.credit_pool, 1.0)
+        issued = engine.future(f"{name}:issued")
+
+        def arbitrate(admitted: Event) -> None:
+            index = self._ready_ordinal % len(self.lane_names)
+            self._ready_ordinal += 1
+            lane = self.lane_names[index]
+            previous = self._ready_lane_tails[index]
+            last_time = _event_time(previous)
+            admitted_at = admitted.time
+            assert admitted_at is not None
+            idle = not previous.present or (last_time.present and last_time.value < admitted_at)
+            label = "first_issue" if idle and first_ms else "descriptor_issue"
+            service = max(first_ms, interval_ms) if idle else interval_ms
+            dependencies = (admitted, *previous.entries)
+
+            def publish(_event: Event) -> None:
+                engine.resolve(issued)
+
+            self._ready_lane_tails[index] = Slot.of(engine.submit(
+                f"{name}:{label}", {lane: service}, after=dependencies, caps={lane: 1.0},
+                on_complete=publish, native_hook=True,
+            ))
+
+        admitted = engine.submit(f"{name}:credit_acquire", after=(ready,), acquire=(credit,),
+                                 on_complete=arbitrate, native_hook=True)
+        engine.submit(f"{name}:credit_release", after=(completed,), free=(credit,))
+        return admitted, issued
+
     @property
     def active(self) -> bool:
         return True
@@ -539,10 +843,11 @@ class StarsDescriptorQueue:
         """Currently active (unretired) in-flight descriptor records."""
         return list(self._active_records.values())
 
-    def ensure_engine_resources(self, engine) -> None:
+    def ensure_engine_resources(self, engine: Engine) -> None:
         """Register FIFO STARS lane resources and credit pool on ``engine``."""
         new_resources = [
-            Resource(name, 1.0, "ms", "fifo")
+            Resource(name, float(self.spec.queue_depth), "ms", "fifo", self.spec.queue_depth)
+            if name.endswith(":stars_sq") else Resource(name, 1.0, "ms", "fifo")
             for name in self.lane_names
             if name not in engine.resources
         ]
@@ -575,19 +880,19 @@ class StarsDescriptorQueue:
 
     def issue_descriptor(
         self,
-        engine,
+        engine: Engine,
         *,
         replay: int,
         stream: str,
         kernel_occurrence: int,
         descriptor_ready: Event,
         owner: str = "",
-        die: int | None = None,
+        die: Slot[int] = EMPTY_SLOT,
         has_kernel_work: bool = False,
     ) -> tuple[StarsDescriptorRecord, Allocation]:
         """Submit one STARS descriptor issue task obeying lane FIFO + credit depth."""
         self.ensure_engine_resources(engine)
-        die_num = self.die_id if die is None else int(die)
+        die_num = die.value_or(self.die_id)
         ordinal = self._ordinal
         self._ordinal += 1
         self._descriptor_count += 1
@@ -661,17 +966,17 @@ class StarsDescriptorQueue:
             descriptor_id=desc_id,
             lane_index=lane_index,
             issue_duration_ms=duration_ms,
-            issue_start_event=issue_start,
-            issue_done_event=issue_done,
+            issue_start_event=Slot.of(issue_start),
+            issue_done_event=Slot.of(issue_done),
         )
         self._active_records[ordinal] = record
         return record, credit_alloc
 
-    def _fold_retired_up_to(self, horizon_ns: int | None) -> None:
+    def _fold_retired_up_to(self, horizon: Slot[int]) -> None:
         """Fold retired intervals ending <= ``horizon_ns`` into O(1) counters."""
         if not self._retired_desc_ns and not self._retired_comp_ns:
             return
-        if horizon_ns is None:
+        if not horizon.present:
             self._folded_desc_ns += sum(e - s for s, e in self._retired_desc_ns)
             self._folded_comp_ns += sum(e - s for s, e in self._retired_comp_ns)
             self._folded_uncovered_ns += _diff_ns_intervals(
@@ -680,6 +985,7 @@ class StarsDescriptorQueue:
             self._retired_desc_ns = []
             self._retired_comp_ns = []
             return
+        horizon_ns = horizon.value
         fold_desc: list[tuple[int, int]] = []
         keep_desc: list[tuple[int, int]] = []
         for s_ns, e_ns in self._retired_desc_ns:
@@ -716,42 +1022,43 @@ class StarsDescriptorQueue:
         rem = self._replay_active_counts.get(rkey, 0) - 1
         if rem <= 0:
             self._replay_active_counts.pop(rkey, None)
-            if rec.descriptor_id.replay < self._latest_replay_by_die.get(rec.descriptor_id.die, -1):
+            latest = self._latest_replay_by_die.get(rec.descriptor_id.die)
+            if latest is not None and rec.descriptor_id.replay < latest:
                 self._replay_first_charged.discard(rkey)
         else:
             self._replay_active_counts[rkey] = rem
         issue_iv, comp_iv = rec.retire()
-        if issue_iv is not None:
-            s_ns = int(round(issue_iv[0] * NS_PER_MS))
-            e_ns = int(round(issue_iv[1] * NS_PER_MS))
+        if issue_iv.present:
+            s_ns = int(round(issue_iv.value[0] * NS_PER_MS))
+            e_ns = int(round(issue_iv.value[1] * NS_PER_MS))
             if e_ns > s_ns:
                 self._retired_desc_ns = _merge_ns_intervals(
                     (*self._retired_desc_ns, (s_ns, e_ns))
                 )
-        if comp_iv is not None:
-            s_ns = int(round(comp_iv[0] * NS_PER_MS))
-            e_ns = int(round(comp_iv[1] * NS_PER_MS))
+        if comp_iv.present:
+            s_ns = int(round(comp_iv.value[0] * NS_PER_MS))
+            e_ns = int(round(comp_iv.value[1] * NS_PER_MS))
             if e_ns > s_ns:
                 self._retired_comp_ns = _merge_ns_intervals(
                     (*self._retired_comp_ns, (s_ns, e_ns))
                 )
         if not self._active_records:
-            self._fold_retired_up_to(None)
+            self._fold_retired_up_to(EMPTY_SLOT)
         else:
             starts: list[int] = []
             all_started = True
             for active in self._active_records.values():
-                s_ev = active.issue_start_event
-                if s_ev is None or s_ev.time is None:
+                started = _event_time(active.issue_start_event)
+                if not started.present:
                     all_started = False
                     break
-                starts.append(int(round(s_ev.time * NS_PER_MS)))
+                starts.append(int(round(started.value * NS_PER_MS)))
             if all_started and starts:
-                self._fold_retired_up_to(min(starts))
+                self._fold_retired_up_to(Slot.of(min(starts)))
 
     def bind_kernel_execution(
         self,
-        engine,
+        engine: Engine,
         record: StarsDescriptorRecord,
         credit_alloc: Allocation,
         *,
@@ -760,8 +1067,8 @@ class StarsDescriptorQueue:
         owner: str = "",
     ) -> Event:
         """Bind physical kernel completion to credit release & handle retirement."""
-        record.kernel_start_event = kernel_start
-        record.kernel_done_event = kernel_done
+        record.kernel_start_event = Slot.of(kernel_start)
+        record.kernel_done_event = Slot.of(kernel_done)
         desc_id = record.descriptor_id
         self._stream_last_kernel_done[(desc_id.die, desc_id.stream)] = kernel_done
         ordinal = desc_id.descriptor_ordinal
@@ -769,18 +1076,21 @@ class StarsDescriptorQueue:
             f"{self.namespace}stars:{self.scope_key}:r{desc_id.replay}:"
             f"d{desc_id.die}:ord{ordinal}"
         )
+        def retire_descriptor(_event: Event) -> None:
+            self._retire_record(ordinal)
+
         return engine.submit(
             f"{release_prefix}:credit_free",
             after=(kernel_done,),
             free=(credit_alloc,),
             owner=owner,
-            on_complete=lambda _ev, ord_id=ordinal: self._retire_record(ord_id),
+            on_complete=retire_descriptor,
             native_hook=True,
         )
 
     def submit_kernel(
         self,
-        engine,
+        engine: Engine,
         *,
         replay: int,
         stream: str,
@@ -789,19 +1099,19 @@ class StarsDescriptorQueue:
         work: Mapping[str, float],
         data_deps: Iterable[Event] = (),
         owner: str = "",
-        die: int | None = None,
-        op=None,
-    ) -> tuple[Event, StarsDescriptorRecord | None]:
+        die: Slot[int] = EMPTY_SLOT,
+        op: Slot[OpSpec] = EMPTY_SLOT,
+    ) -> tuple[Event, Slot[StarsDescriptorRecord]]:
         """Issue descriptor (skipping zero-kernel views) and enforce stream order."""
-        if op is not None and is_zero_kernel_view(op):
+        if op.present and is_zero_kernel_view(op.value):
             deps = (descriptor_ready, *tuple(data_deps))
             view_done = engine.submit(
                 f"{self.namespace}view:r{replay}:{stream}:occ{kernel_occurrence}",
                 after=deps,
                 owner=owner,
             )
-            return view_done, None
-        die_num = self.die_id if die is None else int(die)
+            return view_done, EMPTY_SLOT
+        die_num = die.value_or(self.die_id)
         stream_name = str(stream or "main")
         prev_stream_done = self._stream_last_kernel_done.get((die_num, stream_name))
         record, credit_alloc = self.issue_descriptor(
@@ -811,12 +1121,12 @@ class StarsDescriptorQueue:
             kernel_occurrence=kernel_occurrence,
             descriptor_ready=descriptor_ready,
             owner=owner,
-            die=die_num,
+            die=Slot.of(die_num),
             has_kernel_work=bool(work),
         )
         # Descriptor prefetch overlaps prior compute under descriptor_ready,
         # while device kernel execution strictly preserves FIFO stream order.
-        kernel_deps = [record.issue_done_event]
+        kernel_deps = [record.issue_done_event.value]
         if prev_stream_done is not None:
             kernel_deps.append(prev_stream_done)
         kernel_deps.extend(data_deps)
@@ -836,17 +1146,15 @@ class StarsDescriptorQueue:
             engine, record, credit_alloc,
             kernel_start=kernel_start, kernel_done=kernel_done, owner=owner,
         )
-        return kernel_done, record
+        return kernel_done, Slot.of(record)
 
-    def summary(self) -> dict[str, Any]:
+    def summary(self) -> dict[str, int | str]:
         """Compute exact integer-ns descriptor, compute union, and uncovered time."""
         active_desc = _to_ns_intervals(
-            iv for rec in self._active_records.values()
-            if (iv := rec.issue_interval_ms) is not None
+            iv for rec in self._active_records.values() for iv in rec.issue_interval_ms.entries
         )
         active_comp = _to_ns_intervals(
-            iv for rec in self._active_records.values()
-            if (iv := rec.compute_interval_ms) is not None
+            iv for rec in self._active_records.values() for iv in rec.compute_interval_ms.entries
         )
         desc_ns = _merge_ns_intervals((*self._retired_desc_ns, *active_desc))
         comp_ns = _merge_ns_intervals((*self._retired_comp_ns, *active_comp))

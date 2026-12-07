@@ -18,13 +18,16 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Iterable, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import replace
-from types import SimpleNamespace
-from typing import Any, Iterable, Mapping, NamedTuple, Sequence
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Final, Literal, NamedTuple, Protocol, runtime_checkable
 
 from mindie_agent.sim.catalog.ops import (
     W4A16_DEQUANT_OPS_PER_WEIGHT,
     W4A16_WEIGHT_FORMATS,
+    barrier_op,
     comm_op,
 )
 from mindie_agent.sim.catalog.projection_placement import (
@@ -36,64 +39,94 @@ from mindie_agent.sim.catalog.projection_placement import (
     ROLE_LOGITS,
     ROLE_SHARED_EXPERT_DOWN,
     ROLE_SHARED_EXPERT_UP,
-    _padded_local,
     role_from_category,
     role_width,
 )
-from mindie_agent.sim.catalog.weight_terms import vocab_parallel_rows
+from mindie_agent.sim.catalog.projection_roles import (
+    linear_parameter_metadata,
+    parameter_node,
+    tag_parameter_op,
+)
+from mindie_agent.sim.catalog.weight_terms import padded_shard_width, vocab_parallel_rows
+from mindie_agent.sim.ir import op_enums
+from mindie_agent.sim.ir.bindings import NodeId, OpFamilyId, domain_id_text
+from mindie_agent.sim.ir.domain_types import AxisName, DTypeFlops
+from mindie_agent.sim.ir.feature_plan import EngineFeatureEssenceIR
+from mindie_agent.sim.ir.linear_sharding import (
+    PerLinearShardingPolicy,
+    WidthExpr,
+)
+from mindie_agent.sim.ir.op_contracts import (
+    CollectiveKind,
+    OpPortContract,
+    OpQuantContract,
+    OpShardingContract,
+    PackedProjectionSlice,
+)
+from mindie_agent.sim.ir.op_domain_contracts import IntSpan
+from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract, OpLoweringContract
+from mindie_agent.sim.ir.op_extended_contracts import (
+    MatrixExecutionDeclaration,
+    Mc2MatrixDeclaration,
+    OperandExecutionDeclaration,
+    TransportExecutionDeclaration,
+)
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.schema.case import Case, Software
 from mindie_agent.sim.schema.common import ModelingError, align_up, dtype_bytes
+from mindie_agent.sim.schema.hardware import Device, Hardware
+from mindie_agent.sim.schema.json_codec import declared_field
+from mindie_agent.sim.schema.model import ModelSpec
+from mindie_agent.sim.schema.model_types import QuantSpec
 from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.parallel import (
     AxisPartition,
+    ParallelSpec,
     ReshardAction,
     TensorShardingSpec,
     derive_reshard,
     expert_tp_groups,
     local_tp_groups,
 )
-from mindie_agent.sim.schema.runtime_features import LOCAL_TP_AXIS_NAMES
+from mindie_agent.sim.schema.workload import RequestView
 
-LOCAL_TP_AXIS = "local_tp"
+if TYPE_CHECKING:
+    from mindie_agent.sim.prediction.topology import Topology
 
+    _GatherKey = tuple[int, str, tuple[str, ...], int, int, tuple[int, ...], int, int, str, str]
 
-def _enabled_widths(parallel: Any) -> tuple[int, ...]:
-    return tuple(sorted({
-        int(getattr(parallel, name, 1) or 1)
-        for name in LOCAL_TP_AXIS_NAMES
-    } - {1}))
+    class _RetargetAdapter(Protocol):
+        def __call__(
+            self, op: OpSpec, /, *, width: int, role: str, group: tuple[int, ...], partition: str,
+        ) -> OpSpec: ...
 
-
-def _lm_head_tp(parallel: Any) -> int:
-    return max(1, int(getattr(parallel, "lm_head_tp", 1) or 1))
-
-
-def _non_lm_head_widths(parallel: Any) -> tuple[int, ...]:
-    return tuple(sorted({
-        int(getattr(parallel, name, 1) or 1)
-        for name in LOCAL_TP_AXIS_NAMES
-        if name != "lm_head_tp"
-    } - {1}))
+LOCAL_TP_AXIS: Final = "local_tp"
 
 
-def _model_is_moe(model: Any) -> bool:
-    """True when the model architecture is MoE (including dense prefix slices)."""
-    if model is None:
-        return True
-    if int(getattr(model, "num_experts", 0) or 0) > 0:
-        return True
-    if int(getattr(model, "moe_intermediate_size", 0) or 0) > 0:
-        return True
-    if any(getattr(lp, "ffn", "") == "moe" for lp in (getattr(model, "layer_plans", ()) or ())):
-        return True
-    facts = dict(getattr(model, "catalog_facts", ()) or ())
-    return int(facts.get("moe_layers", 0) or 0) > 0
+def local_projection_policy(runtime: Software) -> PerLinearShardingPolicy | None:
+    feature = runtime.engine_feature_essence
+    essence = feature.value if feature.present else None
+    if isinstance(essence, EngineFeatureEssenceIR) and any(
+        part.mesh_axis == LOCAL_TP_AXIS for rule in essence.sharding.rules for part in rule.weight_partitions
+    ):
+        return essence.sharding
+    return None
 
 
-def _rank_order(machine: Any) -> tuple[int, ...]:
+def _local_partition_width(partition: AxisPartition) -> int:
+    width = partition.shard_width
+    if isinstance(width, WidthExpr):
+        if width.kind != "explicit":
+            raise ModelingError("local_tp_requires_explicit_width")
+        return width.explicit
+    return width
+
+
+def _rank_order(machine: Hardware) -> tuple[int, ...]:
     return tuple(sorted(int(device.rank) for device in machine.dies))
 
 
-def _device_map(machine: Any) -> dict[int, Any]:
+def _device_map(machine: Hardware) -> dict[int, Device]:
     return {int(device.rank): device for device in machine.dies}
 
 
@@ -122,16 +155,16 @@ def _union_components(keys: Iterable[int], edges: Iterable[tuple[int, int]]) -> 
 
 
 def local_tp_cohorts(
-    machine: Any, parallel: Any,
+    machine: Hardware, parallel: ParallelSpec,
 ) -> tuple[tuple[int, ...], ...]:
     """Connected components of the union of EP and enabled local TP groups."""
     from mindie_agent.sim.prediction.topology import Topology
 
     topology = Topology(machine, parallel)
     edges: list[tuple[int, int]] = []
-    ext_dp = max(1, int(getattr(parallel, "external_dp", 1) or 1))
+    ext_dp = max(1, int(parallel.external_dp or 1))
     replicas = max(1, ext_dp * int(parallel.dp))
-    cp_spans = bool(getattr(parallel, "cp_spans_dp", False))
+    cp_spans = bool(parallel.cp_spans_dp)
     tp = max(1, int(parallel.tp))
     for stage in range(max(1, int(parallel.pp))):
         for replica in range(replicas):
@@ -140,14 +173,14 @@ def local_tp_cohorts(
             if cp_spans:
                 for group in topology.groups("cp", replica, stage):
                     edges.extend((group[0], rank) for rank in group[1:])
-        for width in _non_lm_head_widths(parallel):
+        for width in parallel.linear_sharding.widths(include_logits=False):
             for group in local_tp_groups(machine, parallel, stage=stage, width=width):
                 edges.extend((group[0], rank) for rank in group[1:])
             if tp > 1 and width > tp and width % tp == 0:
                 for group in local_tp_groups(
                         machine, parallel, stage=stage, width=width // tp, stride=tp):
                     edges.extend((group[0], rank) for rank in group[1:])
-        lm_w = _lm_head_tp(parallel)
+        lm_w = parallel.linear_sharding.width("logits")
         if lm_w > 1:
             for group in local_tp_groups(
                     machine, parallel, stage=stage, width=lm_w, stride=tp):
@@ -156,14 +189,14 @@ def local_tp_cohorts(
 
 
 def local_tp_replica_cohorts(
-    machine: Any, parallel: Any,
+    machine: Hardware, parallel: ParallelSpec, *, policy: PerLinearShardingPolicy | None = None,
 ) -> tuple[tuple[int, ...], ...]:
     """Projection of physical EP + DCP-DP + local-TP connected components onto DP replicas."""
     from mindie_agent.sim.prediction.topology import Topology
 
     topology = Topology(machine, parallel)
     dp = max(1, int(parallel.dp))
-    cp_spans = bool(getattr(parallel, "cp_spans_dp", False))
+    cp_spans = bool(parallel.cp_spans_dp)
     tp = max(1, int(parallel.tp))
     edges: list[tuple[int, int]] = []
     for stage in range(max(1, int(parallel.pp))):
@@ -177,7 +210,7 @@ def local_tp_replica_cohorts(
                 for group in topology.groups("cp", r, stage):
                     reps = [owner[int(rk)] for rk in group if int(rk) in owner]
                     edges.extend((reps[0], rep) for rep in reps[1:])
-        for width in _non_lm_head_widths(parallel):
+        for width in parallel.linear_sharding.widths(include_logits=False):
             for group in local_tp_groups(machine, parallel, stage=stage, width=width):
                 reps = [owner[int(rk)] for rk in group if int(rk) in owner]
                 edges.extend((reps[0], rep) for rep in reps[1:])
@@ -186,17 +219,28 @@ def local_tp_replica_cohorts(
                         machine, parallel, stage=stage, width=width // tp, stride=tp):
                     reps = [owner[int(rk)] for rk in group if int(rk) in owner]
                     edges.extend((reps[0], rep) for rep in reps[1:])
-        lm_w = _lm_head_tp(parallel)
+        lm_w = parallel.linear_sharding.width("logits")
         if lm_w > 1:
             for group in local_tp_groups(
                     machine, parallel, stage=stage, width=lm_w, stride=tp):
                 reps = [owner[int(rk)] for rk in group if int(rk) in owner]
                 edges.extend((reps[0], rep) for rep in reps[1:])
+        if policy is not None:
+            placements = {
+                (_local_partition_width(part), max(part.subgroup_stride, rule.rank_subgroup_stride))
+                for rule in policy.rules for part in rule.weight_partitions
+                if part.mesh_axis == LOCAL_TP_AXIS
+            }
+            for width, stride in sorted(placements):
+                for group in local_tp_groups(machine, parallel, stage=stage, width=width, stride=stride):
+                    replicas = [owner[rank] for rank in group if rank in owner]
+                    if replicas:
+                        edges.extend((replicas[0], replica) for replica in replicas[1:])
     return _union_components(range(dp), edges)
 
 
 def _validate_stage_groups(
-    hardware: Any, parallel: Any, devices: Mapping[int, Any], expected: set[int],
+    hardware: Hardware, parallel: ParallelSpec, devices: Mapping[int, Device], expected: set[int],
     *, width: int, stride: int = 1,
 ) -> None:
     seen: set[int] = set()
@@ -209,7 +253,7 @@ def _validate_stage_groups(
             signatures = {devices[rank].resource_signature for rank in group}
             if len(signatures) > 1:
                 raise ModelingError("local_tp_group_spans_heterogeneous_devices")
-            nodes = {int(getattr(devices[rank], "node", 0)) for rank in group}
+            nodes = {int(devices[rank].node) for rank in group}
             if len(nodes) > 1:
                 raise ModelingError("local_tp_group_spans_nodes")
         seen.update(stage_ranks)
@@ -217,27 +261,26 @@ def _validate_stage_groups(
         raise ModelingError("local_tp_group_coverage_incomplete")
 
 
-def validate_local_projection_tp(case: Any) -> None:
+def validate_local_projection_tp(case: Case) -> None:
     """Validate the declared local widths against physical rank ownership."""
-    parallel = case.runtime.parallel
-    hardware = case.machine
-    widths = _enabled_widths(parallel)
+    _validate_local_projection_placement(case.machine, case.runtime.parallel)
+
+
+def _validate_local_projection_placement(hardware: Hardware, parallel: ParallelSpec) -> None:
+    widths = parallel.linear_sharding.widths()
     if not widths:
         return
-    model = getattr(case, "model", None)
-    if model is not None and not _model_is_moe(model):
-        raise ModelingError("local_tp_requires_moe_model")
     dp = max(1, int(parallel.dp))
     tp = max(1, int(parallel.tp))
     lane_plane = dp * tp
-    ranks_per_node = max(1, int(getattr(hardware, "ranks_per_node", 1) or 1))
+    ranks_per_node = max(1, hardware.ranks_per_node)
     hardware.validate_placement(parallel)
     devices = _device_map(hardware)
     declared = {int(device.rank) for device in hardware.dies}
     from mindie_agent.sim.prediction.topology import Topology
 
     topology = Topology(hardware, parallel)
-    ext_dp = max(1, int(getattr(parallel, "external_dp", 1) or 1))
+    ext_dp = max(1, parallel.external_dp)
     expected = {
         rank
         for replica in range(max(1, ext_dp * dp))
@@ -255,66 +298,64 @@ def validate_local_projection_tp(case: Any) -> None:
                 f"local_tp_width_exceeds_lane_plane:{width}>{lane_plane}")
         if dp % width != 0:
             raise ModelingError(f"local_tp_width_not_divisor_of_dp:{width}!|{dp}")
-    for width in _non_lm_head_widths(parallel):
+    for width in parallel.linear_sharding.widths(include_logits=False):
         if tp > 1 and width > tp and width % tp != 0:
             raise ModelingError(f"local_tp_width_not_multiple_of_tp:{width}%{tp}")
         _validate_stage_groups(hardware, parallel, devices, expected, width=width)
-    lm_w = _lm_head_tp(parallel)
+    lm_w = parallel.linear_sharding.width("logits")
     if lm_w > 1:
         _validate_stage_groups(hardware, parallel, devices, expected, width=lm_w, stride=tp)
 
 
-def local_tp_spans_dp(parallel: Any) -> bool:
+def local_tp_spans_dp(parallel: ParallelSpec) -> bool:
     """True when an enabled local width or DP-cohort DCP crosses a DP boundary."""
-    tp = max(1, int(getattr(parallel, "tp", 1) or 1))
+    tp = max(1, int(parallel.tp or 1))
     if int(parallel.dp) <= 1:
         return False
-    if bool(getattr(parallel, "cp_spans_dp", False)):
+    if bool(parallel.cp_spans_dp):
         return True
-    if _lm_head_tp(parallel) > 1:
+    if parallel.linear_sharding.width("logits") > 1:
         return True
-    return any(width > tp for width in _non_lm_head_widths(parallel))
+    return any(width > tp for width in parallel.linear_sharding.widths(include_logits=False))
 
 
-def rank_zero_graph_reuse(parallel: Any, replicas: int, has_device_group: bool) -> bool:
+def rank_zero_graph_reuse(parallel: ParallelSpec, replicas: int, has_device_group: bool) -> bool:
     """Legacy rank-zero graph reuse remains valid only without cross-DP groups."""
-    ep_tp_w = max(1, int(parallel.tp) // max(1, int(getattr(parallel, "etp", 1) or 1)))
+    ep_tp_w = max(1, int(parallel.tp) // max(1, int(parallel.etp or 1)))
     ep_spans_pcp = int(parallel.pcp) > 1 and int(parallel.ep) > int(parallel.dp) * ep_tp_w
     ep_intra_w = ep_tp_w * int(parallel.pcp) if ep_spans_pcp else ep_tp_w
     ep_spans_dp = bool(parallel.ep_spans_dp) or (int(parallel.ep) > ep_intra_w)
     return (int(replicas) > 1 and not has_device_group
             and not ep_spans_dp
-            and not bool(getattr(parallel, "cp_spans_dp", False))
+            and not bool(parallel.cp_spans_dp)
             and not local_tp_spans_dp(parallel))
 
 
-def collective_requires_cohort(op: Any, topology: Any) -> bool:
+def collective_requires_cohort(op: OpSpec, topology: Topology) -> bool:
     """True when the op's actual group spans more than one DP replica."""
-    metadata = dict(getattr(op, "metadata", ()) or ())
+    sharding = op.sharding
     parallel = topology.parallel
-    stage = int(metadata.get("source_stage", getattr(op, "stage", 0)))
-    ext_dp = max(1, int(getattr(parallel, "external_dp", 1) or 1))
+    stage = sharding.source_stage.value_or(op.stage)
+    ext_dp = max(1, int(parallel.external_dp or 1))
     replicas = max(1, ext_dp * int(parallel.dp))
-    owner: dict[int, int] = {}
-    for replica in range(replicas):
-        for rank in topology.ranks(replica, stage):
-            owner[int(rank)] = replica
-    axis = str(metadata.get("group_axis", "tp"))
+    owner = {rank: replica for replica in range(replicas) for rank in topology.ranks(replica, stage)}
+    axis = sharding.group_axis.value.value if sharding.group_axis.present else "tp"
     if axis not in {
         "cp", "dcp", "dcp_tp", "dcp_pcp", "dcp_dp", "dcp_a2a",
         "etp", "pcp", "ep", "tp", "dp", LOCAL_TP_AXIS,
     }:
         return False
-    declared = metadata.get("group_ranks")
-    rep = int(metadata.get("replica", 0))
-    if declared:
-        groups: Sequence[Sequence[int]] = (tuple(declared),)
+    occurrence = op.execution.lowering.occurrence
+    replica = occurrence.value.replica.value_or(0) if occurrence.present else 0
+    groups: tuple[tuple[int, ...], ...]
+    if sharding.group_ranks:
+        groups = (sharding.group_ranks,)
     elif axis == "etp":
-        groups = expert_tp_groups(topology, replica=rep, stage=stage)
+        groups = expert_tp_groups(topology, replica=replica, stage=stage)
     else:
-        groups = tuple(topology.groups(axis, rep, stage, metadata=metadata))
+        groups = topology.groups(axis, replica, stage, sharding=sharding)
     for group in groups:
-        owners = {owner.get(int(rank)) for rank in group if int(rank) in owner}
+        owners = {owner.get(rank) for rank in group}
         owners.discard(None)
         if len(owners) > 1:
             return True
@@ -324,34 +365,78 @@ def collective_requires_cohort(op: Any, topology: Any) -> bool:
 ALIGN_ELEMENT = 16
 FALLBACK_ACTIVATION = "bf16"
 FALLBACK_OUTPUT = "bf16"
-RETARGET_ADAPTERS: dict[str, Any] = {}
-ROLE_COLUMN = "column"
-ROLE_ROW = "row"
-ROLE_GROUP_A = "group_pair_a"
-ROLE_GROUP_B = "group_pair_b"
-SDK_PLACEMENT = "local_tp"
-_TRANSPORT_KEEP_META = frozenset({
-    "layer_scope", "producer_scope", "draft_step", "structure_block",
-    "structure_role", "graph_replay_scope", "graph_bucket", "fusion_boundary",
-})
-
-
-def register_retarget_adapter(implementation: str, adapter: Any) -> None:
+_RETARGET_ADAPTERS: ContextVar[Mapping[str, _RetargetAdapter]] = ContextVar(
+    "local_tp_retarget_adapters", default=MappingProxyType({}),
+)
+ROLE_COLUMN: Final = "column"
+ROLE_ROW: Final = "row"
+ROLE_GROUP_A: Final = "group_pair_a"
+ROLE_GROUP_B: Final = "group_pair_b"
+_Partition = Literal["column", "row", "group_pair_a", "group_pair_b"]
+def register_retarget_adapter(implementation: str, adapter: _RetargetAdapter) -> None:
     if not implementation or not callable(adapter):
         raise ModelingError("local_tp_retarget_adapter_invalid")
-    RETARGET_ADAPTERS[str(implementation)] = adapter
+    _RETARGET_ADAPTERS.set(MappingProxyType({**_RETARGET_ADAPTERS.get(), implementation: adapter}))
 
 
-def _width(runtime: Any, role: str) -> int:
+def _width(runtime: Software, role: str) -> int:
     return role_width(role, runtime.parallel)
 
 
-def _role(metadata: Mapping[str, Any]) -> str:
-    explicit = str(metadata.get("projection_role", ""))
-    if explicit:
-        return explicit
-    ffn_role = str(metadata.get("ffn_role", ""))
-    ffn_cat = str(metadata.get("ffn_category", ""))
+def vocab_tp_width(
+    runtime: Software, *, scope: Literal["embedding", "lmhead"] = "lmhead", embedding: bool = False,
+) -> int:
+    """Resolve the independent vocabulary group across DP ranks."""
+    p = runtime.parallel
+    if p.dp <= 1:
+        return 1
+    if embedding:  # Legacy keyword used by iteration lowering.
+        scope = "embedding"
+    keys = (
+        ("embedding_tensor_parallel_size", "embedding_tp", "vocab_tp")
+        if scope == "embedding" else ("lmhead_tensor_parallel_size", "lmhead_tp", "vocab_tp")
+    )
+    width = next((slot.value for key in keys
+                  if (slot := declared_field(runtime.metadata, key)).present and slot.value), 0)
+    if not width:
+        options = declared_field(runtime.metadata, "stack_extra_config").value_or(False)
+        scoped = declared_field(runtime.metadata, "scoped_tp_config").value_or(False)
+        nested_scope = options.get("scoped_tp_config") if isinstance(options, Mapping) else False
+        width = next((value for source in (scoped, nested_scope) if isinstance(source, Mapping)
+                      for key in keys if (value := source.get(key))), 0)
+    if not width:
+        # Saved declarations can carry the same field in a nested config record.
+        width = next((
+            value for _, source in reversed(runtime.metadata) if isinstance(source, Mapping)
+            for record in (source, *source.values()) if isinstance(record, Mapping)
+            if (value := record.get(keys[0]))
+        ), 0)
+    if not width:
+        if (scope == "lmhead" and p.tp == 1
+                and (declared_field(runtime.metadata, "arch_family").value_or("") == "A2"
+                     or declared_field(runtime.metadata, "soc_arch").value_or("") == "A2")):
+            width = _width(runtime, ROLE_LOGITS)
+        else:
+            width = 1
+    if type(width) is not int or width < 1 or p.dp % width:
+        raise ModelingError(f"vocab_tp_width_must_divide_dp:{width}:{p.dp}")
+    return width
+
+
+def _layer_scope(op: OpSpec) -> op_enums.CaptureProducerScope:
+    if op.phase in {"draft", "draft_prefill"}:
+        return "draft"
+    return op.capture_replay.producer_scope
+
+
+def _category(op: OpSpec) -> str:
+    matrix = op.execution.matrix.value_or(MatrixExecutionDeclaration())
+    return domain_id_text(matrix.quant_category)
+
+
+def _role(op: OpSpec) -> str:
+    ffn_role = op.execution.moe.ffn_role.text_or("")
+    ffn_cat = op.execution.moe.ffn_category.text_or("")
     if ffn_role == "gate_up" and ffn_cat == "dense_mlp":
         return ROLE_DENSE_MLP_UP
     if ffn_role == "down" and ffn_cat == "dense_mlp":
@@ -360,35 +445,76 @@ def _role(metadata: Mapping[str, Any]) -> str:
         return ROLE_SHARED_EXPERT_UP
     if ffn_role == "down" and ffn_cat == "shared_expert":
         return ROLE_SHARED_EXPERT_DOWN
-    return role_from_category(
-        str(metadata.get("quant_category", metadata.get("catalog_category", ""))))
+    return role_from_category(_category(op)) or domain_id_text(op.execution.lowering.linear_role)
 
 
 def _is_globally_replicated(
-    op: OpSpec, role: str, metadata: Mapping[str, Any], runtime: Any, model: Any,
+    op: OpSpec,
+    role: str,
+    runtime: Software | None,
+    model: ModelSpec | None,
 ) -> bool:
-    cat = str(metadata.get("quant_category", metadata.get("catalog_category", ""))).lower()
+    cat = _category(op).lower()
     if role == ROLE_ATTENTION_INPUT:
         return cat in {"mla.q_a", "mla.kv_a"} or op.op_id.endswith((".q_a", ".kv_a", ".wkv"))
     if role in {ROLE_SHARED_EXPERT_UP, ROLE_SHARED_EXPERT_DOWN}:
-        return bool(dict(getattr(runtime, "metadata", ()) or ()).get("enable_shared_expert_dp", False))
+        return runtime is not None and bool(
+            declared_field(runtime.metadata, "enable_shared_expert_dp").value_or(False)
+        )
     if role in {"logits", "draft_logits"} and model is not None:
-        vocab = int(getattr(model, "vocab_size", 0) or 0)
+        vocab = int(model.vocab_size or 0)
         return vocab > 0 and len(op.local_shape) > 1 and int(op.local_shape[1]) >= vocab
     return False
 
 
 def _effective_factor(
-    op: OpSpec, role: str, metadata: Mapping[str, Any], runtime: Any, model: Any,
+    op: OpSpec,
+    role: str,
+    runtime: Software,
+    model: ModelSpec | None,
+    policy: PerLinearShardingPolicy | None,
 ) -> tuple[int, int]:
     """Return ``(factor, stride)`` for one matrix op under global TP + Local-TP."""
+    tp = max(1, int(runtime.parallel.tp))
+    if policy is not None:
+        tagged = tag_parameter_op(op, scope=_layer_scope(op) or "body", category=_category(op))
+        linear_role = domain_id_text(tagged.execution.lowering.linear_role, role)
+        parameter_id = domain_id_text(tagged.execution.token_work.parameter_id)
+        if role == "attention_output" and _category(op) == "attn.o":
+            (_, linear_role), (_, parameter_id) = linear_parameter_metadata(
+                "o_proj", "attn.o", layer=op.layer, scope=_layer_scope(op) or "body",
+            )
+        scope, _, coordinate = parameter_id.partition(":")
+        instance, _, _ = coordinate.partition(":")
+        node = parameter_node(
+            "", "", role=linear_role, scope=scope or "body",
+            block=op.execution.lowering.structure_block.text_or("*"), instance=instance or "*",
+        )
+        match = policy.resolve_rule(replace(node, parameter_id=parameter_id))
+        if match.found:
+            rule = match.value
+            partitions = tuple(part for part in rule.weight_partitions if part.mesh_axis == LOCAL_TP_AXIS)
+            if not partitions:
+                return 1, 1
+            if len(partitions) != 1:
+                raise ModelingError(f"local_tp_requires_single_partition:{op.op_id}")
+            partition, = partitions
+            expected_dim = int(_partition_kind(role, op) in {ROLE_ROW, ROLE_GROUP_B})
+            if partition.dimension.present and partition.dimension.value != expected_dim:
+                raise ModelingError(f"local_tp_partition_dimension_mismatch:{op.op_id}:{partition.dimension.value}")
+            width = _local_partition_width(partition)
+            stride = max(partition.subgroup_stride, rule.rank_subgroup_stride)
+            if width > runtime.parallel.dp * tp // stride:
+                raise ModelingError(f"local_tp_width_exceeds_lane_plane:{op.op_id}:{width}")
+            return width, stride
+        if policy.strict_total_coverage:
+            raise ModelingError(f"local_tp_unmatched_parameter:{parameter_id or op.op_id}")
     width = _width(runtime, role)
     if width <= 1:
         return 1, 1
-    tp = max(1, int(getattr(runtime.parallel, "tp", 1) or 1))
     if role in {ROLE_LOGITS, ROLE_DRAFT_LOGITS}:
         return width, tp
-    if tp <= 1 or _is_globally_replicated(op, role, metadata, runtime, model):
+    if tp <= 1 or _is_globally_replicated(op, role, runtime, model):
         return width, 1
     if width == tp:
         return 1, 1
@@ -397,24 +523,31 @@ def _effective_factor(
     return width // tp, tp
 
 
-def _quant_for_op(model: Any, metadata: Mapping[str, Any]) -> Any:
+@runtime_checkable
+class _DraftQuantOverride(Protocol):
+    @property
+    def quant(self) -> QuantSpec | None: ...
+
+
+def _quant_for_op(
+    model: ModelSpec | None, op: OpSpec
+) -> QuantSpec | None:
     if model is None:
         return None
-    if str(metadata.get("layer_scope", "")) == "draft":
-        aux = getattr(model, "auxiliary", None)
-        draft = getattr(aux, "mtp", None) or getattr(aux, "dspark", None)
-        if draft is not None and getattr(draft, "quant", None) is not None:
-            return draft.quant
-    return getattr(model, "quant", None)
+    if _layer_scope(op) == "draft" and model.auxiliary.present:
+        aux = model.auxiliary.value
+        draft = aux.mtp if aux.mtp.present else aux.dspark
+        if draft.present and isinstance(draft.value, _DraftQuantOverride):
+            return draft.value.quant or (model.quant.value if model.quant.present else None)
+    return model.quant.value if model.quant.present else None
 
 
-def _local_dimension(size: int, width: int, quant: Any = None) -> int:
+def _local_dimension(size: int, width: int, quant: QuantSpec | None = None) -> int:
     if width <= 1:
         return int(size)
     # A row-parallel split cuts the input axis, so the local hint is padded to
     # the weight-scale granule (512/TP8 with a 128-column block becomes 128).
-    term = SimpleNamespace(quant=quant)
-    return max(1, int(_padded_local(int(size), int(width), term)))
+    return max(1, padded_shard_width(size, width, Slot.of(quant) if quant is not None else EMPTY_SLOT))
 
 
 def _local_output_width(size: int, width: int) -> int:
@@ -424,103 +557,71 @@ def _local_output_width(size: int, width: int) -> int:
     return max(1, (int(size) + int(width) - 1) // int(width))
 
 
-def _slice_local(item: Mapping[str, Any], width: int, quant: Any = None) -> int:
-    """Local output extent of one packed slice; replicated and KV-head slices stay whole."""
-    shape = tuple(item.get("shape", ()))
-    size = int(shape[-1]) if shape else 0
-    if item.get("replicated"):
-        return size
-    if str(item.get("shard", "")) == "kv_out":
-        units = int(item.get("units", 0) or 0)
-        unit_width = int(item.get("unit_width", 0) or 0)
-        if units > 0 and unit_width > 0:
-            local_units = max(1, (units + int(width) - 1) // int(width))
-            return local_units * unit_width
-    return _local_output_width(size, width)
+class _PackedSlice(NamedTuple):
+    geometry: PackedProjectionSlice
+    replicated: bool = False
+    units: int = 0
+    unit_width: int = 0
+
+    @property
+    def size(self) -> int:
+        return self.geometry.columns.stop - self.geometry.columns.start
+
+    def local_width(self, width: int) -> int:
+        if self.replicated:
+            return self.size
+        if self.units > 0 and self.unit_width > 0:
+            return _local_output_width(self.units, width) * self.unit_width
+        return _local_output_width(self.size, width)
 
 
-def _is_replicated_slice(item: Mapping[str, Any], width: int) -> bool:
-    if item.get("replicated"):
-        return True
-    if str(item.get("shard", "")) == "kv_out" and width > 1:
-        shape = tuple(item.get("shape", ()))
-        size = int(shape[-1]) if shape else 0
-        return size > 0 and _slice_local(item, width) == size
-    return False
+def _packed_slices(op: OpSpec) -> tuple[_PackedSlice, ...]:
+    return tuple(_PackedSlice(item) for item in op.ports.packed_projection_slices)
 
 
 def _remote_exchange_width(
-    metadata: Mapping[str, Any], width: int, local_n: int, full_n: int,
-    quant: Any = None, *, is_logits: bool = False,
+    slices: Sequence[_PackedSlice], width: int, local_n: int, full_n: int,
+    *, is_logits: bool = False,
 ) -> int:
     """Distinct remote output columns each rank needs to restore its full row."""
     if is_logits:
-        return max(0, (int(width) - 1) * int(local_n))
-    slices = metadata.get("packed_projection_slices")
+        return max(0, (width - 1) * local_n)
     if slices:
-        remote = 0
-        for item in slices:
-            shape = tuple(item.get("shape", ()))
-            size = int(shape[-1]) if shape else 0
-            local_size = _slice_local(item, width, quant)
-            remote += max(0, size - local_size)
-        return remote
-    return max(0, int(full_n) - int(local_n))
+        return sum(max(0, item.size - item.local_width(width)) for item in slices)
+    return max(0, full_n - local_n)
 
 
 def _packed_local_width(
-    metadata: Mapping[str, Any], width: int, total: int, quant: Any = None,
-    *, role: str = "",
+    slices: Sequence[_PackedSlice], width: int, total: int, quant: QuantSpec | None,
+    *, role: str,
 ) -> int:
-    slices = metadata.get("packed_projection_slices")
-    if not slices:
-        if role in {ROLE_LOGITS, ROLE_DRAFT_LOGITS}:
-            explicit_pad = int(metadata.get("vocab_padding_size") or 0)
-            width_i = max(1, int(width))
-            if explicit_pad > 0:
-                alignment = math.lcm(explicit_pad, width_i)
-                return int(align_up(int(total), alignment)) // width_i
-            return vocab_parallel_rows(total, width_i)
-        if role in {
-            ROLE_ATTENTION_INPUT, ROLE_LINEAR_INPUT,
-            ROLE_DENSE_MLP_UP, ROLE_SHARED_EXPERT_UP,
-        }:
-            return _local_output_width(total, width)
-        return _local_dimension(total, width, quant)
-    return max(1, sum(_slice_local(s, width, quant) for s in slices))
+    if slices:
+        return max(1, sum(item.local_width(width) for item in slices))
+    if role in {ROLE_LOGITS, ROLE_DRAFT_LOGITS}:
+        return vocab_parallel_rows(total, max(1, width))
+    if role in {ROLE_ATTENTION_INPUT, ROLE_LINEAR_INPUT, ROLE_DENSE_MLP_UP, ROLE_SHARED_EXPERT_UP}:
+        return _local_output_width(total, width)
+    return _local_dimension(total, width, quant)
 
 
 def _localize_packed_slices(
-    metadata: dict[str, Any], width: int, quant: Any = None, *, rows: int | None = None,
-) -> None:
-    slices = metadata.get("packed_projection_slices")
-    if not slices:
-        return
-    # Every slice is a column view into the one localized packed output, so a
-    # row advances by the parent buffer's full local width, not by the slice's
-    # own width.  Using the slice width makes ``Q[1, 0]`` alias ``K[0, 0]``.
-    local_sizes = [_slice_local(item, width, quant) for item in slices]
-    packed_width = sum(local_sizes)
-    offset, local_slices = 0, []
-    for item, local_size in zip(slices, local_sizes):
-        shape = tuple(item.get("shape", ()))
-        out_rows = int(rows) if rows is not None else (int(shape[0]) if shape else 0)
-        entry = {**dict(item), "shape": (out_rows, local_size),
-                 "strides": (packed_width, 1), "offset_elements": offset}
-        if _is_replicated_slice(item, width):
-            entry["replicated"] = True
-        local_slices.append(entry)
-        offset += local_size
-    metadata["packed_projection_slices"] = tuple(local_slices)
+    slices: Sequence[_PackedSlice], width: int, rows: int,
+) -> tuple[PackedProjectionSlice, ...]:
+    # Contiguous spans retain each slice's offset into the packed row.
+    offset, localized = 0, []
+    for item in slices:
+        stop = offset + item.local_width(width)
+        localized.append(PackedProjectionSlice(item.geometry.port, IntSpan(0, rows), IntSpan(offset, stop)))
+        offset = stop
+    return tuple(localized)
 
 
-def _dtype(metadata: Mapping[str, Any], key: str, fallback: str) -> str:
-    value = metadata.get(key)
-    return str(value) if value else fallback
+def _activation_format(op: OpSpec, fallback: str = FALLBACK_ACTIVATION) -> str:
+    return op.quant.activation_format.value.value if op.quant.activation_format.present else fallback
 
 
 def _groups_for(
-    machine: Any, runtime: Any, replica: int, stage: int, width: int,
+    machine: Hardware, runtime: Software, replica: int, stage: int, width: int,
     *, stride: int = 1,
 ) -> tuple[int, ...]:
     from mindie_agent.sim.prediction.topology import Topology
@@ -535,47 +636,27 @@ def _groups_for(
     raise ModelingError(f"local_tp_group_missing:{anchor}")
 
 
-def _row_counts(cohort_views: Mapping[int, Sequence[Any]], group: Sequence[int],
+def _row_counts(cohort_views: Mapping[int, Sequence[RequestView] | None], group: Sequence[int],
                 fallback: int, peer_rows: Mapping[int, int] | None = None) -> list[int]:
     counts: list[int] = []
     for rk in (int(rank) for rank in group):
         if peer_rows is not None and rk in peer_rows:
             counts.append(max(0, int(peer_rows[rk])))
-        elif cohort_views and rk in cohort_views and cohort_views[rk] is not None:
-            counts.append(sum(int(view.logical_q_len) for view in cohort_views[rk]))
         else:
-            counts.append(int(fallback))
+            views = cohort_views.get(rk)
+            counts.append(sum(view.logical_q_len for view in views) if views is not None else fallback)
     return counts
 
 
-def _transport_metadata(op: OpSpec, *, role: str, group: Sequence[int], width: int,
-                        family: str, scope: str,
-                        stride: int = 1) -> tuple[tuple[str, Any], ...]:
-    src = dict(op.metadata)
-    kept = {k: src[k] for k in _TRANSPORT_KEEP_META if k in src}
-    kept.update({
-        "collective": family, "group_axis": SDK_PLACEMENT,
-        "comm_axis": "tp",
-        "comm_group_size": int(len(group) or width),
-        "group_ranks": tuple(int(rank) for rank in group),
-        "local_tp_width": int(width), "projection_role": role,
-        "placement_scope": str(src.get("placement_scope") or src.get("layer_scope") or scope or "target"),
-        "local_tp_applied": True, "payload_dtype": str(src.get("payload_dtype", "")),
-    })
-    if stride > 1:
-        kept["local_tp_stride"] = int(stride)
-    return tuple(sorted(kept.items(), key=lambda pair: pair[0]))
-
-
 _MX_BLOCK_GROUP = 32
-_COMPOSITE_MX_PAYLOAD_DTYPE: Mapping[str, str] = {
+_COMPOSITE_MX_PAYLOAD_DTYPE: Mapping[str, str] = MappingProxyType({
     "mxfp8": "fp8_e4m3",
     "mx_fp8": "fp8_e4m3",
     "mxfp8_e4m3": "fp8_e4m3",
     "mxfp4": "fp4",
     "mx_fp4": "fp4",
     "mxfp4_e2m1": "fp4",
-}
+})
 
 
 def _balanced_peer_slices(total_cols: int, *, rows: int, peers: int) -> tuple[int, ...]:
@@ -609,10 +690,10 @@ def _local_tp_reshard_action(
     if family == "allgather":
         shape = (global_rows, int(cols))
         src = TensorShardingSpec(
-            "local_tp_act", shape, (AxisPartition("tokens", LOCAL_TP_AXIS, width, dim=0),),
+            "local_tp_act", shape, (AxisPartition("tokens", LOCAL_TP_AXIS, width, dim=Slot.of(0)),),
         )
         dst = TensorShardingSpec(
-            "local_tp_act", shape, (AxisPartition("tokens", "replicated", 1, dim=0),),
+            "local_tp_act", shape, (AxisPartition("tokens", "replicated", 1, dim=Slot.of(0)),),
         )
     elif family == "reduce_scatter":
         shape = (global_rows, int(cols))
@@ -621,7 +702,7 @@ def _local_tp_reshard_action(
             (AxisPartition("hidden", LOCAL_TP_AXIS, width, is_partial_sum=True),),
         )
         dst = TensorShardingSpec(
-            "local_tp_out", shape, (AxisPartition("tokens", LOCAL_TP_AXIS, width, dim=0),),
+            "local_tp_out", shape, (AxisPartition("tokens", LOCAL_TP_AXIS, width, dim=Slot.of(0)),),
         )
     elif family == "allreduce":
         shape = (global_rows, int(cols))
@@ -639,24 +720,24 @@ def _local_tp_reshard_action(
             else (global_rows, int(cols))
         )
         src = TensorShardingSpec(
-            "local_tp_act", shape, (AxisPartition("tokens", LOCAL_TP_AXIS, width, dim=0),),
+            "local_tp_act", shape, (AxisPartition("tokens", LOCAL_TP_AXIS, width, dim=Slot.of(0)),),
         )
         dst = TensorShardingSpec(
-            "local_tp_act", shape, (AxisPartition("hidden", LOCAL_TP_AXIS, width, dim=1),),
+            "local_tp_act", shape, (AxisPartition("hidden", LOCAL_TP_AXIS, width, dim=Slot.of(1)),),
         )
     else:
         raise ModelingError(f"local_tp_unknown_collective:{family!r}")
     return derive_reshard(
         src,
         dst,
-        elem_bytes=eb,
-        remote_slice_shape=remote_slice_shape,
-        peer_slices=peer_slices,
+        elem_bytes=Slot.of(eb) if eb is not None else Slot(),
+        remote_slice_shape=Slot.of(remote_slice_shape) if remote_slice_shape is not None else Slot(),
+        peer_slices=Slot.of(peer_slices) if peer_slices is not None else Slot(),
         op_id=op_id,
     )
 
 
-def _local_tp_reshard_bytes(
+def _local_tp_reshard_actions(
     family: str,
     *,
     local_rows: int,
@@ -665,16 +746,16 @@ def _local_tp_reshard_bytes(
     dtype: str,
     remote_slice_shape: tuple[int, ...] | None = None,
     peer_slices: Sequence[int] | None = None,
-) -> float:
-    """Derive exact Local-TP directional bytes per rank via L0 ``derive_reshard``."""
+) -> tuple[ReshardAction, ...]:
+    """Resolve payload and any separate MX scale packets on the same Local-TP layout."""
     if width <= 1 or local_rows <= 0 or cols <= 0:
-        return 0.0
+        return ()
     mx_payload_dt = _COMPOSITE_MX_PAYLOAD_DTYPE.get(str(dtype).strip().lower())
+    action = _local_tp_reshard_action(
+        family, local_rows=local_rows, cols=cols, width=width, dtype=mx_payload_dt or dtype,
+        remote_slice_shape=remote_slice_shape, peer_slices=peer_slices,
+    )
     if mx_payload_dt is not None:
-        payload_bytes = _local_tp_reshard_action(
-            family, local_rows=local_rows, cols=cols, width=width, dtype=mx_payload_dt,
-            remote_slice_shape=remote_slice_shape, peer_slices=peer_slices,
-        ).directional_bytes_per_rank
         scale_cols = math.ceil(cols / _MX_BLOCK_GROUP)
         scale_remote = (
             (*remote_slice_shape[:-1], math.ceil(remote_slice_shape[-1] / _MX_BLOCK_GROUP))
@@ -686,25 +767,34 @@ def _local_tp_reshard_bytes(
             if peer_slices is not None
             else None
         )
-        scale_bytes = _local_tp_reshard_action(
+        scale_action = _local_tp_reshard_action(
             family, local_rows=local_rows, cols=scale_cols, width=width, dtype="fp8_e8m0",
             remote_slice_shape=scale_remote, peer_slices=scale_peers,
-        ).directional_bytes_per_rank
-        return float(payload_bytes + scale_bytes)
-    return float(_local_tp_reshard_action(
+        )
+        return action, scale_action
+    return (action,)
+
+
+def _local_tp_reshard_bytes(
+    family: str, *, local_rows: int, cols: int, width: int, dtype: str,
+    remote_slice_shape: tuple[int, ...] | None = None,
+    peer_slices: Sequence[int] | None = None,
+) -> float:
+    """Directional bytes per rank for the transport planner."""
+    actions = _local_tp_reshard_actions(
         family, local_rows=local_rows, cols=cols, width=width, dtype=dtype,
         remote_slice_shape=remote_slice_shape, peer_slices=peer_slices,
-    ).directional_bytes_per_rank)
+    )
+    return float(sum(action.directional_bytes_per_rank for action in actions))
 
 
 def _column_restore_reshard_action(
-    metadata: Mapping[str, Any],
+    slices: Sequence[_PackedSlice],
     *,
     pad_tok: int,
     width: int,
     local_n: int,
     full_n: int,
-    quant: Any,
     dtype: str,
     is_logits: bool,
     op_id: str = "",
@@ -717,7 +807,7 @@ def _column_restore_reshard_action(
             "alltoall", local_rows=pad_tok, cols=local_n, width=width, dtype=dtype, op_id=op_id,
         )
     remote_n = _remote_exchange_width(
-        metadata, width, local_n, full_n, quant, is_logits=False,
+        slices, width, local_n, full_n, is_logits=False,
     )
     if remote_n <= 0:
         return ReshardAction("none", "replicated", 1, 0, False, "local_tp_column_restore_local_only", op_id=op_id)
@@ -734,13 +824,12 @@ def _column_restore_reshard_action(
 
 
 def _column_restore_reshard_bytes(
-    metadata: Mapping[str, Any],
+    slices: Sequence[_PackedSlice],
     *,
     pad_tok: int,
     width: int,
     local_n: int,
     full_n: int,
-    quant: Any,
     dtype: str,
     is_logits: bool,
 ) -> float:
@@ -750,11 +839,11 @@ def _column_restore_reshard_bytes(
     mx_payload_dt = _COMPOSITE_MX_PAYLOAD_DTYPE.get(str(dtype).strip().lower())
     if mx_payload_dt is not None:
         payload_bytes = _column_restore_reshard_action(
-            metadata, pad_tok=pad_tok, width=width, local_n=local_n,
-            full_n=full_n, quant=quant, dtype=mx_payload_dt, is_logits=is_logits,
+            slices, pad_tok=pad_tok, width=width, local_n=local_n,
+            full_n=full_n, dtype=mx_payload_dt, is_logits=is_logits,
         ).directional_bytes_per_rank
         remote_n = _remote_exchange_width(
-            metadata, width, local_n, full_n, quant, is_logits=is_logits,
+            slices, width, local_n, full_n, is_logits=is_logits,
         )
         scale_peers = _balanced_peer_slices(
             math.ceil(remote_n / _MX_BLOCK_GROUP) if remote_n > 0 else 0,
@@ -770,141 +859,142 @@ def _column_restore_reshard_bytes(
         )
         return float(payload_bytes + scale_bytes)
     return float(_column_restore_reshard_action(
-        metadata, pad_tok=pad_tok, width=width, local_n=local_n,
-        full_n=full_n, quant=quant, dtype=dtype, is_logits=is_logits,
+        slices, pad_tok=pad_tok, width=width, local_n=local_n,
+        full_n=full_n, dtype=dtype, is_logits=is_logits,
     ).directional_bytes_per_rank)
 
 
-def _collective(op: OpSpec, *, suffix: str, family: str, recipe: str, payload: float,
+def _collective(op: OpSpec, *, suffix: str, family: CollectiveKind, recipe: str,
                 shape: tuple[int, ...], role: str, group: Sequence[int], width: int,
-                deps: tuple[str, ...], scope: str, dtype: str,
+                deps: tuple[str, ...], scope: op_enums.CaptureProducerScope, dtype: str,
+                payload: float | None = None, local_rows: int | None = None,
                 public_id: str | None = None, stride: int = 1) -> OpSpec:
-    built = comm_op(
-        op_id=f"{op.op_id}:local_tp:{suffix}", deps=deps, stage=op.stage,
+    api_bytes: Slot[float] = EMPTY_SLOT
+    if local_rows is not None:
+        actions = _local_tp_reshard_actions(
+            family, local_rows=local_rows, cols=shape[-1], width=len(group), dtype=dtype,
+        )
+        # The send shard and ReduceScatter receive shard both use padded peer rows.
+        api_bytes = Slot.of(float(sum(action.packed_bytes.value_or(0) for action in actions)))
+        payload = float(sum(action.directional_bytes_per_rank for action in actions))
+    assert payload is not None
+    sharding = OpShardingContract(
+        collective=Slot.of(family),
+        group_axis=Slot.of(AxisName(LOCAL_TP_AXIS)), comm_axis=Slot.of(AxisName("tp")),
+        comm_group_size=Slot.of(len(group) or width), group_ranks=tuple(group),
+        local_tp_width=Slot.of(width), local_tp_stride=Slot.of(stride),
+        local_tp_applied=Slot.of(True), wire_bytes=Slot.of(payload),
+    )
+    execution = OpExecutionContract(
+        memory=replace(OpExecutionContract().memory, api_bytes_per_rank=api_bytes),
+        lowering=OpLoweringContract(
+            linear_role=Slot.of(OpFamilyId(role)),
+            structure_block=op.execution.lowering.structure_block,
+            structure_role=op.execution.lowering.structure_role,
+        ),
+        fusion=replace(OpExecutionContract().fusion, fusion_boundary=op.execution.fusion.fusion_boundary),
+    )
+    capture = op.capture
+    if capture.present and not capture.value.producer_scope:
+        capture = Slot.of(replace(capture.value, producer_scope=scope))
+    return comm_op(
+        op_id=public_id or f"{op.op_id}:local_tp:{suffix}", deps=deps, stage=op.stage,
         layer=op.layer, requests=op.requests, family=family, phase=op.phase,
-        recipe=recipe, link_bytes=payload, shape=shape,
-        metadata=_transport_metadata(op, role=role, group=group, width=width,
-                                     family=family, scope=scope, stride=stride),
+        recipe=recipe, link_bytes=payload, shape=shape, dtype=dtype,
+        sharding=sharding, execution=execution, capture=capture,
+        quant_contract=OpQuantContract(payload_dtype=op.quant.payload_dtype),
         notes=(f"local_tp_{role}", f"local_tp_{suffix}"),
     )
-    return replace(built, op_id=public_id or built.op_id, dtype=dtype)
 
 
-def _scaled_matrix_flops(op: OpSpec, new_flops: float) -> tuple[tuple[str, float], ...]:
-    if not op.matrix_flops:
+def _scaled_typed_matrix_flops(op: OpSpec, new_flops: float) -> tuple[DTypeFlops, ...]:
+    if not op.matrix_flops_typed or new_flops == 0:
         return ()
-    total = sum(float(v) for _, v in op.matrix_flops)
-    if total > 0.0:
-        ratio = new_flops / total
-        return tuple((dt, float(v) * ratio) for dt, v in op.matrix_flops)
-    return tuple((dt, new_flops if idx == 0 else 0.0) for idx, (dt, _) in enumerate(op.matrix_flops))
+    ratio = new_flops / op.flops
+    return tuple(DTypeFlops(entry.dtype, entry.flops * ratio) for entry in op.matrix_flops_typed)
 
 
-def _rewrite_matrix(op: OpSpec, *, gemm_id: str, rows: int, cols: int, reduced: int,
-                    role: str, width: int, dep_ids: tuple[str, ...],
-                    weight_ratio: float, quant: Any, groups: int = 1,
-                    extra_metadata: Mapping[str, Any] | None = None,
-                    scale_ratio: float | None = None) -> OpSpec:
-    orig_meta = dict(op.metadata)
-    metadata = {**orig_meta, **dict(extra_metadata or ())}
-    original_weight = float(metadata.get("packed_weight_bytes", 0.0) or 0.0)
-    cat = str(metadata.get("quant_category", metadata.get("catalog_category", "")) or "")
+def _rewrite_matrix(
+    op: OpSpec, *, gemm_id: str, rows: int, cols: int, reduced: int,
+    partition: _Partition, width: int, dep_ids: tuple[str, ...],
+    weight_ratio: float, quant: QuantSpec | None, groups: int = 1,
+    scale_ratio: float | None = None,
+) -> OpSpec:
+    source_quant = op.quant
+    operands = op.execution.operands.value_or(OperandExecutionDeclaration())
+    original_weight = (
+        float(source_quant.packed_weight_bytes.value)
+        if source_quant.packed_weight_bytes.present else operands.weight_bytes.value_or(0.0)
+    )
+    cat = _category(op)
     if quant is not None and cat and rows > 0:
-        local_weight = float(quant.matrix_bytes(
-            cols if groups <= 1 else (groups * cols), reduced, cat))
+        local_weight = float(quant.matrix_bytes(cols if groups <= 1 else groups * cols, reduced, cat))
     else:
-        local_weight = original_weight * float(weight_ratio) if rows > 0 else 0.0
-    act = _dtype(metadata, "activation_format", op.dtype or FALLBACK_ACTIVATION)
-    out = _dtype(metadata, "output_format", FALLBACK_OUTPUT)
-    m, n, k = int(rows), int(cols), int(reduced)
+        local_weight = original_weight * weight_ratio if rows > 0 else 0.0
+    act = _activation_format(op, op.dtype or FALLBACK_ACTIVATION)
+    out = source_quant.output_format.text_or(FALLBACK_OUTPUT)
+    m, n, k = rows, cols, reduced
     in_b, out_b = float(m * k) * dtype_bytes(act), float(m * n) * dtype_bytes(out)
-    orig_m = max(1, int(op.local_shape[0]))
-    orig_n = max(1, int(op.local_shape[1]))
-    orig_k = max(1, int(op.local_shape[2]))
-    orig_groups = max(1, int(orig_meta.get("matrix_groups", 1) or 1))
-    new_groups = max(1, int(groups))
-    weight_elem_ratio = (
-        float(new_groups * n * k) / float(orig_groups * orig_n * orig_k)
-    )
-    ratio = float(m) / float(orig_m) if scale_ratio is None else float(scale_ratio)
-    scale_shape, geometry_bytes = _local_scale_geometry(metadata, m, k)
-    scale_b = (geometry_bytes if scale_shape else
-               float(metadata.get("activation_scale_bytes", 0.0) or 0.0)
-               * ratio)
-    if scale_shape:
-        metadata["activation_scale_shape"] = scale_shape
-    epilogue = metadata.get("matrix_epilogue")
-    w_fmt = str(metadata.get("weight_format", "") or "").strip().lower()
-    comp_fmt = str(metadata.get("compute_format", op.dtype or "") or "").strip().lower()
-    is_w4a16 = (
-        metadata.get("dequant") == "groupwise_fused"
-        or (w_fmt in W4A16_WEIGHT_FORMATS and comp_fmt != "int8")
-    )
-    if isinstance(epilogue, Mapping) and epilogue.get("kind") == "row_column_scale":
-        ep_copy = dict(epilogue)
-        ep_copy["row_scale_bytes"] = float(scale_b) if m > 0 else 0.0
-        col_scale = float(ep_copy.get("column_scale_bytes", 0.0) or 0.0)
-        ep_copy["column_scale_bytes"] = (
-            col_scale * float(new_groups * n) / float(orig_groups * orig_n)
-            if m > 0 else 0.0
-        )
-        metadata["matrix_epilogue"] = ep_copy
-        ops_per_out = float(ep_copy.get("operations_per_output", 0) or 0)
-        new_vector_ops = ops_per_out * float(m * n)
-    elif is_w4a16:
-        if m > 0:
-            if float(op.vector_ops) > 0.0:
-                new_vector_ops = float(op.vector_ops) * weight_elem_ratio
-            else:
-                ops_per_w = float(
-                    metadata.get("dequant_ops_per_weight", W4A16_DEQUANT_OPS_PER_WEIGHT)
-                    or W4A16_DEQUANT_OPS_PER_WEIGHT
-                )
-                base_elems = float(metadata.get("dequant_weight_elements", 0.0) or 0.0)
-                new_elems = (
-                    base_elems * weight_elem_ratio
-                    if base_elems > 0.0 else float(new_groups * n * k)
-                )
-                new_vector_ops = ops_per_w * new_elems
-            if "dequant_weight_elements" in metadata:
-                metadata["dequant_weight_elements"] = (
-                    float(metadata["dequant_weight_elements"]) * weight_elem_ratio
-                )
-            elif metadata.get("dequant") != "groupwise_fused":
-                metadata["dequant"] = "groupwise_fused"
-                metadata["dequant_ops_per_weight"] = float(W4A16_DEQUANT_OPS_PER_WEIGHT)
-                metadata["dequant_weight_elements"] = float(new_groups * n * k)
-        else:
-            new_vector_ops = 0.0
-    elif float(op.vector_ops) > 0.0:
-        new_vector_ops = (
-            float(op.vector_ops) * float(m * n) / float(orig_m * orig_n)
-            if m > 0 else 0.0
-        )
+    orig_m, orig_n, orig_k = (max(1, extent) for extent in op.local_shape)
+    orig_groups = max(1, op.execution.lowering.matrix_groups.value_or(1))
+    new_groups = max(1, groups)
+    weight_elem_ratio = float(new_groups * n * k) / float(orig_groups * orig_n * orig_k)
+    ratio = float(m) / orig_m if scale_ratio is None else scale_ratio
+    scale_shape, geometry_bytes = _local_scale_geometry(op, m, k)
+    scale_b = geometry_bytes if scale_shape else source_quant.activation_scale_bytes.value_or(0.0) * ratio
+    w_fmt = source_quant.weight_format.text_or("").strip().lower()
+    comp_fmt = source_quant.compute_format.text_or(op.dtype).strip().lower()
+    dequant = source_quant.dequant
+    dequant_ops = source_quant.dequant_ops_per_weight
+    dequant_elems = source_quant.dequant_weight_elements
+    is_w4a16 = dequant.text_or("") == "groupwise_fused" or (w_fmt in W4A16_WEIGHT_FORMATS and comp_fmt != "int8")
+    epilogue = source_quant.matrix_epilogue
+    if epilogue.present:
+        ep = epilogue.value
+        epilogue = Slot.of(replace(
+            ep, row_scale_bytes=scale_b if m > 0 else 0.0,
+            column_scale_bytes=ep.column_scale_bytes * float(new_groups * n) / float(orig_groups * orig_n)
+            if m > 0 else 0.0,
+        ))
+        new_vector_ops = ep.operations_per_output * float(m * n)
+    elif is_w4a16 and m > 0:
+        ops_per_weight = dequant_ops.value_or(float(W4A16_DEQUANT_OPS_PER_WEIGHT))
+        local_elems = (dequant_elems.value * weight_elem_ratio if dequant_elems.present and dequant_elems.value > 0.0
+                       else float(new_groups * n * k))
+        new_vector_ops = op.vector_ops * weight_elem_ratio if op.vector_ops > 0.0 else ops_per_weight * local_elems
+        dequant, dequant_ops, dequant_elems = Slot.of("groupwise_fused"), Slot.of(ops_per_weight), Slot.of(local_elems)
     else:
-        new_vector_ops = 0.0
-    metadata.update({
-        "packed_weight_bytes": local_weight, "weight_bytes": local_weight,
-        "activation_scale_bytes": scale_b, "placement_role": role,
-        "local_tp_width": int(width), "local_tp_applied": True,
-        "matrix_groups": max(1, int(groups)),
-    })
+        new_vector_ops = op.vector_ops * float(m * n) / float(orig_m * orig_n) if m > 0 else 0.0
     new_flops = float(2 * m * n * k)
     pad_m = align_up(m, ALIGN_ELEMENT) if m > 0 else 0
     return replace(
         op, op_id=gemm_id, local_shape=(m, n, k),
         padded_shape=(pad_m, align_up(n, ALIGN_ELEMENT), align_up(k, ALIGN_ELEMENT)),
         launch_shape=(m, n, k), flops=new_flops,
-        matrix_flops=_scaled_matrix_flops(op, new_flops),
+
+        matrix_flops_typed=_scaled_typed_matrix_flops(op, new_flops),
         vector_ops=new_vector_ops,
         hbm_bytes=in_b + local_weight + out_b + scale_b,
         mte2_bytes=in_b + local_weight + scale_b, mte3_bytes=out_b,
-        deps=dep_ids, metadata=tuple(sorted(metadata.items(), key=lambda pair: pair[0])),
+        deps=dep_ids,
+        sharding=replace(op.sharding, local_tp_width=Slot.of(width), local_tp_applied=Slot.of(True),
+                         local_tp_partition=Slot.of(partition)),
+        execution=replace(
+            op.execution, lowering=replace(op.execution.lowering, matrix_groups=Slot.of(new_groups)),
+            operands=Slot.of(replace(operands, weight_bytes=Slot.of(local_weight))),
+        ),
+        quant=replace(
+            source_quant, matrix_epilogue=epilogue,
+            packed_weight_bytes=Slot.of(int(local_weight)) if local_weight.is_integer() else EMPTY_SLOT,
+            activation_scale_bytes=Slot.of(scale_b),
+            activation_scale_shape=Slot.of(scale_shape) if scale_shape else source_quant.activation_scale_shape,
+            dequant=dequant, dequant_ops_per_weight=dequant_ops, dequant_weight_elements=dequant_elems,
+        ),
     )
 
 
-def _partition_kind(role: str, metadata: Mapping[str, Any]) -> str:
-    cat = str(metadata.get("quant_category", metadata.get("catalog_category", ""))).lower()
+def _partition_kind(role: str, op: OpSpec) -> _Partition:
+    cat = _category(op).lower()
     if cat == "mla.o_a":
         return ROLE_GROUP_A
     if cat == "mla.o_b":
@@ -914,41 +1004,38 @@ def _partition_kind(role: str, metadata: Mapping[str, Any]) -> str:
     return ROLE_COLUMN
 
 
-def _empty_passthrough(op: OpSpec, metadata: Mapping[str, Any], width: int) -> OpSpec:
-    meta = {
-        **dict(metadata), "local_tp_applied": True, "local_tp_width": int(width),
-        "packed_weight_bytes": 0.0, "weight_bytes": 0.0, "activation_scale_bytes": 0.0,
-    }
-    epilogue = meta.get("matrix_epilogue")
-    if isinstance(epilogue, Mapping):
-        ep_copy = dict(epilogue)
-        if "row_scale_bytes" in ep_copy:
-            ep_copy["row_scale_bytes"] = 0.0
-        if "column_scale_bytes" in ep_copy:
-            ep_copy["column_scale_bytes"] = 0.0
-        meta["matrix_epilogue"] = ep_copy
-    return replace(op, flops=0.0, matrix_flops=(), vector_ops=0.0,
+def _empty_passthrough(op: OpSpec, width: int) -> OpSpec:
+    quant = op.quant
+    typed_epilogue = quant.matrix_epilogue
+    if typed_epilogue.present:
+        typed_epilogue = Slot.of(replace(typed_epilogue.value, row_scale_bytes=0.0, column_scale_bytes=0.0))
+    return replace(op, flops=0.0, matrix_flops_typed=(), vector_ops=0.0,
                    hbm_bytes=0.0, mte2_bytes=0.0, mte3_bytes=0.0,
-                   metadata=tuple(sorted(meta.items(), key=lambda pair: pair[0])))
+                   sharding=replace(op.sharding, local_tp_width=Slot.of(width), local_tp_applied=Slot.of(True)),
+                   quant=replace(quant, packed_weight_bytes=Slot.of(0), activation_scale_bytes=Slot.of(0.0),
+                                 matrix_epilogue=typed_epilogue),
+                   execution=replace(op.execution, operands=Slot.of(replace(
+                       op.execution.operands.value_or(OperandExecutionDeclaration()), weight_bytes=Slot.of(0.0),
+                   ))))
 
 
-def _local_scale_geometry(
-    metadata: Mapping[str, Any], rows: int, local_k: int,
-) -> tuple[tuple[int, ...], float]:
+def _local_scale_geometry(op: OpSpec, rows: int, local_k: int) -> tuple[tuple[int, ...], float]:
     """Received-row scale shape and bytes after the input axis is sharded."""
-    shape = tuple(metadata.get("activation_scale_shape") or ())
-    total = float(metadata.get("activation_scale_bytes", 0.0) or 0.0)
-    group = int(metadata.get("activation_group_size") or 0)
+    quant = op.quant
+    shape = quant.activation_scale_shape.value_or(())
+    total = quant.activation_scale_bytes.value_or(0.0)
+    group = quant.activation_group_size.value_or(0)
     if not shape or total <= 0.0 or group <= 0:
         return (), 0.0
-    per_row = total / float(max(1, int(shape[0])))
-    old_tail = tuple(int(extent) for extent in shape[1:])
+    per_row = total / float(max(1, shape[0]))
+    old_tail = shape[1:]
     if not old_tail:
         # One per-row scale: the received row count is the only change.
         return (int(rows),), per_row * float(rows)
     old_elements = 1
     for extent in old_tail:
         old_elements *= extent
+    new_tail: tuple[int, ...]
     if len(old_tail) == 2:
         pack = max(1, old_tail[1])
         groups = (int(local_k) + group - 1) // group
@@ -965,24 +1052,14 @@ def _local_scale_geometry(
 def _received_quantizer(op: OpSpec, *, rows: int, local_k: int, full_k: int,
                         exchange_id: str, width: int) -> OpSpec:
     """Move one pre-exchange activation quantizer onto the received local rows."""
-    meta = dict(op.metadata)
-    in_dtype = _dtype(meta, "input_format", FALLBACK_ACTIVATION)
-    out_dtype = _dtype(meta, "output_format", op.dtype or in_dtype)
-    old_rows = max(1, int(meta.get("local_tp_template_rows") or op.local_shape[0]))
+    in_dtype = op.quant.input_format.text_or(FALLBACK_ACTIVATION)
+    out_dtype = op.quant.output_format.text_or(op.dtype or in_dtype)
+    old_rows = max(1, op.sharding.local_tp_template_rows.value_or(op.local_shape[0]))
     old_k = max(1, int(op.local_shape[1]) if len(op.local_shape) > 1 else full_k)
     ratio = float(rows) * float(local_k) / (float(old_rows) * float(old_k))
-    scale_shape, scale_bytes = _local_scale_geometry(meta, rows, local_k)
+    scale_shape, scale_bytes = _local_scale_geometry(op, rows, local_k)
     read = float(rows * local_k) * dtype_bytes(in_dtype)
     write = float(rows * local_k) * dtype_bytes(out_dtype) + scale_bytes
-    meta.update({
-        "local_tp_applied": True, "local_tp_width": int(width),
-        "local_tp_quantization_scope": "received_expert_input_rows",
-        "local_tp_pre_exchange_dtype": in_dtype,
-        "source_rows": int(rows),
-    })
-    if scale_shape:
-        meta["activation_scale_shape"] = scale_shape
-        meta["activation_scale_bytes"] = scale_bytes
     pad_rows = align_up(rows, ALIGN_ELEMENT)
     return replace(
         op, deps=(exchange_id,),
@@ -991,7 +1068,10 @@ def _received_quantizer(op: OpSpec, *, rows: int, local_k: int, full_k: int,
         semantic_shape=(int(rows), int(local_k)),
         vector_ops=float(op.vector_ops) * ratio,
         mte2_bytes=read, mte3_bytes=write, hbm_bytes=read + write, flops=0.0,
-        metadata=tuple(sorted(meta.items(), key=lambda pair: pair[0])),
+        sharding=replace(op.sharding, local_tp_applied=Slot.of(True), local_tp_width=Slot.of(width)),
+        execution=replace(op.execution, token_work=replace(op.execution.token_work, source_rows=Slot.of(float(rows)))),
+        quant=replace(op.quant, activation_scale_shape=Slot.of(scale_shape),
+                      activation_scale_bytes=Slot.of(scale_bytes)) if scale_shape else op.quant,
     )
 
 
@@ -1007,7 +1087,7 @@ def _row_pre_quantizer(op: OpSpec, by_id: Mapping[str, OpSpec],
         return None
     if users.get(producer.op_id) != [op.op_id]:
         return None
-    if str(dict(producer.metadata).get("quantization_scope", "")) == "moe_dispatch_expert_input":
+    if producer.quant.quantization_scope.text_or("") == "moe_dispatch_expert_input":
         return None
     return producer
 
@@ -1039,8 +1119,7 @@ def _resolve_split_branch(
         prod = by_id.get(dep_op.deps[0])
     if prod is None or len(users.get(prod.op_id) or ()) != 1:
         return None
-    p_meta = dict(prod.metadata)
-    if p_meta.get("ffn_role") != "gate_up" or str(p_meta.get("ffn_category", "")) != cat:
+    if prod.execution.moe.ffn_role.text_or("") != "gate_up" or prod.execution.moe.ffn_category.text_or("") != cat:
         return None
     return prod, bcast
 
@@ -1052,10 +1131,9 @@ def _match_paired_ffn(
     """Match ``(gate_up | gate+up) -> activation [-> quant] -> down`` for Megatron Local-TP."""
     if role not in {ROLE_DENSE_MLP_UP, ROLE_SHARED_EXPERT_UP}:
         return None
-    meta = dict(op.metadata)
-    if meta.get("ffn_role") != "gate_up":
+    if op.execution.moe.ffn_role.text_or("") != "gate_up":
         return None
-    cat = str(meta.get("ffn_category", ""))
+    cat = op.execution.moe.ffn_category.text_or("")
     act_users = users.get(op.op_id) or []
     if len(act_users) != 1:
         return None
@@ -1071,7 +1149,7 @@ def _match_paired_ffn(
         act_op = by_id.get(cast_users[0])
     else:
         act_op = first_user
-    if act_op is None or dict(act_op.metadata).get("ffn_role") != "activation":
+    if act_op is None or act_op.execution.moe.ffn_role.text_or("") != "activation":
         return None
     if len(act_op.deps) == 1:
         producers: tuple[OpSpec, ...] = (op,)
@@ -1099,17 +1177,18 @@ def _match_paired_ffn(
         return None
     pre_quant: OpSpec | None = None
     down = nxt
-    if dict(nxt.metadata).get("ffn_role") != "down":
+    if nxt.execution.moe.ffn_role.text_or("") != "down":
         if nxt.family not in {"quantize", "rmsnorm_quant"}:
             return None
         down_users = users.get(nxt.op_id) or []
         if len(down_users) != 1:
             return None
         pre_quant = nxt
-        down = by_id.get(down_users[0])
-        if down is None or dict(down.metadata).get("ffn_role") != "down":
+        consumer_down = by_id.get(down_users[0])
+        if consumer_down is None or consumer_down.execution.moe.ffn_role.text_or("") != "down":
             return None
-    if str(dict(down.metadata).get("ffn_category", "")) != cat:
+        down = consumer_down
+    if down.execution.moe.ffn_category.text_or("") != cat:
         return None
     return _PairedFfn(
         producers=producers,
@@ -1125,7 +1204,6 @@ def _scale_activation_op(
     dep_ids: tuple[str, ...], width: int,
 ) -> OpSpec:
     ratio = (float(rows) * float(local_w)) / float(max(1, old_rows * old_w))
-    meta = {**dict(act_op.metadata), "local_tp_applied": True, "local_tp_width": int(width)}
     return replace(
         act_op, deps=dep_ids,
         local_shape=(int(rows), int(local_w)),
@@ -1136,7 +1214,7 @@ def _scale_activation_op(
         hbm_bytes=float(act_op.hbm_bytes) * ratio,
         mte2_bytes=float(act_op.mte2_bytes) * ratio,
         mte3_bytes=float(act_op.mte3_bytes) * ratio,
-        metadata=tuple(sorted(meta.items(), key=lambda pair: pair[0])),
+        sharding=replace(act_op.sharding, local_tp_applied=Slot.of(True), local_tp_width=Slot.of(width)),
     )
 
 
@@ -1144,46 +1222,40 @@ def _rewrite_paired_ffn(
     paired: _PairedFfn,
     *, role: str, down_role: str, factor: int, stride: int,
     group: Sequence[int], total_tok: int, pad_tok: int,
-    quant: Any, op_scope: str,
+    quant: QuantSpec | None, op_scope: op_enums.CaptureProducerScope,
 ) -> tuple[OpSpec, ...]:
     """Emit one Megatron-style FFN block: AllGather -> (gate_up | gate+up) -> act -> [quant] -> down -> RS."""
     gate_up = paired.producers[0]
     act_op = paired.act_op
     pre_quant = paired.pre_quant
     down = paired.down_op
-    g_meta = dict(gate_up.metadata)
-    d_meta = dict(down.metadata)
     m, _, hidden = (int(gate_up.local_shape[0]), int(gate_up.local_shape[1]),
                     int(gate_up.local_shape[2]))
     inter_w = int(down.local_shape[2])
     local_w = _local_output_width(inter_w, factor)
-    act_dt = _dtype(g_meta, "activation_format", gate_up.dtype or FALLBACK_ACTIVATION)
-    out_dt = _dtype(d_meta, "output_format", FALLBACK_OUTPUT)
+    act_dt = _activation_format(gate_up, gate_up.dtype or FALLBACK_ACTIVATION)
+    out_dt = down.quant.output_format.text_or(FALLBACK_OUTPUT)
     gathered_tok = factor * pad_tok
     gather = _collective(
         gate_up, suffix="gather", family="allgather", recipe="ring_allgather",
-        payload=_local_tp_reshard_bytes(
-            "allgather", local_rows=pad_tok, cols=hidden, width=factor, dtype=act_dt,
-        ),
+        local_rows=pad_tok,
         shape=(gathered_tok, hidden), role=role, group=group, width=factor,
         deps=gate_up.deps, scope=op_scope, dtype=act_dt, stride=stride,
     )
     emitted: list[OpSpec] = [gather]
     is_split = len(paired.producers) > 1
     act_dep_ids: list[str] = []
-    for prod, bcast in zip(paired.producers, paired.branch_casts):
-        p_meta = dict(prod.metadata)
-        p_meta["local_tp_partition"] = ROLE_COLUMN
+    for prod, bcast in zip(paired.producers, paired.branch_casts, strict=True):
         p_gemm = _rewrite_matrix(
             prod, gemm_id=f"{prod.op_id}:local_tp:gemm",
             rows=gathered_tok, cols=local_w if is_split else 2 * local_w, reduced=hidden,
-            role=role, width=factor, dep_ids=(gather.op_id,),
+            partition=ROLE_COLUMN, width=factor, dep_ids=(gather.op_id,),
             weight_ratio=float(local_w) / float(max(1, inter_w)),
-            quant=quant, extra_metadata=p_meta,
+            quant=quant,
         )
         emitted.append(p_gemm)
         if bcast is not None:
-            bc_old_rows = max(1, int(dict(bcast.metadata).get("local_tp_template_rows") or m))
+            bc_old_rows = max(1, bcast.sharding.local_tp_template_rows.value_or(m))
             scaled_bc = _scale_activation_op(
                 bcast, rows=gathered_tok, local_w=local_w, old_rows=bc_old_rows, old_w=inter_w,
                 dep_ids=(p_gemm.op_id,), width=factor,
@@ -1192,7 +1264,7 @@ def _rewrite_paired_ffn(
             act_dep_ids.append(scaled_bc.op_id)
         else:
             act_dep_ids.append(p_gemm.op_id)
-    act_old_rows = max(1, int(dict(act_op.metadata).get("local_tp_template_rows") or m))
+    act_old_rows = max(1, act_op.sharding.local_tp_template_rows.value_or(m))
     scaled_act = _scale_activation_op(
         act_op, rows=gathered_tok, local_w=local_w, old_rows=act_old_rows, old_w=inter_w,
         dep_ids=tuple(act_dep_ids), width=factor,
@@ -1207,23 +1279,20 @@ def _rewrite_paired_ffn(
         )
         emitted.append(requant)
         down_dep = requant.op_id
-        pq_old_rows = max(1, int(dict(pre_quant.metadata).get("local_tp_template_rows") or m))
+        pq_old_rows = max(1, pre_quant.sharding.local_tp_template_rows.value_or(m))
         scale_ratio = (float(gathered_tok) / float(pq_old_rows)
                        * float(local_w) / float(max(1, inter_w)))
-    d_meta["local_tp_partition"] = ROLE_ROW
     down_gemm = _rewrite_matrix(
         down, gemm_id=f"{down.op_id}:local_tp:gemm",
         rows=gathered_tok, cols=hidden, reduced=local_w,
-        role=down_role, width=factor, dep_ids=(down_dep,),
+        partition=ROLE_ROW, width=factor, dep_ids=(down_dep,),
         weight_ratio=float(local_w) / float(max(1, inter_w)),
-        quant=quant, extra_metadata=d_meta, scale_ratio=scale_ratio,
+        quant=quant, scale_ratio=scale_ratio,
     )
     restore = _collective(
         down, suffix="reduce_scatter", family="reduce_scatter",
         recipe="ring_reduce_scatter",
-        payload=_local_tp_reshard_bytes(
-            "reduce_scatter", local_rows=pad_tok, cols=hidden, width=factor, dtype=out_dt,
-        ),
+        local_rows=pad_tok,
         shape=(pad_tok, hidden), role=down_role, group=group, width=factor,
         deps=(down_gemm.op_id,), scope=op_scope, dtype=out_dt,
         public_id=down.op_id, stride=stride,
@@ -1241,25 +1310,24 @@ def _logits_tp_gather(
         if (cand is not None and cand.family == "allgather"
                 and cand.op_id == f"{op.op_id}_gather"
                 and cand.deps == (op.op_id,)
-                and dict(cand.metadata).get("group_axis") == "tp"):
+                and cand.sharding.group_axis == Slot.of(AxisName("tp"))):
             return cand
     return None
 
 
 def _rewrite_single_projection(
-    op: OpSpec, *, role: str, partition: str, factor: int, stride: int,
+    op: OpSpec, *, role: str, partition: _Partition, factor: int, stride: int,
     group: Sequence[int], total_tok: int, pad_tok: int,
-    quant: Any, op_scope: str, by_id: Mapping[str, OpSpec],
-    users: Mapping[str, list[str]], metadata: dict[str, Any],
-    model: Any = None,
-    shared_gathers: dict[tuple[Any, ...], str] | None = None,
+    quant: QuantSpec | None, op_scope: op_enums.CaptureProducerScope, by_id: Mapping[str, OpSpec],
+    users: Mapping[str, list[str]],
+    model: ModelSpec | None = None,
+    shared_gathers: dict[_GatherKey, str] | None = None,
 ) -> tuple[OpSpec, ...]:
     m, n, k = (int(op.local_shape[0]), int(op.local_shape[1]), int(op.local_shape[2]))
-    act = _dtype(metadata, "activation_format", op.dtype or FALLBACK_ACTIVATION)
-    out = _dtype(metadata, "output_format", FALLBACK_OUTPUT)
-    metadata["local_tp_partition"] = partition
+    act = _activation_format(op, op.dtype or FALLBACK_ACTIVATION)
+    out = op.quant.output_format.text_or(FALLBACK_OUTPUT)
     gemm_id = f"{op.op_id}:local_tp:gemm"
-    groups = max(1, int(metadata.get("matrix_groups", 1))) if partition == ROLE_GROUP_A else 1
+    groups = max(1, op.execution.lowering.matrix_groups.value_or(1)) if partition == ROLE_GROUP_A else 1
     if partition == ROLE_GROUP_A:
         lg = groups // factor
         ex = _collective(op, suffix="exchange", family="alltoall", recipe="alltoall",
@@ -1269,17 +1337,15 @@ def _rewrite_single_projection(
                          shape=(total_tok * lg, k), role=role, group=group,
                          width=factor, deps=op.deps, scope=op_scope, dtype=act, stride=stride)
         gemm = _rewrite_matrix(op, gemm_id=op.op_id, rows=total_tok * lg, cols=n, reduced=k,
-                               role=role, width=factor, dep_ids=(ex.op_id,),
-                               weight_ratio=1 / float(factor), quant=quant, groups=lg, extra_metadata=metadata)
+                               partition=partition, width=factor, dep_ids=(ex.op_id,),
+                               weight_ratio=1 / float(factor), quant=quant, groups=lg)
         return (ex, gemm)
     if partition == ROLE_GROUP_B:
         gemm = _rewrite_matrix(op, gemm_id=gemm_id, rows=total_tok, cols=n, reduced=k // factor,
-                               role=role, width=factor, dep_ids=op.deps, weight_ratio=1 / float(factor),
-                               quant=quant, groups=1, extra_metadata=metadata)
+                               partition=partition, width=factor, dep_ids=op.deps, weight_ratio=1 / float(factor),
+                               quant=quant, groups=1)
         restore = _collective(op, suffix="reduce_scatter", family="reduce_scatter", recipe="ring_reduce_scatter",
-                              payload=_local_tp_reshard_bytes(
-                                  "reduce_scatter", local_rows=pad_tok, cols=n, width=factor, dtype=out,
-                              ),
+                              local_rows=pad_tok,
                               shape=(m, n),
                               role=role, group=group, width=factor, deps=(gemm.op_id,), scope=op_scope,
                               dtype=out, public_id=op.op_id, stride=stride)
@@ -1287,33 +1353,37 @@ def _rewrite_single_projection(
     if partition == ROLE_COLUMN:
         full_n = n
         is_logits = role in {ROLE_LOGITS, ROLE_DRAFT_LOGITS}
-        is_draft = str(metadata.get("layer_scope") or "") == "draft"
+        is_draft = _layer_scope(op) == "draft"
         if is_logits:
-            if role == ROLE_LOGITS and not is_draft and model is not None and int(getattr(model, "vocab_size", 0) or 0) > 0:
+            if role == ROLE_LOGITS and not is_draft and model is not None and int(model.vocab_size or 0) > 0:
                 full_n = int(model.vocab_size)
             elif stride > 1:
                 tp_gather = _logits_tp_gather(op, by_id, users)
-                padded_v = int(metadata.get("vocab_padded_size") or 0)
+                padded_v = op.execution.token_work.vocab_padded_size.value_or(0)
                 if padded_v > 0:
                     full_n = padded_v
                 elif tp_gather is not None and len(tp_gather.local_shape) >= 2 and int(tp_gather.local_shape[1]) > n:
                     full_n = int(tp_gather.local_shape[1])
-                elif not _is_globally_replicated(op, role, metadata, SimpleNamespace(metadata=()), model):
+                elif not _is_globally_replicated(op, role, None, model):
                     full_n = n * stride
-        local_n = _packed_local_width(metadata, factor, full_n, quant, role=role)
+        slices = _packed_slices(op)
+        local_n = _packed_local_width(slices, factor, full_n, quant, role=role)
         restore_payload = _column_restore_reshard_bytes(
-            metadata, pad_tok=pad_tok, width=factor, local_n=local_n,
-            full_n=full_n, quant=quant, dtype=out, is_logits=is_logits,
+            slices, pad_tok=pad_tok, width=factor, local_n=local_n,
+            full_n=full_n, dtype=out, is_logits=is_logits,
         )
         col_rows = (
             factor * pad_tok if is_logits
             else total_tok
         )
         restore_n = factor * local_n if is_logits else full_n
-        if is_logits and (restore_n != full_n or "vocab_padded_size" in metadata):
-            metadata["vocab_padded_size"] = restore_n
-            metadata["vocab_cols_per_rank"] = local_n
-        _localize_packed_slices(metadata, factor, quant, rows=col_rows)
+        token_work = op.execution.token_work
+        if is_logits and (restore_n != full_n or token_work.vocab_padded_size.present):
+            token_work = replace(token_work, vocab_padded_size=Slot.of(restore_n), vocab_cols_per_rank=Slot.of(local_n))
+        localized = replace(
+            op, ports=replace(op.ports, packed_projection_slices=_localize_packed_slices(slices, factor, col_rows)),
+            execution=replace(op.execution, token_work=token_work),
+        )
         gather_key = (
             None if is_logits else (
                 int(op.stage), op_scope, tuple(op.deps), int(factor), int(stride),
@@ -1322,9 +1392,9 @@ def _rewrite_single_projection(
         )
         shared_gather_id = shared_gathers.get(gather_key) if (gather_key is not None and shared_gathers is not None) else None
         if shared_gather_id is not None:
-            gemm = _rewrite_matrix(op, gemm_id=gemm_id, rows=col_rows, cols=local_n, reduced=k,
-                                   role=role, width=factor, dep_ids=(shared_gather_id,),
-                                   weight_ratio=float(local_n) / float(max(1, n)), quant=quant, extra_metadata=metadata)
+            gemm = _rewrite_matrix(localized, gemm_id=gemm_id, rows=col_rows, cols=local_n, reduced=k,
+                                   partition=partition, width=factor, dep_ids=(shared_gather_id,),
+                                   weight_ratio=float(local_n) / float(max(1, n)), quant=quant)
             restore = _collective(op, suffix="exchange", family="alltoall", recipe="alltoall",
                                   payload=restore_payload,
                                   shape=(m, restore_n),
@@ -1332,17 +1402,15 @@ def _rewrite_single_projection(
                                   dtype=out, public_id=op.op_id, stride=stride)
             return (gemm, restore)
         gather = _collective(op, suffix="gather", family="allgather", recipe="ring_allgather",
-                             payload=_local_tp_reshard_bytes(
-                                 "allgather", local_rows=pad_tok, cols=k, width=factor, dtype=act,
-                             ),
+                             local_rows=pad_tok,
                              shape=(col_rows, k),
                              role=role, group=group, width=factor, deps=op.deps, scope=op_scope, dtype=act,
                              stride=stride)
         if gather_key is not None and shared_gathers is not None:
             shared_gathers[gather_key] = gather.op_id
-        gemm = _rewrite_matrix(op, gemm_id=gemm_id, rows=col_rows, cols=local_n, reduced=k,
-                               role=role, width=factor, dep_ids=(gather.op_id,),
-                               weight_ratio=float(local_n) / float(max(1, n)), quant=quant, extra_metadata=metadata)
+        gemm = _rewrite_matrix(localized, gemm_id=gemm_id, rows=col_rows, cols=local_n, reduced=k,
+                               partition=partition, width=factor, dep_ids=(gather.op_id,),
+                               weight_ratio=float(local_n) / float(max(1, n)), quant=quant)
         restore = _collective(op, suffix="exchange", family="alltoall", recipe="alltoall",
                               payload=restore_payload,
                               shape=(m, restore_n),
@@ -1354,8 +1422,20 @@ def _rewrite_single_projection(
     pre = _row_pre_quantizer(op, by_id, users)
     exchange_dtype = act
     if pre is not None:
-        exchange_dtype = _dtype(dict(pre.metadata), "input_format", act)
+        exchange_dtype = pre.quant.input_format.text_or(act)
         source = pre.deps
+    out_ops: list[OpSpec] = []
+    if len(source) == 1 and k == factor * local_k:
+        # HCCL sees packed destination shards as rows of K/local_tp elements.
+        # The producer can expose the same buffer as token/head/head-dim axes.
+        view = replace(barrier_op(
+            op_id=f"{op.op_id}:local_tp:exchange_view", deps=source,
+            stage=op.stage, layer=op.layer, requests=op.requests, phase=op.phase,
+            recipe="local_tp_exchange_view", shape=(m * factor, local_k),
+            ports=OpPortContract(alias_of=Slot.of(NodeId(source[0])), materialized=Slot.of(False)),
+        ), dtype=exchange_dtype)
+        out_ops.append(view)
+        source = (view.op_id,)
     ex = _collective(op, suffix="exchange", family="alltoall", recipe="alltoall",
                      payload=_local_tp_reshard_bytes(
                          "alltoall", local_rows=pad_tok, cols=local_k,
@@ -1363,7 +1443,7 @@ def _rewrite_single_projection(
                      ),
                      shape=(total_tok, local_k), role=role, group=group, width=factor,
                      deps=source, scope=op_scope, dtype=exchange_dtype, stride=stride)
-    out_ops: list[OpSpec] = [ex]
+    out_ops.append(ex)
     gemm_dep, scale_ratio = ex.op_id, None
     if pre is not None:
         requantized = _received_quantizer(
@@ -1374,14 +1454,12 @@ def _rewrite_single_projection(
         scale_ratio = (float(total_tok) / float(max(1, m))
                        * float(local_k) / float(max(1, k)))
     gemm = _rewrite_matrix(op, gemm_id=gemm_id, rows=total_tok, cols=n, reduced=local_k,
-                           role=role, width=factor, dep_ids=(gemm_dep,),
+                           partition=partition, width=factor, dep_ids=(gemm_dep,),
                            weight_ratio=float(local_k) / float(max(1, k)),
-                           quant=quant, extra_metadata=metadata,
+                           quant=quant,
                            scale_ratio=scale_ratio)
     restore = _collective(op, suffix="reduce_scatter", family="reduce_scatter", recipe="ring_reduce_scatter",
-                          payload=_local_tp_reshard_bytes(
-                              "reduce_scatter", local_rows=pad_tok, cols=n, width=factor, dtype=out,
-                          ),
+                          local_rows=pad_tok,
                           shape=(m, n),
                           role=role, group=group, width=factor, deps=(gemm.op_id,), scope=op_scope,
                           dtype=out, public_id=op.op_id, stride=stride)
@@ -1390,15 +1468,16 @@ def _rewrite_single_projection(
 
 
 def lower_local_projection_tp(
-    ops: Sequence[OpSpec], *, model: Any, runtime: Any, machine: Any,
-    replica: int, cohort_views: Mapping[int, Sequence[Any]], scope: str,
+    ops: Sequence[OpSpec], *, model: ModelSpec, runtime: Software, machine: Hardware,
+    replica: int, cohort_views: Mapping[int, Sequence[RequestView] | None], scope: op_enums.CaptureProducerScope,
     peer_rows: Mapping[tuple[int, str], Mapping[int, int]] | None = None,
+    policy: PerLinearShardingPolicy | None = None,
 ) -> tuple[OpSpec, ...]:
     """Rewrite declared dense projection regions for node-local TP."""
-    if not runtime.parallel.has_local_tp:
+    if policy is None and not runtime.parallel.linear_sharding.placements:
         return tuple(ops)
 
-    validate_local_projection_tp(SimpleNamespace(model=model, runtime=runtime, machine=machine))
+    _validate_local_projection_placement(machine, runtime.parallel)
     by_id = {op.op_id: op for op in ops}
     users: dict[str, list[str]] = {}
     for consumer in ops:
@@ -1409,11 +1488,10 @@ def lower_local_projection_tp(
     retire: set[str] = set()
     dep_aliases: dict[str, str] = {}
     for candidate in ops:
-        candidate_meta = dict(candidate.metadata)
-        candidate_role = _role(candidate_meta)
-        if not candidate_role or candidate_meta.get("local_tp_applied"):
+        candidate_role = _role(candidate)
+        if not candidate_role or candidate.sharding.local_tp_applied.value_or(False):
             continue
-        factor, stride = _effective_factor(candidate, candidate_role, candidate_meta, runtime, model)
+        factor, stride = _effective_factor(candidate, candidate_role, runtime, model, policy)
         if factor <= 1:
             continue
         if candidate_role in {ROLE_LOGITS, ROLE_DRAFT_LOGITS} and stride > 1:
@@ -1434,52 +1512,52 @@ def lower_local_projection_tp(
                 paired_members.add(matched.pre_quant.op_id)
             continue
         if (candidate.op_id not in paired_members
-                and _partition_kind(candidate_role, candidate_meta) == ROLE_ROW):
+                and _partition_kind(candidate_role, candidate) == ROLE_ROW):
             pre = _row_pre_quantizer(candidate, by_id, users)
             if pre is not None:
                 retire.add(pre.op_id)
     rewritten: list[OpSpec] = []
-    shared_gathers: dict[tuple[Any, ...], str] = {}
+    shared_gathers: dict[_GatherKey, str] = {}
     for op in ops:
         if op.op_id in retire or op.op_id in paired_members:
             continue
         if dep_aliases and any(d in dep_aliases for d in op.deps):
             op = replace(op, deps=tuple(dep_aliases.get(d, d) for d in op.deps))
-        metadata = dict(op.metadata)
-        role = _role(metadata)
-        if not role or metadata.get("local_tp_applied"):
+        role = _role(op)
+        if not role or op.sharding.local_tp_applied.value_or(False):
             rewritten.append(op)
             continue
-        factor, stride = _effective_factor(op, role, metadata, runtime, model)
+        factor, stride = _effective_factor(op, role, runtime, model, policy)
         if factor <= 1:
             rewritten.append(op)
             continue
-        partition = _partition_kind(role, metadata)
+        partition = _partition_kind(role, op)
         group = _groups_for(machine, runtime, replica, op.stage, factor, stride=stride)
-        if op.source_boundary or metadata.get("implementation"):
-            impl = str(metadata.get("implementation", "") or metadata.get("kernel", "source"))
-            adapter = RETARGET_ADAPTERS.get(impl)
+        lowering = op.execution.lowering
+        if op.source_boundary or lowering.implementation.present:
+            kernel = lowering.kernel.value.value if lowering.kernel.present else "source"
+            impl = lowering.implementation.value_or("") or kernel
+            adapter = _RETARGET_ADAPTERS.get().get(impl)
             if adapter is None:
                 raise ModelingError(f"local_tp_source_placement_unsupported:{impl}")
             op = adapter(op, width=factor, role=role, group=group, partition=partition)
-            metadata = dict(op.metadata)
-        quant = _quant_for_op(model, metadata)
+        quant = _quant_for_op(model, op)
         m, k = int(op.local_shape[0]), int(op.local_shape[2])
-        op_scope = str(metadata.get("layer_scope") or scope or "target")
+        op_scope = _layer_scope(op) or scope or "target"
         op_peers = (peer_rows or {}).get((int(op.stage), op.op_id))
-        groups = max(1, int(metadata.get("matrix_groups", 1))) if partition == ROLE_GROUP_A else 1
+        groups = max(1, op.execution.lowering.matrix_groups.value_or(1)) if partition == ROLE_GROUP_A else 1
         if (partition == ROLE_GROUP_A and groups % factor != 0) or (
                 partition == ROLE_GROUP_B and k % factor != 0):
             raise ModelingError("local_tp_group_geometry_indivisible")
         counts = _row_counts(cohort_views, group, m // groups, op_peers)
         total_tok, pad_tok = sum(counts), max(counts, default=0)
         if total_tok <= 0:
-            rewritten.append(_empty_passthrough(op, metadata, factor))
+            rewritten.append(_empty_passthrough(op, factor))
             if op.op_id in paired_blocks:
                 matched = paired_blocks[op.op_id]
                 for extra_prod in matched.producers[1:]:
-                    rewritten.append(_empty_passthrough(extra_prod, dict(extra_prod.metadata), factor))
-                rewritten.append(_empty_passthrough(matched.down_op, dict(matched.down_op.metadata), factor))
+                    rewritten.append(_empty_passthrough(extra_prod, factor))
+                rewritten.append(_empty_passthrough(matched.down_op, factor))
             continue
         if op.op_id in paired_blocks:
             matched = paired_blocks[op.op_id]
@@ -1495,7 +1573,7 @@ def lower_local_projection_tp(
         rewritten.extend(_rewrite_single_projection(
             op, role=role, partition=partition, factor=factor, stride=stride,
             group=group, total_tok=total_tok, pad_tok=pad_tok, quant=quant,
-            op_scope=op_scope, by_id=by_id, users=users, metadata=metadata,
+            op_scope=op_scope, by_id=by_id, users=users,
             model=model, shared_gathers=shared_gathers,
         ))
     return tuple(rewritten)
@@ -1511,54 +1589,45 @@ def _synth_idle_block(
         z_pad = (0, int(tmpl.padded_shape[1]), int(tmpl.padded_shape[2]))
         z_launch = (0, int(tmpl.launch_shape[1]), int(tmpl.launch_shape[2]))
         return [replace(tmpl, requests=(), deps=dep_ids, local_shape=z_local, padded_shape=z_pad,
-                        launch_shape=z_launch, flops=0.0, matrix_flops=(), vector_ops=0.0,
+                        launch_shape=z_launch, flops=0.0, matrix_flops_typed=(), vector_ops=0.0,
                         hbm_bytes=0.0, mte2_bytes=0.0, mte3_bytes=0.0)]
     chain: list[OpSpec] = []
     act_dep_ids: list[str] = []
-    for prod, bcast in zip(paired.producers, paired.branch_casts):
+    for prod, bcast in zip(paired.producers, paired.branch_casts, strict=True):
         z_local = (0, int(prod.local_shape[1]), int(prod.local_shape[2]))
         z_pad = (0, int(prod.padded_shape[1]), int(prod.padded_shape[2]))
         z_launch = (0, int(prod.launch_shape[1]), int(prod.launch_shape[2]))
         z_prod = replace(prod, requests=(), deps=dep_ids, local_shape=z_local, padded_shape=z_pad,
-                         launch_shape=z_launch, flops=0.0, matrix_flops=(), vector_ops=0.0,
+                         launch_shape=z_launch, flops=0.0, matrix_flops_typed=(), vector_ops=0.0,
                          hbm_bytes=0.0, mte2_bytes=0.0, mte3_bytes=0.0)
         chain.append(z_prod)
         if bcast is not None:
             bc_rows = max(1, int(bcast.local_shape[0]))
-            bc_meta = tuple(sorted({
-                **dict(bcast.metadata), "local_tp_template_rows": bc_rows,
-            }.items(), key=lambda pair: pair[0]))
             bc_shape = (0, *tuple(int(d) for d in bcast.local_shape[1:]))
             z_bc = replace(bcast, requests=(), deps=(z_prod.op_id,),
                            local_shape=bc_shape, padded_shape=bc_shape,
                            launch_shape=bc_shape, semantic_shape=bc_shape,
-                           metadata=bc_meta)
+                           sharding=replace(bcast.sharding, local_tp_template_rows=Slot.of(bc_rows)))
             chain.append(z_bc)
             act_dep_ids.append(z_bc.op_id)
         else:
             act_dep_ids.append(z_prod.op_id)
     act_tmpl, pq_tmpl, down_tmpl = paired.act_op, paired.pre_quant, paired.down_op
     act_rows = max(1, int(act_tmpl.local_shape[0]))
-    act_meta = tuple(sorted({
-        **dict(act_tmpl.metadata), "local_tp_template_rows": act_rows,
-    }.items(), key=lambda pair: pair[0]))
     act_shape = (0, *tuple(int(d) for d in act_tmpl.local_shape[1:]))
     synth_act = replace(act_tmpl, requests=(), deps=tuple(act_dep_ids),
                         local_shape=act_shape, padded_shape=act_shape,
                         launch_shape=act_shape, semantic_shape=act_shape,
-                        metadata=act_meta)
+                        sharding=replace(act_tmpl.sharding, local_tp_template_rows=Slot.of(act_rows)))
     chain.append(synth_act)
     down_dep = synth_act.op_id
     if pq_tmpl is not None:
         pq_rows = max(1, int(pq_tmpl.local_shape[0]))
-        pq_meta = tuple(sorted({
-            **dict(pq_tmpl.metadata), "local_tp_template_rows": pq_rows,
-        }.items(), key=lambda pair: pair[0]))
         pq_shape = (0, *tuple(int(d) for d in pq_tmpl.local_shape[1:]))
         synth_pq = replace(pq_tmpl, requests=(), deps=(synth_act.op_id,),
                            local_shape=pq_shape, padded_shape=pq_shape,
                            launch_shape=pq_shape, semantic_shape=pq_shape,
-                           metadata=pq_meta)
+                           sharding=replace(pq_tmpl.sharding, local_tp_template_rows=Slot.of(pq_rows)))
         chain.append(synth_pq)
         down_dep = synth_pq.op_id
     dz_local = (0, int(down_tmpl.local_shape[1]), int(down_tmpl.local_shape[2]))
@@ -1566,26 +1635,31 @@ def _synth_idle_block(
     dz_launch = (0, int(down_tmpl.launch_shape[1]), int(down_tmpl.launch_shape[2]))
     synth_down = replace(down_tmpl, requests=(), deps=(down_dep,),
                          local_shape=dz_local, padded_shape=dz_pad, launch_shape=dz_launch,
-                         flops=0.0, matrix_flops=(), vector_ops=0.0,
+                         flops=0.0, matrix_flops_typed=(), vector_ops=0.0,
                          hbm_bytes=0.0, mte2_bytes=0.0, mte3_bytes=0.0)
     chain.append(synth_down)
     return chain
 
 
 def lower_local_projection_tp_cohort(
-    graphs: Mapping[int, Sequence[OpSpec]], *, model: Any, runtime: Any, machine: Any,
+    graphs: Mapping[int, Sequence[OpSpec]],
+    *,
+    model: ModelSpec,
+    runtime: Software,
+    machine: Hardware,
+    policy: PerLinearShardingPolicy | None = None,
 ) -> dict[int, tuple[OpSpec, ...]]:
     """Cohort-level local-TP rewrite using actual per-rank operator rows and idle synthesis."""
-    if not runtime.parallel.has_local_tp or not graphs:
+    if not graphs or (policy is None and not runtime.parallel.linear_sharding.placements):
         return {int(r): tuple(ops) for r, ops in graphs.items()}
     from mindie_agent.sim.prediction.topology import Topology
 
-    validate_local_projection_tp(SimpleNamespace(model=model, runtime=runtime, machine=machine))
+    _validate_local_projection_placement(machine, runtime.parallel)
     topo = Topology(machine, runtime.parallel)
     identifiers = [tuple(op.op_id for op in ops) for ops in graphs.values()]
     homogeneous = all(ids == identifiers[0] for ids in identifiers)
     ordered_occ: list[tuple[int, str]] = []
-    template_by_occ: dict[tuple[int, str], tuple[OpSpec, frozenset[str], int, int, Any]] = {}
+    template_by_occ: dict[tuple[int, str], tuple[OpSpec, frozenset[str], int, int, _PairedFfn | None]] = {}
     paired_down_keys: set[tuple[int, str]] = set()
     peer_rows: dict[tuple[int, str], dict[int, int]] = {}
     op_maps = {int(r): {op.op_id: op for op in ops} for r, ops in graphs.items()}
@@ -1597,11 +1671,10 @@ def lower_local_projection_tp_cohort(
             for dep in consumer.deps:
                 r_users.setdefault(dep, []).append(consumer.op_id)
         for idx, op in enumerate(seq):
-            meta = dict(op.metadata)
-            role = _role(meta)
-            if not role or meta.get("local_tp_applied"):
+            role = _role(op)
+            if not role or op.sharding.local_tp_applied.value_or(False):
                 continue
-            factor, stride = _effective_factor(op, role, meta, runtime, model)
+            factor, stride = _effective_factor(op, role, runtime, model, policy)
             if factor <= 1:
                 continue
             key = (int(op.stage), op.op_id)
@@ -1619,12 +1692,14 @@ def lower_local_projection_tp_cohort(
                     op, frozenset() if homogeneous else
                     frozenset(x.op_id for x in seq[idx + 1:]),
                     factor, stride, paired)
-            grp_div = max(1, int(meta.get("matrix_groups", 1))) if _partition_kind(role, meta) == ROLE_GROUP_A else 1
+            grp_div = max(1, op.execution.lowering.matrix_groups.value_or(1)) if _partition_kind(role, op) == ROLE_GROUP_A else 1
             tok_m = int(op.local_shape[0]) // grp_div
             for rk in topo.ranks(int(r), int(op.stage)):
                 peer_rows.setdefault(key, {})[int(rk)] = tok_m
-    ext_roots = tuple(dict.fromkeys(d for r0, ops in sorted(graphs.items()) for item in ops
-                                    for d in item.deps if d not in op_maps[int(r0)]))
+    ext_roots = tuple({
+        d: None for r0, ops in sorted(graphs.items()) for item in ops
+        for d in item.deps if d not in op_maps[int(r0)]
+    })
     augmented: dict[int, list[OpSpec]] = {int(r): list(ops) for r, ops in graphs.items()}
     prev_synth: dict[tuple[int, int], str] = {}
     for stage, op_id in ordered_occ:
@@ -1657,7 +1732,8 @@ def lower_local_projection_tp_cohort(
                 op_maps[r][synth.op_id] = synth
             prev_synth[(r, stage)] = chain[-1].op_id
     return {r: lower_local_projection_tp(ops, model=model, runtime=runtime, machine=machine,
-                                         replica=r, cohort_views={}, scope="target", peer_rows=peer_rows)
+                                         replica=r, cohort_views={}, scope="target", peer_rows=peer_rows,
+                                         policy=policy)
             for r, ops in augmented.items()}
 
 
@@ -1668,45 +1744,44 @@ _MMRS_PRODUCER_FAMILIES = frozenset({
     "gemm", "output_projection", "o_projection", "down_projection", "projection",
 })
 _FLOAT_DTYPES = frozenset({"bf16", "fp16"})
-_FLOAT_DTYPE_ALIASES = {"bfloat16": "bf16", "float16": "fp16"}
+_FLOAT_DTYPE_ALIASES = MappingProxyType({"bfloat16": "bf16", "float16": "fp16"})
 _MC2_OVERLAP_GROUP_AXES = frozenset({"tp", "local_tp"})
 _GEMM_SHAPE_RANK = 3
 _SINGLE_CHUNK = 1
 _MIN_TP_WORLD = 2
-_NO_PORTS: dict = {}
+_NO_PORTS: Mapping[str, str | int | Mapping[str | int, str | int]] = MappingProxyType({})
 
 
-def _canonical_mc2_dtype(raw) -> str:
+def _canonical_mc2_dtype(raw: str | None) -> str:
     norm = str(raw or "").strip().lower()
     return _FLOAT_DTYPE_ALIASES.get(norm, norm)
 
 
 def _native_float_gemm_dtypes(
-    gemm, gemm_meta: dict, *, comm_dtype: str | None = None,
+    gemm: OpSpec, *, comm_dtype: str | None = None,
 ) -> tuple[str, str] | None:
     """Return ``(compute_dtype, output_dtype)`` iff all GEMM operands are matching FP16/BF16."""
-    if int(gemm_meta.get("matrix_groups", 1) or 1) != 1:
+    if gemm.execution.lowering.matrix_groups.value_or(1) != 1:
         return None
-    pabi = getattr(gemm, "precision_abi", None)
+    pabi = gemm.precision_abi.value if gemm.precision_abi.present else None
     comp_dt = _canonical_mc2_dtype(
-        gemm_meta.get("compute_format")
-        or (getattr(pabi, "compute_dtype", None) if pabi is not None else None)
+        gemm.quant.compute_format.text_or("")
+        or (pabi.compute_dtype if pabi is not None else None)
         or gemm.dtype
-        or "bf16"
     )
     out_dt = _canonical_mc2_dtype(
-        gemm_meta.get("output_format")
-        or (getattr(pabi, "output_dtype", None) if pabi is not None else None)
+        gemm.quant.output_format.text_or("")
+        or (pabi.output_dtype if pabi is not None else None)
         or comp_dt
     )
     act_dt = _canonical_mc2_dtype(
-        gemm_meta.get("activation_format")
-        or (getattr(pabi, "input_dtype", None) if pabi is not None else None)
+        _activation_format(gemm, "")
+        or (pabi.input_dtype if pabi is not None else None)
         or comp_dt
     )
     weight_dt = _canonical_mc2_dtype(
-        gemm_meta.get("weight_format")
-        or (getattr(pabi, "weight_dtype", None) if pabi is not None else None)
+        gemm.quant.weight_format.text_or("")
+        or (pabi.weight_dtype if pabi is not None else None)
         or comp_dt
     )
     if (
@@ -1716,29 +1791,24 @@ def _native_float_gemm_dtypes(
         or weight_dt != comp_dt
     ):
         return None
-    for mf_dt, mf_val in getattr(gemm, "matrix_flops", ()) or ():
-        if mf_val and _canonical_mc2_dtype(mf_dt) != comp_dt:
-            return None
+    matrix_flops = tuple((term.dtype.value, term.flops) for term in gemm.matrix_flops_typed) or gemm.matrix_flops
+    if any(amount and _canonical_mc2_dtype(dtype) != comp_dt for dtype, amount in matrix_flops):
+        return None
     if comm_dtype and _canonical_mc2_dtype(comm_dtype) != comp_dt:
         return None
     return comp_dt, out_dt
 
 
-def _tp_world_size(comm_meta: dict, m_dim: int) -> int:
-    tok_global = int(comm_meta.get("tokens_global") or 0)
-    tok_local = int(comm_meta.get("tokens_local") or 0)
-    if tok_global > 0 and tok_local > 0 and tok_global % tok_local == 0:
-        return tok_global // tok_local
-    steps = int(comm_meta.get("steps") or 0)
+def _tp_world_size(comm: OpSpec, m_dim: int) -> int:
+    sharding = comm.sharding
+    steps = sharding.steps.value_or(0)
     if steps > 0 and m_dim % (steps + 1) == 0:
         return steps + 1
-    local_w = int(comm_meta.get("local_tp_width") or comm_meta.get("comm_group_size") or 0)
-    if local_w >= _MIN_TP_WORLD and m_dim % local_w == 0:
-        return local_w
-    return 0
+    width = sharding.local_tp_width.value_or(sharding.comm_group_size.value_or(len(sharding.group_ranks)))
+    return width if width >= _MIN_TP_WORLD and m_dim % width == 0 else 0
 
 
-def _gemm_dims(op) -> tuple[int, int, int] | None:
+def _gemm_dims(op: OpSpec) -> tuple[int, int, int] | None:
     shape = tuple(op.local_shape or op.semantic_shape or ())
     if len(shape) != _GEMM_SHAPE_RANK:
         return None
@@ -1748,69 +1818,54 @@ def _gemm_dims(op) -> tuple[int, int, int] | None:
     return m_dim, n_dim, k_dim
 
 
-def _build_mc2_contract(
-    *, abi: str, world: int, m_dim: int, k_dim: int, n_dim: int,
-    compute_dtype: str, output_dtype: str, ranks: tuple[int, ...] = (),
-) -> dict:
-    contract: dict = {
-        "abi": abi,
-        "world_size": world,
-        "m": m_dim,
-        "k": k_dim,
-        "n": n_dim,
-        "compute_dtype": compute_dtype,
-        "output_dtype": output_dtype,
-        "operand_dtype": compute_dtype if abi == "all_gather_matmul" else output_dtype,
-        "internal_chunks": _SINGLE_CHUNK,
-        "independent_buffers": True,
-        "independent_handles": True,
-    }
-    if ranks:
-        contract["ranks"] = ranks
-    return contract
-
-
 def _build_mc2_fused_op(
-    *, comm, gemm, comm_meta: dict, abi: str, recipe_id: str,
-    deps: tuple[str, ...], members: tuple[OpSpec, OpSpec], fold_region_metadata,
+    *,
+    comm: OpSpec,
+    gemm: OpSpec,
+    abi: str,
+    recipe_id: str,
+    deps: tuple[str, ...],
+    members: tuple[OpSpec, OpSpec],
 ) -> OpSpec | None:
+    from mindie_agent.sim.prediction.fusion_regions import fold_fusion_execution
+
     dims = _gemm_dims(gemm)
     if dims is None:
         return None
     m_dim, n_dim, k_dim = dims
-    world = _tp_world_size(comm_meta, m_dim)
+    world = _tp_world_size(comm, m_dim)
     if world < _MIN_TP_WORLD or m_dim % world != 0:
         return None
-    dtypes = _native_float_gemm_dtypes(gemm, dict(gemm.metadata), comm_dtype=comm.dtype)
+    dtypes = _native_float_gemm_dtypes(gemm, comm_dtype=comm.dtype)
     if dtypes is None:
         return None
     comp_dt, out_dt = dtypes
-    comm_axis = str(comm_meta.get("group_axis") or "")
-    ranks = tuple(int(r) for r in (comm_meta.get("group_ranks") or ()))
-    contract = _build_mc2_contract(
-        abi=abi, world=world, m_dim=m_dim, k_dim=k_dim, n_dim=n_dim,
-        compute_dtype=comp_dt, output_dtype=out_dt, ranks=ranks,
-    )
-    fused_meta = fold_region_metadata(
-        members,
-        primary_anchor_id=gemm.op_id,
-        extra=(
-            ("group_axis", comm_axis),
-            ("mc2_contract", contract),
-            ("fused_from", tuple(m.op_id for m in members)),
-            ("absorbed_source_ops", tuple(m.op_id for m in members)),
-            ("original_gemm_recipe", gemm.recipe),
-        ),
+    execution = fold_fusion_execution(gemm, members, implementation=recipe_id)
+    transport = replace(
+        execution.transport.value_or(TransportExecutionDeclaration()),
+        mc2_contract=Slot.of(Mc2MatrixDeclaration(
+            tokens_local=Slot.of(m_dim // world), internal_chunks=Slot.of(_SINGLE_CHUNK),
+            independent_buffers=Slot.of(True),
+        )),
     )
     return replace(
-        gemm, family=abi, recipe=recipe_id, deps=deps,
-        link_bytes=float(comm.link_bytes or 0.0), metadata=fused_meta,
+        gemm, family=abi, recipe=recipe_id, deps=deps, link_bytes=comm.link_bytes,
+        ports=replace(
+            gemm.ports,
+            input_shape=Slot.of((m_dim, k_dim if abi == "all_gather_matmul" else n_dim)),
+            output_shape=Slot.of((m_dim, n_dim) if abi == "all_gather_matmul" else (m_dim // world, n_dim)),
+        ),
+        quant=replace(gemm.quant, compute_format=Slot.of(op_enums.parse_numeric_format(comp_dt)), output_format=Slot.of(op_enums.parse_numeric_format(out_dt))),
+        sharding=replace(
+            gemm.sharding, group_axis=comm.sharding.group_axis, comm_group_size=Slot.of(world),
+            group_ranks=comm.sharding.group_ranks,
+        ),
+        execution=replace(execution, transport=Slot.of(transport)),
     )
 
 
-def tp_mc2_overlap_fusion(ops, source_dtype):
+def tp_mc2_overlap_fusion(ops: Sequence[OpSpec], source_dtype: str) -> list[OpSpec]:
     """Fuse TP or Local-TP ``allgather -> gemm`` and ``gemm -> reduce_scatter`` into MC2 ops."""
-    from mindie_agent.sim.prediction.fusion_regions import fold_region_metadata
     from mindie_agent.sim.prediction.rewrite_mhc_rules import users_map
     from mindie_agent.sim.prediction.values.rewrite import rewire_replacements
 
@@ -1822,8 +1877,8 @@ def tp_mc2_overlap_fusion(ops, source_dtype):
     for ag in ops:
         if ag.plan_required or ag.family != "allgather" or ag.op_id in removed:
             continue
-        ag_meta = dict(ag.metadata)
-        if str(ag_meta.get("group_axis") or "") not in _MC2_OVERLAP_GROUP_AXES:
+        axis = ag.sharding.group_axis
+        if (axis.value.value if axis.present else "") not in _MC2_OVERLAP_GROUP_AXES:
             continue
         ag_users = users.get(ag.op_id, [])
         if len(ag_users) != 1:
@@ -1833,14 +1888,13 @@ def tp_mc2_overlap_fusion(ops, source_dtype):
                 or gemm.family not in _AGMM_CONSUMER_FAMILIES
                 or gemm.stage != ag.stage or (gemm.stream or "") != (ag.stream or "")):
             continue
-        new_deps = tuple(dict.fromkeys(
-            dep for d in gemm.deps for dep in (ag.deps if d == ag.op_id else (d,))
-        ))
+        new_deps = tuple({
+            dep: None for d in gemm.deps for dep in (ag.deps if d == ag.op_id else (d,))
+        })
         fused = _build_mc2_fused_op(
-            comm=ag, gemm=gemm, comm_meta=ag_meta,
+            comm=ag, gemm=gemm,
             abi="all_gather_matmul", recipe_id="mc2_all_gather_matmul",
             deps=new_deps, members=(ag, gemm),
-            fold_region_metadata=fold_region_metadata,
         )
         if fused is not None:
             replacements[gemm.op_id] = fused
@@ -1850,8 +1904,8 @@ def tp_mc2_overlap_fusion(ops, source_dtype):
     for rs in ops:
         if rs.plan_required or rs.family != "reduce_scatter" or rs.op_id in removed:
             continue
-        rs_meta = dict(rs.metadata)
-        if str(rs_meta.get("group_axis") or "") not in _MC2_OVERLAP_GROUP_AXES or len(rs.deps) != 1:
+        axis = rs.sharding.group_axis
+        if (axis.value.value if axis.present else "") not in _MC2_OVERLAP_GROUP_AXES or len(rs.deps) != 1:
             continue
         gemm = by_id.get(rs.deps[0])
         if (gemm is None or gemm.plan_required or gemm.op_id in replacements
@@ -1860,10 +1914,9 @@ def tp_mc2_overlap_fusion(ops, source_dtype):
                 or users.get(gemm.op_id) != [rs.op_id]):
             continue
         fused = _build_mc2_fused_op(
-            comm=rs, gemm=gemm, comm_meta=rs_meta,
+            comm=rs, gemm=gemm,
             abi="matmul_reduce_scatter", recipe_id="mc2_matmul_reduce_scatter",
             deps=gemm.deps, members=(gemm, rs),
-            fold_region_metadata=fold_region_metadata,
         )
         if fused is not None:
             replacements[gemm.op_id] = fused

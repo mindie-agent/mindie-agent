@@ -17,16 +17,29 @@
 """
 import math
 from collections import defaultdict
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from typing import TypeVar
 
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, Slot
+from mindie_agent.sim.ir.workload_distribution import HandoffDemand
+from mindie_agent.sim.prediction.runtime.contracts import Event
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.hardware_links import MessageFlow
+from mindie_agent.sim.schema.json_wire import WireEncoder
+
+_Input = TypeVar("_Input")
+_Interval = tuple[int, int] | tuple[()]
+_Work = Mapping[str, float] | Iterable[tuple[str, float]]
+_RankBytes = Mapping[int, int] | Iterable[tuple[int, int]]
+_RankBuffers = Mapping[int, str] | Iterable[tuple[int, str]]
+_ReleaseEvents = Mapping[int, Event | Sequence[Event]] | Event | Sequence[Event]
+_ReceiveRank = tuple[str, int, int]
+_ReceivePool = tuple[int, int, tuple[int, ...]]
+_UINT64_MAX = (1 << 64) - 1
 
 
-def _non_negative_number(value, label):
-    # Out-of-scope Wave S-Global caller: pd_connector/connector.py:17,36,42,46
-    # (hop_startup_us/chunk_bytes); NEVER used by PDTransfer or PDHandoff.
+def _non_negative_number(value: _Input, label: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ModelingError(f"{label}_invalid:{value}")
     result = float(value)
@@ -35,7 +48,7 @@ def _non_negative_number(value, label):
     return result
 
 
-def _strict_positive_int(value, label):
+def _strict_positive_int(value: _Input, label: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise ModelingError(f"{label}_invalid:{value}")
     return value
@@ -55,10 +68,10 @@ class PDTransfer:
     component: str = "kv"
     source_version: int = 0
     destination_version: int = 0
-    source_heads: tuple[int, int] = ()
-    destination_heads: tuple[int, int] = ()
-    source_token_span: tuple[int, int] = ()
-    destination_token_span: tuple[int, int] = ()
+    source_heads: _Interval = ()
+    destination_heads: _Interval = ()
+    source_token_span: _Interval = ()
+    destination_token_span: _Interval = ()
     producer: str = ""
     output: str = ""
     #: Physical destination domain.  ``hbm`` is a decode NPU receive buffer;
@@ -68,77 +81,161 @@ class PDTransfer:
     destination_tier: str = "hbm"
     source_storage: str = ""
     destination_storage: str = ""
-    #: Exact integer half-open byte ranges ``[start, end)`` inside source/destination storage.
-    source_byte_range: tuple[int, int] = ()
-    destination_byte_range: tuple[int, int] = ()
+    #: Half-open bounds in each storage. Each row covers ``row_bytes`` bytes
+    #: at the respective stride within its bound.
+    source_byte_range: _Interval = ()
+    destination_byte_range: _Interval = ()
     source_scope: str = ""
     destination_scope: str = ""
-    page_padding_bytes: int = 0
+    row_count: int = 1
+    source_stride_bytes: int = 0
+    destination_stride_bytes: int = 0
+    tokens_per_row: int = 1
+    rail_id: int | str | None = None
+
+    @property
+    def row_bytes(self) -> int:
+        return self.payload_bytes // self.row_count
 
     @property
     def transport_bytes(self) -> int:
-        return self.payload_bytes + self.page_padding_bytes
+        return self.payload_bytes
 
-    def __post_init__(self):
+    def wire_fields(self, encode: WireEncoder) -> JsonObject:
+        return {
+            "source_rank": self.source_rank,
+            "destination_rank": self.destination_rank,
+            "payload_bytes": self.payload_bytes,
+            "transport_bytes": self.transport_bytes,
+            "source_stage": self.source_stage,
+            "destination_stage": self.destination_stage,
+            "source_layers": encode(self.source_layers),
+            "destination_layers": encode(self.destination_layers),
+            "component": self.component,
+            "source_version": self.source_version,
+            "destination_version": self.destination_version,
+            "source_heads": encode(self.source_heads),
+            "destination_heads": encode(self.destination_heads),
+            "source_token_span": encode(self.source_token_span),
+            "destination_token_span": encode(self.destination_token_span),
+            "producer": self.producer,
+            "output": self.output,
+            "destination_tier": self.destination_tier,
+            "source_storage": self.source_storage,
+            "destination_storage": self.destination_storage,
+            "source_byte_range": encode(self.source_byte_range),
+            "destination_byte_range": encode(self.destination_byte_range),
+            "row_count": self.row_count,
+            "row_bytes": self.row_bytes,
+            "source_stride_bytes": self.source_stride_bytes,
+            "destination_stride_bytes": self.destination_stride_bytes,
+            "source_scope": self.source_scope,
+            "destination_scope": self.destination_scope,
+            "tokens_per_row": self.tokens_per_row,
+            **({"rail_id": self.rail_id} if self.rail_id is not None else {}),
+        }
+
+    def __post_init__(self) -> None:
         if (isinstance(self.source_rank, bool)
                 or not isinstance(self.source_rank, int)
                 or isinstance(self.destination_rank, bool)
                 or not isinstance(self.destination_rank, int)):
             raise ModelingError("pd_transfer_requires_integer_ranks")
         _strict_positive_int(self.payload_bytes, "pd_transfer_payload_requires_positive_int_bytes")
-        if self.page_padding_bytes < 0:
-            raise ModelingError("pd_transfer_page_padding_requires_nonnegative_bytes")
-        for name in ("source_stage", "destination_stage"):
-            if (isinstance(getattr(self, name), bool)
-                    or not isinstance(getattr(self, name), int)
-                    or getattr(self, name) < 0):
-                raise ModelingError(f"pd_transfer_{name}_invalid")
-        for name in ("source_layers", "destination_layers"):
-            value = getattr(self, name)
-            if (not isinstance(value, tuple)
-                    or any(isinstance(layer, bool) or not isinstance(layer, int)
-                           or layer < 0 for layer in value)):
-                raise ModelingError(f"pd_transfer_{name}_invalid")
-        if not isinstance(self.component, str) or not self.component:
-            raise ModelingError("pd_transfer_component_invalid")
-        for name in ("source_version", "destination_version"):
-            value = getattr(self, name)
-            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-                raise ModelingError(f"pd_transfer_{name}_invalid")
-        for name in ("source_heads", "destination_heads",
-                     "source_token_span", "destination_token_span"):
-            value = getattr(self, name)
-            if value and (not isinstance(value, tuple) or len(value) != 2
-                          or any(isinstance(item, bool) or not isinstance(item, int)
-                                 or item < 0 for item in value)
-                          or value[0] > value[1]):
-                raise ModelingError(f"pd_transfer_{name}_invalid")
-        for name in ("producer", "output"):
-            value = getattr(self, name)
-            if not isinstance(value, str):
-                raise ModelingError(f"pd_transfer_{name}_invalid")
+        _strict_positive_int(self.row_count, "pd_transfer_row_count")
+        _strict_positive_int(self.tokens_per_row, "pd_transfer_tokens_per_row")
+        if self.payload_bytes > _UINT64_MAX or self.payload_bytes % self.row_count:
+            raise ModelingError("pd_transfer_invalid_row_payload")
+        for stride in (self.source_stride_bytes, self.destination_stride_bytes):
+            if (type(stride) is not int or not 0 <= stride <= _UINT64_MAX
+                    or (self.row_count > 1 and stride < self.row_bytes)):
+                raise ModelingError("pd_transfer_invalid_row_stride")
+        for name, value in (
+            ("source_stage", self.source_stage), ("destination_stage", self.destination_stage),
+            ("source_version", self.source_version), ("destination_version", self.destination_version),
+        ):
+            _validate_nonnegative_int(value, name)
+        for name, layers in (
+            ("source_layers", self.source_layers), ("destination_layers", self.destination_layers),
+        ):
+            _validate_layers(layers, name)
+        _validate_text(self.component, "component", nonempty=True)
+        for name, span in (
+            ("source_heads", self.source_heads), ("destination_heads", self.destination_heads),
+            ("source_token_span", self.source_token_span),
+            ("destination_token_span", self.destination_token_span),
+        ):
+            if span:
+                _validate_interval(span, name)
         if self.destination_tier not in {"hbm", "host"}:
             raise ModelingError(
                 f"pd_transfer_destination_tier_invalid:{self.destination_tier}")
-        for name in ("source_storage", "destination_storage",
-                     "source_scope", "destination_scope"):
-            value = getattr(self, name)
-            if not isinstance(value, str):
-                raise ModelingError(f"pd_transfer_{name}_invalid")
-        for name in ("source_byte_range", "destination_byte_range"):
-            value = getattr(self, name)
-            if not value:
-                continue
-            if (not isinstance(value, tuple) or len(value) != 2
-                    or any(isinstance(item, bool) or not isinstance(item, int)
-                           or item < 0 for item in value)
-                    or value[0] >= value[1]
-                    or (value[1] - value[0]) != self.payload_bytes):
-                raise ModelingError(f"pd_transfer_{name}_invalid")
+        for name, text in (
+            ("producer", self.producer), ("output", self.output),
+            ("source_storage", self.source_storage), ("destination_storage", self.destination_storage),
+            ("source_scope", self.source_scope), ("destination_scope", self.destination_scope),
+        ):
+            _validate_text(text, name)
+        for name, bounds, stride in (
+            ("source_byte_range", self.source_byte_range, self.source_stride_bytes),
+            ("destination_byte_range", self.destination_byte_range, self.destination_stride_bytes),
+        ):
+            if bounds:
+                extent = self.row_bytes + (self.row_count - 1) * stride
+                _validate_interval(bounds, name, extent=extent)
 
 
-@dataclass(frozen=True)
-class PDHandoff:
+def _validate_nonnegative_int(value: _Input, name: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ModelingError(f"pd_transfer_{name}_invalid")
+
+
+def _validate_layers(values: tuple[int, ...], name: str) -> None:
+    _validate_tuple(values, name)
+    for value in values:
+        _validate_nonnegative_int(value, name)
+
+
+def _validate_tuple(value: _Input, name: str) -> None:
+    if not isinstance(value, tuple):
+        raise ModelingError(f"pd_transfer_{name}_invalid")
+
+
+def _validate_text(value: _Input, name: str, *, nonempty: bool = False) -> None:
+    if not isinstance(value, str) or (nonempty and not value):
+        raise ModelingError(f"pd_transfer_{name}_invalid")
+
+
+def _validate_interval(span: tuple[int, int], name: str, *, extent: int | None = None) -> None:
+    _validate_tuple(span, name)
+    if len(span) != 2:
+        raise ModelingError(f"pd_transfer_{name}_invalid")
+    lo, hi = span
+    _validate_nonnegative_int(lo, name)
+    _validate_nonnegative_int(hi, name)
+    if lo > hi or (extent is not None and (hi > _UINT64_MAX or hi - lo != extent)):
+        raise ModelingError(f"pd_transfer_{name}_invalid")
+
+
+@dataclass(frozen=True, slots=True)
+class PDPortWork:
+    resource: str
+    amount: float
+
+
+@dataclass(frozen=True, slots=True)
+class _PDHandoffFields:
+    request_id: str
+    transfers: tuple[PDTransfer, ...]
+    memory_demands: tuple[PDPortWork, ...] = ()
+    receive_capacity_bytes: tuple[tuple[int, int], ...] = ()
+    receive_buffer_ids: tuple[tuple[int, str], ...] = ()
+    receive_pool_capacity_bytes: tuple[tuple[int, int], ...] = ()
+    receive_host_bytes: tuple[tuple[int, int], ...] = ()
+    demand: HandoffDemand | None = None
+
+
+class PDHandoff(_PDHandoffFields):
     """Actual request/rank/stage/chunk/destination-receive binding.
 
     ``transfers`` own the directed physical shards.  ``receive_capacity_bytes``
@@ -151,23 +248,50 @@ class PDHandoff:
     stay separate for both HBM and host domains.
     """
 
-    request_id: str
-    transfers: tuple[PDTransfer, ...]
-    memory_work: tuple[tuple[str, float], ...] = ()
-    receive_capacity_bytes: tuple[tuple[int, int], ...] = ()
-    receive_buffer_ids: tuple[tuple[int, str], ...] = ()
-    receive_pool_capacity_bytes: tuple[tuple[int, int], ...] = ()
-    receive_host_bytes: tuple[tuple[int, int], ...] = ()
+    __slots__ = ()
 
-    def __post_init__(self):
+    def __init__(
+        self,
+        request_id: str,
+        transfers: tuple[PDTransfer, ...],
+        memory_work: tuple[tuple[str, float], ...] | None = None,
+        receive_capacity_bytes: tuple[tuple[int, int], ...] = (),
+        receive_buffer_ids: tuple[tuple[int, str], ...] = (),
+        receive_pool_capacity_bytes: tuple[tuple[int, int], ...] = (),
+        receive_host_bytes: tuple[tuple[int, int], ...] = (),
+        demand: HandoffDemand | None = None,
+        *,
+        memory_demands: tuple[PDPortWork, ...] = (),
+    ) -> None:
+        if memory_work is not None:
+            memory_demands = tuple(PDPortWork(resource, amount) for resource, amount in memory_work)
+        _PDHandoffFields.__init__(
+            self, request_id, transfers, memory_demands, receive_capacity_bytes, receive_buffer_ids,
+            receive_pool_capacity_bytes, receive_host_bytes, demand,
+        )
+        self.__post_init__()
+
+    @property
+    def memory_work(self) -> tuple[tuple[str, float], ...]:
+        return tuple((row.resource, row.amount) for row in self.memory_demands)
+
+    def __post_init__(self) -> None:
         if not self.request_id:
             raise ModelingError("pd_handoff_requires_request_id")
-        if not self.transfers:
-            return
         if any(not isinstance(item, PDTransfer) for item in self.transfers):
             raise ModelingError("pd_handoff_transfer_record_invalid")
-        totals = defaultdict(int)
-        host_totals = defaultdict(int)
+        if self.demand is not None and (
+            not isinstance(self.demand, HandoffDemand)
+            or self.demand.request_id != self.request_id
+            or self.demand.receive_storage not in ("alias_final", "staging")
+            or self.demand.kv_transfer_bytes + self.demand.mandatory_terminal_state_bytes
+            != sum(item.payload_bytes for item in self.transfers)
+        ):
+            raise ModelingError(f"pd_handoff_demand_mismatch:{self.request_id}")
+        if not self.transfers:
+            return
+        totals: defaultdict[int, int] = defaultdict(int)
+        host_totals: defaultdict[int, int] = defaultdict(int)
         for item in self.transfers:
             if item.destination_tier == "host":
                 host_totals[item.destination_rank] += item.transport_bytes
@@ -185,11 +309,11 @@ class PDHandoff:
         buffers = dict(self.receive_buffer_ids)
         if len(buffers) != len(self.receive_buffer_ids):
             raise ModelingError("pd_handoff_duplicate_receive_buffer")
-        for rank, value in buffers.items():
+        for rank, buffer_id in buffers.items():
             if (isinstance(rank, bool) or not isinstance(rank, int)
-                    or not isinstance(value, str) or not value):
+                    or not isinstance(buffer_id, str) or not buffer_id):
                 raise ModelingError(
-                    f"pd_handoff_receive_buffer_invalid:{rank}:{value}")
+                    f"pd_handoff_receive_buffer_invalid:{rank}:{buffer_id}")
         for rank, value in capacities.items():
             if rank not in totals:
                 raise ModelingError(f"pd_handoff_capacity_without_destination:{rank}")
@@ -210,12 +334,16 @@ class PDHandoff:
             # C may legitimately be smaller than this call's F: that is a
             # real backpressure fact, not a record error.  The whole-message
             # submit refuses it with zero issue in submit_handoff().
-        for key, value in self.memory_work:
+        seen_resources: set[str] = set()
+        for key, amount in self.memory_work:
+            if key in seen_resources:
+                raise ModelingError(f"pd_duplicate_physical_port:{key}")
+            seen_resources.add(key)
             if not isinstance(key, str) or not key:
                 raise ModelingError("pd_handoff_memory_resource_invalid")
-            if not math.isfinite(float(value)) or float(value) < 0:
+            if not math.isfinite(amount) or amount < 0:
                 raise ModelingError(
-                    f"pd_handoff_memory_work_invalid:{key}:{value}")
+                    f"pd_handoff_memory_work_invalid:{key}:{amount}")
         host_capacity = dict(self.receive_host_bytes)
         if len(host_capacity) != len(self.receive_host_bytes):
             raise ModelingError("pd_handoff_duplicate_host_capacity")
@@ -234,12 +362,17 @@ class PDHandoff:
                     f"{rank}:{value}<{host_totals[rank]}")
 
     @classmethod
-    def build(cls, request_id, transfers, *, memory_work=(),
-              receive_capacity_bytes=None, receive_buffer_ids=None,
-              receive_pool_capacity_bytes=None, receive_host_bytes=None):
+    def build(
+        cls, request_id: str, transfers: Iterable[PDTransfer], *, memory_work: _Work = (),
+        receive_capacity_bytes: _RankBytes | None = None,
+        receive_buffer_ids: _RankBuffers | None = None,
+        receive_pool_capacity_bytes: _RankBytes | None = None,
+        receive_host_bytes: _RankBytes | None = None,
+        demand: HandoffDemand | None = None,
+    ) -> "PDHandoff":
         transfers = tuple(transfers)
-        totals = defaultdict(int)
-        host_totals = defaultdict(int)
+        totals: defaultdict[int, int] = defaultdict(int)
+        host_totals: defaultdict[int, int] = defaultdict(int)
         for item in transfers:
             if item.destination_tier == "host":
                 host_totals[item.destination_rank] += item.transport_bytes
@@ -264,11 +397,11 @@ class PDHandoff:
         else:
             buffers = tuple(sorted(
                 (int(rank), str(value)) for rank, value in receive_buffer_ids))
-        memory = (tuple(memory_work.items()) if isinstance(memory_work, Mapping)
+        memory: tuple[tuple[str, float], ...] = (tuple(memory_work.items()) if isinstance(memory_work, Mapping)
                   else tuple(memory_work))
         if receive_pool_capacity_bytes is None:
             buf_map = dict(buffers)
-            grouped_cap = defaultdict(int)
+            grouped_cap: defaultdict[str, int] = defaultdict(int)
             for rank, value in capacity:
                 buf_id = buf_map.get(rank, f"{request_id}:rank{rank}")
                 grouped_cap[buf_id] += value
@@ -295,66 +428,96 @@ class PDHandoff:
                 (int(rank), _strict_positive_int(value, "pd_handoff_host_capacity"))
                 for rank, value in receive_host_bytes))
         return cls(str(request_id), transfers, memory, capacity, buffers,
-                   pool_capacity, host)
+                   pool_capacity, host, demand)
 
     @property
-    def ranks(self):
+    def ranks(self) -> tuple[int, ...]:
         return tuple(sorted({item.source_rank for item in self.transfers}
                             | {item.destination_rank for item in self.transfers}))
 
-    def flows(self):
-        return tuple(MessageFlow(item.source_rank, item.destination_rank,
-                                 float(item.transport_bytes))
-                     for item in self.transfers)
+    def flows(self) -> tuple[MessageFlow, ...]:
+        return tuple(
+            MessageFlow(item.source_rank, item.destination_rank, float(item.transport_bytes),
+                        rail_id=Slot.of(item.rail_id) if item.rail_id is not None else EMPTY_SLOT)
+            for item in self.transfers
+        )
 
-    def hbm_transfers(self):
+    def hbm_transfers(self) -> tuple[PDTransfer, ...]:
         return tuple(item for item in self.transfers
                      if item.destination_tier == "hbm")
 
-    def host_transfers(self):
+    def host_transfers(self) -> tuple[PDTransfer, ...]:
         return tuple(item for item in self.transfers
                      if item.destination_tier == "host")
 
-    def capacity_for(self, rank):
+    def capacity_for(self, rank: int) -> float | None:
         for destination, value in self.receive_capacity_bytes:
             if destination == rank:
                 return float(value)
         return None
 
-    def resolved_receive_pools(self):
+    def resolved_receive_pools(self) -> tuple[dict[int, _ReceiveRank], dict[str, _ReceivePool]]:
         """Return per-destination bindings and per-pool aggregate footprints."""
         capacities = dict(self.receive_capacity_bytes)
         pool_capacities = dict(self.receive_pool_capacity_bytes)
         buffers = dict(self.receive_buffer_ids)
-        per_rank = {}
-        by_buffer = {}
+        per_rank: dict[int, _ReceiveRank] = {}
+        by_buffer: dict[str, _ReceivePool] = {}
         for destination, footprint in sorted(capacities.items()):
             buffer_id = buffers.get(
                 destination, f"{self.request_id}:rank{destination}")
             pool_cap = pool_capacities.get(destination, footprint)
             per_rank[destination] = (buffer_id, int(footprint), int(pool_cap))
-            entry = by_buffer.get(buffer_id)
-            if entry is None:
-                by_buffer[buffer_id] = [int(footprint), int(pool_cap), [destination]]
-            else:
-                entry[0] += int(footprint)
-                entry[2].append(destination)
-        return per_rank, {
-            buf_id: (vals[0], vals[1], tuple(vals[2]))
-            for buf_id, vals in by_buffer.items()
-        }
+            total, first_capacity, ranks = by_buffer.get(buffer_id, (0, pool_cap, ()))
+            by_buffer[buffer_id] = (total + footprint, first_capacity, (*ranks, destination))
+        return per_rank, by_buffer
 
 
-def _normalize_releases(release_events):
+def _normalize_releases(release_events: _ReleaseEvents | None) -> dict[int, tuple[Event, ...]] | None:
     """Return destination release events keyed by transport endpoint rank."""
     if release_events is None:
         return None
+    items: Iterable[tuple[int, Event | Sequence[Event]]]
     if isinstance(release_events, Mapping):
         items = release_events.items()
     else:
         items = ((1, release_events),)
-    result = {}
-    for rank, value in items:
-        result[int(rank)] = (tuple(value) if isinstance(value, (tuple, list))
-                             else (value,))
-    return result
+    return {int(rank): (value,) if isinstance(value, Event) else tuple(value)
+            for rank, value in items}
+
+
+@dataclass(frozen=True, slots=True)
+class PDLayerHandoff:
+    """An ordered encoder or prefill publication and its receiving device service."""
+
+    handoff: PDHandoff
+    published: Event
+    granted: Event
+    receiver_ready: Event
+    receive_work: tuple[PDPortWork, ...]
+
+
+def circular_kv_transfers(
+    key: PDTransfer, value: PDTransfer, *, capacity: int, offset: int,
+) -> tuple[PDTransfer, ...]:
+    """Split a circular source copy into descriptor ranges for the K and V planes."""
+    if (type(capacity) is not int or type(offset) is not int or not 0 <= offset < capacity
+            or key.component != "gqa_k" or value.component != "gqa_v"):
+        raise ModelingError("pd_invalid_circular_kv_copy")
+    transfers: list[PDTransfer] = []
+    for plane in (key, value):
+        if (plane.row_count != 1 or plane.payload_bytes > capacity
+                or not plane.source_byte_range or not plane.destination_byte_range):
+            raise ModelingError(f"pd_invalid_circular_kv_plane:{plane.component}")
+        base = plane.source_byte_range[0]
+        destination = plane.destination_byte_range[0]
+        first = min(plane.payload_bytes, capacity - offset)
+        for source_offset, count in ((offset, first), (0, plane.payload_bytes - first)):
+            if count:
+                transfers.append(replace(
+                    plane, payload_bytes=count,
+                    source_byte_range=(base + source_offset, base + source_offset + count),
+                    destination_byte_range=(destination, destination + count),
+                ))
+                destination += count
+    return tuple(transfers)

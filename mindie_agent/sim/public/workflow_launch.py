@@ -11,58 +11,132 @@
 """Translate solver and case launch facts through the runtime stack codecs."""
 from __future__ import annotations
 
-import json
-from collections.abc import Mapping
-from copy import deepcopy
-from typing import Any
+from collections.abc import Iterable, Mapping, MutableMapping
+from functools import partial
+from typing import TypeAlias, TypeGuard
 
-from .workflow_catalog import normalize_hardware_probe
+from mindie_agent.contracts.ir.capability import (
+    CapabilityGap,
+    ResolvedDeploymentBinding,
+)
+from mindie_agent.contracts.ir.types import DeploymentRole
+from mindie_agent.sim.compose.bindings import _CaseValue
+from mindie_agent.sim.ir.feature_plan import EngineFeatureEssenceIR
+from mindie_agent.sim.ir.physical_plan import PhysicalKernelPlan
+from mindie_agent.sim.ir.stack_protocol import SealedDeploymentDecoder, ServingStackAdapter
+from mindie_agent.sim.ir.total_values import JsonValue, Slot
+from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.stack import STACK_HOOKS, LaunchConfigIngress, RuntimeStackAdapter
+from mindie_agent.sim.solve import qualify_launch_binding
 
+from .workflow_catalog import normalize_hardware_probe, require_hardware
+
+DEFAULT_SERVING_STACK = STACK_HOOKS.get().default_stack_id
 LAUNCH_CONFIG_SCHEMA = "mindie-sim.launch-config/1"
+_AXES = ("tp", "dp", "ep", "pp", "dcp", "pcp")
+_ROLE_LABELS = {"pd_prefill": "prefill", "pd_decode": "decode", "colocated": "colocated"}
+_SCRIPT_LABELS = {
+    "launch_prefill.sh": "prefill", "launch_decode.sh": "decode",
+    "launch_proxy.sh": "proxy", "launch_colocated.sh": "colocated",
+}
+_LaunchValue: TypeAlias = _CaseValue | PhysicalKernelPlan | Iterable[ResolvedDeploymentBinding | _CaseValue]
+_LaunchFacts: TypeAlias = Mapping[str, _LaunchValue]
+_ServingAdapter: TypeAlias = ServingStackAdapter[LaunchConfigIngress]
 
 
-def _extract_launch_facts(plan_or_solution: Mapping[str, Any]) -> dict[str, Any]:
-    facts = deepcopy(dict(plan_or_solution))
-    rec = facts.get("recommended_deployment") or {}
+class StackAdapterUnshipped(ModelingError):
+    def __init__(self, stack: str) -> None:
+        self.gap = CapabilityGap(
+            gap_id=f"serving-stack:{stack}", code="STACK_ADAPTER_UNSHIPPED", gap_scope="framework_shipping",
+            stack_id=stack, stack_revision="", feature_or_knob="serving_stack_adapter",
+            reason=f"No shipped adapter supports the requested operation for {stack!r}",
+            remediation="Select a stack with a registered adapter for this operation.",
+        )
+        super().__init__(f"{self.gap.code}:{stack}")
+
+
+def _registered_stack(stack: str) -> RuntimeStackAdapter | _ServingAdapter:
+    try:
+        return STACK_HOOKS.get().get_adapter(stack)
+    except ModelingError as exc:
+        if str(exc).partition(":")[0] not in {"stack_not_registered", "requested_stack_invalid"}:
+            raise
+        raise StackAdapterUnshipped(stack) from exc
+
+
+def require_simulation_stack(stack: str, *, serving: bool = False) -> str:
+    adapter = _registered_stack(stack)
+    if not isinstance(adapter, RuntimeStackAdapter) or (serving and not isinstance(adapter, ServingStackAdapter)):
+        raise StackAdapterUnshipped(stack)
+    return adapter.capabilities().stack_id
+
+
+def _serving_stack(stack: str) -> _ServingAdapter:
+    adapter = _registered_stack(stack)
+    if not isinstance(adapter, ServingStackAdapter):
+        raise StackAdapterUnshipped(stack)
+    return adapter
+
+
+def _launch_fields(value: _LaunchValue) -> Mapping[str, _CaseValue]:
+    if isinstance(value, Mapping):
+        return value
+    raise TypeError(f"workflow_launch_expected_mapping:{type(value).__name__}")
+
+
+def _parallel_degree(value: _CaseValue) -> int:
+    if isinstance(value, (int, float, str, bytes, bytearray)):
+        return int(value)
+    raise TypeError(f"int() argument must be a string, a bytes-like object or a real number, not '{type(value).__name__}'")
+
+
+def _extract_launch_facts(plan_or_solution: _LaunchFacts) -> dict[str, _LaunchValue]:
+    facts = dict(plan_or_solution)
+    rec = _launch_fields(facts.get("recommended_deployment") or {})
     best = rec.get("best_configuration") or rec.get("best_colocated") or rec.get("best_pd")
     if best:
-        facts = {**facts, **best}
+        facts.update(_launch_fields(best))
 
-    if "machine" in facts and isinstance(facts.get("model"), Mapping):
-        par = (facts.get("runtime") or {}).get("parallel") or {}
+    model = facts.get("model")
+    if "machine" in facts and isinstance(model, Mapping):
+        runtime = _launch_fields(facts.get("runtime") or {})
+        par = _launch_fields(runtime.get("parallel") or {})
+        machine_sku = _launch_fields(facts["machine"]).get("sku")
         facts = {
-            "model_name": facts["model"].get("name") or "model",
-            "sku": facts["machine"].get("sku") or "Ascend910_9392",
-            "hardware": facts["machine"].get("sku") or "Ascend910_9392",
-            "tp": int((par or {}).get("tp") or 1),
-            "dp": int((par or {}).get("dp") or 1),
-            "ep": int((par or {}).get("ep") or 1),
-            "pp": int((par or {}).get("pp") or 1),
-            "dcp": int((par or {}).get("cp", par.get("dcp", 1))),
-            "pcp": int((par or {}).get("pcp") or 1),
+            "model_name": model.get("name") or "model",
+            "sku": machine_sku or facts.get("sku"),
+            "hardware_sku": facts.get("hardware_sku"),
+            "hardware": facts.get("hardware"),
+            "tp": _parallel_degree(par.get("tp") or 1),
+            "dp": _parallel_degree(par.get("dp") or 1),
+            "ep": _parallel_degree(par.get("ep") or 1),
+            "pp": _parallel_degree(par.get("pp") or 1),
+            "dcp": _parallel_degree(par.get("cp", par.get("dcp", 1))),
+            "pcp": _parallel_degree(par.get("pcp") or 1),
             "deployment_mode": facts.get("deployment_mode") or "colocated",
         }
 
-    nested_par = facts.get("parallel") or {}
+    nested_par = _launch_fields(facts.get("parallel") or {})
     for axis in _AXES:
         value = nested_par.get("cp", nested_par.get(axis)) if axis == "dcp" else nested_par.get(axis)
         if value is not None:
-            facts.setdefault(axis, int(value))
+            facts.setdefault(axis, _parallel_degree(value))
 
-    sku_val = str(
-        facts.get("sku")
-        or facts.get("hardware_sku")
-        or facts.get("hardware")
-        or "Ascend910_9392"
-    )
+    declared_sku = facts.get("sku") or facts.get("hardware_sku") or facts.get("hardware")
+    if not isinstance(declared_sku, str) or not declared_sku.strip():
+        raise ModelingError("workflow_launch_sku_required")
+    sku_val = declared_sku.strip()
+    facts["sku"] = sku_val
     hw = normalize_hardware_probe(sku_val)
     if hw["supported"]:
         facts["sku"] = hw["sku"]
         facts["hardware"] = hw["sku"]
         facts["hardware_sku"] = hw["sku"]
     else:
-        facts.setdefault("hardware", sku_val)
-        facts.setdefault("hardware_sku", sku_val)
+        if not facts.get("hardware"):
+            facts["hardware"] = sku_val
+        if not facts.get("hardware_sku"):
+            facts["hardware_sku"] = sku_val
     model_field = facts.get("model")
     if not facts.get("model_name"):
         facts["model_name"] = (
@@ -73,182 +147,177 @@ def _extract_launch_facts(plan_or_solution: Mapping[str, Any]) -> dict[str, Any]
     return facts
 
 
-def _inject_runtime_binding_into_script(
-    script: str,
-    runtime_binding: Mapping[str, Any] | None,
-) -> str:
-    if not runtime_binding:
-        return script
-    env_prefix_lines: list[str] = []
-    if runtime_binding.get("set_env_sh"):
-        env_prefix_lines.append(f'source "{runtime_binding["set_env_sh"]}"')
-    if runtime_binding.get("ascend_rt_visible_devices"):
-        env_prefix_lines.append(
-            f'export ASCEND_RT_VISIBLE_DEVICES="{runtime_binding["ascend_rt_visible_devices"]}"'
-        )
-    for env_key in ("hccl_socket_ifname", "gloo_socket_ifname", "tp_socket_ifname", "hccl_if_ip"):
-        if runtime_binding.get(env_key):
-            env_prefix_lines.append(f'export {env_key.upper()}="{runtime_binding[env_key]}"')
-    if runtime_binding.get("profiler_dir"):
-        env_prefix_lines.append(f'export VLLM_TORCH_PROFILER_DIR="{runtime_binding["profiler_dir"]}"')
+def _role_facts(facts: _LaunchFacts, role: DeploymentRole) -> dict[str, _LaunchValue]:
+    label = _ROLE_LABELS[role]
+    parallel = _launch_fields(facts.get(f"{label}_parallel") or {})
+    result = {**facts, **parallel}
+    if "cp" in parallel:
+        result["dcp"] = parallel["cp"]
+    if facts.get(f"{label}_sku"):
+        result["sku"] = facts[f"{label}_sku"]
+    return result
 
-    rendered = script
-    extra_flags: list[str] = []
-    if runtime_binding.get("host") and "--host " not in rendered:
-        extra_flags.append(f'--host {runtime_binding["host"]}')
-    if runtime_binding.get("port") and "--port " not in rendered:
-        extra_flags.append(f'--port {int(runtime_binding["port"])}')
-    if runtime_binding.get("served_model_name") and "--served-model-name " not in rendered:
-        extra_flags.append(f'--served-model-name "{runtime_binding["served_model_name"]}"')
-    if runtime_binding.get("trust_remote_code") and "--trust-remote-code" not in rendered:
-        extra_flags.append("--trust-remote-code")
-    if runtime_binding.get("enable_chunked_prefill") is True and "--enable-chunked-prefill" not in rendered:
-        extra_flags.append("--enable-chunked-prefill")
 
-    if extra_flags:
-        rendered = rendered.rstrip() + " \\\n  " + " \\\n  ".join(extra_flags) + "\n"
-    if env_prefix_lines:
-        marker = "set -euo pipefail\n"
-        block = "\n".join(env_prefix_lines) + "\n"
-        if marker in rendered:
-            rendered = rendered.replace(marker, marker + "\n" + block, 1)
-        else:
-            rendered = block + rendered
-    return rendered
+def _role_binding(binding: Mapping[str, _CaseValue], role: DeploymentRole) -> dict[str, _CaseValue]:
+    label = _ROLE_LABELS[role]
+    role_keys = _ROLE_LABELS.keys() | set(_ROLE_LABELS.values())
+    return {
+        **{key: value for key, value in binding.items() if key not in role_keys},
+        **_launch_fields(binding.get(label) or binding.get(role) or {}),
+    }
+
+
+def _launch_runtime_binding(
+    facts: _LaunchFacts, runtime_binding: Mapping[str, _CaseValue] | None, role: DeploymentRole,
+) -> dict[str, _CaseValue]:
+    return {
+        **_role_binding(_launch_fields(facts.get("runtime_binding") or {}), role),
+        **_launch_fields(facts.get(f"{_ROLE_LABELS[role]}_runtime_binding") or {}),
+        **_role_binding(runtime_binding or {}, role),
+    }
+
+
+def resolve_launch_binding(
+    stack: str, facts: _LaunchFacts, role: DeploymentRole, *, first_rank: int = 0,
+    runtime_binding: Mapping[str, _CaseValue] | None = None, policy: EngineFeatureEssenceIR | None = None,
+    available_abi_symbols: frozenset[str] = frozenset(), intent: str = "emit_launch",
+) -> ResolvedDeploymentBinding:
+    adapter = _serving_stack(stack)
+    role_facts = _role_facts(facts, role)
+    runtime = _launch_runtime_binding(facts, runtime_binding, role)
+    sku = role_facts["sku"]
+    if not isinstance(sku, str):
+        raise TypeError(f"workflow_launch_sku_invalid:{sku!r}")
+    hw = require_hardware(sku, "render_stack_launch_config")
+    arch = hw["arch"]
+    if not isinstance(arch, str):
+        raise ModelingError("workflow_launch_arch_required")
+    return qualify_launch_binding(
+        adapter, role_facts, role, arch=arch, first_rank=first_rank, runtime=runtime,
+        policy=policy, available_abi_symbols=available_abi_symbols, intent=intent,
+    )
+
+
+def audit_stack_launch(
+    script: str, candidate: Mapping[str, _CaseValue], *, stack: str,
+) -> Mapping[str, JsonValue]:
+    audit = STACK_HOOKS.get().inspect_vendor_launch(script, Slot.of(stack))
+    if audit.present:
+        return audit.value
+    adapter = _registered_stack(stack)
+    if not isinstance(adapter, RuntimeStackAdapter) or not (codec := adapter.launch_codec).present:
+        raise StackAdapterUnshipped(stack)
+    ingress = codec.value.parse_launch_config(script)
+    # Preserve the Python candidate mapping accepted by the registered codec.
+    audit_candidate: partial[Mapping[str, JsonValue]] = partial(codec.value.audit_launch_config)
+    return audit_candidate(ingress, candidate, candidate)
+
+
+def _is_mutable_launch_record(value: _CaseValue) -> TypeGuard[MutableMapping[str, _CaseValue]]:
+    return isinstance(value, MutableMapping)
+
+
+def _launch_record_field(
+    record: Mapping[str, _CaseValue], key: str,
+) -> MutableMapping[str, _CaseValue]:
+    value = record[key]
+    if not _is_mutable_launch_record(value):
+        raise TypeError(f"workflow_launch_expected_mutable_record:{key}")
+    return value
+
+
+def apply_launch_runtime_constraints(case: Mapping[str, _CaseValue], ingress: LaunchConfigIngress) -> None:
+    """Carry the launch's allocator cap and prefix cache policy across report Cases."""
+    runtime = _launch_record_field(case, "runtime")
+    runtime_details = _launch_fields(runtime["metadata"])
+    origins = dict(ingress.field_origins)
+    spine = _launch_fields(runtime_details["single_spine"])
+    inputs = _launch_fields(spine["contract_inputs"])
+    if "runtime_limits.gpu_memory_utilization" in origins:
+        runtime["gpu_memory_utilization"] = dict(ingress.runtime_limits)["gpu_memory_utilization"]
+        _launch_record_field(inputs, "field_origins")["gpu_memory_utilization"] = origins[
+            "runtime_limits.gpu_memory_utilization"
+        ]
+    if "enable_prefix_caching" in origins:
+        enabled = dict(ingress.raw_stack_flags)["enable_prefix_caching"]
+        runtime["prefix_cache_mode"] = "shared" if enabled else "private"
+        _launch_record_field(inputs, "requested_options")["enable_prefix_caching"] = enabled
+        _launch_record_field(inputs, "field_origins")["enable_prefix_caching"] = origins["enable_prefix_caching"]
+
+
+def report_launch_deployment_hint(ingress: LaunchConfigIngress) -> str | None:
+    hint = ingress.deployment_mode_hint
+    if hint.present:
+        return hint.value
+    if "single_process_launch" in dict(ingress.field_origins):
+        return "colocated"
+    return None
+
+
+def _launch_roles(mode: str) -> tuple[DeploymentRole, ...]:
+    if mode == "pd_disaggregated":
+        return ("pd_prefill", "pd_decode")
+    match mode:
+        case "colocated" | "pd_prefill" | "pd_decode":
+            return (mode,)
+    raise KeyError(mode)
+
+
+def _binding_rows(value: _LaunchValue) -> Iterable[_CaseValue | ResolvedDeploymentBinding]:
+    if isinstance(value, Iterable):
+        return value
+    raise TypeError(f"workflow_launch_expected_binding_rows:{type(value).__name__}")
 
 
 def render_stack_launch_config(
-    plan_or_solution: Mapping[str, Any],
-    *,
-    stack: str = "vllm-ascend",
-    runtime_binding: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Render runnable stack launch scripts without emitting invalid CLI flags."""
+    plan_or_solution: _LaunchFacts, *, stack: str = DEFAULT_SERVING_STACK,
+    runtime_binding: Mapping[str, _CaseValue] | None = None,
+    deployment_bindings: tuple[ResolvedDeploymentBinding, ...] = (),
+) -> dict[str, _CaseValue]:
+    """Emit and independently verify the serving adapter's launch artifacts."""
+    adapter = _serving_stack(stack)
     facts = _extract_launch_facts(plan_or_solution)
-    norm_stack = str(stack or "vllm-ascend").strip().lower().replace("_", "-")
-    dep_mode = str(facts.get("deployment_mode") or "colocated")
-    warnings: list[str] = []
-
-    if norm_stack in {"vllm-ascend", "vllm"}:
-        return _render_vllm(facts, dep_mode, runtime_binding)
-
-    model_target = str(
-        (runtime_binding or {}).get("model_path") or facts.get("model_path") or f"/weights/{facts['model_name']}"
-    )
-    tp = int(facts.get("tp") or 1)
-    dp = int(facts.get("dp") or 1)
-    ep = int(facts.get("ep") or 1)
-    pp = int(facts.get("pp") or 1)
-    if norm_stack == "sglang":
-        lines = [
-            "#!/usr/bin/env bash",
-            f"# Generated by mindie_sim workflow_facade (stack=sglang, sku={facts['sku']})",
-            "set -euo pipefail",
-            f'python3 -m sglang.launch_server --model-path "{model_target}" --device npu '
-            f"--tp-size {tp} --dp-size {dp} --pp-size {pp}"
-            + (f" --ep-size {ep}" if ep > 1 else ""),
-        ]
-        script_txt = "\n".join(lines) + "\n"
-        warnings.append("template_launch_sheet_verify_flags_on_target_sglang")
-        return {
-            "schema": LAUNCH_CONFIG_SCHEMA,
-            "stack": "sglang",
-            "deployment_mode": dep_mode,
-            "script": script_txt,
-            "scripts": {dep_mode: script_txt},
-            "codec_verified": False,
-            "runtime_binding_applied": bool(runtime_binding),
-            "warnings": warnings,
-        }
-
-    if norm_stack == "mindie-llm":
-        cfg_patch = {
-            "ModelDeployConfig": {
-                "ModelConfig": [
-                    {
-                        "modelName": facts["model_name"],
-                        "modelWeightPath": model_target,
-                        "worldSize": tp * dp * pp,
-                        "tp": tp,
-                        "dp": dp,
-                        "moe_ep": ep,
-                        "pp": pp,
-                    }
-                ]
-            }
-        }
-        script_txt = json.dumps(cfg_patch, indent=2, ensure_ascii=False) + "\n"
-        warnings.append("template_launch_sheet_verify_flags_on_target_mindie_llm")
-        return {
-            "schema": LAUNCH_CONFIG_SCHEMA,
-            "stack": "mindie-llm",
-            "deployment_mode": dep_mode,
-            "script": script_txt,
-            "scripts": {dep_mode: script_txt},
-            "config_patch": cfg_patch,
-            "codec_verified": False,
-            "runtime_binding_applied": bool(runtime_binding),
-            "warnings": warnings,
-        }
-
-    raise ValueError(f"Unsupported runtime stack for launch config rendering: {stack!r}")
-
-
-_AXES = ("tp", "dp", "ep", "pp", "dcp", "pcp")
-
-
-def _render_vllm(
-    facts: Mapping[str, Any], mode: str, runtime_binding: Mapping[str, Any] | None,
-) -> dict[str, Any]:
-    from mindie_agent.sim.stacks.registry import get_stack
-
-    codec = get_stack("vllm-ascend").launch_codec
-    roles = {"prefill": "pd_prefill", "decode": "pd_decode"} if mode == "pd_disaggregated" else {mode: mode}
-    global_binding = facts.get("runtime_binding") or {}
-    caller_binding = runtime_binding or {}
-    scripts = {}
-    warnings = []
-    binding_applied = False
-    for label, role in roles.items():
-        short_role = role.removeprefix("pd_")
-        role_facts = {
-            **facts, **(facts.get(f"{short_role}_parallel") or {}),
-            "deployment_mode": role, "role": role,
-        }
-        role_parallel = facts.get(f"{short_role}_parallel") or {}
-        if "cp" in role_parallel:
-            role_facts["dcp"] = role_parallel["cp"]
-        sku = facts.get(f"{short_role}_sku") or facts["hardware_sku"]
-        role_facts["hardware_sku"] = normalize_hardware_probe(sku)["sku"]
-        binding = {
-            **_role_binding(global_binding, short_role, role),
-            **(facts.get(f"{short_role}_runtime_binding") or {}),
-            **_role_binding(caller_binding, short_role, role),
-        }
-        if binding.get("model_path"):
-            role_facts["model_ref"] = binding["model_path"]
-        script = codec.render_launch_config(role_facts)
-        script = _inject_runtime_binding_into_script(script, binding)
-        ingress = codec.parse_launch_config(script)
-        parallel = ingress.parallel
-        rendered = (parallel.tp, parallel.dp, parallel.ep, parallel.pp, parallel.dcp, parallel.pcp)
-        expected = tuple(int(role_facts.get(axis) or 1) for axis in _AXES)
-        if expected != rendered:
-            warnings.append(f"launch_codec_axis_mismatch:{label}:expected={expected}:rendered={rendered}")
-        if role.startswith("pd_") and ingress.deployment_mode_hint != role:
-            warnings.append(f"launch_codec_role_mismatch:{label}:rendered={ingress.deployment_mode_hint}")
-        scripts[label] = script
-        binding_applied |= bool(binding)
+    mode = str(facts.get("deployment_mode") or "colocated")
+    if not deployment_bindings:
+        sealed = plan_or_solution.get("resolved_deployment_bindings")
+        if sealed:
+            if not isinstance(adapter, SealedDeploymentDecoder):
+                raise StackAdapterUnshipped(stack)
+            decode: partial[ResolvedDeploymentBinding] = partial(adapter.decode_deployment_binding)
+            deployment_bindings = tuple(decode(row) for row in _binding_rows(sealed))
+        elif bindings := plan_or_solution.get("deployment_bindings"):
+            deployment_bindings = _bound_deployments(bindings)
+    runtime_by_role: dict[str, dict[str, _CaseValue]] = {}
+    if not deployment_bindings:
+        resolved = []
+        first_rank = 0
+        for role in _launch_roles(mode):
+            binding = resolve_launch_binding(stack, facts, role, first_rank=first_rank, runtime_binding=runtime_binding)
+            if runtime := _launch_runtime_binding(facts, runtime_binding, role):
+                runtime_by_role[role] = runtime
+            resolved.append(binding)
+            first_rank += len(binding.ordered_ranks)
+        deployment_bindings = tuple(resolved)
+    plan = plan_or_solution.get("serving_plan") or plan_or_solution
+    options = {"runtime_by_role": runtime_by_role} if runtime_by_role else {}
+    # Legacy solver results can carry resolved binding instances alongside the wire fields.
+    emit: partial[dict[str, str]] = partial(adapter.emit_launch_bundle)
+    verify: partial[Mapping[str, JsonValue]] = partial(adapter.verify_launch_bundle)
+    scripts = emit(plan, deployment_bindings, **options)
+    verification = verify(scripts, plan, deployment_bindings, **options)
     return {
-        "schema": LAUNCH_CONFIG_SCHEMA, "stack": "vllm-ascend", "deployment_mode": mode,
-        "script": next(iter(scripts.values())), "scripts": scripts,
-        "codec_verified": not warnings, "runtime_binding_applied": binding_applied, "warnings": warnings,
+        "schema": LAUNCH_CONFIG_SCHEMA, "stack": require_simulation_stack(stack, serving=True),
+        "deployment_mode": mode, "script": next(iter(scripts.values())),
+        "scripts": {_SCRIPT_LABELS.get(key, key): script for key, script in scripts.items()},
+        "artifacts": scripts, "codec_verified": True, "runtime_binding_applied": bool(runtime_binding),
+        "warnings": [], **verification,
     }
 
 
-def _role_binding(binding: Mapping[str, Any], label: str, role: str) -> dict[str, Any]:
-    return {
-        **{key: value for key, value in binding.items()
-           if key not in {"prefill", "decode", "pd_prefill", "pd_decode", "colocated"}},
-        **(binding.get(label) or binding.get(role) or {}),
-    }
+def _bound_deployments(value: _LaunchValue) -> tuple[ResolvedDeploymentBinding, ...]:
+    bindings: list[ResolvedDeploymentBinding] = []
+    for row in _binding_rows(value):
+        if not isinstance(row, ResolvedDeploymentBinding):
+            raise TypeError("workflow_launch_expected_resolved_deployment_bindings")
+        bindings.append(row)
+    return tuple(bindings)

@@ -20,21 +20,30 @@
 """
 from __future__ import annotations
 
+import json
 from copy import deepcopy
 from dataclasses import replace
-import json
 from pathlib import Path
 
-import pytest
-
 from mindie_agent.sim import operator_costs, target_graphs
-from mindie_agent.sim.prediction.network.cost import CostModel
-from mindie_agent.sim.prediction.engine import Allocation, Engine, Resource
-from mindie_agent.sim.prediction.execution.runner import Execution
+from mindie_agent.sim.hub.abi_resolver import DefaultAbiCapabilityResolver, load_cann_abi_snapshot
+from mindie_agent.sim.ir.bindings import LayerQuantBinding, validate_executable_abi
+from mindie_agent.sim.ir.domain_types import AbiPinBinding, KernelId, SymbolName
+from mindie_agent.sim.ir.hub_contracts import StackBindingPolicy
+from mindie_agent.sim.ir.leaf_specs import AttentionKernelSpec, ContextParallelParams
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+from mindie_agent.sim.ir.op_execution_contracts import (
+    NativeAttentionContract,
+    OpAttentionContract,
+    OpExecutionContract,
+)
+from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.prediction.engine import Engine, Resource
+from mindie_agent.sim.prediction.frontend.sparse_mla_builders import (
+    IMPLEMENTATION as SPARSE_META_IMPL,
+)
 from mindie_agent.sim.prediction.mechanism import Geometry
-from mindie_agent.sim.prediction.operators.recipe_book import build_recipe_book, recipe_book_from_mapping
-from mindie_agent.sim.prediction.program import RecipeBook, RecipeContext
-from mindie_agent.sim.prediction.operators.sparse_indexer.sparse_mla_metadata import IMPLEMENTATION as SPARSE_META_IMPL
+from mindie_agent.sim.prediction.program.binding import RecipeContext
 from mindie_agent.sim.prediction.structure import parse_case
 from mindie_agent.sim.schema.operators import OpSpec
 
@@ -46,8 +55,6 @@ MQSMLA_FORMATS = {
 }
 PAGED_MLA_IMPL = "ascend_paged_mla_decode_arch35"
 PAGED_MLA_BUFFERS = {"l1": 516096, "l0a": 65536, "l0b": 65536, "l0c": 262144, "ub": 241920}
-PAGED_MLA_MEM_IMPL = "ascend_paged_mla_decode_arch22"
-PAGED_MLA_MEM_BUFFERS = {"l1": 516096, "l0a": 65536, "l0b": 65536, "l0c": 131072, "ub": 174080}
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 _PAGED_MLA_CASE = (
@@ -65,6 +72,58 @@ _INDEXED_QUANT_CASE = (
     / "examples/cases/high-concurrency-20261030/matrix-extension/"
     "a3_glm53flash_tp16_aclgraph_c32.json"
 )
+
+
+def resolve_attention_abi(hw, family, phase, *, symbol=None):
+    """Resolve a sealed catalog entry for a synthetic operator fixture."""
+    from mindie_agent.sim.schema.abi import AbiQueryKey, OperandPortSig
+
+    node = LogicalOpNode(family, family, 0, phase, (), (), (), (), "attention")
+    snapshot = load_cann_abi_snapshot(hw.soc_arch)
+    policy = StackBindingPolicy(
+        "operator_fixture", phase, "colocated", caller_pins=(AbiPinBinding(family, KernelId(symbol)),) if symbol else (),
+    )
+    query = None
+    if symbol is not None:
+        from mindie_agent.sim.backends.abi_registry import default_abi_registry
+        entry = default_abi_registry().lookup(symbol, hw.soc_arch, available_only=False)[0]
+        def _sig(token: str) -> OperandPortSig:
+            parts = token.split(":")
+            role = parts[0] if parts and parts[0] else "x"
+            dtype = parts[1] if len(parts) > 1 and parts[1] else "bf16"
+            layout = parts[2] if len(parts) > 2 and parts[2] else "ND"
+            quant = parts[3] if len(parts) > 3 and parts[3] else "none"
+            group = tuple(int(v) for v in parts[4].split("x") if v) if len(parts) > 4 and parts[4] else ()
+            scale = parts[5] if len(parts) > 5 and parts[5] else "none"
+            if role == "weight_uk":
+                shape = (16, 128, 128)
+            elif role in {"kv_cache_ref", "kr_cache_ref"}:
+                shape = (1, 128, 512 if role == "kv_cache_ref" else 64)
+            elif role == "query_out":
+                shape = (1, 16, 128)
+            else:
+                shape = (1, 1024)
+            return OperandPortSig.create(role, dtype, layout, False, shape, quant, group, scale, ())
+        operands = tuple(_sig(tok) for tok in entry.dtype_tuple[0]) if entry.dtype_tuple else ()
+        outputs = tuple(_sig(tok) for tok in entry.allowed_output_tuples[0]) if entry.allowed_output_tuples else ()
+        ver = snapshot.cann_version
+        query = AbiQueryKey.create(
+            soc_arch=hw.soc_arch, sku_id=hw.canonical_sku, abi_id=symbol, graph_motif=entry.graph_motif,
+            model_scope="target", draft_quant_mode="none", pr_track="shipping", operands=operands, outputs=outputs,
+            rank_placement="local", world_size=1, comm_group_id="none", comm_domain_width=1, comm_dtype="none",
+            reduction_kind="none", activation_kind="none", activation_params=(), has_bias=False,
+            has_active_mask=False, dispatch_quant_mode=-1, shared_experts_per_rank=0, top_k=0,
+            moe_expert_num=0, qk_rope_head_dim=0, mla_variant="none", sfa_dcp_active=False, pcp_size=1,
+            kv_cache_dtype="none", has_kpool_indexer=False, dcp_size=1, is_act_and_mul=False,
+            enabled_stack_passes=frozenset(),
+            stack_or_cann_version=ver if isinstance(ver, str) else ver.raw_version,
+        )
+    binding = DefaultAbiCapabilityResolver().resolve_abi(
+        logical_op=node, hw=hw, cann_abi_snapshot=snapshot,
+        stack_policy=policy, quant_binding=LayerQuantBinding(0, "bf16", "bf16", "bf16", "bf16", "bf16", "curated_checkpoint"),
+        requested_layout="PA_BSND", abi_query=Slot.of(query),
+    )
+    return validate_executable_abi(binding)
 
 
 def hardware_case() -> dict:
@@ -172,7 +231,7 @@ def recurrent_case():
     return replace(
         parsed,
         model=replace(parsed.model, layers=1, layer_plans=(layer,)),
-        runtime=replace(parsed.runtime, pp_layer_partition=(1,)),
+        runtime=replace(parsed.runtime, pp_layer_partition=Slot.of((1,))),
     )
 
 
@@ -209,69 +268,29 @@ def gqa_decode_hardware(*, units: int = 4) -> dict:
     }
 
 
-def gqa_decode_op(requests, *, heads=4, kv_heads=2, dim=8, recipe=RECIPE_ID, **metadata_overrides):
-    """Build a staged GQA decode ``OpSpec`` from ``(query, context)`` pairs."""
-    metadata = {
-        "requests": tuple(requests),
-        "query_heads": heads,
-        "kv_heads": kv_heads,
-        "head_dim": dim,
-        "query_dtype": "bf16",
-        "kv_dtype": "bf16",
-        "causal": True,
-        "window": 0,
-        "cp": 1,
-    }
-    metadata.update(metadata_overrides)
+def gqa_decode_op(requests, *, heads=4, kv_heads=2, dim=8, recipe=RECIPE_ID,
+                  query_dtype="bf16", kv_dtype="bf16", causal=True, window=0, cp=1):
+    """Build a staged GQA decode operator from query and history lengths."""
+    requests = tuple(requests)
     tokens = sum(query for query, _ in requests)
     length = max((context + query for query, context in requests), default=0)
     shape = (tokens, length, heads, dim)
+    geometry = AttentionKernelSpec(
+        variant="gqa_decode", phase="decode", batch_size=len(requests), query_tokens=tokens,
+        num_q_heads=heads, num_kv_heads=kv_heads, head_dim=dim, v_head_dim=dim,
+        sequences=tuple((query, context + query) for query, context in requests),
+        query_dtype=query_dtype, kv_dtype=kv_dtype, causal=causal, window_size=window,
+        cp=Slot.of(ContextParallelParams(1, cp)) if cp > 1 else Slot(),
+    )
     return OpSpec(
-        "gqa_decode",
-        "attention",
-        "decode",
-        0,
-        0,
-        tuple(f"r{index}" for index in range(len(requests))),
-        shape,
-        shape,
-        shape,
-        shape,
-        recipe=recipe,
-        dtype="bf16",
-        metadata=(("gqa_decode", metadata),),
+        "gqa_decode", "attention", "decode", 0, 0,
+        tuple(f"r{index}" for index in range(len(requests))), shape, shape, shape, shape,
+        recipe=recipe, dtype=query_dtype, execution=OpExecutionContract(
+            attention=OpAttentionContract(attention_contract=Slot.of(NativeAttentionContract(
+                SymbolName("aclnnFusedInferAttentionScore"), geometry,
+            ))),
+        ),
     )
-
-
-def gqa_decode_run(op, recipe=None, *, units=4, ready=0.0, external=None, raw_case=None):
-    """Execute one staged GQA decode op directly on ``Engine``."""
-    recipe = recipe or recipe_book_from_mapping(
-        {"programs": {"gqa_decode": {"kind": RECIPE_ID}}}
-    ).programs["gqa_decode"]
-    case = parse_case(raw_case or gqa_decode_hardware(units=units))
-    execution = Execution(
-        case,
-        CostModel(case),
-        recipes=build_recipe_book({RECIPE_ID: recipe}),
-        trace_limit=20000,
-    )
-    prepared, _ = execution.prepare(op)
-    context = execution._context(prepared, 0, "none")
-    start = execution.engine.submit("input_ready", release=ready)
-    if external:
-        execution.engine.submit(
-            "external",
-            external["work"],
-            placement=external["placement"],
-            owner="external",
-        )
-    end = recipe.lower(context).start(execution.engine, "gqa", start)
-    before = {}
-    if ready:
-        execution.engine.advance(horizon=ready)
-        before = {name: value for name, value in execution.engine.serviced.items() if value}
-    execution.engine.advance(until=(end,))
-    return execution.engine, end, before, context, recipe
 
 
 def paged_mla_case(splits: int = 1) -> dict:
@@ -298,76 +317,6 @@ def paged_mla_execute(raw, op):
     assert not row["service_before_input"] and row["live_tasks"] == 0
     assert all(abs(n) < 1e-7 for n in row["remaining_buffers"].values())
     return row
-
-
-def paged_mla_membase_run(raw: dict, *, supply: float = 1, trace: int = 0):
-    """Execute one MemBase paged-MLA dispatch record and verify service conservation."""
-    cores = raw["cores"]
-    units = {
-        r: cores * (2 if r in ("vector", "mte2_aiv", "mte3") else 1)
-        for r in ("hbm", "vector", "cube", "mte1", "mte2_aic", "mte2_aiv", "mte3", "fixpipe")
-    }
-    units["hbm"] = 1
-    rates = {r: 1e9 * supply for r in units}
-    rates["cube"] = 1
-    pu = {p: cores * (2 if p == "ub" else 1) for p in PAGED_MLA_MEM_BUFFERS}
-    op = OpSpec(
-        "mla",
-        "attention",
-        "decode",
-        0,
-        0,
-        (),
-        (),
-        (),
-        (),
-        (),
-        recipe=PAGED_MLA_MEM_IMPL,
-        source_boundary="kernel",
-        metadata=(
-            (
-                "paged_mla_geometry",
-                {
-                    "contexts": tuple(raw["contexts"]),
-                    "heads": raw["heads"],
-                    "page_size": 128,
-                    "dispatch": raw,
-                },
-            ),
-        ),
-    )
-    planner = recipe_book_from_mapping(
-        {"lowerings": {"paged_mla_attention": {"implementation": PAGED_MLA_MEM_IMPL}}}
-    ).recipes[PAGED_MLA_MEM_IMPL]
-    plan = planner.build(op, Geometry(cores, units, PAGED_MLA_MEM_BUFFERS, pu))
-    engine = Engine(
-        [Resource(r, v, units=units[r]) for r, v in rates.items()],
-        pools=PAGED_MLA_MEM_BUFFERS,
-        pool_units=pu,
-        trace_limit=trace,
-    )
-    ctx = RecipeContext(
-        plan.work.apply(op),
-        {},
-        {r: r for r in rates},
-        rates,
-        cores,
-        resource_units=units,
-        compute_peaks={"bf16": 1e12 * supply},
-        pool_names={p: p for p in PAGED_MLA_MEM_BUFFERS},
-        pool_capacities=PAGED_MLA_MEM_BUFFERS,
-        pool_units=pu,
-    )
-    ready = engine.submit("input", release=7)
-    done = plan.lower(ctx).start(engine, "mla", ready)
-    engine.advance(horizon=7)
-    assert not any(engine.serviced.values())
-    engine.advance(until=(done,))
-    for role, amount in ctx.bind(plan.work).items():
-        assert engine.serviced[role] == pytest.approx(amount, rel=1e-12)
-    assert not any(engine.allocated.values())
-    assert engine.summary()["live_tasks"] == engine.summary()["live_programs"] == 0
-    return plan, engine, done.time - 7
 
 
 def mqsmla_case():
@@ -402,7 +351,7 @@ def indexed_quant_ops(raw, batch: int = 1, query: int = 1, context: int = 4096):
         for op in target_graphs(
             raw, scope="body", phase="decode", tokens=query, context=context, sequences=batch
         )[0]
-        if dict(op.metadata).get("program_kind") == "indexed_attention"
+        if op.execution.lowering.program_kind.value_or(None) == "indexed_attention"
     ]
 
 
@@ -449,7 +398,6 @@ __all__ = [
     "declared_case",
     "gqa_decode_hardware",
     "gqa_decode_op",
-    "gqa_decode_run",
     "hardware_case",
     "indexed_quant_case",
     "indexed_quant_ops",
@@ -459,7 +407,7 @@ __all__ = [
     "paged_mla_attention",
     "paged_mla_case",
     "paged_mla_execute",
-    "paged_mla_membase_run",
     "recurrent_case",
+    "resolve_attention_abi",
     "sparse_mla_metadata_raw_case",
 ]

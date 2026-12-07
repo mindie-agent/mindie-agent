@@ -20,12 +20,28 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Hashable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from itertools import chain
+from types import MappingProxyType
+from typing import (
+    TYPE_CHECKING,
+    Generic,
+    Protocol,
+    TypeAlias,
+    TypedDict,
+    TypeGuard,
+    TypeVar,
+    runtime_checkable,
+)
 
 from mindie_agent.sim.backends.ascend import A5_POD_RANKS_PER_NODE
+from mindie_agent.sim.backends.ascend_channels import is_ub_direct_protocol
+from mindie_agent.sim.ir.op_semantics import CollectiveSemantics
+from mindie_agent.sim.ir.total_values import JsonNull, JsonValue, Slot
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.hardware_links import CollectiveBandSpec
+from mindie_agent.sim.schema.operators import OpSpec
 
 from ..engine import Allocation, Resource
 from .ports import (
@@ -39,6 +55,148 @@ from .ports import (
     sdma_flow_resource_name,
 )
 from .transport import chunk_count, chunk_size_at
+
+if TYPE_CHECKING:
+    from mindie_agent.sim.ir import RuntimeEnvSemantics
+    from mindie_agent.sim.schema.hardware import Hardware
+    from mindie_agent.sim.schema.hardware_links import Link
+    from mindie_agent.sim.schema.parallel import ReshardAction
+
+    from ..engine import Engine, Event
+
+class _CollectiveTopology(Protocol):
+    @property
+    def machine(self) -> Hardware: ...
+
+    @property
+    def links(self) -> Mapping[str, Link]: ...
+
+    @property
+    def namespace(self) -> str: ...
+
+    @property
+    def runtime_env(self) -> RuntimeEnvSemantics | None: ...
+
+    @property
+    def _has_primitive_table(self) -> bool: ...
+
+    def scope_for_group(self, ranks: tuple[int, ...], /) -> str: ...
+    def _package_key(self, rank: int, /) -> tuple[int, int]: ...
+    def link_protocol_bands(self, link_name: str, /) -> Sequence[CollectiveBandSpec]: ...
+    def link_scope(self, name: str, /) -> str: ...
+    def link_rail(self, link_name: str, /) -> int | str: ...
+    def route(
+        self, source: int, destination: int, /, *, rail_id: int | str | None = None,
+    ) -> Sequence[tuple[str, int, int]]: ...
+    def lowered_hop(self, link_name: str, source: int, destination: int, /) -> LoweredHop: ...
+    def p18_matched_startup_us(self, collective: str, group: tuple[int, ...], /, *, stack: str) -> float: ...
+    def p19_matched_duplex_startup_us(self, collective: str, group: tuple[int, ...], /, *, stack: str) -> float: ...
+    def collective_device_step_us(
+        self, collective: str, group: tuple[int, ...], /, *, alpha_us: float, stack: str,
+        phase_count: int, total_rounds: int, startup_scope: str,
+    ) -> float: ...
+    def collective_eager_host_sync_us(self, group: tuple[int, ...], /, *, phase_count: int) -> float: ...
+    def declared_device_startup_us(self, collective: str, group: tuple[int, ...], /) -> float: ...
+    def p18_allreduce_rate_applies(
+        self, collective: str, group: tuple[int, ...], /, *, algorithm: str, scope: str,
+    ) -> bool: ...
+    def matched_hop_service_rate_bytes_per_ms(
+        self, link_name: str, /, *, collective: str, group: tuple[int, ...], algorithm: str, scope: str,
+    ) -> tuple[float, float | None]: ...
+
+
+_ResourceRow = dict[str, float | int | str]
+
+
+_ReceiptKey: TypeAlias = str | int | tuple[int | str, ...]
+_ReceiptValue: TypeAlias = (
+    "str | bytes | int | float | JsonNull | None | Sequence[_ReceiptValue] | "
+    "Collection[_ReceiptValue] | Mapping[_ReceiptKey, _ReceiptValue]"
+)
+
+
+_RawReceiptValue = TypeVar("_RawReceiptValue")
+_ObligationField = TypeVar("_ObligationField", covariant=True)
+_EvaluatedReceipt: TypeAlias = dict[str, _ReceiptValue]
+
+
+def _is_receipt_key(value: _RawReceiptValue) -> bool:
+    match value:
+        case str() | int():
+            return True
+        case tuple() as parts:
+            return all(isinstance(part, (int, str)) for part in parts)
+        case _:
+            return False
+
+
+def _is_receipt_value(value: _RawReceiptValue) -> TypeGuard[_ReceiptValue]:
+    match value:
+        case None | JsonNull.NULL | str() | bytes() | int() | float():
+            return True
+        case Mapping() as fields:
+            return all(_is_receipt_key(key) and _is_receipt_value(field) for key, field in fields.items())
+        case Collection() as items:
+            return all(_is_receipt_value(item) for item in items)
+        case _:
+            return False
+
+
+@dataclass(frozen=True, slots=True)
+class _ReceiptFields(Generic[_RawReceiptValue]):
+    """Read receipt values from legacy obligation mappings at the boundary."""
+
+    fields: Mapping[str, _RawReceiptValue]
+
+    def get(self, key: str, default: _ReceiptValue = None) -> _ReceiptValue:
+        value = self.fields.get(key, default)
+        if _is_receipt_value(value):
+            return value
+        raise ModelingError(f"collective_receipt_field_invalid:{key}")
+
+
+def _sequence(value: _ReceiptValue) -> TypeGuard[Sequence[_ReceiptValue]]:
+    return isinstance(value, Sequence) and not isinstance(value, (str, bytes))
+
+
+def _rank_collection(value: _ReceiptValue) -> TypeGuard[Collection[_ReceiptValue]]:
+    return isinstance(value, (list, tuple, set, frozenset))
+
+
+def _receipt_items(value: _ReceiptValue) -> Collection[_ReceiptValue]:
+    if not value:
+        return ()
+    if _rank_collection(value):
+        return value
+    raise ModelingError(f"collective_receipt_array_expected:{value!r}")
+
+
+def _mapping(value: _ReceiptValue) -> TypeGuard[Mapping[_ReceiptKey, _ReceiptValue]]:
+    return isinstance(value, Mapping)
+
+
+def _numeric(value: _ReceiptValue) -> int | float | str:
+    if isinstance(value, (int, float, str)):
+        return value
+    raise ModelingError(f"collective_receipt_number_expected:{value!r}")
+
+
+def _number(value: _ReceiptValue) -> float:
+    return float(_numeric(value))
+
+
+def _integer(value: _ReceiptValue) -> int:
+    return int(_numeric(value))
+
+
+_Key = TypeVar("_Key", bound=Hashable)
+
+
+def _unique(values: Iterable[_Key]) -> tuple[_Key, ...]:
+    return tuple({value: None for value in values})
+
+
+_ResourceKey = TypeVar("_ResourceKey", str, tuple[int, str])
 
 MS_PER_S = 1000.0
 SMALL_BAND_UPPER_EXCLUSIVE = 65537
@@ -96,13 +254,13 @@ SCRATCH_STAGING_HBM_PASSES = 4  # Pack (R+W) + unpack (R+W) through HCCL scratch
 LOCAL_REDUCE_HBM_PASSES = 3  # Two operand reads + one reduced result write per binary add.
 P18_ALLREDUCE_EMBEDDED_HBM_PER_WIRE = 1.5  # 2-rank AllReduce embeds 3*(N/2) HBM per 1*N wire.
 DOUBLE_BUFFER_CREDIT_FRAMES = 2
-_HCOMM_EXPANSIONS = {
+_HCOMM_EXPANSIONS = MappingProxyType({
     "aiv": "aiv", "ccu_ms": "ccu_ms", "ccu_sched": "ccu_sched",
     "ai_cpu": "aicpu", "aicpu": "aicpu", "aicpu_ts": "aicpu", "nhr": "nhr",
-}
+})
 _PROCESS_ADVISORY_EXPANSIONS = frozenset({"aiv", "ccu_ms", "ccu_sched"})
 # UB mesh spans the A5 Pod node scope (ascend.json group_max=64); a5_server ranks_per_node=8 still bounds it.
-_PHYSICAL_BAND_LIMITS = {"hccs_k8": K8_RANKS, "ub_mesh": A5_POD_RANKS_PER_NODE, "hccs_sw": A3_NODE_RANKS, "sio": TWO_RANKS}
+_PHYSICAL_BAND_LIMITS = MappingProxyType({"hccs_k8": K8_RANKS, "ub_mesh": A5_POD_RANKS_PER_NODE, "hccs_sw": A3_NODE_RANKS, "sio": TWO_RANKS})
 _MESH_ALGORITHMS = frozenset({
     "direct", "direct_mesh", "pairwise", "mesh", "small_count_mesh", "one_shot_mesh",
     "two_shot_mesh", "chunked_two_shot_mesh", "chunked_mesh",
@@ -182,11 +340,11 @@ class LoweredTransfer:
 
     @property
     def scopes(self) -> tuple[str, ...]:
-        return tuple(dict.fromkeys(hop.scope for hop in self.hops if hop.scope))
+        return _unique(hop.scope for hop in self.hops if hop.scope)
 
     @property
     def rails(self) -> tuple[int | str, ...]:
-        return tuple(dict.fromkeys(hop.rail for hop in self.hops))
+        return _unique(hop.rail for hop in self.hops)
 
     @property
     def resources(self) -> tuple[str, ...]:
@@ -211,6 +369,40 @@ class LoweredPhase:
     transfers: tuple[LoweredTransfer, ...]
     startup_us: float
     pipelined_slices: bool = False
+
+
+class _DirectedObligations(TypedDict):
+    collective: str
+    algorithm: str
+    group_axis: str
+    group_size: int
+    group: tuple[int, ...]
+    groups: tuple[tuple[int, ...], ...]
+    participants: tuple[int, ...]
+    source_ranks: tuple[int, ...]
+    communicator_id: str
+    coset_id: str
+    scopes: tuple[str, ...]
+    rails: tuple[str | int, ...]
+    pair_bytes: dict[PairKey, float]
+    pair_payload_bytes: dict[PairKey, float]
+    port_bytes: dict[PortKey, float]
+    port_payload_bytes: dict[PortKey, float]
+    die_bytes: dict[tuple[int, str], float]
+    die_payload_bytes: dict[tuple[int, str], float]
+    die_rail_bytes: dict[tuple[int, str, str, int | str], float]
+    die_rail_payload_bytes: dict[tuple[int, str, str, int | str], float]
+    switch_bytes: dict[SwitchKey, float]
+    switch_payload_bytes: dict[SwitchKey, float]
+    resources: dict[str, _ResourceRow]
+    source_resource_demands: tuple[_ResourceRow, ...]
+    source_transfer_totals: tuple[_ResourceRow, ...]
+    source_die_totals: tuple[_ResourceRow, ...]
+    max_resource_service_ms: float
+    max_matched_service_ms: float
+    total_payload_bytes: float
+    total_wire_bytes: float
+    self_copy_bytes_by_rank: dict[int, float]
 
 
 @dataclass(frozen=True, slots=True)
@@ -297,7 +489,7 @@ class LoweredCollective:
 
     def directed_obligations(
         self, *, source_ranks: Sequence[int] | frozenset[int] | None = None,
-    ) -> dict[str, object]:
+    ) -> _DirectedObligations:
         """[Cohesive-Pipeline] Publish directed pair, port, die, rail, switch, and resource obligations."""
         src_filter = (
             None if source_ranks is None
@@ -313,10 +505,10 @@ class LoweredCollective:
         die_rail_payload: dict[tuple[int, str, str, int | str], float] = {}
         switch_wire: dict[SwitchKey, float] = {}
         switch_payload: dict[SwitchKey, float] = {}
-        resources: dict[str, dict[str, object]] = {}
-        src_resources: dict[tuple[int, str], dict[str, object]] = {}
-        source_transfers: dict[int, dict[str, object]] = {}
-        source_dies: dict[tuple[int, int, str], dict[str, object]] = {}
+        resources: dict[str, _ResourceRow] = {}
+        src_resources: dict[tuple[int, str], _ResourceRow] = {}
+        source_transfers: dict[int, _ResourceRow] = {}
+        source_dies: dict[tuple[int, int, str], _ResourceRow] = {}
         scopes_seen: list[str] = []
         rails_seen: list[int | str] = []
         total_payload = 0.0
@@ -482,7 +674,7 @@ class LoweredCollective:
         family: str = "",
         invocation_id: str | None = None,
         source_ranks: Sequence[int] | frozenset[int] | None = None,
-    ) -> dict[str, object]:
+    ) -> _EvaluatedReceipt:
         """Publish the canonical JSON-safe evaluated transport receipt for this collective."""
         return publish_evaluated_transport_receipt(
             self,
@@ -497,43 +689,47 @@ class LoweredCollective:
     def directed_pair_bytes(
         self, *, wire: bool = True, source_ranks: frozenset[int] | None = None,
     ) -> dict[PairKey, float]:
-        key = "pair_bytes" if wire else "pair_payload_bytes"
-        return self.directed_obligations(source_ranks=source_ranks)[key]  # type: ignore[return-value]
+        obligations = self.directed_obligations(source_ranks=source_ranks)
+        return obligations["pair_bytes"] if wire else obligations["pair_payload_bytes"]
 
     def directed_port_bytes(
         self, *, wire: bool = True, source_ranks: frozenset[int] | None = None,
     ) -> dict[PortKey, float]:
-        key = "port_bytes" if wire else "port_payload_bytes"
-        return self.directed_obligations(source_ranks=source_ranks)[key]  # type: ignore[return-value]
+        obligations = self.directed_obligations(source_ranks=source_ranks)
+        return obligations["port_bytes"] if wire else obligations["port_payload_bytes"]
 
     def directed_die_bytes(
         self, *, wire: bool = True, source_ranks: frozenset[int] | None = None,
     ) -> dict[tuple[int, str], float]:
-        key = "die_bytes" if wire else "die_payload_bytes"
-        return self.directed_obligations(source_ranks=source_ranks)[key]  # type: ignore[return-value]
+        obligations = self.directed_obligations(source_ranks=source_ranks)
+        return obligations["die_bytes"] if wire else obligations["die_payload_bytes"]
 
     def directed_switch_bytes(
         self, *, wire: bool = True, source_ranks: frozenset[int] | None = None,
     ) -> dict[SwitchKey, float]:
-        key = "switch_bytes" if wire else "switch_payload_bytes"
-        return self.directed_obligations(source_ranks=source_ranks)[key]  # type: ignore[return-value]
+        obligations = self.directed_obligations(source_ranks=source_ranks)
+        return obligations["switch_bytes"] if wire else obligations["switch_payload_bytes"]
 
 
-def _normalize_receipt_groups(obs: Mapping[str, object]) -> tuple[list[list[int]], list[int]]:
+def _group_sort_key(group: tuple[int, ...]) -> tuple[int, tuple[int, ...]]:
+    return min(group), group
+
+
+def _normalize_receipt_groups(obs: _ReceiptFields[_RawReceiptValue]) -> tuple[list[list[int]], list[int]]:
     """Preserve ordered communicator rank groups alongside sorted flat participants."""
     raw_groups = obs.get("groups")
     groups_set: list[tuple[int, ...]] = []
-    if isinstance(raw_groups, (list, tuple)) and raw_groups:
+    if _sequence(raw_groups) and raw_groups:
         for grp in raw_groups:
-            if isinstance(grp, (list, tuple)) and grp:
-                norm = tuple(dict.fromkeys(int(r) for r in grp))
+            if _sequence(grp) and grp:
+                norm = _unique(_integer(r) for r in grp)
                 if norm not in groups_set:
                     groups_set.append(norm)
     if not groups_set:
         raw_single = obs.get("group") or obs.get("participants") or obs.get("ranks")
-        if isinstance(raw_single, (list, tuple)) and raw_single:
-            groups_set.append(tuple(dict.fromkeys(int(r) for r in raw_single)))
-    groups_set.sort(key=lambda grp: (min(grp), grp))
+        if _sequence(raw_single) and raw_single:
+            groups_set.append(_unique(_integer(r) for r in raw_single))
+    groups_set.sort(key=_group_sort_key)
     groups = [list(grp) for grp in groups_set]
     participants = sorted({r for grp in groups_set for r in grp})
     return groups, participants
@@ -552,7 +748,7 @@ def _build_receipt_invocation_id(
 ) -> str:
     """Build deterministic physical invocation identity preserving distinct participant groups."""
     if groups:
-        group_sig = ";".join(",".join(str(int(r)) for r in grp) for grp in groups)
+        group_sig = ";".join(",".join(str(_integer(r)) for r in grp) for grp in groups)
         return (
             f"{op_id}|s{stage}|{group_axis}|{collective}|"
             f"{communicator_id}|{coset_id}|g:{group_sig}"
@@ -560,15 +756,15 @@ def _build_receipt_invocation_id(
     return f"{op_id}|s{stage}|r{replica}|{group_axis}|{collective}|{communicator_id}|{coset_id}"
 
 
-def _json_safe_rail(raw_rail: object) -> int | str:
+def _json_safe_rail(raw_rail: _ReceiptValue) -> int | str:
     if isinstance(raw_rail, int) and not isinstance(raw_rail, bool):
-        return int(raw_rail)
+        return _integer(raw_rail)
     return str(raw_rail if raw_rail is not None else 0)
 
 
 def _accumulate_resource_demand(
-    target: dict,
-    key,
+    target: dict[_ResourceKey, _ResourceRow],
+    key: _ResourceKey,
     *,
     payload_bytes: float,
     wire_bytes: float,
@@ -581,33 +777,33 @@ def _accumulate_resource_demand(
     service_ms: float | None = None,
     service_capacity_bytes_per_ms: float | None = None,
     matched_service_ms: float | None = None,
-    extra: Mapping[str, object] | None = None,
+    extra: Mapping[str, float | int | str] | None = None,
 ) -> None:
     """Accumulate directed wire/payload/frame demand with separated physical ceiling & service rate."""
-    eff_cap = float(capacity_bytes_per_ms)
+    eff_cap = _number(capacity_bytes_per_ms)
     eff_svc_cap = (
-        float(service_capacity_bytes_per_ms)
-        if service_capacity_bytes_per_ms is not None and float(service_capacity_bytes_per_ms) > 0.0
+        _number(service_capacity_bytes_per_ms)
+        if service_capacity_bytes_per_ms is not None and _number(service_capacity_bytes_per_ms) > 0.0
         else eff_cap
     )
     item_svc = (
         (wire_bytes / eff_cap)
         if eff_cap > 0.0
-        else float(service_ms or 0.0)
+        else _number(service_ms or 0.0)
     )
     item_matched_svc = (
-        float(matched_service_ms)
+        _number(matched_service_ms)
         if matched_service_ms is not None
         else ((wire_bytes / eff_svc_cap) if eff_svc_cap > 0.0 else item_svc)
     )
     entry = target.get(key)
     if entry is None:
-        row: dict[str, object] = dict(extra) if extra is not None else {}
+        row: _ResourceRow = dict(extra) if extra is not None else {}
         row.update({
             "bytes": wire_bytes,
             "payload_bytes": payload_bytes,
             "wire_bytes": wire_bytes,
-            "frames": int(frames),
+            "frames": _integer(frames),
             "capacity_bytes_per_ms": eff_cap,
             "physical_capacity_bytes_per_ms": eff_cap,
             "rate_bps": eff_cap * MS_PER_S,
@@ -624,19 +820,19 @@ def _accumulate_resource_demand(
         })
         target[key] = row
         return
-    next_wire = float(entry["wire_bytes"]) + wire_bytes
-    entry["payload_bytes"] = float(entry["payload_bytes"]) + payload_bytes
+    next_wire = _number(entry["wire_bytes"]) + wire_bytes
+    entry["payload_bytes"] = _number(entry["payload_bytes"]) + payload_bytes
     entry["wire_bytes"] = next_wire
     entry["bytes"] = next_wire
-    entry["frames"] = int(entry["frames"]) + int(frames)
-    merged_cap = max(float(entry["capacity_bytes_per_ms"]), eff_cap)
+    entry["frames"] = _integer(entry["frames"]) + _integer(frames)
+    merged_cap = max(_number(entry["capacity_bytes_per_ms"]), eff_cap)
     next_svc = (
         (next_wire / merged_cap)
         if merged_cap > 0.0
-        else float(entry["service_ms"]) + item_svc
+        else _number(entry["service_ms"]) + item_svc
     )
-    next_matched = float(entry.get("matched_service_ms", entry["service_ms"])) + item_matched_svc
-    prev_svc_cap = float(entry.get("service_capacity_bytes_per_ms") or 0.0)
+    next_matched = _number(entry.get("matched_service_ms", entry["service_ms"])) + item_matched_svc
+    prev_svc_cap = _number(entry.get("service_capacity_bytes_per_ms") or 0.0)
     if (
         prev_svc_cap > 0.0
         and eff_svc_cap == prev_svc_cap
@@ -662,23 +858,23 @@ def _accumulate_resource_demand(
 
 
 def _normalize_source_transfer_totals(
-    raw_totals: object,
+    raw_totals: _ReceiptValue,
     *,
     src_filter: frozenset[int] | None = None,
-) -> list[dict[str, object]] | None:
+) -> list[_ResourceRow] | None:
     """Normalize per-source transfer wire/payload totals to JSON-safe rows."""
-    if raw_totals is None or not isinstance(raw_totals, Sequence) or isinstance(raw_totals, (str, bytes)):
+    if not _sequence(raw_totals):
         return None
-    merged: dict[int, dict[str, object]] = {}
+    merged: dict[int, _ResourceRow] = {}
     for item in raw_totals:
-        if not isinstance(item, Mapping) or "source_rank" not in item:
+        if not _mapping(item) or "source_rank" not in item:
             continue
-        src_rk = int(item["source_rank"])
+        src_rk = _integer(item["source_rank"])
         if src_filter is not None and src_rk not in src_filter:
             continue
-        wire_b = float(item.get("wire_bytes", item.get("bytes", 0.0)) or 0.0)
-        payload_b = float(item.get("payload_bytes", wire_b) or 0.0)
-        transfers = int(item.get("transfers", 1) or 0)
+        wire_b = _number(item.get("wire_bytes", item.get("bytes", 0.0)) or 0.0)
+        payload_b = _number(item.get("payload_bytes", wire_b) or 0.0)
+        transfers = _integer(item.get("transfers", 1) or 0)
         row = merged.get(src_rk)
         if row is None:
             merged[src_rk] = {
@@ -688,33 +884,33 @@ def _normalize_source_transfer_totals(
                 "transfers": transfers,
             }
         else:
-            row["payload_bytes"] = float(row["payload_bytes"]) + payload_b
-            row["wire_bytes"] = float(row["wire_bytes"]) + wire_b
-            row["transfers"] = int(row["transfers"]) + transfers
+            row["payload_bytes"] = _number(row["payload_bytes"]) + payload_b
+            row["wire_bytes"] = _number(row["wire_bytes"]) + wire_b
+            row["transfers"] = _integer(row["transfers"]) + transfers
     return [merged[rk] for rk in sorted(merged)]
 
 
 def _normalize_source_die_totals(
-    raw_totals: object,
+    raw_totals: _ReceiptValue,
     *,
     src_filter: frozenset[int] | None = None,
-) -> list[dict[str, object]] | None:
+) -> list[_ResourceRow] | None:
     """Normalize per-source, per-die directed wire/payload totals to JSON-safe rows."""
-    if raw_totals is None or not isinstance(raw_totals, Sequence) or isinstance(raw_totals, (str, bytes)):
+    if not _sequence(raw_totals):
         return None
-    merged: dict[tuple[int, int, str], dict[str, object]] = {}
+    merged: dict[tuple[int, int, str], _ResourceRow] = {}
     for item in raw_totals:
-        if not isinstance(item, Mapping):
+        if not _mapping(item):
             continue
         if "source_rank" not in item or "rank" not in item or "direction" not in item:
             continue
-        src_rk = int(item["source_rank"])
+        src_rk = _integer(item["source_rank"])
         if src_filter is not None and src_rk not in src_filter:
             continue
-        rk = int(item["rank"])
+        rk = _integer(item["rank"])
         direction = str(item["direction"])
-        wire_b = float(item.get("wire_bytes", item.get("bytes", 0.0)) or 0.0)
-        payload_b = float(item.get("payload_bytes", wire_b) or 0.0)
+        wire_b = _number(item.get("wire_bytes", item.get("bytes", 0.0)) or 0.0)
+        payload_b = _number(item.get("payload_bytes", wire_b) or 0.0)
         key = (src_rk, rk, direction)
         row = merged.get(key)
         if row is None:
@@ -726,37 +922,37 @@ def _normalize_source_die_totals(
                 "payload_bytes": payload_b,
             }
         else:
-            row["wire_bytes"] = float(row["wire_bytes"]) + wire_b
-            row["payload_bytes"] = float(row["payload_bytes"]) + payload_b
+            row["wire_bytes"] = _number(row["wire_bytes"]) + wire_b
+            row["payload_bytes"] = _number(row["payload_bytes"]) + payload_b
     return [merged[key] for key in sorted(merged)]
 
 
 def _build_receipt_die_totals(
-    obs: Mapping[str, object],
-    source_die_totals: list[dict[str, object]] | None,
+    obs: _ReceiptFields[_RawReceiptValue],
+    source_die_totals: list[_ResourceRow] | None,
     *,
     src_filter: frozenset[int] | None,
     filtered_by_source_call: bool,
-) -> dict[str, dict[str, object]]:
+) -> dict[str, _ResourceRow]:
     """Build consistent per-die wire/payload totals across plans, raw dicts, and receipts."""
-    die_totals: dict[str, dict[str, object]] = {}
+    die_totals: dict[str, _ResourceRow] = {}
     raw_die_wire = obs.get("die_bytes")
     raw_die_payload = obs.get("die_payload_bytes")
-    use_source_dies = source_die_totals is not None and (
+    if source_die_totals is not None and (
         (src_filter is not None and not filtered_by_source_call)
-        or not isinstance(raw_die_wire, Mapping)
-    )
-    if use_source_dies:
+        or not _mapping(raw_die_wire)
+    ):
         die_agg: dict[tuple[int, str], list[float]] = {}
         for entry in source_die_totals:
-            dkey = (int(entry["rank"]), str(entry["direction"]))
+            dkey = (_integer(entry["rank"]), str(entry["direction"]))
             acc = die_agg.get(dkey)
             if acc is None:
-                die_agg[dkey] = [float(entry["wire_bytes"]), float(entry["payload_bytes"])]
+                die_agg[dkey] = [_number(entry["wire_bytes"]), _number(entry["payload_bytes"])]
             else:
-                acc[0] += float(entry["wire_bytes"])
-                acc[1] += float(entry["payload_bytes"])
-        for (rk, direction), (w_val, p_val) in sorted(die_agg.items(), key=lambda kv: str(kv[0])):
+                acc[0] += _number(entry["wire_bytes"])
+                acc[1] += _number(entry["payload_bytes"])
+        for rk, direction in sorted(die_agg, key=str):
+            w_val, p_val = die_agg[rk, direction]
             die_totals[f"r{rk}:{direction}"] = {
                 "rank": rk,
                 "direction": direction,
@@ -764,32 +960,33 @@ def _build_receipt_die_totals(
                 "payload_bytes": p_val,
             }
         return die_totals
-    if isinstance(raw_die_wire, Mapping):
-        for dkey, val in sorted(raw_die_wire.items(), key=lambda kv: str(kv[0])):
-            if isinstance(dkey, tuple) and len(dkey) == TWO_RANKS:
-                rk, direction = int(dkey[0]), str(dkey[1])
+    if _mapping(raw_die_wire):
+        for raw_key in sorted(raw_die_wire, key=str):
+            val = raw_die_wire[raw_key]
+            if isinstance(raw_key, tuple) and len(raw_key) == TWO_RANKS:
+                rk, direction = _integer(raw_key[0]), str(raw_key[1])
                 p_val = (
-                    float(raw_die_payload.get(dkey, val))
-                    if isinstance(raw_die_payload, Mapping) else float(val)
+                    _number(raw_die_payload.get(raw_key, val))
+                    if _mapping(raw_die_payload) else _number(val)
                 )
                 die_totals[f"r{rk}:{direction}"] = {
                     "rank": rk,
                     "direction": direction,
-                    "wire_bytes": float(val),
+                    "wire_bytes": _number(val),
                     "payload_bytes": p_val,
                 }
         return die_totals
     if src_filter is None:
         raw_sd = obs.get("service_demands")
-        raw_dt = raw_sd.get("die_totals") if isinstance(raw_sd, Mapping) else None
-        if isinstance(raw_dt, Mapping):
+        raw_dt = raw_sd.get("die_totals") if _mapping(raw_sd) else None
+        if _mapping(raw_dt):
             for dt_key in sorted(str(k) for k in raw_dt):
                 dt_item = raw_dt[dt_key]
-                if isinstance(dt_item, Mapping) and "rank" in dt_item and "direction" in dt_item:
-                    w_val = float(dt_item.get("wire_bytes", 0.0) or 0.0)
-                    p_val = float(dt_item.get("payload_bytes", w_val) or 0.0)
+                if _mapping(dt_item) and "rank" in dt_item and "direction" in dt_item:
+                    w_val = _number(dt_item.get("wire_bytes", 0.0) or 0.0)
+                    p_val = _number(dt_item.get("payload_bytes", w_val) or 0.0)
                     die_totals[dt_key] = {
-                        "rank": int(dt_item["rank"]),
+                        "rank": _integer(dt_item["rank"]),
                         "direction": str(dt_item["direction"]),
                         "wire_bytes": w_val,
                         "payload_bytes": p_val,
@@ -798,45 +995,45 @@ def _build_receipt_die_totals(
 
 
 def _normalize_source_resource_demands(
-    raw_demands: object,
+    raw_demands: _ReceiptValue,
     *,
     src_filter: frozenset[int] | None = None,
-) -> list[dict[str, object]] | None:
+) -> list[_ResourceRow] | None:
     """Normalize per-source, per-physical-resource demand entries to JSON-safe rows."""
-    if raw_demands is None or not isinstance(raw_demands, Sequence) or isinstance(raw_demands, (str, bytes)):
+    if not _sequence(raw_demands):
         return None
-    merged: dict[tuple[int, str], dict[str, object]] = {}
+    merged: dict[tuple[int, str], _ResourceRow] = {}
     for item in raw_demands:
-        if not isinstance(item, Mapping):
+        if not _mapping(item):
             continue
         if "source_rank" not in item or "resource" not in item:
             continue
-        src_rk = int(item["source_rank"])
+        src_rk = _integer(item["source_rank"])
         if src_filter is not None and src_rk not in src_filter:
             continue
         res_name = str(item["resource"])
-        wire_b = float(item.get("wire_bytes", item.get("bytes", 0.0)) or 0.0)
-        payload_b = float(item.get("payload_bytes", wire_b) or 0.0)
-        raw_phys_bps = float(item.get("physical_rate_bps", 0.0) or 0.0)
-        cap_bpms = float(
+        wire_b = _number(item.get("wire_bytes", item.get("bytes", 0.0)) or 0.0)
+        payload_b = _number(item.get("payload_bytes", wire_b) or 0.0)
+        raw_phys_bps = _number(item.get("physical_rate_bps", 0.0) or 0.0)
+        cap_bpms = _number(
             item.get("physical_capacity_bytes_per_ms", 0.0)
             or (raw_phys_bps / MS_PER_S if raw_phys_bps > 0.0 else 0.0)
             or item.get("capacity_bytes_per_ms", 0.0)
             or item.get("peak_bytes_per_ms", 0.0)
             or 0.0
         )
-        rate_bps = float(item.get("rate_bps", 0.0) or (cap_bpms * MS_PER_S))
+        rate_bps = _number(item.get("rate_bps", 0.0) or (cap_bpms * MS_PER_S))
         if cap_bpms <= 0.0 and rate_bps > 0.0:
             cap_bpms = rate_bps / MS_PER_S
-        raw_svc_bps = float(item.get("service_rate_bps", 0.0) or 0.0)
-        svc_cap_bpms = float(
+        raw_svc_bps = _number(item.get("service_rate_bps", 0.0) or 0.0)
+        svc_cap_bpms = _number(
             item.get("service_capacity_bytes_per_ms", 0.0)
             or (raw_svc_bps / MS_PER_S if raw_svc_bps > 0.0 else 0.0)
             or cap_bpms
         )
-        raw_svc = float(item.get("service_ms", item.get("time_ms", 0.0)) or 0.0)
+        raw_svc = _number(item.get("service_ms", item.get("time_ms", 0.0)) or 0.0)
         raw_matched_obj = item.get("matched_service_ms")
-        raw_matched = None if raw_matched_obj is None else float(raw_matched_obj)
+        raw_matched = None if raw_matched_obj is None else _number(raw_matched_obj)
         raw_kind = str(item.get("kind") or "")
         kind = (
             _classify_transport_resource_kind(res_name)
@@ -848,11 +1045,11 @@ def _normalize_source_resource_demands(
             (src_rk, res_name),
             payload_bytes=payload_b,
             wire_bytes=wire_b,
-            frames=int(item.get("frames", 0) or 0),
+            frames=_integer(item.get("frames", 0) or 0),
             capacity_bytes_per_ms=cap_bpms,
             service_capacity_bytes_per_ms=svc_cap_bpms,
             scope=str(item.get("scope") or ""),
-            rail=item.get("rail", 0),
+            rail=_json_safe_rail(item.get("rail", 0)),
             channel=str(item.get("channel") or ""),
             kind=kind,
             service_ms=raw_svc,
@@ -862,8 +1059,23 @@ def _normalize_source_resource_demands(
     return [merged[key] for key in sorted(merged)]
 
 
+@runtime_checkable
+class DirectedObligationSource(Protocol[_ObligationField]):
+    def directed_obligations(
+        self, *, source_ranks: Sequence[int] | frozenset[int] | None = None,
+    ) -> Mapping[str, _ObligationField]: ...
+
+
+def _is_obligation_source(value: _RawReceiptValue) -> TypeGuard[DirectedObligationSource[_RawReceiptValue]]:
+    return isinstance(value, DirectedObligationSource)
+
+
+def _is_obligation_mapping(value: _RawReceiptValue) -> TypeGuard[Mapping[_ReceiptKey, _ReceiptValue]]:
+    return isinstance(value, Mapping)
+
+
 def publish_evaluated_transport_receipt(
-    source,
+    source: DirectedObligationSource[_RawReceiptValue] | Mapping[str, _RawReceiptValue],
     *,
     op_id: str = "",
     replica: int = 0,
@@ -873,7 +1085,7 @@ def publish_evaluated_transport_receipt(
     group_axis: str = "",
     group_size: int = 0,
     source_ranks: Sequence[int] | frozenset[int] | None = None,
-) -> dict[str, object]:
+) -> _EvaluatedReceipt:
     """[Cohesive-Pipeline] Single canonical JSON-safe evaluated transport receipt publisher.
 
     Accepts a ``LoweredCollective``, ``BandCollectivePlan``, raw
@@ -885,28 +1097,27 @@ def publish_evaluated_transport_receipt(
     per-physical-resource ``source_resource_demands``.
     """
     src_filter = (
-        None if source_ranks is None else frozenset(int(r) for r in source_ranks)
+        None if source_ranks is None else frozenset(_integer(r) for r in source_ranks)
     )
-    record: Mapping[str, object] = {}
+    record: Mapping[str, _RawReceiptValue] = {}
     filtered_by_source_call = False
-    if hasattr(source, "directed_obligations") and callable(source.directed_obligations):
-        obs: Mapping[str, object] = source.directed_obligations(source_ranks=src_filter)
+    if isinstance(source, DirectedObligationSource):
+        obs: Mapping[str, _RawReceiptValue | _ReceiptValue] = source.directed_obligations(source_ranks=src_filter)
         filtered_by_source_call = src_filter is not None
     elif isinstance(source, Mapping):
         inner_obs = source.get("obligations")
         inner_plan = source.get("plan")
         if (
             src_filter is not None
-            and inner_plan is not None
-            and hasattr(inner_plan, "directed_obligations")
+            and _is_obligation_source(inner_plan)
         ):
             record = source
             obs = inner_plan.directed_obligations(source_ranks=src_filter)
             filtered_by_source_call = True
-        elif isinstance(inner_obs, Mapping):
+        elif _is_obligation_mapping(inner_obs):
             record = source
-            obs = inner_obs
-        elif inner_plan is not None and hasattr(inner_plan, "directed_obligations"):
+            obs = {str(key): value for key, value in inner_obs.items()}
+        elif _is_obligation_source(inner_plan):
             record = source
             obs = inner_plan.directed_obligations(source_ranks=src_filter)
             filtered_by_source_call = src_filter is not None
@@ -916,18 +1127,21 @@ def publish_evaluated_transport_receipt(
     else:
         raise ModelingError(f"transport_receipt_source_unsupported:{type(source).__name__}")
 
-    resolved_op_id = str(op_id or record.get("op_id") or obs.get("op_id") or "")
-    resolved_replica = int(replica if replica != 0 else (record.get("replica", 0) or 0))
-    resolved_stage = int(stage if stage != 0 else (record.get("stage", 0) or 0))
+    obligations = _ReceiptFields(obs)
+    record_fields = _ReceiptFields(record)
+    raw_op_id = op_id or record.get("op_id") or obs.get("op_id")
+    resolved_op_id = str(raw_op_id) if raw_op_id else ""
+    resolved_replica = _integer(replica if replica != 0 else (record_fields.get("replica", 0) or 0))
+    resolved_stage = _integer(stage if stage != 0 else (record_fields.get("stage", 0) or 0))
     resolved_coll = str(obs.get("collective") or record.get("family") or family or "")
     resolved_family = str(family or record.get("family") or resolved_coll)
     resolved_algo = str(obs.get("algorithm") or record.get("algorithm") or "")
     resolved_axis = str(group_axis or record.get("group_axis") or obs.get("group_axis") or "")
-    groups, participants = _normalize_receipt_groups(obs)
-    resolved_size = int(
+    groups, participants = _normalize_receipt_groups(obligations)
+    resolved_size = _integer(
         group_size
-        or record.get("group_size")
-        or obs.get("group_size")
+        or record_fields.get("group_size")
+        or obligations.get("group_size")
         or (max((len(g) for g in groups), default=0))
     )
     resolved_comm = str(obs.get("communicator_id") or record.get("communicator_id") or resolved_op_id)
@@ -948,15 +1162,15 @@ def publish_evaluated_transport_receipt(
     )
 
     source_resource_demands = _normalize_source_resource_demands(
-        obs.get("source_resource_demands"),
+        obligations.get("source_resource_demands"),
         src_filter=None if filtered_by_source_call else src_filter,
     )
     source_transfer_totals = _normalize_source_transfer_totals(
-        obs.get("source_transfer_totals"),
+        obligations.get("source_transfer_totals"),
         src_filter=None if filtered_by_source_call else src_filter,
     )
     source_die_totals = _normalize_source_die_totals(
-        obs.get("source_die_totals"),
+        obligations.get("source_die_totals"),
         src_filter=None if filtered_by_source_call else src_filter,
     )
     refiltered_raw = (
@@ -964,60 +1178,60 @@ def publish_evaluated_transport_receipt(
         and not filtered_by_source_call
         and source_resource_demands is not None
     )
-    if refiltered_raw:
-        rebuilt_resources: dict[str, dict[str, object]] = {}
+    if refiltered_raw and source_resource_demands is not None:
+        rebuilt_resources: dict[str, _ResourceRow] = {}
         for entry in source_resource_demands:
             _accumulate_resource_demand(
                 rebuilt_resources,
                 str(entry["resource"]),
-                payload_bytes=float(entry["payload_bytes"]),
-                wire_bytes=float(entry["wire_bytes"]),
-                frames=int(entry["frames"]),
-                capacity_bytes_per_ms=float(entry["capacity_bytes_per_ms"]),
-                service_capacity_bytes_per_ms=float(entry.get("service_capacity_bytes_per_ms", entry["capacity_bytes_per_ms"])),
+                payload_bytes=_number(entry["payload_bytes"]),
+                wire_bytes=_number(entry["wire_bytes"]),
+                frames=_integer(entry["frames"]),
+                capacity_bytes_per_ms=_number(entry["capacity_bytes_per_ms"]),
+                service_capacity_bytes_per_ms=_number(entry.get("service_capacity_bytes_per_ms", entry["capacity_bytes_per_ms"])),
                 scope=str(entry["scope"]),
-                rail=entry["rail"],
+                rail=_json_safe_rail(entry["rail"]),
                 channel=str(entry["channel"]),
                 kind=str(entry["kind"]),
-                service_ms=float(entry["service_ms"]),
-                matched_service_ms=float(entry.get("matched_service_ms", entry["service_ms"])),
+                service_ms=_number(entry["service_ms"]),
+                matched_service_ms=_number(entry.get("matched_service_ms", entry["service_ms"])),
             )
-        raw_resources: object = rebuilt_resources
+        raw_resources: _ReceiptValue = rebuilt_resources
     else:
-        raw_resources = obs.get("resources")
+        raw_resources = obligations.get("resources")
 
-    resources: dict[str, dict[str, object]] = {}
-    tx_ports: dict[str, dict[str, object]] = {}
-    rx_ports: dict[str, dict[str, object]] = {}
-    switches: dict[str, dict[str, object]] = {}
-    pairs: dict[str, dict[str, object]] = {}
-    dies: dict[str, dict[str, object]] = {}
-    links: dict[str, dict[str, object]] = {}
+    resources: dict[str, _ResourceRow] = {}
+    tx_ports: dict[str, _ResourceRow] = {}
+    rx_ports: dict[str, _ResourceRow] = {}
+    switches: dict[str, _ResourceRow] = {}
+    pairs: dict[str, _ResourceRow] = {}
+    dies: dict[str, _ResourceRow] = {}
+    links: dict[str, _ResourceRow] = {}
     bound_ms = 0.0
     service_bound_ms = 0.0
     dominant_resource: str | None = None
 
-    if isinstance(raw_resources, Mapping):
+    if _mapping(raw_resources):
         for res_name in sorted(str(k) for k in raw_resources):
             item = raw_resources[res_name]
-            if not isinstance(item, Mapping):
+            if not _mapping(item):
                 continue
-            wire_b = float(item.get("wire_bytes", item.get("bytes", 0.0)) or 0.0)
-            payload_b = float(item.get("payload_bytes", wire_b) or 0.0)
-            raw_phys_bps = float(item.get("physical_rate_bps", 0.0) or 0.0)
-            cap_bpms = float(
+            wire_b = _number(item.get("wire_bytes", item.get("bytes", 0.0)) or 0.0)
+            payload_b = _number(item.get("payload_bytes", wire_b) or 0.0)
+            raw_phys_bps = _number(item.get("physical_rate_bps", 0.0) or 0.0)
+            cap_bpms = _number(
                 item.get("physical_capacity_bytes_per_ms", 0.0)
                 or (raw_phys_bps / MS_PER_S if raw_phys_bps > 0.0 else 0.0)
                 or item.get("capacity_bytes_per_ms", 0.0)
                 or item.get("peak_bytes_per_ms", 0.0)
                 or 0.0
             )
-            rate_bps = float(item.get("rate_bps", 0.0) or (cap_bpms * MS_PER_S))
+            rate_bps = _number(item.get("rate_bps", 0.0) or (cap_bpms * MS_PER_S))
             if cap_bpms <= 0.0 and rate_bps > 0.0:
                 cap_bpms = rate_bps / MS_PER_S
             phys_rate_bps = cap_bpms * MS_PER_S if cap_bpms > 0.0 else rate_bps
-            raw_svc_bps = float(item.get("service_rate_bps", 0.0) or 0.0)
-            svc_cap_bpms = float(
+            raw_svc_bps = _number(item.get("service_rate_bps", 0.0) or 0.0)
+            svc_cap_bpms = _number(
                 item.get("service_capacity_bytes_per_ms", 0.0)
                 or (raw_svc_bps / MS_PER_S if raw_svc_bps > 0.0 else 0.0)
                 or cap_bpms
@@ -1026,11 +1240,11 @@ def publish_evaluated_transport_receipt(
             svc_ms = (
                 (wire_b / cap_bpms)
                 if cap_bpms > 0.0
-                else float(item.get("service_ms", item.get("time_ms", 0.0)) or 0.0)
+                else _number(item.get("service_ms", item.get("time_ms", 0.0)) or 0.0)
             )
             raw_matched_item = item.get("matched_service_ms")
             matched_svc_ms = (
-                float(raw_matched_item)
+                _number(raw_matched_item)
                 if raw_matched_item is not None
                 else ((wire_b / svc_cap_bpms) if svc_cap_bpms > 0.0 else svc_ms)
             )
@@ -1040,11 +1254,11 @@ def publish_evaluated_transport_receipt(
                 if raw_kind in {"", "port"}
                 else raw_kind
             )
-            row: dict[str, object] = {
+            row: _ResourceRow = {
                 "bytes": wire_b,
                 "payload_bytes": payload_b,
                 "wire_bytes": wire_b,
-                "frames": int(item.get("frames", 0) or 0),
+                "frames": _integer(item.get("frames", 0) or 0),
                 "capacity_bytes_per_ms": cap_bpms,
                 "physical_capacity_bytes_per_ms": cap_bpms,
                 "rate_bps": phys_rate_bps,
@@ -1079,44 +1293,44 @@ def publish_evaluated_transport_receipt(
                 service_bound_ms = matched_svc_ms
 
     if not resources and not refiltered_raw:
-        bound_ms = float(obs.get("bound_ms", obs.get("max_resource_service_ms", 0.0)) or 0.0)
-        service_bound_ms = float(obs.get("service_bound_ms", obs.get("max_matched_service_ms", bound_ms)) or 0.0)
+        bound_ms = _number(obligations.get("bound_ms", obligations.get("max_resource_service_ms", 0.0)) or 0.0)
+        service_bound_ms = _number(obligations.get("service_bound_ms", obligations.get("max_matched_service_ms", bound_ms)) or 0.0)
 
-    raw_src_ranks = obs.get("source_ranks")
-    if isinstance(raw_src_ranks, (list, tuple, set, frozenset)):
-        resolved_source_ranks = sorted({int(r) for r in raw_src_ranks})
+    raw_src_ranks = obligations.get("source_ranks")
+    if _rank_collection(raw_src_ranks):
+        resolved_source_ranks = sorted({_integer(r) for r in raw_src_ranks})
     elif source_resource_demands:
-        resolved_source_ranks = sorted({int(e["source_rank"]) for e in source_resource_demands})
+        resolved_source_ranks = sorted({_integer(e["source_rank"]) for e in source_resource_demands})
     else:
         resolved_source_ranks = list(participants)
     if src_filter is not None:
         resolved_source_ranks = [r for r in resolved_source_ranks if r in src_filter]
 
     die_totals = _build_receipt_die_totals(
-        obs,
+        obligations,
         source_die_totals,
         src_filter=src_filter,
         filtered_by_source_call=filtered_by_source_call,
     )
 
-    total_payload = float(obs.get("total_payload_bytes", 0.0) or 0.0)
-    total_wire = float(obs.get("total_wire_bytes", 0.0) or 0.0)
+    total_payload = _number(obligations.get("total_payload_bytes", 0.0) or 0.0)
+    total_wire = _number(obligations.get("total_wire_bytes", 0.0) or 0.0)
     if refiltered_raw and set(resolved_source_ranks) < set(participants):
         if source_transfer_totals is not None:
-            total_payload = math.fsum(float(e["payload_bytes"]) for e in source_transfer_totals)
-            total_wire = math.fsum(float(e["wire_bytes"]) for e in source_transfer_totals)
+            total_payload = math.fsum(_number(e["payload_bytes"]) for e in source_transfer_totals)
+            total_wire = math.fsum(_number(e["wire_bytes"]) for e in source_transfer_totals)
         elif not source_resource_demands:
             total_payload = 0.0
             total_wire = 0.0
         else:
             # Deduplicate one transfer's TX-port/pair/switch projections per (source, scope, rail, channel)
             # while never dropping pair-only channels alongside TX-port channels.
-            by_bucket: dict[tuple[int, str, int | str, str], dict[str, list[dict[str, object]]]] = {}
+            by_bucket: dict[tuple[int, str, int | str, str], dict[str, list[_ResourceRow]]] = {}
             for entry in source_resource_demands:
                 bkey = (
-                    int(entry["source_rank"]),
+                    _integer(entry["source_rank"]),
                     str(entry["scope"]),
-                    entry["rail"],
+                    _json_safe_rail(entry["rail"]),
                     str(entry["channel"]),
                 )
                 by_bucket.setdefault(bkey, {}).setdefault(str(entry["kind"]), []).append(entry)
@@ -1131,14 +1345,14 @@ def publish_evaluated_transport_receipt(
                     or ()
                 )
                 for item in chosen:
-                    payload_terms.append(float(item["payload_bytes"]))
-                    wire_terms.append(float(item["wire_bytes"]))
+                    payload_terms.append(_number(item["payload_bytes"]))
+                    wire_terms.append(_number(item["wire_bytes"]))
             total_payload = math.fsum(payload_terms)
             total_wire = math.fsum(wire_terms)
-    scopes = [str(s) for s in (obs.get("scopes") or ())]
-    rails = [_json_safe_rail(r) for r in (obs.get("rails") or ())]
+    scopes = [str(s) for s in _receipt_items(obligations.get("scopes"))]
+    rails = [_json_safe_rail(r) for r in _receipt_items(obligations.get("rails"))]
 
-    receipt: dict[str, object] = {
+    receipt: _EvaluatedReceipt = {
         "schema": EVALUATED_TRANSPORT_RECEIPT_SCHEMA,
         "op_id": resolved_op_id,
         "replica": resolved_replica,
@@ -1184,14 +1398,15 @@ def publish_evaluated_transport_receipt(
     return receipt
 
 
-def _normalize_collective_name(call) -> str:
+def _normalize_collective_name(call: str | OpSpec | Mapping[str, JsonValue]) -> str:
     if isinstance(call, str):
         name = call.strip().lower()
-    elif isinstance(call, Mapping):
-        name = str(call.get("collective") or call.get("family") or "").strip().lower()
+    elif isinstance(call, OpSpec):
+        semantics = call.semantics.value if call.semantics.present else None
+        family = call.sharding.collective.value if call.sharding.collective.present else call.family
+        name = (semantics.collective_kind if isinstance(semantics, CollectiveSemantics) else family).strip().lower()
     else:
-        meta = dict(getattr(call, "metadata", ()) or ())
-        name = str(meta.get("collective") or getattr(call, "family", "")).strip().lower()
+        name = str(call.get("collective") or call.get("family") or "").strip().lower()
     aliases = {
         "all_reduce": "allreduce",
         "hcclallreduce": "allreduce",
@@ -1217,28 +1432,15 @@ def _normalize_group(actual_group: Sequence[int]) -> tuple[int, ...]:
     return group
 
 
-def _infer_group_scope(group: tuple[int, ...], topology) -> str:
+def _infer_group_scope(group: tuple[int, ...], topology: _CollectiveTopology) -> str:
     if len(group) <= 1:
         return "package"
-    if hasattr(topology, "scope_for_group"):
-        return topology.scope_for_group(group)
-    nodes = {topology.location(rank)["node"] for rank in group}
-    if len(nodes) > 1:
-        return "cross_node"
-    pkgs = {(topology.location(rank)["node"], topology.location(rank)["package"])
-            for rank in group}
-    return "package" if len(pkgs) == 1 else "node"
-
-
-def _link_bands(topology, link) -> tuple[CollectiveBandSpec, ...]:
-    if hasattr(topology, "link_protocol_bands"):
-        return tuple(topology.link_protocol_bands(link.name))
-    return tuple(getattr(link, "protocol_bands", ()))
+    return topology.scope_for_group(group)
 
 
 def _candidate_bands(
     group: tuple[int, ...],
-    topology,
+    topology: _CollectiveTopology,
     scope: str,
     *,
     rail_id: int | str | None = None,
@@ -1256,13 +1458,15 @@ def _candidate_bands(
                     topology.route(src, dst, rail_id=rail_id)
                     if rail_id is not None else topology.route(src, dst)
                 )
-            except ValueError:
+            except ValueError as exc:
+                if not str(exc).startswith("physical_route_missing:"):
+                    raise
                 continue
             for link_name, _, _ in path:
                 link = topology.links.get(link_name)
                 if link is None:
                     continue
-                for band in _link_bands(topology, link):
+                for band in topology.link_protocol_bands(link.name):
                     if id(band) not in seen_ids:
                         seen_ids.add(id(band))
                         collected.append(band)
@@ -1272,20 +1476,19 @@ def _candidate_bands(
                 continue
             if (
                 rail_id is not None
-                and hasattr(topology, "link_rail")
                 and topology.link_rail(link.name) != rail_id
             ):
                 continue
-            for band in _link_bands(topology, link):
+            for band in topology.link_protocol_bands(link.name):
                 if id(band) not in seen_ids:
                     seen_ids.add(id(band))
                     collected.append(band)
     return tuple(collected)
 
 
-def _package_partition(group: tuple[int, ...], topology) -> tuple[tuple[int, ...], ...]:
+def _package_partition(group: tuple[int, ...], topology: _CollectiveTopology) -> tuple[tuple[int, ...], ...]:
     """Partition ``group`` into equal-sized multi-die packages if uniform."""
-    if not hasattr(topology, "_package_key") or len(group) < TWO_RANKS * TWO_RANKS:
+    if len(group) < TWO_RANKS * TWO_RANKS:
         return ()
     by_pkg: dict[tuple[int, int], list[int]] = {}
     for rank in group:
@@ -1298,7 +1501,15 @@ def _package_partition(group: tuple[int, ...], topology) -> tuple[tuple[int, ...
     return tuple(tuple(members) for members in by_pkg.values())
 
 
-def _hcomm_algorithm(fabric, collective, ranks, size, expansion, *, is_multi_package=False):
+def _hcomm_algorithm(
+    fabric: str,
+    collective: str,
+    ranks: int,
+    size: float,
+    expansion: str | None,
+    *,
+    is_multi_package: bool = False,
+) -> str | None:
     """Select the modeled HCOMM Op-Base SUM paths from the vol. 8 source revision."""
     if fabric == "hccs_k8" and expansion in (None, "aiv"):
         if collective == "allreduce":
@@ -1381,7 +1592,9 @@ def _match_candidate_bands(
             continue
         if band.topology_scope not in (scope, "any"):
             continue
-        if not band.matches_payload(payload):
+        if payload < band.payload_min_inclusive or (
+            band.payload_max_exclusive.present and payload >= band.payload_max_exclusive.value
+        ):
             continue
         fabric = band.protocol.rsplit("_", 1)[0]
         algorithm = None
@@ -1390,7 +1603,7 @@ def _match_candidate_bands(
             and (band.collective == "all" or exp_key in _HCOMM_EXPANSIONS)
             and (exp_key in (None, "concurrent") or exp_key in _HCOMM_EXPANSIONS)
         ):
-            spec_exp = None if exp_key == "concurrent" else _HCOMM_EXPANSIONS.get(exp_key)
+            spec_exp = None if exp_key == "concurrent" else _HCOMM_EXPANSIONS.get(exp_key) if exp_key is not None else None
             algorithm = _hcomm_algorithm(
                 fabric, collective, group_len, payload, spec_exp,
                 is_multi_package=is_multi_pkg,
@@ -1420,7 +1633,7 @@ def _match_candidate_bands(
         )
         if group_max != band.group_max or algorithm is not None:
             band = replace(band, group_max=group_max, algorithm=algorithm or band.algorithm,
-                           expansion_mode=exp_key if explicit_executor else band.expansion_mode)
+                           expansion_mode=exp_key if explicit_executor and exp_key is not None else band.expansion_mode)
         matches.append((specificity, band))
     return matches, physical_limit
 
@@ -1432,7 +1645,7 @@ def _apply_collective_algorithm(
     if collective_algorithm is None:
         return band
     algo_key = str(collective_algorithm).strip().lower()
-    if not algo_key:
+    if algo_key in {"", "auto"}:
         return band
     if algo_key not in SUPPORTED_BAND_ALGORITHMS:
         raise ModelingError(f"collective_band_algorithm_unsupported:{collective_algorithm}")
@@ -1442,9 +1655,9 @@ def _apply_collective_algorithm(
 
 
 def select_band(
-    call,
+    call: str | OpSpec | Mapping[str, JsonValue],
     actual_group: Sequence[int],
-    topology,
+    topology: _CollectiveTopology,
     api_bytes_per_rank: int | float,
     stack: str = "default",
     *,
@@ -1494,7 +1707,7 @@ def select_band(
         )
     best_rank = max(score for score, _ in matches)
     winners = [band for score, band in matches if score == best_rank]
-    unique_winners = list(dict.fromkeys(winners))
+    unique_winners = _unique(winners)
     if len(unique_winners) > 1:
         raise ModelingError(
             f"collective_band_ambiguous:{collective}:scope={scope}:"
@@ -1508,7 +1721,7 @@ def frame_wire_bytes(
 ) -> tuple[int, int | float]:
     """Compute ``(frame_count, wire_bytes)`` under ``band`` MTU + framing policy."""
     is_exact_int = type(payload_bytes) is int
-    if is_exact_int:
+    if type(payload_bytes) is int:
         if payload_bytes <= 0:
             return 0, 0
         exact: int | None = payload_bytes
@@ -1524,7 +1737,7 @@ def frame_wire_bytes(
         frames = (exact + pbf - 1) // pbf
     else:
         frames = max(1, math.ceil(payload / float(pbf) - 1e-12))
-    policy = getattr(band, "short_final_frame_policy", "exact_plus_header")
+    policy = band.short_final_frame_policy
     if policy == "pad_full_frame":
         total = frames * wbf
         return frames, total if is_exact_int else float(total)
@@ -1597,29 +1810,44 @@ def _validate_alltoallv_inputs(
     return matrix
 
 
-def _resolve_element_bytes(call, dtype: str | None = None) -> int:
-    """Resolve positive integer element width for shard alignment (default 1 B)."""
-    raw_dtype = dtype
-    if not raw_dtype:
-        if isinstance(call, Mapping):
-            raw_dtype = call.get("dtype")
-        elif not isinstance(call, str):
-            raw_dtype = getattr(call, "dtype", None)
-            if not raw_dtype:
-                meta = dict(getattr(call, "metadata", ()) or ())
-                raw_dtype = meta.get("dtype") or meta.get("payload_dtype")
-    if not raw_dtype:
-        return 1
-    try:
-        width = float(dtype_bytes(str(raw_dtype)))
-    except ModelingError:
-        return 1
-    return int(width) if width >= 1.0 and width.is_integer() else 1
+def _resolve_storage_block(
+    call: str | OpSpec | Mapping[str, JsonValue], dtype: str | None = None
+) -> tuple[int, int] | None:
+    """Resolve the bytes and elements in a complete storage block."""
+    raw_dtype: JsonValue | None = dtype
+    if raw_dtype is None:
+        match call:
+            case str():
+                # Name-only calls supply byte counts through api_bytes_per_rank.
+                return None
+            case OpSpec(dtype=declared_dtype):
+                quant = call.quant
+                payload_dtype = quant.comm_dtype if quant.comm_dtype.present else quant.payload_dtype
+                raw_dtype = payload_dtype.value.value if payload_dtype.present else declared_dtype
+            case _:
+                raw_dtype = call.get("dtype", call.get("payload_dtype"))
+                if raw_dtype is None and call.get("message_unit") == "bytes":
+                    return None
+    if raw_dtype == "bytes":
+        return None
+    if not isinstance(raw_dtype, str):
+        raise ModelingError("collective_dtype_or_byte_message_required")
+    # dtype_bytes encodes the packing contract as a ratio in lowest terms
+    # (e.g. 17 bytes per 32 MXFP4 elements, or 1 byte per 2 INT4 elements).
+    return dtype_bytes(raw_dtype).as_integer_ratio()
+
+
+def _aligned_payload_bytes(payload_bytes: float, block_bytes: int) -> float:
+    if math.isfinite(payload_bytes) and payload_bytes >= 0:
+        nearest = round(payload_bytes)
+        if nearest % block_bytes == 0 and math.isclose(payload_bytes, nearest, rel_tol=0, abs_tol=1e-9):
+            return float(nearest)
+    raise ModelingError(f"collective_payload_requires_whole_storage_blocks:{payload_bytes}:{block_bytes}")
 
 
 def _build_transfer(
     phase_name: str, round_index: int, source: int, destination: int,
-    payload_bytes: int | float, band: CollectiveBandSpec, topology,
+    payload_bytes: int | float, band: CollectiveBandSpec, topology: _CollectiveTopology,
     *, slice_index: int = 0, lane_index: int = 0, rail_id: int | str | None = None,
 ) -> LoweredTransfer:
     if int(source) == int(destination):
@@ -1645,11 +1873,11 @@ def _build_transfer(
 def _subgroup_mesh_transfers(
     phase_name: str, subgroups: Sequence[tuple[int, ...]],
     shards_by_group: Sequence[tuple[float, ...]],
-    band: CollectiveBandSpec, topology, per_rank_payload: dict[int, float],
+    band: CollectiveBandSpec, topology: _CollectiveTopology, per_rank_payload: dict[int, float],
     *, slice_index: int, by_destination: bool, rail_id: int | str | None = None,
 ) -> list[LoweredTransfer]:
     out: list[LoweredTransfer] = []
-    for sub, sub_shards in zip(subgroups, shards_by_group):
+    for sub, sub_shards in zip(subgroups, shards_by_group, strict=True):
         for s_idx, src in enumerate(sub):
             for d_idx, dst in enumerate(sub):
                 if src == dst:
@@ -1668,7 +1896,7 @@ def _subgroup_mesh_transfers(
 def _lower_hierarchical_2d(
     collective: str, group: tuple[int, ...], api_bytes: float,
     shards: tuple[float, ...],
-    band: CollectiveBandSpec, topology, phase_startup: float,
+    band: CollectiveBandSpec, topology: _CollectiveTopology, phase_startup: float,
     per_rank_payload: dict[int, float],
     *, element_bytes: int = 1, rail_id: int | str | None = None,
 ) -> tuple[LoweredPhase, ...]:
@@ -1690,14 +1918,9 @@ def _lower_hierarchical_2d(
     for pkg in pkgs:
         pkg_rank_slices: list[tuple[float, ...]] = []
         for rank in pkg:
-            r_bytes = _snap_integral_bytes(shard_by_rank[rank])
-            r_q = (
-                int(element_bytes)
-                if element_bytes > 1 and r_bytes.is_integer() and int(r_bytes) % int(element_bytes) == 0
-                else 1
-            )
-            pkg_rank_slices.append(_integer_shards(r_bytes, n_slices, quantum=r_q))
+            pkg_rank_slices.append(_integer_shards(shard_by_rank[rank], n_slices, quantum=element_bytes))
         rank_slices.append(pkg_rank_slices)
+    stage_names: tuple[str, ...]
     if collective == "allreduce":
         stage_names = ("intra_rs", "inter_rs", "inter_ag", "intra_ag")
     elif collective == "allgather":
@@ -1712,6 +1935,7 @@ def _lower_hierarchical_2d(
         )
         if not any(amt > 0.0 for pkg_row in by_pkg for amt in pkg_row):
             continue
+        specs: tuple[tuple[str, tuple[tuple[int, ...], ...], tuple[tuple[float, ...], ...], bool], ...]
         if collective == "allreduce":
             slot_totals = tuple(
                 math.fsum(by_pkg[p][slot] for p in range(n_pkg))
@@ -1785,12 +2009,10 @@ def _snap_integral_bytes(value: float) -> float:
 
 def _integer_shards(total_bytes: float, parts: int, *, quantum: int = 1) -> tuple[float, ...]:
     """Partition ``total_bytes`` into exact integer ``quantum``-byte shards when integral."""
-    snapped = _snap_integral_bytes(total_bytes)
+    snapped = _aligned_payload_bytes(total_bytes, quantum) if quantum > 1 else _snap_integral_bytes(total_bytes)
     if snapped.is_integer():
-        total_int = int(snapped)
-        step = int(quantum) if quantum > 1 and total_int % int(quantum) == 0 else 1
-        base, rem = divmod(total_int // step, parts)
-        return tuple(float((base + (1 if idx < rem else 0)) * step) for idx in range(parts))
+        base, rem = divmod(int(snapped) // quantum, parts)
+        return tuple(float((base + (1 if idx < rem else 0)) * quantum) for idx in range(parts))
     even = total_bytes / float(parts)
     return (even,) * parts
 
@@ -1798,7 +2020,7 @@ def _integer_shards(total_bytes: float, parts: int, *, quantum: int = 1) -> tupl
 def _lower_mesh(
     collective: str, group: tuple[int, ...], api_bytes: float,
     shards: tuple[float, ...], alg: str, phase_names: tuple[str, ...],
-    band: CollectiveBandSpec, topology, phase_startup: float,
+    band: CollectiveBandSpec, topology: _CollectiveTopology, phase_startup: float,
     per_rank_payload: dict[int, float],
     *, element_bytes: int = 1, rail_id: int | str | None = None,
 ) -> tuple[LoweredPhase, ...]:
@@ -1844,7 +2066,7 @@ def _lower_mesh(
 def _lower_halving_doubling(
     collective: str, group: tuple[int, ...], api_bytes: float,
     shards: tuple[float, ...], phase_names: tuple[str, ...],
-    band: CollectiveBandSpec, topology, phase_startup: float,
+    band: CollectiveBandSpec, topology: _CollectiveTopology, phase_startup: float,
     per_rank_payload: dict[int, float],
     *, rail_id: int | str | None = None,
 ) -> tuple[LoweredPhase, ...]:
@@ -1889,7 +2111,7 @@ def _lower_halving_doubling(
 def _lower_tree(
     collective: str, group: tuple[int, ...], api_bytes: float,
     shards: tuple[float, ...],
-    band: CollectiveBandSpec, topology, phase_startup: float,
+    band: CollectiveBandSpec, topology: _CollectiveTopology, phase_startup: float,
     per_rank_payload: dict[int, float],
     *, rail_id: int | str | None = None,
 ) -> tuple[LoweredPhase, ...]:
@@ -1942,7 +2164,7 @@ def _lower_tree(
 def _lower_ring(
     collective: str, group: tuple[int, ...], api_bytes: float,
     shards: tuple[float, ...], phase_names: tuple[str, ...],
-    band: CollectiveBandSpec, topology, phase_startup: float,
+    band: CollectiveBandSpec, topology: _CollectiveTopology, phase_startup: float,
     per_rank_payload: dict[int, float],
     *, rail_id: int | str | None = None,
 ) -> tuple[LoweredPhase, ...]:
@@ -1976,7 +2198,7 @@ def _lower_double_ring(
     shards: tuple[float, ...],
     phase_names: tuple[str, ...],
     band: CollectiveBandSpec,
-    topology,
+    topology: _CollectiveTopology,
     phase_startup: float,
     per_rank_payload: dict[int, float],
     *,
@@ -2028,7 +2250,7 @@ def _lower_double_ring(
 
 def _lower_ring_or_alg(
     collective: str, group: tuple[int, ...], api_bytes: float,
-    band: CollectiveBandSpec, topology, phase_startup: float,
+    band: CollectiveBandSpec, topology: _CollectiveTopology, phase_startup: float,
     per_rank_payload: dict[int, float],
     *,
     element_bytes: int = 1,
@@ -2101,10 +2323,17 @@ def _lower_ring_or_alg(
     )
 
 
+def _p18_matches_route(topology: _CollectiveTopology, links: set[str]) -> bool:
+    # The A5 node-scope capture is on direct UB. PCIe can have the same topology scope.
+    if topology.machine.arch_family != "A5":
+        return True
+    return bool(links) and all(is_ub_direct_protocol(topology.links[name].protocol) for name in links)
+
+
 def _resolve_collective_startup_and_hbm(
     collective: str,
     group: tuple[int, ...],
-    topology,
+    topology: _CollectiveTopology,
     band: CollectiveBandSpec,
     phases: tuple[LoweredPhase, ...],
     api_bytes: float,
@@ -2114,22 +2343,24 @@ def _resolve_collective_startup_and_hbm(
 ) -> tuple[float, bool, tuple[LoweredPhase, ...], float | None, float]:
     """Resolve calibrated collective startup, UB ceiling, and unabsorbed local HBM bytes."""
     count = len(group)
+    p18_route_matches = _p18_matches_route(
+        topology, {hop.link_name for phase in phases for transfer in phase.transfers for hop in transfer.hops},
+    )
     matched_p18 = (
         float(topology.p18_matched_startup_us(collective, group, stack=stack))
-        if hasattr(topology, "p18_matched_startup_us") else 0.0
+        if p18_route_matches else 0.0
     )
     matched_p19 = (
         float(topology.p19_matched_duplex_startup_us(collective, group, stack=stack))
-        if hasattr(topology, "p19_matched_duplex_startup_us") else 0.0
+        if p18_route_matches else 0.0
     )
     total_rounds = max(1, sum(phase.rounds for phase in phases))
     dev_step = (
         float(topology.collective_device_step_us(
             collective, group, alpha_us=float(band.startup_us), stack=stack,
             phase_count=max(1, len(phases)), total_rounds=total_rounds,
-            startup_scope=str(getattr(band, "startup_scope", "step") or "step"),
+            startup_scope=band.startup_scope,
         ))
-        if hasattr(topology, "collective_device_step_us") else 0.0
     )
     collective_startup = base_startup_us
     uses_calibrated_startup = False
@@ -2142,12 +2373,12 @@ def _resolve_collective_startup_and_hbm(
     elif dev_step > 0.0:
         eager_host_us = (
             float(topology.collective_eager_host_sync_us(group, phase_count=max(1, len(phases))))
-            if stack == "eager" and hasattr(topology, "collective_eager_host_sync_us")
+            if stack == "eager"
             else 0.0
         )
         collective_startup = dev_step + eager_host_us
         uses_calibrated_startup = True
-    elif not getattr(topology, "_has_primitive_table", False) and hasattr(topology, "declared_device_startup_us"):
+    elif not topology._has_primitive_table:
         declared_us = float(topology.declared_device_startup_us(collective, group))
         if declared_us > 0.0:
             collective_startup = declared_us
@@ -2158,20 +2389,12 @@ def _resolve_collective_startup_and_hbm(
     fabric = band.protocol.rsplit("_", 1)[0]
     die_inj_ceil = None
     scope = _infer_group_scope(group, topology)
-    if hasattr(topology, "p18_allreduce_rate_applies"):
-        has_p18_ar = bool(
-            topology.p18_allreduce_rate_applies(
-                collective, group, algorithm=str(band.algorithm), scope=scope,
-            )
-        )
-    else:
-        has_p18_ar = bool(
-            hasattr(topology, "has_calibrated_p18_allreduce_rate")
-            and topology.has_calibrated_p18_allreduce_rate()
-        )
+    has_p18_ar = topology.p18_allreduce_rate_applies(
+        collective, group, algorithm=band.algorithm, scope=scope,
+    )
     local_hbm_bytes = 0.0
     if api_bytes > 0.0 and count >= TWO_RANKS:
-        if collective in {"reduce_scatter", "allreduce"} and has_p18_ar:
+        if collective in {"reduce_scatter", "allreduce"} and p18_route_matches and has_p18_ar:
             # Ring/mesh ReduceScatter executes (W-1) binary adds on N/W shards = 3*(W-1)/W * N HBM.
             # Subtract the 1.5 HBM/wire already embedded in 2-rank P18 AllReduce on the bottleneck fabric.
             total_reduce_hbm = float(LOCAL_REDUCE_HBM_PASSES) * float(count - 1) / float(count) * api_bytes
@@ -2198,11 +2421,11 @@ def _bind_hop_service(hop: LoweredHop, service_rate: float, flow_cap: float | No
     if flow_cap is not None:
         effective_flow = min(effective_flow, flow_cap) if effective_flow is not None else flow_cap
     capacities = tuple(
-        (resource, min(capacity, service_rate) if service_rate > 0 and
-         _classify_transport_resource_kind(resource) != "switch" else capacity)
-        for resource, capacity in hop.service_resource_capacities
+        replace(row, bytes_per_ms=min(row.bytes_per_ms, service_rate))
+        if service_rate > 0 and _classify_transport_resource_kind(row.resource) != "switch" else row
+        for row in hop.service_capacities
     )
-    return replace(hop, flow_cap_bytes_per_ms=effective_flow, service_resource_capacities=capacities)
+    return replace(hop, flow_cap_bytes_per_ms=effective_flow, service_capacities=capacities)
 
 
 def _apply_matched_service_rates(
@@ -2210,18 +2433,21 @@ def _apply_matched_service_rates(
     group: tuple[int, ...],
     band: CollectiveBandSpec,
     phases: tuple[LoweredPhase, ...],
-    topology,
+    topology: _CollectiveTopology,
 ) -> tuple[LoweredPhase, ...]:
     """Bind matched per-hop service rates & Engine flow caps separate from physical ceilings."""
     if not phases:
         return phases
     scope = _infer_group_scope(group, topology)
     alg = str(band.algorithm).strip().lower()
+    link_names = {hop.link_name for phase in phases for transfer in phase.transfers for hop in transfer.hops}
+    # Topology's optional scope filters P18 without suppressing channel-local service limits.
+    service_scope = scope if _p18_matches_route(topology, link_names) else "any"
     rates = {
         name: topology.matched_hop_service_rate_bytes_per_ms(
-            name, collective=collective, group=group, algorithm=alg, scope=scope,
+            name, collective=collective, group=group, algorithm=alg, scope=service_scope,
         )
-        for name in {hop.link_name for phase in phases for transfer in phase.transfers for hop in transfer.hops}
+        for name in link_names
     }
     bound_hops: dict[tuple[str, int, int], LoweredHop] = {}
     updated_phases: list[LoweredPhase] = []
@@ -2279,12 +2505,7 @@ def _validate_allreduce_conservation(
             return
     else:
         snapped_api = _snap_integral_bytes(api_bytes)
-        eff_elem = (
-            element_bytes
-            if element_bytes > 1 and snapped_api.is_integer() and int(snapped_api) % element_bytes == 0
-            else 1
-        )
-        if not (one_shot or not snapped_api.is_integer() or int(snapped_api) % (count * eff_elem) == 0):
+        if not (one_shot or not snapped_api.is_integer() or int(snapped_api) % (count * element_bytes) == 0):
             return
     expected = expected_total / count
     for rank in group:
@@ -2293,9 +2514,9 @@ def _validate_allreduce_conservation(
 
 
 def lower_collective(
-    call,
+    call: str | OpSpec | Mapping[str, JsonValue],
     actual_group: Sequence[int],
-    topology,
+    topology: _CollectiveTopology,
     api_bytes_per_rank: int | float,
     *,
     stack: str = "default",
@@ -2313,11 +2534,17 @@ def lower_collective(
     explicit_shards: Sequence[int | float] | None = None,
     buffsize_bytes: int | None = None,
 ) -> LoweredCollective:
-    """Lower a collective call into framed physical phases, hops, and port keys."""
+    """Lower a collective call into framed physical phases, hops, and port keys.
+
+    [Cohesive-Pipeline] Algorithm selection, framing, and port binding share the
+    normalized group geometry and produce one lowered collective.
+    """
     collective = _normalize_collective_name(call)
     group = _normalize_group(actual_group)
     count = len(group)
-    element_bytes = _resolve_element_bytes(call, dtype=dtype)
+    storage_block = _resolve_storage_block(call, dtype=dtype)
+    typed_block = storage_block[0] if storage_block is not None else None
+    element_bytes = typed_block if typed_block is not None else 1
     if (isinstance(api_bytes_per_rank, bool)
             or not isinstance(api_bytes_per_rank, (int, float))
             or not math.isfinite(float(api_bytes_per_rank))
@@ -2329,6 +2556,12 @@ def lower_collective(
         if explicit_shards is not None and len(explicit_shards) == count
         else None
     )
+    if typed_block is not None:
+        api_bytes = _aligned_payload_bytes(api_bytes, typed_block)
+        if explicit_shards is not None:
+            if norm_shards is None:
+                raise ModelingError(f"collective_explicit_shards_size_mismatch:{len(explicit_shards)}:{count}")
+            norm_shards = tuple(_aligned_payload_bytes(value, typed_block) for value in norm_shards)
 
     if buffsize_bytes is None and topology.runtime_env is not None:
         buffsize_bytes = topology.runtime_env.effective_buffsize_bytes(group_axis)
@@ -2341,11 +2574,17 @@ def lower_collective(
         matrix = _validate_alltoallv_inputs(
             peer_matrix, count, api_bytes, send_splits, recv_splits
         )
+        if typed_block is not None:
+            for row in matrix:
+                for amount in row:
+                    _aligned_payload_bytes(amount, typed_block)
         row_sums = tuple(sum(row) for row in matrix)
         band_payload = float(max(row_sums)) if sum(row_sums) > 0 else 0.0
 
     if band_override is not None:
         band = _apply_collective_algorithm(band_override, collective_algorithm)
+    elif count == 1 and collective == "alltoall":
+        band = _fallback_direct_band(collective, group, topology, (), stack=stack)
     else:
         band = select_band(
             collective, group, topology, band_payload,
@@ -2377,8 +2616,10 @@ def lower_collective(
                     "alltoallv", r_idx, src, dst, amount, band, topology, rail_id=rail_id,
                 ))
         rounds = 1 if concurrent else max(count - 1, 1)
-        phases = (LoweredPhase("alltoallv", rounds, tuple(transfers), phase_startup),) if transfers else ()
+        phases: tuple[LoweredPhase, ...] = (LoweredPhase("alltoallv", rounds, tuple(transfers), phase_startup),) if transfers else ()
     elif (api_bytes == 0.0 and (norm_shards is None or math.fsum(norm_shards) == 0.0)) or count <= 1:
+        if count == 1 and collective == "alltoall":
+            self_copies[group[0]] = api_bytes
         phases = ()
     elif collective in {"allreduce", "reduce_scatter", "allgather"}:
         phases = _lower_ring_or_alg(
@@ -2392,14 +2633,17 @@ def lower_collective(
             )
     else:
         # Balanced or exact-shard AllToAll: split per-rank buffer across peers (self kept local).
-        per_peer = api_bytes / float(count)
+        shards = norm_shards
+        if shards is None:
+            shards = (_integer_shards(api_bytes, count, quantum=element_bytes) if typed_block is not None
+                      else (api_bytes / count,) * count)
         transfers = []
         concurrent = band.algorithm in _CONCURRENT_MESH_ALGORITHMS
         for s_idx, src in enumerate(group):
-            self_copies[src] = norm_shards[s_idx] if norm_shards is not None else per_peer
+            self_copies[src] = shards[s_idx]
             for step in range(count - 1):
                 d_idx = (s_idx + step + 1) % count
-                amt = norm_shards[d_idx] if norm_shards is not None else per_peer
+                amt = shards[d_idx]
                 if amt <= 0.0:
                     continue
                 dst = group[d_idx]
@@ -2435,7 +2679,7 @@ def lower_collective(
         uses_calibrated_startup=uses_calibrated_startup,
         die_injection_ceiling_bytes_per_ms=die_inj_ceil,
         local_hbm_bytes_per_rank=local_hbm_bytes,
-        namespace=str(getattr(topology, "namespace", "") or ""),
+        namespace=topology.namespace,
         group_axis=str(group_axis or ""),
         group_size=count,
         buffsize_bytes=buffsize_bytes,
@@ -2445,7 +2689,7 @@ def lower_collective(
 def _fallback_direct_band(
     collective: str,
     group: tuple[int, ...],
-    topology,
+    topology: _CollectiveTopology,
     sample_edges: Sequence[tuple[int, int]],
     *,
     stack: str = "default",
@@ -2467,17 +2711,19 @@ def _fallback_direct_band(
                 topology.route(src, dst, rail_id=rail_id)
                 if rail_id is not None else topology.route(src, dst)
             )
-        except ValueError:
+        except ValueError as exc:
+            if not str(exc).startswith("physical_route_missing:"):
+                raise
             continue
         if path:
             link = topology.links.get(path[0][0])
             if link is not None:
-                channel = str(getattr(link, "channel", "") or "fabric")
-                tx_b = getattr(link, "transaction_bytes", None)
-                if tx_b is not None and int(tx_b) > 0:
-                    pbf = int(tx_b)
-                    wbf = pbf + max(0, int(getattr(link, "protocol_overhead_bytes", 0) or 0))
-                startup_us = max(0.0, float(getattr(link, "latency_us", 0.0) or 0.0))
+                channel = str(link.channel or "fabric")
+                tx_b = link.transaction_bytes
+                if tx_b.present:
+                    pbf = tx_b.value
+                    wbf = pbf + max(0, int(link.protocol_overhead_bytes or 0))
+                startup_us = max(0.0, float(link.latency_us))
                 break
     return CollectiveBandSpec(
         collective=str(collective or "all").strip().lower() or "all",
@@ -2487,7 +2733,7 @@ def _fallback_direct_band(
         group_max=max(len(group), TWO_RANKS),
         expansion_mode="*",
         payload_min_inclusive=0,
-        payload_max_exclusive=None,
+        payload_max_exclusive=Slot(),
         algorithm=algorithm,
         protocol=f"{channel}_direct",
         startup_scope="hop" if startup_us > 0.0 else "collective",
@@ -2502,7 +2748,7 @@ def _fallback_direct_band(
 def lower_directed_transfers(
     collective: str,
     group: Sequence[int],
-    topology,
+    topology: _CollectiveTopology,
     directed_edges: Sequence[tuple[int, int, int | float]],
     *,
     group_axis: str = "",
@@ -2549,14 +2795,13 @@ def lower_directed_transfers(
         ))
     phase_startup = band.startup_us if band.startup_scope == "phase" else 0.0
     coll_startup = band.startup_us if band.startup_scope == "collective" else 0.0
-    phases = (LoweredPhase(p_name, 1, tuple(transfers), phase_startup),) if transfers else ()
+    phases: tuple[LoweredPhase, ...] = (LoweredPhase(p_name, 1, tuple(transfers), phase_startup),) if transfers else ()
     phases = _apply_matched_service_rates(norm_coll, norm_group, band, phases, topology)
     uses_cal_startup = False
     if (
         norm_coll == "p2p"
         and band_override is None
         and phases
-        and hasattr(topology, "declared_device_startup_us")
     ):
         declared_p2p = float(topology.declared_device_startup_us("p2p", norm_group))
         if declared_p2p > 0.0:
@@ -2583,7 +2828,7 @@ def lower_directed_transfers(
         uses_calibrated_startup=uses_cal_startup,
         die_injection_ceiling_bytes_per_ms=None,
         local_hbm_bytes_per_rank=0.0,
-        namespace=str(getattr(topology, "namespace", "") or ""),
+        namespace=topology.namespace,
         group_axis=str(group_axis or ""),
         group_size=len(norm_group),
     )
@@ -2593,50 +2838,54 @@ _BITS_PER_BYTE = 8
 
 
 def _resolve_reshard_lowering_payload(
-    action, kind: str, group_size: int, directional_bytes: int,
+    action: ReshardAction, kind: str, group_size: int, directional_bytes: int,
+    *, storage_block: tuple[int, int] | None = None,
 ) -> tuple[float, tuple[float, ...] | None]:
     """Resolve exact API tensor payload and integral partition shards from ``ReshardAction``."""
-    raw_shards = tuple(getattr(action, "partition_shards", ()) or ())
-    if len(raw_shards) == group_size and any(int(s) > 0 for s in raw_shards):
-        shards_f = tuple(float(s) for s in raw_shards)
-        if kind == "allgather":
-            api_b = (
-                float(raw_shards[0])
-                if len(set(raw_shards)) == 1
-                else float(max(raw_shards))
-            )
-            return api_b, shards_f
-        return float(sum(raw_shards)), shards_f
+    raw_shards = tuple(action.partition_shards or ())
+    if len(raw_shards) == group_size and any(shard > 0 for shard in raw_shards):
+        return float(max(raw_shards) if kind == "allgather" else sum(raw_shards)), tuple(map(float, raw_shards))
 
-    packed = getattr(action, "packed_bytes", None)
+    packed = action.packed_bytes.value if action.packed_bytes.present else None
     if packed is not None:
         return float(packed), None
 
-    p_elems = getattr(action, "payload_elements", None)
-    e_bits = getattr(action, "element_bits", None)
+    p_elems = action.payload_elements.value if action.payload_elements.present else None
+    e_bits = action.element_bits.value if action.element_bits.present else None
     if p_elems is not None and e_bits is not None and group_size > 1:
-        quot, rem = divmod(int(p_elems), group_size)
-        shards_i = tuple(
-            ((quot + (1 if idx < rem else 0)) * int(e_bits) + _BITS_PER_BYTE - 1) // _BITS_PER_BYTE
-            if (quot + (1 if idx < rem else 0)) > 0 else 0
-            for idx in range(group_size)
-        )
-        shards_f = tuple(float(s) for s in shards_i)
-        if kind == "allgather":
-            api_b = float(shards_i[0]) if len(set(shards_i)) == 1 else float(max(shards_i))
-            return api_b, shards_f
-        return float(sum(shards_i)), shards_f
+        quot, rem = divmod(p_elems, group_size)
+        if storage_block is not None:
+            block_bytes, block_elements = storage_block
+            shards = tuple(
+                float(((quot + (idx < rem) + block_elements - 1) // block_elements) * block_bytes)
+                for idx in range(group_size)
+            )
+        else:
+            shards = tuple(
+                float(((quot + (idx < rem)) * e_bits + _BITS_PER_BYTE - 1) // _BITS_PER_BYTE)
+                for idx in range(group_size)
+            )
+        return max(shards) if kind == "allgather" else math.fsum(shards), shards
 
     if directional_bytes <= 0 or group_size <= 1:
         return 0.0, None
-    vol = float(directional_bytes)
+    numerator, denominator = directional_bytes, 1
     if kind == "allreduce":
-        return _snap_integral_bytes(vol * float(group_size) / float(TWO_RANKS * (group_size - 1))), None
-    if kind in {"reduce_scatter", "alltoall"}:
-        return _snap_integral_bytes(vol * float(group_size) / float(group_size - 1)), None
-    if kind == "allgather":
-        return _snap_integral_bytes(vol / float(group_size - 1)), None
-    return vol, None
+        numerator *= group_size
+        denominator = TWO_RANKS * (group_size - 1)
+    elif kind in {"reduce_scatter", "alltoall"}:
+        numerator *= group_size
+        denominator = group_size - 1
+    elif kind == "allgather":
+        denominator = group_size - 1
+    if storage_block is None:
+        return _snap_integral_bytes(numerator / denominator), None
+    # Directional bytes are a wire-volume estimate. Invert the collective
+    # ratio once, then allocate the smallest complete tensor covering it.
+    block_bytes = storage_block[0]
+    block_denominator = denominator * block_bytes
+    blocks = (numerator + block_denominator - 1) // block_denominator
+    return float(blocks * block_bytes), None
 
 
 def _attach_action_local_copies(
@@ -2644,7 +2893,7 @@ def _attach_action_local_copies(
     group: tuple[int, ...],
     local_copies: tuple[int, ...],
     *,
-    owner_group: tuple[int, ...] = (),
+    owner_group: tuple[int, ...] | None = None,
     extra_local_by_owner: Mapping[int, float] | None = None,
 ) -> LoweredCollective:
     """Attach exact local-copy bytes keyed by physical owner rank when not already populated."""
@@ -2652,12 +2901,12 @@ def _attach_action_local_copies(
         return lowered
     owner_map: dict[int, float] = {}
     if len(local_copies) == len(group):
-        owners = owner_group if len(owner_group) == len(local_copies) else group
-        for rk, val in zip(owners, local_copies):
+        owners = owner_group if owner_group is not None and len(owner_group) == len(local_copies) else group
+        for rk, val in zip(owners, local_copies, strict=True):
             owner_map[int(rk)] = owner_map.get(int(rk), 0.0) + float(val)
     if extra_local_by_owner:
-        for rk, val in extra_local_by_owner.items():
-            owner_map[int(rk)] = owner_map.get(int(rk), 0.0) + float(val)
+        for rk, local_bytes in extra_local_by_owner.items():
+            owner_map[rk] = owner_map.get(rk, 0.0) + local_bytes
     if not owner_map:
         return lowered
     return replace(
@@ -2669,9 +2918,9 @@ def _attach_action_local_copies(
 
 
 def lower_reshard_action(
-    action,
+    action: ReshardAction,
     actual_group: Sequence[int],
-    topology,
+    topology: _CollectiveTopology,
     *,
     stack: str = "default",
     expansion_mode: str | None = None,
@@ -2683,16 +2932,16 @@ def lower_reshard_action(
     """[Cohesive-Pipeline] Lower one L0 ``ReshardAction`` into physical ``LoweredCollective`` obligations."""
     group = _normalize_group(actual_group)
     count = len(group)
-    kind = str(getattr(action, "kind", "none") or "none").strip().lower()
-    axis = str(getattr(action, "axis", "") or "")
-    rail_id = getattr(action, "transport_rail_id", None)
-    comm_id = str(communicator_id or getattr(action, "op_id", "") or "")
-    dir_bytes = int(getattr(action, "directional_bytes_per_rank", 0) or 0)
-    raw_action_ranks = tuple(int(r) for r in (getattr(action, "group_ranks", ()) or ()))
+    kind = action.kind.strip().lower()
+    axis = str(action.axis)
+    rail_id = action.transport_rail_id.value if action.transport_rail_id.present else None
+    comm_id = str(communicator_id or action.op_id)
+    dir_bytes = int(action.directional_bytes_per_rank or 0)
+    raw_action_ranks = tuple(int(r) for r in (action.group_ranks or ()))
     owner_group = raw_action_ranks if len(raw_action_ranks) == count else group
-    raw_explicit_edges = tuple(getattr(action, "directed_peer_bytes", ()) or ())
-    peer_mat = tuple(getattr(action, "peer_matrix_bytes", ()) or ())
-    local_copies = tuple(int(v) for v in (getattr(action, "local_copy_bytes", ()) or ()))
+    raw_explicit_edges = tuple(action.directed_peer_bytes or ())
+    peer_mat = tuple(action.peer_matrix_bytes or ())
+    local_copies = tuple(int(v) for v in (action.local_copy_bytes or ()))
     has_peer_mat = len(peer_mat) == count
     extra_local_by_owner: dict[int, float] = {}
     explicit_edges_list: list[tuple[int, int, int]] = []
@@ -2722,7 +2971,7 @@ def lower_reshard_action(
                 else:
                     mat_edges.append((src_owner, dst_owner, val))
         explicit_edges = tuple(mat_edges)
-    has_exact_shards = any(int(s) > 0 for s in (getattr(action, "partition_shards", ()) or ()))
+    has_exact_shards = any(int(s) > 0 for s in (action.partition_shards or ()))
 
     lowered: LoweredCollective | None = None
     if (
@@ -2737,7 +2986,7 @@ def lower_reshard_action(
             coset_id=coset_id, rail_id=rail_id,
         )
     elif kind == "p2p":
-        p2p_bytes = getattr(action, "packed_bytes", None)
+        p2p_bytes = action.packed_bytes.value if action.packed_bytes.present else None
         eff_p2p = int(p2p_bytes) if p2p_bytes is not None else dir_bytes
         edges = explicit_edges or ((group[0], group[1], eff_p2p),)
         lowered = lower_directed_transfers(
@@ -2776,10 +3025,13 @@ def lower_reshard_action(
                 algorithm=collective_algorithm or "direct_mesh",
             )
     else:
-        api_bytes, explicit_shards = _resolve_reshard_lowering_payload(
-            action, kind, count, dir_bytes,
-        )
         coll_name = "alltoall" if kind == "alltoallv" else kind
+        storage_block = _resolve_storage_block(coll_name, dtype)
+        api_bytes, explicit_shards = _resolve_reshard_lowering_payload(
+            action, kind, count, dir_bytes, storage_block=storage_block,
+        )
+        if coll_name == "alltoall" and storage_block is not None and explicit_shards is None:
+            explicit_shards = _integer_shards(api_bytes, count, quantum=storage_block[0])
         if coll_name in SUPPORTED_COLLECTIVES:
             try:
                 lowered = lower_collective(
@@ -2855,10 +3107,10 @@ def _credit_runs(wire_bytes: float, slice_cap: float | None) -> tuple[tuple[floa
 
 
 def _submit_transfer_chunks(
-    engine,
+    engine: Engine,
     prefix: str,
     transfer: LoweredTransfer,
-    gate,
+    gate: Event,
     *,
     band: CollectiveBandSpec,
     credit_cap: float,
@@ -2870,7 +3122,7 @@ def _submit_transfer_chunks(
     flow_tx_res: Mapping[int, str],
     flow_rx_res: Mapping[int, str],
     owner: str,
-) -> tuple[list, list]:
+) -> tuple[list[Event], list[Event]]:
     pipelined_credit = bool(
         uses_calibrated_startup
         and credit_cap > 0.0
@@ -2940,15 +3192,17 @@ def _submit_transfer_chunks(
 
 
 def _prepare_collective_resources(
-    engine, name: str, lowered: LoweredCollective, credit_cap: float
-) -> tuple[dict[tuple[int, int] | int, str], dict[int, str], dict[int, str], dict[int, str], dict[int, str]]:
+    engine: Engine, name: str, lowered: LoweredCollective, credit_cap: float
+) -> tuple[
+    dict[tuple[int, int] | int, str], dict[int, str], dict[int, str], dict[int, str], dict[int, str]
+]:
     credit_pools: dict[tuple[int, int] | int, str] = {}
     new_pools: dict[str, float] = {}
     flow_tx_res: dict[int, str] = {}
     flow_rx_res: dict[int, str] = {}
     new_resources: list[Resource] = []
     added_resources: set[str] = set()
-    ns = str(getattr(lowered, "namespace", "") or "")
+    ns = lowered.namespace
     for phase in lowered.phases:
         for transfer in phase.transfers:
             if credit_cap > 0.0:
@@ -3000,15 +3254,15 @@ def _prepare_collective_resources(
                 added_resources.add(rx_name)
                 new_resources.append(Resource(rx_name, ceil, "bytes"))
     if new_resources or new_pools:
-        engine.extend(tuple(new_resources), pools=new_pools or None)
+        engine.extend(tuple(new_resources), pools=new_pools)
     return credit_pools, ub_tx_res, ub_rx_res, flow_tx_res, flow_rx_res
 
 
 def _submit_ring_phases(
-    engine,
+    engine: Engine,
     name: str,
     lowered: LoweredCollective,
-    rendezvous,
+    rendezvous: Event,
     *,
     credit_cap: float,
     credit_pools: Mapping[tuple[int, int] | int, str],
@@ -3018,11 +3272,11 @@ def _submit_ring_phases(
     flow_tx_res: Mapping[int, str],
     flow_rx_res: Mapping[int, str],
     owner: str,
-) -> dict[int, object]:
+) -> dict[int, Event]:
     """Schedule ring/double-ring rounds with rank-local send/predecessor causality."""
     is_double_ring = str(lowered.band.algorithm).strip().lower() == "double_ring"
-    last_send: dict[tuple[int, int], object] = {}
-    last_recv: dict[tuple[int, int], object] = {}
+    last_send: dict[tuple[int, int], Event] = {}
+    last_recv: dict[tuple[int, int], Event] = {}
     phase_default = rendezvous
     for p_idx, phase in enumerate(lowered.phases):
         if phase.startup_us > 0.0:
@@ -3034,9 +3288,9 @@ def _submit_ring_phases(
                 owner=owner,
             )
             for key in sorted(set(last_send) | set(last_recv)):
-                deps = tuple(dict.fromkeys(
+                deps = _unique(
                     ev for ev in (last_send.get(key), last_recv.get(key)) if ev is not None
-                )) or (rendezvous,)
+                ) or (rendezvous,)
                 p_start = engine.submit(
                     f"{name}:p{p_idx}:r{key[0]}:l{key[1]}:start",
                     after=deps,
@@ -3050,8 +3304,8 @@ def _submit_ring_phases(
             by_round.setdefault(transfer.round_index, []).append(transfer)
         for round_index in sorted(by_round):
             prev_send, prev_recv = dict(last_send), dict(last_recv)
-            next_send: dict[tuple[int, int], list] = {}
-            next_recv: dict[tuple[int, int], list] = {}
+            next_send: dict[tuple[int, int], list[Event]] = {}
+            next_recv: dict[tuple[int, int], list[Event]] = {}
             for t_idx, transfer in enumerate(by_round[round_index]):
                 lane = transfer.lane_index if is_double_ring else 0
                 s_key = (transfer.source, lane)
@@ -3083,7 +3337,7 @@ def _submit_ring_phases(
                 next_recv.setdefault(d_key, []).extend(arrivals)
             for key, evs in next_send.items():
                 prior = (prev_send[key],) if key in prev_send else ()
-                send_deps = tuple(dict.fromkeys((*prior, *evs)))
+                send_deps = _unique(chain(prior, evs))
                 last_send[key] = (
                     send_deps[0] if len(send_deps) == 1
                     else engine.submit(
@@ -3094,7 +3348,7 @@ def _submit_ring_phases(
                 )
             for key, evs in next_recv.items():
                 prior = (prev_recv[key],) if key in prev_recv else ()
-                recv_deps = tuple(dict.fromkeys((*prior, *evs)))
+                recv_deps = _unique(chain(prior, evs))
                 last_recv[key] = (
                     recv_deps[0] if len(recv_deps) == 1
                     else engine.submit(
@@ -3103,13 +3357,13 @@ def _submit_ring_phases(
                         owner=owner,
                     )
                 )
-    rank_done: dict[int, object] = {}
+    rank_done: dict[int, Event] = {}
     for rank in lowered.group:
-        deps = tuple(dict.fromkeys(
+        deps = _unique(
             ev for mapping in (last_send, last_recv)
             for (r, _lane), ev in mapping.items()
             if r == rank
-        )) or (phase_default,)
+        ) or (phase_default,)
         rank_done[rank] = (
             deps[0] if len(deps) == 1
             else engine.submit(f"{name}:r{rank}:complete", after=deps, owner=owner)
@@ -3118,13 +3372,13 @@ def _submit_ring_phases(
 
 
 def submit_lowered_collective(
-    engine,
+    engine: Engine,
     name: str,
     lowered: LoweredCollective,
-    ready_by_rank: Mapping[int, object],
+    ready_by_rank: Mapping[int, Event],
     *,
     owner: str = "",
-):
+) -> dict[int, Event]:
     """Submit a ``LoweredCollective`` onto ``engine`` with per-hop & credit physics."""
     required = set(lowered.group)
     if set(ready_by_rank) != required:

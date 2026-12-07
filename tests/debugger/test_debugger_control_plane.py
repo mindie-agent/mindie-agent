@@ -15,7 +15,6 @@ from __future__ import annotations
 import ast
 import dataclasses
 import importlib.abc
-import io
 import json
 import os
 import struct
@@ -25,6 +24,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from mindie_agent.core.outcome import Deadline
+from mindie_agent.core.process import ProcessSpec, run_owned
 from mindie_agent.core.safetensors_header import read_safetensors_header
 from mindie_agent.debugger.cli import (
     cmd_compare_traces,
@@ -127,10 +128,7 @@ def test_debugger_control_plane_zero_torch() -> None:
 
 
 @pytest.mark.tier0
-def test_decode_code_curated_cann_and_14_rts_and_fallbacks() -> None:
-    assert len(CANN_CODES) == 28
-    assert len(RTS_CODES) == 14
-
+def test_decode_code_curated_cann_and_rts() -> None:
     for code in (*CANN_CODES, *RTS_CODES):
         res = decode_cann_error_code(code.lower())
         assert res.recognized is True
@@ -188,6 +186,8 @@ def test_decode_wave13_cann_codes(code: str, subsystem: str, summary_fragment: s
         "runtime_guard enabled",
         "2026-11-29 10:00:00 [INFO] HCCL: The timeout interval of the HCCL operator is 1836s.",
         "[INFO] HCCL link_ready[1] socket_ok[1]",
+        "[INFO] Worker started pid=207008",
+        "[INFO] Batch complete processed_tokens=507015",
     ],
 )
 def test_triage_wave13_startup_records_are_context_only(line: str) -> None:
@@ -201,6 +201,9 @@ def test_triage_wave13_startup_records_are_context_only(line: str) -> None:
 @pytest.mark.parametrize(
     ("line", "category", "code", "severity"),
     [
+        ("[rank0]: RuntimeError: worker failed", "unclassified_error", None, "error"),
+        ("2026-04-01-12:00:00.335.888 [rank0] ValueError: worker failed", "unclassified_error", None, "error"),
+        ("(Worker_TP0 pid=123) RuntimeError: worker failed", "unclassified_error", None, "error"),
         ("[INFO] HCCL link_ready[1], socket_ok[0]", "hccl_transport_or_init_error", None, "error"),
         ("[ERROR] Communication_Error_Get_Socket(EI0006)", "hccl_transport_or_init_error", "EI0006", "error"),
         ("[ERROR] ERR99999 UNKNOWN application exception", "device_hardware_or_driver_fault", "ERR99999", "warning"),
@@ -221,15 +224,32 @@ def test_triage_wave13_fault_signatures(
 
 
 @pytest.mark.tier0
-def test_triage_all_14_fault_rule_classes_and_aicore_subunit() -> None:
-    assert len(MODEL_FAULT_CATEGORIES) == 14
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="requires Linux /proc")
+def test_triage_filters_faults_and_context_by_pid_and_tid(tmp_path: Path) -> None:
+    pid = os.getpid()
+    log = tmp_path / "mixed.log"
+    log.write_text(
+        f"[ERROR] HCCL({pid + 1},7002): [rank_id: 1] EJ0001 HCCP process failed to start\n"
+        f"[ERROR] RUNTIME({pid},7001): [rank_id: 0] 507015 AI Core execution exception\n"
+        f"[ERROR] HCCL({pid},7002): [rank_id: 0] EJ0001 HCCP process failed to start\n",
+        encoding="utf-8",
+    )
+    report = triage_ascend_plog(files=[log], pid=pid, tid=7002)
+    assert report.root_cause_rank == 0 and report.root_cause_code == "EJ0001"
+    event, = report.top_events
+    assert event.line_number == 3
+    assert all("7001" not in line and "rank_id: 1" not in line for line in event.context_excerpt)
 
+
+@pytest.mark.tier0
+def test_triage_fault_rule_classes_and_aicore_subunit() -> None:
     samples: dict[str, str] = {
         "aicore_exception": "2026-11-29 10:00:01.000 [ERROR] rank_id=0 RTS 507015 AICORE_ERROR err_type=0x10",
+        "host_oom": "kernel: Out of memory: Killed process 4242 (python) total-vm:123kB anon-rss:100kB",
         "hbm_oom": "2026-11-29 10:00:01.000 [ERROR] EA0000 NPU out of memory during rtMalloc failed",
         "hccl_collective_timeout": "2026-11-29 10:00:01.000 [ERROR] EL0004 HCCL_EXEC_TIMEOUT notify wait timeout",
         "hccl_transport_or_init_error": "2026-11-29 10:00:01.000 [ERROR] EL0003 hccl comm init failed RoCE link down",
-        "aclgraph_capture_or_replay_fault": "2026-11-29 10:00:01.000 [ERROR] 161001 aclgraph stream capture error",
+        "aclgraph_capture_or_replay_fault": "2026-11-29 10:00:01.000 [ERROR] aclgraph stream capture error",
         "custom_op_abi_or_kernel_mismatch": "2026-11-29 10:00:01.000 [ERROR] EZ3003 No supported op kernel in ASCEND_CUSTOM_OPP_PATH",
         "multithread_context_conflict": "2026-11-29 10:00:01.000 [ERROR] 107003 stream belongs to another thread",
         "enginecore_shm_or_ipc_fault": "2026-11-29 10:00:01.000 [ERROR] EngineCoreProc died SIGBUS /dev/shm/hccl_0",
@@ -238,7 +258,13 @@ def test_triage_all_14_fault_rule_classes_and_aicore_subunit() -> None:
         "xllm_or_mindie_sd_fault": "2026-11-29 10:00:01.000 [ERROR] ATB_SPEED atb::LinearOperation failed in mindie-sd",
         "msmodelslim_quantization_fault": "2026-11-29 10:00:01.000 [ERROR] msmodelslim quant_model_description deq_scale mismatch",
         "mooncake_kv_transfer_fault": "2026-11-29 10:00:01.000 [ERROR] mooncake transfer_engine kv_transfer failed",
-        "device_hardware_or_driver_fault": "2026-11-29 10:00:01.000 [ERROR] 207008 HBM ECC uncorrectable device reset",
+        "device_hardware_or_driver_fault": "2026-11-29 10:00:01.000 [ERROR] 507899 driver error",
+        "memory_allocation_failure": "[ERROR] 207001",
+        "stream_resource_exhaustion": "[ERROR] 207008",
+        "aicpu_exception": "[ERROR] 507018",
+        "model_execution_failure": "[ERROR] 507011",
+        "operator_input_validation": "[rank0] [ERROR] 161001 ACLNN_ERR_PARAM_NULLPTR",
+        "unclassified_error": "[ERROR] Unexpected worker failure",
     }
     assert set(samples) == set(MODEL_FAULT_CATEGORIES)
 
@@ -273,7 +299,7 @@ def test_triage_multimegabyte_streaming_bounds_and_causal_ordering(tmp_path: Pat
                 f"2026-11-29 10:00:{10 + (i % 45):02d}.{i:03d} [ERROR] rank_id=1 EL0004 HCCL_EXEC_TIMEOUT peer {i}\n".encode()
             )
             fh.write(
-                f"2026-11-29 10:00:{10 + (i % 45):02d}.{i:03d} [ERROR] rank_id=2 161001 aclgraph stream capture error #{i}\n".encode()
+                f"2026-11-29 10:00:{10 + (i % 45):02d}.{i:03d} [ERROR] rank_id=2 aclgraph stream capture error #{i}\n".encode()
             )
 
     assert big_log.stat().st_size > 5 * 1024 * 1024
@@ -499,10 +525,18 @@ def test_compare_traces_50mib_guard_and_divergence_priorities(tmp_path: Path) ->
     # Summary-dict trace comparison
     sum_base = tmp_path / "sum_base.json"
     sum_tgt = tmp_path / "sum_tgt.json"
-    sum_base.write_text(json.dumps({"blk.0": {"representation": "summary", "l2_norm": 10.0, "max_abs": 2.0}}), encoding="utf-8")
-    sum_tgt.write_text(json.dumps({"blk.0": {"representation": "summary", "l2_norm": 0.0, "max_abs": 0.0}}), encoding="utf-8")
+    sum_base.write_text(json.dumps({
+        "blk.0": {"representation": "summary", "l2_norm": 10.0, "shape": None},
+        "blk.1": {"representation": "summary", "l2_norm": 10.0, "shape": []},
+    }), encoding="utf-8")
+    sum_tgt.write_text(json.dumps({
+        "blk.0": {"representation": "summary", "l2_norm": 0.0, "shape": [1]},
+        "blk.1": {"representation": "summary", "l2_norm": 10.0, "shape": [1]},
+    }), encoding="utf-8")
     sum_rep = compare_traces_json(sum_base, sum_tgt)
     assert sum_rep.first_divergent_issue == "target_zero_norm"
+    assert sum_rep.diffs[0].baseline_shape is None
+    assert (sum_rep.diffs[1].status, sum_rep.diffs[1].numeric_issue) == ("diverged", "shape_or_dtype_mismatch")
 
     # Bounded single-read cap enforcement
     with pytest.raises(TraceSizeLimitExceededError):
@@ -531,7 +565,6 @@ def test_compare_traces_50mib_guard_and_divergence_priorities(tmp_path: Path) ->
 def test_debugger_cli_control_plane_commands(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     assert cmd_decode_code(["507015", "--json"]) == 0
     dec_env = json.loads(capsys.readouterr().out)
@@ -541,22 +574,13 @@ def test_debugger_cli_control_plane_commands(
     assert dec["documented"] is True
     assert cmd_decode_code(["   "]) == 2
 
-    # triage via --text and --stdin
+    # triage via --text
     assert cmd_triage(["--text", "2026-11-29 10:00:01.000 ERROR 107003 cross-thread", "--json"]) == 0
     tri_env = json.loads(capsys.readouterr().out)
     assert tri_env["schema"] == "mindie.result/1"
     tri = tri_env["payload"]
     assert tri["root_cause_category"] == "multithread_context_conflict"
     assert tri["remote_execution_guide"] is None
-
-    monkeypatch.setattr(sys, "stdin", io.StringIO("2026-11-29 10:00:01.000 ERROR EA0000 NPU out of memory\n"))
-    assert cmd_triage(["--stdin", "--json"]) == 0
-    tri_stdin = json.loads(capsys.readouterr().out)["payload"]
-    assert tri_stdin["root_cause_category"] == "hbm_oom"
-
-    # Windows pythonw.exe (sys.stdin is None) safe failure
-    monkeypatch.setattr(sys, "stdin", None)
-    assert cmd_triage(["--stdin"]) == 1
 
     # slim-moe CLI
     src = tmp_path / "cli_moe"
@@ -587,3 +611,32 @@ def test_debugger_cli_control_plane_commands(
     assert debug_cli_main(["nonexistent"]) == 2
     assert "torch" not in sys.modules
     assert "torch_npu" not in sys.modules
+
+
+@pytest.mark.tier0
+def test_debugger_cli_triage_reads_piped_stdin() -> None:
+    result = run_owned(ProcessSpec(
+        argv=(sys.executable, "-B", "-m", "mindie_agent", "dbg", "triage", "--stdin", "--json"),
+        cwd=REPO_ROOT,
+        stdin_bytes=b"2026-11-29 10:00:01.000 ERROR EA0000 NPU out of memory\n",
+        deadline=Deadline.from_timeout(10),
+    ))
+    assert result.exit_code == 0, result.stderr.decode(errors="replace")
+    envelope = json.loads(result.stdout)
+    assert envelope["schema"] == "mindie.result/1"
+    assert envelope["payload"]["root_cause_category"] == "hbm_oom"
+
+
+@pytest.mark.tier0
+@pytest.mark.skipif(os.name != "posix", reason="Closes the child's stdin descriptor with a POSIX shell")
+def test_debugger_cli_triage_reports_detached_stdin() -> None:
+    result = run_owned(ProcessSpec(
+        argv=(
+            "/bin/sh", "-c", 'exec "$@" 0<&-', "sh", sys.executable, "-B",
+            "-m", "mindie_agent", "dbg", "triage", "--stdin", "--json",
+        ),
+        cwd=REPO_ROOT,
+        deadline=Deadline.from_timeout(10),
+    ))
+    assert result.exit_code == 1, result.stderr.decode(errors="replace")
+    assert json.loads(result.stdout)["error_code"] == "STDIN_UNAVAILABLE"

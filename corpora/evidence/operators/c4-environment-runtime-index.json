@@ -74,7 +74,7 @@
   },
   "host": "<redacted:ipv4-address:616e29d919e5>",
   "container_image": {
-    "container_id": "b2bb20466bf75cb252a421dcdb1c72433f3d6a67f03bccd04e4d887a4ac6405f",
+    "container_id": "[REDACTED:CONTAINER_ID]",
     "image_id": "sha256:d85730f56df057d890f9f1ded8f9d42b55e746e1cd1e9e3bb6a8adf36eeb4a16",
     "image_repo_digests": [],
     "image_created": "2026-10-17T01:25:49.659751107Z",
@@ -151,7 +151,7 @@
           "pid": 7701,
           "startticks": "135854206",
           "exe": "/usr/local/python3.12.13/bin/python3.12",
-          "hostname": "b2bb20466bf7",
+          "hostname": "[REDACTED:HOSTNAME]",
           "clock": {
             "finished_monotonic_ns": 1358601296260877,
             "finished_perf_counter_ns": 1358601296260447,
@@ -167,7 +167,7 @@
           "pid": 7701,
           "startticks": "135854206",
           "exe": "/usr/local/python3.12.13/bin/python3.12",
-          "hostname": "b2bb20466bf7",
+          "hostname": "[REDACTED:HOSTNAME]",
           "clock": {
             "finished_monotonic_ns": 1358598402058613,
             "finished_perf_counter_ns": 1358598402057973,
@@ -210,7 +210,7 @@
           "pid": 8056,
           "startticks": "135873022",
           "exe": "/usr/local/python3.12.13/bin/python3.12",
-          "hostname": "b2bb20466bf7",
+          "hostname": "[REDACTED:HOSTNAME]",
           "clock": {
             "finished_monotonic_ns": 1358783596919877,
             "finished_perf_counter_ns": 1358783596919487,
@@ -226,7 +226,7 @@
           "pid": 8056,
           "startticks": "135873022",
           "exe": "/usr/local/python3.12.13/bin/python3.12",
-          "hostname": "b2bb20466bf7",
+          "hostname": "[REDACTED:HOSTNAME]",
           "clock": {
             "finished_monotonic_ns": 1358780938330541,
             "finished_perf_counter_ns": 1358780938329730,
@@ -269,7 +269,7 @@
           "pid": 7882,
           "startticks": "135860875",
           "exe": "/usr/local/python3.12.13/bin/python3.12",
-          "hostname": "b2bb20466bf7",
+          "hostname": "[REDACTED:HOSTNAME]",
           "clock": {
             "finished_monotonic_ns": 1358662099640906,
             "finished_perf_counter_ns": 1358662099640486,
@@ -285,7 +285,7 @@
           "pid": 7882,
           "startticks": "135860875",
           "exe": "/usr/local/python3.12.13/bin/python3.12",
-          "hostname": "b2bb20466bf7",
+          "hostname": "[REDACTED:HOSTNAME]",
           "clock": {
             "finished_monotonic_ns": 1358659397614279,
             "finished_perf_counter_ns": 1358659397613919,
@@ -328,7 +328,7 @@
           "pid": 7964,
           "startticks": "135866935",
           "exe": "/usr/local/python3.12.13/bin/python3.12",
-          "hostname": "b2bb20466bf7",
+          "hostname": "[REDACTED:HOSTNAME]",
           "clock": {
             "finished_monotonic_ns": 1358722928460582,
             "finished_perf_counter_ns": 1358722928460262,
@@ -344,7 +344,7 @@
           "pid": 7964,
           "startticks": "135866935",
           "exe": "/usr/local/python3.12.13/bin/python3.12",
-          "hostname": "b2bb20466bf7",
+          "hostname": "[REDACTED:HOSTNAME]",
           "clock": {
             "finished_monotonic_ns": 1358720038104172,
             "finished_perf_counter_ns": 1358720038103532,
@@ -387,7 +387,7 @@
           "pid": 7578,
           "startticks": "135844390",
           "exe": "/usr/local/python3.12.13/bin/python3.12",
-          "hostname": "b2bb20466bf7",
+          "hostname": "[REDACTED:HOSTNAME]",
           "clock": {
             "finished_monotonic_ns": 1358511011140116,
             "finished_perf_counter_ns": 1358511011138956,
@@ -403,7 +403,7 @@
           "pid": 7578,
           "startticks": "135844390",
           "exe": "/usr/local/python3.12.13/bin/python3.12",
-          "hostname": "b2bb20466bf7",
+          "hostname": "[REDACTED:HOSTNAME]",
           "clock": {
             "finished_monotonic_ns": 1358508207192279,
             "finished_perf_counter_ns": 1358508207191839,

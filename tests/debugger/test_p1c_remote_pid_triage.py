@@ -16,7 +16,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-
 from mindie_agent.debugger.triage import (
     triage_ascend_plog,
     verify_triage_payload_contract,
@@ -44,7 +43,7 @@ def test_remote_triage_wires_pid_into_payload_and_decodes_proc_audit(tmp_path: P
     )
 
     log_file = tmp_path / "remote.log"
-    log_file.write_text("2026-11-29 10:00:01.000 [ERROR] EA0000 NPU out of memory\n", encoding="utf-8")
+    log_file.write_text("2026-11-29 10:00:01.000 [ERROR] pid=4321 EA0000 NPU out of memory\n", encoding="utf-8")
 
     captured_payload: dict[str, Any] = {}
 
@@ -80,7 +79,7 @@ def test_remote_triage_pid_missing_proc_degrades_honestly_and_rejects_invalid_pi
 ) -> None:
     """Missing remote /proc/<pid> records a drift warning without dropping plog findings; pid<=0 rejected."""
     log_file = tmp_path / "remote.log"
-    log_file.write_text("2026-11-29 10:00:01.000 [ERROR] 507015 AICORE_ERROR VEC\n", encoding="utf-8")
+    log_file.write_text("2026-11-29 10:00:01.000 [ERROR] pid=999999 507015 AICORE_ERROR VEC\n", encoding="utf-8")
 
     def _exec_remote(target: str, script: str, payload: dict[str, Any]) -> dict[str, Any]:
         ns: dict[str, Any] = {}

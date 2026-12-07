@@ -8,7 +8,6 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-import importlib
 import json
 import sys
 from pathlib import Path
@@ -21,7 +20,7 @@ from mindie_agent.profiler.__main__ import SUBCOMMANDS, main
 
 def test_root_help_lists_all_commands(capsys):
     assert len(SUBCOMMANDS) == len(set(SUBCOMMANDS)) == 19
-    assert {"memory", "camodel"} <= set(SUBCOMMANDS)
+    assert {"analyze", "bench", "build-shim", "fabric-probe"} <= set(SUBCOMMANDS)
     for flag in ("-h", "--help"):
         assert main([flag]) == 0
         assert set(SUBCOMMANDS) <= set(capsys.readouterr().out.split())
@@ -37,12 +36,16 @@ def test_unknown_command_exits_2_with_choices(capsys):
         assert name in err
 
 
-def test_option_first_dispatches_to_analyze(monkeypatch):
-    seen = {}
-    cli_main_mod = importlib.import_module('mindie_agent.profiler.cli.main')
-    monkeypatch.setattr(cli_main_mod, "_run_analyze", lambda rest: seen.setdefault("rest", rest) and 0)
-    assert main(["--root", "x"]) == 0
-    assert seen["rest"] == ["--root", "x"]
+def test_option_first_dispatches_to_analyze(tmp_path, capsys):
+    capture = tmp_path / "kernel_details.csv"
+    capture.write_text(
+        "Name,Type,Start Time(us),Duration(us),Accelerator Core\n"
+        "matmul,MatMul,1,2,AI_CORE\n", encoding="utf-8",
+    )
+    assert main(["--root", str(tmp_path), "--source", "csv", "--full-range", "--full-report"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["schema_version"] == "mindie-profile-summary/1"
+    assert result["top_hotspot_kernels"][0]["name"] == "matmul"
 
 
 @pytest.mark.parametrize("command", SUBCOMMANDS)
@@ -56,17 +59,6 @@ def test_subcommand_help_still_routes(command, capsys):
     assert captured.err == ""
     if command == "analyze":
         assert "--root" in captured.out
-
-
-def test_profiler_rejects_python_before_310_at_import():
-    repo = str(Path(__file__).resolve().parents[2])
-    code = (
-        f"import sys; sys.path.insert(0, {repo!r}); "
-        "sys.version_info = (3, 9, 20); import mindie_agent.profiler"
-    )
-    result = run_owned(ProcessSpec((sys.executable, "-I", "-c", code), Deadline.from_timeout(10)))
-    assert result.exit_code == 1
-    assert result.stderr.decode().strip() == "MindIE Profiler requires Python 3.10 or newer."
 
 
 def test_inspect_op_abi_and_aclgraph_cli_wiring(capsys, tmp_path):
@@ -129,20 +121,3 @@ def test_doctor_discovers_bundled_sim_without_importing_it():
     )
     result = run_owned(ProcessSpec((sys.executable, "-I", "-c", code), Deadline.from_timeout(10)))
     assert result.exit_code == 0, result.stderr
-
-
-@pytest.mark.archive_integration
-@pytest.mark.skipif(
-    not (
-        __import__("pathlib").Path(__file__).resolve().parents[2] / "README.en.md"
-    ).exists(),
-    reason="standalone profiler README pair superseded in monorepo",
-)
-def test_readme_memory_weights_examples_use_positional_path():
-    from pathlib import Path
-
-    repo_root = Path(__file__).resolve().parents[2]
-    for name in ("README.md", "README.en.md"):
-        text = (repo_root / name).read_text(encoding="utf-8")
-        assert "mindie-profiler memory weights --path" not in text
-        assert "mindie-profiler memory weights /srv/models/qwen2.5-72b" in text

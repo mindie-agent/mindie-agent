@@ -192,7 +192,9 @@ def check_corpus(root: Path, base_revision: str | None = None) -> int:
             try:
                 _validate_path(rel, node_path)
                 rec = _parse_unit(fpath.read_bytes(), rel, node_path)
-            except Exception as exc:
+            except TimeoutError:
+                raise
+            except (OSError, ValueError, TypeError, yaml.YAMLError) as exc:
                 errors.append(f"{rel}: {exc}")
                 continue
             if rec["id"] in units:
@@ -215,31 +217,45 @@ def check_corpus(root: Path, base_revision: str | None = None) -> int:
 
     if base_revision:
         from mindie_agent.core.outcome import Deadline, OutcomeState
+        from mindie_agent.core.platform import resolve_git
         from mindie_agent.core.process import ProcessSpec, run_owned
 
+        git_bin = resolve_git()
         deadline = Deadline.from_timeout(120)
 
         def git(*args: str) -> bytes:
+            if git_bin is None:
+                raise ValueError("git executable not found")
             result = run_owned(ProcessSpec(
-                argv=("git", "-C", str(root), *args),
+                argv=(str(git_bin), "-C", str(root), *args),
                 deadline=deadline,
                 max_capture_bytes=512 * 1024,
             ))
-            if result.outcome is not OutcomeState.SUCCEEDED or result.stdout_truncated:
-                raise ValueError(result.stderr.decode("utf-8", errors="replace").strip() or args[0])
+            if result.timed_out:
+                raise TimeoutError(f"git {args[0]} timed out")
+            if result.outcome is not OutcomeState.SUCCEEDED:
+                detail = result.stderr.decode("utf-8", errors="replace").strip()
+                raise ValueError(f"git {args[0]} failed (exit {result.exit_code}): {detail}")
+            if result.stdout_truncated:
+                raise ValueError(f"git {args[0]} output was truncated")
             return result.stdout
 
         try:
             base = git("rev-parse", "--verify", "--end-of-options", f"{base_revision}^{{commit}}").decode().strip()
             base_map: dict[str, tuple[str, int]] = {}
-            for rel in git("ls-tree", "-r", "--name-only", base, "nodes").decode().splitlines():
+            node_prefix = f"{nodes_dir.name}/"
+            for rel in git("ls-tree", "-r", "-z", "--name-only", base, "--", nodes_dir.name).decode().split("\0"):
                 if rel.endswith(".md"):
-                    old = _parse_unit(git("show", f"{base}:./{rel}"), rel, rel.removeprefix("nodes/").rsplit("/", 1)[0])
+                    node_path = rel.removeprefix(node_prefix).rpartition("/")[0]
+                    _validate_path(rel, node_path)
+                    old = _parse_unit(git("show", f"{base}:./{rel}"), rel, node_path)
                     base_map[old["id"]] = (old["digest"], old["revision"])
             for uid, rec in units.items():
                 if uid in base_map and base_map[uid][0] != rec["digest"] and rec["revision"] < base_map[uid][1] + 1:
                     errors.append(f"Revision bump required for {uid}")
-        except (ValueError, yaml.YAMLError) as exc:
+        except TimeoutError:
+            raise
+        except (OSError, ValueError, TypeError, yaml.YAMLError) as exc:
             errors.append(f"Cannot check base revision {base_revision!r}: {exc}")
 
     vocab_dir = root / manifest["vocab_dir"]

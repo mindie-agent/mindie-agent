@@ -19,11 +19,9 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
-from typing import Any
+from typing import NotRequired, Protocol, TypedDict
 
 from mindie_agent.sim.catalog.cache import (
-    _context_shard_blocks,
     block_round,
     cache_component_split,
     cache_row_split,
@@ -32,7 +30,9 @@ from mindie_agent.sim.catalog.cache import (
     local_kv_heads,
     owned_token_rows,
 )
+from mindie_agent.sim.catalog.cache_components import _context_shard_blocks
 from mindie_agent.sim.catalog.cache_format import gqa_kv_formats
+from mindie_agent.sim.catalog.cache_pages import CachePageGroup
 from mindie_agent.sim.catalog.cache_pools import (
     REGIME_UNIFORM_INDEPENDENT,
     HybridPoolReceipt,
@@ -41,14 +41,22 @@ from mindie_agent.sim.catalog.cache_pools import (
     _draft_row_bytes_int,
     evaluate_hybrid_pool_receipt,
 )
+from mindie_agent.sim.catalog.config import entry_value
 from mindie_agent.sim.catalog.context_parallel import (
     cp_interleave,
     dcp_indexer_sharded,
     layer_dcp_factors,
     owned_positions,
 )
-from mindie_agent.sim.ir import CacheStateABI
+from mindie_agent.sim.ir import CacheDtypeBinding
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonValue, Slot
 from mindie_agent.sim.schema.common import dtype_bytes
+from mindie_agent.sim.schema.json_wire import wire_array, wire_mapping
+from mindie_agent.sim.schema.model import ModelSpec
+from mindie_agent.sim.schema.model_types import DraftSpec, LayerPlan
+from mindie_agent.sim.schema.parallel import ParallelSpec
+
+from .residency import _MemoryWorkspaceMixin, _wire_int, memfabric_shared_host_bytes
 
 _DCP_KV_SHARDED_COMPONENTS = frozenset({
     "gqa_kv", "mla_kv", "window", "compressed_kv",
@@ -75,7 +83,55 @@ _COMPONENT_POOL_MAP = {
 }
 
 
-class _MemoryCacheMixin:
+class _CachePart(TypedDict):
+    payload: float
+    scale: float
+    total: float
+
+
+class _CacheStageParts(_CachePart):
+    components: dict[str, _CachePart]
+
+
+class _PagePart(TypedDict):
+    alloc_payload: float
+    alloc_scale: float
+    valid_payload: float
+    valid_scale: float
+
+
+class _PageStageParts(_PagePart):
+    components: dict[str, _PagePart]
+
+
+class _CacheComponents(TypedDict):
+    stage: int
+    allocated: dict[str, _CachePart]
+    group_allocated: dict[str, _PagePart]
+    valid: dict[str, _CachePart]
+
+
+class _AllocationView(TypedDict):
+    sequence_tokens: int
+    basis: str
+    allocated: dict[str, list[float]]
+    valid: dict[str, list[float]]
+    page_tail: dict[str, list[float]]
+    access: dict[str, list[float]]
+    components: list[_CacheComponents]
+    page_groups: dict[str, list[float]]
+    physical_rank: NotRequired[int]
+    physical_ranks: NotRequired[list[_AllocationView]]
+
+
+class _MemoryCacheMixin(_MemoryWorkspaceMixin, Protocol):
+    def _memfabric_host_backing_bytes(self, payload: float) -> float:
+        key_row, value_row = self._memfabric_host_rows
+        if payload <= 0 or not (key_row and value_row):
+            return payload
+        rows = math.ceil(payload / (key_row + value_row))
+        return float(memfabric_shared_host_bytes(rows * key_row, rows * value_row))
+
     def _synchronous_lookahead_tokens(self, phase: str) -> int:
         runtime = self.case.runtime
         if phase != "decode" or runtime.async_scheduling or not self.draft_kind:
@@ -85,7 +141,7 @@ class _MemoryCacheMixin:
 
     def _kvpp_cache_adjustments(
         self, tokens: int, allocated_tokens: int, rank: int, query_tokens: int, phase: str,
-        block_size: int | None, abi: CacheStateABI,
+        block_size: int | None, abi: CacheDtypeBinding,
     ) -> list[tuple[int, int, int, int]]:
         """Return stage deltas for KV and index capacity and valid payload."""
         case = self.case
@@ -100,9 +156,9 @@ class _MemoryCacheMixin:
             for count, padded in ((allocated_tokens, True), (tokens, False)):
                 components = layer_cache_components(
                     case.model, layer, parallel, count, capacity_padded=padded,
-                    interleave=block_size or cp_interleave(case.runtime), block_size=block_size,
-                    rank=rank, owner_spans=self.rank_token_owners, runtime=case.runtime,
-                    query_tokens=query_tokens, phase=phase,
+                    interleave=block_size or cp_interleave(Slot.of(case.runtime)), block_size=Slot.of(block_size) if block_size is not None else EMPTY_SLOT,
+                    rank=Slot.of(rank) if rank is not None else EMPTY_SLOT, owner_spans=Slot.of(self.rank_token_owners) if self.rank_token_owners is not None else EMPTY_SLOT, runtime=Slot.of(case.runtime),
+                    query_tokens=Slot.of(query_tokens) if query_tokens is not None else EMPTY_SLOT, phase=phase,
                 )
                 amounts.append((
                     round(sum(components.get(name, 0) for name in _TARGET_KV_POOL_COMPONENTS)),
@@ -125,22 +181,20 @@ class _MemoryCacheMixin:
         # ``self.query_tokens`` already carries the shared DSpark ``[K+1]`` verify width.
         return self.query_tokens if query_tokens is None else max(1, int(query_tokens))
 
-    def _dspark_c8_mla_kv_dtype(self, model) -> str | None:
-        if self.draft_kind != "dspark" or getattr(model, "auxiliary", None) is None:
+    def _dspark_c8_mla_kv_dtype(self, model: ModelSpec) -> str | None:
+        if self.draft_kind != "dspark" or not model.auxiliary.present:
             return None
-        dspark = getattr(model.auxiliary, "dspark", None)
-        if dspark is None or str(getattr(dspark, "attention_kind", "") or "").strip().lower() != "mla":
+        dspark = model.auxiliary.value.dspark
+        if not dspark.present or dspark.value.attention_kind.strip().lower() != "mla":
             return None
-        dq_explicit = getattr(dspark, "quant", None)
-        if dq_explicit is not None and str(getattr(dq_explicit, "kv_dtype", "") or "").strip():
-            return None
-        meta = dict(getattr(self.case.runtime, "metadata", ()) or ())
-        if not bool(meta.get("latent_moe_dspark_c8_mla", False)) or bool(meta.get("raw_eager", False)):
+        fields = self.case.runtime.metadata
+        if (not entry_value(fields, "latent_moe_dspark_c8_mla").value_or(False)
+                or entry_value(fields, "raw_eager").value_or(False)):
             return None
         arch = str(
-            getattr(self.case.machine, "arch_family", "")
-            or meta.get("arch_family")
-            or meta.get("device_arch")
+            self.case.machine.arch_family
+            or entry_value(fields, "arch_family").value_or("")
+            or entry_value(fields, "device_arch").value_or("")
             or ""
         ).strip().lower()
         if arch == "a5":
@@ -149,30 +203,31 @@ class _MemoryCacheMixin:
             return "int8"
         return None
 
-    def _model_with_effective_draft_kv(self, model):
+    def _model_with_effective_draft_kv(self, model: ModelSpec) -> ModelSpec:
         c8_dt = self._dspark_c8_mla_kv_dtype(model)
         if c8_dt is None:
             return model
         from dataclasses import replace as _replace
-        dspark = model.auxiliary.dspark
-        src = dict(getattr(dspark, "source", ()) or ())
+        auxiliary = model.auxiliary.value
+        dspark = auxiliary.dspark.value
+        src = dict(dspark.source or ())
         if str(src.get("kv_dtype") or "").strip():
             return model
         src["kv_dtype"] = c8_dt
         return _replace(
             model,
-            auxiliary=_replace(model.auxiliary, dspark=_replace(dspark, source=tuple(src.items()))),
+            auxiliary=Slot.of(_replace(auxiliary, dspark=Slot.of(_replace(dspark, source=tuple(src.items()))))),
         )
 
-    def _effective_draft_row_bytes(self, model, draft, *, tp: int) -> int:
+    def _effective_draft_row_bytes(self, model: ModelSpec, draft: DraftSpec, *, tp: int) -> int:
         c8_dt = self._dspark_c8_mla_kv_dtype(model)
         if c8_dt == "fp8_e4m3":
-            latent = int(getattr(draft, "kv_lora_rank", 0) or 0)
-            rope = int(getattr(draft, "qk_rope_head_dim", 0) or 0)
-            width = int(getattr(draft, "kv_cache_elements", 0) or (latent + rope))
+            latent = int(draft.kv_lora_rank or 0)
+            rope = int(draft.qk_rope_head_dim or 0)
+            width = int(draft.kv_cache_elements or (latent + rope))
             return width * int(dtype_bytes("fp8_e4m3"))
         eff_model = self._model_with_effective_draft_kv(model)
-        eff_draft = getattr(eff_model.auxiliary, "dspark", draft) if c8_dt else draft
+        eff_draft = (eff_model.auxiliary.value.dspark.value_or(draft) if eff_model.auxiliary.present else draft) if c8_dt else draft
         return _draft_row_bytes_int(eff_model, eff_draft, tp=tp)
 
     def _hybrid_pool_receipt(
@@ -199,9 +254,9 @@ class _MemoryCacheMixin:
             self.case.runtime.parallel,
             int(tokens),
             num_requests=int(num_requests),
-            runtime=self.case.runtime,
-            draft_kind=self.draft_kind,
-            query_tokens=q_tok,
+            runtime=Slot.of(self.case.runtime),
+            draft_kind=Slot.of(self.draft_kind) if self.draft_kind is not None else EMPTY_SLOT,
+            query_tokens=Slot.of(q_tok) if q_tok is not None else EMPTY_SLOT,
             phase=phase,
         )
         if receipt.contract.pool_regime == REGIME_UNIFORM_INDEPENDENT:
@@ -221,14 +276,14 @@ class _MemoryCacheMixin:
         """Per-stage DP-cohort extra bytes split into ``(kv, index, draft)``."""
         p = self.case.runtime.parallel
         parts = [{"kv": 0.0, "index": 0.0, "draft": 0.0} for _ in range(p.pp)]
-        dp_width = int(getattr(p, "dcp_dp_width", 1) or 1)
+        dp_width = int(p.dcp_dp_width or 1)
         if dp_width <= 1 or not self.case.model.layer_plans:
             return parts
         case, model = self.case, self.case.model
         is_prefill = str(phase or "decode").strip().lower() == "prefill"
         q_tok = 1 if is_prefill else self._effective_cache_query_tokens(query_tokens)
-        interleave = cp_interleave(case.runtime)
-        sharded_idx = dcp_indexer_sharded(model, case.runtime)
+        interleave = cp_interleave(Slot.of(case.runtime))
+        sharded_idx = dcp_indexer_sharded(model, Slot.of(case.runtime))
         owner_spans = self.rank_token_owners if rank is not None else None
         for layer in model.layer_plans:
             _, _, layer_dp = layer_dcp_factors(layer, p)
@@ -236,8 +291,8 @@ class _MemoryCacheMixin:
                 continue
             components = layer_cache_components(
                 model, layer, p, tokens, capacity_padded=padded,
-                interleave=interleave, rank=rank, owner_spans=owner_spans,
-                runtime=case.runtime, query_tokens=q_tok, phase=phase,
+                interleave=interleave, rank=Slot.of(rank) if rank is not None else EMPTY_SLOT, owner_spans=Slot.of(owner_spans) if owner_spans is not None else EMPTY_SLOT,
+                runtime=Slot.of(case.runtime), query_tokens=Slot.of(q_tok) if q_tok is not None else EMPTY_SLOT, phase=phase,
             )
             covered = self.pages.covered.get(layer.index, ()) if padded else ()
             stage = self.layer_stage[layer.index]
@@ -249,7 +304,7 @@ class _MemoryCacheMixin:
                     parts[stage]["kv"] += float(value) * scale
                 elif name == "index_k" and sharded_idx:
                     parts[stage]["index"] += float(value) * scale
-        if self.draft_kind and model.auxiliary is not None and not self.paired_sfa:
+        if self.draft_kind and model.auxiliary.present and not self.paired_sfa:
             if self._uses_inherited_draft_cache(model):
                 from mindie_agent.sim.catalog.draft import optional_draft_spec
                 from mindie_agent.sim.catalog.draft_geometry import draft_layer_plans
@@ -263,8 +318,8 @@ class _MemoryCacheMixin:
                         continue
                     d_comps = layer_cache_components(
                         model, d_plan, p, eff_tokens, capacity_padded=padded,
-                        interleave=interleave, rank=rank, owner_spans=owner_spans,
-                        runtime=case.runtime, query_tokens=q_tok, phase=phase,
+                        interleave=interleave, rank=Slot.of(rank) if rank is not None else EMPTY_SLOT, owner_spans=Slot.of(owner_spans) if owner_spans is not None else EMPTY_SLOT,
+                        runtime=Slot.of(case.runtime), query_tokens=Slot.of(q_tok) if q_tok is not None else EMPTY_SLOT, phase=phase,
                     )
                     d_scale = float(
                         peer_count_override if peer_count_override is not None else (d_layer_dp - 1)
@@ -320,7 +375,7 @@ class _MemoryCacheMixin:
         extra = self._dp_cohort_extra_by_stage(
             tokens, padded=padded, rank=rank, query_tokens=query_tokens, phase=phase,
         )
-        return [float(b) + float(e) for b, e in zip(base, extra)]
+        return [float(b) + float(e) for b, e in zip(base, extra, strict=True)]
 
     def dp_cohort_cache_bytes(
         self, tokens: int, *, padded: bool = True,
@@ -358,16 +413,16 @@ class _MemoryCacheMixin:
             sub_layers = set()
             sub_comps = set()
             sub_draft_kv = False
-            interleave = cp_interleave(case.runtime)
+            interleave = cp_interleave(Slot.of(case.runtime))
             block_override = None
         owner_spans = self.rank_token_owners if rank is not None else None
         if model.layer_plans:
             for layer in model.layer_plans:
                 components = layer_cache_components(
                     model, layer, p, tokens, capacity_padded=padded,
-                    interleave=interleave, block_size=block_override,
-                    rank=rank, owner_spans=owner_spans,
-                    runtime=case.runtime, query_tokens=query_tokens, phase=phase,
+                    interleave=interleave, block_size=Slot.of(block_override) if block_override is not None else EMPTY_SLOT,
+                    rank=Slot.of(rank) if rank is not None else EMPTY_SLOT, owner_spans=Slot.of(owner_spans) if owner_spans is not None else EMPTY_SLOT,
+                    runtime=Slot.of(case.runtime), query_tokens=Slot.of(query_tokens) if query_tokens is not None else EMPTY_SLOT, phase=phase,
                 )
                 covered = self.pages.covered.get(layer.index, ()) if padded else ()
                 stage = self.layer_stage[layer.index]
@@ -380,7 +435,7 @@ class _MemoryCacheMixin:
         mode = self.draft_kind
         if self.paired_sfa and mode and not padded:
             result[-1] += self._paired_draft_bytes(tokens, rank=rank, padded=False)
-        elif mode and model.auxiliary is not None and not self.paired_sfa:
+        elif mode and model.auxiliary.present and not self.paired_sfa:
             if self._uses_inherited_draft_cache(model):
                 draft_kv, draft_state = self._inherited_draft_cache_parts(
                     model, tokens, padded=padded, rank=rank,
@@ -394,7 +449,7 @@ class _MemoryCacheMixin:
                 result[-1] += draft_kv
         return result
 
-    def cache_bytes(self, tokens: int, *, padded=True,
+    def cache_bytes(self, tokens: int, *, padded: bool = True,
                     query_tokens: int | None = None,
                     phase: str = "decode") -> tuple[float, ...]:
         is_prefill = str(phase or "decode").strip().lower() == "prefill"
@@ -408,38 +463,32 @@ class _MemoryCacheMixin:
             hybrid=hybrid, phase=phase,
         ))
 
-    def _draft_context_cap(self, draft) -> int:
+    def _draft_context_cap(self, draft: DraftSpec) -> int:
         from mindie_agent.sim.catalog.draft_spec import effective_draft_context_cap
-        return effective_draft_context_cap(draft, self.case.runtime)
+        return effective_draft_context_cap(draft, self.case.runtime.metadata)
 
     def _resolve_draft_tp(self) -> int:
         """Resolve draft tensor-parallel degree strictly from contract/runtime metadata."""
         rt = self.case.runtime
-        meta = dict(getattr(rt, "metadata", ()) or ())
-        contract = getattr(rt, "speculative_contract", None) or meta.get("speculative_contract")
-        if contract is not None:
-            raw_tp = (
-                contract.get("draft_tp")
-                if isinstance(contract, Mapping)
-                else getattr(contract, "draft_tp", None)
-            )
-            if raw_tp is not None and not isinstance(raw_tp, bool) and int(raw_tp) > 0:
-                return int(raw_tp)
-        meta_tp = meta.get("draft_tp")
-        if meta_tp is not None and not isinstance(meta_tp, bool) and int(meta_tp) > 0:
-            return int(meta_tp)
-        spec_cfg = meta.get("speculative_config")
-        if isinstance(spec_cfg, Mapping):
-            cfg_tp = spec_cfg.get("draft_tensor_parallel_size") or spec_cfg.get("draft_tp")
-            if cfg_tp is not None and not isinstance(cfg_tp, bool) and int(cfg_tp) > 0:
-                return int(cfg_tp)
+        fields = rt.metadata
+        contract = entry_value(fields, "speculative_contract").value_or(JsonNull.NULL)
+        spec_cfg = entry_value(fields, "speculative_config").value_or(JsonNull.NULL)
+        raw_values = (
+            contract.get("draft_tp") if isinstance(contract, dict) else None,
+            entry_value(fields, "draft_tp").value_or(JsonNull.NULL),
+            (spec_cfg.get("draft_tensor_parallel_size") or spec_cfg.get("draft_tp"))
+            if isinstance(spec_cfg, dict) else None,
+        )
+        for value in raw_values:
+            if not isinstance(value, bool) and (draft_tp := _wire_int(value)) > 0:
+                return draft_tp
         return max(1, int(rt.parallel.tp))
 
     def _draft_dcp_rank(self, rank: int, cp: int) -> int:
         p = self.case.runtime.parallel
-        pcp_f = max(1, int(getattr(p, "dcp_pcp_factor", 1) or 1))
-        tp_g = max(1, int(getattr(p, "dcp_tp_gather", 1) or 1))
-        dp_w = max(1, int(getattr(p, "dcp_dp_width", 1) or 1))
+        pcp_f = max(1, int(p.dcp_pcp_factor or 1))
+        tp_g = max(1, int(p.dcp_tp_gather or 1))
+        dp_w = max(1, int(p.dcp_dp_width or 1))
         tp_dim = max(1, int(p.tp))
         pcp_dim = max(1, int(p.pcp))
         pp_dim = max(1, int(p.pp))
@@ -470,9 +519,7 @@ class _MemoryCacheMixin:
         if cp <= 1:
             return int(block_round(tokens_int, page_blk) if padded else tokens_int)
         if rank is not None and self.rank_token_owners is not None:
-            owned = owned_token_rows(tokens_int, self.rank_token_owners, int(rank))
-            if owned is None:
-                return 0
+            owned = owned_token_rows(tokens_int, Slot.of(self.rank_token_owners), int(rank)).value_or(0)
             return int(block_round(owned, page_blk) if padded else owned)
         if rank is not None:
             if tokens_int <= 0:
@@ -483,7 +530,7 @@ class _MemoryCacheMixin:
         if self.rank_token_owners is not None:
             worst = (
                 max(
-                    (owned_token_rows(tokens_int, self.rank_token_owners, idx) or 0)
+                    owned_token_rows(tokens_int, Slot.of(self.rank_token_owners), idx).value_or(0)
                     for idx in range(len(self.rank_token_owners))
                 )
                 if self.rank_token_owners else 0
@@ -499,7 +546,7 @@ class _MemoryCacheMixin:
         return int(_ceil_div(tokens_int, cp))
 
     def _non_inherited_draft_cache_bytes(
-        self, model, tokens: int, *, padded: bool, rank: int | None = None,
+        self, model: ModelSpec, tokens: int, *, padded: bool, rank: int | None = None,
     ) -> tuple[float, bool]:
         """Return ``(draft_kv_bytes, draft_is_dcp_sharded)`` honoring draft TP/quant/CP/cap."""
         from mindie_agent.sim.catalog.draft import optional_draft_spec
@@ -508,13 +555,13 @@ class _MemoryCacheMixin:
         draft = optional_draft_spec(model, self.draft_kind)
         draft_cap = self._draft_context_cap(draft)
         eff_tokens = min(int(tokens), draft_cap) if draft_cap > 0 else int(tokens)
-        interleave = max(1, int(cp_interleave(case.runtime)))
-        page_block = max(1, int(getattr(case.runtime, "kv_block_size", 0) or interleave))
+        interleave = max(1, int(cp_interleave(Slot.of(case.runtime))))
+        page_block = max(1, int(case.runtime.kv_block_size or interleave))
         draft_tp = self._resolve_draft_tp()
         row_bytes = self._effective_draft_row_bytes(model, draft, tp=draft_tp)
         draft_sharded = _draft_is_dcp_sharded(
             model, p, self.draft_kind,
-            dcp=int(getattr(p, "cp", 1) or 1),
+            dcp=int(p.cp or 1),
             draft_page=page_block * row_bytes,
         )
         draft_cp = int(p.cp) if draft_sharded else 1
@@ -524,14 +571,14 @@ class _MemoryCacheMixin:
         )
         return float(rows * row_bytes * int(draft.layers)), draft_sharded
 
-    def _uses_inherited_draft_cache(self, model) -> bool:
+    def _uses_inherited_draft_cache(self, model: ModelSpec) -> bool:
         """True when draft KV/state follows the declared draft LayerPlans."""
         from mindie_agent.sim.catalog.cache import uses_inherited_draft_cache
         return (not self.paired_sfa
                 and uses_inherited_draft_cache(model, self.draft_kind))
 
     def _inherited_draft_cache_parts(
-        self, model, tokens: int, *, padded: bool, rank: int | None = None,
+        self, model: ModelSpec, tokens: int, *, padded: bool, rank: int | None = None,
         query_tokens: int | None = None, phase: str = "decode",
     ) -> tuple[float, float]:
         """Draft KV and recurrent state from inherited plans, honoring context cap."""
@@ -543,17 +590,18 @@ class _MemoryCacheMixin:
         eff_tokens = min(tokens, draft_cap) if draft_cap > 0 else tokens
         is_prefill = str(phase or "decode").strip().lower() == "prefill"
         q_tok = 1 if is_prefill else self._effective_cache_query_tokens(query_tokens)
+        owners = self.rank_token_owners if rank is not None else None
         values = draft_cache_components(
             model, self.case.runtime.parallel, draft_kind=self.draft_kind,
             sequence_tokens=eff_tokens, capacity_padded=padded,
-            runtime=self.case.runtime, rank=rank,
-            owner_spans=self.rank_token_owners if rank is not None else None,
-            query_tokens=q_tok, phase=phase,
+            runtime=Slot.of(self.case.runtime), rank=Slot.of(rank) if rank is not None else EMPTY_SLOT,
+            owner_spans=Slot.of(owners) if owners is not None else EMPTY_SLOT,
+            query_tokens=Slot.of(q_tok), phase=phase,
         )
         return float(values.get("draft_kv", 0.0)), float(values.get("draft_state", 0.0))
 
     def _inherited_draft_cache_bytes(
-        self, model, tokens: int, *, padded: bool, rank: int | None = None,
+        self, model: ModelSpec, tokens: int, *, padded: bool, rank: int | None = None,
         query_tokens: int | None = None,
     ) -> float:
         """Draft cache payload from the inherited plans, with T05 ownership."""
@@ -565,7 +613,7 @@ class _MemoryCacheMixin:
     def _group_cache_parts(
         self, tokens: int, rank: int | None = None,
         *, query_tokens: int | None = None, phase: str = "decode", capacity_tokens: int | None = None,
-    ) -> list[dict]:
+    ) -> list[_PageStageParts]:
         """Known physical and valid components inside declared page groups.
 
         Token-paged components use the group's allocated token slots for
@@ -575,7 +623,7 @@ class _MemoryCacheMixin:
         allocated page slots.
         """
         case, model, p = self.case, self.case.model, self.case.runtime.parallel
-        stages = [
+        stages: list[_PageStageParts] = [
             {"alloc_payload": 0.0, "alloc_scale": 0.0,
              "valid_payload": 0.0, "valid_scale": 0.0, "components": {}}
             for _ in range(p.pp)
@@ -583,7 +631,7 @@ class _MemoryCacheMixin:
         is_prefill = str(phase or "decode").strip().lower() == "prefill"
         q_tok = 1 if is_prefill else self._effective_cache_query_tokens(query_tokens)
         by_index = {plan.index: plan for plan in model.layer_plans}
-        block = max(1, int(getattr(case.runtime, "kv_block_size", 0) or cp_interleave(case.runtime)))
+        block = max(1, int(case.runtime.kv_block_size or cp_interleave(Slot.of(case.runtime))))
         capacity = tokens if capacity_tokens is None else capacity_tokens
         for group in self.pages.groups:
             owned = self.pages.group_components(group)
@@ -602,9 +650,9 @@ class _MemoryCacheMixin:
                 layer = by_index[layer_index]
                 components = layer_cache_components(
                     model, layer, p, valid_tokens, capacity_padded=False,
-                    interleave=cp_interleave(case.runtime),
-                    rank=rank, owner_spans=self.rank_token_owners,
-                    runtime=case.runtime, query_tokens=q_tok, phase=phase,
+                    interleave=cp_interleave(Slot.of(case.runtime)),
+                    rank=Slot.of(rank) if rank is not None else EMPTY_SLOT, owner_spans=Slot.of(self.rank_token_owners) if self.rank_token_owners is not None else EMPTY_SLOT,
+                    runtime=Slot.of(case.runtime), query_tokens=Slot.of(q_tok) if q_tok is not None else EMPTY_SLOT, phase=phase,
                 )
                 stage = stages[self.layer_stage[layer.index]]
                 for name in owned.get(layer_index, ()):
@@ -653,7 +701,7 @@ class _MemoryCacheMixin:
         return stages
 
     def _paired_group_token_component(
-        self, model, layer, parallel, name: str, alloc_local_rows: int,
+        self, model: ModelSpec, layer: LayerPlan, parallel: ParallelSpec, name: str, alloc_local_rows: int,
         components: dict[str, float], *, phase: str = "decode",
     ) -> tuple[float, float, float, float] | None:
         """Separate allocated local slots from rank-local valid rows in paired SFA."""
@@ -661,12 +709,12 @@ class _MemoryCacheMixin:
             if layer.attention != "mla" or layer.cache_kind != "dense":
                 return None
             payload_b, scale_b = cache_row_split(
-                model, "mla_kv", layer.cache_row_elements, plan=layer, phase=phase,
+                model, "mla_kv", layer.cache_row_elements, plan=Slot.of(layer) if layer is not None else EMPTY_SLOT, phase=phase,
             )
         elif name == "index_k":
             if not layer.owns_index_k:
                 return None
-            p_b, s_b, pad_b = index_row_parts(model, layer.index_dim, plan=layer, phase=phase)
+            p_b, s_b, pad_b = index_row_parts(model, layer.index_dim, plan=Slot.of(layer), phase=phase or "")
             payload_b, scale_b = float(p_b), float(s_b + pad_b)
         else:
             return None
@@ -704,11 +752,11 @@ class _MemoryCacheMixin:
             if c8_dt is not None
             else int(draft_row(self.case.model, draft, tp=draft_tp))
         )
-        interleave = max(1, int(cp_interleave(self.case.runtime)))
+        interleave = max(1, int(cp_interleave(Slot.of(self.case.runtime))))
         block = max(1, int(self.case.runtime.kv_block_size or interleave))
         sharded = _draft_is_dcp_sharded(
             self.case.model, p, self.draft_kind,
-            dcp=int(getattr(p, "cp", 1) or 1),
+            dcp=int(p.cp or 1),
             draft_page=block * row_bytes,
         )
         draft_cp = int(p.cp) if sharded else 1
@@ -719,9 +767,9 @@ class _MemoryCacheMixin:
         return float(rows * row_bytes * int(draft.layers))
 
     def _group_token_component(
-        self, model, layer, parallel, group, name: str, valid_tokens: int,
+        self, model: ModelSpec, layer: LayerPlan, parallel: ParallelSpec, group: CachePageGroup, name: str, valid_tokens: int,
         alloc_tokens: int, components: dict[str, float], *, phase: str = "decode",
-    ):
+    ) -> tuple[float, float, float, float] | None:
         """Rows/bytes for a token-paged component inside one group page."""
         del group
         if name == "gqa_kv":
@@ -731,10 +779,10 @@ class _MemoryCacheMixin:
             if name not in components and valid_tokens > 0:
                 return None
             heads = local_kv_heads(layer.num_kv_heads, parallel.tp)
-            key_fmt, val_fmt, is_shared = gqa_kv_formats(model, plan=layer, phase=phase)
+            key_fmt, val_fmt, is_shared = gqa_kv_formats(model, plan=Slot.of(layer), phase=phase)
             if is_shared:
                 payload, scale = cache_row_split(
-                    model, "gqa_kv", 2 * heads * layer.head_dim, plan=layer, phase=phase,
+                    model, "gqa_kv", 2 * heads * layer.head_dim, plan=Slot.of(layer), phase=phase,
                 )
             else:
                 side = heads * layer.head_dim
@@ -747,7 +795,7 @@ class _MemoryCacheMixin:
             if name not in components and valid_tokens > 0:
                 return None
             payload, scale = cache_row_split(
-                model, "mla_kv", layer.cache_row_elements, plan=layer, phase=phase,
+                model, "mla_kv", layer.cache_row_elements, plan=Slot.of(layer) if layer is not None else EMPTY_SLOT, phase=phase,
             )
         else:  # window
             if layer.attention != "mla" or not layer.window:
@@ -755,7 +803,7 @@ class _MemoryCacheMixin:
             if name not in components and valid_tokens > 0:
                 return None
             payload, scale = cache_row_split(
-                model, "window", layer.cache_row_elements, plan=layer, phase=phase,
+                model, "window", layer.cache_row_elements, plan=Slot.of(layer) if layer is not None else EMPTY_SLOT, phase=phase,
             )
         alloc_rows = alloc_tokens
         valid_value = components.get(name, 0.0)
@@ -790,7 +838,7 @@ class _MemoryCacheMixin:
         self, tokens: int, *, padded: bool, skip_covered: bool,
         rank: int | None = None, query_tokens: int | None = None,
         block_size_override: int | None = None, phase: str = "decode",
-    ) -> list[dict]:
+    ) -> list[_CacheStageParts]:
         """Per-stage component payload/scale split for one liveness view."""
         case, model, p = self.case, self.case.model, self.case.runtime.parallel
         is_prefill = str(phase or "decode").strip().lower() == "prefill"
@@ -798,18 +846,18 @@ class _MemoryCacheMixin:
         interleave = (
             int(block_size_override)
             if block_size_override is not None and int(block_size_override) > 0
-            else cp_interleave(case.runtime)
+            else cp_interleave(Slot.of(case.runtime))
         )
-        stages = [
+        stages: list[_CacheStageParts] = [
             {"payload": 0.0, "scale": 0.0, "total": 0.0, "components": {}}
             for _ in range(p.pp)
         ]
         for layer in model.layer_plans:
             components = layer_cache_components(
                 model, layer, p, tokens, capacity_padded=padded,
-                interleave=interleave, block_size=block_size_override,
-                rank=rank, owner_spans=self.rank_token_owners,
-                runtime=case.runtime, query_tokens=q_tok, phase=phase,
+                interleave=interleave, block_size=Slot.of(block_size_override) if block_size_override is not None else EMPTY_SLOT,
+                rank=Slot.of(rank) if rank is not None else EMPTY_SLOT, owner_spans=Slot.of(self.rank_token_owners) if self.rank_token_owners is not None else EMPTY_SLOT,
+                runtime=Slot.of(case.runtime), query_tokens=Slot.of(q_tok) if q_tok is not None else EMPTY_SLOT, phase=phase,
             )
             covered = self.pages.covered.get(layer.index, ()) if skip_covered else ()
             stage = stages[self.layer_stage[layer.index]]
@@ -827,7 +875,7 @@ class _MemoryCacheMixin:
                 detail["scale"] += scale
                 detail["total"] += float(value)
         mode = self.draft_kind
-        if mode and model.auxiliary is not None and not self.paired_sfa:
+        if mode and model.auxiliary.present and not self.paired_sfa:
             draft_state = 0.0
             if self._uses_inherited_draft_cache(model):
                 value, draft_state = self._inherited_draft_cache_parts(
@@ -895,9 +943,9 @@ class _MemoryCacheMixin:
         for layer in model.layer_plans:
             comps = layer_cache_components(
                 model, layer, p, tokens, capacity_padded=False,
-                interleave=cp_interleave(self.case.runtime),
-                rank=int(rank), owner_spans=self.rank_token_owners,
-                runtime=self.case.runtime, query_tokens=q_tok, phase=phase,
+                interleave=cp_interleave(Slot.of(self.case.runtime)),
+                rank=Slot.of(int(rank)), owner_spans=Slot.of(self.rank_token_owners) if self.rank_token_owners is not None else EMPTY_SLOT,
+                runtime=Slot.of(self.case.runtime), query_tokens=Slot.of(q_tok) if q_tok is not None else EMPTY_SLOT, phase=phase,
             )
             st = self.layer_stage[layer.index]
             result[st] = max(result[st], float(sum(comps.values())))
@@ -909,13 +957,13 @@ class _MemoryCacheMixin:
     ) -> tuple[list[list[float]], list[list[float]]]:
         """(HBM-resident, staging) per stage and physical rank."""
         p = self.case.runtime.parallel
-        if self.rank_token_owners is None and int(getattr(p, "cp", 1) or 1) <= 1:
-            _gross, resident, staging = self._kv_residency(
+        if self.rank_token_owners is None and int(p.cp or 1) <= 1:
+            _gross, stage_resident, stage_staging = self._kv_residency(
                 tokens, query_tokens=query_tokens, phase=phase,
             )
             return (
-                [[float(resident[stage])] * self.width for stage in range(p.pp)],
-                [[float(staging[stage])] * self.width for stage in range(p.pp)],
+                [[float(stage_resident[stage])] * self.width for stage in range(p.pp)],
+                [[float(stage_staging[stage])] * self.width for stage in range(p.pp)],
             )
         resident = [[0.0] * self.width for _ in range(p.pp)]
         staging = [[0.0] * self.width for _ in range(p.pp)]
@@ -942,7 +990,7 @@ class _MemoryCacheMixin:
     ) -> tuple[list[list[list[float]]], list[list[list[float]]], dict[int, tuple[tuple[float, ...], ...]], dict[int, tuple[tuple[float, ...], ...]]]:
         """Single-request physical (HBM-resident, staging) across its cross-DP DCP cohort."""
         p = self.case.runtime.parallel
-        dp_width = max(1, int(getattr(p, "dcp_dp_width", 1) or 1))
+        dp_width = max(1, int(p.dcp_dp_width or 1))
         cohort_start = (int(replica) // dp_width) * dp_width
         cohort_end = min(int(p.dp), cohort_start + dp_width)
         res_all = [[[0.0] * self.width for _ in range(p.pp)] for _ in range(p.dp)]
@@ -985,7 +1033,7 @@ class _MemoryCacheMixin:
     def _allocation_view(
         self, tokens: int, *, rank: int | None = None,
         include_components: bool = True,
-    ) -> dict:
+    ) -> _AllocationView:
         """One physical rank's (or the legacy stage's) cache allocation view."""
         case, p = self.case, self.case.runtime.parallel
         hybrid = self._hybrid_pool_receipt(tokens, num_requests=1)
@@ -1009,7 +1057,7 @@ class _MemoryCacheMixin:
             [float(v) for v in hybrid.stride_reserve_by_stage]
             if hybrid is not None else [0.0] * p.pp
         )
-        result = {
+        result: _AllocationView = {
             "sequence_tokens": int(tokens),
             "basis": "padded_cache_pages_separate_from_valid_access",
             "allocated": {
@@ -1101,11 +1149,11 @@ class _MemoryCacheMixin:
         expected = (list(self.cache_bytes(tokens)) if rank is None else
                     self._rank_cache_bytes(tokens, padded=True, rank=rank))
         if any(abs(left - right) > max(1.0, abs(right) * 1e-9) for left, right in zip(
-                result["allocated"]["total_bytes_per_stage_rank"], expected)):
+                result["allocated"]["total_bytes_per_stage_rank"], expected, strict=True)):
             raise ValueError("memory_cache_allocation_not_conserved")
         return result
 
-    def rank_cache_allocation(self, tokens: int) -> tuple[dict, ...]:
+    def rank_cache_allocation(self, tokens: int) -> tuple[_AllocationView, ...]:
         """Per-physical-rank allocated/valid/page-tail view (same ledger basis)."""
         p = self.case.runtime.parallel
         stage_world = max(1, int(p.dp)) * max(1, int(p.tp)) * max(1, int(p.pcp))
@@ -1113,7 +1161,7 @@ class _MemoryCacheMixin:
         rank_count = max(self.width, stage_world) if spans_dp else self.width
         if self.rank_token_owners is None and int(p.cp) <= 1:
             view = self._allocation_view(tokens, rank=None)
-            return tuple(dict(view) for _ in range(rank_count))
+            return tuple(view.copy() for _ in range(rank_count))
         if spans_dp:
             return tuple(
                 self._allocation_view(
@@ -1127,7 +1175,7 @@ class _MemoryCacheMixin:
             for rank in range(rank_count)
         )
 
-    def cache_allocation(self, tokens: int, *, include_components: bool = True) -> dict:
+    def cache_allocation(self, tokens: int, *, include_components: bool = True) -> _AllocationView:
         """Physical cache allocation versus valid logical access.
 
         Page groups keep their known component row scales instead of being
@@ -1149,7 +1197,7 @@ class _MemoryCacheMixin:
 
     def cache_pool_breakdown(
         self, tokens: int, *, padded: bool = True, query_tokens: int | None = None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, JsonValue]:
         """Pool-structured cache breakdown conserving ``cache_bytes(tokens, padded=padded)``."""
         case, model, p = self.case, self.case.model, self.case.runtime.parallel
         q_tok = self._effective_cache_query_tokens(query_tokens)
@@ -1193,8 +1241,8 @@ class _MemoryCacheMixin:
                 merged[name] = merged.get(name, 0.0) + float(detail["total"])
             if group_parts is not None:
                 gp = group_parts[index]
-                for name, detail in gp["components"].items():
-                    amount = float(detail["alloc_payload"]) + float(detail["alloc_scale"])
+                for name, page_part in gp["components"].items():
+                    amount = page_part["alloc_payload"] + page_part["alloc_scale"]
                     merged[name] = merged.get(name, 0.0) + amount
                 reserve = max(
                     0.0,
@@ -1216,13 +1264,13 @@ class _MemoryCacheMixin:
             pools["page_metadata_bytes"] += meta_bytes
             stage_totals.append(stage_sum + reserve + meta_bytes)
         expected = list(self.cache_bytes(tokens, padded=padded, query_tokens=q_tok))
-        if any(abs(a - b) > max(1.0, abs(b) * 1e-9) for a, b in zip(stage_totals, expected)):
+        if any(abs(a - b) > max(1.0, abs(b) * 1e-9) for a, b in zip(stage_totals, expected, strict=True)):
             raise ValueError("memory_cache_pool_breakdown_not_conserved")
         draft_cap = 0
-        if self.draft_kind and model.auxiliary is not None:
+        if self.draft_kind and model.auxiliary.present:
             from mindie_agent.sim.catalog.draft import optional_draft_spec
             draft_cap = self._draft_context_cap(optional_draft_spec(model, self.draft_kind))
-        engram_host = tuple(getattr(self, "engram_host_dram_bytes", (0.0,) * p.pp))
+        engram_host = tuple(self.engram_host_dram_bytes)
         return {
             "sequence_tokens": int(tokens),
             "padded": bool(padded),
@@ -1230,8 +1278,8 @@ class _MemoryCacheMixin:
             "draft_context_cap": int(draft_cap),
             "engram_cpu_offload": bool(case.runtime.engram_cpu_offload),
             "engram_host_dram_bytes": float(max(engram_host, default=0.0)),
-            "by_component": by_component,
-            "stage_totals_bytes": stage_totals,
+            "by_component": {name: value for name, value in by_component.items()},
+            "stage_totals_bytes": [value for value in stage_totals],
             "total_bytes": float(sum(stage_totals)),
             **pools,
         }
@@ -1247,8 +1295,8 @@ class _MemoryCacheMixin:
         for layer in model.layer_plans:
             comps = layer_cache_components(
                 model, layer, p, tokens, capacity_padded=False,
-                interleave=cp_interleave(self.case.runtime),
-                runtime=self.case.runtime, query_tokens=q_tok, phase=phase)
+                interleave=cp_interleave(Slot.of(self.case.runtime)),
+                runtime=Slot.of(self.case.runtime), query_tokens=Slot.of(q_tok) if q_tok is not None else EMPTY_SLOT, phase=phase)
             st = self.layer_stage[layer.index]
             result[st] = max(result[st], float(sum(comps.values())))
         return tuple(result)
@@ -1259,14 +1307,17 @@ class _MemoryCacheMixin:
     ) -> float:
         total = 0.0
         if self.sparse_offload:
-            block_size = int(self.sparse_offload["block_size"])
+            block_size = _wire_int(self.sparse_offload["block_size"])
             eff_tokens = block_round(tokens, block_size) if padded else tokens
-            offload_layers = len(self.sparse_offload["offload_layers"])
-            total += float(eff_tokens * int(self.sparse_offload["kv_row_bytes"]) * offload_layers)
-        ddr_ratio = float(self.offload.get("kvc_ddr_ratio", 0.0) or 0.0)
+            row_bytes = sum(self._memfabric_host_rows)
+            if not row_bytes:
+                offload_layers = wire_array(self.sparse_offload["offload_layers"], "memory_sparse_offload_layers")
+                row_bytes = _wire_int(self.sparse_offload["kv_row_bytes"]) * len(offload_layers)
+            total += float(eff_tokens * row_bytes)
+        ddr_ratio = self.offload["kvc_ddr_ratio"]
         if ddr_ratio > 0.0:
             p = self.case.runtime.parallel
-            dp_width = max(1, int(getattr(p, "dcp_dp_width", 1) or 1))
+            dp_width = max(1, int(p.dcp_dp_width or 1))
             if dp_width > 1:
                 cohort_sum = 0.0
                 for peer_idx in range(dp_width):
@@ -1298,21 +1349,27 @@ class _MemoryCacheMixin:
     def pd_handoff_volume_and_stage_hbm(self, tokens: int) -> tuple[float, tuple[float, ...]]:
         """Compute SfaRemoteD2HConnector wire volume (D2D index_k + 1x RD2H mla_kv) and stage HBM write."""
         p = self.case.runtime.parallel
-        cohort_width = p.tp * p.pcp * max(1, int(getattr(p, "dcp_dp_width", 1) or 1))
-        if not self.sparse_offload or self.sparse_offload["options"].get("keep_device_kv_cache"):
+        cohort_width = p.tp * p.pcp * max(1, int(p.dcp_dp_width or 1))
+        options = (
+            wire_mapping(self.sparse_offload["options"], "memory_sparse_offload_options")
+            if self.sparse_offload else {}
+        )
+        if not self.sparse_offload or options.get("keep_device_kv_cache"):
             local = self.cache_bytes(tokens, padded=False, query_tokens=1)
             return sum(local) * cohort_width, local
-        offload_set = set(self.sparse_offload["offload_layers"])
-        topk_buf = int(self.sparse_offload["topk_buffer_size"])
-        use_copy_sfa = bool(self.sparse_offload["options"].get("use_fused_copy_sfa", True))
+        offload_set = {_wire_int(index) for index in wire_array(
+            self.sparse_offload["offload_layers"], "memory_sparse_offload_layers",
+        )}
+        topk_buf = _wire_int(self.sparse_offload["topk_buffer_size"])
+        use_copy_sfa = bool(options.get("use_fused_copy_sfa", True))
         hot_tokens = min(tokens, topk_buf) if use_copy_sfa else 0
         stage_hbm = [0.0] * p.pp
         rd2h_bytes = 0.0
         for layer in self.case.model.layer_plans:
             components = layer_cache_components(
                 self.case.model, layer, p, tokens, capacity_padded=False,
-                interleave=cp_interleave(self.case.runtime),
-                runtime=self.case.runtime, query_tokens=1, phase="prefill",
+                interleave=cp_interleave(Slot.of(self.case.runtime)),
+                runtime=Slot.of(self.case.runtime), query_tokens=Slot.of(1), phase="prefill",
             )
             st = self.layer_stage[layer.index]
             for name, val in components.items():

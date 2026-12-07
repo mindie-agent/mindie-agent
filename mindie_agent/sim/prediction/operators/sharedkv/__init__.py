@@ -8,14 +8,8 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Shared-KV sparse-context flash attention operator implementations.
+"""Track A sharedkv leaf exports."""
 
-[Role] Governed operator package owning ``sharedkv`` device kernel recipes.
-[Invariants] Single-owner operator package; no hardware capability sniffing.
-[Timeouts & Locks] Pure namespace package; no I/O or locks.
-[Side-Effect Policy] Zero import side effects.
-"""
-
-from .leaf import SHAREDKV_DESCRIPTOR as SHAREDKV_DESCRIPTOR
+from .leaf import SHAREDKV_DESCRIPTOR
 
 __all__ = ["SHAREDKV_DESCRIPTOR"]

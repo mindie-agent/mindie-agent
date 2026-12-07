@@ -26,16 +26,16 @@ provenance:
   source_locator: vllm-project/vllm-ascend@175ef4d49c2072f9233619636f0309f4f88b4e2c:docs/source/tutorials/models/DeepSeek-V3.2.md
   source_type: model_deployment_tutorial
   supersedes: []
-revision: 1
+revision: 2
 schema: mindie-graded-unit/1
 tier: L2
 title: DeepSeek-V3 / V3.1 / V3.2 (Sparse SFA) / R1 / DeepSeek-OCR-2 deployment and
   tuning SOP
 triggers:
   error_signatures:
-  - DeepSeek-V3.2 or R1 decode TPOT regresses when VLLM_ASCEND_ENABLE_MLAPO is disabled
+  - DeepSeek-V3.2 or R1 decode TPOT regresses when enable_mlapo is disabled
     or HCCL_OP_EXPANSION_MODE is not AIV
-  - DeepSeek-OCR-2 outputs corrupted tokens when VLLM_ASCEND_ENABLE_NZ=1 or fuse_qknorm_rope
+  - DeepSeek-OCR-2 outputs corrupted tokens when weight_nz_mode is nonzero or fuse_qknorm_rope
     is enabled
   - multi-node DeepSeek-V3.2 W8A8 fails on mismatched data-parallel-address or insufficient
     HCCL_BUFFSIZE
@@ -45,7 +45,8 @@ triggers:
   - DeepSeek-V3.2
   - DeepSeek-R1
   - DeepSeek-OCR-2
-  - VLLM_ASCEND_ENABLE_MLAPO
+  - enable_mlapo
+  - weight_nz_mode
   - deepseek_mtp
   - HCCL_OP_EXPANSION_MODE
   - fuse_qknorm_rope
@@ -60,13 +61,13 @@ Use this SOP when deploying or tuning DeepSeek-V3, DeepSeek-V3.1, DeepSeek-V3.2 
 
 1. **Configure DeepSeek-V3 / V3.1 / V3.2 / R1 single-node A3 (`DP2 + TP8 + EP`) and two-node A2 topologies:**
    - **Single Atlas 800 A3 (`64G x 16`) for `DeepSeek-V3.2-W8A8` / `DeepSeek-R1-W8A8`:**
-     - Export `HCCL_OP_EXPANSION_MODE="AIV"`, `VLLM_ASCEND_ENABLE_MLAPO=1` (fuses MLA decode preprocessing), `HCCL_BUFFSIZE=200` (or `256`–`512` for large EP), `OMP_PROC_BIND=false`, `OMP_NUM_THREADS=10`, and `PYTORCH_NPU_ALLOC_CONF=expandable_segments:True`.
-     - Launch with `--data-parallel-size 2 --tensor-parallel-size 8 --enable-expert-parallel --quantization ascend --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}'` and `--speculative-config '{"num_speculative_tokens": 3, "method": "deepseek_mtp"}'`.
+     - Export `HCCL_OP_EXPANSION_MODE="AIV"`, `HCCL_BUFFSIZE=200` (or `256`–`512` for large EP), `OMP_PROC_BIND=false`, `OMP_NUM_THREADS=10`, and `PYTORCH_NPU_ALLOC_CONF=expandable_segments:True`.
+     - Launch with `--data-parallel-size 2 --tensor-parallel-size 8 --enable-expert-parallel --quantization ascend --additional-config '{"enable_mlapo": true}' --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}'` (fuses MLA decode preprocessing via `AscendConfig.enable_mlapo`) and `--speculative-config '{"num_speculative_tokens": 3, "method": "deepseek_mtp"}'`.
    - **Two-node Atlas 800 A2 (`2 x 8 x 64G`):**
      - Set `--data-parallel-size 2 --data-parallel-size-local 1 --tensor-parallel-size 8 --enable-expert-parallel`, bind `HCCL_IF_IP`, `GLOO_SOCKET_IFNAME`, `TP_SOCKET_IFNAME`, `HCCL_SOCKET_IFNAME` to the local NIC, and point `--data-parallel-address` on both ranks to the master rank's IP.
 2. **Apply `DeepSeek-OCR-2` vision-language invariants (`DeepSeekOCR2.md`):**
    - `DeepSeek-OCR-2` runs on 1 Atlas 800 A2/A3 card (`--tensor-parallel-size 1`).
-   - Explicitly set `export VLLM_ASCEND_ENABLE_NZ=0`, `--mm-processor-cache-gb 0`, `--no-enable-prefix-caching`, and disable QKNorm+RoPE fusion via `--additional-config '{"enable_cpu_binding": true, "multistream_overlap_shared_expert": true, "ascend_compilation_config": {"fuse_qknorm_rope": false}}'` to prevent vision/decoder RoPE layout corruption.
+   - Pass `--mm-processor-cache-gb 0`, `--no-enable-prefix-caching`, and disable NZ weight conversion and QKNorm+RoPE fusion via `--additional-config '{"weight_nz_mode": 0, "enable_cpu_binding": true, "multistream_overlap_shared_expert": true, "ascend_compilation_config": {"fuse_qknorm_rope": false}}'` to prevent vision/decoder RoPE layout corruption.
 
 ## Verification
 

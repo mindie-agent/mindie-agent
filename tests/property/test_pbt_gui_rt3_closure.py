@@ -11,10 +11,12 @@
 from __future__ import annotations
 
 import json
+import math
 import shlex
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import monotonic
 
 import pytest
 from mindie_agent.coord import cli
@@ -160,15 +162,42 @@ class TestLauncherAndRecoveryCommands:
                 env.setenv("OMP_HOME", str(override))
                 assert hosts.OmpHostInstaller(platform_kind=platform)._config_dir() == override.resolve()
                 interpreter = override / "python.exe"
-                argv = shlex.split(shim.render_cli_wrapper(signed_python=interpreter, platform_kind=PlatformKind.WSL2).decode().splitlines()[1])
-                assert argv[:3] == ["exec", str(interpreter), "-S"]
+                launcher = override / "current" / "mindie_shim.py"
+                script = shim.render_cli_wrapper(
+                    signed_python=interpreter, shim_path=launcher, platform_kind=PlatformKind.WSL2,
+                ).decode()
+                lines = [line.strip() for line in script.splitlines()]
+                assert shlex.split(next(line for line in lines if line.startswith("installed_home="))) == [
+                    f"installed_home={override}",
+                ]
+                assert shlex.split(next(line for line in lines if line.startswith("launcher="))) == [
+                    f"launcher={launcher}",
+                ]
+                assert 'python="$data_home/runtime/runtimes/$slot/.venv/bin/python"' in lines
+                assert [shlex.split(line) for line in lines if line.startswith("exec ")] == [
+                    ["exec", python, "-I", "-S", "-B", "-X", "utf8", "$launcher", "$@"]
+                    for python in ("$python", "python3")
+                ]
                 cmd = shim.render_cli_wrapper(signed_python=interpreter, platform_kind=PlatformKind.WIN32).decode("ascii")
-                assert cmd.splitlines()[-1].startswith("(goto) 2>nul & ")
+                handoff = cmd.splitlines()[-1]
+                assert handoff.startswith("(goto) 2>nul & ")
+                if str(interpreter).isascii():
+                    cmd_python = str(interpreter).replace("%", "%%")
+                    assert handoff == (
+                        f'(goto) 2>nul & "{cmd_python}" -B -X utf8 "%~dp0..\\current\\mindie_shim.py" %*'
+                    )
+                else:
+                    assert f'-File "%~dp0{shim.WIN_LAUNCHER_PS1_NAME}" %*' in handoff
+                    sidecars = shim.render_win_launcher_sidecars(interpreter)
+                    metadata = json.loads(sidecars[shim.WIN_LAUNCHER_JSON_NAME])
+                    assert metadata["python"] == str(interpreter)
+                    assert metadata["shim"] == r"..\current\mindie_shim.py"
 
         for_all(
             lambda rng: (rng.choice(("plain", "with spaces", "apostrophe's", "用户")), rng.choice(tuple(PlatformKind))),
             check,
             examples=24,
+            shrink=lambda case: (("plain", case[1]),) if case[0] != "plain" else (),
         )
 
     def test_status_command_roundtrips_quoted_arguments(self):
@@ -273,15 +302,22 @@ class TestRecoveryState:
             flags = [] if override is None else ["--timeout", str(override)]
             observed.clear()
             rc, out, err = _run(["host", "add", "probe", "--host", "192.0.2.5", "--json", *flags], deps)
-            assert rc == 0, err
-            probe = json.loads(out)["probe"]
+            assert rc == ExitCode.RUNTIME_ERROR, (out, err)
+            receipt = json.loads(out)
+            assert receipt["registered"] is True and receipt["ok"] is False
+            assert receipt["error_code"] == "probe_ssh_failed"
+            probe = receipt["probe"]
             assert probe["attempted"] is True
             assert probe["reachable"] is False
             assert probe["error_code"] == "probe_ssh_failed"
             assert load_machines(path=machines).get("probe").ssh_host == "192.0.2.5"
             expected = 10.0 if override is None else override
             assert observed == [pytest.approx(expected, abs=0.15)]
-            assert observed[0] <= expected
+            # Converting a large monotonic timestamp to a deadline can round by one ULP.
+            assert observed[0] <= expected + math.ulp(monotonic())
 
         check(None)
-        for_all(lambda rng: rng.randrange(100, 500) / 100, check, examples=8)
+        for_all(
+            lambda rng: rng.randrange(100, 500) / 100, check, examples=8,
+            shrink=lambda value: (1.0,) if value > 1.0 else (),
+        )

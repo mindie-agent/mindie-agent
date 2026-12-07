@@ -21,6 +21,3 @@ from mindie_agent.sim.schema.operators import (
 from mindie_agent.sim.schema.operators import (
     replace_input_ports as replace_input_ports,
 )
-from mindie_agent.sim.schema.operators import (
-    replace_scalar_metadata as replace_scalar_metadata,
-)

@@ -40,10 +40,24 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, field
-from typing import Any
+from dataclasses import dataclass, field, replace
+from hashlib import sha256
 
+from mindie_agent.sim.ir.linear_sharding import (
+    ParameterBackingAlloc,
+    ParameterNodeSelector,
+    ParameterPlacementEntry,
+    ParameterPlacementTable,
+    PerLinearShardingPolicy,
+    QuantFormatSpec,
+    StorageTier,
+    WidthExpr,
+)
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, LookupResult, Slot
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
+from mindie_agent.sim.schema.model_types import QuantSpec
+from mindie_agent.sim.schema.parallel import ParallelSpec
 
 from .projection_roles import (
     _GROUP_PAIR_TERMS as _GROUP_PAIR_TERMS,
@@ -131,6 +145,7 @@ from .projection_roles import (
 )
 from .projection_roles import (
     _padded_local,
+    _role_from_name_category,
 )
 from .projection_roles import (
     projection_role as projection_role,
@@ -141,6 +156,7 @@ from .projection_roles import (
 from .projection_roles import (
     role_width as role_width,
 )
+from .weight_terms import WeightTerm, place_weight_term, placement_mesh
 from .weight_terms import (
     _term_local_output as _term_local_output,
 )
@@ -154,6 +170,45 @@ from .weight_terms import (
 #: Declared catalog shard kinds that keep every output feature on each owner.
 _PACKED_GRANULE_KEY = "packed_slices"
 _PACKED_SLICES_KEY = "packed_slices"
+
+
+def parameter_placement_table(
+    placements: Iterable[tuple[ParameterBackingAlloc, ParameterPlacementEntry]],
+) -> ParameterPlacementTable:
+    backing: dict[tuple[str, Slot[int], StorageTier], ParameterBackingAlloc] = {}
+    entries: list[ParameterPlacementEntry] = []
+    for placement in placements:
+        alloc, entry = placement
+        host = alloc.tier in {"host_ddr", "host_pinned"}
+        key = alloc.backing_alloc_id, alloc.host_numa_owner if host else Slot.of(alloc.rank), alloc.tier
+        previous = backing.get(key)
+        if previous is None or alloc.total_backing_bytes > previous.total_backing_bytes:
+            backing[key] = alloc
+        entries.append(entry)
+    allocs = tuple(backing.values())
+    slices = tuple(entries)
+    digest = sha256(repr((allocs, slices)).encode()).hexdigest()
+    return ParameterPlacementTable(allocs, slices, digest)
+
+
+def build_parameter_placement_table(
+    terms: Iterable[WeightTerm], quant: QuantSpec, parallel: ParallelSpec, *,
+    node_ranks: int = 1, ranks: Slot[Iterable[int]] = EMPTY_SLOT, pp_stage: int = 0,
+    tier: StorageTier = "hbm", host_numa_owners: Sequence[int] = (),
+    policy: Slot[PerLinearShardingPolicy] = EMPTY_SLOT,
+    quant_formats: Slot[dict[str, QuantFormatSpec]] = EMPTY_SLOT,
+) -> ParameterPlacementTable:
+    weights = tuple(terms)
+    return parameter_placement_table(
+        placement.value
+        for rank in ranks.value_or(range(parallel.world_size))
+        for term in weights
+        if (placement := place_weight_term(
+            term, quant, parallel, node_ranks, rank=rank, pp_stage=pp_stage,
+            tier=tier, host_numa_owner=Slot.of(host_numa_owners[rank]) if host_numa_owners else EMPTY_SLOT,
+            policy=policy, quant_formats=quant_formats,
+        )).present
+    )
 
 
 @dataclass(frozen=True)
@@ -184,14 +239,14 @@ class ProjectionPlacement:
     physical_rows: int
     physical_cols: int
     groups: int
-    weight_terms: tuple[Any, ...] = ()
+    weight_terms: tuple[WeightTerm, ...] = ()
     input_layout: str = ""
     output_layout: str = ""
     slices: tuple[ProjectionSlice, ...] = field(default=())
 
 
 def _placement_for_terms(
-    role: str, terms: Sequence[Any], parallel: Any,
+    role: str, terms: Sequence[WeightTerm], parallel: ParallelSpec,
 ) -> ProjectionPlacement:
     width = role_width(role, parallel)
     if not terms:
@@ -239,36 +294,69 @@ def _placement_for_terms(
 
 
 def projection_placement(
-    model: Any, plan: Any, parallel: Any, *, role: str, node_ranks: int,
-    scope: str = "target",
+    model: ModelSpec, plan: LayerPlan, parallel: ParallelSpec, *, role: str | ParameterNodeSelector, node_ranks: int,
+    scope: str = "target", policy: Slot[PerLinearShardingPolicy] = EMPTY_SLOT, rank: int = 0,
 ) -> ProjectionPlacement:
-    """Build the placement for one semantic role of a layer plan."""
+    """Resolve a single typed parameter or an existing packed projection group."""
     from mindie_agent.sim.catalog.weight_layer_terms import layer_weight_terms
 
+    if isinstance(role, ParameterNodeSelector):
+        terms = tuple(
+            replace(term, parameter_instance=f"l{plan.index}", parameter_block=plan.attention,
+                    placement_scope=scope)
+            for term in layer_weight_terms(plan, model)
+        )
+        matches = tuple(term for term in terms if role.matches(term.parameter_selector))
+        if len(matches) != ONE:
+            raise ModelingError(f"projection_selector_match_count:{role.role}:{len(matches)}")
+        term, = matches
+        rule = policy.value.resolve_rule(term.parameter_selector) if policy.present else LookupResult.miss()
+        rows, cols, _ = placed_weight_shape(term, parallel, node_ranks, policy=policy, rank=rank)
+        partitions = tuple(part for part in rule.value.weight_partitions
+                           if not part.is_partial_sum and part.mesh_axis != "replicated") if rule.found else ()
+        if len(partitions) > ONE:
+            raise ModelingError(f"projection_requires_single_matrix_partition:{term.parameter_id}")
+        if partitions:
+            partition, = partitions
+            row = (partition.dimension.present and partition.dimension.value == ONE
+                   or partition.tensor_dim in {"k", "in"})
+            width = partition.shard_width
+            if isinstance(width, WidthExpr):
+                width = width.resolve(placement_mesh(parallel, node_ranks), head_count=Slot.of(bound_head_count) if (bound_head_count := term.units) else Slot())
+        else:
+            row = cols != term.cols
+            width = ((term.cols + cols - ONE) // cols if row else (term.rows + rows - ONE) // rows)
+        return ProjectionPlacement(
+            term.linear_role, width, PARTITION_ROW if row else PARTITION_COLUMN,
+            term.rows, term.cols, rows, cols, term.groups, matches,
+            "input_feature_shard" if row else "activation_rows",
+            "activation_rows" if row else "output_feature_shard",
+        )
     if role not in SHARDED_ROLES:
         raise ModelingError(f"projection_role_unsupported:{role}")
     terms = tuple(
         term for term in layer_weight_terms(plan, model)
-        if projection_role(plan, term.name, scope=scope) == role
+        if _role_from_name_category(term.name, "") == role
     )
     return _placement_for_terms(role, terms, parallel)
 
 
 def placed_term_bytes(
-    term: Any, quant: Any, parallel: Any, node_ranks: int, *, source: bool = False,
+    term: WeightTerm, quant: QuantSpec, parallel: ParallelSpec, node_ranks: int, *, source: bool = False,
 ) -> float:
     """Bytes of one term using the same placed shape as the graph rewrite."""
     from mindie_agent.sim.schema.common import dtype_bytes
 
     if source and not term.source_owned:
         return ZERO_FLOAT
-    if not source and not getattr(term, "runtime_owned", True):
+    if not source and not term.runtime_owned:
         return ZERO_FLOAT
     rows, cols, count = placed_weight_shape(term, parallel, node_ranks, source=source)
     if not source and term.runtime_dtype:
         return float(rows * cols * count) * dtype_bytes(term.runtime_dtype)
-    representation = (term.runtime_quant if not source else None) or term.quant or quant
-    expert_ids = getattr(term, "expert_ids", ()) or ()
+    representation = (term.runtime_quant.value
+                      if not source and term.runtime_quant.present else term.quant.value_or(quant))
+    expert_ids = term.expert_ids or ()
     if expert_ids:
         return float(representation.expert_subset_bytes(
             rows, cols, term.category, expert_ids,
@@ -279,13 +367,13 @@ def placed_term_bytes(
 
 
 def projection_slices(
-    terms: Iterable[Any], placement: ProjectionPlacement, quant: Any,
+    terms: Iterable[WeightTerm], placement: ProjectionPlacement, quant: QuantSpec,
 ) -> tuple[ProjectionSlice, ...]:
     """Split a packed column placement along its semantic output slices."""
     terms = tuple(terms)
     if placement.partition != PARTITION_COLUMN:
         return ()
-    block = getattr(quant, "weight_block", (ZERO, ZERO)) or (ZERO, ZERO)
+    block = quant.weight_block
     granule = max(ONE, int(block[ONE]) if len(block) > ONE else ONE)
     slices: list[ProjectionSlice] = []
     byte_offset = ZERO
@@ -293,7 +381,7 @@ def projection_slices(
     width = max(ONE, placement.width)
     for term in terms:
         logical = int(term.rows)
-        shard = str(getattr(term, "shard", ""))
+        shard = str(term.shard)
         local = _term_local_output(term, width, role=placement.role)
         replicated = (
             (placement.role in {ROLE_LINEAR_INPUT, ROLE_DRAFT_LOGITS}

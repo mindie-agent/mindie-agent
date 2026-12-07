@@ -46,6 +46,9 @@ class ErrorCodeDecodeResult:
     documented: bool
     summary: str
     next_actions: tuple[str, ...]
+    symbol: str | None = None
+    source_version: str | None = None
+    source_url: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,6 +149,14 @@ class SafeCapsuleManifest:
     distributed_collectives: tuple[str, ...] = ()
     det_lock_effective: bool = False
     det_lock_warning: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CapsuleOperationReport:
+    output: str
+    schema: Literal["mindie-capsule/2"]
+    pre_storage_blocks: int
+    post_storage_blocks: int
 
 
 @dataclass(frozen=True, slots=True)

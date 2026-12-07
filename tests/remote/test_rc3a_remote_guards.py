@@ -15,6 +15,7 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import os
+import shutil
 import socket
 import sys
 import threading
@@ -106,35 +107,56 @@ def test_askpass_native_entrypoint_and_corrupt_state_and_lazy_prune(
     assert scripts.get("mindie-askpass") == "mindie_agent.remote.auth:askpass_main"
 
     from mindie_agent.core.outcome import EffectState, StateCorruptError
-    from mindie_agent.core.platform import PlatformKind
     from mindie_agent.remote import auth as auth_mod
     from mindie_agent.remote import target as target_mod
     from mindie_agent.remote.api import (
-        AuthError,
         JobLifecycleState,
         ReadLedgerEntry,
         RemoteJobState,
     )
 
-    # Simulate Win32: create_askpass_context MUST resolve native mindie-askpass.exe, never .cmd.
-    fake_exe = tmp_path / "mindie-askpass.exe"
-    fake_exe.write_bytes(b"MZ" + b"\x00" * 64)
-    monkeypatch.setattr(auth_mod, "which_native", lambda name: fake_exe if name == "mindie-askpass" else None)
-    with auth_mod.create_askpass_context("S3cr3t!", platform_override=PlatformKind.WIN32) as env_pairs:
-        env_map = dict(env_pairs)
-        assert env_map["SSH_ASKPASS"] == str(fake_exe)
-        assert not env_map["SSH_ASKPASS"].lower().endswith(".cmd")
+    # The isolated interpreter has its own adjacent executable search paths.
+    env = tmp_path / "interpreter"
+    created = run_owned(ProcessSpec(
+        argv=(sys.executable, "-B", "-m", "venv", "--without-pip", "--system-site-packages", str(env)),
+        deadline=Deadline.from_timeout(20),
+    ))
+    assert created.exit_code == 0, created.stderr
+    python = env / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    batch = bin_dir / "mindie-askpass.cmd"
+    batch.write_text("@exit /b 1\n", encoding="utf-8")
+    native_exe = python.with_name("mindie-askpass.exe")
+    path_helper = bin_dir / ("mindie-askpass.exe" if os.name == "nt" else "mindie-askpass")
 
-    # Missing native exe on Win32 MUST raise AuthError rather than writing a .cmd file.
-    monkeypatch.setattr(auth_mod, "which_native", lambda _name: None)
-    monkeypatch.setattr(auth_mod.sys, "executable", str(tmp_path / "no-scripts" / "python.exe"))
-    with (
-        pytest.raises(AuthError) as exc_ask,
-        auth_mod.create_askpass_context("S3cr3t!", platform_override=PlatformKind.WIN32),
-    ):
-        pass
-    assert exc_ask.value.code == "askpass_binary_missing"
-    monkeypatch.undo()
+    script = """
+from mindie_agent.core.platform import PlatformKind
+from mindie_agent.remote.auth import create_askpass_context
+from mindie_agent.remote.api import AuthError
+
+try:
+    with create_askpass_context("test-secret", platform_override=PlatformKind.WIN32) as pairs:
+        print(dict(pairs)["SSH_ASKPASS"])
+except AuthError as exc:
+    print(exc.code)
+"""
+    def check_askpass(expected: str) -> None:
+        result = run_owned(ProcessSpec(
+            argv=(str(python), "-B", "-c", script),
+            cwd=REPO_ROOT,
+            env_overrides=(("PATH", str(bin_dir)),),
+            env_unset=("PYTHONPATH",),
+            deadline=Deadline.from_timeout(10),
+        ))
+        assert result.exit_code == 0, result.stderr
+        assert result.stdout.decode().strip() == expected
+
+    check_askpass("askpass_binary_missing")
+    shutil.copy2(python, native_exe)
+    check_askpass(str(native_exe))
+    shutil.copy2(python, path_helper)
+    check_askpass(str(path_helper))
 
     # 2. Corrupt credentials.json raises StateCorruptError without touching disk (MA-P0-06).
     auth_home = tmp_path / "auth"
@@ -328,6 +350,51 @@ def test_command_policy_blocks_all_req008_bypass_vectors(cmd: str) -> None:
     verdict = evaluate_command(cmd)
     assert verdict.allowed is False, f"Bypass succeeded for {cmd!r}: {verdict}"
     assert verdict.requires_confirm is True
+
+
+@pytest.mark.tier0
+@pytest.mark.parametrize(("command", "rule"), [
+    ("npu-smi set -t power-mode", "npu_smi_set"),
+    ("sudo env DEVICE=0 /usr/bin/npu-smi set -t power-mode", "npu_smi_set"),
+    ("if true; then sh -c 'npu-smi set -t power-mode'; fi", "npu_smi_set"),
+    ("npu-smi set -t reset", "npu_smi_set_reset"),
+    ("npu-smi set -t=reset", "npu_smi_set_reset"),
+])
+def test_npu_smi_settings_use_explicit_confirmation(command, rule):
+    from mindie_agent.remote.command_policy import evaluate_command
+
+    blocked = evaluate_command(command)
+    assert blocked.matched_rule == rule
+    assert not blocked.allowed and blocked.requires_confirm
+    confirmed = evaluate_command(command, confirm=True)
+    assert confirmed.allowed and not confirmed.requires_confirm
+    assert confirmed.matched_rule == rule
+
+
+@pytest.mark.tier0
+def test_npu_smi_settings_are_blocked_before_target_resolution(capsys):
+    import io
+
+    from mindie_agent.mcp.server import create_server
+    from mindie_agent.remote import cli_run
+
+    command = "npu-smi set -t power-mode"
+    target = "unregistered-remote-setting-target"
+    assert cli_run(["bash", "--target", target, "--command", command, "--json"]) == 10
+    cli_error = json.loads(capsys.readouterr().out)
+    assert cli_error["error_code"] == "dangerous_command_blocked"
+    assert cli_error["submission"] == "not_sent"
+    assert cli_error["effect_state"] == "not_applied"
+    assert cli_error["payload"]["details"]["matched_rule"] == "npu_smi_set"
+
+    server = create_server(cli_host="dsh", in_stream=io.BytesIO(), out_stream=io.BytesIO())
+    server._ensure_session()
+    reply = server.router.call_tool("remote_bash", {"target": target, "command": command})
+    assert reply["isError"]
+    error = json.loads(reply["content"][0]["text"])
+    assert error["error_code"] == "dangerous_command_blocked"
+    assert error["submission_state"] == "not_sent"
+    assert error["effect_state"] == "not_applied"
 
 
 @pytest.mark.tier0
@@ -665,7 +732,7 @@ def test_rpc_worker_reports_real_rg_failure_and_bounded_stderr(tmp_path, monkeyp
 
 @pytest.mark.tier1
 @pytest.mark.skipif(os.name != "posix", reason="POSIX subreaper")
-def test_subreaper_sqlite_release_respects_lock_budget(tmp_path, monkeypatch):
+def test_subreaper_sqlite_release_respects_lock_budget(tmp_path):
     from contextlib import closing
 
     from mindie_agent.coord import host_queue_remote
@@ -677,22 +744,24 @@ def test_subreaper_sqlite_release_respects_lock_budget(tmp_path, monkeypatch):
     req = {"protocol_version": 2, "host_state_dir": str(db.parent), "db_path": str(db)}
     journal_settings = []
 
-    def observe_queue_connection(*args, **kwargs):
-        conn = open_database(*args, **kwargs)
-        assert conn is not None
-        journal_settings.append((
-            conn.execute("PRAGMA journal_mode").fetchone(),
-            conn.execute("PRAGMA journal_size_limit").fetchone(),
-        ))
-        return conn
+    # The size limit is connection-local. Read it before HostQueue closes its connection.
+    def observe_queue_connection(frame, event, conn):
+        if event == "return" and frame.f_code is open_database.__code__ and conn is not None:
+            journal_settings.append((
+                conn.execute("PRAGMA journal_mode").fetchone(),
+                conn.execute("PRAGMA journal_size_limit").fetchone(),
+            ))
 
-    with monkeypatch.context() as patch:
-        patch.setattr(host_queue_remote, "open_database", observe_queue_connection)
+    previous = sys.getprofile()
+    try:
+        sys.setprofile(observe_queue_connection)
         acquired = host_queue_remote.handle_request(
             {**req, "action": "submit-acquire", "lease_id": "lease-locked", "mode": "compile", "compile_slots": 1},
             listening_ports=[],
             compile_budget_override={"memory_limit_mb": 8192, "cpu_quota_cores": 4.0, "total_workers": 4, "jobs_per_slot": 1},
         )
+    finally:
+        sys.setprofile(previous)
     assert journal_settings == [(("wal",), (16 * 1024 * 1024,))]
     lease = acquired["lease"]
     assert lease["state"] == "active"
@@ -717,9 +786,265 @@ def test_subreaper_sqlite_release_respects_lock_budget(tmp_path, monkeypatch):
             assert time.monotonic() - started < 2.0
 
         active = host_queue_remote.handle_request({**req, "action": "status", "lease_id": lease["lease_id"]})
-        assert active["leases"] == [lease]
+        (observed,) = active["leases"]
+        assert {field: observed[field] for field in lease} == lease
         assert daemon._run_hostqueue_release_hook(hook_with_script, effective_quiet=True, timeout_s=5.0)[0] == "ok"
         released = host_queue_remote.handle_request({**req, "action": "status", "lease_id": lease["lease_id"]})
         assert released["leases"][0]["state"] == "released"
+        stale_binding = {**hook_with_script, "fence_token": lease["fence_token"] + 1}
+        status, detail = daemon._run_hostqueue_release_hook(stale_binding, effective_quiet=True, timeout_s=5.0)
+        assert status == "error" and detail
+        missing_binding = {**hook_with_script, "lease_id": "missing"}
+        status, detail = daemon._run_hostqueue_release_hook(missing_binding, effective_quiet=True, timeout_s=5.0)
+        assert status == "error" and detail
+
+        # Exercise readback using the shipped helper's durable queue row.
+        mismatch_helper = tmp_path / "release-rejected.py"
+        mismatch_helper.write_text(
+            "import io, json, runpy, sys\n"
+            "request = sys.stdin.read()\n"
+            "if json.loads(request)['action'] == 'release':\n"
+            "    print(json.dumps({'ok': False, 'error_code': 'fence_mismatch'}))\n"
+            "    raise SystemExit(1)\n"
+            "sys.stdin = io.TextIOWrapper(io.BytesIO(request.encode()))\n"
+            f"runpy.run_path({str(hq_bin)!r}, run_name='__main__')\n",
+            encoding="utf-8",
+        )
+        retry_hook = {**hook_with_script, "host_queue_script": str(mismatch_helper)}
+        status, detail = daemon._run_hostqueue_release_hook(retry_hook, effective_quiet=True, timeout_s=5.0)
+        assert status == "already_released"
+        assert json.loads(detail)["leases"][0]["fence_token"] == lease["fence_token"]
+        retry_stale = {**retry_hook, "fence_token": stale_binding["fence_token"]}
+        status, detail = daemon._run_hostqueue_release_hook(retry_stale, effective_quiet=True, timeout_s=5.0)
+        assert status == "error" and detail.startswith("stale_release_ownership:fence_mismatch:")
     finally:
         daemon._sel.close()
+
+
+@pytest.mark.tier1
+@pytest.mark.skipif(os.name != "posix", reason="Uses POSIX filenames, symlinks, and RPC pipes")
+def test_bug63_artifact_pull_blocks_zip_slip_backslashes_drives_and_symlinks(
+    tmp_path: Path, local_worker_pool,
+) -> None:
+    """BUG-63: artifact pulls reject unsafe destination paths before fetching or writing data."""
+    import hashlib
+    from contextlib import contextmanager
+
+    from mindie_agent.remote import artifact_stream as art
+    from mindie_agent.remote.api import PathPolicyError, TargetSpec
+
+    dest = tmp_path / "dest_box"
+    dest.mkdir()
+    outside = tmp_path / "outside_box"
+    outside.mkdir()
+    outside_target = outside / "victim.txt"
+    outside_target.write_text("untouched", encoding="utf-8")
+
+    # Symlink parent and symlink leaf inside dest_box pointing outside.
+    sym_parent = dest / "sub_link"
+    sym_parent.symlink_to(outside, target_is_directory=True)
+    sym_leaf = dest / "leaf_link.txt"
+    sym_leaf.symlink_to(outside_target)
+
+    # 1. Direct _resolve_safe_pull_dest matrix: all exploit vectors rejected, ..hidden accepted.
+    unsafe_paths = (
+        "a\\..\\..\\escaped_bs.txt",
+        "C:\\Users\\testuser\\escaped_abs.txt",
+        "C:/Users/testuser/escaped_abs.txt",
+        "sub/C:evil.txt",
+        "/etc/passwd",
+        "../outside_box/escape.txt",
+        "sub/../../outside_box/escape.txt",
+        "sub\x00evil.txt",
+        "sub_link/escaped_sym.txt",
+        "leaf_link.txt",
+    )
+    for bad in unsafe_paths:
+        with pytest.raises(PathPolicyError) as err:
+            art._resolve_safe_pull_dest(dest, bad)
+        assert err.value.code == "artifact_unsafe_rel_path", f"bad code for {bad!r}: {err.value.code}"
+
+    # Single-file pull '.' refuses symlink destination itself.
+    with pytest.raises(PathPolicyError) as err:
+        art._resolve_safe_pull_dest(sym_leaf, ".")
+    assert err.value.code == "artifact_unsafe_rel_path"
+
+    # Legitimate filenames starting with '..' (not '..' segment) are allowed.
+    assert art._resolve_safe_pull_dest(dest, "..hidden") == dest / "..hidden"
+    assert art._resolve_safe_pull_dest(dest, "sub/..env") == dest / "sub" / "..env"
+
+    # The real worker can list these POSIX names, but the client must reject them before a read RPC.
+    pool, _, remote = local_worker_pool
+    target = TargetSpec(host="192.0.2.63", user="ops", port=22, root=str(remote))
+    conn = pool.acquire(target, deadline=Deadline.from_timeout(10))
+    for index, bad in enumerate((r"a\..\..\escaped_bs.txt", r"C:\outside\evil.txt", "sub_link/escaped_sym.txt")):
+        source = remote / f"case-{index}"
+        candidate = source / bad
+        candidate.parent.mkdir(parents=True)
+        candidate.write_bytes(b"untrusted artifact")
+        next_request = conn._next_req_id
+        with pytest.raises(PathPolicyError) as err:
+            art.artifact_pull(target, str(source), dest, overwrite=True, pool=pool)
+        assert err.value.code == "artifact_unsafe_rel_path"
+        assert conn._next_req_id == next_request + 1  # Only the manifest request was sent.
+
+    @contextmanager
+    def stream_with_wire(wire: bytes):
+        request_fd, client_write_fd = os.pipe()
+        client_read_fd, reply_fd = os.pipe()
+        with (
+            os.fdopen(request_fd, "rb") as requests,
+            os.fdopen(client_write_fd, "wb") as client_in,
+            os.fdopen(client_read_fd, "rb") as client_out,
+        ):
+            with os.fdopen(reply_fd, "wb") as reply:
+                reply.write(wire)
+            with art.ArtifactStream(stdin=client_in, stdout=client_out) as stream:
+                yield stream, requests
+
+    with stream_with_wire(b"") as (stream, requests):
+        with pytest.raises(PathPolicyError) as err:
+            stream.pull_files(str(remote), ["sub_link/escaped_sym.txt"], dest, overwrite=True)
+        assert err.value.code == "artifact_unsafe_rel_path"
+        os.set_blocking(requests.fileno(), False)
+        with pytest.raises(BlockingIOError):
+            os.read(requests.fileno(), 4096)
+
+    # A safe get request can still receive an unsafe file header over the reply pipe.
+    for bad in (r"a\..\..\escaped_bs.txt", "sub_link/escaped_sym.txt"):
+        header = {"op": "file", "rel_path": bad, "size": 7, "mode": 0o644}
+        wire = json.dumps(header).encode() + b"\n" + b"payload"
+        with stream_with_wire(wire) as (stream, requests):
+            with pytest.raises(PathPolicyError) as err:
+                stream.pull_files(str(remote), ["safe.txt"], dest, overwrite=True)
+            assert err.value.code == "artifact_unsafe_rel_path"
+            assert json.loads(requests.readline())["entries"] == ["safe.txt"]
+
+    good_data = b"hidden-ok"
+    good_wire = (
+        json.dumps({"op": "file", "rel_path": "..hidden", "size": len(good_data), "mode": 0o644}).encode()
+        + b"\n" + good_data
+        + json.dumps({
+            "op": "file_end", "rel_path": "..hidden", "sha256": hashlib.sha256(good_data).hexdigest(),
+            "bytes": len(good_data),
+        }).encode()
+        + b"\n" + json.dumps({"op": "get_done", "ok": True, "count": 1}).encode() + b"\n"
+    )
+    with stream_with_wire(good_wire) as (stream, _):
+        result = stream.pull_files(str(remote), ["..hidden"], dest, overwrite=True)
+    assert result.files_transferred == 1
+    assert (dest / "..hidden").read_bytes() == good_data
+    assert not (outside / "escaped_sym.txt").exists()
+    assert not (tmp_path / "escaped_bs.txt").exists()
+    assert outside_target.read_text(encoding="utf-8") == "untouched"
+
+
+@pytest.mark.tier1
+def test_bug85_apply_patch_local_blocks_directory_symlink_escapes(tmp_path: Path) -> None:
+    """BUG-85: `apply_patch_local(..., root=workspace)` blocks directory-symlink & dangling-symlink root escapes across add/update/delete/move."""
+    from mindie_agent.remote.api import PathPolicyError
+    from mindie_agent.remote.ops_patch import _validate_local_patch_path, apply_patch_local
+
+    ws = tmp_path / "workspace"
+    outside = tmp_path / "outside_dir"
+    locks = tmp_path / "locks"
+    ws.mkdir()
+    outside.mkdir()
+    outside_secret = outside / "outside_secret.txt"
+    outside_secret.write_text("TOP_SECRET\n", encoding="utf-8")
+    (ws / "legit.txt").write_text("stay-in-root\n", encoding="utf-8")
+    (ws / "real_sub").mkdir()
+    (ws / "real_sub" / "ok.txt").write_text("before\n", encoding="utf-8")
+
+    os.symlink(outside, ws / "evil_dir", target_is_directory=True)
+    os.symlink(tmp_path / "nonexistent_outside", ws / "dangling_dir", target_is_directory=True)
+    os.symlink(outside_secret, ws / "leaf_link.txt")
+    os.symlink(ws / "real_sub", ws / "in_root_link", target_is_directory=True)
+
+    # 1. Direct validator rejects escaping directory symlink and dangling escaping symlink.
+    for bad in ("evil_dir/outside_secret.txt", "evil_dir/new_sub/escape.txt", "dangling_dir/x.txt"):
+        with pytest.raises(PathPolicyError) as err:
+            _validate_local_patch_path(bad, root=str(ws), cwd=str(ws))
+        assert err.value.code == "path_outside_root"
+
+    # 2. Update through escaping directory symlink is rejected and leaves outside secret intact.
+    update_escape = (
+        "*** Begin Patch\n"
+        "*** Update File: evil_dir/outside_secret.txt\n"
+        "@@\n"
+        "-TOP_SECRET\n"
+        "+PWNED_DIR_SYM\n"
+        "*** End Patch\n"
+    )
+    with pytest.raises(PathPolicyError) as err:
+        apply_patch_local(update_escape, root=str(ws), cwd=str(ws), lock_dir=locks)
+    assert err.value.code == "path_outside_root"
+    assert outside_secret.read_text(encoding="utf-8") == "TOP_SECRET\n"
+
+    # 3. Add through escaping directory symlink (both direct and nested nonexistent subdir) is rejected.
+    for target in ("evil_dir/new_escape.txt", "evil_dir/deep_new/new_escape.txt", "dangling_dir/new.txt"):
+        add_escape = (
+            "*** Begin Patch\n"
+            f"*** Add File: {target}\n"
+            "+escaped\n"
+            "*** End Patch\n"
+        )
+        with pytest.raises(PathPolicyError) as err:
+            apply_patch_local(add_escape, root=str(ws), cwd=str(ws), lock_dir=locks)
+        assert err.value.code == "path_outside_root"
+    assert not (outside / "new_escape.txt").exists()
+    assert not (outside / "deep_new").exists()
+
+    # 4. Delete through escaping directory symlink is rejected and preserves outside file.
+    del_escape = (
+        "*** Begin Patch\n"
+        "*** Delete File: evil_dir/outside_secret.txt\n"
+        "*** End Patch\n"
+    )
+    with pytest.raises(PathPolicyError) as err:
+        apply_patch_local(del_escape, root=str(ws), cwd=str(ws), lock_dir=locks)
+    assert err.value.code == "path_outside_root"
+    assert outside_secret.exists()
+
+    # 5. Move into escaping directory symlink is rejected and preserves legit source.
+    move_escape = (
+        "*** Begin Patch\n"
+        "*** Update File: legit.txt\n"
+        "*** Move to: evil_dir/stolen.txt\n"
+        "@@\n"
+        "-stay-in-root\n"
+        "+stolen\n"
+        "*** End Patch\n"
+    )
+    with pytest.raises(PathPolicyError) as err:
+        apply_patch_local(move_escape, root=str(ws), cwd=str(ws), lock_dir=locks)
+    assert err.value.code == "path_outside_root"
+    assert (ws / "legit.txt").read_text(encoding="utf-8") == "stay-in-root\n"
+    assert not (outside / "stolen.txt").exists()
+
+    # 6. Leaf symlink remains blocked with refuse_overwrite_symlink.
+    leaf_patch = (
+        "*** Begin Patch\n"
+        "*** Update File: leaf_link.txt\n"
+        "@@\n"
+        "-TOP_SECRET\n"
+        "+PWNED_LEAF\n"
+        "*** End Patch\n"
+    )
+    with pytest.raises(PathPolicyError) as err:
+        apply_patch_local(leaf_patch, root=str(ws), cwd=str(ws), lock_dir=locks)
+    assert err.value.code == "refuse_overwrite_symlink"
+    assert outside_secret.read_text(encoding="utf-8") == "TOP_SECRET\n"
+
+    # 7. Valid in-root directory symlink stays allowed (parity with remote rpc_worker).
+    ok_patch = (
+        "*** Begin Patch\n"
+        "*** Update File: in_root_link/ok.txt\n"
+        "@@\n"
+        "-before\n"
+        "+after\n"
+        "*** End Patch\n"
+    )
+    res = apply_patch_local(ok_patch, root=str(ws), cwd=str(ws), lock_dir=locks)
+    assert res["files_changed"][0]["action"] == "update"
+    assert (ws / "real_sub" / "ok.txt").read_text(encoding="utf-8") == "after\n"

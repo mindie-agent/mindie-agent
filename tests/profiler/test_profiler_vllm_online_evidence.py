@@ -19,14 +19,17 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 from tests.profiler.vllm_online_evidence import (
     _CREATE_NO_WINDOW,
     OnlineEvidenceError,
+    _no_window_kwargs,
     build_vllm_argv,
     completion_payload,
     export_db_for_roots,
@@ -363,25 +366,48 @@ def test_terminate_process_group_owns_only_its_child():
         process.wait(timeout=2)
 
 
-class _FakeCompleted:
-    returncode = 0
-    stdout = ""
-    stderr = ""
+def test_export_db_for_roots_sets_create_no_window_only_on_windows():
+    expected = {"creationflags": _CREATE_NO_WINDOW} if os.name == "nt" else {}
+    assert _no_window_kwargs() == expected
 
 
-def test_export_db_for_roots_sets_create_no_window_only_on_windows(tmp_path, monkeypatch):
-    captured = {}
+@pytest.mark.skipif(os.name != "posix", reason="the msprof export driver uses an executable shebang")
+def test_export_db_for_roots_executes_and_receipts_a_real_export(tmp_path, monkeypatch):
+    root = tmp_path / "raw_ascend_pt"
+    root.mkdir()
+    (root / "kernel_details.csv").write_text("name,duration_ns\nMatMul,1200\n", encoding="utf-8")
 
-    def fake_run(*args, **kwargs):
-        captured.clear()
-        captured.update(kwargs)
-        return _FakeCompleted()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    exporter = bin_dir / "msprof"
+    exporter.write_text(f"""#!{sys.executable}
+import csv
+import json
+import sqlite3
+import sys
+from pathlib import Path
 
-    monkeypatch.setattr("tests.profiler.vllm_online_evidence.subprocess.run", fake_run)
-    monkeypatch.setattr("tests.profiler.vllm_online_evidence.os.name", "nt")
-    export_db_for_roots([tmp_path / "raw_ascend_pt"], timeout_s=1.0)
-    assert captured["creationflags"] == _CREATE_NO_WINDOW
+if sys.argv[1] != "-c":
+    raise SystemExit("missing Python code argument")
+root = Path(sys.argv[3])
+with (root / "kernel_details.csv").open(encoding="utf-8") as handle:
+    rows = [(row["name"], int(row["duration_ns"])) for row in csv.DictReader(handle)]
+with sqlite3.connect(root / "msprof_20261203000000.db") as db:
+    db.execute("CREATE TABLE TASK(name TEXT, duration_ns INTEGER)")
+    db.executemany("INSERT INTO TASK VALUES (?, ?)", rows)
+print(json.dumps({{"cwd": str(Path.cwd()), "code": sys.argv[2], "rows": len(rows)}}))
+""", encoding="utf-8")
+    exporter.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir), prepend=os.pathsep)
 
-    monkeypatch.setattr("tests.profiler.vllm_online_evidence.os.name", "posix")
-    export_db_for_roots([tmp_path / "raw_ascend_pt"], timeout_s=1.0)
-    assert "creationflags" not in captured
+    [receipt] = export_db_for_roots([root], timeout_s=2, python="msprof", cwd=tmp_path)
+    assert receipt["status"] == "ok"
+    assert receipt["returncode"] == 0
+    assert receipt["root"] == str(root)
+    assert receipt["stderr_tail"] == ""
+    result = json.loads(receipt["stdout_tail"])
+    assert result["cwd"] == str(tmp_path.resolve())
+    assert result["rows"] == 1
+    assert "analyse(sys.argv[1], export_type=ExportType.Db)" in result["code"]
+    with closing(sqlite3.connect(root / "msprof_20261203000000.db")) as db:
+        assert db.execute("SELECT * FROM TASK").fetchall() == [("MatMul", 1200)]

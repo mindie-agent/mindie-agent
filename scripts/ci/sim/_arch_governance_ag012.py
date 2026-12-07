@@ -14,11 +14,11 @@
 [Role]
   Enforce 100% registry completeness across every AST-declared ``OpSpec``
   ``family``, every ``(family, recipe)`` birth-certificate entry in
-  ``mindie_sim.structure_implementations``, and every ``declare_group``
-  semantic subgraph role in ``mindie_sim.subgraph_math.ROLE_FAMILIES``.
+  ``mindie_agent.sim.catalog.implementation_evidence``, and every ``declare_group``
+  semantic subgraph role in ``mindie_agent.sim.schema.subgraph_math.ROLE_FAMILIES``.
 
 [Invariants]
-  * Every AST-declared ``family`` literal under ``mindie_sim/**/*.py`` MUST
+  * Every AST-declared ``family`` literal under ``mindie_agent/sim/**/*.py`` MUST
     resolve in ``_FAMILY_REGISTRY`` with valid ``block``, non-banned
     ``submodule`` (``"Other"`` forbidden), valid ``backend_stack``, valid
     ``readiness``, non-empty ``source_ref``, and non-empty ``native_kinds``
@@ -29,7 +29,7 @@
     ``parallel.cp != 1``.
 
 [Timeouts & Locks]
-  Bounded local AST scan over ``mindie_sim/**/*.py`` (< 1s); no locks or I/O
+  Bounded local AST scan over ``mindie_agent/sim/**/*.py``; no locks or I/O
   beyond read-only source inspection.
 
 [Side-Effect Policy]
@@ -39,14 +39,28 @@ from __future__ import annotations
 
 import argparse
 import ast
+import sys
 from hashlib import sha256
 from pathlib import Path, PurePosixPath
-import sys
 
 if __package__:
-    from ._arch_governance_runtime import Violation, resolve_sim_src_root
+    from ._arch_governance_runtime import (
+        Violation,
+        _call_nodes,
+        _definition_nodes,
+        parse_cached_module,
+        parse_cached_modules,
+        resolve_sim_src_root,
+    )
 else:
-    from _arch_governance_runtime import Violation, resolve_sim_src_root
+    from _arch_governance_runtime import (
+        Violation,
+        _call_nodes,
+        _definition_nodes,
+        parse_cached_module,
+        parse_cached_modules,
+        resolve_sim_src_root,
+    )
 
 RULE_ID = "AG012"
 FINGERPRINT_HEX_LEN = 16
@@ -54,13 +68,13 @@ EXIT_OK = 0
 EXIT_VIOLATIONS = 1
 _MIN_OPSPEC_POSITIONAL_ARGS = 2
 _SIM_DIR = "mindie_agent/sim"
-_IMPL_REL = PurePosixPath("mindie_agent/sim/structure_implementations.py")
-_SUBGRAPH_MATH_REL = PurePosixPath("mindie_agent/sim/subgraph_math.py")
+_IMPL_REL = PurePosixPath("mindie_agent/sim/catalog/implementation_evidence.py")
+_SUBGRAPH_MATH_REL = PurePosixPath("mindie_agent/sim/schema/subgraph_math.py")
 _MLA_STRUCTURE_REL = PurePosixPath("mindie_agent/sim/prediction/operators/mla/mla_structure.py")
 
 
 def _fingerprint(tag: str) -> str:
-    return sha256(f"{RULE_ID}:{tag}".encode("utf-8")).hexdigest()[:FINGERPRINT_HEX_LEN]
+    return sha256(f"{RULE_ID}:{tag}".encode()).hexdigest()[:FINGERPRINT_HEX_LEN]
 
 
 def _string_literals(expr: ast.AST) -> list[tuple[str, int]]:
@@ -78,15 +92,16 @@ def _scan_ast_declarations(root: Path) -> tuple[dict[str, tuple[PurePosixPath, i
     sim_root = src_root / _SIM_DIR
     families: dict[str, tuple[PurePosixPath, int]] = {}
     group_roles: dict[str, tuple[PurePosixPath, int]] = {}
+    sources: list[tuple[Path, str]] = []
     for path in sorted(sim_root.rglob("*.py")):
-        rel = PurePosixPath(path.relative_to(src_root).as_posix())
-        try:
-            tree = ast.parse(path.read_text(encoding="utf-8"))
-        except SyntaxError:
+        text = path.read_text(encoding="utf-8")
+        if "OpSpec" in text or "family" in text or "declare_group" in text:
+            sources.append((path, text))
+    for (path, _), tree in zip(sources, parse_cached_modules(sources), strict=True):
+        if tree is None:
             continue
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Call):
-                continue
+        rel = PurePosixPath(path.relative_to(src_root).as_posix())
+        for node in _call_nodes(tree):
             fn_name = (node.func.id if isinstance(node.func, ast.Name)
                        else node.func.attr if isinstance(node.func, ast.Attribute) else "")
             if fn_name == "OpSpec" and len(node.args) >= _MIN_OPSPEC_POSITIONAL_ARGS:
@@ -146,16 +161,27 @@ def _check_unconditional_indexer_declaration(root: Path) -> list[Violation]:
     target = resolve_sim_src_root(root) / _MLA_STRUCTURE_REL
     if not target.is_file():
         return []
-    tree = ast.parse(target.read_text(encoding="utf-8"))
-    for node in ast.walk(tree):
+    text = target.read_text(encoding="utf-8")
+    tree = parse_cached_module(target, text)
+    if tree is None:
+        tree = ast.parse(text, filename=str(target))
+    for node in _definition_nodes(tree):
         if not isinstance(node, ast.FunctionDef) or node.name != "declare_indexer":
             continue
         for stmt in ast.walk(node):
             if not isinstance(stmt, ast.If):
                 continue
-            has_bare_return = any(isinstance(sub, ast.Return) and sub.value is None
-                                  for sub in stmt.body)
-            if has_bare_return and "parallel.cp" in ast.unparse(stmt.test):
+            reads_cp = any(
+                isinstance(test, ast.Attribute) and test.attr == "cp"
+                and (isinstance(test.value, ast.Attribute) and test.value.attr == "parallel"
+                     or isinstance(test.value, ast.Name) and test.value.id == "parallel")
+                for test in ast.walk(stmt.test)
+            )
+            if reads_cp and any(
+                isinstance(sub, ast.Return)
+                and (sub.value is None or isinstance(sub.value, ast.Constant) and sub.value.value is None)
+                for sub in stmt.body
+            ):
                 return [Violation(
                     RULE_ID, _MLA_STRUCTURE_REL, stmt.lineno,
                     _fingerprint("mla_structure:cp_early_return"),
@@ -170,8 +196,8 @@ def check_ag012(root: Path) -> list[Violation]:
     src_root = resolve_sim_src_root(resolved)
     if str(src_root) not in sys.path:
         sys.path.insert(0, str(src_root))
-    from mindie_agent.sim import structure_implementations as si
-    from mindie_agent.sim import subgraph_math as sm
+    from mindie_agent.sim.catalog import implementation_evidence as si
+    from mindie_agent.sim.schema import subgraph_math as sm
 
     violations: list[Violation] = []
     families, group_roles = _scan_ast_declarations(resolved)
@@ -179,7 +205,7 @@ def check_ag012(root: Path) -> list[Violation]:
         if fam not in si._FAMILY_REGISTRY:
             violations.append(Violation(
                 RULE_ID, rel, lineno, _fingerprint(f"unregistered_family:{fam}"),
-                f"AST family {fam!r} is missing from structure_implementations._FAMILY_REGISTRY",
+                f"AST family {fam!r} is missing from implementation_evidence._FAMILY_REGISTRY",
             ))
     for role, (rel, lineno) in sorted(group_roles.items()):
         if role not in sm.ROLE_FAMILIES:

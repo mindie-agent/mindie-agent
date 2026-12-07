@@ -16,8 +16,10 @@
 [Timeouts & Locks] Finite interval sweeps, no locks.
 [Side-Effect Policy] Address reservations live only for the current handoff.
 """
-from bisect import bisect_right
 import math
+from bisect import bisect_right
+from collections.abc import Hashable, Iterable, Iterator, MutableMapping
+from typing import TypeVar
 
 from mindie_agent.sim.catalog.cache import index_k_block_rows
 from mindie_agent.sim.catalog.context_parallel import (
@@ -26,10 +28,18 @@ from mindie_agent.sim.catalog.context_parallel import (
     layer_dcp_degree,
     layer_dcp_factors,
 )
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.model import ModelSpec
+from mindie_agent.sim.schema.model_types import LayerPlan
+from mindie_agent.sim.schema.parallel import ParallelSpec
+
+_Input = TypeVar("_Input")
+RowRange = tuple[int, int]
 
 
-def exact_int_bytes(value, label: str) -> int:
+def exact_int_bytes(value: _Input, label: str) -> int:
     """Validate and convert a non-negative integer byte count (rejecting fractional floats)."""
     if isinstance(value, bool):
         raise ModelingError(f"{label}_invalid:{value}")
@@ -44,7 +54,14 @@ def exact_int_bytes(value, label: str) -> int:
     raise ModelingError(f"{label}_invalid:{value}")
 
 
-def address(bases, extents, storage, plane, size, displacement, count):
+_Plane = TypeVar("_Plane", bound=Hashable)
+_Storage = TypeVar("_Storage", bound=Hashable)
+
+
+def address(
+    bases: MutableMapping[tuple[_Storage, _Plane], int], extents: MutableMapping[_Storage, int],
+    storage: _Storage, plane: _Plane, size: int, displacement: int, count: int,
+) -> int:
     """Reserve a contiguous integer byte plane and return the displaced integer offset."""
     for label, val in (("size", size), ("displacement", displacement), ("count", count)):
         if isinstance(val, bool) or not isinstance(val, int):
@@ -75,13 +92,13 @@ def _compressed_store_on_completion_runs(
 
 
 def canonical_physical_rank(
-    index: int, parallel, *, stage: int = 0, replica: int = 0, cohort_size: int | None = None,
+    index: int, parallel: ParallelSpec, *, stage: int = 0, replica: int = 0, cohort_size: int | None = None,
 ) -> int:
     """Canonical global physical rank ``((dp_i * pp + pp_i) * pcp + pcp_i) * tp + tp_i``."""
-    tp_dim = max(1, int(getattr(parallel, "tp", 1) or 1))
-    pcp_dim = max(1, int(getattr(parallel, "pcp", 1) or 1))
-    pp_dim = max(1, int(getattr(parallel, "pp", 1) or 1))
-    dcp_dp = max(1, int(getattr(parallel, "dcp_dp_width", 1) or 1))
+    tp_dim = max(1, int(parallel.tp or 1))
+    pcp_dim = max(1, int(parallel.pcp or 1))
+    pp_dim = max(1, int(parallel.pp or 1))
+    dcp_dp = max(1, int(parallel.dcp_dp_width or 1))
     idx = int(index)
     tp_i = idx % tp_dim
     pcp_i = (idx // tp_dim) % pcp_dim
@@ -94,16 +111,16 @@ def canonical_physical_rank(
     return ((dp_i * pp_dim + int(stage)) * pcp_dim + pcp_i) * tp_dim + tp_i
 
 
-def dcp_cp_rank(layer, parallel, rank: int) -> int:
+def dcp_cp_rank(layer: LayerPlan, parallel: ParallelSpec, rank: int) -> int:
     """Exact DCP shard index for canonical global rank ``rank`` matching ``catalog.cache``."""
     cp = layer_dcp_degree(layer, parallel)
     if cp <= 1:
         return 0
     pcp_f, tp_g, dp_w = layer_dcp_factors(layer, parallel)
-    tp_dim = max(1, int(getattr(parallel, "tp", 1) or 1))
-    pcp_dim = max(1, int(getattr(parallel, "pcp", 1) or 1))
-    pp_dim = max(1, int(getattr(parallel, "pp", 1) or 1))
-    dp_dim = max(1, int(getattr(parallel, "dp", 1) or 1))
+    tp_dim = max(1, int(parallel.tp or 1))
+    pcp_dim = max(1, int(parallel.pcp or 1))
+    pp_dim = max(1, int(parallel.pp or 1))
+    dp_dim = max(1, int(parallel.dp or 1))
     r_int = int(rank)
     tp_i = r_int % tp_dim
     pcp_i = (r_int // tp_dim) % pcp_dim
@@ -141,8 +158,11 @@ def interleaved_token_runs(
     return tuple(runs)
 
 
-def owned_runs(component, layer, model, parallel, rank, span, tokens, window_start,
-               *, runtime=None, explicit_span: bool = False):
+def owned_runs(
+    component: str, layer: LayerPlan, model: ModelSpec, parallel: ParallelSpec,
+    rank: int, span: RowRange, tokens: int, window_start: int, *,
+    runtime: Software | None = None, explicit_span: bool = False,
+) -> tuple[RowRange, ...]:
     """Exact integer half-open row intervals owned by ``rank`` for ``component``."""
     lo, hi = int(span[0]), int(span[1])
     toks = max(0, int(tokens))
@@ -152,27 +172,27 @@ def owned_runs(component, layer, model, parallel, rank, span, tokens, window_sta
     if component in {"gqa_kv", "mla_kv", "window"}:
         if use_interleaved:
             return interleaved_token_runs(
-                toks, cp_deg, cp_interleave(runtime), dcp_cp_rank(layer, parallel, int(rank)),
+                toks, cp_deg, cp_interleave(Slot.of(runtime) if runtime is not None else EMPTY_SLOT), dcp_cp_rank(layer, parallel, int(rank)),
                 window_start=win_lo,
             )
         start = max(lo, win_lo)
         end = min(toks, hi)
         return ((start, end),) if end > start else ()
-    ratio = max(1, int(getattr(layer, "compress_ratio", 1) or 1))
+    ratio = max(1, int(layer.compress_ratio or 1))
     if component == "compressed_kv":
         if use_interleaved:
             total = toks // ratio
-            stride = max(1, int(cp_interleave(runtime)) // ratio)
+            stride = max(1, int(cp_interleave(Slot.of(runtime) if runtime is not None else EMPTY_SLOT)) // ratio)
             return interleaved_token_runs(
                 total, cp_deg, stride, dcp_cp_rank(layer, parallel, int(rank)),
             )
         return _compressed_store_on_completion_runs(lo, hi, toks, ratio)
-    ratio = max(ratio, int(getattr(layer, "index_kpool", 1) or 1))
+    ratio = max(ratio, int(layer.index_kpool or 1))
     total = toks // ratio
-    if explicit_span and (dcp_indexer_sharded(model, runtime) or cp_deg <= 1):
+    if explicit_span and (dcp_indexer_sharded(model, Slot.of(runtime) if runtime is not None else EMPTY_SLOT) or cp_deg <= 1):
         return _compressed_store_on_completion_runs(lo, hi, toks, ratio)
-    if dcp_indexer_sharded(model, runtime) and cp_deg > 1:
-        stride = max(1, int(cp_interleave(runtime)) // ratio)
+    if dcp_indexer_sharded(model, Slot.of(runtime) if runtime is not None else EMPTY_SLOT) and cp_deg > 1:
+        stride = max(1, int(cp_interleave(Slot.of(runtime) if runtime is not None else EMPTY_SLOT)) // ratio)
         return interleaved_token_runs(
             total, cp_deg, stride, dcp_cp_rank(layer, parallel, int(rank)),
         )
@@ -185,7 +205,9 @@ def owned_runs(component, layer, model, parallel, rank, span, tokens, window_sta
                  for i in range(start, total, cp * block))
 
 
-def transfers_for_runs(sources, wanted):
+def transfers_for_runs(
+    sources: Iterable[tuple[int, Iterable[RowRange], int | float]], wanted: Iterable[RowRange],
+) -> Iterator[tuple[int, int, int, int, int, int]]:
     """Stream adjacent integer byte-interval pieces. Replicas tie-break in source order."""
     ranks = []
     for rank, runs, raw_size in sources:
@@ -199,7 +221,8 @@ def transfers_for_runs(sources, wanted):
                 f"pd_transfer_non_integer_row_bytes:rank={rank},size={size},rows={rows}"
             )
         unit = size // rows
-        prefix, offsets = 0, []
+        prefix = 0
+        offsets: list[int] = []
         for lo, hi in int_runs:
             offsets.append(prefix)
             prefix += hi - lo
@@ -209,11 +232,11 @@ def transfers_for_runs(sources, wanted):
         pos = int(begin)
         stop_i = int(stop)
         while pos < stop_i:
-            for rank, runs, starts, offsets, size, unit in ranks:
+            for rank, runs, starts, packed_offsets, size, unit in ranks:
                 i = bisect_right(starts, pos) - 1
                 if i >= 0 and pos < runs[i][1]:
                     end = min(stop_i, runs[i][1])
-                    offset = (offsets[i] + pos - starts[i]) * unit
+                    offset = (packed_offsets[i] + pos - starts[i]) * unit
                     yield (rank, pos, end, size, offset, unit)
                     pos = end
                     break

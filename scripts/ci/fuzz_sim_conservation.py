@@ -44,8 +44,10 @@ if __name__ == "__main__" and not __package__:
 
 from mindie_agent.sim.backends.ascend import profiles
 from mindie_agent.sim.backends.ascend_channels import default_ranks_per_node
-from mindie_agent.sim.catalog.context_parallel import legal_vllm_ascend_dcp_values
+from mindie_agent.sim.catalog.context_parallel import legal_dcp_values
 from mindie_agent.sim.compose.inputs import infer_workload_domain
+from mindie_agent.sim.ir.bindings import canonical_json_value
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.model_catalog import ARCHITECTURE_PRESET_CATALOG, CATALOG, load_model
 from mindie_agent.sim.schema.common import ModelingError
 
@@ -169,7 +171,7 @@ def topology(config: Config, rng: random.Random) -> Config:
     pp = rng.choice([n for n in (1, 1, 2) if config.layers % n == 0 and tp * n <= node])
     pcp = 2 if tp * pp * 2 <= node and rng.randrange(3 if config.phase == "prefill" else 8) == 0 else 1
     dp = rng.choice([n for n in (1, 1, 2, 4, 8) if n * tp * pp * pcp <= node])
-    dcp = (rng.choice(legal_vllm_ascend_dcp_values(model, tp=tp, pcp=pcp))
+    dcp = (rng.choice(legal_dcp_values(model, tp=tp, pcp=pcp))
            if config.phase == "decode" else 1)
     experts = [p.num_experts for p in plans if p.ffn == "moe"]
     ep = rng.choice([n for n in widths if n == 1 or (
@@ -359,15 +361,15 @@ def check_dp(config: Config, case: Case, step: StepEvaluation) -> Iterator[Viola
         op = row.op_spec
         if op is None:
             continue
-        meta = dict(op.metadata)
-        collective = str(meta.get("collective", row.family)).lower().replace("_", "")
+        collective = op.sharding.collective.value_or(row.family).lower().replace("_", "")
+        group_axis = op.sharding.group_axis
         if (collective.startswith("allreduce") and (dense_gqa or "attn" in op.op_id or "attention" in op.recipe)
-                or meta.get("group_axis") == "tp" and op.link_bytes > 0):
+                or group_axis.present and group_axis.value.value == "tp" and op.link_bytes > 0):
             yield Violation("4", f"tp-collective/{row.family}/{op.recipe}", str(row.occurrence))
-        geometry = meta.get("gqa_decode") or meta.get("gqa_prefill")
-        if dense_gqa and geometry and "requests" in geometry:
+        geometry = op.execution.attention.attention_contract
+        if dense_gqa and geometry.present and geometry.value.geometry.sequences:
             checked.add(row.occurrence.replica)
-            local = sum(query > 0 for query, _ in geometry["requests"])
+            local = sum(query > 0 for query, _ in geometry.value.geometry.sequences)
             if local != config.local_batch:
                 yield Violation("4", "rank-local-batch", f"{row.occurrence}: {local} != {config.local_batch}")
     # A fixed-step evaluation lowers the primary dispatch cohort. Independent
@@ -389,10 +391,11 @@ def check_precision(config: Config, step: StepEvaluation) -> Iterator[Violation]
         fields = [row.occurrence.op_id, row.family, row.implementation, row.recipe, row.dtype]
         fields.extend(work.dtype or "" for work in row.work)
         if op is not None:
-            fields.extend((op.dtype, op.layout, *op.logical_precision_reqs, *(dt for dt, _ in op.matrix_flops)))
-            fields.extend(str(value) for key, value in op.metadata if any(
-                token in key for token in ("layout", "format", "dtype", "cast", "tensor_view")
-            ))
+            fields.extend((op.dtype, op.layout, *(requirement.dtype.value for requirement in op.port_precision_reqs),
+                           *(dt for dt, _ in op.matrix_flops)))
+            fields.extend(str(value) for declaration in (op.ports, op.quant)
+                          for key, value in declaration.canonical_fields(canonical_json_value).items()
+                          if any(token in key for token in ("layout", "format", "dtype", "cast", "tensor_view")))
         binding = row.kernel_binding or (op.kernel_binding if op is not None else None)
         if binding is not None:
             fields.extend((binding.arch_family, binding.kernel_id, binding.template_id, binding.recipe_id))
@@ -437,7 +440,7 @@ def xlsx_values(path: Path) -> tuple[float, float]:
             raise BadZipFile(f"XLSX CRC failure at {damaged}")
         summary = ElementTree.fromstring(archive.read("xl/worksheets/sheet1.xml"))
         strings = ElementTree.fromstring(archive.read("xl/sharedStrings.xml"))
-        memory = ElementTree.fromstring(archive.read("xl/worksheets/sheet3.xml"))
+        memory = ElementTree.fromstring(archive.read("xl/worksheets/sheet5.xml"))
     step = summary.findtext(f".//x:c[@r='B{SUM_KPI_STEP_ROW}']/x:v", namespaces=NS)
     peak_label = next(i for i, cell in enumerate(strings) if "".join(cell.itertext()) == "Max Stage HBM (GiB)")
     cells = {cell.attrib["r"]: cell.findtext("x:v", namespaces=NS) for cell in memory.findall(".//x:c", NS)}
@@ -459,17 +462,17 @@ def matrix_manifest(config: Config, case: Case, request: StepRequest, origin: Or
     )
 
     bundle = origin.bundle
-    arm = ParallelArmSpec(
+    arm = ParallelArmSpec.create(
         arm_id="receipt", dp=config.dp, tp=config.tp, ep=config.ep, pp=config.pp,
-        pcp=config.pcp, dcp=config.dcp, sp=config.sp, num_devices=config.world_size,
+        pcp=config.pcp, dcp=config.dcp, sp=config.sp, num_devices=Slot.of(config.world_size),
     )
     nominal = HardwareNominalSpec.from_ascend_profile(config.sku, profiles()[config.sku])
-    spec = MatrixSpec(
+    spec = MatrixSpec.create(
         models=(config.model,), skus=(config.sku,), phases=(config.phase,),
         seq_min=config.seq_len, seq_max=config.seq_len, anchor_ladder=(config.seq_len,),
         auto_physical_cliffs=False, concurrencies=(config.local_batch,), parallel_arms=(arm,),
         quant_policy=config.quant, mtp_proposal_tokens=config.proposals,
-        mtp_acceptance_length=config.accepted + 1,
+        mtp_acceptance_length=Slot.of(mtp_acceptance_length_value) if (mtp_acceptance_length_value := config.accepted + 1) is not None else EMPTY_SLOT,
     )
     rows, reverse, keys, step, dag = matrix_origin.project_matrix_cell(
         bundle, parsed_case=case, topology=Topology(case.machine, case.runtime.parallel), step_req=request, cell_id=bundle.case_digest,
@@ -481,7 +484,7 @@ def matrix_manifest(config: Config, case: Case, request: StepRequest, origin: Or
     runtime_peaks = tuple(d.simultaneous_peak_hbm_bytes for d in memory.dies)
     load_peaks = tuple(d.load_peak_hbm_bytes for d in memory.dies)
     admissible = max(*runtime_peaks, *load_peaks) <= usable
-    hbm = HbmAdmissibilityReceipt(
+    hbm = HbmAdmissibilityReceipt.create(
         admissible, "ADMISSIBLE" if admissible else "INFEASIBLE", usable, runtime_peaks, load_peaks,
         evaluated_concurrency=config.local_batch, cell_id=step.cell_id,
         max_admissible_concurrency=bundle.memory_ledger.max_hbm_concurrency_per_dp,
@@ -500,7 +503,7 @@ def check_matrix(manifest: OperatorMatrixManifest, origin: OriginReceipt, direct
     bundle = origin.bundle
     step = manifest.step_summaries[0]
     yield from export_value("matrix/cell-id", step.cell_id, origin.evaluation.cohort_id)
-    yield from export_value("matrix/step-us", step.sim_step_us, bundle.step_span_us)
+    yield from export_value("matrix/step-us", step.sim_step_us.value, bundle.step_span_us)
     yield from export_value("matrix/peak-bytes", manifest.hbm_receipts[0].max_runtime_peak_hbm_bytes,
                             bundle.memory_ledger.max_stage_hbm_bytes)
     index = json.loads((directory / "manifest.json").read_bytes())
@@ -700,7 +703,7 @@ def valid_reduction(config: Config) -> bool:
         config.layers % config.pp == config.batch % config.dp == 0
         and (config.dp * config.tp) % config.ep == 0
         and (config.ep == 1 or bool(experts) and all(n % config.ep == 0 for n in experts))
-        and config.dcp in legal_vllm_ascend_dcp_values(model, tp=config.tp, pcp=config.pcp)
+        and config.dcp in legal_dcp_values(model, tp=config.tp, pcp=config.pcp)
         and (not config.sp or config.pp == 1 and config.tp > 1 and config.ep % config.tp == 0)
         and (not config.proposals or native_spec_method(config) == config.spec_method)
     )

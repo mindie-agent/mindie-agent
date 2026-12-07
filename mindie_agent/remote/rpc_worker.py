@@ -41,12 +41,12 @@ import concurrent.futures
 import contextlib
 import difflib
 import errno
-import fcntl
 import fnmatch
 import glob as glob_mod
 import hashlib
 import heapq
 import json
+import logging
 import os
 import platform
 import posixpath
@@ -67,6 +67,17 @@ from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, BinaryIO
+
+fcntl: Any = None
+msvcrt: Any = None
+if os.name == "nt":
+    import msvcrt as _msvcrt
+
+    msvcrt = _msvcrt
+else:
+    import fcntl as _fcntl
+
+    fcntl = _fcntl
 
 # ---------------------------------------------------------------------------
 # MDRP v2 Wire Protocol Constants (must stay byte-identical to remote/api.py)
@@ -124,6 +135,10 @@ DEFAULT_SENSITIVE_PATTERNS: tuple[str, ...] = (
     ".gcp/**",
     "credentials.json",
     ".netrc",
+    ".ssh/id_*",
+    "*/.ssh/id_*",
+    "etc/shadow",
+    "etc/gshadow",
 )
 
 _CONTROL_OPS: frozenset[str] = frozenset(
@@ -285,7 +300,48 @@ def _fsync_disabled() -> bool:
     return os.environ.get("MINDIE_DISABLE_FSYNC", "").strip() == "1"
 
 
+def _is_win_native_path(path: str) -> bool:
+    return os.name == "nt" and ((len(path) >= 2 and path[1] == ":") or path.startswith("\\\\"))
+
+
+def _pmod(path: str):
+    return os.path if _is_win_native_path(path) else posixpath
+
+
+def _lock_fd_nb(fd: int) -> None:
+    if fcntl is not None:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    elif msvcrt is not None:  # pragma: no cover - Windows local worker compatibility
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        except TimeoutError:
+            raise
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EDEADLK):
+                raise BlockingIOError(errno.EAGAIN, str(exc)) from exc
+            raise
+
+
+def _unlock_fd(fd: int) -> None:
+    if fcntl is not None:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    elif msvcrt is not None:  # pragma: no cover - Windows local worker compatibility
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+
+
 def _is_within_root(candidate_real: str, root_real: str) -> bool:
+    if _is_win_native_path(candidate_real) or _is_win_native_path(root_real):
+        cand_c = os.path.normcase(os.path.normpath(candidate_real))
+        root_c = os.path.normcase(os.path.normpath(root_real))
+        cand_drive, _ = os.path.splitdrive(cand_c)
+        root_drive, _ = os.path.splitdrive(root_c)
+        if cand_drive != root_drive:
+            return False
+        if os.path.isabs(cand_c) != os.path.isabs(root_c):
+            return False
+        return os.path.commonpath([cand_c, root_c]) == root_c
     root_norm = root_real.rstrip("/") or "/"
     cand_norm = candidate_real.rstrip("/") or "/"
     if root_norm == "/":
@@ -298,32 +354,34 @@ def _resolve_checked_path(
     root: str | None = None,
     *,
     follow_final_symlink: bool = True,
+    return_resolved: bool = False,
 ) -> str:
     """Enforce Invariant I3: absolute path, zero NUL, root containment, symlink rules."""
     if not isinstance(path, str) or not path:
         raise WorkerOpError("path_policy_error", "Path must be a non-empty string")
     if "\x00" in path:
         raise WorkerOpError("path_policy_error", "Path must not contain NUL bytes")
-    if not posixpath.isabs(path):
+    pm = _pmod(path)
+    if not (posixpath.isabs(path) or (_is_win_native_path(path) and os.path.isabs(path))):
         raise WorkerOpError(
             "path_policy_error",
             f"Path must be absolute: {path!r}",
             details={"path": path},
         )
-    norm = posixpath.normpath(path)
+    norm = pm.normpath(path)
     root_real = os.path.realpath(root) if root else None
 
     if not follow_final_symlink:
         # Check deepest existing ancestor for parent containment (supports create_dirs=True)
-        parent = posixpath.dirname(norm)
+        parent = pm.dirname(norm)
         probe = parent
-        while probe and probe != "/" and not os.path.lexists(probe):
-            probe = posixpath.dirname(probe)
+        while probe and probe != "/" and pm.dirname(probe) != probe and not os.path.lexists(probe):
+            probe = pm.dirname(probe)
         parent_real = os.path.realpath(probe) if os.path.lexists(probe) else probe
         if root_real is not None:
-            rel_tail = posixpath.relpath(parent, probe) if probe != parent else ""
+            rel_tail = pm.relpath(parent, probe) if probe != parent else ""
             effective_parent = (
-                parent_real if not rel_tail or rel_tail == "." else posixpath.normpath(posixpath.join(parent_real, rel_tail))
+                parent_real if not rel_tail or rel_tail == "." else pm.normpath(pm.join(parent_real, rel_tail))
             )
             if not _is_within_root(parent_real, root_real) or not _is_within_root(effective_parent, root_real):
                 raise WorkerOpError(
@@ -372,7 +430,7 @@ def _resolve_checked_path(
             f"Path {norm!r} resolves outside root {root!r}",
             details={"path": norm, "resolved": real, "root": root},
         )
-    return norm
+    return real if return_resolved else norm
 
 
 # ---------------------------------------------------------------------------
@@ -387,11 +445,15 @@ def default_lock_dir() -> Path:
 
 def bucket_index_for_path(abs_path: str) -> tuple[int, str]:
     """Compute canonical (bucket_idx 0..63, norm_key) using realpath(parent)/basename."""
-    norm = posixpath.normpath(abs_path)
-    parent = posixpath.dirname(norm)
-    base = posixpath.basename(norm)
+    pm = _pmod(abs_path)
+    norm = pm.normpath(abs_path)
+    parent = pm.dirname(norm)
+    base = pm.basename(norm)
     parent_real = os.path.realpath(parent) if os.path.lexists(parent) else parent
-    norm_key = f"{parent_real.rstrip('/')}/{base}" if parent_real != "/" else f"/{base}"
+    if _is_win_native_path(parent_real):
+        norm_key = os.path.normcase(os.path.join(parent_real, base))
+    else:
+        norm_key = f"{parent_real.rstrip('/')}/{base}" if parent_real != "/" else f"/{base}"
     idx = hashlib.sha256(norm_key.encode("utf-8")).digest()[0] & 0x3F
     return (idx, norm_key)
 
@@ -501,7 +563,7 @@ class BucketLockManager:
                                 details={"cancelled": True, "stage": "lock_wait_flock", "bucket": idx},
                             )
                         try:
-                            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            _lock_fd_nb(fd)
                             locked = True
                             break
                         except BlockingIOError:
@@ -557,11 +619,18 @@ class BucketLockManager:
             # Strict reverse order unlock; NEVER unlink bucket files
             for fd in reversed(acquired_fds):
                 with contextlib.suppress(OSError):
-                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    _unlock_fd(fd)
                 with contextlib.suppress(OSError):
                     os.close(fd)
             for lk in reversed(acquired_thread_locks):
                 lk.release()
+
+
+def _signal_pgid(pgid: int, sig: signal.Signals) -> None:
+    if hasattr(os, "killpg"):
+        os.killpg(pgid, sig)
+    else:  # pragma: no cover - Windows local worker compatibility
+        os.kill(pgid, signal.SIGTERM)
 
 
 # ---------------------------------------------------------------------------
@@ -611,15 +680,16 @@ class InflightToken:
             return
         for pgid in pgids:
             with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-                os.killpg(pgid, signal.SIGTERM)
+                _signal_pgid(pgid, signal.SIGTERM)
         # Escalate to SIGKILL asynchronously after 250ms grace so cancel lane stays <100ms
         def _escalate() -> None:
             time.sleep(0.25)
             with self.lock:
                 still = list(self.active_pgids)
+            kill_sig = getattr(signal, "SIGKILL", signal.SIGTERM)
             for pgid in still:
                 with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-                    os.killpg(pgid, signal.SIGKILL)
+                    _signal_pgid(pgid, kill_sig)
 
         t = threading.Thread(target=_escalate, daemon=True)
         t.start()
@@ -627,7 +697,7 @@ class InflightToken:
 
 def _kill_pgid_now(pgid: int) -> None:
     with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-        os.killpg(pgid, signal.SIGKILL)
+        _signal_pgid(pgid, getattr(signal, "SIGKILL", signal.SIGTERM))
 
 
 # ---------------------------------------------------------------------------
@@ -650,41 +720,47 @@ def _sniff_image_mime(head: bytes) -> str | None:
     return None
 
 
-def _stream_sha256(path: str) -> tuple[str, int]:
+def _hash_stream(fh: BinaryIO) -> tuple[str, int]:
     h = hashlib.sha256()
     total = 0
-    with open(path, "rb") as fh:
-        while True:
-            chunk = fh.read(STREAM_HASH_CHUNK_BYTES)
-            if not chunk:
-                break
-            h.update(chunk)
-            total += len(chunk)
+    while True:
+        chunk = fh.read(STREAM_HASH_CHUNK_BYTES)
+        if not chunk:
+            break
+        h.update(chunk)
+        total += len(chunk)
     return (h.hexdigest(), total)
 
 
+def _stream_sha256(path: str) -> tuple[str, int]:
+    with open(path, "rb") as fh:
+        return _hash_stream(fh)
+
+
 def _fsync_dir(dir_path: str) -> None:
-    if _fsync_disabled():
+    if _fsync_disabled() or os.name == "nt":
         return
     try:
         dfd = os.open(dir_path, os.O_RDONLY)
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        logging.getLogger(__name__).warning("directory_open_failed: %s", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
         return
     try:
         os.fsync(dfd)
     except TimeoutError:
         raise
-    except OSError:
-        pass
+    except OSError as exc:
+        logging.getLogger(__name__).warning("directory_fsync_failed: %s", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
     finally:
         os.close(dfd)
 
 
 def _atomic_write_bytes(target_path: str, data: bytes, *, mode: int | None = None) -> os.stat_result:
-    parent = posixpath.dirname(target_path) or "/"
-    base = posixpath.basename(target_path)
+    pm = _pmod(target_path)
+    parent = pm.dirname(target_path) or "/"
+    base = pm.basename(target_path)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{base}.", suffix=".tmp", dir=parent)
     try:
         with os.fdopen(fd, "wb") as fh:
@@ -794,23 +870,51 @@ def _check_prior_read_locked(
 # ---------------------------------------------------------------------------
 # Op 1: `read` (Unified 4 MiB tiered single-pass hash / tail-read seek / image)
 # ---------------------------------------------------------------------------
-def _tail_lines_reverse_seek(path: str, file_size: int, count: int) -> tuple[bytes, int]:
+def _open_resolved_read_fd(path: str, flags: int) -> int:
+    # Refuse symlinks swapped into the already resolved path.
+    components = path.lstrip("/").split("/")
+    dir_flags = (os.O_PATH if sys.platform.startswith("linux") else os.O_RDONLY) | os.O_DIRECTORY
+    dir_fd = os.open("/", dir_flags)
+    try:
+        for component in components[:-1]:
+            child_fd = os.open(component, dir_flags | os.O_NOFOLLOW, dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = child_fd
+        return os.open(components[-1] or ".", flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def _open_direct_read(path: str, root: str | None) -> BinaryIO:
+    resolved = _resolve_checked_path(path, root, return_resolved=True)
+    if _is_sensitive_rel_path(posixpath.normpath(path)) or _is_sensitive_rel_path(resolved):
+        raise WorkerOpError("sensitive_path_blocked", "Direct read of a sensitive path is blocked")
+    try:
+        return open(resolved, "rb", opener=_open_resolved_read_fd)
+    except FileNotFoundError as exc:
+        raise WorkerOpError("file_not_found", f"File not found: {path}") from exc
+    except TimeoutError:
+        raise
+    except OSError as exc:
+        raise WorkerOpError("file_open_error", f"Cannot open {path}: {exc}") from exc
+
+
+def _tail_lines_reverse_seek(fh: BinaryIO, file_size: int, count: int) -> tuple[bytes, int]:
     """Read last `count` lines via backward 64 KiB seek chunks (O(tail) I/O for >4 MiB files)."""
     if count <= 0 or file_size == 0:
         return (b"", 0)
     chunks: list[bytes] = []
     newlines = 0
     pos = file_size
-    with open(path, "rb") as fh:
-        while pos > 0 and newlines <= count:
-            step = min(STREAM_HASH_CHUNK_BYTES, pos)
-            pos -= step
-            fh.seek(pos)
-            buf = fh.read(step)
-            if not buf:
-                break
-            chunks.append(buf)
-            newlines += buf.count(b"\n")
+    while pos > 0 and newlines <= count:
+        step = min(STREAM_HASH_CHUNK_BYTES, pos)
+        pos -= step
+        fh.seek(pos)
+        buf = fh.read(step)
+        if not buf:
+            break
+        chunks.append(buf)
+        newlines += buf.count(b"\n")
     return b"".join(reversed(chunks)), pos
 
 
@@ -838,30 +942,23 @@ def _text_prefix_bytes(raw: bytes | bytearray, encoding: str, prefix: str) -> in
 
 def _op_read(params: dict[str, Any], token: InflightToken) -> tuple[dict[str, Any], bytes]:
     del token
-    norm_path = _resolve_checked_path(str(params["path"]), params.get("root"), follow_final_symlink=True)
-    try:
-        pre_st = os.stat(norm_path)
-    except FileNotFoundError as exc:
-        raise WorkerOpError("file_not_found", f"File not found: {norm_path}") from exc
-    except TimeoutError:
-        raise
-    except OSError as exc:
-        raise WorkerOpError("stat_error", f"Cannot stat {norm_path}: {exc}") from exc
+    path = str(params["path"])
+    norm_path = posixpath.normpath(path)
+    with _open_direct_read(path, params.get("root")) as fh:
+        pre_st = os.fstat(fh.fileno())
+        if not stat.S_ISREG(pre_st.st_mode):
+            raise WorkerOpError("not_a_regular_file", f"Target is not a regular file: {norm_path}")
 
-    if not stat.S_ISREG(pre_st.st_mode):
-        raise WorkerOpError("not_a_regular_file", f"Target is not a regular file: {norm_path}")
+        pre_tuple = (pre_st.st_ino, pre_st.st_size, pre_st.st_mtime_ns)
+        tier_a = pre_st.st_size <= TIER_BYTES_THRESHOLD
+        sha256_hex: str | None = None
+        truncated = False
+        start_line = 1
+        total_lines: int | None = None
+        raw_start = 0
+        preceding_lines: list[str] = []
+        next_byte_offset: int | None = None
 
-    pre_tuple = (pre_st.st_ino, pre_st.st_size, pre_st.st_mtime_ns)
-    tier_a = pre_st.st_size <= TIER_BYTES_THRESHOLD
-    sha256_hex: str | None = None
-    truncated = False
-    start_line = 1
-    total_lines: int | None = None
-    raw_start = 0
-    preceding_lines: list[str] = []
-    next_byte_offset: int | None = None
-
-    with open(norm_path, "rb") as fh:
         first_chunk = fh.read(STREAM_HASH_CHUNK_BYTES)
         img_mime = _sniff_image_mime(first_chunk[:512])
         if img_mime is not None:
@@ -983,7 +1080,7 @@ def _op_read(params: dict[str, Any], token: InflightToken) -> tuple[dict[str, An
                 lines_returned = content.count("\n") + (1 if content and not content.endswith("\n") else 0)
             elif offset < 0:
                 tail_n = abs(offset)
-                raw, raw_start = _tail_lines_reverse_seek(norm_path, pre_st.st_size, tail_n)
+                raw, raw_start = _tail_lines_reverse_seek(fh, pre_st.st_size, tail_n)
                 text = raw.decode(encoding if raw_start == 0 else encoding.removesuffix("-sig"), errors="replace")
                 lines = text.splitlines(keepends=True)
                 selected = lines[-tail_n:]
@@ -1343,7 +1440,7 @@ def _op_edit(
 
         with open(norm_path, "rb") as fh:
             raw_bytes = fh.read()
-        orig_text = raw_bytes.decode("utf-8", errors="replace")
+        orig_text = raw_bytes.decode("utf-8", errors="surrogateescape")
         had_crlf = "\r\n" in orig_text
         working = orig_text.replace("\r\n", "\n") if normalize_crlf else orig_text
 
@@ -1378,7 +1475,7 @@ def _op_edit(
             line_delta += delta
 
         final_text = working.replace("\n", "\r\n") if (normalize_crlf and had_crlf) else working
-        final_bytes = final_text.encode("utf-8")
+        final_bytes = final_text.encode("utf-8", errors="surrogateescape")
         if token.cancel_event.is_set():
             raise WorkerOpError(
                 "cancelled",
@@ -1388,7 +1485,11 @@ def _op_edit(
             )
         new_st = _atomic_write_bytes(norm_path, final_bytes, mode=stat.S_IMODE(lst.st_mode))
         new_sha = hashlib.sha256(final_bytes).hexdigest() if len(final_bytes) <= TIER_BYTES_THRESHOLD else None
-        diff_text, diff_truncated = _bounded_unified_diff(orig_text, final_text, norm_path)
+        diff_text, diff_truncated = _bounded_unified_diff(
+            raw_bytes.decode("utf-8", errors="replace"),
+            final_bytes.decode("utf-8", errors="replace"),
+            norm_path,
+        )
 
         return (
             {
@@ -1412,9 +1513,11 @@ def _op_edit(
 class _PatchHunk:
     old_lines: list[str]
     new_lines: list[str]
+    context_lines: list[tuple[int, int]] = field(default_factory=list)
     old_start: int | None = None  # 1-based hint for Unified Diff
     context_header: str | None = None
     is_eof: bool = False
+    new_endings: list[str | None] = field(default_factory=list)
 
 
 @dataclass
@@ -1427,6 +1530,7 @@ class _PatchFileOp:
 
 
 _UNIFIED_HUNK_RE = re.compile(r"^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@(.*)$")
+_NO_NEWLINE_MARKERS = (r"\ No newline at end of file", r"\\ No newline at end of file")
 
 
 def _strip_diff_prefix(raw_path: str) -> str:
@@ -1505,35 +1609,42 @@ def _parse_codex_freeform_patch(patch_text: str) -> list[_PatchFileOp]:
             hunks: list[_PatchHunk] = []
             cur_old: list[str] | None = None
             cur_new: list[str] | None = None
+            cur_context: list[tuple[int, int]] = []
             cur_hdr: str | None = None
             cur_eof = False
 
             def _flush_hunk(target_hunks: list[_PatchHunk] = hunks) -> None:
-                nonlocal cur_old, cur_new, cur_hdr, cur_eof
+                nonlocal cur_old, cur_new, cur_context, cur_hdr, cur_eof
                 if cur_old is not None and cur_new is not None and (cur_old or cur_new):
                     target_hunks.append(
                         _PatchHunk(
                             old_lines=cur_old,
                             new_lines=cur_new,
+                            context_lines=cur_context,
                             context_header=cur_hdr,
                             is_eof=cur_eof,
                         )
                     )
                 cur_old = None
                 cur_new = None
+                cur_context = []
                 cur_hdr = None
                 cur_eof = False
 
-            while i < len(lines) and not lines[i].startswith("*** "):
+            while i < len(lines):
                 ln = lines[i]
+                if ln == "*** End of File":
+                    cur_eof = True
+                    i += 1
+                    break
+                if ln.startswith("*** "):
+                    break
                 if ln == "@@" or ln.startswith("@@ "):
                     _flush_hunk()
                     cur_old = []
                     cur_new = []
                     hdr = ln[2:].strip()
                     cur_hdr = hdr or None
-                elif ln == "*** End of File":
-                    cur_eof = True
                 elif ln.startswith(" ") or ln.startswith("-") or ln.startswith("+"):
                     if cur_old is None or cur_new is None:
                         cur_old = []
@@ -1541,6 +1652,7 @@ def _parse_codex_freeform_patch(patch_text: str) -> list[_PatchFileOp]:
                     tag = ln[0]
                     body = ln[1:]
                     if tag == " ":
+                        cur_context.append((len(cur_old), len(cur_new)))
                         cur_old.append(body)
                         cur_new.append(body)
                     elif tag == "-":
@@ -1554,6 +1666,7 @@ def _parse_codex_freeform_patch(patch_text: str) -> list[_PatchFileOp]:
                         i += 1
                         continue
                     if cur_old is not None and cur_new is not None:
+                        cur_context.append((len(cur_old), len(cur_new)))
                         cur_old.append("")
                         cur_new.append("")
                 else:
@@ -1584,7 +1697,7 @@ def _parse_codex_freeform_patch(patch_text: str) -> list[_PatchFileOp]:
 
 
 def _parse_unified_diff_patch(patch_text: str) -> list[_PatchFileOp]:
-    lines = patch_text.replace("\r\n", "\n").split("\n")
+    lines = patch_text.split("\n")
     ops: list[_PatchFileOp] = []
     i = 0
     while i < len(lines):
@@ -1635,42 +1748,59 @@ def _parse_unified_diff_patch(patch_text: str) -> list[_PatchFileOp]:
                 i += 1
                 h_old: list[str] = []
                 h_new: list[str] = []
+                h_endings: list[str | None] = []
+                h_context: list[tuple[int, int]] = []
+                has_crlf = False
                 seen_old = 0
                 seen_new = 0
                 while i < len(lines) and (seen_old < old_count or seen_new < new_count):
                     ln = lines[i]
-                    if ln.startswith("\\ No newline at end of file"):
+                    if i + 1 < len(lines) and lines[i + 1].removesuffix("\r") in _NO_NEWLINE_MARKERS:
+                        body = ln[1:].removesuffix("\r") if lines[i + 1].endswith("\r") else ln[1:]
+                        ending = ""
                         i += 1
-                        continue
+                    else:
+                        body = ln[1:].removesuffix("\r")
+                        ending = "\r\n" if ln.endswith("\r") else "\n"
+                    has_crlf |= ending == "\r\n"
                     if ln.startswith(" "):
-                        h_old.append(ln[1:])
-                        h_new.append(ln[1:])
+                        h_context.append((seen_old, seen_new))
+                        h_old.append(body)
+                        h_new.append(body)
+                        h_endings.append(ending)
                         seen_old += 1
                         seen_new += 1
                     elif ln.startswith("-"):
-                        h_old.append(ln[1:])
+                        h_old.append(body)
                         seen_old += 1
                     elif ln.startswith("+"):
-                        h_new.append(ln[1:])
+                        h_new.append(body)
+                        h_endings.append(ending)
                         seen_new += 1
                     elif ln == "" and seen_old < old_count and seen_new < new_count:
+                        h_context.append((seen_old, seen_new))
                         h_old.append("")
                         h_new.append("")
+                        h_endings.append(ending)
                         seen_old += 1
                         seen_new += 1
                     else:
                         break
                     i += 1
-                # Consume optional trailing '\ No newline'
-                if i < len(lines) and lines[i].startswith("\\ No newline at end of file"):
-                    i += 1
-                hunks.append(_PatchHunk(old_lines=h_old, new_lines=h_new, old_start=old_start))
+                # LF-only patch text may have been normalized before submission.
+                # An explicit CRLF on either side lets us distinguish an LF change.
+                if not has_crlf:
+                    h_endings = [None if ending == "\n" else ending for ending in h_endings]
+                hunks.append(_PatchHunk(
+                    old_lines=h_old, new_lines=h_new, context_lines=h_context, old_start=old_start,
+                    new_endings=h_endings,
+                ))
 
             if is_add:
-                added_lines: list[str] = []
-                for hk in hunks:
-                    added_lines.extend(hk.new_lines)
-                content = "\n".join(added_lines) + ("\n" if added_lines else "")
+                content = "".join(
+                    line + (ending if ending is not None else "\n") for hk in hunks
+                    for line, ending in zip(hk.new_lines, hk.new_endings, strict=True)
+                )
                 ops.append(_PatchFileOp(kind="add", src_path=dst_path, dst_path=dst_path, new_content=content))
             elif is_delete:
                 ops.append(_PatchFileOp(kind="delete", src_path=src_path, dst_path=src_path, hunks=hunks))
@@ -1678,7 +1808,7 @@ def _parse_unified_diff_patch(patch_text: str) -> list[_PatchFileOp]:
                 if not hunks and src_path == dst_path:
                     raise WorkerOpError("patch_parse_error", f"Unified diff for {src_path!r} has no hunks")
                 for hk in hunks:
-                    if not hk.old_lines:
+                    if not hk.old_lines and hk.old_start != 0:
                         raise WorkerOpError(
                             "patch_empty_context",
                             f"Refusing context-free blind hunk on {src_path!r}",
@@ -1760,15 +1890,28 @@ def _find_hunk_index(
     return _search(lambda a, b: [x.rstrip() for x in a] == [y.rstrip() for y in b])
 
 
-def _apply_hunks_to_text(path: str, text: str, hunks: Sequence[_PatchHunk]) -> str:
-    had_crlf = "\r\n" in text
-    had_trailing_nl = text.endswith("\n")
-    norm_text = text.replace("\r\n", "\n")
-    if norm_text == "":
-        file_lines: list[str] = []
-    else:
-        file_lines = norm_text[:-1].split("\n") if had_trailing_nl else norm_text.split("\n")
+def _apply_hunks_to_bytes(
+    path: str, raw: bytes, hunks: Sequence[_PatchHunk], *, require_context: bool = False,
+) -> bytes:
+    encoding = "utf-8-sig" if raw.startswith(codecs.BOM_UTF8) else "utf-8"
+    split_lines = raw.decode(encoding, errors="surrogateescape").split("\n")
+    tail = split_lines.pop()
+    endings = ["\r\n" if line.endswith("\r") else "\n" for line in split_lines]
+    default_ending = "\r\n" if "\r\n" in endings else "\n"
+    file_lines = [line.removesuffix("\r") for line in split_lines]
+    if tail:
+        file_lines.append(tail)
+        endings.append("")
 
+    whole_short_file = len(hunks) == 1 and len(file_lines) <= 1
+    if require_context:
+        for h_idx, hk in enumerate(hunks):
+            if not hk.context_lines and not (whole_short_file and len(hk.old_lines) == len(file_lines)):
+                raise WorkerOpError(
+                    "patch_empty_context",
+                    f"Unified diff hunk #{h_idx} on {path!r} requires an unchanged context line",
+                    details={"path": path, "hunk_index": h_idx},
+                )
     line_delta = 0
     for h_idx, hk in enumerate(hunks):
         hint = (hk.old_start + line_delta) if hk.old_start is not None else None
@@ -1785,15 +1928,34 @@ def _apply_hunks_to_text(path: str, text: str, hunks: Sequence[_PatchHunk]) -> s
                 f"Hunk #{h_idx} failed to match in {path!r}",
                 details={"path": path, "hunk_index": h_idx},
             )
-        file_lines[pos : pos + len(hk.old_lines)] = list(hk.new_lines)
-        line_delta += len(hk.new_lines) - len(hk.old_lines)
+        old_len, new_len = len(hk.old_lines), len(hk.new_lines)
+        replacement = list(hk.new_lines)
+        replacement_endings: list[str] = []
+        old_start = new_start = 0
+        for old_end, new_end in (*hk.context_lines, (old_len, new_len)):
+            for offset in range(new_end - new_start):
+                ending = hk.new_endings[new_start + offset] if hk.new_endings else None
+                if ending is not None:
+                    replacement_endings.append(ending)
+                    continue
+                # Replacement lines inherit the endings of the removed lines.
+                # Insertions inherit the nearest preceding ending, when available.
+                source = max(0, pos + min(old_start + offset, old_end - 1))
+                ending = endings[source] if source < len(endings) else ""
+                replacement_endings.append(ending or default_ending)
+            if old_end < old_len:
+                replacement[new_end] = file_lines[pos + old_end]
+                replacement_endings.append(endings[pos + old_end])
+            old_start, new_start = old_end + 1, new_end + 1
+        file_lines[pos : pos + old_len] = replacement
+        endings[pos : pos + old_len] = replacement_endings
+        line_delta += new_len - old_len
 
-    out = "\n".join(file_lines)
-    if file_lines and (had_trailing_nl or hunks):
-        out += "\n"
-    if had_crlf:
-        out = out.replace("\n", "\r\n")
-    return out
+    # Inserting after an unterminated line makes a separator necessary.
+    for idx in range(len(endings) - 1):
+        endings[idx] = endings[idx] or default_ending
+    out = "".join(line + ending for line, ending in zip(file_lines, endings, strict=True))
+    return out.encode(encoding, errors="surrogateescape")
 
 
 @dataclass
@@ -1832,7 +1994,8 @@ def _op_apply_patch(
     patch_format, raw_ops = parse_patch_text(patch_text)
 
     def _resolve_op_path(p: str) -> str:
-        full = p if posixpath.isabs(p) else posixpath.join(str(cwd), p)
+        pm = _pmod(str(cwd))
+        full = p if (posixpath.isabs(p) or (_is_win_native_path(p) and os.path.isabs(p))) else pm.join(str(cwd), p)
         return _resolve_checked_path(full, root, follow_final_symlink=False)
 
     resolved_ops: list[_PatchFileOp] = []
@@ -1941,10 +2104,8 @@ def _op_apply_patch(
                         details={"path": op.src_path},
                     )
                 if op.hunks:
-                    existing_text = (
-                        cur.content_bytes if cur is not None else snap.raw_bytes
-                    ).decode("utf-8", errors="replace")
-                    _apply_hunks_to_text(op.src_path, existing_text, op.hunks)
+                    existing_bytes = cur.content_bytes if cur is not None else snap.raw_bytes
+                    _apply_hunks_to_bytes(op.src_path, existing_bytes, op.hunks)
                 virtual[op.src_path] = _VirtualFile(
                     existed=snap.existed,
                     deleted=True,
@@ -1974,8 +2135,9 @@ def _op_apply_patch(
                     src_mode = src_snap.mode
 
                 if op.hunks:
-                    src_text = src_bytes.decode("utf-8", errors="replace")
-                    updated_bytes = _apply_hunks_to_text(op.src_path, src_text, op.hunks).encode("utf-8")
+                    updated_bytes = _apply_hunks_to_bytes(
+                        op.src_path, src_bytes, op.hunks, require_context=patch_format == "unified_diff",
+                    )
                 else:
                     updated_bytes = src_bytes
                 if op.dst_path != op.src_path:
@@ -2033,12 +2195,13 @@ def _op_apply_patch(
         committed_paths: list[str] = []
 
         def _ensure_parent_dirs(path: str) -> None:
-            parent = posixpath.dirname(path) or "/"
+            pm = _pmod(path)
+            parent = pm.dirname(path) or "/"
             missing: list[str] = []
             cur_p = parent
-            while cur_p and cur_p != "/" and not os.path.exists(cur_p):
+            while cur_p and cur_p != "/" and pm.dirname(cur_p) != cur_p and not os.path.exists(cur_p):
                 missing.append(cur_p)
-                cur_p = posixpath.dirname(cur_p)
+                cur_p = pm.dirname(cur_p)
             for d in reversed(missing):
                 os.mkdir(d)
                 created_dirs.append(d)
@@ -2047,12 +2210,13 @@ def _op_apply_patch(
             rb_errors: list[str] = []
             for p in reversed(committed_paths):
                 snap = before_state.get(p)
+                pm = _pmod(p)
                 try:
                     if snap is None or not snap.existed:
                         if os.path.lexists(p):
                             os.unlink(p)
                     else:
-                        os.makedirs(posixpath.dirname(p) or "/", exist_ok=True)
+                        os.makedirs(pm.dirname(p) or "/", exist_ok=True)
                         _atomic_write_bytes(p, snap.raw_bytes, mode=snap.mode)
                 except TimeoutError:
                     raise
@@ -2295,18 +2459,15 @@ def _is_gitignored(rule_stack: list[list[_GitignoreRule]], rel_path: str, is_dir
     return ignored
 
 
-def _is_sensitive_rel_path(rel_path: str, name: str) -> bool:
-    parts = rel_path.split("/")
-    if ".aws" in parts or ".gcp" in parts:
-        return True
-    for pat in DEFAULT_SENSITIVE_PATTERNS:
-        if pat.endswith("/**"):
-            root_dir = pat[:-3]
-            if root_dir in parts:
-                return True
-        elif fnmatch.fnmatch(name, pat) or fnmatch.fnmatch(rel_path, pat):
-            return True
-    return False
+def _is_sensitive_rel_path(path: str) -> bool:
+    norm = path.lstrip("/")
+    name = posixpath.basename(norm)
+    parts = norm.split("/")
+    return any(
+        pat[:-3] in parts if pat.endswith("/**") else
+        fnmatch.fnmatchcase(name, pat) or fnmatch.fnmatchcase(norm, pat)
+        for pat in DEFAULT_SENSITIVE_PATTERNS
+    )
 
 
 def _glob_pattern_matches(rel_path: str, pattern: str) -> bool:
@@ -2351,7 +2512,8 @@ def _iter_filtered_tree(
     excludes: Sequence[str],
     max_depth: int | None,
     token: InflightToken,
-    coverage_errors: list[dict[str, str]],
+    coverage_errors: list[dict[str, str]] | collections.deque[dict[str, str]],
+    follow_symlinks: bool = True,
 ) -> Iterator[tuple[str, str, bool, os.stat_result]]:
     """Yield (abs_path, rel_path, is_dir, stat) with real-time .gitignore pruning & root checks."""
     effective_root = root_boundary if root_boundary else search_root
@@ -2382,8 +2544,60 @@ def _iter_filtered_tree(
                 pushed = True
         try:
             try:
-                with os.scandir(cur_dir) as it:
-                    items = list(it)
+                with os.scandir(cur_dir) as items:
+                    for de in items:
+                        if token.cancel_event.is_set():
+                            return
+                        name = de.name
+                        if name == ".git":
+                            continue
+                        if not hidden and name.startswith("."):
+                            continue
+                        rel = f"{rel_dir}/{name}" if rel_dir else name
+                        if not include_sensitive and _is_sensitive_rel_path(rel):
+                            continue
+                        if any(fnmatch.fnmatch(name, ex) or fnmatch.fnmatch(rel, ex) for ex in excludes):
+                            continue
+
+                        try:
+                            lst = de.stat(follow_symlinks=False)
+                        except TimeoutError:
+                            raise
+                        except OSError as exc:
+                            coverage_errors.append({"path": de.path, "operation": "lstat", "error": str(exc)})
+                            continue
+
+                        is_link = stat.S_ISLNK(lst.st_mode)
+                        if is_link:
+                            if not follow_symlinks:
+                                continue
+                            try:
+                                real_target = os.path.realpath(de.path)
+                                if not _is_within_root(real_target, root_real):
+                                    # External targets are outside the requested coverage.
+                                    continue
+                                eff_st = os.stat(de.path)
+                            except TimeoutError:
+                                raise
+                            except OSError as exc:
+                                coverage_errors.append({"path": de.path, "operation": "stat_target", "error": str(exc)})
+                                continue
+                        else:
+                            eff_st = lst
+
+                        is_dir = stat.S_ISDIR(eff_st.st_mode)
+                        if respect_gitignore and _is_gitignored(rule_stack, rel, is_dir):
+                            # Real-time prune: do NOT descend into ignored directories!
+                            continue
+
+                        yield (de.path, rel, is_dir, eff_st)
+
+                        if is_dir and (max_depth is None or depth < max_depth):
+                            dir_id = (eff_st.st_dev, eff_st.st_ino)
+                            if dir_id not in visited_dirs:
+                                visited_dirs.add(dir_id)
+                                yield from _walk(de.path, rel, depth + 1)
+                                visited_dirs.discard(dir_id)
             except TimeoutError:
                 raise
             except OSError as exc:
@@ -2393,59 +2607,6 @@ def _iter_filtered_tree(
                         details={"path": cur_dir},
                     ) from exc
                 coverage_errors.append({"path": cur_dir, "operation": "scandir", "error": str(exc)})
-                return
-
-            for de in items:
-                if token.cancel_event.is_set():
-                    return
-                name = de.name
-                if name == ".git":
-                    continue
-                if not hidden and name.startswith("."):
-                    continue
-                rel = f"{rel_dir}/{name}" if rel_dir else name
-                if not include_sensitive and _is_sensitive_rel_path(rel, name):
-                    continue
-                if any(fnmatch.fnmatch(name, ex) or fnmatch.fnmatch(rel, ex) for ex in excludes):
-                    continue
-
-                try:
-                    lst = de.stat(follow_symlinks=False)
-                except TimeoutError:
-                    raise
-                except OSError as exc:
-                    coverage_errors.append({"path": de.path, "operation": "lstat", "error": str(exc)})
-                    continue
-
-                is_link = stat.S_ISLNK(lst.st_mode)
-                if is_link:
-                    try:
-                        real_target = os.path.realpath(de.path)
-                        if not _is_within_root(real_target, root_real):
-                            # External targets are outside the requested coverage.
-                            continue
-                        eff_st = os.stat(de.path)
-                    except TimeoutError:
-                        raise
-                    except OSError as exc:
-                        coverage_errors.append({"path": de.path, "operation": "stat_target", "error": str(exc)})
-                        continue
-                else:
-                    eff_st = lst
-
-                is_dir = stat.S_ISDIR(eff_st.st_mode)
-                if respect_gitignore and _is_gitignored(rule_stack, rel, is_dir):
-                    # Real-time prune: do NOT descend into ignored directories!
-                    continue
-
-                yield (de.path, rel, is_dir, eff_st)
-
-                if is_dir and (max_depth is None or depth < max_depth):
-                    dir_id = (eff_st.st_dev, eff_st.st_ino)
-                    if dir_id not in visited_dirs:
-                        visited_dirs.add(dir_id)
-                        yield from _walk(de.path, rel, depth + 1)
-                        visited_dirs.discard(dir_id)
         finally:
             if pushed:
                 rule_stack.pop()
@@ -2681,7 +2842,7 @@ def _grep_with_rg(
             rel = posixpath.basename(fpath) if fpath == search_root else posixpath.relpath(fpath, search_root)
             if (
                 (file_glob and not _glob_pattern_matches(rel, file_glob))
-                or (not include_sensitive and _is_sensitive_rel_path(rel, posixpath.basename(rel)))
+                or (not include_sensitive and _is_sensitive_rel_path(rel))
                 or not _grep_path_matches(rel, includes, excludes)
             ):
                 continue
@@ -2810,10 +2971,213 @@ def _grep_with_rg(
     )
 
 
+# The regex process keeps backtracking bounded and lets cancellation interrupt re.search.
+_GREP_REGEX_WORKER = """
+import json, re, signal, sys
+
+pattern, ignore_case = json.loads(sys.argv[1])
+try:
+    regex = re.compile(pattern, re.IGNORECASE if ignore_case else 0)
+except (re.error, OverflowError, RecursionError) as exc:
+    print(json.dumps(str(exc)), flush=True)
+    sys.exit(2)
+
+print("null", flush=True)
+for batch in sys.stdin.buffer:
+    signal.alarm(2)
+    flags = "".join("1" if regex.search(line) else "0" for line in json.loads(batch))
+    signal.alarm(0)
+    print(flags, flush=True)
+"""
+
+_GREP_PY_MAX_LINE_BYTES = 64 * 1024
+_GREP_PY_BATCH_LINES = 32
+
+
+def _grep_python_file(
+    fh: BinaryIO,
+    proc: subprocess.Popen[bytes],
+    token: InflightToken,
+    *,
+    path: str,
+    rel: str,
+    cap: int,
+    ctx_before: int,
+    ctx_after: int,
+    capture_chars: int,
+) -> tuple[int, list[dict[str, Any]]]:
+    assert proc.stdin is not None and proc.stdout is not None
+    before: collections.deque[dict[str, Any]] = collections.deque(maxlen=ctx_before)
+    pending: collections.deque[dict[str, Any]] = collections.deque()
+    records: list[dict[str, Any]] = []
+    line_number = count = 0
+    while not token.cancel_event.is_set():
+        lines: list[str] = []
+        for _ in range(_GREP_PY_BATCH_LINES):
+            raw = fh.readline(_GREP_PY_MAX_LINE_BYTES + 1)
+            if not raw:
+                break
+            if b"\x00" in raw:
+                return 0, []
+            if len(raw) > _GREP_PY_MAX_LINE_BYTES:
+                raise WorkerOpError("grep_line_too_long", f"Line exceeds Python grep limit in {rel!r}")
+            lines.append(raw.decode("utf-8", errors="replace").rstrip("\r\n"))
+        if not lines:
+            return count, records
+
+        proc.stdin.write(json.dumps(lines).encode("ascii") + b"\n")
+        proc.stdin.flush()
+        flags = proc.stdout.readline(len(lines) + 1).rstrip(b"\n")
+        if len(flags) != len(lines):
+            if token.cancel_event.is_set():
+                break
+            raise WorkerOpError("grep_regex_budget_exceeded", f"Regex worker stopped while searching {rel!r}")
+        for idx, text in enumerate(lines):
+            line_number += 1
+            matched = flags[idx] == ord("1")
+            count += matched
+            if not cap:
+                continue
+            line = {"line_number": line_number, "text": text[:capture_chars]}
+            if len(text) > capture_chars:
+                line["text_truncated"] = True
+            while pending and line_number - pending[0]["line_number"] > ctx_after:
+                pending.popleft()
+            for record in pending:
+                record["after"].append(line)
+            if matched and len(records) < cap:
+                record = {"path": path, "rel_path": rel, **line}
+                if ctx_before:
+                    record["before"] = list(before)
+                if ctx_after:
+                    record["after"] = []
+                    pending.append(record)
+                records.append(record)
+            before.append(line)
+    raise WorkerOpError("cancelled", "grep cancelled")
+
+
+def _grep_with_python(
+    search_root: str,
+    *,
+    pattern: str,
+    file_glob: str | None,
+    output_mode: str,
+    case_insensitive: bool,
+    fixed_strings: bool,
+    ctx_before: int,
+    ctx_after: int,
+    hidden: bool,
+    include_sensitive: bool,
+    limit: int,
+    offset: int,
+    token: InflightToken,
+    includes: Sequence[str],
+    excludes: Sequence[str],
+    respect_gitignore: bool,
+    sort_by_mtime: bool,
+    root_boundary: str | None,
+    root_stat: os.stat_result,
+) -> dict[str, Any]:
+    ctx_before, ctx_after = max(0, ctx_before), max(0, ctx_after)
+    cap = offset + limit
+    line_slots = cap * (1 + ctx_before + ctx_after) if output_mode == "content" else cap
+    if cap > 4096 or line_slots > 64 * 1024 or len(pattern) > 4096:
+        raise WorkerOpError("grep_input_too_large", "Python grep page, context or regex exceeds its search budget")
+    capture_chars = (2 * 1024 * 1024) // line_slots
+
+    errors: collections.deque[dict[str, str]] = collections.deque(maxlen=16)
+    real_root = _resolve_checked_path(search_root, root_boundary, return_resolved=True)
+    if stat.S_ISDIR(root_stat.st_mode):
+        paths = _iter_filtered_tree(
+            real_root, root_boundary=real_root, respect_gitignore=respect_gitignore,
+            hidden=hidden, include_sensitive=include_sensitive, excludes=(), max_depth=None,
+            token=token, coverage_errors=errors, follow_symlinks=False,
+        )
+    else:
+        paths = iter(((real_root, posixpath.basename(search_root), False, root_stat),))
+
+    # Retain a bounded page, ordered by descending mtime when requested and by path otherwise.
+    heap: list[tuple[int, _RevStr, int, Any]] = []
+    total_lines = total_files = 0
+    expression = re.escape(pattern) if fixed_strings else pattern
+    with subprocess.Popen(
+        [sys.executable, "-I", "-B", "-u", "-c", _GREP_REGEX_WORKER, json.dumps([expression, case_insensitive])],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True,
+    ) as proc:
+        assert proc.stdout is not None
+        if not token.register_pgid(proc.pid):
+            _kill_pgid_now(proc.pid)
+            raise WorkerOpError("cancelled", "grep cancelled")
+        try:
+            status = proc.stdout.readline()
+            if not status:
+                raise WorkerOpError("cancelled" if token.cancel_event.is_set() else "grep_worker_failed", "Python grep worker stopped before scanning")
+            error = json.loads(status)
+            if error is not None:
+                raise WorkerOpError("grep_invalid_pattern", error)
+            for path, rel, _, st in paths:
+                if (
+                    not stat.S_ISREG(st.st_mode)
+                    or (not include_sensitive and _is_sensitive_rel_path(rel))
+                    or (file_glob and not _glob_pattern_matches(rel, file_glob))
+                    or not _grep_path_matches(rel, includes, excludes)
+                ):
+                    continue
+                try:
+                    with open(path, "rb", opener=_open_resolved_read_fd) as fh:
+                        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                            continue
+                        count, matches = _grep_python_file(
+                            fh, proc, token, path=path, rel=rel, cap=cap if output_mode == "content" else 0,
+                            ctx_before=ctx_before, ctx_after=ctx_after, capture_chars=capture_chars,
+                        )
+                except BrokenPipeError as exc:
+                    code = "cancelled" if token.cancel_event.is_set() else "grep_worker_failed"
+                    raise WorkerOpError(code, f"Python grep worker stopped while searching {rel!r}") from exc
+                except TimeoutError:
+                    raise
+                except OSError as exc:
+                    errors.append({"path": path, "operation": "read", "error": str(exc)})
+                    continue
+                if not count:
+                    continue
+                total_lines += count
+                total_files += 1
+                if output_mode == "files":
+                    matches = [rel]
+                elif output_mode == "count":
+                    matches = [{"rel_path": rel, "count": count}]
+                for idx, record in enumerate(matches):
+                    item = (st.st_mtime_ns if sort_by_mtime else 0, _RevStr(rel), -idx, record)
+                    if len(heap) < cap:
+                        heapq.heappush(heap, item)
+                    else:
+                        heapq.heappushpop(heap, item)
+        finally:
+            token.unregister_pgid(proc.pid)
+            if proc.poll() is None:
+                _kill_pgid_now(proc.pid)
+
+    if token.cancel_event.is_set():
+        raise WorkerOpError("cancelled", "grep cancelled")
+    page = [item[-1] for item in sorted(heap, reverse=True)[offset : offset + limit]]
+    page_total = total_lines if output_mode == "content" else total_files
+    return {
+        "engine": "python_re",
+        "output_mode": output_mode,
+        {"content": "matches", "files": "files", "count": "counts"}[output_mode]: page,
+        "total_matches": total_files if output_mode == "files" else total_lines,
+        "truncated": page_total > offset + len(page),
+        "incomplete": bool(errors),
+        **({"coverage_errors": list(errors)} if errors else {}),
+    }
+
+
 def _op_grep(params: dict[str, Any], token: InflightToken) -> tuple[dict[str, Any], bytes]:
     search_root = _resolve_checked_path(str(params["path"]), params.get("root"), follow_final_symlink=True)
     try:
-        os.stat(search_root)
+        root_stat = os.stat(search_root)
     except TimeoutError:
         raise
     except OSError as exc:
@@ -2839,20 +3203,27 @@ def _op_grep(params: dict[str, Any], token: InflightToken) -> tuple[dict[str, An
     sort_by_mtime = bool(params.get("sort_by_mtime", False))
     limit = max(1, int(params.get("limit", 200)))
     offset = max(0, int(params.get("offset", 0)))
-    file_glob = params.get("glob")
+    file_glob = str(params["glob"]) if params.get("glob") else None
     includes = tuple(params.get("includes") or ())
     excludes = tuple(params.get("excludes") or ())
     respect_gitignore = bool(params.get("respect_gitignore", True))
 
     rg_bin = shutil.which("rg")
     if rg_bin is None:
-        raise WorkerOpError("grep_dependency_unavailable", "Remote grep requires ripgrep (rg) on PATH")
+        res = _grep_with_python(
+            search_root, pattern=pattern, file_glob=file_glob, output_mode=output_mode,
+            case_insensitive=case_insensitive, fixed_strings=fixed_strings, ctx_before=ctx_before,
+            ctx_after=ctx_after, hidden=hidden, include_sensitive=include_sensitive,
+            sort_by_mtime=sort_by_mtime, limit=limit, offset=offset, token=token,
+            includes=includes, excludes=excludes, respect_gitignore=respect_gitignore,
+            root_boundary=params.get("root"), root_stat=root_stat,
+        )
+        return (res, b"")
 
     res = _grep_with_rg(
-        rg_bin,
-        search_root,
+        rg_bin, search_root,
         pattern=pattern,
-        file_glob=str(file_glob) if file_glob else None,
+        file_glob=file_glob,
         output_mode=output_mode,
         case_insensitive=case_insensitive,
         fixed_strings=fixed_strings,
@@ -2910,42 +3281,35 @@ def _op_stat(params: dict[str, Any], token: InflightToken) -> tuple[dict[str, An
 
 def _op_read_bytes(params: dict[str, Any], token: InflightToken) -> tuple[dict[str, Any], bytes]:
     del token
-    norm_path = _resolve_checked_path(str(params["path"]), params.get("root"), follow_final_symlink=True)
+    path = str(params["path"])
+    norm_path = posixpath.normpath(path)
     max_inline = min(int(params.get("max_inline_bytes", TIER_BYTES_THRESHOLD)), TIER_BYTES_THRESHOLD)
     max_bytes = min(int(params.get("max_bytes", MAX_READ_BYTES_CAP)), MAX_READ_BYTES_CAP)
-    try:
-        st = os.stat(norm_path)
-    except FileNotFoundError as exc:
-        raise WorkerOpError("file_not_found", f"File not found: {norm_path}") from exc
-    except TimeoutError:
-        raise
-    except OSError as exc:
-        raise WorkerOpError("stat_error", f"Cannot stat {norm_path}: {exc}") from exc
+    with _open_direct_read(path, params.get("root")) as fh:
+        st = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise WorkerOpError("not_a_regular_file", f"Target is not a regular file: {norm_path}")
+        if st.st_size > max_bytes:
+            raise WorkerOpError(
+                "read_bytes_limit_exceeded",
+                f"File {norm_path} ({st.st_size} bytes) exceeds max_bytes {max_bytes}",
+                details={"size": st.st_size, "max_bytes": max_bytes},
+            )
+        if st.st_size > max_inline:
+            return (
+                {
+                    "path": norm_path,
+                    "size": st.st_size,
+                    "ino": st.st_ino,
+                    "mtime_ns": st.st_mtime_ns,
+                    "needs_stream": True,
+                },
+                b"",
+            )
 
-    if not stat.S_ISREG(st.st_mode):
-        raise WorkerOpError("not_a_regular_file", f"Target is not a regular file: {norm_path}")
-    if st.st_size > max_bytes:
-        raise WorkerOpError(
-            "read_bytes_limit_exceeded",
-            f"File {norm_path} ({st.st_size} bytes) exceeds max_bytes {max_bytes}",
-            details={"size": st.st_size, "max_bytes": max_bytes},
-        )
-    if st.st_size > max_inline:
-        return (
-            {
-                "path": norm_path,
-                "size": st.st_size,
-                "ino": st.st_ino,
-                "mtime_ns": st.st_mtime_ns,
-                "needs_stream": True,
-            },
-            b"",
-        )
-
-    h = hashlib.sha256()
-    buf = bytearray()
-    inline_cap = min(max_inline, max_bytes)
-    with open(norm_path, "rb") as fh:
+        h = hashlib.sha256()
+        buf = bytearray()
+        inline_cap = min(max_inline, max_bytes)
         while True:
             to_read = min(STREAM_HASH_CHUNK_BYTES, inline_cap + 1 - len(buf))
             chunk = fh.read(to_read)
@@ -2991,8 +3355,11 @@ def _op_read_bytes(params: dict[str, Any], token: InflightToken) -> tuple[dict[s
 
 
 def _op_artifact_manifest(params: dict[str, Any], token: InflightToken) -> tuple[dict[str, Any], bytes]:
-    norm_path = _resolve_checked_path(str(params["path"]), params.get("root"), follow_final_symlink=True)
-    if not os.path.exists(norm_path):
+    path = str(params["path"])
+    norm_path = posixpath.normpath(path)
+    boundary = params.get("root") or posixpath.dirname(norm_path)
+    root_real = _resolve_checked_path(path, boundary, return_resolved=True)
+    if not os.path.exists(root_real):
         raise WorkerOpError("file_not_found", f"Artifact path does not exist: {norm_path}")
 
     entries: list[dict[str, Any]] = []
@@ -3000,9 +3367,12 @@ def _op_artifact_manifest(params: dict[str, Any], token: InflightToken) -> tuple
     skipped_count = 0
     total_bytes = 0
 
-    if os.path.isfile(norm_path):
-        st = os.stat(norm_path)
-        sha_hex, sz = _stream_sha256(norm_path)
+    if os.path.isfile(root_real):
+        with open(root_real, "rb", opener=_open_resolved_read_fd) as fh:
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                raise WorkerOpError("not_a_regular_file", f"Target is not a regular file: {norm_path}")
+            sha_hex, sz = _hash_stream(fh)
         entries.append(
             {
                 "rel_path": ".",
@@ -3026,9 +3396,8 @@ def _op_artifact_manifest(params: dict[str, Any], token: InflightToken) -> tuple
             b"",
         )
 
-    root_real = os.path.realpath(norm_path)
     visited_dirs: set[tuple[int, int]] = set()
-    rst = os.stat(norm_path)
+    rst = os.stat(root_real)
     visited_dirs.add((rst.st_dev, rst.st_ino))
 
     def _scan(cur_dir: str, rel_prefix: str) -> None:
@@ -3058,6 +3427,7 @@ def _op_artifact_manifest(params: dict[str, Any], token: InflightToken) -> tuple
                 continue
             is_link = stat.S_ISLNK(lst.st_mode)
             symlink_target: str | None = None
+            read_path = de.path
             if is_link:
                 if not os.path.exists(de.path):
                     skipped_count += 1
@@ -3069,7 +3439,8 @@ def _op_artifact_manifest(params: dict[str, Any], token: InflightToken) -> tuple
                     warnings.append(f"symlink_escape:{rel}")
                     continue
                 symlink_target = posixpath.relpath(real_t, root_real)
-                eff_st = os.stat(de.path)
+                read_path = real_t
+                eff_st = os.stat(read_path)
             else:
                 eff_st = lst
 
@@ -3080,10 +3451,15 @@ def _op_artifact_manifest(params: dict[str, Any], token: InflightToken) -> tuple
                     warnings.append(f"symlink_cycle:{rel}")
                     continue
                 visited_dirs.add(dir_id)
-                _scan(de.path, rel)
+                _scan(read_path, rel)
                 visited_dirs.discard(dir_id)
             elif stat.S_ISREG(eff_st.st_mode):
-                sha_hex, sz = _stream_sha256(de.path)
+                with open(read_path, "rb", opener=_open_resolved_read_fd) as fh:
+                    eff_st = os.fstat(fh.fileno())
+                    if not stat.S_ISREG(eff_st.st_mode):
+                        skipped_count += 1
+                        continue
+                    sha_hex, sz = _hash_stream(fh)
                 total_bytes += sz
                 entries.append(
                     {
@@ -3097,7 +3473,7 @@ def _op_artifact_manifest(params: dict[str, Any], token: InflightToken) -> tuple
                     }
                 )
 
-    _scan(norm_path, "")
+    _scan(root_real, "")
     return (
         {
             "root_path": norm_path,
@@ -3151,7 +3527,8 @@ def _read_os_release_pretty() -> str | None:
                     return line.split("=", 1)[1].strip().strip('"')
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        logging.getLogger(__name__).warning("os_release_read_failed: %s", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
         return None
     return None
 
@@ -3182,16 +3559,16 @@ def _op_probe(params: dict[str, Any], token: InflightToken) -> tuple[dict[str, A
     raw_tiers.append((3, "/usr/bin/python3"))
 
     candidates: list[tuple[int, str]] = []
-    seen_real: set[str] = set()
+    seen_paths: set[str] = set()
     for tier, path in raw_tiers:
         if len(candidates) >= 16:
             break
         if not path or not os.path.isfile(path) or not os.access(path, os.X_OK):
             continue
-        real = os.path.realpath(path)
-        if real in seen_real:
+        path = os.path.abspath(path)
+        if path in seen_paths:
             continue
-        seen_real.add(real)
+        seen_paths.add(path)
         candidates.append((tier, path))
 
     early_stop = threading.Event()
@@ -3377,7 +3754,8 @@ def _op_python(
                     flag_box[0] = True
         except TimeoutError:
             raise
-        except OSError:
+        except OSError as exc:
+            logging.getLogger(__name__).warning("process_stream_read_failed: %s", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
             return
         finally:
             with contextlib.suppress(OSError):
@@ -3430,7 +3808,8 @@ def _pid_ns_inode() -> int:
         return int(os.stat("/proc/self/ns/pid").st_ino)
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        logging.getLogger(__name__).warning("pid_namespace_probe_failed: %s", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
         return 0
 
 
@@ -3440,6 +3819,19 @@ def _default_subreaper_run_dir() -> Path:
         return Path(override)
     uid = os.getuid() if hasattr(os, "getuid") else 0
     return Path.home() / ".cache" / "remote-dev" / f"subreaper-{uid}-{_pid_ns_inode():x}"
+
+
+@contextlib.contextmanager
+def _socket_address(path: Path) -> Iterator[str]:
+    if not sys.platform.startswith("linux") or len(os.fsencode(path)) < 108:
+        yield str(path)
+        return
+    # Linux resolves this short address to the original socket directory.
+    fd = os.open(path.parent, os.O_PATH | os.O_DIRECTORY)
+    try:
+        yield f"/proc/self/fd/{fd}/{path.name}"
+    finally:
+        os.close(fd)
 
 
 def _uds_exchange(sock_path: Path, payload: dict[str, Any], token: InflightToken, timeout_s: float) -> dict[str, Any]:
@@ -3452,7 +3844,8 @@ def _uds_exchange(sock_path: Path, payload: dict[str, Any], token: InflightToken
         sock.close()
         raise WorkerOpError("cancelled", "subreaper request cancelled before connect")
     try:
-        sock.connect(str(sock_path))
+        with _socket_address(sock_path) as address:
+            sock.connect(address)
         sock.sendall(_UDS_LEN_STRUCT.pack(len(raw)) + raw)
         hdr = bytearray()
         while len(hdr) < 4:
@@ -3483,8 +3876,13 @@ def _cache_subreaper_source(params: dict[str, Any]) -> Path | None:
     source = params.get("subreaper_source")
     if isinstance(source, str) and source:
         cache_script = Path.home() / ".cache" / "remote-dev" / "subreaper_daemon.py"
-        cache_script.parent.mkdir(parents=True, exist_ok=True)
-        _atomic_write_bytes(str(cache_script), source.encode("utf-8"), mode=0o700)
+        source_bytes = source.encode("utf-8")
+        try:
+            if cache_script.read_bytes() == source_bytes:
+                return cache_script
+        except FileNotFoundError:
+            cache_script.parent.mkdir(parents=True, exist_ok=True)
+        _atomic_write_bytes(str(cache_script), source_bytes, mode=0o700)
         return cache_script
     return None
 
@@ -3543,8 +3941,10 @@ def _wait_daemon_lock_free(lock_path: Path, token: InflightToken, *, timeout_s: 
                 return True
             except TimeoutError:
                 raise
-            except (BlockingIOError, OSError):
-                pass
+            except BlockingIOError as exc:
+                if exc.errno not in {errno.EAGAIN, errno.EWOULDBLOCK}:
+                    raise
+                logging.getLogger(__name__).debug("Daemon lock is contended: %s", lock_path)
         finally:
             os.close(lfd)
         time.sleep(backoff)
@@ -3567,7 +3967,7 @@ def _ensure_subreaper_running(
         _cache_subreaper_source(params)
 
     try:
-        ping = _uds_exchange(sock_path, {"op": "ping"}, token, timeout_s=2.0)
+        ping = _uds_exchange(sock_path, {"op": "ping"}, token, timeout_s=5.0)
         if ping.get("ok"):
             caps = _ping_capabilities(ping)
             missing_req = [cap for cap in required_capabilities if cap not in caps]
@@ -3575,7 +3975,13 @@ def _ensure_subreaper_running(
                 "subreaper_lease_gate_unsupported" if "lease_gate" in missing_req
                 else "subreaper_observation_unsupported"
             )
-            wants_upgrade = bool(missing_req) or (prefer_upgrade_if_idle and "lease_gate" not in caps)
+            wants_upgrade = bool(missing_req) or (
+                prefer_upgrade_if_idle
+                and (
+                    "lease_gate" not in caps
+                    or (bool(params.get("subreaper_source")) and "helper_split_streams" not in caps)
+                )
+            )
             if not wants_upgrade:
                 return sock_path
             if not _ping_is_idle(ping):
@@ -3602,8 +4008,9 @@ def _ensure_subreaper_running(
                 _uds_exchange(sock_path, {"op": "shutdown"}, token, timeout_s=2.0)
             except TimeoutError:
                 raise
-            except (OSError, EOFError, WorkerOpError):
-                pass
+            except (OSError, EOFError, WorkerOpError) as exc:
+                # The daemon may close the connection before replying. Verify lock release below.
+                logging.getLogger(__name__).warning("Daemon shutdown reply unavailable: %s", type(exc).__name__)
             if not _wait_daemon_lock_free(lock_path, token, timeout_s=2.0):
                 raise WorkerOpError(
                     "subreaper_upgrade_failed",
@@ -3618,8 +4025,10 @@ def _ensure_subreaper_running(
             "subreaper_upgrade_failed", "cancelled",
         ):
             raise
-    except (OSError, EOFError):
-        pass
+    except (FileNotFoundError, ConnectionRefusedError):
+        logging.getLogger(__name__).debug("No daemon listening at %s", sock_path)
+    except (OSError, EOFError) as exc:
+        logging.getLogger(__name__).warning("Daemon ping failed: %s", type(exc).__name__)
 
     script_path = _resolve_subreaper_script(params)
     if script_path is None:
@@ -3712,9 +4121,15 @@ def _op_subreaper(op_name: str, params: dict[str, Any], token: InflightToken) ->
 
     has_lease = isinstance(params.get("lease_attachment"), dict) and bool(params.get("lease_attachment"))
     required_caps = () if sub_op == "ping" else ("fail_closed_observation",)
-    if sub_op in ("go", "prepare") and has_lease:
-        required_caps += ("lease_gate",)
-    prefer_upgrade = (sub_op == "prepare" and bool(params.get("gated", True)))
+    if sub_op in ("go", "prepare"):
+        if has_lease:
+            required_caps += ("lease_gate",)
+        if has_lease or params.get("exit_hooks"):
+            required_caps += ("fenced_release_receipts",)
+    prefer_upgrade = (
+        (sub_op == "prepare" and bool(params.get("gated", True)))
+        or sub_op in ("go", "exec_fast")
+    )
 
     sock_path = _ensure_subreaper_running(
         run_dir,
@@ -3739,7 +4154,7 @@ def _op_subreaper(op_name: str, params: dict[str, Any], token: InflightToken) ->
         timeout_s = max(timeout_s, wait_s + 15.0)
     elif sub_op == "stop":
         drain_s = float(params.get("drain_ms", 15_000)) / 1000.0
-        timeout_s = max(timeout_s, drain_s + 15.0)
+        timeout_s = max(timeout_s, drain_s + 30.0)
 
     try:
         reply = _uds_exchange(sock_path, uds_req, token, timeout_s=timeout_s)

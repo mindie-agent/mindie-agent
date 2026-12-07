@@ -1,0 +1,465 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
+# MindIE is licensed under Mulan PSL v2.
+# You can use this software according to the terms and conditions of the Mulan PSL v2.
+# You may obtain a copy of Mulan PSL v2 at:
+#          http://license.coscl.org.cn/MulanPSL2
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+# See the Mulan PSL v2 for more details.
+
+"""Source-facing communication and symbol regressions for Wave 5R2b."""
+
+from dataclasses import dataclass, replace
+
+import pytest
+from mindie_agent import sim
+from mindie_agent.sim.ir.op_semantics import NormPointwiseSemantics, RotaryPositionalSemantics
+from mindie_agent.sim.prediction.frontend.gqa_tensor_declarations import uses_mrope_qkv_kernel
+from mindie_agent.sim.prediction.frontend.norm_quant_rewrite import residual_norm
+from mindie_agent.sim.prediction.sharding import routing, sequence_parallel
+from mindie_agent.sim.prediction.sharding.local_tp import vocab_tp_width
+from mindie_agent.sim.public.api_support import compile_origin_step
+from mindie_agent.sim.public.sdk import compose_case
+from mindie_agent.sim.schema.parallel import ParallelSpec
+from mindie_agent.sim.schema.step import StepRequest
+from mindie_agent.sim.schema.workload import RequestView
+from mindie_agent.sim.stacks.raw_eager.adapter import RawEagerStackAdapter
+from mindie_agent.sim.stacks.registry import register_stack, unregister_stack
+
+_A2 = "Ascend910B4-1"
+_A3 = "Ascend910_9362"
+_A5 = "Ascend950DT_9582"
+_MOE = "qwen3-30b-a3b"
+
+
+def _case(model=_MOE, sku=_A3, **options):
+    base = dict(
+        quant="bf16", va_recommended=False, graph_capture_mode="none",
+        prompt_tokens=32, output_tokens=9, concurrency=2,
+    )
+    return sim.parse_case(sim.compose_case(model, sku, **(base | options)))
+
+
+def _operators(case, *, phase="decode", tokens=1):
+    graphs = sim.target_graphs(
+        case, phase=phase, tokens=tokens, context=64, sequences=1, scope="model", layer_limit=1,
+    )
+    return graphs[next(iter(graphs))]
+
+
+def _op(ops, op_id):
+    return next(op for op in ops if op.op_id == op_id)
+
+
+def _native(op):
+    kind = op.execution.lowering.native_kind
+    return kind.value.value if kind.present else ""
+
+
+def _axis(op):
+    axis = op.sharding.group_axis
+    return axis.value.value if axis.present else ""
+
+
+@pytest.mark.parametrize("model, expected", [("qwen3-32b", False), ("qwen3.5-27b", True),
+                                             ("qwen3.6-27b", True), ("qwen3.8-27b", True)])
+def test_dense_flashcomm_uses_hf_text_model_type(model, expected):
+    case = _case(model, tp=2, enable_flashcomm1=True, graph_capture_mode="full")
+    views = (RequestView("r", 1, 64, True, "decode"),)
+    select = sequence_parallel.select
+    assert (select(case.runtime, case.model, views, tokens=1) is not None) == expected
+    for axes in ({"tp": 1}, {"pp": 2}):
+        runtime = replace(case.runtime, parallel=ParallelSpec(**({"tp": 2} | axes)))
+        assert select(runtime, case.model, views, tokens=1) is None
+    if not expected:
+        ops = _operators(case)
+        assert _op(ops, "s0.l0.tp_attn").family == "allreduce"
+        assert not any(".sp_" in op.op_id for op in ops)
+
+
+def test_synthetic_dense_sp_without_model_type():
+    case = _case("qwen3-32b", tp=2, sp=True)
+    kernels = case.runtime.kernels
+    runtime = replace(case.runtime, kernels={
+        **kernels,
+        "sequence_parallel": {**kernels["sequence_parallel"], "dense_sp_model_gated": True},
+    })
+    model = replace(case.model, catalog_facts=())
+    views = (RequestView("r", 1, 64, True, "decode"),)
+    plan = sequence_parallel.select(runtime, model, views, tokens=1)
+    assert plan is not None and plan.tokens_local == 1
+    assert sequence_parallel.select(runtime, case.model, views, tokens=1) is None
+
+
+@pytest.mark.parametrize(("model_type", "enabled"), [("qwen3", False), ("qwen3_5_text", True), (None, True)])
+def test_saved_dense_stack_sequence_parallel_model_gate(model_type, enabled):
+    case = _case("qwen3-32b", tp=2, sp=True)
+    declaration = dict(case.runtime.kernels["sequence_parallel"])
+    declaration.pop("dense_sp_model_gated", None)
+    declaration.update(implementation="stack_sequence_parallel", padding="right_to_tp")
+    runtime = replace(case.runtime, kernels={"sequence_parallel": declaration})
+    model = replace(case.model, catalog_facts=() if model_type is None else (("model_type", model_type),))
+    views = (RequestView("r", 1, 64, True, "decode"),)
+    assert (sequence_parallel.select(runtime, model, views, tokens=1) is not None) == enabled
+
+
+def test_expert_tensor_reduce_follows_unpermute_at_token_width():
+    case = _case(sku=_A2, tp=4, ep=1)
+    ops = _operators(case)
+    down = _op(ops, "s0.l0.expert_down")
+    unpack = _op(ops, "s0.l0.unpack")
+    reduce = _op(ops, "s0.l0.expert_reduce")
+    hidden, top_k = case.model.hidden_size, case.model.top_k
+    assert ops.index(down) < ops.index(unpack) < ops.index(reduce)
+    assert down.op_id in unpack.deps
+    assert reduce.deps == (unpack.op_id,)
+    assert unpack.ports.input_shape.value == (top_k, hidden)
+    assert unpack.ports.output_shape.value == reduce.local_shape == (1, hidden)
+    assert reduce.link_bytes == 2 * (4 - 1) / 4 * hidden * 2
+
+
+@pytest.mark.parametrize("sku, version, dp, ep", [(_A3, "V2", 1, 2), (_A3, "V2", 2, 4), (_A5, "V3", 1, 2)])
+def test_non_sp_mc2_slices_then_gathers_on_tp(sku, version, dp, ep):
+    case = _case(sku=sku, tp=2, dp=dp, ep=ep, moe_comm_mode="mc2")
+    ops = _operators(case)
+    dispatch, = (op for op in ops if _native(op) == f"MoeDistributeDispatch{version}")
+    combine, = (op for op in ops if _native(op) == f"MoeDistributeCombine{version}")
+    gather = _op(ops, "s0.l0.mc2_tp_gather")
+    assert ops.index(dispatch) < ops.index(combine)
+    assert ops.index(gather) == ops.index(combine) + 1
+    assert gather.deps == (combine.op_id,)
+    assert _axis(gather) == "tp" and gather.family == "allgather"
+    assert gather.ports.input_shape.value == (1, case.model.hidden_size)
+    assert gather.ports.output_shape.value == (2, case.model.hidden_size)
+    assert _op(ops, "s0.l0.mc2_output_trim").ports.output_shape.value == (1, case.model.hidden_size)
+    assert not any(op.family == "alltoall" for op in ops)
+
+
+def test_non_sp_alltoall_reconstructs_tp_rows():
+    case = _case(tp=2, ep=2, moe_comm_mode="alltoall")
+    ops = _operators(case)
+    view = _op(ops, "s0.l0.alltoall_input_view")
+    gather = _op(ops, "s0.l0.alltoall_tp_gather")
+    assert view.ports.output_shape.value == (1, case.model.hidden_size)
+    assert gather.family == "allgather" and _axis(gather) == "tp"
+    assert gather.deps == ("s0.l0.unpack",)
+
+
+def test_a2_alltoall_token_view_preserves_pack_payload():
+    case = compose_case(_MOE, "Ascend910B4", options={
+        "quant": "bf16", "dp": 2, "tp": 2, "ep": 4, "layers": 1, "sp": False,
+        "moe_comm_mode": "alltoall", "prompt_tokens": 16, "output_tokens": 2,
+    })
+    spine, _, _, plan = compile_origin_step(case, StepRequest("decode", tokens=1, context=16, scope="model"))
+    kernels = {op.occurrence_key[-1]: op for _, ops in plan.kernels_by_rank for op in ops}
+    pack = kernels["s0.l0.pack"]
+    assert "s0.l0.alltoall_input_pad" in pack.data_deps
+    reorder = kernels["s0.l0.moe_receive_reorder"]
+    assert reorder.output_ports[1].dtype == "int32"
+    unorder = kernels["s0.l0.moe_combine_unorder"]
+    assert unorder.input_ports[1].producer_port_name == "inverse_reorder_map"
+    assert spine.evaluate(plan).summary.step_span_ns > 0
+
+
+@pytest.mark.parametrize(("compile_options", "symbol", "expect_leaf_write"), [
+    pytest.param({}, "aclnnGroupedMatmulSwigluQuant", 34580, id="gmm-swiglu-quant"),
+    # The payload and scales occupy separate HBM bursts (4096 B + 512 B).
+    pytest.param({"enable_torch_compile": False}, "torch_npu.npu_dynamic_quant", 4608, id="dynamic-quant"),
+])
+def test_a3_mc2_v2_expert_down_quantize_writes_active_rows(compile_options, symbol, expect_leaf_write):
+    case = compose_case(_MOE, _A3, options={
+        "quant": "w8a8", "dp": 2, "tp": 2, "ep": 4, "layers": 1, "sp": False,
+        "moe_comm_mode": "mc2", "prompt_tokens": 16, "output_tokens": 2,
+        **compile_options,
+    })
+    spine, _, _, plan = compile_origin_step(case, StepRequest("decode", tokens=1, context=16, scope="model"))
+    quantize = next(op for _, ops in plan.kernels_by_rank for op in ops
+                    if op.occurrence_key[-1] == "s0.l0.expert_down.quantize")
+    assert quantize.abi_binding.aclnn_symbol == symbol
+    payload, scales = quantize.output_ports
+    assert payload.logical_shape == (5, 768)
+    assert payload.payload_bytes == payload.physical_bytes == 3840
+    assert scales.logical_shape == (5,)
+    assert scales.physical_bytes == 20
+    leaf = spine.lower_kernel(quantize, plan.hardware_env).source
+    assert quantize.declared_work.hbm_write_bytes == 3860
+    assert leaf.total_work.hbm_write_bytes == expect_leaf_write
+    assert spine.evaluate(plan).summary.step_span_ns > 0
+
+
+def _saved_a5_moe_operators(stack_id, enabled=None):
+    case = _case(sku=_A5, tp=2, ep=2)
+    metadata = {"arch_family": "A5"}
+    if stack_id is not None:
+        metadata["stack_id"] = stack_id
+    if enabled is not None:
+        metadata["moe_dynamic_comm_enabled"] = enabled
+    runtime = replace(case.runtime, moe_recipe="alltoall", metadata=tuple(metadata.items()), kernels={})
+    return _operators(replace(case, runtime=runtime))
+
+
+@pytest.mark.parametrize(
+    ("stack_id", "enabled", "uses_mc2"),
+    [("vllm-ascend", None, True), ("raw-eager", None, False), (None, None, False),
+     ("vllm-ascend", False, False)],
+)
+def test_saved_a5_moe_runtime_uses_dynamic_communication(stack_id, enabled, uses_mc2):
+    ops = _saved_a5_moe_operators(stack_id, enabled)
+    assert any(_native(op) == "MoeDistributeDispatchV3" for op in ops) == uses_mc2
+    assert any(op.family == "alltoall" for op in ops) == (not uses_mc2)
+
+
+def test_saved_a5_static_eager_plugin_keeps_alltoall():
+    class StaticEagerPlugin(RawEagerStackAdapter):
+        def capabilities(self):
+            return replace(super().capabilities(), stack_id="static-eager-plugin")
+
+    register_stack(StaticEagerPlugin())
+    try:
+        eager_ops = _saved_a5_moe_operators("static-eager-plugin")
+        vllm_ops = _saved_a5_moe_operators("vllm-ascend")
+        assert any(op.family == "alltoall" for op in eager_ops)
+        assert not any(_native(op) == "MoeDistributeDispatchV3" for op in eager_ops)
+        assert any(_native(op) == "MoeDistributeDispatchV3" for op in vllm_ops)
+        assert not any(op.family == "alltoall" for op in vllm_ops)
+    finally:
+        unregister_stack("static-eager-plugin")
+
+
+@pytest.mark.parametrize("dp, tp", [(4, 1), (2, 2)])
+def test_a2_allgather_local_experts(dp, tp):
+    case = _case(sku=_A2, dp=dp, tp=tp, ep=4)
+    ops = _operators(case)
+    hidden = _op(ops, "s0.l0.moe_hidden_gather")
+    logits = _op(ops, "s0.l0.moe_logits_gather")
+    scatter = _op(ops, "s0.l0.moe_dp_reduce_scatter")
+    assert ops.index(hidden) < ops.index(logits) < ops.index(scatter)
+    assert [_axis(op) for op in (hidden, logits, scatter)] == ["dp"] * 3
+    assert [op.family for op in (hidden, logits, scatter)] == ["allgather", "allgather", "reduce_scatter"]
+    assert hidden.local_shape == (dp, case.model.hidden_size)
+    assert logits.local_shape == (dp, case.model.num_experts)
+    reduced = tuple(op for op in ops if op.op_id.endswith(".moe_output_reduce"))
+    expected = (("tp", (scatter.op_id,)),) if tp > 1 else ()
+    assert tuple((_axis(op), op.deps) for op in reduced) == expected
+    assert not any(op.family == "alltoall" for op in ops)
+
+
+def test_a2_ep_sp_allgather_prepares_quantized_payload_and_scales():
+    case = _case(sku=_A2, dp=2, tp=2, ep=4, sp=True, quant="w8a8")
+    ops = _operators(case)
+    gathers = tuple(op for op in ops if _axis(op) == "ep" and op.family == "allgather")
+    assert {op.op_id for op in gathers} == {
+        "s0.l0.moe_hidden_gather", "s0.l0.moe_logits_gather", "s0.l0.moe_scale_gather",
+    }
+    scatter = _op(ops, "s0.l0.moe_ep_reduce_scatter")
+    assert _axis(scatter) == "ep" and scatter.family == "reduce_scatter"
+    assert _op(ops, "s0.l0.moe_hidden_gather").dtype == "int8"
+    assert _op(ops, "s0.l0.moe_scale_gather").dtype == "fp32"
+    pack = _op(ops, "s0.l0.pack")
+    gate = _op(ops, "s0.l0.expert_up")
+    assert "s0.l0.moe_scale_gather" in pack.deps
+    assert gate.execution.operands.value.activation_scale_producer.value.value == pack.op_id
+    assert not any(op.op_id.endswith(".moe_output_reduce") or op.family.startswith("alltoall") for op in ops)
+
+
+def test_lm_head_tp_alone_leaves_embedding_unsharded():
+    case = _case(sku=_A2, dp=4, tp=1, ep=4, max_num_batched_tokens=32)
+    case = replace(case, runtime=replace(
+        case.runtime, metadata=(*case.runtime.metadata, ("lmhead_tensor_parallel_size", 4)),
+    ))
+    assert vocab_tp_width(case.runtime, scope="embedding") == 1
+    assert vocab_tp_width(case.runtime, scope="lmhead") == 4
+    ops = _operators(case)
+    assert not any(op.op_id in {"embedding_vocab_gather", "embedding_vocab_scatter"} for op in ops)
+    head = _op(ops, "logits")
+    output = _op(ops, "logits_vocab_gather")
+    assert head.local_shape[1] * 4 == output.local_shape[1]
+    assert _axis(output) == "local_tp" and output.sharding.comm_group_size.value == 4
+
+
+@pytest.mark.parametrize("parent", [None, "stack_extra_config", "additional_config"])
+def test_saved_vocab_tp_widths_use_legacy_config(parent):
+    case = _case(sku=_A5, dp=4, tp=1, ep=4)
+    config = {"finegrained_tp_config": {"embedding_tensor_parallel_size": 2, "lmhead_tensor_parallel_size": 4}}
+    metadata = config if parent is None else {parent: config}
+    runtime = replace(case.runtime, metadata=tuple(metadata.items()))
+    assert vocab_tp_width(runtime, scope="embedding") == 2
+    assert vocab_tp_width(runtime, scope="lmhead") == 4
+
+
+def test_explicit_vocab_tp_widths_override_scoped_config():
+    case = _case(sku=_A5, dp=4, tp=1, ep=4)
+    runtime = replace(case.runtime, metadata=(
+        ("embedding_tensor_parallel_size", 2), ("lmhead_tensor_parallel_size", 4),
+        ("scoped_tp_config", {"embedding_tp": 1, "lmhead_tp": 1}),
+    ))
+    assert vocab_tp_width(runtime, scope="embedding") == 2
+    assert vocab_tp_width(runtime, scope="lmhead") == 4
+
+
+def test_vocab_tp_has_independent_embedding_and_lm_head_groups():
+    case = _case(sku=_A2, dp=4, tp=1, ep=4, max_num_batched_tokens=32)
+    case = replace(case, runtime=replace(
+        case.runtime, metadata=(
+            *case.runtime.metadata, ("scoped_tp_config", {"embedding_tp": 2, "lmhead_tp": 4}),
+        ),
+    ))
+    ops = _operators(case)
+    pad, gather, lookup, restore, local = (
+        _op(ops, name) for name in ("embedding_pad", "embedding_vocab_gather", "embedding",
+                                    "embedding_vocab_scatter", "embedding_local_rows")
+    )
+    assert _native(pad) == "PadV3" and _native(lookup) == "GatherV2"
+    assert [op.deps for op in (gather, lookup, restore, local)] == [(op.op_id,) for op in (pad, gather, lookup, restore)]
+    assert local.local_shape == (1, case.model.hidden_size)
+    head = _op(ops, "logits")
+    output = _op(ops, "logits_vocab_gather")
+    assert head.local_shape[1] * 4 == output.local_shape[1]
+    for op in (gather, restore):
+        assert _axis(op) == "local_tp" and op.sharding.comm_group_size.value == 2
+    assert _axis(output) == "local_tp" and output.sharding.comm_group_size.value == 4
+    assert not any(op.op_id.endswith("tp_attn") for op in ops)
+
+
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+def test_pcp_publishes_distinct_key_and_value_collectives(phase):
+    case = _case("qwen3-32b", tp=2, pcp=2)
+    ops = _operators(case, phase=phase, tokens=8 if phase == "prefill" else 1)
+    key, value = (_op(ops, id_) for id_ in ("s0.l0.kv_gather", "s0.l0.value_gather"))
+    assert key.deps == ("s0.l0.rope",) and value.deps == ("s0.l0.qkv",)
+    assert key.link_bytes == value.link_bytes > 0
+    assert [_axis(op) for op in (key, value)] == ["pcp", "pcp"]
+    assert all(op.family == "allgather" and op.sharding.comm_group_size.value == 2 for op in (key, value))
+
+
+def test_pure_text_unfused_qk_norm_and_rope():
+    case = _case()
+    model = replace(case.model, catalog_facts=())
+    assert not uses_mrope_qkv_kernel(model, model.layer_plans[0])
+    ops = _operators(replace(case, model=model), tokens=2)
+    rope = _op(ops, "s0.l0.rope")
+    assert rope.execution.lowering.kernel.value.value == "_triton_rope"
+    assert isinstance(rope.semantics.value, RotaryPositionalSemantics)
+    for name in ("q", "k"):
+        sliced = _op(ops, f"s0.l0.{name}_slice")
+        norm = _op(ops, f"s0.l0.{name}_norm")
+        assert _native(sliced) == "Slice" and _native(norm) == "RmsNorm"
+        assert norm.deps == (sliced.op_id,) and norm.op_id in rope.deps
+        assert isinstance(norm.semantics.value, NormPointwiseSemantics)
+
+
+@pytest.mark.parametrize("model", ["qwen3.5-27b", "qwen3.6-27b", "qwen3.8-27b"])
+def test_shifted_residual_norm_preserves_typed_algebra(model):
+    case = _case(model, tp=2)
+    ops = _operators(case)
+    fused = _op(residual_norm(ops, case.runtime), "s0.l0.norm2")
+    assert fused.family == "add_rmsnorm"
+    semantics = fused.semantics.value
+    assert isinstance(semantics, NormPointwiseSemantics)
+    assert semantics.gamma_offset == 1.0 and semantics.residual_order == "pre_add_emit_both"
+    assert semantics.op_kind == "add_rmsnorm"
+
+
+@pytest.mark.parametrize("sp", [True, False])
+def test_eager_mc2_force_eplb_keeps_the_explicit_caller_contract(sp):
+    case = _case(sku=_A5, tp=2, ep=2, sp=sp)
+    mode = "ascend_sp_mc2" if sp else "ascend_mc2_tp"
+    kernels = {**case.runtime.kernels, "force_eplb_source": {"kind": mode, "global_bs": 0}}
+    if sp:
+        kernels["native_moe_protocol"] = {"kind": "arch35_fullmesh"}
+    else:
+        kernels["moe_token_partition"] = {"kind": "ascend_mc2_tp_slice"}
+    runtime = replace(
+        case.runtime, kernels=kernels, routing={"policy": "balanced"},
+        metadata=(*case.runtime.metadata, ("raw_eager", True), ("feature_track", "eager")),
+    )
+    ledger = routing.select(
+        runtime, case.model.layer_plans[0], tokens=1 if sp else 2,
+        valid_tokens=1, global_tokens=None, token_shards=2 if sp else 1,
+        valid_source_tokens=1 if sp else None, replica=0,
+    )
+    assert ledger is not None and len(ledger.traffic) == 2
+    assert sum(map(sum, ledger.traffic)) == case.model.top_k
+
+
+@dataclass(frozen=True)
+class _Geometry:
+    owner: int = 2
+    valid: tuple[int, ...] = (3, 0, 1, 0)
+    allocated: tuple[int, ...] = (4, 4, 2, 2)
+
+
+@pytest.mark.parametrize("recipe", ["allgather", "alltoall"])
+@pytest.mark.parametrize("eager", [True, False])
+def test_force_eplb_allgather_returns_directed_rank_ledger(recipe, eager):
+    case = _case(dp=2, tp=2, ep=4)
+    runtime = replace(
+        case.runtime, moe_recipe=recipe, routing={"policy": "balanced"},
+        metadata=(*case.runtime.metadata, ("raw_eager", eager)),
+        kernels={**case.runtime.kernels,
+                 "force_eplb_source": {"kind": "ascend_allgather_force_eplb", "global_bs": 0}},
+    )
+    layer = replace(case.model.layer_plans[0], top_k=3)
+    geometry = _Geometry()
+    ledger = routing.select(
+        runtime, layer, tokens=2, valid_tokens=1, global_tokens=12, token_shards=1,
+        valid_source_tokens=None, replica=1, source_geometry=geometry,
+    )
+    assert ledger is not None
+    assert ledger.allocated_by_rank == geometry.allocated and ledger.representative_rank == 2
+    assert len(ledger.traffic) == 4 and all(len(row) == 4 for row in ledger.traffic)
+    assert tuple(map(sum, ledger.traffic)) == (9, 0, 3, 0)
+    assert ledger.traffic[0][1] == 2 and ledger.traffic[1][0] == 0
+    assert ledger.payload_matrix(2, reverse=True)[1][0] == 4
+    assert ledger.payload_matrix(2)[0][0] == 0
+    with pytest.raises(sim.ModelingError, match="requires_balanced_allgather_caller"):
+        routing.select(
+            replace(runtime, routing={}), layer, tokens=2, valid_tokens=1,
+            global_tokens=12, token_shards=1, valid_source_tokens=None, replica=1,
+        )
+
+
+def test_eager_allgather_force_eplb_reaches_the_frontend():
+    case = _case(tp=4, ep=4)
+    runtime = replace(
+        case.runtime, moe_recipe="allgather", routing={"policy": "balanced"},
+        metadata=(*case.runtime.metadata, ("raw_eager", True)),
+        kernels={**case.runtime.kernels,
+                 "force_eplb_source": {"kind": "ascend_allgather_force_eplb", "global_bs": 0}},
+    )
+    ops = _operators(replace(case, runtime=runtime))
+    routed = _op(ops, "s0.l0.expert_up")
+    ledger = routed.execution.moe.assignment_ledger.value
+    assert ledger.basis == "source_force_eplb_masked_integer_counts"
+    assert len(ledger.peer_assignment_rows) == 4
+    assert not any(op.family.startswith("alltoall") or op.family == "mc2_protocol" for op in ops)
+    assert _op(ops, "s0.l0.moe_output_reduce").deps == ("s0.l0.unpack",)
+
+
+def test_explicit_token_routing_keeps_directed_skew():
+    placement = ((0, 0), (0, 1), (1, 0), (1, 1))
+    ids, owners = ((2,), (3,), (2,), (0,)), (0, 0, 0, 1)
+    rows, banks, traffic, _, _ = routing._explicit_ledger(ids, placement, owners, 4, 1)
+    route = routing.ExplicitTokenRouting(
+        "body", 0, "decode", 4, ids, placement, owners, rows, banks, traffic,
+    )
+    assert route.traffic == ((0, 3), (1, 0))
+    assert route.payload_matrix(4, reverse=True) == ((0, 4), (12, 0))
+
+
+@pytest.mark.parametrize("sku", ("Ascend910B4", _A3, _A5))
+def test_w8a8_alltoall_receive_reorder_admits_scaled_int8_ports(sku):
+    case = compose_case(_MOE, sku, options={
+        "quant": "w8a8", "dp": 2, "tp": 2, "ep": 4, "layers": 1, "sp": False,
+        "moe_comm_mode": "alltoall", "prompt_tokens": 16, "output_tokens": 2,
+    })
+    spine, _, _, plan = compile_origin_step(case, StepRequest("decode", tokens=1, context=16, scope="model"))
+    kernels = {op.occurrence_key[-1]: op for _, ops in plan.kernels_by_rank for op in ops}
+    reorder = kernels["s0.l0.moe_receive_reorder"]
+    assert len(reorder.input_ports) == 3
+    assert len(reorder.output_ports) == 3
+    assert reorder.output_ports[0].dtype == "int8"
+    assert reorder.output_ports[1].dtype == "int32"
+    assert reorder.output_ports[2].dtype == "fp32"
+    assert spine.evaluate(plan).summary.step_span_ns > 0

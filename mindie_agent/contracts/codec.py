@@ -12,13 +12,14 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import fields
+from collections.abc import Callable, Iterator
+from dataclasses import Field, fields
 from enum import Enum
 from types import UnionType
-from typing import Union, get_args, get_origin, get_type_hints
-
+from typing import Protocol, TypeGuard, TypeVar, Union, cast, get_args, get_origin, get_type_hints
 
 from .digest import canonical_bytes, canonical_digest, verify_digest
+from .errors import CodecError
 from .ir import (
     RECORDS,
     BenchCaseSpec,
@@ -28,11 +29,24 @@ from .ir import (
 )
 
 SCHEMA = "mindie-ir/1.0"
+_Record = TypeVar("_Record", covariant=True)
 
 
-from .errors import CodecError
+class _RecordConstructor(Protocol[_Record]):
+    def __call__(self, **fields: object) -> _Record: ...
 
 
+class _SealedRecord(Protocol):
+    @property
+    def body(self) -> object: ...
+
+
+def _is_json_object(value: object) -> TypeGuard[dict[str, object]]:
+    return type(value) is dict
+
+
+def _is_json_array(value: object) -> TypeGuard[list[object]]:
+    return type(value) is list
 
 
 def reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -62,18 +76,18 @@ def _check_nesting(root: object) -> None:
         item, depth = pending.pop()
         if depth > 64:
             raise CodecError("$", "nesting_limit")
-        if type(item) is dict:
+        if _is_json_object(item):
             pending.extend((value, depth + 1) for value in item.values())
-        elif type(item) is list:
+        elif _is_json_array(item):
             pending.extend((value, depth + 1) for value in item)
 
 
 def load_json(raw: str | bytes, *, max_bytes: int) -> object:
     try:
-        data = raw.encode("utf-8") if type(raw) is str else raw
+        data = raw.encode("utf-8") if type(raw) is str else cast(bytes, raw)
         if len(data) > max_bytes:
             raise CodecError("$", "wire_size")
-        parsed = json.loads(
+        parsed: object = json.loads(
             data.decode("utf-8"),
             object_pairs_hook=reject_duplicate_keys,
             parse_constant=_nonfinite,
@@ -88,26 +102,28 @@ def load_json(raw: str | bytes, *, max_bytes: int) -> object:
 
 
 class IRCodec:
-    def __init__(self, records: tuple[type, ...], sealed: dict[type, str]) -> None:
+    def __init__(self, records: tuple[type[object], ...], sealed: dict[type[object], str]) -> None:
         self._types = {cls.__name__: cls for cls in records}
         if len(self._types) != len(records):
             raise ValueError("duplicate_type_tag")
-        self._hints = {cls: get_type_hints(cls) for cls in records}
-        self._fields = {cls: tuple(f.name for f in fields(cls)) for cls in records}
+        self._hints = {cls: cast(dict[str, object], get_type_hints(cls)) for cls in records}
+        record_fields = cast(Callable[[type[object]], tuple[Field[object], ...]], fields)
+        self._fields = {cls: tuple(f.name for f in record_fields(cls)) for cls in records}
         self._sealed = dict(sealed)
         for cls in self._sealed:
             if self._fields[cls] != ("body", "sha256") or self._hints[cls]["sha256"] is not str:
                 raise ValueError("invalid_sealed_schema")
 
-    def _value(self, t: type, v: object, p: str, *, encode: bool) -> object:
-        origin, args = get_origin(t), get_args(t)
+    def _value(self, t: object, v: object, p: str, *, encode: bool) -> object:
+        origin: object = get_origin(t)
+        args: tuple[object, ...] = get_args(t)
         if origin in (UnionType, Union):
             for arm in args:
                 # A dataclass discriminator is decisive once matched. Preserve its failure path.
                 if arm in self._fields and (
                     type(v) is arm
                     if encode
-                    else type(v) is dict and v.get("__type__") == arm.__name__
+                    else _is_json_object(v) and v.get("__type__") == arm.__name__
                 ):
                     return self._value(arm, v, p, encode=encode)
             for arm in args:
@@ -119,44 +135,52 @@ class IRCodec:
         if origin is tuple:
             if type(v) is not (tuple if encode else list):
                 raise CodecError(p, "tuple_wire_type")
+            seq = cast(tuple[object, ...] | list[object], v)
+            schema: Iterator[object]
             if len(args) == 2 and args[1] is Ellipsis:
-                schema = (args[0] for _ in v)
+                schema = (args[0] for _ in seq)
             else:
-                if len(v) != len(args):
+                if len(seq) != len(args):
                     raise CodecError(p, "tuple_arity")
                 schema = iter(args)
             items = [
                 self._value(a, x, f"{p}[{i}]", encode=encode)
-                for i, (a, x) in enumerate(zip(schema, v, strict=False))
+                for i, (a, x) in enumerate(zip(schema, seq, strict=True))
             ]
             return items if encode else tuple(items)
-        if isinstance(t, type) and issubclass(t, Enum):
+        if isinstance(t, cast(type[object], type)) and issubclass(cast(type[object], t), Enum):
+            enum_type = cast(type[Enum], t)
             if encode and type(v) is t:
-                return v.value
+                value: object = cast(Enum, v).value
+                return value
             if not encode and type(v) in (str, int):
                 try:
-                    member = t(v)
+                    member = enum_type(v)
                 except ValueError as exc:
                     raise CodecError(p, "enum_value") from exc
-                if type(member.value) is type(v):
+                member_value: object = member.value
+                if type(member_value) is type(v):
                     return member
             raise CodecError(p, "enum_type")
         if t in self._fields:
             return self._record(t, v, p, encode=encode)
         if t not in (str, int, float, bool, type(None)) or type(v) is not t:
             raise CodecError(p, "scalar_type")
-        if t is float and not math.isfinite(v):
+        if t is float and not math.isfinite(cast(float, v)):
             raise CodecError(p, "nonfinite_float")
         return v
 
-    def _record(self, cls: type, v: object, p: str, *, encode: bool) -> object:
+    def _record(self, cls: type[object], v: object, p: str, *, encode: bool) -> object:
         names = self._fields[cls]
         if encode:
             if type(v) is not cls:
                 raise CodecError(p, "record_type")
-            values = {name: getattr(v, name) for name in names}
+            values: dict[str, object] = {}
+            for name in names:
+                value: object = getattr(v, name)  # ALLOWED_REFLECT: fields come from the registered dataclass schema.
+                values[name] = value
         else:
-            if type(v) is not dict or v.get("__type__") != cls.__name__:
+            if not _is_json_object(v) or v.get("__type__") != cls.__name__:
                 raise CodecError(p, "record_tag")
             if set(v) != {*names, "__type__"}:
                 raise CodecError(p, "record_fields")
@@ -166,14 +190,14 @@ class IRCodec:
             for name in names
         }
         if cls in self._sealed:
-            body = v.body if encode else data["body"]
+            body = cast(_SealedRecord, v).body if encode else data["body"]
             expected = self.digest(self._sealed[cls], body)
-            if not verify_digest(data["sha256"], expected):
+            if not verify_digest(cast(str, data["sha256"]), expected):
                 raise CodecError(f"{p}.sha256", "seal_mismatch")
         if encode:
             return {"__type__": cls.__name__, **data}
         try:
-            return cls(**data)
+            return cast(_RecordConstructor[object], cls)(**data)
         except ValueError as exc:
             raise CodecError(p, str(exc)) from exc
 
@@ -181,10 +205,11 @@ class IRCodec:
         cls = type(body)
         if cls not in self._fields:
             raise CodecError("$", "unregistered_type")
-        return {"__schema__": SCHEMA, **self._record(cls, body, "$", encode=True)}
+        record = cast(dict[str, object], self._record(cls, body, "$", encode=True))
+        return {"__schema__": SCHEMA, **record}
 
-    def decode(self, raw: object, *, expect: type | None = None) -> object:
-        if type(raw) is not dict or raw.get("__schema__") != SCHEMA:
+    def decode(self, raw: object, *, expect: type[object] | None = None) -> object:
+        if not _is_json_object(raw) or raw.get("__schema__") != SCHEMA:
             raise CodecError("$", "schema_version")
         tag = raw.get("__type__")
         cls = self._types.get(tag) if type(tag) is str else None
@@ -200,17 +225,18 @@ class IRCodec:
         return canonical_bytes(self.encode(body))
 
     def loads(
-        self, raw: str | bytes, *, expect: type | None = None, max_bytes: int = 128 * 1024 * 1024
+        self, raw: str | bytes, *, expect: type[object] | None = None, max_bytes: int = 128 * 1024 * 1024
     ) -> object:
         return self.decode(load_json(raw, max_bytes=max_bytes), expect=expect)
 
     def digest(self, domain: str, body: object) -> str:
         return canonical_digest(domain, self.encode(body))
 
-    def seal(self, wrapper: type, body: object) -> object:
+    def seal(self, wrapper: type[_Record], body: object) -> _Record:
         if type(body) is not self._hints[wrapper]["body"]:
             raise CodecError("$.body", "seal_body_type")
-        return wrapper(body=body, sha256=self.digest(self._sealed[wrapper], body))
+        constructor = cast(_RecordConstructor[_Record], wrapper)
+        return constructor(body=body, sha256=self.digest(self._sealed[wrapper], body))
 
 
 CODEC = IRCodec(

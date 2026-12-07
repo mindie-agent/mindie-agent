@@ -65,6 +65,12 @@ class CheckpointPreflightReport:
     missing_shards: tuple[str, ...]
     truncated_shards: tuple[str, ...]
     declared_quantization: str | None
+    total_weight_bytes: int
+    estimated_per_die_weight_bytes: int
+    weight_totals_complete: bool
+    structurally_valid: bool
+    fits_hbm: bool | None
+    hbm_weight_limit_bytes: int | None
     total_weight_gib: float
     estimated_per_die_weight_gib: float
     head_dim: int | None
@@ -134,3 +140,25 @@ class PreflightCombinedReport:
     target: str | None
     env: EnvCheckReport
     checkpoint: CheckpointPreflightReport | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CommObservation:
+    """One read-only communication preflight observation."""
+
+    item: Literal["rank", "rendezvous", "nic", "hccl_env", "shm", "devices", "topology", "connectivity"]
+    status: Literal["checked", "unavailable", "skipped"]
+    evidence: tuple[str, ...]
+    issue: PreflightIssue | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CommCheckReport:
+    """Configuration and host evidence for communication readiness."""
+
+    schema: Literal["mindie-comm-preflight/1"]
+    status: Literal["ready", "incomplete", "invalid"]
+    target: str | None
+    executed_remotely: bool
+    pid_inspected: int | None
+    observations: tuple[CommObservation, ...]

@@ -20,13 +20,20 @@ from __future__ import annotations
 
 import math
 from bisect import bisect_left, bisect_right
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections import OrderedDict
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from hashlib import sha256
-from typing import Any, Literal, NewType, cast
+from itertools import pairwise
+from types import MappingProxyType
+from typing import Literal, NewType, Protocol, runtime_checkable
 
+from mindie_agent.sim.ir.memory_ledger import L2ResidencyState, L2SectorEntry
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonValue, Slot
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.device_input import MemoryAccessSpec
+from mindie_agent.sim.schema.json_codec import FrozenJsonMapping, FrozenJsonValue
+from mindie_agent.sim.schema.physical_mechanisms import PhysicalMechanismSpec
 
 from ._periodic_stream import (
     _MAX_EXPLICIT_SECTOR_INTERVALS,
@@ -37,8 +44,10 @@ from ._periodic_stream import (
     _intersect_byte_intervals,
     _measure_byte_intervals,
     _merge_byte_intervals,
+    _StridedBandSet,
     _subtract_byte_intervals,
 )
+from .engine_types import Resource
 from .memory_physics import (
     _L2_CACHE_DISABLE,
     CACHE_POLICY_DISABLE,
@@ -68,13 +77,17 @@ from .memory_physics import (
 from .periodic_runs import _coalesce_runs as _coalesce_runs
 from .periodic_runs import (
     _coverage_overlap,
-    _coverage_runs,
     _merged_bytes,
-    _residency_runs,
     _run_end,
+)
+from .periodic_runs import (
+    _coverage_runs as _coverage_runs,
 )
 from .periodic_runs import _partition_runs as _partition_runs
 from .periodic_runs import _range_run as _range_run
+from .periodic_runs import (
+    _residency_runs as _residency_runs,
+)
 
 _MEBIBYTE = 1024 * 1024
 _RECT_LEDGER_CACHE_LIMIT = 256
@@ -127,28 +140,52 @@ def _p05_knee(ws_sweep: Mapping[int | str, float], capacity: int) -> tuple[tuple
     return tuple(points)
 
 
-def primitive_working_set_sweep(table: Any) -> Mapping[int | str, float]:
+class _PrimitiveParameters(Protocol):
+    @property
+    def parameters(self) -> Mapping[str, FrozenJsonValue]: ...
+
+
+class _PrimitiveTableLike(Protocol):
+    def cell(self, primitive_id: str, /) -> _PrimitiveParameters: ...
+
+
+def primitive_working_set_sweep(table: Slot[_PrimitiveTableLike]) -> Mapping[int | str, float]:
     """Read the working-set sweep from the declared primitive table."""
-    cell = getattr(table, "cell", None)
-    if cell is None:
+    if not table.present:
         return {}
-    sweep: Mapping[int | str, float] = cell("P05_l2_residency_reuse").parameters.get("ws_sweep_bytes_per_s", {})
-    return sweep
+    cell = table.value.cell("P05_l2_residency_reuse")
+    sweep = cell.parameters.get("ws_sweep_bytes_per_s")
+    if sweep is None:
+        return {}
+    if not isinstance(sweep, FrozenJsonMapping):
+        raise ModelingError("l2_ws_sweep_invalid")
+    samples: dict[int | str, float] = {}
+    for size, rate in sweep.items():
+        if not isinstance(rate, (float, int, str)) or isinstance(rate, bool):
+            raise ModelingError("l2_ws_sweep_invalid")
+        samples[size] = float(rate)
+    return samples
 
 
-def _access_plan(plan: AddressRunPlan, spec: MemoryAccessSpec | None) -> AddressRunPlan:
-    if spec is None or (
-        not plan._default_sector and plan.l2_line_bytes and plan.l2_sector_bytes
+def _access_plan(plan: AddressRunPlan, access: Slot[MemoryAccessSpec]) -> AddressRunPlan:
+    if not access.present:
+        return plan
+    spec = access.value
+    if (
+        plan.sector_bytes.present and plan.l2_line_bytes.present and plan.l2_sector_bytes.present
         and plan.hbm_burst_granule_bytes
-        and (plan.hbm_scatter_row_open_bytes or not getattr(spec, "hbm_scatter_row_open_bytes", 0))
+        and (plan.hbm_scatter_row_open_bytes or not spec.hbm_scatter_row_open_bytes)
     ):
         return plan
-    return replace(
-        plan, sector_bytes=None if plan._default_sector else plan.sector_bytes,
-        l2_line_bytes=plan.l2_line_bytes or getattr(spec, "l2_line_bytes", None),
-        l2_sector_bytes=plan.l2_sector_bytes or getattr(spec, "l2_sector_bytes", None),
-        hbm_burst_granule_bytes=plan.hbm_burst_granule_bytes or getattr(spec, "hbm_burst_granule_bytes", 0),
-        hbm_scatter_row_open_bytes=plan.hbm_scatter_row_open_bytes or getattr(spec, "hbm_scatter_row_open_bytes", 0),
+    return AddressRunPlan(
+        runs=plan.runs, alignment_bytes=plan.alignment_bytes, scale_bytes=plan.scale_bytes,
+        sector_bytes=plan.sector_bytes,
+        expanded_queries=plan.expanded_queries,
+        l2_line_bytes=plan.l2_line_bytes if plan.l2_line_bytes.present else Slot.of(spec.l2_line_bytes),
+        l2_sector_bytes=plan.l2_sector_bytes if plan.l2_sector_bytes.present else Slot.of(spec.l2_sector_bytes),
+        hbm_burst_granule_bytes=plan.hbm_burst_granule_bytes or spec.hbm_burst_granule_bytes,
+        hbm_scatter_row_open_bytes=plan.hbm_scatter_row_open_bytes or spec.hbm_scatter_row_open_bytes,
+        scale_base_byte=plan.scale_base_byte,
     )
 
 
@@ -177,30 +214,26 @@ class _ResidentL2Entry:
     dirty_coverage: SectorCoverage = SectorCoverage()
     has_future_reader: bool = True
     cache_policy: CachePolicy = _NORMAL_CACHE_POLICY
-    line_footprint_bytes: int | None = None
-    resident_intervals_mut: list[tuple[int, int]] | None = None
+    line_footprint_bytes: Slot[int] = EMPTY_SLOT
+    resident_intervals_mut: Slot[list[tuple[int, int]]] = EMPTY_SLOT
     resident_scale_intervals: tuple[tuple[int, int], ...] = ()
-    resident_bands: Any = None
+    resident_bands: Slot[_StridedBandSet] = EMPTY_SLOT
     read_admitted: bool = True
     write_admitted: bool = False
-    read_admitted_coverage: SectorCoverage | None = None
+    read_admitted_coverage: Slot[SectorCoverage] = EMPTY_SLOT
 
     def coverage_snapshot(self) -> SectorCoverage:
         """Return an immutable ``SectorCoverage`` snapshot for external inspection."""
-        if self.resident_bands is not None:
+        if self.resident_bands.present:
             return SectorCoverage(
-                intervals=tuple(self.resident_bands.to_intervals()),
+                intervals=tuple(self.resident_bands.value.to_intervals()),
                 scale_intervals=self.resident_scale_intervals,
-                _canonical=True,
-                _bytes=self.resident_bytes,
             )
-        if self.resident_intervals_mut is None:
+        if not self.resident_intervals_mut.present:
             return self.resident_coverage
         return SectorCoverage(
-            intervals=tuple(self.resident_intervals_mut),
+            intervals=tuple(self.resident_intervals_mut.value),
             scale_intervals=self.resident_scale_intervals,
-            _canonical=True,
-            _bytes=self.resident_bytes,
         )
 
     def read_eligible_coverage(self) -> SectorCoverage:
@@ -209,37 +242,37 @@ class _ResidentL2Entry:
             return self.coverage_snapshot()
         if not self.read_admitted:
             base = SectorCoverage()
-        elif self.read_admitted_coverage is None:
+        elif not self.read_admitted_coverage.present:
             base = self.coverage_snapshot()
         else:
-            base = self.read_admitted_coverage
+            base = self.read_admitted_coverage.value
         if self.dirty and not self.dirty_coverage.empty:
             return self.dirty_coverage if base.empty else base.union(self.dirty_coverage)
         return base
 
     def mark_read_coverage(self, coverage: SectorCoverage) -> None:
         """Record that ``coverage`` has been filled/accessed by a read operation."""
-        if self.read_admitted and self.read_admitted_coverage is None:
+        if self.read_admitted and not self.read_admitted_coverage.present:
             return
         updated = (
             coverage
-            if self.read_admitted_coverage is None or self.read_admitted_coverage.empty
-            else self.read_admitted_coverage.union(coverage)
+            if not self.read_admitted_coverage.present or self.read_admitted_coverage.value.empty
+            else self.read_admitted_coverage.value.union(coverage)
         )
         self.read_admitted = True
-        self.read_admitted_coverage = None if _cov_bytes(updated) >= self.resident_bytes else updated
+        self.read_admitted_coverage = EMPTY_SLOT if _cov_bytes(updated) >= self.resident_bytes else Slot.of(updated)
 
 
 def _materialize_entry_bands(entry: _ResidentL2Entry) -> None:
-    if entry.resident_bands is not None:
-        entry.resident_intervals_mut = entry.resident_bands.to_intervals()
-        entry.resident_bands = None
+    if entry.resident_bands.present:
+        entry.resident_intervals_mut = Slot.of(entry.resident_bands.value.to_intervals())
+        entry.resident_bands = EMPTY_SLOT
 
 
 def _payload_only(cov: SectorCoverage) -> SectorCoverage:
     if not cov.scale_intervals:
         return cov
-    return SectorCoverage(cov.intervals, cov.periodic, _canonical=cov._canonical)
+    return SectorCoverage(cov.intervals, cov.periodic)
 
 
 def _cov_payload_bytes(cov: SectorCoverage) -> int:
@@ -266,7 +299,7 @@ def _subtract_coverage(base: SectorCoverage, cut: SectorCoverage) -> SectorCover
         cut_ivs = _merge_byte_intervals((*cut.intervals, *expanded_c)) if cut.intervals else _merge_byte_intervals(expanded_c)
     rem_ivs = _subtract_byte_intervals(base_ivs, cut_ivs)
     rem_scales = _subtract_byte_intervals(base.scale_intervals, cut.scale_intervals)
-    return SectorCoverage(intervals=rem_ivs, scale_intervals=rem_scales, _canonical=True)
+    return SectorCoverage(intervals=rem_ivs, scale_intervals=rem_scales)
 
 
 def _cov_overlap(left: SectorCoverage, right: SectorCoverage) -> int:
@@ -287,12 +320,12 @@ def _entry_payload_overlap_bytes(req_cov: SectorCoverage, entry: _ResidentL2Entr
     scale_b = _measure_byte_intervals(entry.resident_scale_intervals)
     if (not req_cov.intervals and not req_cov.periodic) or entry.resident_bytes <= scale_b:
         return 0
-    if entry.resident_bands is not None and not req_cov.periodic:
-        return sum(entry.resident_bands.overlap_interval(lo, hi) for lo, hi in req_cov.intervals)
-    if entry.resident_intervals_mut is not None and not req_cov.periodic:
+    if entry.resident_bands.present and not req_cov.periodic:
+        return sum(entry.resident_bands.value.overlap_interval(lo, hi) for lo, hi in req_cov.intervals)
+    if entry.resident_intervals_mut.present and not req_cov.periodic:
         from ._periodic_stream import _overlap_canonical_intervals
         return _overlap_canonical_intervals(
-            req_cov.intervals, cast(tuple[tuple[int, int], ...], entry.resident_intervals_mut),
+            req_cov.intervals, entry.resident_intervals_mut.value,
         )
     return _coverage_overlap(_payload_only(req_cov), _payload_only(entry.coverage_snapshot()))
 
@@ -300,18 +333,18 @@ def _entry_payload_overlap_bytes(req_cov: SectorCoverage, entry: _ResidentL2Entr
 def _entry_interval_overlap(lo: int, hi: int, entry: _ResidentL2Entry) -> int:
     if hi <= lo:
         return 0
-    if entry.resident_bands is not None:
-        return entry.resident_bands.overlap_interval(lo, hi)
-    if entry.resident_intervals_mut is not None:
+    if entry.resident_bands.present:
+        return entry.resident_bands.value.overlap_interval(lo, hi)
+    if entry.resident_intervals_mut.present:
         from ._periodic_stream import _overlap_canonical_intervals
         return _overlap_canonical_intervals(
-            ((lo, hi),), cast(tuple[tuple[int, int], ...], entry.resident_intervals_mut),
+            ((lo, hi),), entry.resident_intervals_mut.value,
         )
     if not entry.resident_coverage.periodic:
         from ._periodic_stream import _overlap_canonical_intervals
         return _overlap_canonical_intervals(((lo, hi),), entry.resident_coverage.intervals)
     return _coverage_overlap(
-        SectorCoverage(intervals=((lo, hi),), _canonical=True),
+        SectorCoverage(intervals=((lo, hi),)),
         _payload_only(entry.resident_coverage),
     )
 
@@ -363,7 +396,7 @@ def _run_hit_bytes(
     overlap_fn: Callable[[SectorCoverage], int],
     interval_overlap_fn: Callable[[int, int], int],
 ) -> int:
-    run_cov = AddressRunPlan((run,), sector_bytes=sec).sector_coverage()
+    run_cov = AddressRunPlan((run,), sector_bytes=Slot.of(sec)).sector_coverage()
     run_req = _cov_payload_bytes(run_cov)
     if run_req <= 0:
         return 0
@@ -408,10 +441,10 @@ def _plan_hit_bytes(
     for run in plan.runs:
         if run.rows == 0 or run.row_bytes == 0:
             continue
-        if run.proven_alias_group is not None:
-            if run.proven_alias_group in seen_aliases:
+        if run.proven_alias_group.present:
+            if run.proven_alias_group.value in seen_aliases:
                 continue
-            seen_aliases.add(run.proven_alias_group)
+            seen_aliases.add(run.proven_alias_group.value)
             rows_eff = 1 if run.stride_bytes == 0 else run.rows
         else:
             rows_eff = run.rows
@@ -424,9 +457,9 @@ def _plan_hit_bytes(
         plan_hit += _run_hit_bytes(
             run, rows_eff, run_aligned, sec, align, overlap_fn, interval_overlap_fn,
         )
-    scale_span = plan.scale_span() if plan_aligned > 0 else None
-    if scale_span is not None:
-        scale_lo, scale_hi = scale_span
+    scale_span = plan.scale_span() if plan_aligned > 0 else EMPTY_SLOT
+    if scale_span.present:
+        scale_lo, scale_hi = scale_span.value
         scale_aligned = _align_up(plan.scale_bytes, align)
         plan_aligned += scale_aligned
         if resident_scale_intervals:
@@ -463,19 +496,19 @@ def _intersect_canonical_intervals(
 
 def _interval_covering_span(
     ivs: Sequence[tuple[int, int]], lo: int, hi: int,
-) -> tuple[int, int] | None:
-    """Return the unique canonical interval containing ``[lo, hi)``, or ``None``."""
+) -> Slot[tuple[int, int]]:
+    """Find the canonical interval containing the half-open range."""
     if not ivs or hi <= lo:
-        return None
+        return EMPTY_SLOT
     idx = bisect_right(ivs, (lo, math.inf)) - 1
     if idx < 0:
-        return None
+        return EMPTY_SLOT
     iv_lo, iv_hi = ivs[idx]
-    return (iv_lo, iv_hi) if (iv_lo <= lo and hi <= iv_hi) else None
+    return Slot.of((iv_lo, iv_hi)) if iv_lo <= lo and hi <= iv_hi else EMPTY_SLOT
 
 
 def _strided_band_row_shift_periods(
-    eb: Any, r_lo: int, r_hi: int, c_lo: int, c_hi: int, d_row: int, limit: int,
+    eb: _StridedBandSet, r_lo: int, r_hi: int, c_lo: int, c_hi: int, d_row: int, limit: int,
 ) -> int:
     """Max ``k <= limit`` with ``[r_lo + j*d_row, r_hi + j*d_row) x [c_lo, c_hi)`` fully covered."""
     from ._periodic_stream import _overlap_canonical_intervals
@@ -497,9 +530,9 @@ def _strided_band_row_shift_periods(
     if not covered:
         return 0
     span = _interval_covering_span(covered, r_lo, r_hi)
-    if span is None:
+    if not span.present:
         return 0
-    s_lo, s_hi = span
+    s_lo, s_hi = span.value
     if d_row > 0:
         return min(limit, (s_hi - r_hi) // d_row + 1)
     step = -d_row
@@ -508,7 +541,7 @@ def _strided_band_row_shift_periods(
 
 
 def _strided_band_col_shift_periods(
-    eb: Any, r_lo: int, r_hi: int, c_lo: int, c_hi: int,
+    eb: _StridedBandSet, r_lo: int, r_hi: int, c_lo: int, c_hi: int,
     off0: int, row_bytes: int, stride: int, disp: int, limit: int,
 ) -> int:
     """Max ``k <= limit`` with ``[r_lo, r_hi) x [c_lo + j*disp, c_hi + j*disp)`` covered & non-wrapping."""
@@ -519,13 +552,13 @@ def _strided_band_col_shift_periods(
     if idx > 0 and bands[idx - 1][1] > r_lo:
         idx -= 1
     cur = r_lo
-    common: tuple[tuple[int, int], ...] | None = None
+    common: tuple[tuple[int, int], ...] = ()
     while idx < len(bands) and cur < r_hi:
         b_lo, b_hi, b_cols = bands[idx]
         if b_lo > cur:
             return 0
         if b_hi > cur:
-            common = b_cols if common is None else _intersect_canonical_intervals(common, b_cols)
+            common = b_cols if not common else _intersect_canonical_intervals(common, b_cols)
             if not common:
                 return 0
             cur = b_hi if b_hi < r_hi else r_hi
@@ -533,9 +566,9 @@ def _strided_band_col_shift_periods(
     if cur < r_hi or not common:
         return 0
     col_span = _interval_covering_span(common, c_lo, c_hi)
-    if col_span is None:
+    if not col_span.present:
         return 0
-    col_lo, col_hi = col_span
+    col_lo, col_hi = col_span.value
     if disp > 0:
         k_col = (col_hi - c_hi) // disp + 1
         k_wrap = (stride - off0 - row_bytes) // disp + 1
@@ -544,6 +577,16 @@ def _strided_band_col_shift_periods(
     k_col = (c_lo - col_lo) // step + 1
     k_wrap = off0 // step + 1
     return min(limit, k_col, k_wrap)
+
+
+@dataclass(slots=True)
+class _DirectionalTotals:
+    coverage: SectorCoverage
+    sector_bytes: int
+    dram_miss_bytes: int
+    dram_sector_bytes: int
+    l2_hit_bytes: int
+    writeback: bool
 
 
 class AdmissionMemoryView:
@@ -558,26 +601,26 @@ class AdmissionMemoryView:
         self,
         l2_capacity_by_die: Mapping[int, int],
         *,
-        l2_buffer_units_by_die: Mapping[int, int] | None = None,
-        granule_bytes: int | None = None,
-        memory_access: MemoryAccessSpec | None = None,
-        memory_access_by_die: Mapping[int, MemoryAccessSpec | None] | None = None,
+        l2_buffer_units_by_die: Mapping[int, int] = MappingProxyType({}),
+        granule_bytes: Slot[int] = EMPTY_SLOT,
+        memory_access: Slot[MemoryAccessSpec] = EMPTY_SLOT,
+        memory_access_by_die: Mapping[int, Slot[MemoryAccessSpec]] = MappingProxyType({}),
         smooth_knee: bool = False,
         knee_ratio: float = 2,
         knee_curve: Sequence[tuple[float, float]] = (),
         spill_curve: Sequence[tuple[float, float]] = (),
-        ws_sweep: Mapping[int | str, float] | None = None,
-        ws_sweep_by_die: Mapping[int, Mapping[int | str, float]] | None = None,
-        arch_id: str | None = None,
+        ws_sweep: Mapping[int | str, float] = MappingProxyType({}),
+        ws_sweep_by_die: Mapping[int, Mapping[int | str, float]] = MappingProxyType({}),
+        arch_id: Slot[str] = EMPTY_SLOT,
         pool_namespace: str = "",
         write_allocate: bool = True,
-        write_allocate_by_die: Mapping[int, bool] | None = None,
+        write_allocate_by_die: Mapping[int, bool] = MappingProxyType({}),
     ) -> None:
         self._memory_access_default = memory_access
-        self._memory_access_by_die = dict(memory_access_by_die or {})
+        self._memory_access_by_die = dict(memory_access_by_die)
         self._write_allocate_default: bool = bool(write_allocate)
         self._write_allocate_by_die: dict[int, bool] = {
-            die: bool(flag) for die, flag in (write_allocate_by_die or {}).items()
+            die: bool(flag) for die, flag in write_allocate_by_die.items()
         }
         self.arch_id = arch_id
         self.pool_namespace: str = _normalize_pool_namespace(pool_namespace)
@@ -587,7 +630,7 @@ class AdmissionMemoryView:
             raise ModelingError("l2_knee_curve_declared_twice")
         curve = tuple(knee_curve or spill_curve)
         if (any(not math.isfinite(x) or x <= 0 or not 0 <= y <= 1 for x, y in curve)
-                or any(x0 >= x1 or y0 < y1 for (x0, y0), (x1, y1) in zip(curve, curve[1:]))):
+                or any(x0 >= x1 or y0 < y1 for (x0, y0), (x1, y1) in pairwise(curve))):
             raise ModelingError("l2_knee_curve_invalid")
         fallback_curve = ((1.0, 1.0), (knee_ratio, 0.0)) if smooth_knee else ()
         self._knee_curves_by_die: dict[int, tuple[tuple[float, float], ...]] = {}
@@ -599,13 +642,12 @@ class AdmissionMemoryView:
         self._active_stream_counts: dict[int, int] = {}
         self._template_key_users: dict[ReuseKey, int] = {}
         self._resident: dict[ReuseKey, _ResidentL2Entry] = {}
+        self._live_resident: dict[int, dict[ReuseKey, _ResidentL2Entry]] = {}
         self._pending_writebacks: dict[int, list[DirtyWriteback]] = {}
-        self._directional_hbm: dict[tuple[Literal["read", "write"], int, str, int], list[Any]] = {}
+        self._directional_hbm: dict[tuple[Literal["read", "write"], int, str, int], _DirectionalTotals] = {}
         self._last_prior_coverage: SectorCoverage = SectorCoverage()
         self._rect_ledger_cache: dict[tuple[int, int, float, int, int, int], ByteLedger] = {}
-        units_map = dict(l2_buffer_units_by_die or {})
-        sweeps = ws_sweep_by_die or {}
-        default_sweep = ws_sweep or {}
+        units_map = l2_buffer_units_by_die
         for die, cap in l2_capacity_by_die.items():
             if type(die) is not int or die < 0 or type(cap) is not int or cap < 0:
                 raise ModelingError(f"l2_capacity_invalid:{die!r}:{cap!r}")
@@ -613,16 +655,17 @@ class AdmissionMemoryView:
                 raise ModelingError("shared_l2_buffer_requires_one_die_owner")
             access = self.memory_access_for(die)
             self._granule_by_die[die] = (
-                getattr(access, "l2_sector_bytes", DEFAULT_L2_GRANULE_BYTES)
-                if granule_bytes is None else granule_bytes
+                (access.value.l2_sector_bytes if access.present else DEFAULT_L2_GRANULE_BYTES)
+                if not granule_bytes.present else granule_bytes.value
             )
             self._knee_curves_by_die[die] = (
-                curve or _p05_knee(sweeps.get(die, default_sweep), cap) or fallback_curve
+                curve or _p05_knee(ws_sweep_by_die.get(die, ws_sweep), cap) or fallback_curve
             )
             self._l2_capacity[die] = cap
             self._reserved[die] = {}
             self._active_streams[die] = set()
             self._active_keys[die] = set()
+            self._live_resident[die] = {}
             self._pending_writebacks[die] = []
         self._default_die = 0 if 0 in self._l2_capacity else next(iter(self._l2_capacity), 0)
         first_access = self.memory_access_for(self._default_die)
@@ -631,8 +674,8 @@ class AdmissionMemoryView:
             else memory_access
         )
         self.granule_bytes = (
-            getattr(self.memory_access, "l2_sector_bytes", DEFAULT_L2_GRANULE_BYTES)
-            if granule_bytes is None else granule_bytes
+            (self.memory_access.value.l2_sector_bytes if self.memory_access.present else DEFAULT_L2_GRANULE_BYTES)
+            if not granule_bytes.present else granule_bytes.value
         )
         if type(self.granule_bytes) is not int or self.granule_bytes < 1:
             raise ModelingError(f"l2_granule_invalid:{self.granule_bytes!r}")
@@ -642,7 +685,7 @@ class AdmissionMemoryView:
         """Return True when ``die`` is declared in this admission view."""
         return die in self._l2_capacity
 
-    def memory_access_for(self, die: int) -> MemoryAccessSpec | None:
+    def memory_access_for(self, die: int) -> Slot[MemoryAccessSpec]:
         return self._memory_access_by_die.get(die, self._memory_access_default)
 
     def write_allocate_for(self, die: int) -> bool:
@@ -670,17 +713,17 @@ class AdmissionMemoryView:
         dkey = (record.direction, record.die, record.allocation_id, record.tensor_version)
         slot = self._directional_hbm.get(dkey)
         if slot is None:
-            self._directional_hbm[dkey] = [
+            self._directional_hbm[dkey] = _DirectionalTotals(
                 cov, record.sector_bytes, record.dram_miss_bytes,
                 record.dram_sector_bytes, record.l2_hit_bytes, record.writeback,
-            ]
+            )
         else:
-            slot[0] = slot[0].union(cov)
-            slot[1] = min(slot[1], record.sector_bytes)
-            slot[2] += record.dram_miss_bytes
-            slot[3] += record.dram_sector_bytes
-            slot[4] += record.l2_hit_bytes
-            slot[5] = bool(slot[5] and record.writeback)
+            slot.coverage = slot.coverage.union(cov)
+            slot.sector_bytes = min(slot.sector_bytes, record.sector_bytes)
+            slot.dram_miss_bytes += record.dram_miss_bytes
+            slot.dram_sector_bytes += record.dram_sector_bytes
+            slot.l2_hit_bytes += record.l2_hit_bytes
+            slot.writeback = slot.writeback and record.writeback
 
     def record_writeback_coverage(
         self,
@@ -690,17 +733,13 @@ class AdmissionMemoryView:
         coverage: SectorCoverage,
         payload_bytes: int,
         *,
-        sector_bytes: int | None = None,
+        sector_bytes: Slot[int] = EMPTY_SLOT,
     ) -> None:
         """Record a dirty L2 eviction writeback as directional HBM write coverage."""
         if coverage.empty or payload_bytes <= 0:
             return
         spec = self.memory_access_for(die)
-        sec = (
-            sector_bytes
-            if sector_bytes is not None
-            else int(getattr(spec, "sector_bytes", DEFAULT_SECTOR_BYTES) or DEFAULT_SECTOR_BYTES)
-        )
+        sec = sector_bytes.value_or(spec.value.sector_bytes if spec.present else DEFAULT_SECTOR_BYTES)
         periodic_runs = tuple(
             AddressRun(pr.base_byte, pr.rows, pr.row_bytes, pr.stride_bytes)
             for pr in coverage.periodic
@@ -714,8 +753,8 @@ class AdmissionMemoryView:
                 sector_bytes=sec,
                 ranges=coverage.intervals,
                 address_runs=periodic_runs,
-                sector_coverage=coverage,
-                missed_coverage=coverage,
+                sector_coverage=Slot.of(coverage),
+                missed_coverage=Slot.of(coverage),
                 scale_intervals=coverage.scale_intervals,
                 dram_miss_bytes=int(payload_bytes),
                 dram_sector_bytes=_cov_bytes(coverage),
@@ -740,7 +779,7 @@ class AdmissionMemoryView:
             missed_cov = coverage if sub.empty else sub
         else:
             missed_cov = coverage
-        key = pattern.reuse_key
+        key = pattern.reuse_key.value if pattern.reuse_key.present else None
         die, alloc_id, ver = (
             (key.die, key.backing_allocation, key.tensor_version)
             if key is not None
@@ -761,8 +800,8 @@ class AdmissionMemoryView:
                 sector_bytes=sec,
                 ranges=missed_cov.intervals,
                 address_runs=periodic_runs,
-                sector_coverage=missed_cov,
-                missed_coverage=missed_cov,
+                sector_coverage=Slot.of(missed_cov),
+                missed_coverage=Slot.of(missed_cov),
                 scale_intervals=missed_cov.scale_intervals,
                 dram_miss_bytes=int(miss_bytes),
                 dram_sector_bytes=_cov_bytes(missed_cov),
@@ -773,14 +812,14 @@ class AdmissionMemoryView:
         )
 
     def directional_access_records(
-        self, die: int | None = None,
+        self, die: Slot[int] = EMPTY_SLOT,
     ) -> tuple[DirectionalAccessRecord, ...]:
         """Return canonical deduplicated directional HBM records per ``(dir, die, alloc, ver)``."""
         records: list[DirectionalAccessRecord] = []
         for (direction, rec_die, alloc_id, ver), slot in sorted(self._directional_hbm.items()):
-            if die is not None and rec_die != die:
+            if die.present and rec_die != die.value:
                 continue
-            cov: SectorCoverage = slot[0]
+            cov: SectorCoverage = slot.coverage
             periodic_runs = tuple(
                 AddressRun(pr.base_byte, pr.rows, pr.row_bytes, pr.stride_bytes)
                 for pr in cov.periodic
@@ -790,16 +829,16 @@ class AdmissionMemoryView:
                 die=rec_die,
                 allocation_id=alloc_id,
                 tensor_version=ver,
-                sector_bytes=slot[1],
+                sector_bytes=slot.sector_bytes,
                 ranges=cov.intervals,
                 address_runs=periodic_runs,
-                sector_coverage=cov,
-                missed_coverage=cov,
+                sector_coverage=Slot.of(cov),
+                missed_coverage=Slot.of(cov),
                 scale_intervals=cov.scale_intervals,
-                dram_miss_bytes=slot[2],
-                dram_sector_bytes=slot[3],
-                l2_hit_bytes=slot[4],
-                writeback=slot[5],
+                dram_miss_bytes=slot.dram_miss_bytes,
+                dram_sector_bytes=slot.dram_sector_bytes,
+                l2_hit_bytes=slot.l2_hit_bytes,
+                writeback=slot.writeback,
             ))
         return tuple(records)
 
@@ -825,11 +864,32 @@ class AdmissionMemoryView:
         self._active_stream_counts[die] = count
         return count
 
-    def residency_fingerprint(self, die: int | None = None) -> str:
+    def residency_snapshot(self, die: int, *, stride_bw_factor: float = 1.0) -> L2ResidencyState:
+        """Freeze the current physical L2 residency and queued dirty writeback."""
+        capacity = self.available_l2_bytes(die)
+        clean = dirty = 0
+        entries = []
+        for key, entry in self._live_resident[die].items():
+            resident = entry.resident_bytes
+            dirty_bytes = min(resident, _cov_bytes(entry.dirty_coverage)) if entry.dirty else 0
+            dirty += dirty_bytes
+            clean += resident - dirty_bytes
+            identity = f"{key.backing_allocation}:{entry.version}:{key.reuse_stream}"
+            if resident > dirty_bytes:
+                entries.append(L2SectorEntry(identity, False, resident - dirty_bytes))
+            if dirty_bytes:
+                entries.append(L2SectorEntry(identity, True, dirty_bytes))
+        return L2ResidencyState(
+            capacity, self._granule_by_die[die], clean, dirty,
+            sum(item.bytes for item in self._pending_writebacks[die]),
+            stride_bw_factor, self.write_allocate_for(die), self.residency_fingerprint(Slot.of(die)), tuple(entries),
+        )
+
+    def residency_fingerprint(self, die: Slot[int] = EMPTY_SLOT) -> str:
         """Fingerprint the admission state, including the order of LRU entries."""
         digest = sha256()
 
-        def record(*fields: object) -> None:
+        def record(*fields: Hashable | list[str] | list[tuple[str, int]]) -> None:
             digest.update(repr(fields).encode())
             digest.update(b"\n")
 
@@ -845,12 +905,15 @@ class AdmissionMemoryView:
             for interval in scale_intervals:
                 record("scale", interval)
 
-        record("arch", self.arch_id)
-        for key, users in sorted(self._template_key_users.items(), key=lambda pair: repr(pair[0])):
-            if die is None or die == key.die:
+        record("arch", self.arch_id.value if self.arch_id.present else "")
+        def key_order(pair: tuple[ReuseKey, int]) -> str:
+            return repr(pair[0])
+
+        for key, users in sorted(self._template_key_users.items(), key=key_order):
+            if not die.present or die.value == key.die:
                 record("template", key, users)
         for rank, capacity in sorted(self._l2_capacity.items()):
-            if die is not None and die != rank:
+            if die.present and die.value != rank:
                 continue
             record("die", rank, capacity, self._granule_by_die[rank],
                    self.memory_access_for(rank), self._knee_curves_by_die[rank],
@@ -863,24 +926,24 @@ class AdmissionMemoryView:
                 coverage(writeback.coverage.intervals or writeback.ranges,
                          writeback.coverage.periodic, writeback.coverage.scale_intervals)
         for key, entry in self._resident.items():
-            if die is not None and die != key.die:
+            if die.present and die.value != key.die:
                 continue
             record("resident", key, entry.version, entry.cache_policy, entry.working_set_bytes, entry.resident_bytes,
                    entry.evicted, entry.dirty, entry.has_future_reader, entry.private_workspace,
-                   entry.line_footprint_bytes, entry.read_admitted, entry.write_admitted)
-            if entry.resident_bands is not None:
-                coverage(entry.resident_bands.to_intervals(), (), entry.resident_scale_intervals)
+                   (entry.line_footprint_bytes.value if entry.line_footprint_bytes.present else None), entry.read_admitted, entry.write_admitted)
+            if entry.resident_bands.present:
+                coverage(entry.resident_bands.value.to_intervals(), (), entry.resident_scale_intervals)
             else:
-                intervals = entry.resident_intervals_mut
+                intervals = (entry.resident_intervals_mut.value if entry.resident_intervals_mut.present else None)
                 coverage(entry.resident_coverage.intervals if intervals is None else intervals,
                          entry.resident_coverage.periodic if intervals is None else (),
                          entry.resident_scale_intervals)
-            if entry.read_admitted_coverage is not None:
+            if entry.read_admitted_coverage.present:
                 record("read_admitted")
                 coverage(
-                    entry.read_admitted_coverage.intervals,
-                    entry.read_admitted_coverage.periodic,
-                    entry.read_admitted_coverage.scale_intervals,
+                    entry.read_admitted_coverage.value.intervals,
+                    entry.read_admitted_coverage.value.periodic,
+                    entry.read_admitted_coverage.value.scale_intervals,
                 )
             record("dirty")
             coverage(entry.dirty_coverage.intervals or entry.dirty_ranges,
@@ -906,10 +969,10 @@ class AdmissionMemoryView:
         granule = self._granule_by_die[die]
         return granule * (avail // (granule * n_active))
 
-    def _hit_fraction(self, working_set: int, capacity: int, *, die: int | None = None) -> float:
+    def _hit_fraction(self, working_set: int, capacity: int, *, die: int) -> float:
         if capacity <= 0:
             return 0.0
-        curve = self._knee_curves_by_die.get(self._default_die if die is None else die, ())
+        curve = self._knee_curves_by_die.get(die, ())
         if not curve:
             return float(working_set <= capacity)
         pressure = working_set / capacity
@@ -940,22 +1003,31 @@ class AdmissionMemoryView:
             entry.dirty = False
             entry.dirty_ranges = ()
             entry.dirty_coverage = SectorCoverage()
+        self._mark_evicted(entry)
+
+    def _mark_evicted(self, entry: _ResidentL2Entry) -> None:
         entry.evicted = True
+        self._live_resident[entry.key.die].pop(entry.key, None)
 
     def _touch_resident(self, entry: _ResidentL2Entry) -> None:
-        self._resident.pop(entry.key, None)
-        self._resident[entry.key] = entry
+        key = entry.key
+        self._resident.pop(key, None)
+        self._resident[key] = entry
+        # Keep the order of the live subset identical to the full history.
+        live = self._live_resident[key.die]
+        live.pop(key, None)
+        if not entry.evicted:
+            live[key] = entry
 
     def _eviction_victims(
-        self, die: int, eff: int, avail: int, *, protect_key: ReuseKey | None = None,
+        self, die: int, eff: int, avail: int, *, protect_key: Slot[ReuseKey] = EMPTY_SLOT,
     ) -> list[_ResidentL2Entry]:
         """Pure read-only LRU victim list matching exact over-capacity eviction rules."""
         smooth = bool(self._knee_curves_by_die[die])
+        residents = self._live_resident[die].values()
         oversized = False
         total_die = 0
-        for entry in self._resident.values():
-            if entry.key.die != die or entry.evicted:
-                continue
+        for entry in residents:
             if (entry.working_set_bytes > eff
                     and (entry.dirty or not smooth
                          or not self._hit_fraction(entry.working_set_bytes, eff, die=die))):
@@ -972,22 +1044,22 @@ class AdmissionMemoryView:
         evicted: set[ReuseKey] = set()
 
         def priority(entry: _ResidentL2Entry) -> tuple[int, bool]:
-            return _CACHE_EVICTION_ORDER[entry.cache_policy], entry.key == protect_key
+            return _CACHE_EVICTION_ORDER[entry.cache_policy], protect_key.present and entry.key == protect_key.value
 
         def charge(entry: _ResidentL2Entry) -> int:
             return (min(entry.working_set_bytes, avail)
                     if smooth and not entry.dirty else entry.working_set_bytes)
 
-        for entry in self._resident.values():
-            if (entry.key.die == die and not entry.evicted and entry.working_set_bytes > eff
+        for entry in residents:
+            if (entry.working_set_bytes > eff
                     and (entry.dirty or not smooth
                          or not self._hit_fraction(entry.working_set_bytes, eff, die=die))):
                 victims.append(entry)
                 evicted.add(entry.key)
         if not smooth:
             by_stream: dict[str, list[_ResidentL2Entry]] = {}
-            for entry in self._resident.values():
-                if entry.key.die == die and not entry.evicted and entry.key not in evicted:
+            for entry in residents:
+                if entry.key not in evicted:
                     by_stream.setdefault(entry.key.reuse_stream, []).append(entry)
             for entries in by_stream.values():
                 total = sum(e.working_set_bytes for e in entries)
@@ -997,10 +1069,7 @@ class AdmissionMemoryView:
                     victims.append(victim)
                     evicted.add(victim.key)
                     total -= victim.working_set_bytes
-        live = [
-            e for e in self._resident.values()
-            if e.key.die == die and not e.evicted and e.key not in evicted
-        ]
+        live = [entry for entry in residents if entry.key not in evicted]
         total_die = sum(map(charge, live))
         for victim in sorted(live, key=priority):
             if total_die <= avail:
@@ -1011,12 +1080,12 @@ class AdmissionMemoryView:
         return victims
 
     def _evict_over_capacity_known(
-        self, die: int, eff: int, avail: int, *, protect_key: ReuseKey | None = None,
+        self, die: int, eff: int, avail: int, *, protect_key: Slot[ReuseKey] = EMPTY_SLOT,
     ) -> None:
         for victim in self._eviction_victims(die, eff, avail, protect_key=protect_key):
             self._settle_eviction(victim)
 
-    def _evict_over_capacity(self, die: int, *, protect_key: ReuseKey | None = None) -> None:
+    def _evict_over_capacity(self, die: int, *, protect_key: Slot[ReuseKey] = EMPTY_SLOT) -> None:
         avail = self.available_l2_bytes(die)
         n_active = 1 if self._knee_curves_by_die[die] else max(1, self.active_stream_count(die))
         granule = self._granule_by_die[die]
@@ -1107,7 +1176,7 @@ class AdmissionMemoryView:
         return self.effective_l2_bytes(key.die)
 
     def resolve_reuse_key(
-        self, fallback: ReuseKey, *, write_allocate: bool | None = None,
+        self, fallback: ReuseKey, *, write_allocate: Slot[bool] = EMPTY_SLOT,
     ) -> ReuseKey:
         """Find the latest resident producer, then an active key for this allocation version."""
         identity = fallback.die, fallback.backing_allocation, fallback.tensor_version
@@ -1115,11 +1184,14 @@ class AdmissionMemoryView:
         def matches(key: ReuseKey) -> bool:
             return (key.die, key.backing_allocation, key.tensor_version) == identity
 
-        for key in reversed(self._resident):
+        for key in reversed(self._live_resident.get(fallback.die, {})):
             if matches(key) and self.is_resident(key, write_allocate=write_allocate):
                 return key
         active = self._active_keys.get(fallback.die, ())
-        return min((key for key in active if matches(key)), key=lambda key: key.reuse_stream, default=fallback)
+        def order(key: ReuseKey) -> str:
+            return key.reuse_stream
+
+        return min((key for key in active if matches(key)), key=order, default=fallback)
 
     def retain_template_key(self, key: ReuseKey) -> bool:
         """Share template-owned key lifetimes and leave caller-owned keys with the caller."""
@@ -1161,17 +1233,16 @@ class AdmissionMemoryView:
             self._active_stream_counts.pop(key.die, None)
         entry = self._resident.pop(key, None)
         if entry is not None:
+            self._live_resident[key.die].pop(key, None)
             entry.has_future_reader = False
             entry.dirty = False
 
-    def is_resident(self, key: ReuseKey, *, write_allocate: bool | None = None) -> bool:
+    def is_resident(self, key: ReuseKey, *, write_allocate: Slot[bool] = EMPTY_SLOT) -> bool:
         entry = self._resident.get(key)
         if entry is None or entry.evicted:
             return False
-        eff_wa = self.write_allocate_for(key.die) if write_allocate is None else bool(write_allocate)
-        if not eff_wa and not entry.private_workspace and not entry.read_admitted:
-            return False
-        return True
+        eff_wa = write_allocate.value_or(self.write_allocate_for(key.die))
+        return bool(eff_wa or entry.private_workspace or entry.read_admitted)
 
     @staticmethod
     def _coverage_hit_miss(
@@ -1204,11 +1275,10 @@ class AdmissionMemoryView:
         return granule * (avail // (granule * n_eff))
 
     def access_geometry(
-        self, pattern: MemoryAccessPattern, aligned_bytes: int | None = None,
+        self, pattern: MemoryAccessPattern, aligned: Slot[int] = EMPTY_SLOT,
     ) -> tuple[SectorCoverage, int]:
         """Return die-resolved sector coverage and L2 working-set footprint."""
-        if aligned_bytes is None:
-            aligned_bytes = pattern.runs.aligned_copy_bytes()
+        aligned_bytes = aligned.value if aligned.present else pattern.runs.aligned_copy_bytes()
         return self._geometry(pattern, aligned_bytes)
 
     def _geometry(self, pattern: MemoryAccessPattern, aligned_bytes: int) -> tuple[SectorCoverage, int]:
@@ -1217,23 +1287,23 @@ class AdmissionMemoryView:
         # for bytes that were never billed to dram_sector_bytes, while charging
         # capacity footprint at the SKU L2 line/sector allocation granule.
         coverage = plan.sector_coverage()
-        alloc_granule = plan.l2_line_bytes or plan.l2_sector_bytes
-        if alloc_granule and alloc_granule != plan.sector_bytes:
+        alloc_granule = plan.l2_line_bytes.value_or(plan.l2_sector_bytes.value_or(0))
+        if alloc_granule and alloc_granule != plan._resolved_sector_bytes():
             payload_span = (
                 plan.runs[0].sector_union_bytes(alloc_granule) if len(plan.runs) == 1
-                else _cov_payload_bytes(replace(plan, sector_bytes=alloc_granule, scale_bytes=0).sector_coverage())
+                else _cov_payload_bytes(replace(plan, sector_bytes=Slot.of(alloc_granule), scale_bytes=0).sector_coverage())
             )
-            scale_alloc = _measure_byte_intervals(plan.scale_sector_intervals(alloc_granule))
+            scale_alloc = _measure_byte_intervals(plan.scale_sector_intervals(Slot.of(alloc_granule)))
             span = payload_span + scale_alloc
         else:
             span = _cov_bytes(coverage)
-        reuse_distance = pattern.reuse_distance_bytes
+        reuse_distance = pattern.reuse_distance_bytes.value if pattern.reuse_distance_bytes.present else None
         base_ws = span if not coverage.empty else aligned_bytes
         return coverage, (base_ws if reuse_distance is None else max(reuse_distance, span))
 
     @staticmethod
-    def _footprint(coverage: SectorCoverage, line_bytes: int | None) -> int:
-        if line_bytes is None:
+    def _footprint(coverage: SectorCoverage, line_bytes: int) -> int:
+        if not line_bytes:
             return _cov_bytes(coverage)
         from ._periodic_stream import _aligned_intervals_bytes
         scale_fp = (
@@ -1242,35 +1312,35 @@ class AdmissionMemoryView:
         )
         if not coverage.periodic:
             return _aligned_intervals_bytes(coverage.intervals, line_bytes) + scale_fp
-        lines = AddressRunPlan(tuple(_coverage_runs(coverage)), sector_bytes=line_bytes)
+        lines = AddressRunPlan(tuple(_coverage_runs(coverage)), sector_bytes=Slot.of(line_bytes))
         return _cov_payload_bytes(lines.sector_coverage()) + scale_fp
 
     def _policy(self, pattern: MemoryAccessPattern) -> CachePolicy:
-        return (pattern.cache_policy if self.arch_id is None
-                else cache_policy_for_arch(self.arch_id, pattern.cache_policy))
+        return (pattern.cache_policy if not self.arch_id.present
+                else cache_policy_for_arch(self.arch_id.value, pattern.cache_policy))
 
-    def _key(self, pattern: MemoryAccessPattern, aligned_bytes: int) -> ReuseKey | None:
+    def _key(self, pattern: MemoryAccessPattern, aligned_bytes: int) -> Slot[ReuseKey]:
         if aligned_bytes <= 0 or self._policy(pattern) == _L2_CACHE_DISABLE:
-            return None
-        key = pattern.reuse_key
+            return EMPTY_SLOT
+        key = pattern.reuse_key.value if pattern.reuse_key.present else None
         if key is not None:
             if key.die != pattern.die:
                 raise ModelingError(f"reuse_key_die_mismatch:{key.die}!={pattern.die}")
             if key.die not in self._l2_capacity:
                 raise ModelingError(f"l2_die_undeclared:{key.die}")
-        return key
+        return Slot.of(key) if key is not None else EMPTY_SLOT
 
     def _existing(
         self, pattern: MemoryAccessPattern, key: ReuseKey, eff: int, *, preview: bool,
-    ) -> _ResidentL2Entry | None:
+    ) -> Slot[_ResidentL2Entry]:
         entry = self._resident.get(key)
         if entry is None or entry.evicted or entry.version != pattern.version:
-            return None
+            return EMPTY_SLOT
         if preview and key not in self._active_keys[key.die]:
             avail = max(0, self._l2_capacity[key.die] - self.reserved_bytes(key.die))
             if any(entry is victim for victim in self._eviction_victims(key.die, eff, avail)):
-                return None
-        return entry
+                return EMPTY_SLOT
+        return Slot.of(entry)
 
     def _classify_access_with_overlap(
         self,
@@ -1279,43 +1349,43 @@ class AdmissionMemoryView:
         eff: int,
         coverage: SectorCoverage,
         working_set: int,
-        entry: _ResidentL2Entry | None,
+        entry: Slot[_ResidentL2Entry],
         *,
         write_allocate: bool = True,
-    ) -> tuple[int, int, int | None]:
-        """Return ``(hit, miss, overlap_bytes_or_None)`` using one overlap scan."""
+    ) -> tuple[int, int, Slot[int]]:
+        """Return ``(hit, miss, cached_overlap)`` using one overlap scan."""
         if eff <= 0:
-            return 0, aligned_bytes, None
+            return 0, aligned_bytes, EMPTY_SLOT
         if pattern.direction == "read":
-            if entry is None:
-                return 0, aligned_bytes, None
-            live_entry = entry
+            if not entry.present:
+                return 0, aligned_bytes, EMPTY_SLOT
+            live_entry = entry.value
             if not write_allocate and not live_entry.private_workspace:
                 has_dirty = live_entry.dirty and not live_entry.dirty_coverage.empty
                 if not live_entry.read_admitted and not has_dirty:
-                    return 0, aligned_bytes, 0
-                if live_entry.read_admitted_coverage is not None or not live_entry.read_admitted:
+                    return 0, aligned_bytes, Slot.of(0)
+                if live_entry.read_admitted_coverage.present or not live_entry.read_admitted:
                     read_cov = live_entry.read_eligible_coverage()
                     if read_cov.empty:
-                        return 0, aligned_bytes, 0
+                        return 0, aligned_bytes, Slot.of(0)
                     fraction = self._hit_fraction(max(working_set, live_entry.working_set_bytes), eff, die=pattern.die)
                     if not fraction:
-                        return 0, aligned_bytes, None
+                        return 0, aligned_bytes, EMPTY_SLOT
                     plan = _access_plan(pattern.runs, self.memory_access_for(pattern.die))
                     read_payload = _payload_only(read_cov)
                     if len(plan.runs) == 1 and not coverage.scale_intervals:
                         req_b = _cov_payload_bytes(coverage)
                         ov_b = 0 if req_b <= 0 else _cov_overlap(coverage, read_payload)
                         if ov_b <= 0:
-                            return 0, aligned_bytes, None
+                            return 0, aligned_bytes, EMPTY_SLOT
                         if ov_b >= req_b:
                             hit = aligned_bytes if fraction == 1.0 else round(aligned_bytes * fraction)
-                            return hit, aligned_bytes - hit, None
+                            return hit, aligned_bytes - hit, EMPTY_SLOT
                     hit = _plan_hit_bytes(
                         plan,
                         lambda rc: _cov_overlap(rc, read_payload),
                         lambda lo, hi: _cov_overlap(
-                            SectorCoverage(intervals=((lo, hi),), _canonical=True), read_payload,
+                            SectorCoverage(intervals=((lo, hi),)), read_payload,
                         ),
                         read_cov.scale_intervals,
                         aligned_bytes,
@@ -1323,21 +1393,21 @@ class AdmissionMemoryView:
                     if fraction != 1.0:
                         hit = round(hit * fraction)
                     hit = max(0, min(aligned_bytes, hit))
-                    return hit, aligned_bytes - hit, None
+                    return hit, aligned_bytes - hit, EMPTY_SLOT
             fraction = self._hit_fraction(max(working_set, live_entry.working_set_bytes), eff, die=pattern.die)
             if not fraction:
-                return 0, aligned_bytes, None
+                return 0, aligned_bytes, EMPTY_SLOT
             plan = _access_plan(pattern.runs, self.memory_access_for(pattern.die))
-            ov_cached: int | None = None
+            ov_cached: Slot[int] = EMPTY_SLOT
             if len(plan.runs) == 1 and not coverage.scale_intervals:
                 req_b = _cov_payload_bytes(coverage)
                 ov_b = 0 if req_b <= 0 else _entry_payload_overlap_bytes(coverage, live_entry)
                 if ov_b <= 0:
-                    return 0, aligned_bytes, 0
+                    return 0, aligned_bytes, Slot.of(0)
                 if ov_b >= req_b:
                     hit = aligned_bytes if fraction == 1.0 else round(aligned_bytes * fraction)
-                    return hit, aligned_bytes - hit, ov_b
-                ov_cached = ov_b
+                    return hit, aligned_bytes - hit, Slot.of(ov_b)
+                ov_cached = Slot.of(ov_b)
             hit = _plan_hit_bytes(
                 plan,
                 lambda rc: _entry_payload_overlap_bytes(rc, live_entry),
@@ -1351,9 +1421,9 @@ class AdmissionMemoryView:
             return hit, aligned_bytes - hit, ov_cached
         if (pattern.visibility.private_workspace and not pattern.visibility.live_out
                 and working_set <= eff
-                and not (self.arch_id is None and pattern.cache_policy == CACHE_POLICY_LAST_USE)):
-            return aligned_bytes, 0, None
-        return 0, aligned_bytes, None
+                and not (not self.arch_id.present and pattern.cache_policy == CACHE_POLICY_LAST_USE)):
+            return aligned_bytes, 0, EMPTY_SLOT
+        return 0, aligned_bytes, EMPTY_SLOT
 
     def _classify_access(
         self,
@@ -1362,7 +1432,7 @@ class AdmissionMemoryView:
         eff: int,
         coverage: SectorCoverage,
         working_set: int,
-        entry: _ResidentL2Entry | None,
+        entry: Slot[_ResidentL2Entry],
         *,
         write_allocate: bool = True,
     ) -> tuple[int, int]:
@@ -1376,22 +1446,22 @@ class AdmissionMemoryView:
     def preview_access(
         self,
         pattern: MemoryAccessPattern,
-        aligned_bytes: int | None = None,
+        aligned: Slot[int] = EMPTY_SLOT,
         *,
-        write_allocate: bool | None = None,
+        write_allocate: Slot[bool] = EMPTY_SLOT,
     ) -> tuple[int, int]:
         """Pure read-only addressed hit and miss copy bytes."""
-        if aligned_bytes is None:
-            aligned_bytes = pattern.runs.aligned_copy_bytes()
-        key = self._key(pattern, aligned_bytes)
-        if key is None:
+        aligned_bytes = aligned.value if aligned.present else pattern.runs.aligned_copy_bytes()
+        reuse = self._key(pattern, aligned_bytes)
+        if not reuse.present:
             return 0, max(0, aligned_bytes)
+        key = reuse.value
         eff = self._preview_effective_l2(key)
         if eff <= 0:
             return 0, aligned_bytes
         coverage, working_set = self._geometry(pattern, aligned_bytes)
         entry = self._existing(pattern, key, eff, preview=True)
-        eff_wa = self.write_allocate_for(key.die) if write_allocate is None else bool(write_allocate)
+        eff_wa = write_allocate.value_or(self.write_allocate_for(key.die))
         return self._classify_access(
             pattern, aligned_bytes, eff, coverage, working_set, entry,
             write_allocate=eff_wa,
@@ -1400,39 +1470,37 @@ class AdmissionMemoryView:
     def resident_coverage_for(
         self,
         pattern: MemoryAccessPattern,
-        aligned_bytes: int | None = None,
+        aligned: Slot[int] = EMPTY_SLOT,
         *,
-        write_allocate: bool | None = None,
+        write_allocate: Slot[bool] = EMPTY_SLOT,
     ) -> SectorCoverage:
         """Return eligible address coverage before applying any statistical spill."""
-        if aligned_bytes is None:
-            aligned_bytes = pattern.runs.aligned_copy_bytes()
-        key = self._key(pattern, aligned_bytes)
-        if key is not None and pattern.direction == "read":
+        aligned_bytes = aligned.value if aligned.present else pattern.runs.aligned_copy_bytes()
+        reuse = self._key(pattern, aligned_bytes)
+        if reuse.present and pattern.direction == "read":
+            key = reuse.value
             eff = self._preview_effective_l2(key)
             if eff <= 0:
                 return SectorCoverage()
             existing = self._existing(pattern, key, eff, preview=True)
-            if existing is not None:
+            if existing.present:
                 coverage, working_set = self._geometry(pattern, aligned_bytes)
                 if not coverage.empty and self._hit_fraction(
-                    max(working_set, existing.working_set_bytes), eff, die=key.die,
+                    max(working_set, existing.value.working_set_bytes), eff, die=key.die,
                 ):
-                    eff_wa = self.write_allocate_for(key.die) if write_allocate is None else bool(write_allocate)
-                    return existing.coverage_snapshot() if eff_wa else existing.read_eligible_coverage()
+                    eff_wa = write_allocate.value_or(self.write_allocate_for(key.die))
+                    return existing.value.coverage_snapshot() if eff_wa else existing.value.read_eligible_coverage()
         return SectorCoverage()
 
     def resident_intervals_for(
         self,
         pattern: MemoryAccessPattern,
-        aligned_bytes: int | None = None,
+        aligned: Slot[int] = EMPTY_SLOT,
         *,
-        write_allocate: bool | None = None,
+        write_allocate: Slot[bool] = EMPTY_SLOT,
     ) -> tuple[tuple[int, int], ...]:
         """Return currently resident L2 sector intervals applicable to ``pattern``."""
-        if aligned_bytes is None:
-            aligned_bytes = pattern.runs.aligned_copy_bytes()
-        res_cov = self.resident_coverage_for(pattern, aligned_bytes, write_allocate=write_allocate)
+        res_cov = self.resident_coverage_for(pattern, aligned, write_allocate=write_allocate)
         if not res_cov.intervals and not res_cov.periodic:
             return ()
         plan = _access_plan(pattern.runs, self.memory_access_for(pattern.die))
@@ -1451,18 +1519,16 @@ class AdmissionMemoryView:
     def miss_intervals(
         self,
         pattern: MemoryAccessPattern,
-        aligned_bytes: int | None = None,
+        aligned: Slot[int] = EMPTY_SLOT,
         *,
-        write_allocate: bool | None = None,
+        write_allocate: Slot[bool] = EMPTY_SLOT,
     ) -> tuple[tuple[int, int], ...]:
         """Return exact missed sector byte intervals for ``pattern`` against current L2."""
-        if aligned_bytes is None:
-            aligned_bytes = pattern.runs.aligned_copy_bytes()
         plan = _access_plan(pattern.runs, self.memory_access_for(pattern.die))
         req_cov = plan.sector_coverage()
         if not req_cov.intervals and not req_cov.periodic:
             return ()
-        res_cov = self.resident_coverage_for(pattern, aligned_bytes, write_allocate=write_allocate)
+        res_cov = self.resident_coverage_for(pattern, aligned, write_allocate=write_allocate)
         if not req_cov.periodic and not res_cov.periodic:
             return _subtract_byte_intervals(req_cov.intervals, res_cov.intervals) if res_cov.intervals else req_cov.intervals
         if not res_cov.intervals and not res_cov.periodic:
@@ -1475,11 +1541,10 @@ class AdmissionMemoryView:
         return _materialize_runs(cold)
 
     def admit_access(
-        self, pattern: MemoryAccessPattern, aligned_bytes: int | None = None,
+        self, pattern: MemoryAccessPattern, aligned: Slot[int] = EMPTY_SLOT,
     ) -> tuple[int, int]:
         """Classify copy bytes and update exact address coverage and LRU state."""
-        if aligned_bytes is None:
-            aligned_bytes = pattern.runs.aligned_copy_bytes()
+        aligned_bytes = aligned.value if aligned.present else pattern.runs.aligned_copy_bytes()
         hit, miss, _ = self._admit_access_with_prior(pattern, aligned_bytes)
         return hit, miss
 
@@ -1499,10 +1564,10 @@ class AdmissionMemoryView:
         merged_span = existing.resident_bytes + resident_span - overlap
         spec = self.memory_access_for(pattern.die)
         line = (
-            pattern.runs.l2_line_bytes or getattr(spec, "l2_line_bytes", None)
-            or pattern.runs.l2_sector_bytes or getattr(spec, "l2_sector_bytes", None)
+            pattern.runs.l2_line_bytes.value_or(0) or (spec.value.l2_line_bytes if spec.present else None)
+            or pattern.runs.l2_sector_bytes.value_or(0) or (spec.value.l2_sector_bytes if spec.present else None)
         )
-        if line == pattern.runs.sector_bytes:
+        if line == pattern.runs._resolved_sector_bytes():
             line = None
         scale_fp = (
             _aligned_intervals_bytes(merged_scale_ivs, line)
@@ -1510,18 +1575,20 @@ class AdmissionMemoryView:
         )
         can_list_merge = (
             not coverage.periodic
-            and (existing.resident_intervals_mut is not None or not existing.resident_coverage.periodic)
+            and (existing.resident_intervals_mut.present or not existing.resident_coverage.periodic)
         )
         if can_list_merge:
             from ._periodic_stream import _plan_canonical_list_merge
-            ivs = existing.resident_intervals_mut
+            ivs = (existing.resident_intervals_mut.value if existing.resident_intervals_mut.present else None)
             if ivs is None:
                 ivs = list(existing.resident_coverage.intervals)
-                existing.resident_intervals_mut = ivs
+                existing.resident_intervals_mut = Slot.of(ivs)
             lo_idx, hi_idx, merged_mid, new_fp = _plan_canonical_list_merge(
-                ivs, coverage.intervals, existing.line_footprint_bytes, line,
+                ivs, coverage.intervals,
+                existing.line_footprint_bytes,
+                Slot.of(line) if line else EMPTY_SLOT,
             )
-            payload_fp = (merged_span - merged_scale_bytes) if new_fp is None else new_fp
+            payload_fp = new_fp.value_or(merged_span - merged_scale_bytes)
             footprint = payload_fp + scale_fp
             merged_ws = max(existing.working_set_bytes, working_set, footprint)
             if not (self._hit_fraction(merged_ws, eff, die=pattern.die)
@@ -1529,7 +1596,7 @@ class AdmissionMemoryView:
                 return False
             prior_read_cov = (
                 existing.coverage_snapshot()
-                if (not read and existing.read_admitted and existing.read_admitted_coverage is None)
+                if (not read and existing.read_admitted and not existing.read_admitted_coverage.present)
                 else None
             )
             ivs[lo_idx:hi_idx] = merged_mid
@@ -1543,7 +1610,7 @@ class AdmissionMemoryView:
             else:
                 existing.write_admitted = True
                 if prior_read_cov is not None:
-                    existing.read_admitted_coverage = prior_read_cov
+                    existing.read_admitted_coverage = Slot.of(prior_read_cov)
             if dirty:
                 existing.dirty = True
                 existing.dirty_coverage = existing.dirty_coverage.union(dirty_cov)
@@ -1552,29 +1619,29 @@ class AdmissionMemoryView:
             return True
         base_cov = existing.coverage_snapshot()
         merged = base_cov.union(coverage) if line else None
-        footprint = self._footprint(merged, line) if merged is not None else merged_span
+        footprint = self._footprint(merged, line or 0) if merged is not None else merged_span
         merged_ws = max(existing.working_set_bytes, working_set, footprint)
         if not (self._hit_fraction(merged_ws, eff, die=pattern.die)
                 if read and not existing.dirty else merged_ws <= eff):
             return False
         prior_read_cov = (
             base_cov
-            if (not read and existing.read_admitted and existing.read_admitted_coverage is None)
+            if (not read and existing.read_admitted and not existing.read_admitted_coverage.present)
             else None
         )
-        existing.resident_intervals_mut = None
+        existing.resident_intervals_mut = EMPTY_SLOT
         existing.resident_coverage = base_cov.union(coverage) if merged is None else merged
         existing.working_set_bytes = merged_ws
         existing.resident_bytes = merged_span
         existing.resident_scale_intervals = merged_scale_ivs
-        existing.line_footprint_bytes = (footprint - scale_fp) if line else None
+        existing.line_footprint_bytes = Slot.of(footprint - scale_fp) if line else EMPTY_SLOT
         existing.cache_policy = pattern.cache_policy
         if read:
             existing.mark_read_coverage(coverage)
         else:
             existing.write_admitted = True
             if prior_read_cov is not None:
-                existing.read_admitted_coverage = prior_read_cov
+                existing.read_admitted_coverage = Slot.of(prior_read_cov)
         if dirty:
             existing.dirty = True
             existing.dirty_coverage = existing.dirty_coverage.union(dirty_cov)
@@ -1584,11 +1651,11 @@ class AdmissionMemoryView:
 
     def _try_merge_strided_band(
         self, existing: _ResidentL2Entry, die: int, eff: int, avail: int, key: ReuseKey,
-        stride: int, line: int | None, r_lo: int, r_hi: int, c_lo: int, c_hi: int,
+        stride: int, line: int, r_lo: int, r_hi: int, c_lo: int, c_hi: int,
         working_set: int, merged_span: int, policy: CachePolicy,
     ) -> bool:
         """Attempt exact in-place strided-band merge; return True if merged into ``existing``."""
-        eb = existing.resident_bands
+        eb = existing.resident_bands.value if existing.resident_bands.present else None
         assert eb is not None
         if existing.dirty:
             if merged_span > eff:
@@ -1596,7 +1663,7 @@ class AdmissionMemoryView:
         elif not self._hit_fraction(merged_span, eff, die=die):
             return False
         line_aligned = bool(line and stride % line == 0 and c_lo % line == 0 and c_hi % line == 0)
-        if not line or (eb.line_aligned_to == line and line_aligned):
+        if not line or ((eb.line_aligned_to.value if eb.line_aligned_to.present else None) == line and line_aligned):
             payload_fp = merged_span
             merged_ws = max(existing.working_set_bytes, working_set, payload_fp)
             can_merge = (
@@ -1607,7 +1674,7 @@ class AdmissionMemoryView:
                 return False
             eb.merge_inplace(r_lo, r_hi, c_lo, c_hi)
             if not line_aligned:
-                eb.line_aligned_to = None
+                eb.line_aligned_to = EMPTY_SLOT
         elif stride % line == 0:
             lo_idx, hi_idx, mid, payload_fp = eb.plan_merge_slice(r_lo, r_hi, c_lo, c_hi, line)
             merged_ws = max(existing.working_set_bytes, working_set, payload_fp)
@@ -1618,8 +1685,8 @@ class AdmissionMemoryView:
             if not can_merge:
                 return False
             eb.bands[lo_idx:hi_idx] = mid
-            eb.line_aligned_to = None
-            eb.aligned_cache = (line, payload_fp)
+            eb.line_aligned_to = EMPTY_SLOT
+            eb.aligned_cache = Slot.of((line, payload_fp))
         else:
             from ._periodic_stream import _strided_bands_aligned_bytes
 
@@ -1633,65 +1700,67 @@ class AdmissionMemoryView:
             if not can_merge:
                 return False
             eb.bands = new_bands
-            eb.line_aligned_to = None
-            eb.aligned_cache = None
+            eb.line_aligned_to = EMPTY_SLOT
+            eb.aligned_cache = EMPTY_SLOT
         existing.working_set_bytes = merged_ws
         existing.resident_bytes = merged_span
-        existing.line_footprint_bytes = payload_fp if line else None
+        existing.line_footprint_bytes = Slot.of(payload_fp) if line else EMPTY_SLOT
         existing.cache_policy = policy
         self._touch_resident(existing)
-        self._evict_over_capacity_known(die, eff, avail, protect_key=key)
+        self._evict_over_capacity_known(die, eff, avail, protect_key=Slot.of(key))
         return True
 
     def _admit_strided_band_read(
         self, pattern: MemoryAccessPattern, aligned_bytes: int, key: ReuseKey, eff: int,
-    ) -> tuple[int, int, SectorCoverage] | None:
+    ) -> Slot[tuple[int, int, SectorCoverage]]:
         """O(bands) exact read admission for single-run strided 2D row bands."""
         spec = self.memory_access_for(pattern.die)
         plan = _access_plan(pattern.runs, spec)
         if len(plan.runs) != 1 or plan.scale_bytes:
-            return None
+            return EMPTY_SLOT
         sec = _plan_sector_bytes(plan)
-        line = plan.l2_line_bytes or plan.l2_sector_bytes
+        line = plan.l2_line_bytes.value_or(plan.l2_sector_bytes.value_or(0))
         if line == sec:
-            line = None
+            line = 0
         from ._periodic_stream import _band_aligned_bytes, _strided_band_from_run, _StridedBandSet
-        band = _strided_band_from_run(plan.runs[0], sec, line, _MAX_EXPLICIT_SECTOR_INTERVALS)
-        if band is None:
-            return None
-        stride, _, r_lo, r_hi, c_lo, c_hi = band
+        band = _strided_band_from_run(plan.runs[0], sec, Slot.of(line) if line else EMPTY_SLOT, _MAX_EXPLICIT_SECTOR_INTERVALS)
+        if not band.present:
+            return EMPTY_SLOT
+        stride, _, r_lo, r_hi, c_lo, c_hi = band.value
         n_rows = r_hi - r_lo
-        existing = self._existing(pattern, key, eff, preview=False)
+        resident = self._existing(pattern, key, eff, preview=False)
+        existing = resident.value if resident.present else None
         if existing is None:
             if n_rows <= 1:
-                return None
+                return EMPTY_SLOT
         else:
-            eb = existing.resident_bands
+            eb = existing.resident_bands.value if existing.resident_bands.present else None
             if (
                 eb is None or eb.stride != stride or eb.sector_bytes != sec
                 or existing.resident_scale_intervals
                 or not existing.read_admitted
-                or existing.read_admitted_coverage is not None
+                or existing.read_admitted_coverage.present
             ):
-                return None
+                return EMPTY_SLOT
         resident_span = n_rows * (c_hi - c_lo)
         line_aligned = bool(line and stride % line == 0 and c_lo % line == 0 and c_hi % line == 0)
         span = resident_span if (not line or line_aligned) else _band_aligned_bytes(r_lo, r_hi, stride, ((c_lo, c_hi),), line)
-        rd = pattern.reuse_distance_bytes
+        rd = pattern.reuse_distance_bytes.value if pattern.reuse_distance_bytes.present else None
         working_set = span if rd is None else (rd if rd > span else span)
         hit, miss, ov_b = 0, aligned_bytes, 0
         prior_out = SectorCoverage()
         if eff > 0 and existing is not None:
             ws_eff = working_set if working_set >= existing.working_set_bytes else existing.working_set_bytes
             fraction = self._hit_fraction(ws_eff, eff, die=pattern.die)
-            if fraction:
-                ov_b = existing.resident_bands.overlap_rect(r_lo, r_hi, c_lo, c_hi)
+            bands = existing.resident_bands.value if existing.resident_bands.present else None
+            if fraction and bands is not None:
+                ov_b = bands.overlap_rect(r_lo, r_hi, c_lo, c_hi)
                 if ov_b >= resident_span:
                     hit = aligned_bytes if fraction == 1.0 else round(aligned_bytes * fraction)
                     miss = aligned_bytes - hit
                 elif ov_b > 0:
                     hit = _plan_hit_bytes(
-                        plan, lambda _rc: ov_b, existing.resident_bands.overlap_interval, (), aligned_bytes,
+                        plan, lambda _rc: ov_b, bands.overlap_interval, (), aligned_bytes,
                     )
                     if fraction != 1.0:
                         hit = round(hit * fraction)
@@ -1700,28 +1769,28 @@ class AdmissionMemoryView:
                 if hit > 0 and miss > 0:
                     prior_out = existing.coverage_snapshot()
         self._last_prior_coverage = prior_out
-        legacy_last = self.arch_id is None and pattern.cache_policy == CACHE_POLICY_LAST_USE
+        legacy_last = not self.arch_id.present and pattern.cache_policy == CACHE_POLICY_LAST_USE
         if legacy_last and existing is not None and eff > 0 and working_set <= eff:
             if not existing.dirty:
-                existing.evicted = True
-            return hit, miss, prior_out
+                self._mark_evicted(existing)
+            return Slot.of((hit, miss, prior_out))
         previous = self._resident.get(key)
         if eff <= 0 or legacy_last or not self._hit_fraction(working_set, eff, die=key.die):
             if previous is not None and not previous.evicted:
                 self._settle_eviction(previous)
-            return hit, miss, prior_out
+            return Slot.of((hit, miss, prior_out))
         avail = self.available_l2_bytes(key.die)
         if existing is not None:
             if not miss:
                 existing.cache_policy = pattern.cache_policy
                 self._touch_resident(existing)
-                return hit, miss, prior_out
+                return Slot.of((hit, miss, prior_out))
             if self._try_merge_strided_band(
-                existing, key.die, eff, avail, key, stride, line,
+                existing, key.die, eff, avail, key, stride, line or 0,
                 r_lo, r_hi, c_lo, c_hi, working_set,
                 existing.resident_bytes + resident_span - ov_b, pattern.cache_policy,
             ):
-                return hit, miss, prior_out
+                return Slot.of((hit, miss, prior_out))
         if previous is not None and not previous.evicted:
             self._settle_eviction(previous)
         if n_rows > 1:
@@ -1729,47 +1798,47 @@ class AdmissionMemoryView:
                 key=key, working_set_bytes=working_set, version=pattern.version,
                 dirty=False, private_workspace=pattern.visibility.private_workspace,
                 resident_coverage=SectorCoverage(), resident_bytes=resident_span,
-                cache_policy=pattern.cache_policy, line_footprint_bytes=None,
-                resident_bands=_StridedBandSet(
+                cache_policy=pattern.cache_policy, line_footprint_bytes=EMPTY_SLOT,
+                resident_bands=Slot.of(_StridedBandSet(
                     stride, sec, [(r_lo, r_hi, ((c_lo, c_hi),))],
-                    line if line_aligned else None,
-                    (line, span) if (line and stride % line == 0) else None,
-                ),
+                    Slot.of(line) if line is not None and line_aligned else EMPTY_SLOT,
+                    Slot.of((line, span)) if line and stride % line == 0 else EMPTY_SLOT,
+                )),
             )
         else:
             iv = (r_lo * stride + c_lo, r_lo * stride + c_hi)
             fresh = _ResidentL2Entry(
                 key=key, working_set_bytes=working_set, version=pattern.version,
                 dirty=False, private_workspace=pattern.visibility.private_workspace,
-                resident_coverage=SectorCoverage(intervals=(iv,), _canonical=True, _bytes=resident_span),
+                resident_coverage=SectorCoverage(intervals=(iv,)),
                 resident_bytes=resident_span, cache_policy=pattern.cache_policy,
-                line_footprint_bytes=None,
+                line_footprint_bytes=EMPTY_SLOT,
             )
         self._touch_resident(fresh)
-        self._evict_over_capacity_known(key.die, eff, avail, protect_key=key)
-        return hit, miss, prior_out
+        self._evict_over_capacity_known(key.die, eff, avail, protect_key=Slot.of(key))
+        return Slot.of((hit, miss, prior_out))
 
     def _preview_rect_existing(
         self, die: int, key: ReuseKey, version: int, eff: int, avail: int, already_active: bool,
-    ) -> _ResidentL2Entry | None:
+    ) -> Slot[_ResidentL2Entry]:
         """Purely resolve post-activation resident entry without mutating ``self``."""
         existing = self._resident.get(key)
         if existing is None or existing.evicted or existing.version != version:
-            return None
+            return EMPTY_SLOT
         if not already_active and any(existing is v for v in self._eviction_victims(die, eff, avail)):
-            return None
-        return existing
+            return EMPTY_SLOT
+        return Slot.of(existing)
 
     def _folded_read_ws_on_plateau(
         self,
-        die: int, eff: int, entry_ws: int, reuse_dist: int | None,
+        die: int, eff: int, entry_ws: int, reuse_dist: Slot[int],
         is_contiguous: bool, base0: int, rows: int, row_bytes: int, stride: int,
-        sec: int, line: int | None, disp: int, k_cov: int,
+        sec: int, line: int, disp: int, k_cov: int,
     ) -> bool:
         """Verify every translated period ``0..k_cov-1`` stays strictly on ``hit_fraction == 1.0``."""
         if k_cov <= 0:
             return False
-        if line is None or disp == 0 or disp % line == 0:
+        if not line or disp == 0 or disp % line == 0:
             samples = 1
         else:
             period = line // math.gcd(abs(disp), line)
@@ -1786,9 +1855,9 @@ class AdmissionMemoryView:
                 s_hi = ((bj + logical_bytes + sec - 1) // sec) * sec
                 span = ((((s_hi + line - 1) // line) - (s_lo // line)) * line) if line else (s_hi - s_lo)
             else:
-                band = _strided_band_from_ints(bj, rows, row_bytes, stride, sec, line, _MAX_EXPLICIT_SECTOR_INTERVALS)
-                if band is not None:
-                    _, _, r_lo, r_hi, c_lo, c_hi = band
+                band = _strided_band_from_ints(bj, rows, row_bytes, stride, sec, Slot.of(line) if line else EMPTY_SLOT, _MAX_EXPLICIT_SECTOR_INTERVALS)
+                if band.present:
+                    _, _, r_lo, r_hi, c_lo, c_hi = band.value
                     span = (
                         rows * (c_hi - c_lo)
                         if (not line or (stride % line == 0 and c_lo % line == 0 and c_hi % line == 0))
@@ -1797,7 +1866,7 @@ class AdmissionMemoryView:
                 else:
                     run_j = AddressRun(bj, rows, row_bytes, stride, "RowMajor")
                     span = run_j.sector_union_bytes(line if line else sec)
-            ws_j = span if reuse_dist is None else max(reuse_dist, span)
+            ws_j = max(reuse_dist.value_or(span), span)
             ws_eff = ws_j if ws_j >= entry_ws else entry_ws
             if (self._hit_fraction(ws_j, eff, die=die) != 1.0
                     or self._hit_fraction(ws_eff, eff, die=die) != 1.0):
@@ -1816,7 +1885,8 @@ class AdmissionMemoryView:
         aligned = pattern.runs.aligned_copy_bytes()
         if aligned <= 0:
             return 0
-        key = self._key(pattern, aligned)
+        reuse = self._key(pattern, aligned)
+        key = reuse.value if reuse.present else None
         if key is None or key not in self._active_keys[key.die] or self._pending_writebacks.get(key.die):
             return 0
         die = key.die
@@ -1827,23 +1897,23 @@ class AdmissionMemoryView:
         if (entry is None or entry.evicted or entry.version != pattern.version
                 or entry.dirty or entry.private_workspace
                 or entry.cache_policy != _NORMAL_CACHE_POLICY
-                or not entry.read_admitted or entry.read_admitted_coverage is not None
+                or not entry.read_admitted or entry.read_admitted_coverage.present
                 or entry.resident_scale_intervals):
             return 0
         if self._hit_fraction(entry.working_set_bytes, eff, die=die) != 1.0:
             return 0
         plan = _access_plan(pattern.runs, self.memory_access_for(die))
-        if len(plan.runs) != 1 or plan.scale_bytes != 0 or plan.scale_base_byte is not None:
+        if len(plan.runs) != 1 or plan.scale_bytes != 0 or plan.scale_base_byte.present:
             return 0
         run = plan.runs[0]
         if (run.rows <= 0 or run.row_bytes <= 0 or run.stride_bytes < run.row_bytes
                 or run.rows > _MAX_EXPLICIT_SECTOR_INTERVALS or run.layout in _SCATTER_LAYOUTS):
             return 0
-        sec = plan.sector_bytes
-        line = plan.l2_line_bytes or plan.l2_sector_bytes
+        sec = _plan_sector_bytes(plan)
+        line = plan.l2_line_bytes.value_or(plan.l2_sector_bytes.value_or(0))
         if line == sec:
-            line = None
-        if line is not None and line < sec:
+            line = 0
+        if line and line < sec:
             return 0
         if disp != 0 and disp % sec != 0:
             return 0
@@ -1852,16 +1922,16 @@ class AdmissionMemoryView:
         if k_lim <= 0:
             return 0
         is_contiguous = rows == 1 or stride == row_bytes
-        if entry.resident_bands is not None:
+        if entry.resident_bands.present:
             if is_contiguous:
                 return 0
             from ._periodic_stream import _strided_band_from_ints
 
-            band0 = _strided_band_from_ints(base0, rows, row_bytes, stride, sec, line, _MAX_EXPLICIT_SECTOR_INTERVALS)
-            eb = entry.resident_bands
-            if band0 is None or eb.stride != stride or eb.sector_bytes != sec:
+            band0 = _strided_band_from_ints(base0, rows, row_bytes, stride, sec, Slot.of(line) if line else EMPTY_SLOT, _MAX_EXPLICIT_SECTOR_INTERVALS)
+            eb = entry.resident_bands.value
+            if not band0.present or eb.stride != stride or eb.sector_bytes != sec:
                 return 0
-            _, _, r_lo, r_hi, c_lo, c_hi = band0
+            _, _, r_lo, r_hi, c_lo, c_hi = band0.value
             if disp == 0 or disp % stride == 0:
                 k_cov = _strided_band_row_shift_periods(eb, r_lo, r_hi, c_lo, c_hi, disp // stride, k_lim)
             else:
@@ -1870,8 +1940,8 @@ class AdmissionMemoryView:
                 )
         else:
             ivs = (
-                entry.resident_intervals_mut
-                if entry.resident_intervals_mut is not None
+                entry.resident_intervals_mut.value
+                if entry.resident_intervals_mut.present
                 else (None if entry.resident_coverage.periodic else entry.resident_coverage.intervals)
             )
             if not ivs:
@@ -1880,19 +1950,20 @@ class AdmissionMemoryView:
             b_lo = (base0 // sec) * sec
             b_hi = ((span_end + sec - 1) // sec) * sec
             iv = _interval_covering_span(ivs, b_lo, b_hi)
-            if iv is None:
+            if not iv.present:
                 return 0
             if disp == 0:
                 k_cov = k_lim
             elif disp > 0:
-                k_cov = min(k_lim, (iv[1] - b_hi) // disp + 1)
+                k_cov = min(k_lim, (iv.value[1] - b_hi) // disp + 1)
             else:
-                k_cov = min(k_lim, (b_lo - iv[0]) // (-disp) + 1)
+                k_cov = min(k_lim, (b_lo - iv.value[0]) // (-disp) + 1)
         if k_cov <= 0:
             return 0
         if not self._folded_read_ws_on_plateau(
-            die, eff, entry.working_set_bytes, pattern.reuse_distance_bytes,
-            is_contiguous, base0, rows, row_bytes, stride, sec, line, disp, k_cov,
+            die, eff, entry.working_set_bytes,
+            pattern.reuse_distance_bytes,
+            is_contiguous, base0, rows, row_bytes, stride, sec, line or 0, disp, k_cov,
         ):
             return 0
         return k_cov
@@ -1932,7 +2003,7 @@ class AdmissionMemoryView:
         last_order: list[ReuseKey] = []
         seen: set[ReuseKey] = set()
         for pattern, _ in reversed(completions):
-            key = pattern.reuse_key
+            key = pattern.reuse_key.value if pattern.reuse_key.present else None
             if key is not None and key not in seen:
                 seen.add(key)
                 last_order.append(key)
@@ -1945,7 +2016,7 @@ class AdmissionMemoryView:
     def admit_rect_read_ledger(
         self,
         die: int,
-        key: ReuseKey | None,
+        reuse: Slot[ReuseKey],
         version: int,
         base_byte: int,
         rows: int,
@@ -1954,27 +2025,27 @@ class AdmissionMemoryView:
         *,
         alignment_bytes: int,
         sector_bytes: int,
-        l2_line_bytes: int | None,
-        l2_sector_bytes: int | None,
+        l2_line_bytes: Slot[int],
+        l2_sector_bytes: Slot[int],
         burst_granule: int,
         burst_rules: Sequence[BurstTurnRule] = (),
-    ) -> ByteLedger | None:
+    ) -> Slot[ByteLedger]:
         """[Cohesive-Pipeline] Zero-allocation exact ``ByteLedger`` admission for single-run RowMajor reads."""
         if rows <= 0 or row_bytes <= 0 or row_stride < row_bytes or rows > _MAX_EXPLICIT_SECTOR_INTERVALS:
-            return None
+            return EMPTY_SLOT
         logical_bytes = rows * row_bytes
         if row_stride == row_bytes:
             aligned_bytes = _align_up(logical_bytes, alignment_bytes)
         else:
             aligned_bytes = rows * _align_up(row_bytes, alignment_bytes)
         if aligned_bytes == 0:
-            return self._cached_rect_ledger(logical_bytes, 0, 0.0, 0, 0, 0)
+            return Slot.of(self._cached_rect_ledger(logical_bytes, 0, 0.0, 0, 0, 0))
         sec = sector_bytes
-        line = l2_line_bytes or l2_sector_bytes
+        line = l2_line_bytes.value_or(l2_sector_bytes.value_or(0))
         if line == sec:
-            line = None
-        if line is not None and line < sec:
-            return None
+            line = 0
+        if line and line < sec:
+            return EMPTY_SLOT
         is_contiguous = rows == 1 or row_stride == row_bytes
         line_aligned = False
         if is_contiguous:
@@ -1987,64 +2058,65 @@ class AdmissionMemoryView:
             from ._periodic_stream import _band_aligned_bytes, _strided_band_from_ints
 
             band = _strided_band_from_ints(
-                base_byte, rows, row_bytes, row_stride, sec, line, _MAX_EXPLICIT_SECTOR_INTERVALS,
+                base_byte, rows, row_bytes, row_stride, sec, Slot.of(line) if line else EMPTY_SLOT, _MAX_EXPLICIT_SECTOR_INTERVALS,
             )
-            if band is None:
-                return None
-            stride, _, r_lo, r_hi, c_lo, c_hi = band
+            if not band.present:
+                return EMPTY_SLOT
+            stride, _, r_lo, r_hi, c_lo, c_hi = band.value
             resident_span = rows * (c_hi - c_lo)
             line_aligned = bool(line and stride % line == 0 and c_lo % line == 0 and c_hi % line == 0)
             span = resident_span if (not line or line_aligned) else _band_aligned_bytes(
                 r_lo, r_hi, stride, ((c_lo, c_hi),), line,
             )
 
-        if key is None:
+        if not reuse.present:
             service = _rect_dram_service_bytes(
                 resident_span, rows, row_bytes, row_stride, burst_granule, burst_rules,
             )
-            return self._cached_rect_ledger(logical_bytes, aligned_bytes, service, 0, aligned_bytes, resident_span)
+            return Slot.of(self._cached_rect_ledger(logical_bytes, aligned_bytes, service, 0, aligned_bytes, resident_span))
+        key = reuse.value
         if key.die != die:
             raise ModelingError(f"reuse_key_die_mismatch:{key.die}!={die}")
         if die not in self._l2_capacity:
             raise ModelingError(f"l2_die_undeclared:{die}")
-        if self.arch_id is not None and cache_policy_for_arch(self.arch_id, _NORMAL_CACHE_POLICY) == _L2_CACHE_DISABLE:
-            return None
+        if self.arch_id.present and cache_policy_for_arch(self.arch_id.value, _NORMAL_CACHE_POLICY) == _L2_CACHE_DISABLE:
+            return EMPTY_SLOT
         already_active = key in self._active_keys[die]
         avail = self.available_l2_bytes(die)
         eff = self.effective_l2_bytes(die) if already_active else self._preview_effective_l2(key)
-        existing = self._preview_rect_existing(die, key, version, eff, avail, already_active)
+        existing = (_result_slot.value if (_result_slot := self._preview_rect_existing(die, key, version, eff, avail, already_active)).present else None)
         if existing is not None and (
-            not existing.read_admitted or existing.read_admitted_coverage is not None
+            not existing.read_admitted or existing.read_admitted_coverage.present
         ):
-            return None
+            return EMPTY_SLOT
 
         if is_contiguous:
             if (
-                eff <= 0 or existing is None or existing.resident_bands is not None
+                eff <= 0 or existing is None or existing.resident_bands.present
                 or existing.resident_scale_intervals
             ):
-                return None
-            ivs: Sequence[tuple[int, int]] | None = existing.resident_intervals_mut
-            if ivs is None:
+                return EMPTY_SLOT
+            ivs: Sequence[tuple[int, int]] = existing.resident_intervals_mut.value if existing.resident_intervals_mut.present else ()
+            if not existing.resident_intervals_mut.present:
                 if existing.resident_coverage.periodic:
-                    return None
+                    return EMPTY_SLOT
                 ivs = existing.resident_coverage.intervals
             if len(ivs) != 1 or ivs[0][0] > s_lo or s_hi > ivs[0][1]:
-                return None
+                return EMPTY_SLOT
             ws_eff = span if span >= existing.working_set_bytes else existing.working_set_bytes
             if self._hit_fraction(ws_eff, eff, die=die) != 1.0:
-                return None
+                return EMPTY_SLOT
             if not already_active:
                 self._activate_key(key)
             self._last_prior_coverage = SectorCoverage()
             existing.cache_policy = _NORMAL_CACHE_POLICY
             self._touch_resident(existing)
-            return self._cached_rect_ledger(logical_bytes, aligned_bytes, 0.0, aligned_bytes, 0, 0)
+            return Slot.of(self._cached_rect_ledger(logical_bytes, aligned_bytes, 0.0, aligned_bytes, 0, 0))
 
         if existing is not None:
-            eb = existing.resident_bands
+            eb = existing.resident_bands.value if existing.resident_bands.present else None
             if eb is None or eb.stride != stride or eb.sector_bytes != sec or existing.resident_scale_intervals:
-                return None
+                return EMPTY_SLOT
             if eff > 0:
                 ws_eff = span if span >= existing.working_set_bytes else existing.working_set_bytes
                 fraction = self._hit_fraction(ws_eff, eff, die=die)
@@ -2056,9 +2128,9 @@ class AdmissionMemoryView:
                         self._last_prior_coverage = SectorCoverage()
                         existing.cache_policy = _NORMAL_CACHE_POLICY
                         self._touch_resident(existing)
-                        return self._cached_rect_ledger(logical_bytes, aligned_bytes, 0.0, aligned_bytes, 0, 0)
+                        return Slot.of(self._cached_rect_ledger(logical_bytes, aligned_bytes, 0.0, aligned_bytes, 0, 0))
                     if ov_b > 0:
-                        return None
+                        return EMPTY_SLOT
         if not already_active:
             self._activate_key(key)
         self._last_prior_coverage = SectorCoverage()
@@ -2070,12 +2142,12 @@ class AdmissionMemoryView:
         if eff <= 0 or not self._hit_fraction(span, eff, die=die):
             if previous is not None and not previous.evicted:
                 self._settle_eviction(previous)
-            return miss_ledger
+            return Slot.of(miss_ledger)
         if existing is not None and self._try_merge_strided_band(
-            existing, die, eff, avail, key, stride, line,
+            existing, die, eff, avail, key, stride, line or 0,
             r_lo, r_hi, c_lo, c_hi, span, existing.resident_bytes + resident_span, _NORMAL_CACHE_POLICY,
         ):
-            return miss_ledger
+            return Slot.of(miss_ledger)
         if previous is not None and not previous.evicted:
             self._settle_eviction(previous)
         from ._periodic_stream import _StridedBandSet
@@ -2084,16 +2156,16 @@ class AdmissionMemoryView:
             key=key, working_set_bytes=span, version=version,
             dirty=False, private_workspace=False,
             resident_coverage=SectorCoverage(), resident_bytes=resident_span,
-            cache_policy=_NORMAL_CACHE_POLICY, line_footprint_bytes=None,
-            resident_bands=_StridedBandSet(
+            cache_policy=_NORMAL_CACHE_POLICY, line_footprint_bytes=EMPTY_SLOT,
+            resident_bands=Slot.of(_StridedBandSet(
                 stride, sec, [(r_lo, r_hi, ((c_lo, c_hi),))],
-                line if line_aligned else None,
-                (line, span) if (line and stride % line == 0) else None,
-            ),
+                Slot.of(line) if line and line_aligned else EMPTY_SLOT,
+                Slot.of((line, span)) if line and stride % line == 0 else EMPTY_SLOT,
+            )),
         )
         self._touch_resident(fresh)
-        self._evict_over_capacity_known(die, eff, avail, protect_key=key)
-        return miss_ledger
+        self._evict_over_capacity_known(die, eff, avail, protect_key=Slot.of(key))
+        return Slot.of(miss_ledger)
 
     def bulk_update_strided_band_entry(
         self,
@@ -2105,12 +2177,13 @@ class AdmissionMemoryView:
         *,
         stride: int,
         sec: int,
-        line: int | None,
+        allocation_line: Slot[int],
         row_sec: int,
         row_line: int,
         replace_existing: bool = False,
     ) -> None:
         """Create, replace, or bulk-merge one clean strided-band L2 entry without per-tile allocation."""
+        line = allocation_line.value if allocation_line.present else None
         from ._periodic_stream import _StridedBandSet
 
         cur = self._resident.get(rkey)
@@ -2128,26 +2201,26 @@ class AdmissionMemoryView:
                 key=rkey, working_set_bytes=ws, version=version,
                 dirty=False, private_workspace=False,
                 resident_coverage=SectorCoverage(), resident_bytes=res_bytes,
-                cache_policy=_NORMAL_CACHE_POLICY, line_footprint_bytes=None,
-                resident_bands=_StridedBandSet(
+                cache_policy=_NORMAL_CACHE_POLICY, line_footprint_bytes=EMPTY_SLOT,
+                resident_bands=Slot.of(_StridedBandSet(
                     stride, sec, [(r_lo, r_hi, cols)],
-                    line if line_aligned else None,
-                    (line, ws) if (line and stride % line == 0) else None,
-                ),
+                    Slot.of(line) if line and line_aligned else EMPTY_SLOT,
+                    Slot.of((line, ws)) if line and stride % line == 0 else EMPTY_SLOT,
+                )),
             )
         else:
             cur.resident_bytes += rows * row_sec
-            eb = cur.resident_bands
+            eb = cur.resident_bands.value if cur.resident_bands.present else None
             if eb is not None:
                 for c_lo, c_hi in cols:
                     if line is not None:
                         lo_i, hi_i, mid, new_ws = eb.plan_merge_slice(r_lo, r_hi, c_lo, c_hi, line)
                         eb.bands[lo_i:hi_i] = mid
-                        if eb.line_aligned_to is not None and (c_lo % line != 0 or c_hi % line != 0):
-                            eb.line_aligned_to = None
-                        eb.aligned_cache = (line, new_ws)
+                        if eb.line_aligned_to.present and (c_lo % line != 0 or c_hi % line != 0):
+                            eb.line_aligned_to = EMPTY_SLOT
+                        eb.aligned_cache = Slot.of((line, new_ws))
                         cur.working_set_bytes = new_ws
-                        cur.line_footprint_bytes = new_ws
+                        cur.line_footprint_bytes = Slot.of(new_ws)
                     else:
                         eb.merge_inplace(r_lo, r_hi, c_lo, c_hi)
                         cur.working_set_bytes = cur.resident_bytes
@@ -2165,27 +2238,27 @@ class AdmissionMemoryView:
         *,
         alignment_bytes: int,
         sector_bytes: int,
-        l2_line_bytes: int | None,
-        l2_sector_bytes: int | None,
+        l2_line_bytes: Slot[int],
+        l2_sector_bytes: Slot[int],
         burst_granule: int,
         burst_rules: Sequence[BurstTurnRule] = (),
-    ) -> tuple[ByteLedger, bool] | None:
+    ) -> Slot[tuple[ByteLedger, bool]]:
         """Zero-allocation exact ``ByteLedger`` admission for clean ``live_out`` RowMajor writes."""
         if rows <= 0 or row_bytes <= 0 or row_stride < row_bytes or self._pending_writebacks.get(die):
-            return None
-        if self.arch_id is not None and cache_policy_for_arch(self.arch_id, _NORMAL_CACHE_POLICY) == _L2_CACHE_DISABLE:
-            return None
+            return EMPTY_SLOT
+        if self.arch_id.present and cache_policy_for_arch(self.arch_id.value, _NORMAL_CACHE_POLICY) == _L2_CACHE_DISABLE:
+            return EMPTY_SLOT
         logical_bytes = rows * row_bytes
         is_contig = rows == 1 or row_stride == row_bytes
         aligned_bytes = _align_up(logical_bytes, alignment_bytes) if is_contig else rows * _align_up(row_bytes, alignment_bytes)
         if aligned_bytes == 0:
-            return None
+            return EMPTY_SLOT
         sec = sector_bytes
-        line = l2_line_bytes or l2_sector_bytes
+        line = l2_line_bytes.value_or(l2_sector_bytes.value_or(0))
         if line == sec:
-            line = None
-        if line is not None and line < sec:
-            return None
+            line = 0
+        if line and line < sec:
+            return EMPTY_SLOT
         if is_contig:
             s_lo = (base_byte // sec) * sec
             s_hi = ((base_byte + logical_bytes + sec - 1) // sec) * sec
@@ -2193,12 +2266,12 @@ class AdmissionMemoryView:
             span = ((((s_hi + line - 1) // line) - (s_lo // line)) * line) if line else sector_bytes_out
         else:
             if base_byte % sec != 0 or row_stride % sec != 0 or row_stride < ((row_bytes + sec - 1) // sec + 1) * sec:
-                return None
+                return EMPTY_SLOT
             sector_bytes_out = rows * (((row_bytes + sec - 1) // sec) * sec)
-            if line is not None:
+            if line:
                 col_off = base_byte % row_stride
                 if row_stride % line != 0 or col_off + row_bytes > row_stride:
-                    return None
+                    return EMPTY_SLOT
                 row_line = (((col_off + row_bytes + line - 1) // line) - (col_off // line)) * line
                 span = rows * row_line
             else:
@@ -2206,7 +2279,7 @@ class AdmissionMemoryView:
         eff_wa = self.write_allocate_for(die)
         prev = self._resident.get(key)
         if not eff_wa and prev is not None and not prev.evicted and prev.version == version and prev.dirty:
-            return None
+            return EMPTY_SLOT
         service = _rect_dram_service_bytes(sector_bytes_out, rows, row_bytes, row_stride, burst_granule, burst_rules)
         lg = self._cached_rect_ledger(logical_bytes, aligned_bytes, service, 0, aligned_bytes, sector_bytes_out)
         self._activate_key(key)
@@ -2228,20 +2301,21 @@ class AdmissionMemoryView:
                     key=key, working_set_bytes=span, version=version,
                     dirty=False, private_workspace=False,
                     resident_coverage=SectorCoverage(), resident_bytes=sector_bytes_out,
-                    cache_policy=_NORMAL_CACHE_POLICY, line_footprint_bytes=None,
-                    read_admitted=False, write_admitted=True, read_admitted_coverage=SectorCoverage(),
+                    cache_policy=_NORMAL_CACHE_POLICY, line_footprint_bytes=EMPTY_SLOT,
+                    read_admitted=False, write_admitted=True, read_admitted_coverage=Slot.of(SectorCoverage()),
                 )
                 self._touch_resident(fresh)
-                self._evict_over_capacity_known(die, eff, avail, protect_key=key)
+                self._evict_over_capacity_known(die, eff, avail, protect_key=Slot.of(key))
                 retained = True
         self._last_prior_coverage = SectorCoverage()
-        return lg, retained
+        return Slot.of((lg, retained))
 
     def _admit_access_with_prior(
         self, pattern: MemoryAccessPattern, aligned_bytes: int,
     ) -> tuple[int, int, SectorCoverage]:
         """Single-pass admission returning ``(hit, miss, prior_resident_coverage)``."""
-        key = self._key(pattern, aligned_bytes)
+        reuse = self._key(pattern, aligned_bytes)
+        key = reuse.value if reuse.present else None
         if key is None:
             miss_unkeyed = max(0, aligned_bytes)
             if miss_unkeyed > 0:
@@ -2254,16 +2328,18 @@ class AdmissionMemoryView:
         eff = self.effective_l2_bytes(key.die)
         if pattern.direction == "read":
             fast = self._admit_strided_band_read(pattern, aligned_bytes, key, eff)
-            if fast is not None:
-                if fast[1] > 0:
+            if fast.present:
+                hit, miss, prior = fast.value
+                if miss > 0:
                     cov_f, _ = self._geometry(pattern, aligned_bytes)
-                    self._record_admitted_hbm(pattern, fast[2], cov_f, fast[0], fast[1])
-                return fast
+                    self._record_admitted_hbm(pattern, prior, cov_f, hit, miss)
+                return fast.value
         coverage, working_set = self._geometry(pattern, aligned_bytes)
-        existing = self._existing(pattern, key, eff, preview=False)
+        resident = self._existing(pattern, key, eff, preview=False)
+        existing = resident.value if resident.present else None
         eff_wa = self.write_allocate_for(key.die)
         hit, miss, ov_cached = self._classify_access_with_overlap(
-            pattern, aligned_bytes, eff, coverage, working_set, existing,
+            pattern, aligned_bytes, eff, coverage, working_set, resident,
             write_allocate=eff_wa,
         )
         prior_out = (
@@ -2275,10 +2351,10 @@ class AdmissionMemoryView:
         if miss > 0:
             self._record_admitted_hbm(pattern, prior_out, coverage, hit, miss)
         read = pattern.direction == "read"
-        legacy_last = self.arch_id is None and pattern.cache_policy == CACHE_POLICY_LAST_USE
+        legacy_last = not self.arch_id.present and pattern.cache_policy == CACHE_POLICY_LAST_USE
         if read and legacy_last and existing is not None and eff > 0 and working_set <= eff:
             if not existing.dirty:
-                existing.evicted = True
+                self._mark_evicted(existing)
             return hit, miss, prior_out
 
         previous = self._resident.get(key)
@@ -2311,12 +2387,12 @@ class AdmissionMemoryView:
                 existing.mark_read_coverage(coverage)
                 self._touch_resident(existing)
                 return hit, miss, prior_out
-            overlap = _entry_overlap_bytes(coverage, existing) if ov_cached is None else ov_cached
+            overlap = ov_cached.value if ov_cached.present else _entry_overlap_bytes(coverage, existing)
             if self._merge_entry_inplace(
                 existing, pattern, coverage, working_set, eff,
                 read, dirty, dirty_cov, resident_span, overlap,
             ):
-                self._evict_over_capacity(key.die, protect_key=key)
+                self._evict_over_capacity(key.die, protect_key=Slot.of(key))
                 return hit, miss, prior_out
         if previous is not None and not previous.evicted:
             self._settle_eviction(previous)
@@ -2325,11 +2401,11 @@ class AdmissionMemoryView:
             dirty=dirty, private_workspace=pattern.visibility.private_workspace,
             resident_coverage=coverage, resident_bytes=resident_span,
             dirty_ranges=dirty_cov.intervals, dirty_coverage=dirty_cov, cache_policy=pattern.cache_policy,
-            line_footprint_bytes=None, resident_scale_intervals=coverage.scale_intervals,
+            line_footprint_bytes=EMPTY_SLOT, resident_scale_intervals=coverage.scale_intervals,
             read_admitted=read, write_admitted=not read,
-            read_admitted_coverage=None if read else SectorCoverage(),
+            read_admitted_coverage=EMPTY_SLOT if read else Slot.of(SectorCoverage()),
         ))
-        self._evict_over_capacity(key.die, protect_key=key)
+        self._evict_over_capacity(key.die, protect_key=Slot.of(key))
         return hit, miss, prior_out
 
 
@@ -2353,22 +2429,22 @@ def _rect_dram_service_bytes(
 def _dram_segments(
     plan: AddressRunPlan, covered: SectorCoverage,
     *, burst_rules: Sequence[BurstTurnRule] = (),
-) -> Iterator[tuple[int, int, int, AddressRun | None]]:
+) -> Iterator[tuple[int, int, int, Slot[AddressRun]]]:
     covered_payload = _payload_only(covered)
     partial = not covered_payload.empty
     sec = _plan_sector_bytes(plan)
     ordered = _canonical_dram_runs(plan, burst_rules)
     for run in ordered:
         if not partial and len(ordered) == 1:
-            yield run.sector_union_bytes(sec), run.row_bytes, run.stride_bytes, run
+            yield run.sector_union_bytes(sec), run.row_bytes, run.stride_bytes, Slot.of(run)
             continue
-        run_cov = AddressRunPlan((run,), sector_bytes=sec).sector_coverage()
+        run_cov = AddressRunPlan((run,), sector_bytes=Slot.of(sec)).sector_coverage()
         if not partial or run_cov.periodic:
             missed = (_cov_payload_bytes(run_cov) - _cov_overlap(run_cov, covered_payload)
                       if run_cov.periodic or covered_payload.periodic else
                       _measure_byte_intervals(_subtract_byte_intervals(run_cov.intervals, covered_payload.intervals)))
             if missed > 0:
-                yield missed, run.row_bytes, run.stride_bytes, run
+                yield missed, run.row_bytes, run.stride_bytes, Slot.of(run)
         else:
             intervals = (run_cov.intervals if covered_payload.periodic else
                          _subtract_byte_intervals(run_cov.intervals, covered_payload.intervals))
@@ -2378,17 +2454,17 @@ def _dram_segments(
                     span -= SectorCoverage(intervals=((lo, hi),)).overlap_bytes(covered_payload)
                 if span > 0:
                     stride = run.stride_bytes
-                    yield span, span, stride if stride == 0 or stride > run.row_bytes else span, run
+                    yield span, span, stride if stride == 0 or stride > run.row_bytes else span, Slot.of(run)
         if len(ordered) > 1:
             covered_payload = covered_payload.union(run_cov)
     if ordered and plan.scale_bytes:
-        req_scale = plan.scale_sector_intervals(sec)
+        req_scale = plan.scale_sector_intervals(Slot.of(sec))
         missed_scale = _measure_byte_intervals(
             _subtract_byte_intervals(req_scale, covered.scale_intervals)
             if covered.scale_intervals else req_scale
         )
         if missed_scale > 0:
-            yield missed_scale, 0, 0, None
+            yield missed_scale, 0, 0, EMPTY_SLOT
 
 
 def _missed_dram_sector_and_service(
@@ -2397,22 +2473,22 @@ def _missed_dram_sector_and_service(
     sector_total, service_total = 0, 0.0
     for span, width, stride, run in _dram_segments(plan, resident_cov, burst_rules=burst_rules):
         sector_total += span
-        service_total += span if run is None else _burst_service_bytes(
-            plan, span, run, burst_rules, width=width, stride=stride,
+        service_total += span if not run.present else _burst_service_bytes(
+            plan, span, run.value, burst_rules, width=Slot.of(width), stride=Slot.of(stride),
         )
     return sector_total, service_total
 
 
 def admit_memory_ledger(
     pattern: MemoryAccessPattern,
-    state: AdmissionMemoryView | None,
+    state: Slot[AdmissionMemoryView],
     *,
-    bus_memory_access: MemoryAccessSpec | None = None,
+    bus_memory_access: Slot[MemoryAccessSpec] = EMPTY_SLOT,
     burst_rules: Sequence[BurstTurnRule] = (),
     commit: bool = False,
 ) -> tuple[ByteLedger, MemoryAccessPattern, SectorCoverage]:
     """Resolve and admit one ``MemoryAccessPattern`` into an exact ``ByteLedger``."""
-    access = state.memory_access_for(pattern.die) if isinstance(state, AdmissionMemoryView) else None
+    access = state.value.memory_access_for(pattern.die) if state.present else EMPTY_SLOT
     plan = _access_plan(pattern.runs, access)
     if plan is not pattern.runs:
         pattern = replace(pattern, runs=plan)
@@ -2426,31 +2502,26 @@ def admit_memory_ledger(
         ), pattern, SectorCoverage()
 
     res_cov = SectorCoverage()
-    if state is None:
+    if not state.present:
         hit_bytes, miss_bytes = 0, aligned_bytes
     elif commit:
-        if hasattr(state, "_admit_access_with_prior"):
-            hit_bytes, miss_bytes, res_cov = state._admit_access_with_prior(pattern, aligned_bytes)
-        else:
-            if hasattr(state, "resident_coverage_for"):
-                res_cov = state.resident_coverage_for(pattern, aligned_bytes)
-            hit_bytes, miss_bytes = state.admit_access(pattern, aligned_bytes)
+        hit_bytes, miss_bytes, res_cov = state.value._admit_access_with_prior(pattern, aligned_bytes)
     else:
-        hit_bytes, miss_bytes = state.preview_access(pattern, aligned_bytes)
+        hit_bytes, miss_bytes = state.value.preview_access(pattern, Slot.of(aligned_bytes))
         if hit_bytes and miss_bytes:
-            res_cov = state.resident_coverage_for(pattern, aligned_bytes)
+            res_cov = state.value.resident_coverage_for(pattern, Slot.of(aligned_bytes))
 
     if miss_bytes > 0:
         if hit_bytes > 0 and not res_cov.empty:
             sector_bytes, dram_service_bytes = _missed_dram_sector_and_service(
                 plan, res_cov, burst_rules,
             )
-            if isinstance(state, AdmissionMemoryView) and state._knee_curves_by_die.get(pattern.die):
+            if state.present and state.value._knee_curves_by_die.get(pattern.die):
                 res_payload = _payload_only(res_cov)
                 spatial_hits = _plan_hit_bytes(
                     plan,
                     lambda rc: _cov_overlap(rc, res_payload),
-                    lambda lo, hi: _cov_overlap(SectorCoverage(intervals=((lo, hi),), _canonical=True), res_payload),
+                    lambda lo, hi: _cov_overlap(SectorCoverage(intervals=((lo, hi),)), res_payload),
                     res_cov.scale_intervals,
                     aligned_bytes,
                 )
@@ -2476,9 +2547,21 @@ def admit_memory_ledger(
     return ledger, pattern, res_cov
 
 
+class _AccessAdmissionObserver(Protocol):
+    def __call__(self, ledger: ByteLedger, /) -> None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class LeafMemoryAccessPattern(MemoryAccessPattern):
+    """Carry leaf copy service and an observer through the Engine's live rebind."""
+
+    l2_hits_on_copy_pipe: bool = False
+    on_bind: Slot[_AccessAdmissionObserver] = EMPTY_SLOT
+
+
 def bind_memory_access(
     pattern: MemoryAccessPattern,
-    state: AdmissionMemoryView | None,
+    state: Slot[AdmissionMemoryView],
     *,
     hbm_bus: HbmBusSpec,
     copy_hit_bytes_per_ms: float,
@@ -2488,7 +2571,7 @@ def bind_memory_access(
     l2_row_id: str,
     burst_rules: Sequence[BurstTurnRule] = (),
     commit: bool = False,
-    nominal_pipe_bytes_per_ms: float | None = None,
+    nominal_pipe_bytes_per_ms: Slot[float] = EMPTY_SLOT,
 ) -> BoundAccess:
     """Bind one ``MemoryAccessPattern`` into exact 3-ledger audit and row terms."""
     if hbm_bus.die != pattern.die:
@@ -2496,8 +2579,7 @@ def bind_memory_access(
     if copy_hit_bytes_per_ms <= 0.0 or copy_miss_bytes_per_ms <= 0.0 or l2_bytes_per_ms <= 0.0:
         raise ModelingError("bind_access_pipe_rate_nonpositive")
     nom_pipe = (
-        float(nominal_pipe_bytes_per_ms)
-        if nominal_pipe_bytes_per_ms is not None else float(copy_hit_bytes_per_ms)
+        float(nominal_pipe_bytes_per_ms.value_or(copy_hit_bytes_per_ms))
     )
     if nom_pipe <= 0.0:
         raise ModelingError("bind_access_pipe_rate_nonpositive")
@@ -2510,6 +2592,9 @@ def bind_memory_access(
         pattern, state, bus_memory_access=hbm_bus.memory_access,
         burst_rules=burst_rules, commit=commit,
     )
+    hits_on_copy = isinstance(pattern, LeafMemoryAccessPattern) and pattern.l2_hits_on_copy_pipe
+    if state.present and isinstance(pattern, LeafMemoryAccessPattern) and pattern.on_bind.present:
+        pattern.on_bind.value(ledger)
     aligned_bytes = ledger.aligned_transfer_bytes
     if aligned_bytes == 0:
         after = (pattern.visibility.producer_event,) if pattern.visibility.producer_event else ()
@@ -2517,10 +2602,10 @@ def bind_memory_access(
         return BoundAccess(
             ledger=ledger, constraints=(), deliveries=(), after=after,
             owner=pattern.owner, pipe_row_id=pipe_row_id, l2_row_id=l2_row_id,
-            bind_config=bind_cfg,
-            access_record=directional_access_record_for(
-                pattern, ledger, coverage=empty_cov, missed_coverage=empty_cov,
-            ),
+            bind_config=Slot.of(bind_cfg),
+            access_record=Slot.of(directional_access_record_for(
+                pattern, ledger, coverage=Slot.of(empty_cov), missed_coverage=Slot.of(empty_cov),
+            )),
         )
     hit_bytes = ledger.l2_hit_bytes
     miss_bytes = ledger.dram_miss_copy_bytes
@@ -2535,24 +2620,22 @@ def bind_memory_access(
     else:
         missed_cov = access_cov
     access_record = directional_access_record_for(
-        pattern, ledger, coverage=access_cov, missed_coverage=missed_cov,
+        pattern, ledger, coverage=Slot.of(access_cov), missed_coverage=Slot.of(missed_cov),
     )
 
     constraints: list[ConstraintTerm] = []
-    pipe_ms = (
-        float(hit_bytes) / copy_hit_bytes_per_ms
-        + float(miss_bytes) / copy_miss_bytes_per_ms
-    )
+    shared_hits = 0 if hits_on_copy else hit_bytes
+    pipe_ms = hit_bytes / copy_hit_bytes_per_ms + miss_bytes / copy_miss_bytes_per_ms
     row_rates: dict[str, float] = {}
     if pipe_ms > 0.0:
         constraints.append(ConstraintTerm(pipe_row_id, pipe_ms))
         row_rates[pipe_row_id] = nom_pipe
-    if hit_bytes > 0:
-        constraints.append(ConstraintTerm(l2_row_id, float(hit_bytes) / l2_bytes_per_ms))
+    if shared_hits:
+        constraints.append(ConstraintTerm(l2_row_id, shared_hits / l2_bytes_per_ms))
         row_rates[l2_row_id] = l2_bytes_per_ms
-    deliveries: list[CounterTerm] = [CounterTerm(pipe_row_id, float(aligned_bytes))]
-    if hit_bytes > 0:
-        deliveries.append(CounterTerm(l2_row_id, float(hit_bytes)))
+    deliveries = [CounterTerm(pipe_row_id, float(aligned_bytes))]
+    if shared_hits:
+        deliveries.append(CounterTerm(l2_row_id, float(shared_hits)))
     if dram_service_bytes > 0.0:
         term_r, term_w = hbm_bus.terms_for(pattern.direction, dram_service_bytes)
         if term_r.ms_per_progress > 0.0:
@@ -2567,21 +2650,21 @@ def bind_memory_access(
     return BoundAccess(
         ledger=ledger, constraints=tuple(constraints), deliveries=tuple(deliveries),
         after=after, owner=pattern.owner, pipe_row_id=pipe_row_id,
-        l2_row_id=l2_row_id, row_rates=row_rates, bind_config=bind_cfg,
-        access_record=access_record,
+        l2_row_id=l2_row_id, row_rates=row_rates, bind_config=Slot.of(bind_cfg),
+        access_record=Slot.of(access_record),
     )
 
 
 def resolve_usable_l2_bytes(
-    admission_memory_view: AdmissionMemoryView | None,
+    admission_memory_view: Slot[AdmissionMemoryView],
     die: int,
     *,
     fallback_raw_l2: RawDieL2Bytes = RawDieL2Bytes(0),
 ) -> UsableL2Bytes:
     """Resolve live usable L2 bytes without ever falling back to raw capacity when effective L2 is 0."""
     raw_cap = int(fallback_raw_l2)
-    if admission_memory_view is not None:
-        effective = int(admission_memory_view.effective_l2_bytes(die))
+    if admission_memory_view.present:
+        effective = int(admission_memory_view.value.effective_l2_bytes(die))
         if raw_cap > 0:
             return UsableL2Bytes(max(0, min(raw_cap, effective)))
         return UsableL2Bytes(max(0, effective))
@@ -2606,26 +2689,34 @@ def _normalize_pool_namespace(pool_namespace: str) -> str:
     return text if text.endswith(":") else text + ":"
 
 
-def _engine_primary_pool_namespace(engine: Any) -> str | None:
+class _EngineAdmissionView(Protocol):
+    @property
+    def resources(self) -> Mapping[str, Resource]: ...
+
+    @property
+    def admission_memory_view(self) -> Slot[AdmissionMemoryView]: ...
+
+
+def _engine_primary_pool_namespace(engine: _EngineAdmissionView) -> Slot[str]:
     """Infer the owning pool namespace for ``engine.admission_memory_view`` from declared die resources."""
-    resources = getattr(engine, "resources", None)
+    resources = engine.resources
     if not resources:
-        return None
+        return EMPTY_SLOT
     for rname in resources:
         name = str(rname)
         if "l2@" in name or "hbm@" in name or name in ("l2", "hbm"):
-            return _row_pool_namespace(name)
-    return None
+            return Slot.of(_row_pool_namespace(name))
+    return EMPTY_SLOT
 
 
 def resolve_engine_admission_view(
-    engine: Any,
+    engine: _EngineAdmissionView,
     *,
     die: int,
     raw_l2: RawDieL2Bytes,
     l2_units: int = 1,
     pool_namespace: str = "",
-    write_allocate: bool | None = None,
+    write_allocate: Slot[bool] = EMPTY_SLOT,
 ) -> AdmissionMemoryView:
     """Return ``engine.admission_memory_view`` when attached, namespace-compatible, and covering ``die``.
 
@@ -2636,17 +2727,17 @@ def resolve_engine_admission_view(
     if type(l2_units) is not int or l2_units != 1:
         raise ModelingError("shared_l2_buffer_requires_one_die_owner")
     req_ns = _normalize_pool_namespace(pool_namespace)
-    attached = getattr(engine, "admission_memory_view", None)
+    attached = engine.admission_memory_view.value if engine.admission_memory_view.present else None
     if attached is not None:
         if not isinstance(attached, AdmissionMemoryView):
             raise ModelingError(f"engine_admission_memory_view_invalid:{type(attached).__name__}")
-        owner_ns: str | None = attached.pool_namespace or _engine_primary_pool_namespace(engine)
-        if not req_ns or owner_ns is None or owner_ns == req_ns:
+        owner_ns = Slot.of(attached.pool_namespace) if attached.pool_namespace else _engine_primary_pool_namespace(engine)
+        if not req_ns or not owner_ns.present or owner_ns.value == req_ns:
             if not attached.has_die(die):
                 raise ModelingError(f"l2_die_undeclared:{die}")
             return attached
-    if write_allocate is not None:
-        fallback_wa = bool(write_allocate)
+    if write_allocate.present:
+        fallback_wa = write_allocate.value
     elif isinstance(attached, AdmissionMemoryView):
         fallback_wa = (
             attached.write_allocate_for(die)
@@ -2663,61 +2754,64 @@ def resolve_engine_admission_view(
     )
 
 
-def _extract_memory_hierarchy(source: Any) -> Any:
-    """Resolve a ``MemoryHierarchySpec`` (or mapping) from a context, geometry, device, or spec."""
-    cur: Any = source
-    if cur is None:
-        return None
-    if isinstance(cur, Mapping):
-        if "write_allocate" in cur:
-            return cur
-        if "geometry" in cur:
-            cur = cur["geometry"]
-    else:
-        if hasattr(cur, "write_allocate"):
-            return cur
-        geometry = getattr(cur, "geometry", None)
-        if geometry is not None:
-            cur = geometry
-    if cur is None:
-        return None
-    if isinstance(cur, Mapping):
-        if "write_allocate" in cur:
-            return cur
-        if "physical_mechanisms" in cur:
-            cur = cur["physical_mechanisms"]
-    else:
-        mechanisms = getattr(cur, "physical_mechanisms", None)
-        if mechanisms is not None:
-            cur = mechanisms
-    if cur is None:
-        return None
-    if isinstance(cur, Mapping):
-        if "write_allocate" in cur:
-            return cur
-        return cur.get("memory_hierarchy")
-    if hasattr(cur, "write_allocate"):
-        return cur
-    return getattr(cur, "memory_hierarchy", None)
+@runtime_checkable
+class _HasPhysicalMechanisms(Protocol):
+    @property
+    def physical_mechanisms(self) -> PhysicalMechanismSpec | JsonValue: ...
 
 
-def l2_write_allocate_enabled(source: Any) -> bool:
-    """Read declared ``MemoryHierarchySpec.write_allocate`` without assuming ``True``."""
-    hierarchy = _extract_memory_hierarchy(source)
-    if hierarchy is None:
-        return False
-    if isinstance(hierarchy, Mapping):
-        return bool(hierarchy.get("write_allocate", False))
-    return bool(getattr(hierarchy, "write_allocate", False))
+@runtime_checkable
+class _HasGeometry(Protocol):
+    @property
+    def geometry(self) -> _HasPhysicalMechanisms | JsonValue: ...
+
+
+@runtime_checkable
+class _HasWriteAllocate(Protocol):
+    @property
+    def write_allocate(self) -> bool: ...
+
+
+def l2_write_allocate_enabled(
+    source: _HasWriteAllocate | PhysicalMechanismSpec | _HasPhysicalMechanisms | _HasGeometry | Mapping[str, JsonValue] | JsonValue,
+) -> bool:
+    """Read the write-allocation policy of the bound L2 hierarchy."""
+    current: _HasWriteAllocate | PhysicalMechanismSpec | _HasPhysicalMechanisms | _HasGeometry | Mapping[str, JsonValue] | JsonValue
+    if isinstance(source, _HasWriteAllocate):
+        return bool(source.write_allocate)
+    current = source.geometry if isinstance(source, _HasGeometry) else source
+    if isinstance(current, _HasWriteAllocate):
+        return bool(current.write_allocate)
+    if isinstance(current, _HasPhysicalMechanisms):
+        current = current.physical_mechanisms
+    if isinstance(current, PhysicalMechanismSpec):
+        current = current.memory_hierarchy
+    if isinstance(current, _HasWriteAllocate):
+        return bool(current.write_allocate)
+    if isinstance(current, Mapping):
+        payload: Mapping[str, JsonValue] | JsonValue = current
+        for field in ("geometry", "physical_mechanisms", "memory_hierarchy"):
+            if isinstance(payload, Mapping):
+                if "write_allocate" in payload:
+                    return bool(payload["write_allocate"])
+                if field not in payload:
+                    continue
+                payload = payload[field]
+        return isinstance(payload, Mapping) and bool(payload.get("write_allocate"))
+    return False
 
 
 @dataclass(slots=True)
 class _LruLineSpan:
     """Mutable LRU queue node representing contiguous resident lines ``[start, end)``."""
 
-    stream_key: object
+    stream_key: Hashable
     start: int
     end: int
+
+
+def _span_start(span: tuple[int, int, _LruLineSpan]) -> int:
+    return span[0]
 
 
 class LineSegmentLruCache:
@@ -2728,11 +2822,11 @@ class LineSegmentLruCache:
     def __init__(self, capacity_bytes: int, line_bytes: int) -> None:
         self.line_bytes: int = max(1, int(line_bytes))
         self.capacity_lines: int = max(0, int(capacity_bytes)) // self.line_bytes
-        self._segments: list[tuple[object, int, int]] = []
+        self._segments: list[tuple[Hashable, int, int]] = []
         self._total_lines: int = 0
 
     def access_lines(
-        self, stream_key: object, start_line: int, end_line: int,
+        self, stream_key: Hashable, start_line: int, end_line: int,
     ) -> tuple[tuple[int, int], ...]:
         """Access ``[start_line, end_line)`` sequentially, returning missed spans and updating LRU."""
         if end_line <= start_line:
@@ -2756,7 +2850,7 @@ class LineSegmentLruCache:
             if ov_end < seg_end:
                 lru.append(_LruLineSpan(seg_key, ov_end, seg_end))
 
-        req_spans.sort(key=lambda item: item[0])
+        req_spans.sort(key=_span_start)
         free = max(0, self.capacity_lines - self._total_lines)
         head = 0
         n_lru = len(lru)
@@ -2812,7 +2906,7 @@ class LineSegmentLruCache:
             self._total_lines = self.capacity_lines
             return tuple(misses)
 
-        merged: list[tuple[object, int, int]] = []
+        merged: list[tuple[Hashable, int, int]] = []
         total = 0
         for idx in range(head, n_lru):
             cur = lru[idx]
@@ -2844,3 +2938,96 @@ __all__ = [
     "resolve_engine_admission_view",
     "resolve_usable_l2_bytes",
 ]
+
+
+@dataclass(frozen=True, slots=True)
+class BackingKey:
+    """Cache identity of one physical backing extent and tensor generation."""
+
+    alloc_id: str
+    version: int
+    sector_span: tuple[int, int]
+
+
+@dataclass(frozen=True, slots=True)
+class L2SectorAccess:
+    key: BackingKey
+    write: bool = False
+    policy: Literal["normal", "persistent", "disable"] = "normal"
+    stride_bytes: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class L2SectorReceipt:
+    hit_bytes: int
+    miss_bytes: int
+    dirty_writeback_bytes: int
+    stride_bw_factor: float
+
+
+def _sector_shape(
+    capacity: int, sector_bytes: int, accesses: Sequence[L2SectorAccess],
+    stride_factors: Mapping[int, float],
+) -> list[tuple[int, float]]:
+    if type(capacity) is not int or capacity < 0 or type(sector_bytes) is not int or sector_bytes < 1:
+        raise ModelingError("l2_sector_geometry_invalid")
+    rows = []
+    for access in accesses:
+        start, stop = access.key.sector_span
+        if (not access.key.alloc_id or type(access.key.version) is not int or access.key.version < 0
+                or type(start) is not int or type(stop) is not int or not 0 <= start < stop
+                or type(access.stride_bytes) is not int or access.stride_bytes < 0
+                or access.policy not in ("normal", "persistent", "disable")):
+            raise ModelingError("l2_sector_access_invalid")
+        factor = stride_factors.get(access.stride_bytes, 1.0)
+        if not math.isfinite(factor) or not 0.0 < factor <= 1.0:
+            raise ModelingError("l2_stride_bandwidth_factor_invalid")
+        rows.append(((stop - start) * sector_bytes, factor))
+    return rows
+
+
+def replay_l2_sectors(
+    accesses: Sequence[L2SectorAccess], *, capacity_bytes: int, sector_bytes: int,
+    stride_factors: Mapping[int, float] = MappingProxyType({}), write_allocate: bool = True,
+) -> tuple[tuple[L2SectorReceipt, ...], L2ResidencyState]:
+    """Settle versioned sector spans in LRU order with dirty writeback.
+
+    Stride factors are the resolved P05 rates divided by the contiguous rate.
+    A persistent span keeps its eviction priority until eviction.
+    """
+    rows = _sector_shape(capacity_bytes, sector_bytes, accesses, stride_factors or {})
+    lru: OrderedDict[BackingKey, tuple[int, bool, bool]] = OrderedDict()
+    used = writebacks = 0
+    receipts = []
+    for access, (size, factor) in zip(accesses, rows, strict=True):
+        hit = evicted = 0
+        if access.policy != "disable":
+            old = lru.pop(access.key, None)
+            if old is not None:
+                hit = size
+                lru[access.key] = (size, old[1] or access.write, old[2] or access.policy == "persistent")
+            elif size <= capacity_bytes and (not access.write or write_allocate):
+                while used > capacity_bytes - size:
+                    victim = next((key for key, entry in lru.items() if not entry[2]), next(iter(lru)))
+                    size_out, dirty, _ = lru.pop(victim)
+                    used -= size_out
+                    evicted += size_out if dirty else 0
+                lru[access.key] = (size, access.write, access.policy == "persistent")
+                used += size
+        writebacks += evicted
+        receipts.append(L2SectorReceipt(hit, size - hit, evicted, factor))
+    snapshot = _sector_snapshot(capacity_bytes, sector_bytes, lru.items(), writebacks,
+                                receipts[-1].stride_bw_factor if receipts else 1.0, write_allocate)
+    return tuple(receipts), snapshot
+
+
+def _sector_snapshot(
+    capacity: int, sector: int | Literal["byte_prefixes"],
+    items: Iterable[tuple[BackingKey, tuple[int, bool, bool]]],
+    writebacks: int, factor: float, write_allocate: bool,
+) -> L2ResidencyState:
+    entries = tuple(L2SectorEntry(repr(key), dirty, size) for key, (size, dirty, _) in items)
+    dirty = sum(entry.bytes_resident for entry in entries if entry.dirty)
+    clean = sum(entry.bytes_resident for entry in entries if not entry.dirty)
+    digest = sha256(repr(entries).encode()).hexdigest()
+    return L2ResidencyState(capacity, sector, clean, dirty, writebacks, factor, write_allocate, digest, entries)

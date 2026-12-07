@@ -17,34 +17,88 @@
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
-import json
 import os
+from collections.abc import Iterator, Mapping, Sequence
+from pathlib import Path
+from typing import TypeAlias, TypedDict, TypeGuard
 
-from .inventory import _csv_records, _int_field, _read_object
+from mindie_agent.sim.schema.json_wire import JsonNull, parse_json, plain_json_value
+
+from .inventory import (
+    _csv_records,
+    _int_field,
+    _read_object,
+    _Report,
+    _ReportInput,
+    _ReportMapping,
+    _ReportValue,
+    _SourceIdentity,
+)
+
+_PathInput: TypeAlias = str | Path
+_SourceId: TypeAlias = str | int | float | JsonNull | None
+_DeclaredEdges: TypeAlias = dict[str, list[_Report]]
+_Sources: TypeAlias = dict[str, _SourceIdentity | None]
 
 
-def _json_list(value, name):
+class _Edge(TypedDict):
+    source_id: str
+    event_source_id: _ReportValue
+    capture_id: str
+    event_source: _ReportValue
+    raw_path: _ReportValue
+    status: _ReportValue
+    exists: _ReportValue
+
+
+class _Disposition(TypedDict):
+    audit_id: str
+    hardware_tier: str | None
+    suite: str | None
+    phase: str | None
+    record_grain: str | None
+    primary_raw_source: str | None
+    primary_source_id: str | None
+    source_ids: list[_ReportValue]
+    event_source_ids: list[_ReportValue]
+    capture_ids: list[_ReportValue]
+    source_edges: list[_Edge]
+    edges_by_source: dict[str, set[str]]
+    edge_conflict: str | None
+    derived: bool
+    derived_key: str | None
+    source_set_group_id: str | None
+    source_set_group_size: int
+    source_set_role: str | None
+    native_case_id: str | None
+
+
+def _is_list(value: _ReportValue) -> TypeGuard[list[_ReportValue]]:
+    return isinstance(value, list)
+
+
+def _json_list(value: _ReportValue, name: str) -> list[_ReportValue]:
     if value in (None, ""):
         return []
     if isinstance(value, (list, tuple)):
         return list(value)
     try:
-        parsed = json.loads(value)
-    except (TypeError, ValueError):
-        raise ValueError(f"{name}_must_be_json_list") from None
+        parsed = plain_json_value(parse_json(value)) if isinstance(value, (str, bytes)) else None
+    except ValueError as exc:
+        raise ValueError(f"{name}_must_be_json_list") from exc
     if not isinstance(parsed, list):
         raise ValueError(f"{name}_must_be_json_list")
-    return parsed
+    return list(parsed)
 
 
-def _path_key(value):
+def _path_key(value: _ReportValue) -> str:
     return os.path.realpath(str(value)) if value else ""
 
 
-def _edge_list(row, name):
+def _edge_list(row: Mapping[str, _ReportValue], name: str) -> list[_Edge]:
     values = _json_list(row.get("source_statuses"), name)
-    edges, seen = [], set()
+    edges: list[_Edge] = []
+    seen: set[tuple[str, str, str]] = set()
     for value in values:
         if not isinstance(value, Mapping):
             raise ValueError(f"{name}_requires_edge_objects")
@@ -73,20 +127,21 @@ def _edge_list(row, name):
     return edges
 
 
-def _parse_declared_source_edges(value):
+def _parse_declared_source_edges(value: _ReportValue) -> dict[tuple[str, str], list[_Report]]:
     if value is None:
         return {}
+    rows: list[tuple[str | None, _ReportValue, _ReportValue]]
     if isinstance(value, Mapping):
         value = value.get("source_edges", value)
     if isinstance(value, Mapping):
         rows = [("any", item_id, edge)
                 for item_id, edges in value.items()
-                for edge in (edges if isinstance(edges, list) else [edges])]
+                for edge in (edges if _is_list(edges) else [edges])]
     elif isinstance(value, (list, tuple)):
         rows = [(None, None, row) for row in value]
     else:
         raise ValueError("source_edges_requires_object_or_list")
-    by_ref = {}
+    by_ref: dict[tuple[str, str], list[_Report]] = {}
     for ref_kind, ref_id, row in rows:
         if not isinstance(row, Mapping):
             raise ValueError("source_edge_requires_object")
@@ -100,7 +155,7 @@ def _parse_declared_source_edges(value):
                 ref_kind, ref_id = "window", row["window_id"]
             else:
                 ref_id = None
-        if not isinstance(ref_id, str) or not ref_id:
+        if ref_kind is None or not isinstance(ref_id, str) or not ref_id:
             raise ValueError("source_edge_requires_item_id")
         source_id = row.get("source_id")
         source_path = row.get("source_path")
@@ -115,14 +170,16 @@ def _parse_declared_source_edges(value):
     return by_ref
 
 
-def _declared_source_edges(value):
-    by_item = {}
+def _declared_source_edges(value: _ReportValue) -> _DeclaredEdges:
+    by_item: _DeclaredEdges = {}
     for (_ref_kind, ref_id), edges in _parse_declared_source_edges(value).items():
         by_item.setdefault(ref_id, []).extend(edges)
     return by_item
 
 
-def _read_disposition_records(dispositions):
+def _read_disposition_records(
+    dispositions: _PathInput,
+) -> tuple[dict[str, _Disposition], _SourceIdentity]:
     disposition_rows, disposition_source = _csv_records(
         dispositions, "record_dispositions",
         {"audit_id", "hardware_tier", "suite", "phase", "primary_raw_source",
@@ -130,7 +187,7 @@ def _read_disposition_records(dispositions):
          "evidence_capture_ids", "source_statuses", "derived", "derived_key",
          "source_set_group_id",
          "source_set_group_size", "source_set_role", "native_case_id"})
-    records = {}
+    records: dict[str, _Disposition] = {}
     for row in disposition_rows:
         audit_id = row.get("audit_id")
         if not audit_id or audit_id in records:
@@ -143,7 +200,7 @@ def _read_disposition_records(dispositions):
         conflict = None
         if declared_captures != edge_captures:
             conflict = "evidence_capture_ids_mismatch"
-        by_source = {}
+        by_source: dict[str, set[str]] = {}
         for edge in edges:
             by_source.setdefault(edge["source_id"], set()).add(edge["capture_id"])
         if any(len(values) > 1 for values in by_source.values()):
@@ -175,9 +232,12 @@ def _read_disposition_records(dispositions):
     return records, disposition_source
 
 
-def _index_source_paths(records, record_sources, source_registry, sources):
-    path_to_sources = {}
-    for audit_id, record in records.items():
+def _index_source_paths(
+    records: Mapping[str, _Disposition], record_sources: _PathInput | None,
+    source_registry: _PathInput | None, sources: _Sources,
+) -> dict[str, set[str | None]]:
+    path_to_sources: dict[str, set[str | None]] = {}
+    for record in records.values():
         for edge in record["source_edges"]:
             source_id = edge["source_id"]
             for value in (edge["event_source"], edge["raw_path"]):
@@ -197,7 +257,6 @@ def _index_source_paths(records, record_sources, source_registry, sources):
                     only = next(iter(matches))
                     path_to_sources.setdefault(primary_path, set()).add(only)
 
-    audit_paths = {}
     if record_sources is not None:
         rows, source = _csv_records(
             record_sources, "record_sources",
@@ -212,29 +271,31 @@ def _index_source_paths(records, record_sources, source_registry, sources):
                         row.get("raw_path")):
                 path = _path_key(key)
                 if path:
-                    audit_paths.setdefault(audit_id, set()).add(path)
-                    source_id = row.get("source_id")
-                    if source_id:
-                        path_to_sources.setdefault(path, set()).add(source_id)
+                    alias_source_id = row.get("source_id")
+                    if alias_source_id:
+                        path_to_sources.setdefault(path, set()).add(alias_source_id)
     if source_registry is not None:
         rows, source = _csv_records(
             source_registry, "source_registry",
             {"source_id", "canonical_path", "event_sources", "record_ids"})
         sources["source_registry"] = source
         for row in rows:
-            source_id = row["source_id"]
+            registry_source_id = row["source_id"]
             paths = {_path_key(row.get("canonical_path"))}
             paths.update(_path_key(value) for value in _json_list(
                 row.get("event_sources"), "source_event_sources"))
             for path in paths:
                 if path:
-                    path_to_sources.setdefault(path, set()).add(source_id)
+                    path_to_sources.setdefault(path, set()).add(registry_source_id)
 
     return path_to_sources
 
 
-def _index_captures(captures_index, captures_manifest, sources):
-    capture_by_id, capture_by_path, path_to_captures = {}, {}, {}
+def _index_captures(
+    captures_index: _PathInput | None, captures_manifest: _ReportInput | None, sources: _Sources,
+) -> tuple[dict[str | None, _Report], dict[str, str | None], _Report | None]:
+    capture_by_id: dict[str | None, _Report] = {}
+    capture_by_path: dict[str, str | None] = {}
     if captures_index is not None:
         rows, source = _csv_records(
             captures_index, "captures_index",
@@ -253,12 +314,11 @@ def _index_captures(captures_index, captures_manifest, sources):
             path = _path_key(row.get("event_source"))
             if path:
                 capture_by_path[path] = capture_id
-                path_to_captures.setdefault(path, set()).add(capture_id)
-    manifest = None
+    manifest: _Report | None = None
     if captures_manifest is not None:
-        manifest, manifest_source = _read_object(
+        manifest_doc, manifest_source = _read_object(
             captures_manifest, "captures_manifest")
-        manifest_count = _int_field(manifest, "capture_count", required=True)
+        manifest_count = _int_field(manifest_doc, "capture_count", required=True)
         if capture_by_id and len(capture_by_id) != manifest_count:
             raise ValueError("record_linkage_capture_index_manifest_mismatch")
         manifest = {"capture_count": manifest_count, "source": manifest_source}
@@ -267,14 +327,37 @@ def _index_captures(captures_index, captures_manifest, sources):
     return capture_by_id, capture_by_path, manifest
 
 
-def _resolve_source_reference(reference, path_to_sources, capture_by_path, source_captures):
+def _sorted_source_ids(values: set[str | None]) -> list[str | None]:
+    if None in values:
+        if len(values) == 1:
+            return [None]
+        first = next(iter(values))
+        left, right = ("str", "NoneType") if first is None else ("NoneType", "str")
+        raise TypeError(f"'<' not supported between instances of '{left}' and '{right}'")
+    return [source_id for source_id in sorted(value for value in values if value is not None)]
+
+
+def _scalar_source_id(value: _ReportValue) -> _SourceId:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (Sequence, Mapping)):
+        raise TypeError(f"unhashable type: '{type(value).__name__}'")
+    return value
+
+
+def _resolve_source_reference(
+    reference: Mapping[str, _ReportValue], path_to_sources: Mapping[str, set[str | None]],
+    capture_by_path: Mapping[str, str | None], source_captures: Mapping[str, set[str]],
+) -> tuple[Sequence[_SourceId], str | None]:
     source_id = reference.get("source_id")
     source_path = reference.get("source_path")
     capture_id = reference.get("capture_id")
-    candidates = set()
+    candidates: set[str | None] = set()
     if source_id:
+        if not isinstance(source_id, str):
+            return [_scalar_source_id(source_id)], "declared_capture_conflicts_with_source" if capture_id else None
         candidates.add(source_id)
-    elif source_path:
+    elif isinstance(source_path, str) and source_path:
         candidates.update(path_to_sources.get(source_path, ()))
         if not candidates and source_path in capture_by_path:
             capture = capture_by_path[source_path]
@@ -284,42 +367,81 @@ def _resolve_source_reference(reference, path_to_sources, capture_by_path, sourc
     else:
         return [], "source_edge_unresolved"
     if capture_id:
-        filtered = {sid for sid in candidates
-                    if capture_id in source_captures.get(sid, set())}
+        filtered: set[str | None] = {sid for sid in candidates
+                    if sid is not None and capture_id in source_captures.get(sid, set())}
         if not filtered:
-            return sorted(candidates), "declared_capture_conflicts_with_source"
+            return _sorted_source_ids(candidates), "declared_capture_conflicts_with_source"
         candidates = filtered
     if not candidates:
         return [], "source_not_in_ledger"
     if len(candidates) > 1:
         capture_sets = {
-            tuple(sorted(source_captures.get(sid, ())))
+            tuple(sorted(source_captures.get(sid, ()))) if sid is not None else ()
             for sid in candidates}
         if len(capture_sets) != 1:
-            return sorted(candidates), "ambiguous_source_alias"
-    return sorted(candidates), None
+            return _sorted_source_ids(candidates), "ambiguous_source_alias"
+    return _sorted_source_ids(candidates), None
 
 
-def _resolve_declared_edges(acceptance, source_edges):
+def _rows(value: _ReportValue) -> Iterator[_ReportMapping]:
+    if not isinstance(value, (Sequence, Mapping)):
+        raise TypeError(f"'{type(value).__name__}' object is not iterable")
+    for row in value:
+        if not isinstance(row, Mapping):
+            raise AttributeError(f"'{type(row).__name__}' object has no attribute 'get'")
+        yield row
+
+
+def _mapping(value: _ReportValue) -> _ReportMapping:
+    if not isinstance(value, Mapping):
+        raise AttributeError(f"'{type(value).__name__}' object has no attribute 'get'")
+    return value
+
+
+def _values(value: _ReportValue) -> Sequence[_ReportValue]:
+    if not value:
+        return ()
+    if not isinstance(value, (Sequence, Mapping)):
+        raise TypeError(f"'{type(value).__name__}' object is not iterable")
+    return tuple(value) if isinstance(value, Mapping) else value
+
+
+def _count(value: _ReportValue) -> int:
+    if not value:
+        return 0
+    if isinstance(value, (str, int, float)):
+        return int(value)
+    raise TypeError(f"int() argument must be a string, a bytes-like object or a real number, not '{type(value).__name__}'")
+
+
+def _resolve_declared_edges(
+    acceptance: Mapping[str, _ReportValue], source_edges: _ReportValue,
+) -> _DeclaredEdges:
     raw_declared = _parse_declared_source_edges(source_edges)
-    item_ids = {item.get("item_id") for item in acceptance.get("items", ()) if item.get("item_id")}
+    items = list(_rows(acceptance.get("items", ())))
+    item_ids = {item_id for item in items if isinstance(item_id := item.get("item_id"), str) and item_id}
     observation_to_items: dict[str, set[str]] = {}
     window_to_items: dict[str, set[str]] = {}
-    for item in acceptance.get("items", ()):
+    for item in items:
         item_id = item.get("item_id")
-        if not item_id:
+        if not isinstance(item_id, str) or not item_id:
             continue
-        for observation_id in item.get("observation_ids") or ():
-            observation_to_items.setdefault(observation_id, set()).add(item_id)
-        for window_id in item.get("observation_window_ids") or ():
-            window_to_items.setdefault(window_id, set()).add(item_id)
-        for sample in item.get("samples", ()):
-            if sample.get("observation_id"):
-                observation_to_items.setdefault(sample["observation_id"], set()).add(item_id)
-            if sample.get("window_id"):
-                window_to_items.setdefault(sample["window_id"], set()).add(item_id)
-    declared_edges: dict[str, list[dict]] = {}
+        for observation_id in _values(item.get("observation_ids")):
+            if isinstance(observation_id, str):
+                observation_to_items.setdefault(observation_id, set()).add(item_id)
+        for window_id in _values(item.get("observation_window_ids")):
+            if isinstance(window_id, str):
+                window_to_items.setdefault(window_id, set()).add(item_id)
+        for sample in _rows(item.get("samples", ())):
+            observation_ref = sample.get("observation_id")
+            if isinstance(observation_ref, str) and observation_ref:
+                observation_to_items.setdefault(observation_ref, set()).add(item_id)
+            window_ref = sample.get("window_id")
+            if isinstance(window_ref, str) and window_ref:
+                window_to_items.setdefault(window_ref, set()).add(item_id)
+    declared_edges: _DeclaredEdges = {}
     for (ref_kind, key), edges in raw_declared.items():
+        targets: tuple[str, ...]
         if ref_kind == "item":
             targets = (key,) if key in item_ids else ()
         elif ref_kind == "observation":
@@ -341,20 +463,24 @@ def _resolve_declared_edges(acceptance, source_edges):
 
 
 def _item_actual_edges(
-    item, acceptance, declared_edges, path_to_sources, capture_by_path, source_captures,
-):
+    item: _ReportMapping, acceptance: Mapping[str, _ReportValue],
+    declared_edges: Mapping[str, list[_Report]], path_to_sources: Mapping[str, set[str | None]],
+    capture_by_path: Mapping[str, str | None], source_captures: Mapping[str, set[str]],
+) -> tuple[list[tuple[_SourceId, _ReportValue]], list[str], bool]:
     item_id = item.get("item_id")
-    declared = declared_edges.get(item_id, ())
-    references = []
+    declared = declared_edges.get(item_id) if isinstance(item_id, str) else None
+    references: list[_Report]
     if declared:
         references = list(declared)
     else:
-        identity = acceptance.get("source_identity") or {}
+        identity = _mapping(acceptance.get("source_identity") or {})
         source_path = _path_key(identity.get("path"))
         if not source_path:
             return [], ["no_source_identity"], False
         references = [{"source_path": source_path}]
-    raw, errors, ambiguous = [], [], False
+    raw: list[tuple[_SourceId, _ReportValue]] = []
+    errors: list[str] = []
+    ambiguous = False
     for reference in references:
         source_ids, error = _resolve_source_reference(
             reference, path_to_sources, capture_by_path, source_captures)
@@ -369,25 +495,31 @@ def _item_actual_edges(
 
 
 def _link_items(
-    acceptance, records, declared_edges, path_to_sources, capture_by_path,
-    source_records, source_captures,
-):
-    items = []
-    matched_audits, matched_captures, matched_source_sets = set(), set(), set()
-    duplicate_records, derived_records, native_cases = set(), set(), set()
-    for item in acceptance.get("items", ()):
+    acceptance: Mapping[str, _ReportValue], records: Mapping[str, _Disposition],
+    declared_edges: Mapping[str, list[_Report]], path_to_sources: Mapping[str, set[str | None]],
+    capture_by_path: Mapping[str, str | None], source_records: Mapping[str, set[str]],
+    source_captures: Mapping[str, set[str]],
+) -> tuple[list[_Report], set[str], set[str], set[str], set[str], set[str], set[str]]:
+    items: list[_Report] = []
+    matched_audits: set[str] = set()
+    matched_captures: set[str] = set()
+    matched_source_sets: set[str] = set()
+    duplicate_records: set[str] = set()
+    derived_records: set[str] = set()
+    native_cases: set[str] = set()
+    for item in _rows(acceptance.get("items", ())):
         source_path = _path_key(
-            (acceptance.get("source_identity") or {}).get("path"))
-        sample_ids = list(item.get("observation_ids") or ())
-        window_ids = list(item.get("observation_window_ids") or ())
-        for sample in item.get("samples", ()):
+            _mapping(acceptance.get("source_identity") or {}).get("path"))
+        sample_ids = list(_values(item.get("observation_ids")))
+        window_ids = list(_values(item.get("observation_window_ids")))
+        for sample in _rows(item.get("samples", ())):
             if sample.get("window_id") and sample["window_id"] not in window_ids:
                 window_ids.append(sample["window_id"])
         if not sample_ids:
             sample_ids = [sample.get("observation_id")
-                          for sample in item.get("samples", ())
+                          for sample in _rows(item.get("samples", ()))
                           if sample.get("observation_id")]
-        row = {
+        row: _Report = {
             "item_id": item.get("item_id"),
             "request_id": item.get("request_id"),
             "prediction_id": item.get("prediction_id"),
@@ -424,10 +556,14 @@ def _link_items(
                 row["status"] = "conflict"
             items.append(row)
             continue
-        selected_audits, selected_captures, selected_conflicts = (
-            set(), set(), list(reasons))
-        selected_edges = []
+        selected_audits: set[str] = set()
+        selected_captures: set[str] = set()
+        selected_conflicts = list(reasons)
+        selected_edges: list[_Report] = []
         for source_id, expected_capture in actual:
+            if not isinstance(source_id, str):
+                selected_conflicts.append("source_edge_has_no_capture")
+                continue
             captures = source_captures.get(source_id, set())
             if not captures:
                 selected_conflicts.append("source_edge_has_no_capture")
@@ -456,10 +592,9 @@ def _link_items(
             items.append(row)
             continue
         selected = [records[audit_id] for audit_id in sorted(selected_audits)]
-        source_sets = sorted({record["source_set_group_id"]
-                              for record in selected if record["source_set_group_id"]})
-        phases = sorted({record["phase"] for record in selected if record["phase"]})
-        identity_phase = item.get("identity", {}).get("phase")
+        source_sets = sorted({group for record in selected if (group := record["source_set_group_id"])})
+        phases = sorted({phase for record in selected if (phase := record["phase"])})
+        identity_phase = _mapping(item.get("identity", {})).get("phase")
         if identity_phase and phases and identity_phase not in phases:
             selected_conflicts.append("phase_conflict")
         candidate_audits = [record["audit_id"] for record in selected]
@@ -474,37 +609,40 @@ def _link_items(
             row.update(status="conflict",
                        reason=",".join(sorted(set(selected_conflicts))))
         else:
+            duplicate_ids = [
+                record["audit_id"] for record in selected
+                if record["source_set_role"] and record["source_set_role"] != "first_reference"
+            ]
+            derived_ids = [record["audit_id"] for record in selected if record["derived"]]
+            case_ids = sorted({case for record in selected if (case := record["native_case_id"])})
             row.update({
                 "status": "matched",
                 "matched_audit_ids": candidate_audits,
                 "matched_record_count": len(selected),
                 "independent_capture_count": len(selected_captures),
                 "independent_source_set_count": len(source_sets),
-                "duplicate_reference_audit_ids": [
-                    record["audit_id"] for record in selected
-                    if record["source_set_role"]
-                    and record["source_set_role"] != "first_reference"],
-                "derived_audit_ids": [record["audit_id"] for record in selected
-                                      if record["derived"]],
-                "native_case_ids": sorted({
-                    record["native_case_id"] for record in selected
-                    if record["native_case_id"]}),
+                "duplicate_reference_audit_ids": duplicate_ids,
+                "derived_audit_ids": derived_ids,
+                "native_case_ids": case_ids,
             })
-            matched_audits.update(row["matched_audit_ids"])
+            matched_audits.update(candidate_audits)
             matched_captures.update(selected_captures)
             matched_source_sets.update(source_sets)
-            duplicate_records.update(row["duplicate_reference_audit_ids"])
-            derived_records.update(row["derived_audit_ids"])
-            native_cases.update(row["native_case_ids"])
+            duplicate_records.update(duplicate_ids)
+            derived_records.update(derived_ids)
+            native_cases.update(case_ids)
         items.append(row)
 
     return (items, matched_audits, matched_captures, matched_source_sets,
             duplicate_records, derived_records, native_cases)
 
 
-def record_linkage(acceptance, *, dispositions, record_sources=None,
-                   source_registry=None, captures_index=None,
-                   captures_manifest=None, source_edges=None):
+def record_linkage(
+    acceptance: Mapping[str, _ReportValue], *, dispositions: _PathInput,
+    record_sources: _PathInput | None = None, source_registry: _PathInput | None = None,
+    captures_index: _PathInput | None = None, captures_manifest: _ReportInput | None = None,
+    source_edges: _ReportValue = None,
+) -> _Report:
     """Link T16 sample/window/request facts to actual T03 source edges.
 
     A record may declare several sources and a source may be shared by direct
@@ -516,12 +654,13 @@ def record_linkage(acceptance, *, dispositions, record_sources=None,
     if not isinstance(acceptance, Mapping):
         raise ValueError("record_linkage_requires_acceptance")
     records, disposition_source = _read_disposition_records(dispositions)
-    sources = {"record_dispositions": disposition_source}
+    sources: _Sources = {"record_dispositions": disposition_source}
     path_to_sources = _index_source_paths(records, record_sources, source_registry, sources)
     capture_by_id, capture_by_path, manifest = _index_captures(
         captures_index, captures_manifest, sources)
 
-    source_records, source_captures = {}, {}
+    source_records: dict[str, set[str]] = {}
+    source_captures: dict[str, set[str]] = {}
     for audit_id, record in records.items():
         for edge in record["source_edges"]:
             source_records.setdefault(edge["source_id"], set()).add(audit_id)
@@ -534,13 +673,12 @@ def record_linkage(acceptance, *, dispositions, record_sources=None,
         acceptance, records, declared_edges, path_to_sources, capture_by_path,
         source_records, source_captures)
 
-    paired = int((acceptance.get("counts") or {}).get("paired_items") or 0)
-    counts = acceptance.get("counts") or {}
-    within = int(counts.get("within") or 0)
-    outside = int(counts.get("outside") or 0)
-    duration_denominator = int(
-        counts.get("duration_denominator_items", within + outside) or 0)
-    work_only = int(counts.get("work_only") or 0)
+    counts = _mapping(acceptance.get("counts") or {})
+    paired = _count(counts.get("paired_items"))
+    within = _count(counts.get("within"))
+    outside = _count(counts.get("outside"))
+    duration_denominator = _count(counts.get("duration_denominator_items", within + outside))
+    work_only = _count(counts.get("work_only"))
     matched_items = sum(row["status"] == "matched" for row in items)
     unmatched_items = sum(row["status"] == "unmatched" for row in items)
     conflict_items = sum(row["status"] == "conflict" for row in items)
@@ -566,9 +704,9 @@ def record_linkage(acceptance, *, dispositions, record_sources=None,
             "unmatched_items": unmatched_items,
             "conflict_items": conflict_items,
             "ambiguous_items": ambiguous_items,
-            "observation_samples": sum(row["observation_samples"] for row in items),
+            "observation_samples": sum(_count(row["observation_samples"]) for row in items),
             "matched_observation_samples": sum(
-                row["observation_samples"] for row in items
+                _count(row["observation_samples"]) for row in items
                 if row["status"] == "matched"),
         },
         "independent_evidence": {

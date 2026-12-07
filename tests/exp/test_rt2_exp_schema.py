@@ -16,6 +16,7 @@ import ast
 import hashlib
 import json
 import re
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +26,9 @@ from mindie_agent.core.artifacts import RunArtifactRef, register_run_artifact
 from mindie_agent.core.outcome import ExitCode
 from mindie_agent.exp import cli as exp_cli
 from mindie_agent.exp import ledger as exp_ledger
-from mindie_agent.exp.api import ExperimentFingerprint, LoadedNativeLib, TrialMeasurement
+from mindie_agent.exp.api import ExperimentFingerprint, LoadedNativeLib
+
+from .test_ledger_custody import BASELINE, WORKLOAD, qualified_trials
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -174,17 +177,13 @@ def test_rt_p2_019_exp_verify_and_promote_to_kb_via_cli(
         config_key="fused_rmsnorm=true",
         loaded_so_sha256=(LoadedNativeLib(path="/usr/local/lib/libcustom.so", sha256="d" * 64),),
     )
-    trials = (
-        TrialMeasurement(round_index=1, order="AB", baseline_metric=20.0, candidate_metric=16.0, card_seconds=4.0),
-        TrialMeasurement(round_index=2, order="BA", baseline_metric=20.2, candidate_metric=16.1, card_seconds=4.0),
-        TrialMeasurement(round_index=3, order="AB", baseline_metric=19.9, candidate_metric=15.9, card_seconds=4.0),
-    )
+    trials = qualified_trials(fp, "exp-rt2-001", metric="tpot_ms", direction="minimize", unit="ms")
     ledger.record_experiment(
         "camp-rt2",
         exp_id="exp-rt2-001",
         hypothesis="Fuse RMSNorm to cut decode TPOT",
         fingerprint=fp,
-        trials=trials,
+        trials=trials, baseline_source_digest=BASELINE, workload_id=WORKLOAD,
         conditions={"soc": ["Ascend910_93"], "cann": ">=8.0"},
         compile_ok=True,
         oracle_passed=True,
@@ -192,7 +191,7 @@ def test_rt_p2_019_exp_verify_and_promote_to_kb_via_cli(
     )
 
     art = tmp_path / "pr-ab.json"
-    art_bytes = b'{"schema": "mindie-bench-pr-ab/1", "ok": true}\n'
+    art_bytes = json.dumps({"rounds": [asdict(t) for t in trials]}).encode()
     art.write_bytes(art_bytes)
     art_sha = hashlib.sha256(art_bytes).hexdigest()
     register_run_artifact(
@@ -229,7 +228,7 @@ def test_rt_p2_019_exp_verify_and_promote_to_kb_via_cli(
     assert doc_ok["payload"]["artifacts_verified"] == 1
     assert doc_ok["payload"]["artifact_mismatches"] == []
 
-    # 2. Tampered artifact fails `exp verify` with ARTIFACT_SHA256_MISMATCH.
+    # 2. Tampering blocks custody verification.
     art.write_bytes(b'{"tampered": true}\n')
     rc_bad = exp_cli.run_cli(
         [
@@ -247,7 +246,8 @@ def test_rt_p2_019_exp_verify_and_promote_to_kb_via_cli(
     )
     doc_bad = json.loads(capsys.readouterr().out)
     assert rc_bad == int(ExitCode.DOMAIN_GATE_3)
-    assert doc_bad["error_code"] == "ARTIFACT_SHA256_MISMATCH"
+    assert doc_bad["error_code"] == "EXP_EVIDENCE_UNVERIFIED"
+    art.write_bytes(art_bytes)
 
     # 3. Direct L2 `exp_cli.run_cli(["promote-to-kb", ...])` refuses cleanly without importing knowledge.
     rc_l2 = exp_cli.run_cli(["promote-to-kb", "--exp", "exp-rt2-001", "--campaign", "camp-rt2", "--json"])

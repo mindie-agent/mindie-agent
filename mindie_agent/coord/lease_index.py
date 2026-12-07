@@ -23,10 +23,11 @@
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 from mindie_agent.coord.machines import MachinesRegistryError, _validate_alias
@@ -70,6 +71,8 @@ class LeaseIndexEntry:
     acquired_at: str = ""
     expires_at: str = ""
     released_at: str | None = None
+    state: str | None = None
+    last_heartbeat_at: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -83,6 +86,8 @@ class LeaseIndexEntry:
             "acquired_at": self.acquired_at,
             "expires_at": self.expires_at,
             "released_at": self.released_at,
+            "state": self.state,
+            "last_heartbeat_at": self.last_heartbeat_at,
         }
 
     @classmethod
@@ -99,7 +104,8 @@ class LeaseIndexEntry:
         if type(fence) is not int or fence < 0:
             raise ValueError("fence_token must be a nonnegative integer")
         directory = text_field("host_state_dir")
-        if not directory.startswith("/") or ".." in directory.split("/"):
+        path = PurePosixPath(directory) if directory.startswith("/") else PureWindowsPath(directory)
+        if not path.is_absolute() or ".." in path.parts:
             raise ValueError("host_state_dir must be an absolute remote path")
         epoch = text_field("coordination_epoch")
         if epoch == "auto" or any(char.isspace() for char in epoch):
@@ -113,6 +119,15 @@ class LeaseIndexEntry:
         released_at = data.get("released_at")
         if released_at is not None and (not isinstance(released_at, str) or not released_at.strip()):
             raise ValueError("released_at must be a nonempty string or null")
+        expiry = text_field("expires_at", default="")
+        if expiry:
+            parse_lease_expiry(expiry)
+        state = data.get("state")
+        if state not in (None, "queued", "active", "orphaned_busy", "released", "expired", "reclaimed", "cancelled"):
+            raise ValueError("invalid lease state")
+        heartbeat = data.get("last_heartbeat_at")
+        if heartbeat is not None and (type(heartbeat) not in (float, int) or not math.isfinite(heartbeat)):
+            raise ValueError("invalid last_heartbeat_at")
         return cls(
             lease_id=text_field("lease_id"),
             host_alias=_validate_alias(text_field("host_alias")),
@@ -122,10 +137,19 @@ class LeaseIndexEntry:
             npu_ids=tuple(npu_ids),
             gang_members=tuple(gang),
             acquired_at=text_field("acquired_at", default=""),
-            expires_at=text_field("expires_at", default=""),
+            expires_at=expiry,
             released_at=released_at,
+            state=state,
+            last_heartbeat_at=heartbeat,
         )
 
+
+
+def parse_lease_expiry(value: str) -> datetime:
+    expiry = datetime.fromisoformat(value)
+    if expiry.utcoffset() != UTC.utcoffset(expiry):
+        raise ValueError("Lease expiry must be expressed in UTC")
+    return expiry
 
 
 def _utc_now_iso() -> str:
@@ -153,9 +177,9 @@ def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 def _read_index_entries_unlocked(index_path: Path) -> dict[str, LeaseIndexEntry]:
     try:
-        raw_text = index_path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return {}
+        if not index_path.exists() and not index_path.is_symlink():
+            return {}
+        raw_text = index_path.read_text(encoding="utf-8-sig")
     except TimeoutError:
         raise
     except (OSError, UnicodeError) as exc:
@@ -233,7 +257,12 @@ def list_lease_entries(
     """Return indexed leases sorted newest-first."""
     entries = list(load_leases_index(data_home=data_home).values())
     if active_only:
-        entries = [e for e in entries if e.released_at is None]
+        now = datetime.now(tz=UTC)
+        entries = [
+            e for e in entries
+            if e.released_at is None and e.fence_token > 0 and e.state in (None, "active")
+            and e.expires_at and parse_lease_expiry(e.expires_at) > now
+        ]
     entries.sort(key=lambda e: e.acquired_at or e.expires_at, reverse=True)
     return tuple(entries)
 
@@ -260,6 +289,12 @@ def update_lease_expiry(
     *,
     expires_at: str,
     fence_token: int | None = None,
+    coordination_epoch: str | None = None,
+    host_alias: str | None = None,
+    host_state_dir: str | None = None,
+    state: str = "active",
+    last_heartbeat_at: float | None = None,
+    npu_ids: tuple[int, ...] | None = None,
     data_home: Path | None = None,
     timeout_s: float = _LOCK_TIMEOUT_S,
 ) -> LeaseIndexEntry | None:
@@ -271,20 +306,27 @@ def update_lease_expiry(
     with FileLock(lock_path, shared=False, deadline=Deadline.from_timeout(timeout_s)):
         entries = _read_index_entries_unlocked(index_path)
         existing = entries.get(lease_id)
-        if existing is None:
+        if existing is None or existing.released_at is not None or (
+            existing.state == "orphaned_busy" and state == "active"
+        ) or (
+            coordination_epoch is not None and existing.coordination_epoch != coordination_epoch
+        ) or (host_alias is not None and existing.host_alias != host_alias) or (
+            host_state_dir is not None and existing.host_state_dir != host_state_dir
+        ) or (fence_token is not None and existing.fence_token not in (0, fence_token)):
             return None
-        updated = LeaseIndexEntry(
-            lease_id=existing.lease_id,
-            host_alias=existing.host_alias,
-            coordination_epoch=existing.coordination_epoch,
-            fence_token=existing.fence_token if fence_token is None else int(fence_token),
-            host_state_dir=existing.host_state_dir,
-            npu_ids=existing.npu_ids,
-            gang_members=existing.gang_members,
-            acquired_at=existing.acquired_at,
-            expires_at=expires_at,
-            released_at=existing.released_at,
+        if (
+            last_heartbeat_at is not None and existing.last_heartbeat_at is not None
+            and last_heartbeat_at < existing.last_heartbeat_at
+        ):
+            return existing
+        updated = replace(
+            existing, expires_at=expires_at, state=state,
+            fence_token=existing.fence_token if fence_token is None else fence_token,
+            last_heartbeat_at=existing.last_heartbeat_at if last_heartbeat_at is None else last_heartbeat_at,
+            npu_ids=existing.npu_ids if npu_ids is None else npu_ids,
         )
+        if existing == updated:
+            return existing
         entries[lease_id] = updated
         _write_index_entries_unlocked(index_path, entries)
         return updated
@@ -294,6 +336,11 @@ def mark_lease_released(
     lease_id: str,
     *,
     released_at: str | None = None,
+    coordination_epoch: str | None = None,
+    fence_token: int | None = None,
+    host_alias: str | None = None,
+    host_state_dir: str | None = None,
+    state: str = "released",
     data_home: Path | None = None,
     timeout_s: float = _LOCK_TIMEOUT_S,
 ) -> LeaseIndexEntry | None:
@@ -306,19 +353,17 @@ def mark_lease_released(
     with FileLock(lock_path, shared=False, deadline=Deadline.from_timeout(timeout_s)):
         entries = _read_index_entries_unlocked(index_path)
         existing = entries.get(lease_id)
-        if existing is None:
+        if existing is None or (
+            coordination_epoch is not None and existing.coordination_epoch != coordination_epoch
+        ) or (fence_token is not None and existing.fence_token not in (0, fence_token)) or (
+            host_alias is not None and existing.host_alias != host_alias
+        ) or (host_state_dir is not None and existing.host_state_dir != host_state_dir):
             return None
-        updated = LeaseIndexEntry(
-            lease_id=existing.lease_id,
-            host_alias=existing.host_alias,
-            coordination_epoch=existing.coordination_epoch,
-            fence_token=existing.fence_token,
-            host_state_dir=existing.host_state_dir,
-            npu_ids=existing.npu_ids,
-            gang_members=existing.gang_members,
-            acquired_at=existing.acquired_at,
-            expires_at=existing.expires_at,
-            released_at=ts,
+        if existing.released_at is not None:
+            return existing
+        updated = replace(
+            existing, released_at=ts, state=state,
+            fence_token=existing.fence_token if fence_token is None else fence_token,
         )
         entries[lease_id] = updated
         _write_index_entries_unlocked(index_path, entries)

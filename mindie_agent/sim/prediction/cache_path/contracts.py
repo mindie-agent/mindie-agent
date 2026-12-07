@@ -17,27 +17,194 @@
 """
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import Literal, Protocol
 
-from mindie_agent.sim.ir import CacheStateABI
+from mindie_agent.sim.ir import CacheDtypeBinding
 from mindie_agent.sim.ir.leaf_linkage import StatePlaneKind
+from mindie_agent.sim.ir.window_lag import CommitDisposition
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 
-from .geometry import CacheAccessGeometry, byte_spans_of_line_spans, range_count, subtract_spans
+from .geometry import (
+    CacheAccessGeometry,
+    Span,
+    Spans,
+    byte_spans_of_line_spans,
+    range_count,
+    subtract_spans,
+)
 
 # granular (npu_arch_3510.md:28); no cache hit/miss policy is claimed by it.
 A5_LINE_BYTES = 128
 # A5 GM copy / UB transaction granule already used by the existing binder.
 A5_TRANSFER_BYTES = 32
+_FP32_RECORD_BYTES = 4
+
+
+@dataclass(frozen=True, slots=True)
+class SpeculativeTreeScope:
+    request_id: int
+    plane: int
+    tree_id: int
+
+    def __post_init__(self) -> None:
+        if any(type(value) is not int or value < 0 for value in (self.request_id, self.plane, self.tree_id)):
+            raise ModelingError("speculative_tree_scope_invalid")
+
+
+@dataclass(frozen=True, slots=True)
+class SpeculativeSlotRef:
+    slot_id: int
+    incarnation: int
+    version: int
+
+    def __post_init__(self) -> None:
+        if any(type(value) is not int or value < 0 for value in (self.slot_id, self.incarnation, self.version)):
+            raise ModelingError("speculative_slot_ref_invalid")
+
+
+@dataclass(frozen=True, slots=True)
+class SpeculativeSlot:
+    scope: SpeculativeTreeScope
+    ref: SpeculativeSlotRef
+    parent: SpeculativeSlotRef | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SpeculativeTreeCommit:
+    """Commit request with an optional caller-supplied invalidation witness."""
+
+    scope: SpeculativeTreeScope
+    disposition: CommitDisposition
+    path: tuple[SpeculativeSlotRef, ...]
+    rest: tuple[SpeculativeSlotRef, ...] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SpeculativeTreeCommitResult:
+    gather_indices: tuple[int, ...]
+    selected: tuple[SpeculativeSlot, ...]
+    retired: tuple[SpeculativeSlot, ...]
+    live: tuple[SpeculativeSlot, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class LinearVerification:
+    proposals: int
+    accepted_proposals: int
+    anchor_position: int = 0
+    active: bool = True
+    eos: bool = False
+
+    def __post_init__(self) -> None:
+        if any(type(value) is not int for value in (self.proposals, self.accepted_proposals, self.anchor_position)):
+            raise ModelingError("speculative_verification_requires_integer_geometry")
+        if not 0 <= self.accepted_proposals <= self.proposals:
+            raise ModelingError("speculative_acceptance_out_of_bounds")
+        if self.anchor_position < 0 or (not self.active and (self.proposals or self.eos)):
+            raise ModelingError("speculative_anchor_invalid")
+
+    @property
+    def width(self) -> int:
+        return self.proposals + int(self.active)
+
+    @property
+    def advance(self) -> int:
+        return self.accepted_proposals + int(self.active)
+
+    @property
+    def next_anchor_position(self) -> int | None:
+        if not self.active or self.eos:
+            return None
+        return self.anchor_position + self.advance
+
+
+@dataclass(frozen=True, slots=True)
+class ReplayCheckpoint:
+    """State and optional convolution history with page-relative offsets."""
+
+    page_index: int
+    state_dtype: str
+    state: CacheAccessGeometry
+    convolution: CacheAccessGeometry | None = None
+
+    def __post_init__(self) -> None:
+        if type(self.page_index) is not int or self.page_index < 0 or not isinstance(self.state, CacheAccessGeometry):
+            raise ModelingError("speculative_checkpoint_invalid")
+        if dtype_bytes(self.state_dtype) <= 0:
+            raise ModelingError("speculative_checkpoint_invalid")
+        for region in (self.state, self.convolution):
+            if region is None:
+                continue
+            if not isinstance(region, CacheAccessGeometry):
+                raise ModelingError("speculative_checkpoint_invalid")
+            if not region.page_bytes or not region.logical_bytes or (
+                region.offset_bytes
+                + (region.rows - 1) * region.stride + region.row_bytes > region.page_bytes
+            ):
+                raise ModelingError("speculative_checkpoint_outside_page")
+
+
+@dataclass(frozen=True, slots=True)
+class CheckpointReplay:
+    """Record writes at verification and ordered reads of the accepted prefix."""
+
+    kind: Literal["gdn", "kda"]
+    checkpoint: ReplayCheckpoint
+    request_id: int
+    heads: int
+    key_width: int
+    value_width: int
+    verified_tokens: int
+    accepted_tokens: int
+    activation_bytes: int = 2
+
+    def __post_init__(self) -> None:
+        if self.kind not in ("gdn", "kda") or type(self.request_id) is not int or self.request_id < 0:
+            raise ModelingError("speculative_replay_identity_invalid")
+        if not isinstance(self.checkpoint, ReplayCheckpoint):
+            raise ModelingError("speculative_checkpoint_invalid")
+        if any(type(value) is not int or value <= 0 for value in (
+            self.heads, self.key_width, self.value_width, self.activation_bytes,
+        )):
+            raise ModelingError("speculative_replay_geometry_invalid")
+        if (type(self.accepted_tokens) is not int or type(self.verified_tokens) is not int
+                or not 0 <= self.accepted_tokens <= self.verified_tokens):
+            raise ModelingError("speculative_replay_acceptance_out_of_bounds")
+
+    @property
+    def record_index(self) -> int:
+        """GDN records follow the page. KDA records follow the request."""
+        return self.checkpoint.page_index if self.kind == "gdn" else self.request_id
+
+    @property
+    def record_bytes(self) -> int:
+        if self.kind == "gdn":
+            return _FP32_RECORD_BYTES * self.heads * (self.value_width + self.key_width + 1)
+        return self.heads * (_FP32_RECORD_BYTES * self.value_width + 2 * self.key_width * self.activation_bytes)
+
+    @property
+    def write_bytes(self) -> int:
+        return self.verified_tokens * self.record_bytes
+
+    @property
+    def replay_bytes(self) -> int:
+        return self.accepted_tokens * self.record_bytes
+
+    @property
+    def replay_order(self) -> range:
+        if self.kind == "kda":
+            return range(self.accepted_tokens - 1, -1, -1)
+        return range(self.accepted_tokens)
 
 
 def cache_access_geometry(
-    abi: CacheStateABI, plane: StatePlaneKind, *, rows: int, width: int, offset_bytes: int = 0,
+    abi: CacheDtypeBinding, plane: StatePlaneKind, *, rows: int, width: int, offset_bytes: int = 0,
 ) -> CacheAccessGeometry:
     """Describe rows in a resolved cache plane, including physical page length."""
     dtype = {
-        "index_k": abi.index_cache_dtype or abi.main_kv_dtype,
+        "index_k": abi.index_cache_dtype.value_or(abi.main_kv_dtype) or abi.main_kv_dtype,
         "ssm_state": abi.mamba_ssm_state_dtype,
         "conv_state": abi.mamba_conv_state_dtype,
     }.get(plane, abi.main_kv_dtype)
@@ -47,8 +214,8 @@ def cache_access_geometry(
         row_bytes = width
     else:
         row_bytes = int(width * dtype_bytes(dtype))
-    if plane == "index_k" and abi.index_scale_dtype is not None:
-        row_bytes += int(dtype_bytes(abi.index_scale_dtype))
+    if plane == "index_k" and abi.index_scale_dtype.present:
+        row_bytes += int(dtype_bytes(abi.index_scale_dtype.value))
     return CacheAccessGeometry(
         offset_bytes=offset_bytes, rows=rows, row_bytes=row_bytes,
         page_bytes=abi.kv_block_size_tokens * row_bytes,
@@ -74,9 +241,9 @@ class CacheGeometry:
     transfer_bytes: int = A5_TRANSFER_BYTES
     staging_lines: int = 1
 
-    def __post_init__(self):
-        for name in ("capacity_bytes", "line_bytes", "transfer_bytes", "staging_lines"):
-            value = getattr(self, name)
+    def __post_init__(self) -> None:
+        for name, value in (("capacity_bytes", self.capacity_bytes), ("line_bytes", self.line_bytes),
+                            ("transfer_bytes", self.transfer_bytes), ("staging_lines", self.staging_lines)):
             if type(value) is not int:
                 raise ModelingError(f"cache_geometry_requires_integer:{name}")
         if self.capacity_bytes < 0:
@@ -100,7 +267,7 @@ class CachePolicy:
     write_policy: str = "write_through"
     ready_ms: float = 0.0
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if type(self.bypass) is not bool or type(self.cold) is not bool:
             raise ModelingError("cache_policy_bypass_and_cold_must_be_boolean")
         if self.write_policy not in {"write_through", "write_back"}:
@@ -148,7 +315,7 @@ class CacheAccessResult:
     def transactions(self) -> int:
         return self.hbm_read_lines + self.hbm_write_lines
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, str | int | float | bool]:
         return {
             "identity": self.identity, "mode": self.mode,
             "logical_bytes": self.logical_bytes, "gm_bytes": self.gm_bytes,
@@ -170,7 +337,7 @@ class CacheAccessResult:
         }
 
 
-def _byte_spans_of_lines(ranges, line):
+def _byte_spans_of_lines(ranges: Iterable[Span], line: int) -> Spans:
     return byte_spans_of_line_spans(ranges, line)
 
 
@@ -193,7 +360,7 @@ class CacheAccessJournal:
     drain_bytes: int = 0
     direct_bytes: int = 0
     staged_bytes: int = 0
-    issued: list = field(default_factory=list)
+    issued: list[tuple[str, str | None, float]] = field(default_factory=list)
     published: bool = False
     drained: bool = False
     retired: bool = False
@@ -211,7 +378,7 @@ class CacheAccessJournal:
     def note_retire(self) -> None:
         self.retired = True
 
-    def snapshot(self) -> dict:
+    def snapshot(self) -> dict[str, str | int | bool | None | list[list[str | float | None]]]:
         return {
             "identity": self.identity, "holder": self.holder,
             "target_lines": self.target_lines,
@@ -232,10 +399,13 @@ class _Resident:
     # Counts remain the compatibility view. Ranges are actual resident/dirty
     # lines; byte ranges distinguish a resident line from a valid byte span.
     dirty_lines: int = 0
-    ranges: tuple = ()
-    dirty_ranges: tuple = ()
-    valid_bytes: tuple = ()
-    dirty_bytes_ranges: tuple = ()
+    ranges: Spans = ()
+    dirty_ranges: Spans = ()
+    valid_bytes: Spans = ()
+    dirty_bytes_ranges: Spans = ()
+
+
+_Eviction = tuple[str, int, _Resident, _Resident | None, int, int]
 
 
 class _ReservationState(Protocol):
@@ -250,7 +420,7 @@ class _ReservationState(Protocol):
     def _touch(self, identity: str) -> None: ...
     def _account(self, result: CacheAccessResult) -> None: ...
     def _release(self, holder: int) -> None: ...
-    def _restore_resident_snapshots(self, restorations: list[tuple[int, str, _Resident]]) -> None: ...
+    def _restore_resident_snapshots(self, restorations: Iterable[tuple[int, str, _Resident]]) -> None: ...
 
 
 @dataclass(eq=False)
@@ -261,19 +431,19 @@ class CacheAccessReservation:
     identity: str
     target_lines: int
     dirty_lines: int
-    target_ranges: tuple
-    dirty_ranges: tuple
-    target_valid_bytes: tuple
-    target_dirty_bytes: tuple
-    existing_ranges: tuple
-    existing_dirty: tuple
-    existing_valid: tuple
-    existing_dirty_bytes: tuple
-    victims: tuple
+    target_ranges: Spans
+    dirty_ranges: Spans
+    target_valid_bytes: Spans
+    target_dirty_bytes: Spans
+    existing_ranges: Spans
+    existing_dirty: Spans
+    existing_valid: Spans
+    existing_dirty_bytes: Spans
+    victims: tuple[_Eviction, ...]
     result: CacheAccessResult
     bypassed: bool
     holder: int | None = None
-    claimed: tuple = ()
+    claimed: tuple[str, ...] = field(default_factory=tuple)
     published: bool = False
     finished: bool = False
     # Stable last-use ticket and lines moved from resident to the reversible
@@ -285,10 +455,10 @@ class CacheAccessReservation:
     # stage both close this explicitly.
     drain_bytes: int = 0
     drain_completed: bool = True
-    preflushed_ranges: tuple = ()
+    preflushed_ranges: Spans = ()
     journal: CacheAccessJournal | None = None
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if self.journal is None:
             line = self.state.geometry.line_bytes
             self.journal = CacheAccessJournal(
@@ -303,22 +473,27 @@ class CacheAccessReservation:
                 staged_bytes=self.result.staging_bytes)
 
     @property
-    def held_identities(self):
+    def held_identities(self) -> tuple[str, ...]:
         """Identities claimed by this reservation (zero-byte holds none)."""
         return self.claimed
 
+    @property
+    def active_journal(self) -> CacheAccessJournal:
+        assert self.journal is not None
+        return self.journal
+
     def note_issue(self, label: str, resource: str | None,
                    amount: float) -> None:
-        self.journal.note_issue(label, resource, amount)
+        self.active_journal.note_issue(label, resource, amount)
 
     def mark_drained(self) -> None:
         """Mark the victim/preflush physical handoff as really completed."""
         if not self.drain_completed:
             self.drain_completed = True
-            self.journal.note_drain()
+            self.active_journal.note_drain()
 
     def fail(self, error: Exception) -> None:
-        self.journal.failure = f"{type(error).__name__}:{error}"
+        self.active_journal.failure = f"{type(error).__name__}:{error}"
 
     def publish(self) -> None:
         if self.finished:
@@ -334,13 +509,13 @@ class CacheAccessReservation:
                     self.existing_reserved_lines * line)
                 self.state._version += 1
             self.published = True
-            self.journal.reserved_bytes = 0
-            self.journal.note_publish()
+            self.active_journal.reserved_bytes = 0
+            self.active_journal.note_publish()
             return
         if not self.target_lines:
             self.published = True
-            self.journal.reserved_bytes = 0
-            self.journal.note_publish()
+            self.active_journal.reserved_bytes = 0
+            self.active_journal.note_publish()
             return
         self.state._reserved_bytes -= self.target_lines * line
         self.state._resident_bytes += self.target_lines * line
@@ -350,8 +525,8 @@ class CacheAccessReservation:
         self.state._touch(self.identity)
         self.state._version += 1
         self.published = True
-        self.journal.reserved_bytes = 0
-        self.journal.note_publish()
+        self.active_journal.reserved_bytes = 0
+        self.active_journal.note_publish()
 
     def finish(self) -> None:
         if self.finished:
@@ -363,7 +538,7 @@ class CacheAccessReservation:
             self.state._release(self.holder)
         self.state._version += 1
         self.finished = True
-        self.journal.note_retire()
+        self.active_journal.note_retire()
 
     def cancel(self) -> None:
         if self.published or self.finished:
@@ -404,5 +579,5 @@ class CacheAccessReservation:
             self.state._release(self.holder)
         self.state._version += 1
         self.finished = True
-        self.journal.reserved_bytes = 0
-        self.journal.note_retire()
+        self.active_journal.reserved_bytes = 0
+        self.active_journal.note_retire()

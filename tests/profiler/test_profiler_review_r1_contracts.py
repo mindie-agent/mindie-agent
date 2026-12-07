@@ -27,26 +27,28 @@ from __future__ import annotations
 import csv
 import random
 import sqlite3
+import sys
 import time
+from contextlib import closing
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
-
 from mindie_agent.profiler.analyze.analyze_windows import (
     _native_windows_for_source,
     resolve_auto_step_windows,
 )
 from mindie_agent.profiler.analyze.correlate_index import _IntervalLookup
+from mindie_agent.profiler.analyze.segment import RankSource
 from mindie_agent.profiler.sources.events import ProfilerQueryError, ProfilerSchemaError, Window
 from mindie_agent.profiler.sources.sources_db import DbSource, probe_db
+from mindie_agent.profiler.sources.sources_db_schema import _PMU_BUDGET_MIN
 
 
 # --------------------------------------------------------------------------- #
 # 1. CSV --auto-step requires a real start timestamp
 # --------------------------------------------------------------------------- #
-def _step_source(rank_dir: Path) -> SimpleNamespace:
-    return SimpleNamespace(kind="csv", rank_dir=str(rank_dir), rank_id="rank_0")
+def _step_source(rank_dir: Path) -> RankSource:
+    return RankSource("rank_0", 0, str(rank_dir), None, None, "csv")
 
 
 def _write_step_csv(path: Path, header: list[str], rows: list[list[str]]) -> None:
@@ -253,7 +255,11 @@ def test_pmu_budget_ignores_unrelated_rows_in_range_scan(tmp_path: Path) -> None
     assert all(event.pmu_status == "bound" for event in batch)
 
     # Control: a genuinely oversized selected-row set still fails closed.
-    source._pmu_budget = lambda max_rows: 3  # type: ignore[method-assign]
+    with closing(sqlite3.connect(db_path)) as con, con:
+        con.executemany(
+            "INSERT INTO TASK_PMU_INFO VALUES (1, ?, 1.0)",
+            ((metric,) for _ in range(_PMU_BUDGET_MIN - len(selected) + 1)),
+        )
     with pytest.raises(ProfilerQueryError, match="PMU row budget"):
         source.iter_window(window, max_rows=500)
     with pytest.raises(ProfilerQueryError, match="PMU scan exceeded"):
@@ -373,3 +379,50 @@ def test_interval_lookup_nested_forward_is_not_quadratic() -> None:
     elapsed = time.perf_counter() - started
     # The reviewed backward scan took 19.7s here; the tree takes ~0.2s.
     assert elapsed < 5.0, elapsed
+
+
+def test_iter_windows_binds_distinct_deadline_per_progress_handler_and_reexports(tmp_path: Path) -> None:
+    from mindie_agent.profiler.sources.sources_db import load_mapping, sha256_file
+
+    db_path = tmp_path / "analysis.db"
+    _create_db(db_path, indexed=False)
+    with closing(sqlite3.connect(db_path)) as con, con:
+        ids = _Ids(con)
+        _insert_task(con, ids, 1, 1_000, 2_000)
+        _insert_task(con, ids, 2, 11_000, 12_000)
+        metric = ids("aic_mac_ratio")
+        _insert_pmu(con, 1, metric, 0.25)
+        _insert_pmu(con, 2, metric, 0.75)
+        # Out-of-window rows make both real PMU range scans invoke SQLite's progress handler.
+        con.executemany(
+            "INSERT INTO TASK_PMU_INFO VALUES (?, ?, 0.5)",
+            ((gid, metric) for gid in range(3, 20_003)),
+        )
+
+    source = DbSource(probe_db(db_path))
+    assert load_mapping()["db_columns"]["task_required"]
+    assert len(sha256_file(db_path)) == 64
+    deadlines = {}
+
+    def observe_progress(frame, event, decision):
+        if event == "return" and frame.f_code.co_qualname == "DbSource.iter_windows.<locals>.<lambda>":
+            label = frame.f_back.f_back.f_locals["window"].label
+            deadlines.setdefault(label, set()).add((frame.f_locals["_deadline"], decision))
+
+    previous = sys.getprofile()
+    sys.setprofile(observe_progress)
+    try:
+        first, second = source.iter_windows(
+            [Window(0, 10_000, label="w1"), Window(10_000, 20_000, label="w2")],
+            timeout_s=2.0,
+        )
+    finally:
+        sys.setprofile(previous)
+
+    assert _pmu_status(first[0], 1) == ("bound", {"aic_mac_ratio": 0.25})
+    assert _pmu_status(second[0], 2) == ("bound", {"aic_mac_ratio": 0.75})
+    assert tuple(deadlines) == ("w1", "w2")
+    (first_deadline, first_decision), = deadlines["w1"]
+    (second_deadline, second_decision), = deadlines["w2"]
+    assert first_decision == second_decision == 0
+    assert first_deadline < second_deadline

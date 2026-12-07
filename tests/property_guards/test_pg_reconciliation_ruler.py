@@ -11,14 +11,15 @@
 """PG-16 through PG-18 for the complete read-only reconciliation ruler."""
 
 import csv
-from dataclasses import replace
+from dataclasses import asdict, replace
 from hashlib import sha256
+from json import dumps
 
 from mindie_agent.profiler.analyze.accounting import account_window
+from mindie_agent.profiler.reconcile.ingest import decode_accounting, read_kernel_details
 from mindie_agent.profiler.sources.events import Event, Window
 from mindie_agent.sim.ir import canonical_sha256
 from mindie_agent.sim.reconciliation import ProfilerCapture, reconcile_four_layer
-from mindie_agent.sim.reconciliation.ingest import decode_accounting, read_kernel_details
 from tests.property_guards.conftest import ASSETS, tree_digest
 
 
@@ -114,7 +115,12 @@ def test_pg17_perturbations_localize(tmp_path, inputs):
 
 def test_pg18_reconciliation_is_read_only(tmp_path, inputs):
     receipt, plan, capture, _ = _identity(tmp_path, inputs)
-    evidence = (receipt, plan.hardware_env, plan, capture)
-    before = tuple(map(canonical_sha256, evidence)), tree_digest(ASSETS), tree_digest(tmp_path)
+    evidence = (receipt, plan.hardware_env, plan)
+
+    def snapshot():
+        capture_digest = sha256(dumps(asdict(capture), sort_keys=True).encode()).hexdigest()
+        return tuple(map(canonical_sha256, evidence)), capture_digest, tree_digest(ASSETS), tree_digest(tmp_path)
+
+    before = snapshot()
     reconcile_four_layer(receipt, plan, capture, scope="model", fit_capture_uris=())
-    assert (tuple(map(canonical_sha256, evidence)), tree_digest(ASSETS), tree_digest(tmp_path)) == before
+    assert snapshot() == before

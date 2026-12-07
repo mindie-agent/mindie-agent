@@ -32,7 +32,33 @@
 """
 from __future__ import annotations
 
-from importlib import import_module
+from .detector import CycleDetector
+from .detector import _CycleEvidence as _CycleEvidence
+from .detector import _HistoryFrame as _HistoryFrame
+from .detector import _Observation as _Observation
+from .engine_state import split_engine_state as split_engine_state
+from .frontier import (
+    Cursor,
+    CycleCorrespondence,
+    CycleSkip,
+    IntervalDelta,
+    RunCorrespondence,
+    SettledFrontier,
+    WindowTile,
+)
+from .interner import (
+    CanonicalState,
+    StateInterner,
+    TemplateRef,
+    metrics,
+    reset_metrics,
+    reset_state_caches,
+)
+from .snapshots import (
+    PeriodicContractError,
+    structural_difference,
+    structural_equal,
+)
 
 __all__ = [
     'CanonicalState',
@@ -53,37 +79,3 @@ __all__ = [
     'structural_difference',
     'structural_equal',
 ]
-
-_EXPORT_LOADERS = {
-    'CanonicalState': lambda: import_module('.interner', __name__).CanonicalState,
-    'StateInterner': lambda: import_module('.interner', __name__).StateInterner,
-    'TemplateRef': lambda: import_module('.interner', __name__).TemplateRef,
-    'metrics': lambda: import_module('.interner', __name__).metrics,
-    'reset_metrics': lambda: import_module('.interner', __name__).reset_metrics,
-    'reset_state_caches': lambda: import_module('.interner', __name__).reset_state_caches,
-    'Cursor': lambda: import_module('.frontier', __name__).Cursor,
-    'CycleCorrespondence': lambda: import_module('.frontier', __name__).CycleCorrespondence,
-    'CycleSkip': lambda: import_module('.frontier', __name__).CycleSkip,
-    'IntervalDelta': lambda: import_module('.frontier', __name__).IntervalDelta,
-    'RunCorrespondence': lambda: import_module('.frontier', __name__).RunCorrespondence,
-    'SettledFrontier': lambda: import_module('.frontier', __name__).SettledFrontier,
-    'WindowTile': lambda: import_module('.frontier', __name__).WindowTile,
-    'CycleDetector': lambda: import_module('.detector', __name__).CycleDetector,
-    '_CycleEvidence': lambda: import_module('.detector', __name__)._CycleEvidence,
-    '_HistoryFrame': lambda: import_module('.detector', __name__)._HistoryFrame,
-    '_Observation': lambda: import_module('.detector', __name__)._Observation,
-    'PeriodicContractError': lambda: import_module('.snapshots', __name__).PeriodicContractError,
-    'structural_difference': lambda: import_module('.snapshots', __name__).structural_difference,
-    'structural_equal': lambda: import_module('.snapshots', __name__).structural_equal,
-    'split_engine_state': lambda: import_module('.engine_state', __name__).split_engine_state,
-}
-
-
-def __getattr__(name: str):
-    try:
-        load = _EXPORT_LOADERS[name]
-    except KeyError:
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from None
-    value = load()
-    globals()[name] = value
-    return value

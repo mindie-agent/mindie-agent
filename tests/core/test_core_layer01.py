@@ -156,6 +156,7 @@ FROZEN_API_EXPORTS: dict[str, set[str]] = {
     "sqlite": {
         "SqlitePolicy",
         "open_database",
+        "readonly_snapshot_policy",
     },
     "io": {
         "BoundedReadResult",
@@ -164,6 +165,7 @@ FROZEN_API_EXPORTS: dict[str, set[str]] = {
         "atomic_write_text",
         "pin_uv_cache_dir",
         "read_text_utf8",
+        "read_text_utf8_sig",
         "retire_to_trash",
         "safe_extract_archive",
         "safe_read_bounded",
@@ -571,13 +573,14 @@ def test_path_helpers_sqlite_uri_and_home_resolvers(
     )
 
     # SQLite URI with special characters & actual sqlite3 roundtrip
-    special_dir = tmp_path / "dir #1 ? space"
+    uri_special, escaped_special = ("&", "%26") if sys.platform == "win32" else ("?", "%3F")
+    special_dir = tmp_path / f"dir #1 {uri_special} space"
     special_dir.mkdir()
     db_file = special_dir / "state%test.sqlite3"
     rw_uri = platform.sqlite_file_uri(db_file, readonly=False)
     ro_uri = platform.sqlite_file_uri(db_file, readonly=True)
     assert rw_uri.startswith("file:///")
-    assert "%23" in rw_uri and "%3F" in rw_uri and "%25" in rw_uri
+    assert "%23" in rw_uri and escaped_special in rw_uri and "%25" in rw_uri
     assert ro_uri.endswith("?mode=ro")
 
     conn = sqlite3.connect(rw_uri, uri=True)
@@ -1065,7 +1068,7 @@ def test_core_api_ast_frozen_export_completeness() -> None:
                     all_values = set(ast.literal_eval(node.value))
     expected_union = set().union(*FROZEN_API_EXPORTS.values())
     assert all_values == expected_union
-    assert len(expected_union) == 129
+    assert len(expected_union) == 131
     for forbidden_lazy in ("cli_kit", "net", "dfx_trace"):
         assert forbidden_lazy not in imported_by_mod
 
@@ -1164,97 +1167,136 @@ def test_t0_t1_acyclic_dag_lazy_packaging_and_frozen_slots() -> None:
 
 
 @pytest.mark.tier1
-@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux host telemetry")
-def test_container_probe_distinguishes_absence_from_io_failure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_container_probe_distinguishes_absence_from_io_failure(tmp_path: Path) -> None:
     cgroup = tmp_path / "cgroup"
     cgroup.write_text("0::/init.scope\n", encoding="utf-8")
     marker = tmp_path / "containerenv"
-    monkeypatch.setattr(host_spec, "_PROC_CGROUP_PATH", cgroup)
-    monkeypatch.setattr(host_spec, "_CONTAINER_MARKERS", (marker,))
-    assert host_spec.detect_host_spec().is_container is False
+    paths = {"proc_cgroup_path": cgroup, "container_markers": (marker,)}
+    assert host_spec._detect_is_container(platform.PlatformKind.LINUX, **paths) is False
+
+    cgroup.write_text("0::/kubepods/workload\n", encoding="utf-8")
+    assert host_spec._detect_is_container(platform.PlatformKind.LINUX, **paths) is True
 
     cgroup.unlink()
     with pytest.raises(platform.PlatformProbeError) as missing:
-        host_spec.detect_host_spec()
+        host_spec._detect_is_container(platform.PlatformKind.LINUX, **paths)
     assert missing.value.error_code == "CONTAINER_PROBE_UNAVAILABLE"
     assert isinstance(missing.value.__cause__, FileNotFoundError)
 
-    broken_marker = tmp_path / "not-a-directory"
-    broken_marker.touch()
-    monkeypatch.setattr(host_spec, "_CONTAINER_MARKERS", (broken_marker / "marker", marker))
-    cgroup.write_text("0::/init.scope\n", encoding="utf-8")
-    with pytest.raises(platform.PlatformProbeError) as unreadable:
-        host_spec.detect_host_spec()
-    assert unreadable.value.error_code == "CONTAINER_PROBE_UNAVAILABLE"
-    assert isinstance(unreadable.value.__cause__, NotADirectoryError)
-
     marker.touch()
-    cgroup.unlink()
-    assert host_spec.detect_host_spec().is_container is True
+    assert host_spec._detect_is_container(platform.PlatformKind.LINUX, **paths) is True
 
 
 @pytest.mark.tier1
-@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux Ascend device enumeration")
-def test_host_inventory_does_not_treat_a_broken_device_directory_as_empty(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.skipif(os.name != "posix", reason="Requires POSIX ENOTDIR for a marker beneath a file")
+def test_container_probe_preserves_marker_error_when_cgroup_is_not_containerized(
+    tmp_path: Path,
 ) -> None:
+    cgroup = tmp_path / "cgroup"
+    cgroup.write_text("0::/init.scope\n", encoding="utf-8")
+    broken_marker = tmp_path / "not-a-directory"
+    broken_marker.touch()
+    with pytest.raises(platform.PlatformProbeError) as unreadable:
+        host_spec._detect_is_container(
+            platform.PlatformKind.LINUX,
+            container_markers=(broken_marker / "marker",),
+            proc_cgroup_path=cgroup,
+        )
+    assert unreadable.value.error_code == "CONTAINER_PROBE_UNAVAILABLE"
+    assert isinstance(unreadable.value.__cause__, NotADirectoryError)
+
+
+@pytest.mark.tier1
+@pytest.mark.skipif(sys.platform != "linux", reason="Platform detection only checks for WSL on Linux")
+@pytest.mark.parametrize("wsl_indicator", ["none", "interop", "version", "environment"])
+def test_current_platform_uses_wsl_indicators(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, wsl_indicator: str,
+) -> None:
+    monkeypatch.delenv("WSL_DISTRO_NAME", raising=False)
+    interop = tmp_path / "WSLInterop"
+    version = tmp_path / "version"
+    version_text = "Linux version 6.8"
+    if wsl_indicator == "interop":
+        interop.touch()
+    elif wsl_indicator == "version":
+        version_text += "-microsoft-standard-WSL2"
+    elif wsl_indicator == "environment":
+        monkeypatch.setenv("WSL_DISTRO_NAME", "Ubuntu")
+    version.write_text(version_text + "\n", encoding="ascii")
+
+    expected = platform.PlatformKind.LINUX if wsl_indicator == "none" else platform.PlatformKind.WSL2
+    assert platform.current_platform(interop_path=interop, proc_version_path=version) is expected
+
+
+@pytest.mark.tier1
+def test_host_inventory_does_not_treat_a_broken_device_directory_as_empty(tmp_path: Path) -> None:
     devices = tmp_path / "dev"
     devices.mkdir()
-    monkeypatch.setenv("WSL_DISTRO_NAME", "")
-    monkeypatch.setattr(platform, "_WSL_INTEROP_PATH", tmp_path / "no-interop")
-    version = tmp_path / "version"
-    version.write_text("Linux version 6.8\n", encoding="ascii")
-    monkeypatch.setattr(platform, "_PROC_VERSION_PATH", version)
-    monkeypatch.setattr(host_spec, "_DEV_DIR", devices)
-    empty = host_spec.detect_host_spec()
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text("MemTotal: 8000000 kB\nMemAvailable: 4000000 kB\n", encoding="ascii")
+    cgroup = tmp_path / "cgroup"
+    cgroup.write_text("0::/init.scope\n", encoding="ascii")
+    inputs = {
+        "platform_override": platform.PlatformKind.LINUX,
+        "dev_dir": devices,
+        "meminfo_path": meminfo,
+        "cgroup_path": cgroup,
+        "cgroup_root": tmp_path,
+        "proc_cgroup_path": cgroup,
+        "container_markers": (),
+    }
+    empty = host_spec.detect_host_spec(**inputs)
     assert empty.npu_arch == "none" and empty.phy_ids == ()
 
     devices.rmdir()
     devices.touch()
     with pytest.raises(platform.PlatformProbeError) as failed:
-        host_spec.detect_host_spec()
+        host_spec.detect_host_spec(**inputs)
     assert failed.value.error_code == "NPU_DEVICE_PROBE_UNAVAILABLE"
-    assert isinstance(failed.value.__cause__, NotADirectoryError)
+    assert isinstance(failed.value.__cause__, OSError)
 
 
 @pytest.mark.tier1
-def test_host_inventory_preserves_hostname_lookup_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    fault = OSError("hostname lookup failed")
+def test_host_inventory_preserves_hostname_lookup_error(tmp_path: Path) -> None:
+    hostname = tmp_path / "hostname"
 
-    def hostname_failure() -> str:
-        raise fault
+    def read_hostname() -> str:
+        return hostname.read_text(encoding="utf-8")
 
-    monkeypatch.setattr(host_spec.socket, "gethostname", hostname_failure)
     with pytest.raises(platform.PlatformProbeError) as failed:
-        host_spec.detect_host_spec()
+        host_spec.detect_host_spec(hostname_fn=read_hostname)
     assert failed.value.error_code == "HOST_IDENTITY_UNAVAILABLE"
-    assert failed.value.__cause__ is fault
+    cause = failed.value.__cause__
+    assert isinstance(cause, FileNotFoundError)
+    assert cause.filename == str(hostname)
 
 
 @pytest.mark.tier1
-@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux procfs telemetry")
-def test_local_ram_admission_distinguishes_unavailable_telemetry_from_zero(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_local_ram_admission_distinguishes_unavailable_telemetry_from_zero(tmp_path: Path) -> None:
     meminfo = tmp_path / "meminfo"
-    monkeypatch.setattr(platform, "_PROC_MEMINFO_PATH", meminfo)
+    cgroup = tmp_path / "cgroup"
+    cgroup.write_text("0::/init.scope\n", encoding="ascii")
+    inputs = {
+        "platform_override": platform.PlatformKind.LINUX,
+        "meminfo_path": meminfo,
+        "cgroup_path": cgroup,
+        "cgroup_root": tmp_path,
+    }
     physical = "MemTotal: 8000000 kB\nMemAvailable: 4000000 kB\n"
     with pytest.raises(platform.PlatformProbeError) as no_meminfo:
-        platform.check_local_ram_circuit_breaker()
+        platform.check_local_ram_circuit_breaker(**inputs)
     assert no_meminfo.value.error_code == "PHYSICAL_MEMORY_PROBE_UNAVAILABLE"
     assert isinstance(no_meminfo.value.__cause__, FileNotFoundError)
 
     meminfo.write_text(physical + "SwapTotal: 0 kB\n", encoding="ascii")
     with pytest.raises(platform.PlatformProbeError, match="SwapFree") as no_swap:
-        platform.check_local_ram_circuit_breaker()
+        platform.check_local_ram_circuit_breaker(**inputs)
     assert no_swap.value.error_code == "SWAP_PROBE_UNAVAILABLE"
 
     meminfo.write_text(physical + "SwapTotal: 0 kB\nSwapFree: 0 kB\n", encoding="ascii")
-    measured = platform.check_local_ram_circuit_breaker()
+    measured = platform.check_local_ram_circuit_breaker(**inputs)
     assert measured.ok and measured.swap_total_bytes == 0
-    too_small = platform.check_local_ram_circuit_breaker(min_available_bytes=8 * 1024**3)
+    too_small = platform.check_local_ram_circuit_breaker(min_available_bytes=8 * 1024**3, **inputs)
     assert not too_small.ok and too_small.available_bytes == 4000000 * 1024
 
 

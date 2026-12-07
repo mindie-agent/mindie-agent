@@ -33,13 +33,27 @@ from __future__ import annotations
 import fnmatch
 import math
 import re
-from collections.abc import Mapping, Sequence
-from dataclasses import replace
-from typing import Any
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from types import MappingProxyType
 
 from mindie_agent.sim.catalog.cache import layer_stage_map
 from mindie_agent.sim.catalog.cache_format import (
-    _lookup_region_decl,
+    EXPONENT_SCALE_TYPES as MQSMLA_EXPONENT_SCALES,
+)
+from mindie_agent.sim.catalog.cache_format import (
+    HEAD_WIDTH as MQSMLA_HEAD_WIDTH,
+)
+from mindie_agent.sim.catalog.cache_format import (
+    MODE_PADDING as MQSMLA_MODE_PADDING,
+)
+from mindie_agent.sim.catalog.cache_format import (
+    NATIVE_GROUP as MQSMLA_NATIVE_GROUP,
+)
+from mindie_agent.sim.catalog.cache_format import (
+    ROPE_WIDTH as MQSMLA_ROPE_WIDTH,
+)
+from mindie_agent.sim.catalog.cache_format import (
     _resolve_index_cache_format,
     _row_planes_from_format,
     cache_format,
@@ -51,29 +65,23 @@ from mindie_agent.sim.catalog.cache_pools import (
 from mindie_agent.sim.catalog.cache_traits import kv_producer_dtype
 from mindie_agent.sim.catalog.context_parallel import dcp_indexer_sharded, layer_dcp_factors
 from mindie_agent.sim.catalog.draft import optional_draft_spec
-from mindie_agent.sim.catalog.draft_geometry import draft_layer_plans
-from mindie_agent.sim.catalog.draft_spec import effective_draft_context_cap
-from mindie_agent.sim.catalog.mqsmla_layout import (
-    EXPONENT_SCALE_TYPES as MQSMLA_EXPONENT_SCALES,
+from mindie_agent.sim.catalog.draft_geometry import draft_layer_plans as _catalog_draft_layer_plans
+from mindie_agent.sim.catalog.draft_spec import (
+    draft_compatible_with_spec_method,
+    effective_draft_context_cap,
 )
-from mindie_agent.sim.catalog.mqsmla_layout import (
-    HEAD_WIDTH as MQSMLA_HEAD_WIDTH,
-)
-from mindie_agent.sim.catalog.mqsmla_layout import (
-    MODE_PADDING as MQSMLA_MODE_PADDING,
-)
-from mindie_agent.sim.catalog.mqsmla_layout import (
-    NATIVE_GROUP as MQSMLA_NATIVE_GROUP,
-)
-from mindie_agent.sim.catalog.mqsmla_layout import (
-    ROPE_WIDTH as MQSMLA_ROPE_WIDTH,
-)
+from mindie_agent.sim.catalog.hf_config import exact_quant_format
+from mindie_agent.sim.catalog.npu_checkpoints import DENSE_C8_NZ_D0, dense_c8_channel_quantization
 from mindie_agent.sim.catalog.recurrent_cache import (
     gdn_checkpoint_eligible,
     gdn_workspace_shape,
     resolve_recurrent_dtypes,
 )
 from mindie_agent.sim.catalog.speculative_state import speculative_state_plan
+from mindie_agent.sim.ir.domain_types import ResourceKey
+from mindie_agent.sim.ir.linear_sharding import QuantFormatSpec, StorageLayoutKind
+from mindie_agent.sim.ir.op_contracts import WeightQuantContract
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, JsonValue, Slot
 from mindie_agent.sim.schema.checkpoint import (
     CacheQuantRule,
     CheckpointOrigin,
@@ -83,7 +91,9 @@ from mindie_agent.sim.schema.checkpoint import (
 )
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.hardware import Hardware
+from mindie_agent.sim.schema.json_wire import WireEncoder, is_wire_null, project_json, wire_integer
 from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
+from mindie_agent.sim.schema.model_types import DraftSpec
 from mindie_agent.sim.schema.operators import TensorPrecisionABI
 from mindie_agent.sim.schema.parallel import ParallelSpec, local_kv_heads
 from mindie_agent.sim.schema.stack import (
@@ -95,10 +105,12 @@ from mindie_agent.sim.schema.stack import (
     PreparedWeightSpec,
     ResolvedStackOptions,
     RuntimeQuantPlan,
+    TokenOwnershipAxis,
     resolve_checkpoint_cache_abis,
     validate_index_cache_page_geometry,
 )
 
+from ..protocol import stack_partition
 from .checkpoint_registry import (
     QUANT_MODEL_PREFIX_MAPPINGS,
     QUANT_MODEL_SUBSTR_MAPPINGS,
@@ -107,17 +119,19 @@ from .checkpoint_registry import (
 from .profiles import (
     A2_A3_INT_ONLY_FAMILIES,
     VLLM_ASCEND_STACK_ID,
+    _model_label,
     normalize_hw_family,
     resolve_model_type,
 )
 from .speculative import (
     DEFAULT_MAX_NUM_SEQS,
     ZERO_NEURAL_DRAFT_METHODS,
+    list_speculative_companions,
     resolve_speculative_companion,
 )
 
 #: Upstream ``packed_modules_mapping`` + ``UPDATED_PACKED_MODULES_MAPPING``.
-UPDATED_PACKED_MODULES_MAPPING: dict[str, tuple[str, ...]] = {
+UPDATED_PACKED_MODULES_MAPPING: Mapping[str, tuple[str, ...]] = MappingProxyType({
     "qkv_proj": ("q_proj", "k_proj", "v_proj"),
     "gate_up_proj": ("gate_proj", "up_proj"),
     "fused_qkvz_proj": ("in_proj_qkv", "in_proj_z"),
@@ -131,7 +145,7 @@ UPDATED_PACKED_MODULES_MAPPING: dict[str, tuple[str, ...]] = {
     "fused_qkv_a_proj": ("q_a_proj", "kv_a_proj_with_mqa"),
     "wk_weights_proj": ("wk", "weights_proj"),
     "index_qk_proj": ("index_q_proj", "index_k_proj"),
-}
+})
 
 #: Constructor ``quant_config=None`` unquantized modules in ``vllm-ascend``.
 CONSTRUCTOR_UNQUANTIZED_ROLES: frozenset[str] = frozenset({
@@ -187,7 +201,7 @@ _EXPERT_ID_RE = re.compile(r"\bexperts\.(\d+)\.")
 _MXFP8_TAGS = frozenset({"W8A8_MXFP8", "MXFP8", "MX_FP8", "W8A8_MXFP", "MXFP8_DYNAMIC"})
 _MXFP4_W4A8_TAGS = frozenset({
     "W4A8_MXFP", "W4A8_MXFP4", "W4A8_MXFP4_DYNAMIC",
-    "MXFP4", "MX_FP4", "FP4", "NVFP4", "QUARK_MXFP4",
+    "MXFP4", "MX_FP4", "FP4", "QUARK_MXFP4",
 })
 _MXFP4_W4A4_TAGS = frozenset({"W4A4_MXFP4", "W4A4_MXFP"})
 _FP8_TAGS = frozenset({"FP8", "FP8_DYNAMIC", "W8A8_FP8", "FP8_E4M3", "FP8_E5M2", "QUARK_FP8"})
@@ -199,7 +213,8 @@ _W8A8_MIX_TAGS = frozenset({"W8A8_MIX", "W8A8_PDMIX"})
 _W4A8_TAGS = frozenset({
     "W4A8_DYNAMIC", "W4A8", "W4A8_COMPRESSED", "INT4",
 })
-_W4A4_INT_TAGS = frozenset({"W4A4_DYNAMIC", "W4A4"})
+_FLATQUANT_TAGS = frozenset({"W4A4_FLATQUANT_DYNAMIC", "FLATQUANT", "ACLNNFLATQUANTV2"})
+_W4A4_INT_TAGS = frozenset({"W4A4_DYNAMIC", "W4A4"}) | _FLATQUANT_TAGS
 _W4A16_TAGS = frozenset({
     "W4A16", "W4A16_DYNAMIC", "W4A16_AWQ", "W4A16_GPTQ", "W8A16_GPTQ", "W4A16_COMPRESSED",
 })
@@ -216,16 +231,17 @@ _FP8_INDEX_TAGS = frozenset({"fp8", "fp8_e4m3", "fp8_dynamic", "mxfp8", "mxfp8_d
 _INT8_INDEX_TAGS = frozenset({"int8", "c8", "int8_dynamic", "int8_sym"})
 _FAQUANT_BUFFER_TOKENS = ("fa_q", "fa_k", "fa_v", "faquant", "fakquant")
 
-_FLOAT_DTYPE_CANON: dict[str, str] = {
+_FLOAT_DTYPE_CANON: Mapping[str, str] = MappingProxyType({
     "bfloat16": "bf16",
     "bf16": "bf16",
     "float16": "fp16",
     "fp16": "fp16",
     "float32": "fp32",
     "fp32": "fp32",
-}
+})
 
-_PROJECTION_PRESET_TAGS: dict[str, tuple[str, str]] = {
+_PROJECTION_PRESET_TAGS: Mapping[str, tuple[str, str]] = MappingProxyType({
+    "fp8_experts": ("FLOAT", "FP8_DYNAMIC"),
     "mxfp8": ("W8A8_MXFP8", "W8A8_MXFP8"),
     "w8a8_mxfp8": ("W8A8_MXFP8", "W8A8_MXFP8"),
     "w8a8_mxfp": ("W8A8_MXFP8", "W8A8_MXFP8"),
@@ -235,9 +251,13 @@ _PROJECTION_PRESET_TAGS: dict[str, tuple[str, str]] = {
     "mxfp4": ("W4A8_MXFP", "W4A8_MXFP"),
     "w4a8_mxfp": ("W8A8_MXFP8", "W4A8_MXFP"),
     "w4a4_mxfp4": ("W4A4_MXFP4", "W4A4_MXFP4"),
+    "w4a4": ("W4A4_FLATQUANT_DYNAMIC", "W4A4_FLATQUANT_DYNAMIC"),
+    "w4a4_flatquant_dynamic": ("W4A4_FLATQUANT_DYNAMIC", "W4A4_FLATQUANT_DYNAMIC"),
+    "nvfp4": ("NVFP4", "NVFP4"),
     "fp8": ("FP8_DYNAMIC", "FP8_DYNAMIC"),
     "fp8_dynamic": ("FP8_DYNAMIC", "FP8_DYNAMIC"),
     "w8a8": ("W8A8_DYNAMIC", "W8A8_DYNAMIC"),
+    "w8a8c8": ("W8A8_DYNAMIC", "W8A8_DYNAMIC"),
     "int8": ("W8A8_DYNAMIC", "W8A8_DYNAMIC"),
     "w8a8_dynamic": ("W8A8_DYNAMIC", "W8A8_DYNAMIC"),
     "w8a8_static": ("W8A8", "W8A8"),
@@ -249,7 +269,7 @@ _PROJECTION_PRESET_TAGS: dict[str, tuple[str, str]] = {
     "fp16": ("FLOAT", "FLOAT"),
     "fp32": ("FLOAT", "FLOAT"),
     "none": ("FLOAT", "FLOAT"),
-}
+})
 
 
 def _ceil_div(numerator: int, denominator: int) -> int:
@@ -269,12 +289,7 @@ def _validate_native_float_dtype(raw: str) -> str:
 def _normalize_native_float(checkpoint: CheckpointQuantMap, model: ModelSpec) -> str:
     if str(checkpoint.native_float_dtype or "").strip():
         return _validate_native_float_dtype(checkpoint.native_float_dtype)
-    qspec = getattr(model, "quantization", None)
-    for cand in (
-        getattr(qspec, "native_format", "") if qspec is not None else "",
-        getattr(model, "activation_dtype", ""),
-        getattr(model, "weight_dtype", ""),
-    ):
+    for cand in (model.activation_dtype, model.weight_dtype):
         text = str(cand or "").strip().lower()
         if text in _FLOAT_DTYPE_CANON:
             return _FLOAT_DTYPE_CANON[text]
@@ -298,14 +313,19 @@ def _normalize_scale_dtype(raw: str, *, default_dtype: str = "fp32") -> tuple[st
     raise ModelingError(f"unknown_cache_scale_dtype:{raw!r}")
 
 
-def _effective_option_map(options: ResolvedStackOptions) -> dict[str, Any]:
+def _numeric_option(options: Mapping[str, JsonValue], key: str, default: int) -> int:
+    value = options.get(key, JsonNull.NULL)
+    return wire_integer(value, key) if value and not is_wire_null(value) else default
+
+
+def _effective_option_map(options: ResolvedStackOptions) -> JsonObject:
     runtime_cache_keys = {
-        "additional_config", "gdn_internal_prefill_checkpoints", "mamba_cache_dtype", "mamba_ssm_cache_dtype",
+        "stack_extra_config", "gdn_internal_prefill_checkpoints", "mamba_cache_dtype", "mamba_ssm_cache_dtype",
         "mamba_cache_mode", "enable_prefix_caching", "use_ubatching", "kv_transfer_config",
         "use_eagle_block_drop", "num_hash_lookahead_tokens",
     }
     requested_cache = {key: value for key, value in options.requested_mechanisms if key in runtime_cache_keys}
-    return requested_cache | dict(options.effective_mechanisms)
+    return {key: project_json(value) for key, value in (*requested_cache.items(), *options.effective_mechanisms)}
 
 
 def _is_ple_engram(model: ModelSpec, plan: LayerPlan) -> bool:
@@ -313,7 +333,7 @@ def _is_ple_engram(model: ModelSpec, plan: LayerPlan) -> bool:
         return False
     if int(plan.conv_kernel or 0) > 0:
         return True
-    src = getattr(model.engram, "source", ()) or ()
+    src = model.engram.value.source if model.engram.present else ()
     return any(str(k).startswith("ple_") for k, _ in src)
 
 
@@ -358,12 +378,22 @@ def _dense_float_abi(dtype: str) -> TensorPrecisionABI:
 
 
 def _resolve_a5_fp_tag_to_abi(
-    tag: str, *, hw: str, nat: str, group_size: tuple[int, ...],
-) -> TensorPrecisionABI | None:
+    tag: str, *, hw: str, nat: str, group_size: Slot[tuple[int, ...]],
+) -> Slot[TensorPrecisionABI]:
+    if tag == "NVFP4":
+        _guard_a5_only(hw, "nvfp4", tag)
+        if group_size.present and group_size.value != (1, 16):
+            raise ModelingError("nvfp4_requires_group_16")
+        return Slot.of(TensorPrecisionABI(
+            linear_method="none", input_dtype="fp4_e2m1", weight_dtype="fp4_e2m1",
+            output_dtype=nat, compute_dtype="fp4_e2m1", weight_block=(1, 16),
+            weight_scale_dtype="fp8_e4m3", weight_scale_bytes=1, act_group_size=16,
+            act_scale_dtype="fp8_e4m3", weight_quant=WeightQuantContract(second_level_scale_bits=Slot.of(32)),
+        ))
     if tag in _MXFP8_TAGS:
         _guard_a5_only(hw, "mx_fp8", tag)
-        blk = group_size if group_size else (1, MXFP_GROUP_SIZE)
-        return TensorPrecisionABI(
+        blk = group_size.value_or((1, MXFP_GROUP_SIZE))
+        return Slot.of(TensorPrecisionABI(
             linear_method="mx_fp8",
             input_dtype="fp8_e4m3",
             weight_dtype="fp8_e4m3",
@@ -377,12 +407,12 @@ def _resolve_a5_fp_tag_to_abi(
             act_group_size=MXFP_GROUP_SIZE,
             act_scale_dtype="e8m0",
             act_scale_pack="paired_e8m0",
-        )
+        ))
     if tag in _MXFP4_W4A8_TAGS or tag in _MXFP4_W4A4_TAGS:
         _guard_a5_only(hw, "mx_fp4", tag)
-        blk = group_size if group_size else (1, MXFP_GROUP_SIZE)
+        blk = group_size.value_or((1, MXFP_GROUP_SIZE))
         in_dtype = "fp4_e2m1" if tag in _MXFP4_W4A4_TAGS else "fp8_e4m3"
-        return TensorPrecisionABI(
+        return Slot.of(TensorPrecisionABI(
             linear_method="mx_fp4",
             input_dtype=in_dtype,
             weight_dtype="fp4_e2m1",
@@ -393,16 +423,16 @@ def _resolve_a5_fp_tag_to_abi(
             weight_block=blk,
             weight_scale_dtype="e8m0",
             weight_scale_bytes=SCALE_BYTES_E8M0,
-            weight_metadata=(("packed_fp4_per_byte", INT4_PACKED_PER_BYTE),),
+            weight_quant=WeightQuantContract(packed_fp4_per_byte=Slot.of(INT4_PACKED_PER_BYTE)),
             act_group_size=MXFP_GROUP_SIZE,
             act_scale_dtype="e8m0",
             act_scale_pack="paired_e8m0",
-        )
+        ))
     if tag in _FP8_TAGS:
         _guard_a5_only(hw, "fp8", tag)
-        blk = group_size if group_size else (FP8_DEFAULT_BLOCK_SIZE, FP8_DEFAULT_BLOCK_SIZE)
+        blk = group_size.value_or((FP8_DEFAULT_BLOCK_SIZE, FP8_DEFAULT_BLOCK_SIZE))
         fp8_dt = "fp8_e5m2" if tag == "FP8_E5M2" else "fp8_e4m3"
-        return TensorPrecisionABI(
+        return Slot.of(TensorPrecisionABI(
             linear_method="fp8",
             input_dtype=fp8_dt,
             weight_dtype=fp8_dt,
@@ -415,8 +445,8 @@ def _resolve_a5_fp_tag_to_abi(
             weight_scale_bytes=SCALE_BYTES_FP32,
             act_group_size=FP8_DEFAULT_BLOCK_SIZE,
             act_scale_dtype="fp32",
-        )
-    return None
+        ))
+    return EMPTY_SLOT
 
 
 def _resolve_int_tag_to_abi(
@@ -429,20 +459,20 @@ def _resolve_int_tag_to_abi(
     use_nz: bool,
     k_dim: int,
     n_dim: int,
-    group_size: tuple[int, ...],
-) -> TensorPrecisionABI | None:
+    group_size: Slot[tuple[int, ...]],
+) -> Slot[TensorPrecisionABI]:
     if tag in _W8A8_DYNAMIC_TAGS or tag in _W8A8_STATIC_TAGS or tag in _W8A8_MIX_TAGS:
         if tag in _W8A8_MIX_TAGS:
             dyn = role.strip().lower() != "pd_decode"
-            meta: tuple[tuple[str, Any], ...] = (
-                ("dynamic_act", dyn),
-                ("quant_mode", "pdmix_prefill_dynamic" if dyn else "pdmix_decode_static"),
+            weight_quant = WeightQuantContract(
+                dynamic_act=Slot.of(dyn),
+                quant_mode=Slot.of("pdmix_prefill_dynamic" if dyn else "pdmix_decode_static"),
             )
         elif tag in _W8A8_STATIC_TAGS:
-            meta = (("dynamic_act", False), ("quant_mode", "static"))
+            weight_quant = WeightQuantContract(dynamic_act=Slot.of(False), quant_mode=Slot.of("static"))
         else:
-            meta = (("dynamic_act", True),)
-        return TensorPrecisionABI(
+            weight_quant = WeightQuantContract(dynamic_act=Slot.of(True))
+        return Slot.of(TensorPrecisionABI(
             linear_method="w8a8",
             input_dtype="int8",
             weight_dtype="int8",
@@ -452,13 +482,13 @@ def _resolve_int_tag_to_abi(
             weight_layout="FRACTAL_NZ" if use_nz else "ND",
             weight_scale_dtype="fp32",
             weight_scale_bytes=SCALE_BYTES_FP32,
-            weight_metadata=meta,
+            weight_quant=weight_quant,
             act_scale_dtype="fp32",
-        )
+        ))
     if tag in _W4A4_INT_TAGS:
         nz_active = _w4a8_nz_eligible(is_moe=is_moe, use_nz=use_nz, k_dim=k_dim, n_dim=n_dim)
-        blk = group_size if group_size else (1, W4A8_DEFAULT_GROUP_SIZE)
-        return TensorPrecisionABI(
+        blk = group_size.value_or((1, W4A8_DEFAULT_GROUP_SIZE))
+        return Slot.of(TensorPrecisionABI(
             linear_method="w4a4_laos",
             input_dtype="int4",
             weight_dtype="int4",
@@ -469,14 +499,16 @@ def _resolve_int_tag_to_abi(
             weight_block=blk,
             weight_scale_dtype="fp32",
             weight_scale_bytes=SCALE_BYTES_FP32,
-            weight_metadata=(("packed_int4_per_byte", INT4_PACKED_PER_BYTE), ("dynamic_act", True)),
+            weight_quant=WeightQuantContract(
+                packed_int4_per_byte=Slot.of(INT4_PACKED_PER_BYTE), dynamic_act=Slot.of(True),
+            ),
             act_scale_dtype="fp32",
             activation_quant_mode="dynamic_per_token",
-        )
+        ))
     if tag in _W4A8_TAGS:
         nz_active = _w4a8_nz_eligible(is_moe=is_moe, use_nz=use_nz, k_dim=k_dim, n_dim=n_dim)
-        blk = group_size if group_size else (1, W4A8_DEFAULT_GROUP_SIZE)
-        return TensorPrecisionABI(
+        blk = group_size.value_or((1, W4A8_DEFAULT_GROUP_SIZE))
+        return Slot.of(TensorPrecisionABI(
             linear_method="w4a8",
             input_dtype="int8",
             weight_dtype="int4",
@@ -487,13 +519,15 @@ def _resolve_int_tag_to_abi(
             weight_block=blk,
             weight_scale_dtype="fp32",
             weight_scale_bytes=SCALE_BYTES_FP32,
-            weight_metadata=(("packed_int4_per_byte", INT4_PACKED_PER_BYTE), ("msd_scale_bias", True)),
+            weight_quant=WeightQuantContract(
+                packed_int4_per_byte=Slot.of(INT4_PACKED_PER_BYTE), msd_scale_bias=Slot.of(True),
+            ),
             act_scale_dtype="fp32",
-        )
+        ))
     if tag in _W4A16_TAGS:
-        blk = group_size if group_size else (1, W4A8_DEFAULT_GROUP_SIZE)
+        blk = group_size.value_or((1, W4A8_DEFAULT_GROUP_SIZE))
         is_w8 = tag.startswith("W8A16")
-        return TensorPrecisionABI(
+        return Slot.of(TensorPrecisionABI(
             linear_method="w4a16",
             input_dtype=nat,
             weight_dtype="int8" if is_w8 else "int4",
@@ -504,12 +538,13 @@ def _resolve_int_tag_to_abi(
             weight_block=blk,
             weight_scale_dtype=nat,
             weight_scale_bytes=SCALE_BYTES_FP16,
-            weight_metadata=(
-                (("weight_only_bits", W8A16_WEIGHT_BITS),)
-                if is_w8 else (("packed_int4_per_byte", INT4_PACKED_PER_BYTE), ("weight_offset_dtype", nat))
+            weight_quant=(
+                WeightQuantContract(weight_only_bits=Slot.of(W8A16_WEIGHT_BITS))
+                if is_w8 else WeightQuantContract(packed_int4_per_byte=Slot.of(INT4_PACKED_PER_BYTE))
             ),
-        )
-    return None
+            weight_offset_dtype="" if is_w8 else nat,
+        ))
+    return EMPTY_SLOT
 
 
 def map_quant_prefix(model_type: str, tensor_path: str) -> tuple[str, ...]:
@@ -518,11 +553,12 @@ def map_quant_prefix(model_type: str, tensor_path: str) -> tuple[str, ...]:
 
 
 def _apply_typed_rule_overrides(
-    abi: TensorPrecisionABI, rule: TensorQuantRule | None,
+    abi: TensorPrecisionABI, matched_rule: Slot[TensorQuantRule],
 ) -> TensorPrecisionABI:
     """Honor explicit typed weight/activation/scale dtypes declared on a ``TensorQuantRule``."""
-    if rule is None:
+    if not matched_rule.present:
         return abi
+    rule = matched_rule.value
     w_dt = str(rule.weight_dtype or "").strip().lower()
     a_dt = str(rule.activation_dtype or "").strip().lower()
     if abi.linear_method == "fp8":
@@ -541,6 +577,45 @@ def _apply_typed_rule_overrides(
     return abi
 
 
+@dataclass(frozen=True, slots=True)
+class ExactTensorPrecisionABI(TensorPrecisionABI):
+    quant_format: Slot[QuantFormatSpec] = EMPTY_SLOT
+
+    def wire_fields(self, encode: WireEncoder) -> JsonObject:
+        return {**TensorPrecisionABI.wire_fields(self, encode), "quant_format": encode(self.quant_format)}
+
+
+def _attach_exact_format(abi: TensorPrecisionABI, tag: str) -> TensorPrecisionABI:
+    matched = exact_quant_format(tag)
+    if not matched.found:
+        return abi
+    if len(abi.weight_block) != 2:
+        raise ModelingError(f"quant_format_group_shape_invalid:{abi.weight_block!r}")
+    layout: StorageLayoutKind
+    match abi.weight_layout:
+        case "ND" | "FRACTAL_NZ" | "FRACTAL_ZN" as declared:
+            layout = declared
+        case _:
+            raise ModelingError(f"quant_format_layout_invalid:{abi.weight_layout!r}")
+    fmt = replace(matched.value, group_shape=(abi.weight_block[0], abi.weight_block[1]), storage_layout=layout)
+    return ExactTensorPrecisionABI(
+        linear_method=abi.linear_method, input_dtype=abi.input_dtype, weight_dtype=abi.weight_dtype,
+        output_dtype=abi.output_dtype, compute_dtype=abi.compute_dtype, accum_dtype=abi.accum_dtype,
+        weight_layout=abi.weight_layout, weight_block=abi.weight_block, weight_scale_dtype=abi.weight_scale_dtype,
+        weight_scale_bytes=abi.weight_scale_bytes,
+        weight_quant=replace(
+            abi.weight_quant,
+            quant_format_id=Slot.of(ResourceKey(fmt.format_id)),
+            pack_format=Slot.of(fmt.pack_format),
+            transform_bytes=Slot.of(fmt.transform.transform_bytes_per_role),
+        ),
+        act_group_size=abi.act_group_size, act_scale_dtype=abi.act_scale_dtype, act_scale_pack=abi.act_scale_pack,
+        explicit_cast_on_entry=abi.explicit_cast_on_entry, explicit_cast_on_exit=abi.explicit_cast_on_exit,
+        activation_quant_mode=abi.activation_quant_mode, weight_offset_dtype=abi.weight_offset_dtype,
+        quant_format=Slot.of(fmt),
+    )
+
+
 def resolve_raw_tag_to_abi(
     raw_tag: str,
     *,
@@ -552,11 +627,11 @@ def resolve_raw_tag_to_abi(
     use_nz: bool = False,
     k_dim: int = 0,
     n_dim: int = 0,
-    group_size: tuple[int, ...] = (),
-    rule: TensorQuantRule | None = None,
+    group_size: Slot[tuple[int, ...]] = EMPTY_SLOT,
+    rule: Slot[TensorQuantRule] = EMPTY_SLOT,
 ) -> TensorPrecisionABI:
     """Resolve one raw checkpoint quantization tag into a strict ``TensorPrecisionABI``."""
-    tag = str(raw_tag or "").strip().upper()
+    tag = raw_tag.strip().upper()
     hw = normalize_hw_family(hw_family)
 
     # Explicit floating-point tags are preserved verbatim (never coerced to native_float_dtype).
@@ -572,45 +647,51 @@ def resolve_raw_tag_to_abi(
         return _dense_float_abi(nat)
 
     a5_abi = _resolve_a5_fp_tag_to_abi(tag, hw=hw, nat=nat, group_size=group_size)
-    if a5_abi is not None:
-        return _apply_typed_rule_overrides(a5_abi, rule)
+    if a5_abi.present:
+        resolved = a5_abi.value if tag == "NVFP4" else _apply_typed_rule_overrides(a5_abi.value, rule)
+        return _attach_exact_format(resolved, tag)
 
     int_abi = _resolve_int_tag_to_abi(
         tag, nat=nat, phase=phase, role=role, is_moe=is_moe,
         use_nz=use_nz, k_dim=k_dim, n_dim=n_dim, group_size=group_size,
     )
-    if int_abi is not None:
-        return _apply_typed_rule_overrides(int_abi, rule)
+    if int_abi.present:
+        return _attach_exact_format(_apply_typed_rule_overrides(int_abi.value, rule), tag)
 
     raise ModelingError(f"unknown_checkpoint_quant_tag:{raw_tag}")
 
 
 def _hf_quant_tag_for_role(
-    hf_cfg: Mapping[str, Any], *, is_routed_expert: bool,
-) -> tuple[str, tuple[int, ...]] | None:
+    hf_cfg: Mapping[str, JsonValue], *, is_routed_expert: bool,
+) -> Slot[tuple[str, Slot[tuple[int, ...]]]]:
     method = str(hf_cfg.get("quant_method") or "").strip().lower()
     scale_fmt = str(hf_cfg.get("scale_fmt") or "").strip().lower()
     fmt = str(hf_cfg.get("fmt") or "").strip().lower()
     expert_dtype = str(hf_cfg.get("expert_dtype") or "").strip().lower()
     raw_block = hf_cfg.get("weight_block_size")
-    blk: tuple[int, ...] = ()
-    if isinstance(raw_block, (tuple, list)) and all(isinstance(x, int) and x > 0 for x in raw_block):
-        blk = tuple(int(x) for x in raw_block)
+    blk: Slot[tuple[int, ...]] = EMPTY_SLOT
+    if isinstance(raw_block, list) and raw_block and all(isinstance(x, int) and x > 0 for x in raw_block):
+        blk = Slot.of(tuple(x for x in raw_block if isinstance(x, int)))
 
-    if is_routed_expert and expert_dtype in {"fp4", "mxfp4", "nvfp4"}:
-        return "W4A8_MXFP", (1, MXFP_GROUP_SIZE)
+    algorithm = str(hf_cfg.get("quant_algo") or hf_cfg.get("quant_type") or method).strip().upper()
+    if algorithm == "NVFP4" or (is_routed_expert and expert_dtype == "nvfp4"):
+        return Slot.of(("NVFP4", blk if algorithm == "NVFP4" and blk.present else Slot.of((1, 16))))
+    if algorithm in _FLATQUANT_TAGS or algorithm == "W4A4":
+        return Slot.of(("W4A4_FLATQUANT_DYNAMIC", blk))
+    if is_routed_expert and expert_dtype in {"fp4", "mxfp4"}:
+        return Slot.of(("W4A8_MXFP", Slot.of((1, MXFP_GROUP_SIZE))))
     if method in {"mxfp8", "mx_fp8"} or (method == "fp8" and scale_fmt == "ue8m0"):
-        return "W8A8_MXFP8", blk or (1, MXFP_GROUP_SIZE)
+        return Slot.of(("W8A8_MXFP8", blk if blk.present else Slot.of((1, MXFP_GROUP_SIZE))))
     if method in {"mxfp4", "mx_fp4"}:
-        return "W4A8_MXFP", blk or (1, MXFP_GROUP_SIZE)
+        return Slot.of(("W4A8_MXFP", blk if blk.present else Slot.of((1, MXFP_GROUP_SIZE))))
     if method == "fp8":
         fp8_tag = "FP8_E5M2" if fmt == "e5m2" else "FP8_DYNAMIC"
-        return fp8_tag, blk or (FP8_DEFAULT_BLOCK_SIZE, FP8_DEFAULT_BLOCK_SIZE)
+        return Slot.of((fp8_tag, blk if blk.present else Slot.of((FP8_DEFAULT_BLOCK_SIZE, FP8_DEFAULT_BLOCK_SIZE))))
     if method in {"w8a8", "w8a8_dynamic"}:
-        return "W8A8_DYNAMIC", blk
+        return Slot.of(("W8A8_DYNAMIC", blk))
     if method in {"w4a8", "w4a8_dynamic"}:
-        return ("W4A8_DYNAMIC" if is_routed_expert else "W8A8_DYNAMIC"), blk
-    return None
+        return Slot.of((("W4A8_DYNAMIC" if is_routed_expert else "W8A8_DYNAMIC"), blk))
+    return EMPTY_SLOT
 
 
 def _project_blind_box_tag(
@@ -627,14 +708,18 @@ def _project_blind_box_tag(
     return pair[1] if is_routed_expert else pair[0]
 
 
-def _substitute_expert_paths(candidate_paths: Sequence[str], expert_id: int | None) -> tuple[str, ...]:
-    if expert_id is None or expert_id == 0:
+def _substitute_expert_paths(candidate_paths: Sequence[str], expert_id: Slot[int]) -> tuple[str, ...]:
+    if not expert_id.present or expert_id.value == 0:
         return tuple(candidate_paths)
-    tok = f".experts.{expert_id}."
+    tok = f".experts.{expert_id.value}."
     return tuple(p.replace(".experts.0.", tok) if ".experts.0." in p else p for p in candidate_paths)
 
 
 _EXPERT_FULL_ENUM_LIMIT = 16
+
+
+def _expert_ids_in_path(path: str) -> tuple[str, ...]:
+    return tuple(match.group(1) for match in _EXPERT_ID_RE.finditer(path))
 
 
 def _expert_boundary_ids(checkpoint: CheckpointQuantMap, num_experts: int) -> tuple[int, ...]:
@@ -644,12 +729,12 @@ def _expert_boundary_ids(checkpoint: CheckpointQuantMap, num_experts: int) -> tu
         return (0,)
     expert_rules = [r for r in checkpoint.rules if ".experts." in r.pattern]
     presence_domains = [
-        tuple(sorted(set(r.presence.expert_indices)))
+        tuple(sorted(set(r.presence.value.expert_indices)))
         for r in expert_rules
-        if r.presence is not None and r.presence.expert_indices
+        if r.presence.present and r.presence.value.expert_indices
     ]
     has_unconstrained_expert_rule = any(
-        r.presence is None or not r.presence.expert_indices for r in expert_rules
+        not r.presence.present or not r.presence.value.expert_indices for r in expert_rules
     )
     eff_count = count
     if (
@@ -662,7 +747,7 @@ def _expert_boundary_ids(checkpoint: CheckpointQuantMap, num_experts: int) -> tu
             has_beyond = any(
                 int(m) >= len(dom)
                 for src in (*checkpoint.ignored_modules, *(e.pattern for e in checkpoint.layer_exceptions))
-                for m in _EXPERT_ID_RE.findall(src)
+                for m in _expert_ids_in_path(src)
             ) or any(
                 val >= len(dom)
                 for exc in checkpoint.layer_exceptions
@@ -674,7 +759,7 @@ def _expert_boundary_ids(checkpoint: CheckpointQuantMap, num_experts: int) -> tu
         return tuple(range(eff_count))
     ids: set[int] = {0, 1, eff_count - 1}
     for exc in checkpoint.layer_exceptions:
-        for m in _EXPERT_ID_RE.findall(exc.pattern):
+        for m in _expert_ids_in_path(exc.pattern):
             val = int(m)
             if 0 <= val < eff_count:
                 ids.add(val)
@@ -682,16 +767,16 @@ def _expert_boundary_ids(checkpoint: CheckpointQuantMap, num_experts: int) -> tu
             if 0 <= val < eff_count:
                 ids.add(val)
     for entry in checkpoint.ignored_modules:
-        for m in _EXPERT_ID_RE.findall(entry):
+        for m in _expert_ids_in_path(entry):
             val = int(m)
             if 0 <= val < eff_count:
                 ids.add(val)
     for rule in checkpoint.rules:
-        for m in _EXPERT_ID_RE.findall(rule.pattern):
+        for m in _expert_ids_in_path(rule.pattern):
             val = int(m)
             if 0 <= val < eff_count:
                 ids.add(val)
-        pres = rule.presence
+        pres = rule.presence.value if rule.presence.present else None
         if pres is not None and pres.expert_indices:
             present = frozenset(v for v in pres.expert_indices if 0 <= v < eff_count)
             if present and len(present) < eff_count:
@@ -711,19 +796,19 @@ def _lookup_modelslim_tag(
     candidate_paths: Sequence[str],
     scope: ModelScope,
     layer_ids: Sequence[int],
-    expert_id: int | None = None,
-) -> str | None:
+    expert_id: Slot[int] = EMPTY_SLOT,
+) -> Slot[str]:
     paths = _substitute_expert_paths(candidate_paths, expert_id)
     for path in paths:
         mapped = map_quant_prefix(model_type, path)
         for lid in layer_ids:
             for cand in mapped:
                 tag = checkpoint.resolve_raw_tag(
-                    cand, scope=scope, source_native_layer_id=lid, expert_id=expert_id,
+                    cand, scope=scope, source_native_layer_id=Slot.of(lid), expert_id=expert_id,
                 )
-                if tag is not None:
-                    return tag
-    return None
+                if tag.found:
+                    return Slot.of(tag.value)
+    return EMPTY_SLOT
 
 
 def _lookup_exception_or_ignored(
@@ -733,19 +818,19 @@ def _lookup_exception_or_ignored(
     candidate_paths: Sequence[str],
     scope: ModelScope,
     layer_ids: Sequence[int],
-    expert_id: int | None = None,
-) -> str | None:
+    expert_id: Slot[int] = EMPTY_SLOT,
+) -> Slot[str]:
     paths = _substitute_expert_paths(candidate_paths, expert_id)
     for path in paths:
         mapped = map_quant_prefix(model_type, path)
         for lid in layer_ids:
             for cand in mapped:
                 tag = checkpoint.resolve_exception_or_ignored(
-                    cand, scope=scope, source_native_layer_id=lid, expert_id=expert_id,
+                    cand, scope=scope, source_native_layer_id=Slot.of(lid), expert_id=expert_id,
                 )
-                if tag is not None:
-                    return tag
-    return None
+                if tag.found:
+                    return Slot.of(tag.value)
+    return EMPTY_SLOT
 
 
 def _rule_matches_candidate(
@@ -754,14 +839,15 @@ def _rule_matches_candidate(
     *,
     scope: ModelScope,
     lid: int,
-    expert_id: int | None,
+    expert_id: Slot[int],
 ) -> bool:
-    if rule.matches(cand, scope=scope, source_native_layer_id=lid, expert_id=expert_id):
+    layer = Slot.of(lid)
+    if rule.matches(cand, scope=scope, source_native_layer_id=layer, expert_id=expert_id):
         return True
     if not (rule.pattern.startswith("*") or rule.pattern.endswith("*")):
         return False
-    if rule.presence is not None and not rule.presence.contains(
-        scope=scope, source_native_layer_id=lid, expert_id=expert_id,
+    if rule.presence.present and not rule.presence.value.contains(
+        scope=scope, source_native_layer_id=layer, expert_id=expert_id,
     ):
         return False
     return fnmatch.fnmatchcase(cand, rule.pattern)
@@ -774,11 +860,11 @@ def _lookup_non_wildcard_rule(
     candidate_paths: Sequence[str],
     scope: ModelScope,
     layer_ids: Sequence[int],
-    expert_id: int | None = None,
-) -> TensorQuantRule | None:
+    expert_id: Slot[int] = EMPTY_SLOT,
+) -> Slot[TensorQuantRule]:
     specific_rules = tuple(r for r in checkpoint.rules if r.pattern != "*")
     if not specific_rules:
-        return None
+        return EMPTY_SLOT
     paths = _substitute_expert_paths(candidate_paths, expert_id)
     for path in paths:
         mapped = map_quant_prefix(model_type, path)
@@ -788,8 +874,8 @@ def _lookup_non_wildcard_rule(
                     if _rule_matches_candidate(
                         rule, cand, scope=scope, lid=lid, expert_id=expert_id,
                     ):
-                        return rule
-    return None
+                        return Slot.of(rule)
+    return EMPTY_SLOT
 
 
 def _lookup_hf_rule_tag(
@@ -799,23 +885,23 @@ def _lookup_hf_rule_tag(
     candidate_paths: Sequence[str],
     scope: ModelScope,
     layer_ids: Sequence[int],
-    expert_id: int | None = None,
-) -> TensorQuantRule | None:
+    expert_id: Slot[int] = EMPTY_SLOT,
+) -> Slot[TensorQuantRule]:
     specific = _lookup_non_wildcard_rule(
         checkpoint, model_type=model_type, candidate_paths=candidate_paths,
         scope=scope, layer_ids=layer_ids, expert_id=expert_id,
     )
-    if specific is not None:
+    if specific.present:
         return specific
     for rule in checkpoint.rules:
         if rule.pattern != "*":
             continue
-        if rule.presence is None or any(
-            rule.presence.contains(scope=scope, source_native_layer_id=lid, expert_id=expert_id)
+        if not rule.presence.present or any(
+            rule.presence.value.contains(scope=scope, source_native_layer_id=Slot.of(lid), expert_id=expert_id)
             for lid in layer_ids
         ):
-            return rule
-    return None
+            return Slot.of(rule)
+    return EMPTY_SLOT
 
 
 def _lookup_modelslim_w13_tag(
@@ -825,8 +911,8 @@ def _lookup_modelslim_w13_tag(
     candidate_paths: Sequence[str],
     scope: ModelScope,
     layer_ids: Sequence[int],
-    expert_id: int | None,
-) -> str | None:
+    expert_id: Slot[int],
+) -> Slot[str]:
     """Resolve ``mlp.experts.w13`` and fail closed if gate/up tags are heterogeneous."""
     gate_paths = [p for p in candidate_paths if any(tok in p for tok in ("gate_proj", ".w1.", "w13"))]
     up_paths = [p for p in candidate_paths if any(tok in p for tok in ("up_proj", ".w3."))]
@@ -839,19 +925,20 @@ def _lookup_modelslim_w13_tag(
             checkpoint, model_type=model_type, candidate_paths=up_paths,
             scope=scope, layer_ids=layer_ids, expert_id=expert_id,
         )
-        if up_paths else None
+        if up_paths else EMPTY_SLOT
     )
-    if gate_tag is not None and up_tag is not None and gate_tag.upper() != up_tag.upper():
+    if gate_tag.present and up_tag.present and gate_tag.value.upper() != up_tag.value.upper():
         raise ModelingError(
             f"heterogeneous_expert_gate_up_quantization:scope={scope}:layers={tuple(layer_ids)}:"
-            f"expert={expert_id}:gate={gate_tag}:up={up_tag}"
+            f"expert={(expert_id.value if expert_id.present else None)}:gate={gate_tag.value}:up={up_tag.value}"
         )
-    return gate_tag if gate_tag is not None else up_tag
+    return gate_tag if gate_tag.present else up_tag
 
 
-def _rule_signature(rule: TensorQuantRule | None) -> tuple[str, tuple[int, ...], str, str, str]:
-    if rule is None:
+def _rule_signature(matched_rule: Slot[TensorQuantRule]) -> tuple[str, tuple[int, ...], str, str, str]:
+    if not matched_rule.present:
         return ("", (), "", "", "")
+    rule = matched_rule.value
     return (
         rule.raw_tag.upper(),
         rule.group_size,
@@ -868,8 +955,8 @@ def _lookup_non_wildcard_w13_rule(
     candidate_paths: Sequence[str],
     scope: ModelScope,
     layer_ids: Sequence[int],
-    expert_id: int | None,
-) -> TensorQuantRule | None:
+    expert_id: Slot[int],
+) -> Slot[TensorQuantRule]:
     """Resolve HF ``mlp.experts.w13`` specific rule and fail closed on gate/up mismatch."""
     gate_paths = [p for p in candidate_paths if any(tok in p for tok in ("gate_proj", ".w1.", "w13"))]
     up_paths = [p for p in candidate_paths if any(tok in p for tok in ("up_proj", ".w3."))]
@@ -882,14 +969,18 @@ def _lookup_non_wildcard_w13_rule(
             checkpoint, model_type=model_type, candidate_paths=up_paths,
             scope=scope, layer_ids=layer_ids, expert_id=expert_id,
         )
-        if up_paths else None
+        if up_paths else EMPTY_SLOT
     )
-    if gate_rule is not None and up_rule is not None and _rule_signature(gate_rule) != _rule_signature(up_rule):
+    if gate_rule.present and up_rule.present and _rule_signature(gate_rule) != _rule_signature(up_rule):
         raise ModelingError(
             f"heterogeneous_expert_gate_up_quantization:scope={scope}:layers={tuple(layer_ids)}:"
-            f"expert={expert_id}:gate={gate_rule.raw_tag}:up={up_rule.raw_tag}"
+            f"expert={(expert_id.value if expert_id.present else None)}:gate={gate_rule.value.raw_tag}:up={up_rule.value.raw_tag}"
         )
-    return gate_rule if gate_rule is not None else up_rule
+    return gate_rule if gate_rule.present else up_rule
+
+
+def _quant_block(block: tuple[int, ...]) -> Slot[tuple[int, ...]]:
+    return Slot.of(block) if block else EMPTY_SLOT
 
 
 def _resolve_single_expert_role_tag(
@@ -901,10 +992,10 @@ def _resolve_single_expert_role_tag(
     scope: ModelScope,
     layer_ids: Sequence[int],
     is_routed_expert: bool,
-    expert_id: int | None,
+    expert_id: Slot[int],
     target_quant_projection: str,
-    hf_cfg: Mapping[str, Any],
-) -> tuple[str, tuple[int, ...], bool, TensorQuantRule | None]:
+    hf_cfg: Mapping[str, JsonValue],
+) -> tuple[str, Slot[tuple[int, ...]], bool, Slot[TensorQuantRule]]:
     if checkpoint.source_format == "modelslim_description":
         if role_name == "mlp.experts.w13":
             explicit = _lookup_modelslim_w13_tag(
@@ -916,17 +1007,17 @@ def _resolve_single_expert_role_tag(
                 checkpoint, model_type=model_type, candidate_paths=candidate_paths,
                 scope=scope, layer_ids=layer_ids, expert_id=expert_id,
             )
-        return (explicit, (), False, None) if explicit is not None else ("FLOAT", (), False, None)
+        return explicit.value_or("FLOAT"), EMPTY_SLOT, False, EMPTY_SLOT
 
     exc_or_ignored = _lookup_exception_or_ignored(
         checkpoint, model_type=model_type, candidate_paths=candidate_paths,
         scope=scope, layer_ids=layer_ids, expert_id=expert_id,
     )
-    if exc_or_ignored is not None:
-        return exc_or_ignored, (), False, None
+    if exc_or_ignored.present:
+        return exc_or_ignored.value, EMPTY_SLOT, False, EMPTY_SLOT
 
     if role_name in CONSTRUCTOR_UNQUANTIZED_ROLES:
-        return "FLOAT", (), False, None
+        return "FLOAT", EMPTY_SLOT, False, EMPTY_SLOT
 
     if checkpoint.source_format == "hf_quantization_config":
         if role_name == "mlp.experts.w13":
@@ -939,46 +1030,49 @@ def _resolve_single_expert_role_tag(
                 checkpoint, model_type=model_type, candidate_paths=candidate_paths,
                 scope=scope, layer_ids=layer_ids, expert_id=expert_id,
             )
-        if specific_rule is not None:
-            return specific_rule.raw_tag, specific_rule.group_size, False, specific_rule
+        if specific_rule.present:
+            rule = specific_rule.value
+            return rule.raw_tag, _quant_block(rule.group_size), False, specific_rule
         wildcard_rule = _lookup_hf_rule_tag(
             checkpoint, model_type=model_type, candidate_paths=candidate_paths,
             scope=scope, layer_ids=layer_ids, expert_id=expert_id,
         )
         if hf_cfg:
             hf_hit = _hf_quant_tag_for_role(hf_cfg, is_routed_expert=is_routed_expert)
-            if hf_hit is not None:
-                if hf_hit[0] in _MXFP8_TAGS or hf_hit[0] in _MXFP4_W4A8_TAGS:
+            if hf_hit.present:
+                hit_tag, hit_block = hf_hit.value
+                if hit_tag in _MXFP8_TAGS or hit_tag in _MXFP4_W4A8_TAGS:
                     mx_rule = (
-                        replace(wildcard_rule, weight_dtype="", scale_dtype="")
-                        if (wildcard_rule is not None and str(wildcard_rule.activation_dtype or "").strip())
-                        else None
+                        Slot.of(replace(wildcard_rule.value, weight_dtype="", scale_dtype=""))
+                        if (wildcard_rule.present and wildcard_rule.value.activation_dtype.strip())
+                        else EMPTY_SLOT
                     )
-                    return hf_hit[0], hf_hit[1], False, mx_rule
-                return hf_hit[0], hf_hit[1], False, wildcard_rule
-        if wildcard_rule is not None:
-            return wildcard_rule.raw_tag, wildcard_rule.group_size, False, wildcard_rule
+                    return hit_tag, hit_block, False, mx_rule
+                return hit_tag, hit_block, False, wildcard_rule
+        if wildcard_rule.present:
+            rule = wildcard_rule.value
+            return rule.raw_tag, _quant_block(rule.group_size), False, wildcard_rule
         if hf_cfg and str(hf_cfg.get("quant_method") or "").strip().lower() == "ascend":
             raise ModelingError(
                 f"unresolved_ascend_hf_quant_role:scope={scope}:layers={tuple(layer_ids)}:role={role_name}"
             )
-        return "FLOAT", (), False, None
+        return "FLOAT", EMPTY_SLOT, False, EMPTY_SLOT
 
     if checkpoint.source_format == "unquantized_native":
         if target_quant_projection:
             proj_tag = _project_blind_box_tag(
                 target_quant_projection, role_name=role_name, is_routed_expert=is_routed_expert,
             )
-            return proj_tag, (), (proj_tag != "FLOAT"), None
-        return "FLOAT", (), False, None
+            return proj_tag, EMPTY_SLOT, (proj_tag != "FLOAT"), EMPTY_SLOT
+        return "FLOAT", EMPTY_SLOT, False, EMPTY_SLOT
 
     if checkpoint.source_format == "explicit_synthetic_preset" and checkpoint.model_quant_type:
         proj_tag = _project_blind_box_tag(
             checkpoint.model_quant_type, role_name=role_name, is_routed_expert=is_routed_expert,
         )
-        return proj_tag, (), False, None
+        return proj_tag, EMPTY_SLOT, False, EMPTY_SLOT
 
-    return "FLOAT", (), False, None
+    return "FLOAT", EMPTY_SLOT, False, EMPTY_SLOT
 
 
 def _resolve_role_tag(
@@ -992,43 +1086,43 @@ def _resolve_role_tag(
     is_routed_expert: bool,
     expert_ids: Sequence[int],
     target_quant_projection: str,
-    hf_cfg: Mapping[str, Any],
-) -> tuple[str, tuple[int, ...], bool, TensorQuantRule | None]:
+    hf_cfg: Mapping[str, JsonValue],
+) -> tuple[str, Slot[tuple[int, ...]], bool, Slot[TensorQuantRule]]:
     """Return ``(raw_tag, group_size, used_projection, rule)`` enforcing per-expert homogeneity."""
     if not is_routed_expert:
         return _resolve_single_expert_role_tag(
             checkpoint, model_type=model_type, role_name=role_name,
             candidate_paths=candidate_paths, scope=scope, layer_ids=layer_ids,
-            is_routed_expert=False, expert_id=None,
+            is_routed_expert=False, expert_id=EMPTY_SLOT,
             target_quant_projection=target_quant_projection, hf_cfg=hf_cfg,
         )
     check_ids = tuple(expert_ids) if expert_ids else (0,)
     first = _resolve_single_expert_role_tag(
         checkpoint, model_type=model_type, role_name=role_name,
         candidate_paths=candidate_paths, scope=scope, layer_ids=layer_ids,
-        is_routed_expert=True, expert_id=check_ids[0],
+        is_routed_expert=True, expert_id=Slot.of(check_ids[0]),
         target_quant_projection=target_quant_projection, hf_cfg=hf_cfg,
     )
     first_key = (
         first[0].upper(),
         first[1],
-        first[3].weight_dtype if first[3] is not None else "",
-        first[3].activation_dtype if first[3] is not None else "",
-        first[3].scale_dtype if first[3] is not None else "",
+        first[3].value.weight_dtype if first[3].present else "",
+        first[3].value.activation_dtype if first[3].present else "",
+        first[3].value.scale_dtype if first[3].present else "",
     )
     for eid in check_ids[1:]:
         cur = _resolve_single_expert_role_tag(
             checkpoint, model_type=model_type, role_name=role_name,
             candidate_paths=candidate_paths, scope=scope, layer_ids=layer_ids,
-            is_routed_expert=True, expert_id=eid,
+            is_routed_expert=True, expert_id=Slot.of(eid),
             target_quant_projection=target_quant_projection, hf_cfg=hf_cfg,
         )
         cur_key = (
             cur[0].upper(),
             cur[1],
-            cur[3].weight_dtype if cur[3] is not None else "",
-            cur[3].activation_dtype if cur[3] is not None else "",
-            cur[3].scale_dtype if cur[3] is not None else "",
+            cur[3].value.weight_dtype if cur[3].present else "",
+            cur[3].value.activation_dtype if cur[3].present else "",
+            cur[3].value.scale_dtype if cur[3].present else "",
         )
         if cur_key != first_key:
             raise ModelingError(
@@ -1264,20 +1358,22 @@ def _resolve_draft_ports(
     use_nz: bool,
     expert_ids: Sequence[int],
     target_quant_projection: str,
-    hf_cfg: Mapping[str, Any],
+    hf_cfg: Mapping[str, JsonValue],
 ) -> tuple[list[tuple[tuple[str, int, str], TensorPrecisionABI]], bool]:
     """Resolve optional draft (MTP / DSpark) ports structurally."""
-    aux = model.auxiliary
-    if aux is None or (aux.mtp is None and aux.dspark is None):
+    aux = model.auxiliary.value if model.auxiliary.present else None
+    if aux is None or (not aux.mtp.present and not aux.dspark.present):
         return [], False
-    draft_spec = aux.mtp if aux.mtp is not None else aux.dspark
-    draft_layers = max(1, int(getattr(draft_spec, "layers", 1) or 1))
+    draft_spec = aux.mtp.value if aux.mtp.present else aux.dspark.value
+    draft_layers = max(1, draft_spec.layers)
     start_id = int(model.body_layers or model.layers)
-    has_moe_draft = bool(model.num_experts > 0 and aux.mtp is not None)
+    has_moe_draft = bool(model.num_experts > 0 and aux.mtp.present)
     draft_is_ple = any(_is_ple_engram(model, p) for p in model.layer_plans)
     ports: list[tuple[tuple[str, int, str], TensorPrecisionABI]] = []
     used_proj = False
 
+    no_block: Slot[tuple[int, ...]] = EMPTY_SLOT
+    no_rule: Slot[TensorQuantRule] = EMPTY_SLOT
     for local_idx in range(draft_layers):
         offset_id = start_id + local_idx
         layer_ids = (local_idx, offset_id)
@@ -1328,7 +1424,7 @@ def _resolve_draft_ports(
 
         for role_name, cands, is_expert in role_defs:
             if checkpoint.source_format == "modelslim_description":
-                check_ids = tuple(expert_ids) if is_expert else (None,)
+                check_ids = tuple(Slot.of(eid) for eid in expert_ids) if is_expert else (EMPTY_SLOT,)
                 found_tags: list[str] = []
                 for eid in check_ids:
                     if role_name == "mlp.experts.w13":
@@ -1336,7 +1432,7 @@ def _resolve_draft_ports(
                             checkpoint, model_type=model_type, candidate_paths=cands,
                             scope="draft", layer_ids=layer_ids, expert_id=eid,
                         )
-                        if explicit is None:
+                        if not explicit.present:
                             explicit = _lookup_modelslim_w13_tag(
                                 checkpoint, model_type=model_type, candidate_paths=cands,
                                 scope="target", layer_ids=(offset_id,), expert_id=eid,
@@ -1346,17 +1442,17 @@ def _resolve_draft_ports(
                             checkpoint, model_type=model_type, candidate_paths=cands,
                             scope="draft", layer_ids=layer_ids, expert_id=eid,
                         )
-                        if explicit is None:
+                        if not explicit.present:
                             explicit = _lookup_modelslim_tag(
                                 checkpoint, model_type=model_type, candidate_paths=cands,
                                 scope="target", layer_ids=(offset_id,), expert_id=eid,
                             )
-                    found_tags.append(explicit if explicit is not None else "FLOAT")
+                    found_tags.append(explicit.value_or("FLOAT"))
                 if len({t.upper() for t in found_tags}) > 1:
                     raise ModelingError(
                         f"heterogeneous_draft_expert_quantization:layer={local_idx}:role={role_name}:tags={sorted(set(found_tags))}"
                     )
-                tag, blk, did_proj, matched_rule = found_tags[0], (), False, None
+                tag, blk, did_proj, matched_rule = found_tags[0], no_block, False, no_rule
             else:
                 tag, blk, did_proj, matched_rule = _resolve_role_tag(
                     checkpoint,
@@ -1385,24 +1481,24 @@ def _detect_kv_mode(
     *,
     hw: str,
     native_float: str,
-    effective_opts: Mapping[str, Any],
+    effective_opts: Mapping[str, JsonValue],
     is_mla: bool,
     is_window_compressed_mla: bool = False,
-    kv_tag_override: str | None = None,
+    kv_tag_override: Slot[str] = EMPTY_SLOT,
 ) -> tuple[str, str, bool, list[tuple[str, str, str]]]:
     """Resolve effective KV cache mode, scale dtype, FAQuant active flag, and dispositions."""
     disps: list[tuple[str, str, str]] = []
     explicit_kv = bool(effective_opts.get("kv_cache_dtype_explicit", False))
     opt_kv_raw = str(effective_opts.get("kv_cache_dtype") or "").strip().upper()
     use_explicit_kv = explicit_kv and bool(opt_kv_raw) and opt_kv_raw not in {"AUTO", "NONE"}
-    if kv_tag_override is not None:
-        raw_source = kv_tag_override
+    if kv_tag_override.present:
+        raw_source = kv_tag_override.value
     elif use_explicit_kv:
         raw_source = opt_kv_raw
     else:
         ckpt_kv = checkpoint.cache_rule.kv_tag if checkpoint.cache_rule.scope == "target" else ""
-        raw_source = ckpt_kv or effective_opts.get("kv_cache_dtype") or ""
-    raw_kv = str(raw_source or effective_opts.get("kv_cache_dtype") or "").strip().upper()
+        raw_source = ckpt_kv or opt_kv_raw
+    raw_kv = (raw_source or opt_kv_raw).strip().upper()
     if raw_kv == "TURBOQUANT_4BIT_NC":
         if not is_mla:
             raise ModelingError("turboquant_requires_latent_attention")
@@ -1463,13 +1559,13 @@ def _detect_kv_mode(
 
 
 def _resolve_index_dtype(
-    raw_tag: str | None,
+    raw_tag: str,
     *,
     hw: str,
     native_float: str,
     fallback_kv_mode: str,
 ) -> str:
-    text = str(raw_tag or "").strip().lower()
+    text = raw_tag.strip().lower()
     if not text or text in {"auto", "none"}:
         if fallback_kv_mode == "fp8_e4m3":
             text = "fp8_e4m3"
@@ -1589,13 +1685,13 @@ def _build_unaligned_mxfp_gqa_planes(
     return _append_mxfp_page_padding(planes)
 
 
-def _mqsmla_stack_planes(plan: LayerPlan, scale_dtype: str) -> tuple[CachePlaneABI, ...] | None:
+def _mqsmla_stack_planes(plan: LayerPlan, scale_dtype: str) -> Slot[tuple[CachePlaneABI, ...]]:
     """Canonical 608/584 B MQSMLA row planes for window/compressed FP8 MLA layers."""
     if (
         int(plan.cache_row_elements) != MQSMLA_HEAD_WIDTH
         or int(plan.qk_rope_head_dim) != MQSMLA_ROPE_WIDTH
     ):
-        return None
+        return EMPTY_SLOT
     norm_scale = str(scale_dtype or "").strip().lower()
     if norm_scale in MQSMLA_EXPONENT_SCALES:
         mode = "uint8"
@@ -1604,7 +1700,7 @@ def _mqsmla_stack_planes(plan: LayerPlan, scale_dtype: str) -> tuple[CachePlaneA
         mode = "bf16"
         out_scale = "bf16"
     else:
-        return None
+        return EMPTY_SLOT
     nope = MQSMLA_HEAD_WIDTH - MQSMLA_ROPE_WIDTH
     rope_b = MQSMLA_ROPE_WIDTH * int(dtype_bytes("bf16"))
     scale_groups = nope // MQSMLA_NATIVE_GROUP
@@ -1612,7 +1708,7 @@ def _mqsmla_stack_planes(plan: LayerPlan, scale_dtype: str) -> tuple[CachePlaneA
     pad_b = MQSMLA_MODE_PADDING[mode]
     data_b = nope + rope_b
     pitch = data_b + scale_b + pad_b
-    return (
+    return Slot.of((
         CachePlaneABI(
             plane_id="mla_latent", plane_kind="payload",
             logical_axes=("tokens", "dim"), logical_shape=(1, nope), physical_shape=(1, nope),
@@ -1643,7 +1739,7 @@ def _mqsmla_stack_planes(plan: LayerPlan, scale_dtype: str) -> tuple[CachePlaneA
             page_pitch=pitch, allocation_frequency="token", write_trigger="append",
             bytes_per_unit=pad_b,
         ),
-    )
+    ))
 
 
 def _apply_speculative_recurrent_overlay(
@@ -1661,7 +1757,7 @@ def _apply_speculative_recurrent_overlay(
         return replace(abi, planes=_materialize_plane_bytes(abi.planes), checkpoint_digest=checkpoint_digest)
     rollback_slots = max(0, int(speculative_k))
     spec_plan = speculative_state_plan(
-        model, plan, parallel,
+        Slot.of(model), plan, parallel,
         query_tokens=max(1, 1 + rollback_slots),
         recover_ssm=recoverssm_active,
         capacity_padded=False,
@@ -1720,7 +1816,7 @@ def resolve_vllm_ascend_index_kernel_block_size(
     model: ModelSpec,
     *,
     kv_block_size: int,
-    explicit_kernel_block_size: int | None = None,
+    explicit_kernel_block_size: Slot[int] = EMPTY_SLOT,
     require_v1_bounds: bool = True,
 ) -> int:
     """Select and validate the vLLM-Ascend index kernel page size separately from manager blocks."""
@@ -1728,11 +1824,11 @@ def resolve_vllm_ascend_index_kernel_block_size(
     if not has_indexer:
         return int(kv_block_size)
     mgr = int(kv_block_size)
-    if explicit_kernel_block_size is not None:
-        kblock = int(explicit_kernel_block_size)
+    if explicit_kernel_block_size.present:
+        kblock = explicit_kernel_block_size.value
         validate_index_cache_page_geometry(mgr, kblock, require_v1_bounds=require_v1_bounds)
         return kblock
-    is_paired_sfa = dict(getattr(model, "metadata", ()) or ()).get("cache_allocator") == "paired_sfa"
+    is_paired_sfa = _model_label(model.metadata, "cache_allocator") == "paired_sfa"
     if is_paired_sfa:
         kblock = VLLM_ASCEND_INDEX_KERNEL_BLOCK_SIZE
         validate_index_cache_page_geometry(mgr, kblock, require_v1_bounds=require_v1_bounds)
@@ -1752,6 +1848,27 @@ def resolve_vllm_ascend_index_kernel_block_size(
     return VLLM_ASCEND_INDEX_KERNEL_BLOCK_SIZE
 
 
+def _has_region_declaration(
+    fields: Mapping[str, JsonValue], region: str, *, plan: LayerPlan, phase: str,
+) -> bool:
+    keys = (f"{region}:{phase}", region) if phase else (region,)
+    layer_regions = fields.get("layer_cache_representations")
+    local = layer_regions.get(str(plan.index)) if isinstance(layer_regions, dict) else JsonNull.NULL
+    global_regions = fields.get("cache_representations")
+    return any(
+        not is_wire_null(declarations.get(key, JsonNull.NULL))
+        for declarations in (local, global_regions) if isinstance(declarations, dict)
+        for key in keys
+    )
+
+
+def _cache_fields(model: ModelSpec) -> JsonObject:
+    return {
+        key: value for key, value in model.metadata
+        if key in {"layer_cache_representations", "cache_representations", "native_keypool_caller"}
+    }
+
+
 def _apply_vllm_index_overlay(
     abi: CacheStateABI,
     *,
@@ -1761,14 +1878,17 @@ def _apply_vllm_index_overlay(
     checkpoint_digest: str,
     placement: CachePlacementRule,
     kv_block_size: int = DEFAULT_KV_BLOCK_SIZE,
-    kernel_block_size: int | None = None,
+    kernel_block_size: Slot[int] = EMPTY_SLOT,
     phase: str = "decode",
 ) -> CacheStateABI:
     """Apply explicit ``cache_representations``, E8M0 scale groups, and exact KPool ``index_tail``."""
-    model_meta = dict(getattr(model, "metadata", ()) or ())
-    if _lookup_region_decl(model_meta, "index_k", plan=plan, phase=phase) is not None:
+    cache_fields = _cache_fields(model)
+    if _has_region_declaration(cache_fields, "index_k", plan=plan, phase=phase):
+        resolved_format = _resolve_index_cache_format(model, plan, phase=phase)
+        if not resolved_format.present:
+            raise ModelingError(f"index_cache_format_missing:{plan.index}")
         planes = list(_row_planes_from_format(
-            _resolve_index_cache_format(model, plan, phase=phase),
+            resolved_format.value,
             int(plan.index_dim),
             prefix=f"l{abi.native_layer}.index_k",
             block_size=kv_block_size,
@@ -1809,8 +1929,9 @@ def _apply_vllm_index_overlay(
                 bytes_per_unit=tail_bytes,
             )
         else:
-            raw_cap = (model_meta.get("native_keypool_caller") or {}).get("tail_capacity", pool)
-            tail_slots = max(1, int(raw_cap))
+            caller = cache_fields.get("native_keypool_caller")
+            raw_cap = caller.get("tail_capacity", pool) if isinstance(caller, dict) else pool
+            tail_slots = max(1, wire_integer(raw_cap, "native_keypool_tail_capacity"))
             tail_bytes = tail_slots * 2 * idx_dim * SCALE_BYTES_FP32
             tail_plane = CachePlaneABI(
                 plane_id="index_tail",
@@ -1825,7 +1946,7 @@ def _apply_vllm_index_overlay(
                 bytes_per_unit=tail_bytes,
             )
         planes.append(tail_plane)
-    eff_kernel_block = int(kernel_block_size) if kernel_block_size is not None else abi.effective_kernel_block_size
+    eff_kernel_block = kernel_block_size.value_or(abi.effective_kernel_block_size)
     return replace(
         abi,
         planes=tuple(planes),
@@ -1862,9 +1983,9 @@ def _schema_kv_tag(
 
 
 def _resolve_layer_index_scale_dtype(
-    raw_tag: str | None, *, resolved_dtype: str, default_scale: str,
+    raw_tag: str, *, resolved_dtype: str, default_scale: str,
 ) -> str:
-    up = str(raw_tag or "").strip().upper()
+    up = raw_tag.strip().upper()
     if "MXFP8" in up:
         return "e8m0"
     if resolved_dtype == "int8":
@@ -1897,12 +2018,12 @@ def _build_engram_or_ple_abi(
     speculative_k: int = 0,
 ) -> CacheStateABI:
     if _is_ple_engram(model, plan):
-        engram_spec = model.engram
-        engram_src = dict(getattr(engram_spec, "source", ()) or ()) if engram_spec is not None else {}
-        ple_conv_k = int(engram_src.get("ple_conv_kernel_size", DEFAULT_CONV_KERNEL_SIZE))
-        max_ngram = max(1, int(getattr(engram_spec, "max_ngram", 1) or 1))
-        ple_hist = max(1, (ple_conv_k - 1) * max_ngram) + max(0, int(speculative_k))
-        hc_mult = max((int(getattr(p, "hc_mult", 1) or 1) for p in model.layer_plans), default=1)
+        engram = model.engram
+        source = dict(engram.value.source) if engram.present else {}
+        ple_conv_k = wire_integer(source.get("ple_conv_kernel_size", DEFAULT_CONV_KERNEL_SIZE), "ple_conv_kernel_size")
+        max_ngram = max(1, engram.value.max_ngram) if engram.present else 1
+        ple_hist = max(1, (ple_conv_k - 1) * max_ngram) + max(0, speculative_k)
+        hc_mult = max((layer.hc_mult or 1 for layer in model.layer_plans), default=1)
         ple_dim = int(model.hidden_size)
         return CacheStateABI(
             scope="target",
@@ -1928,26 +2049,18 @@ def _build_engram_or_ple_abi(
             history_slots=ple_hist,
             placement=CachePlacementRule(token_ownership_axis="none", memory_tier="hbm"),
         )
-    engram_spec = model.engram
-    matched_tables = tuple(
-        t for t in (getattr(engram_spec, "tables", ()) or ())
-        if int(getattr(t, "layer_id", -1)) == int(native_layer)
-    )
-    if matched_tables:
-        table_slots = sum(int(t.rows) for t in matched_tables)
-        table_dim = int(matched_tables[0].width)
-        row_b = float(getattr(engram_spec, "row_bytes", 0.0) or (table_dim * int(dtype_bytes(native_float))))
-        storage_mode = str(getattr(engram_spec, "storage_mode", "device_bf16") or "device_bf16").lower()
-        table_dtype = "fp8_e4m3" if "fp8" in storage_mode else ("int8" if "int8" in storage_mode else native_float)
-        total_bytes = int(round(float(table_slots) * row_b))
-    else:
-        declared_slots = int(getattr(engram_spec, "vocab_size", 0) or 0)
-        if declared_slots <= 0:
-            raise ModelingError(f"engram_table_spec_missing:layer={native_layer}")
-        table_slots = declared_slots
-        table_dim = int(getattr(engram_spec, "embed_dim", model.hidden_size) or model.hidden_size)
-        table_dtype = native_float
-        total_bytes = table_slots * table_dim * int(dtype_bytes(native_float))
+    if not model.engram.present:
+        raise ModelingError(f"engram_table_spec_missing:layer={native_layer}")
+    engram_spec = model.engram.value
+    matched_tables = tuple(table for table in engram_spec.tables if table.layer_id == native_layer)
+    if not matched_tables:
+        raise ModelingError(f"engram_table_spec_missing:layer={native_layer}")
+    table_slots = sum(table.rows for table in matched_tables)
+    table_dim = matched_tables[0].width
+    row_b = engram_spec.row_bytes or (table_dim * int(dtype_bytes(native_float)))
+    storage_mode = (engram_spec.storage_mode or "device_bf16").lower()
+    table_dtype = "fp8_e4m3" if "fp8" in storage_mode else ("int8" if "int8" in storage_mode else native_float)
+    total_bytes = int(round(float(table_slots) * row_b))
     return CacheStateABI(
         scope="target",
         native_layer=native_layer,
@@ -1982,7 +2095,7 @@ def _collect_delegated_cache_rules(
     *,
     hw: str,
     native_float: str,
-    effective_opts: Mapping[str, Any],
+    effective_opts: Mapping[str, JsonValue],
     role: str,
     kv_block_size: int,
     kv_mode: str,
@@ -2036,7 +2149,7 @@ def _collect_delegated_cache_rules(
             l_mode, l_scale, l_faq, l_disps = _detect_kv_mode(
                 checkpoint, hw=hw, native_float=native_float, effective_opts=effective_opts,
                 is_mla=(attn == "mla"), is_window_compressed_mla=_is_window_compressed_mla(p),
-                kv_tag_override=checkpoint.cache_rule.kv_tag_for_layer(n_id),
+                kv_tag_override=Slot.of(checkpoint.cache_rule.kv_tag_for_layer(Slot.of(n_id))),
             )
             for item in l_disps:
                 if item not in disps:
@@ -2075,8 +2188,8 @@ def _collect_delegated_cache_rules(
                 ))
         if p.indexer and (p.owns_index_k or p.index_k_owner_layer_id < 0 or p.index_k_owner_layer_id == n_id):
             raw_l_idx = (
-                checkpoint.cache_rule.index_tag_for_layer(n_id) or effective_opts.get("indexer_kv_dtype")
-                if has_layer_idx else None
+                checkpoint.cache_rule.index_tag_for_layer(Slot.of(n_id)) or opt_idx_raw
+                if has_layer_idx else ""
             )
             l_idx = (
                 _resolve_index_dtype(
@@ -2117,7 +2230,7 @@ def _cache_placement_for_layer(
     cp_shard = max(1, tp_gather * pcp)
     ranks = tuple(range(cp_shard)) if cp_shard > 1 else ()
     if is_mla_p:
-        tok_ax = "dcp_head" if parallel.cp > 1 else ("cp_striped" if pcp > 1 else "replicated")
+        tok_ax: TokenOwnershipAxis = "dcp_head" if parallel.cp > 1 else ("cp_striped" if pcp > 1 else "replicated")
         return CachePlacementRule(
             pp_stage=stage,
             rank_ids=ranks,
@@ -2147,7 +2260,7 @@ def _index_placement_for_layer(
     idx_dcp = min(max(1, parallel.tp), max(1, parallel.cp)) if idx_sharded else 1
     pcp = max(1, int(parallel.pcp or 1))
     cp_shard = max(1, idx_dcp * pcp)
-    tok_ax = "dcp_head" if idx_dcp > 1 else ("cp_striped" if pcp > 1 else "replicated")
+    tok_ax: TokenOwnershipAxis = "dcp_head" if idx_dcp > 1 else ("cp_striped" if pcp > 1 else "replicated")
     return CachePlacementRule(
         pp_stage=stage,
         rank_ids=tuple(range(cp_shard)) if cp_shard > 1 else (),
@@ -2162,7 +2275,7 @@ def _finalize_kv_cache_abi(
     plan: LayerPlan,
     *,
     parallel: ParallelSpec,
-    model_meta: Mapping[str, Any],
+    cache_fields: Mapping[str, JsonValue],
     stage: int,
     kv_block_size: int,
     phase: str,
@@ -2173,11 +2286,20 @@ def _finalize_kv_cache_abi(
     l_scale: str,
     l_faq: bool,
     unaligned_mxfp: bool,
-    draft_cap: int | None = None,
+    cache_tag: str = "",
+    draft_cap: Slot[int] = EMPTY_SLOT,
 ) -> CacheStateABI:
     is_mla = str(plan.attention or model.attention).lower() == "mla"
     comp_ratio = 1 if abi.component_role == "window_kv" else abi.compression_ratio
     place = _cache_placement_for_layer(model, plan, parallel, stage=stage, base=abi.placement)
+    channel_quant = (
+        dense_c8_channel_quantization(
+            plan, cache_tag, native_float,
+            local_kv_heads(plan.num_kv_heads or model.num_kv_heads, parallel.tp), kv_block_size,
+        )
+        if l_mode == "int8" and not l_faq else EMPTY_SLOT
+    )
+    planes: tuple[CachePlaneABI, ...]
     if is_mla and l_mode == "turboquant_4bit_nc":
         v4 = plan.mla_variant == "latent_mqa"
         row_bytes = 258 if v4 else 386
@@ -2200,15 +2322,28 @@ def _finalize_kv_cache_abi(
     elif (not is_mla) and l_mode == "qk_mxfp8_dynamic_v_mxfp8_per_channel":
         planes = _append_mxfp_page_padding(abi.planes)
         recipe = "qk_mxfp8_dynamic_v_mxfp8_per_channel"
+    elif channel_quant.present:
+        quant_by_plane = dict(zip(("k_payload", "v_payload"), channel_quant.value, strict=True))
+        planes = _materialize_plane_bytes(tuple(
+            replace(
+                plane, layout="PA_NZ",
+                physical_shape=(binding.parameter_shape[0], binding.parameter_shape[1] // DENSE_C8_NZ_D0,
+                                kv_block_size, DENSE_C8_NZ_D0),
+                scale_dtype=binding.compute_dtype, offset_dtype=binding.compute_dtype,
+                channel_quantization=Slot.of(binding),
+            ) if (binding := quant_by_plane.get(plane.plane_id)) is not None else plane
+            for plane in abi.planes
+        ))
+        recipe = channel_quant.value[0].recipe
     else:
         region = (
             "window" if abi.component_role == "window_kv"
             else ("compressed_kv" if abi.component_role == "compressed_kv" else "mla_kv")
         )
-        has_region_decl = is_mla and _lookup_region_decl(model_meta, region, plan=plan, phase=phase) is not None
+        has_region_decl = is_mla and _has_region_declaration(cache_fields, region, plan=plan, phase=phase)
         if has_region_decl:
             planes = _row_planes_from_format(
-                cache_format(model, region, plan=plan, phase=phase),
+                cache_format(model, region, plan=Slot.of(plan), phase=phase),
                 int(plan.cache_row_elements),
                 prefix=f"{abi.scope}.l{abi.native_layer}.{region}",
                 block_size=kv_block_size,
@@ -2220,10 +2355,10 @@ def _finalize_kv_cache_abi(
             mqsmla = (
                 _mqsmla_stack_planes(plan, l_scale)
                 if (is_mla and abi.component_role in {"window_kv", "compressed_kv"} and l_mode == "fp8_e4m3")
-                else None
+                else EMPTY_SLOT
             )
-            if mqsmla is not None:
-                planes = mqsmla
+            if mqsmla.present:
+                planes = mqsmla.value
             else:
                 planes = _materialize_plane_bytes(abi.planes)
                 if l_scale and l_scale != eff_kv_scale:
@@ -2240,14 +2375,14 @@ def _finalize_kv_cache_abi(
     return replace(
         abi, planes=planes, checkpoint_digest=ckpt_digest, recipe_abi_id=recipe,
         compression_ratio=comp_ratio, placement=place, cp_interleave_size=cp_interleave,
-        draft_context_cap=(draft_cap if draft_cap is not None else abi.draft_context_cap),
+        draft_context_cap=draft_cap if draft_cap.present else abi.draft_context_cap,
     )
 
 
 def _build_compressor_state_abis(
     plans: Sequence[LayerPlan],
     *,
-    stage_for: Any,
+    stage_for: Callable[[LayerPlan], int],
     ckpt_digest: str,
     role: str,
     phase: str,
@@ -2278,7 +2413,7 @@ def _build_compressor_state_abis(
                 recipe_abi_id="compressor_state_fp32",
                 placement=CachePlacementRule(pp_stage=stage, token_ownership_axis="replicated"),
             ))
-        if p.owns_index_k and p.index_input == "hidden" and int(p.compress_ratio or 0) > 0:
+        if p.owns_index_k and p.index_input == "hidden" and p.compress_ratio > 0:
             idx_dim = int(p.index_dim or 1)
             shape = (rows, 2, width, idx_dim)
             n_bytes = math.prod(shape) * SCALE_BYTES_FP32
@@ -2312,9 +2447,9 @@ def _apply_aliased_window_backing_tags(
 ) -> None:
     """Stamp ``page_group`` / ``overlay_region`` / ``alias_of`` matching ``cache_pools`` backings."""
     contract = resolve_pool_allocator_contract(
-        model, parallel, block_size=kv_block_size,
-        draft_kind=(draft_kind if (speculative_k > 0 and draft_kind) else None),
-        query_tokens=(1 + speculative_k if speculative_k > 0 else 1),
+        model, parallel, block_size=Slot.of(kv_block_size),
+        draft_kind=Slot.of(draft_kind) if speculative_k > 0 and draft_kind else EMPTY_SLOT,
+        query_tokens=Slot.of(1 + max(0, speculative_k)),
     )
     if contract.pool_regime != REGIME_ALIASED_WINDOW_COMPRESSED:
         return
@@ -2323,10 +2458,13 @@ def _apply_aliased_window_backing_tags(
     owner_pg: dict[int, tuple[str, str]] = {}
     win_alias: dict[int, tuple[str, str]] = {}
     draft_alias: dict[int, tuple[str, str]] = {}
+    def layer_index(plan: LayerPlan) -> int:
+        return plan.index
+
     for st in range(pp):
         st_plans = [p for p in model.layer_plans if (stage_map[p.index] if p.index < len(stage_map) else last_stage) == st]
-        owners = sorted((p for p in st_plans if p.owns_long_kv), key=lambda p: int(p.index))
-        swas = sorted((p for p in st_plans if int(p.window or 0) > 0), key=lambda p: int(p.index))
+        owners = sorted((p for p in st_plans if p.owns_long_kv), key=layer_index)
+        swas = sorted((p for p in st_plans if int(p.window or 0) > 0), key=layer_index)
         if not owners:
             continue
         n_back = len(owners)
@@ -2363,20 +2501,17 @@ def _apply_aliased_window_backing_tags(
 def _is_dspark_c8_mla_active(
     *,
     draft_kind: str,
-    draft_spec: Any,
+    draft_spec: DraftSpec,
     hw: str,
-    effective_opts: Mapping[str, Any] | None,
+    effective_opts: Mapping[str, JsonValue],
 ) -> bool:
     """True when 5-layer MLA DSpark C8 KV cache is active via track/mechanism options."""
-    if effective_opts is None or hw not in {"a3", "a5"} or draft_kind != "dspark":
+    if hw not in {"a3", "a5"} or draft_kind != "dspark":
         return False
-    if str(getattr(draft_spec, "attention_kind", "") or "").strip().lower() != "mla":
+    if draft_spec.attention_kind.strip().lower() != "mla":
         return False
-    excluded = {
-        str(item).strip()
-        for item in (effective_opts.get("exclude_optimizations") or ())
-        if str(item).strip()
-    }
+    raw_excluded = effective_opts.get("exclude_optimizations")
+    excluded = {str(item).strip() for item in raw_excluded} if isinstance(raw_excluded, list) else set()
     if "latent_moe_dspark_c8_mla" in excluded or "dspark_mla_c8_quant_mla" in excluded:
         return False
     if effective_opts.get("latent_moe_dspark_c8_mla") is not None:
@@ -2388,38 +2523,40 @@ def _resolve_draft_kv_tag(
     model: ModelSpec,
     *,
     draft_kind: str,
-    draft_spec: Any,
+    draft_spec: DraftSpec,
     hw: str,
     parallel: ParallelSpec,
     kv_mode: str,
     speculative_k: int,
     checkpoint: CheckpointQuantMap,
-    effective_opts: Mapping[str, Any] | None = None,
-) -> str | None:
+    effective_opts: Mapping[str, JsonValue],
+) -> str:
     """Resolve draft-specific KV dtype override before inheriting target cache rules."""
-    dq = getattr(draft_spec, "quant", None)
-    if dq is not None and str(getattr(dq, "kv_dtype", "") or "").strip():
-        return str(dq.kv_dtype).strip().upper()
+    method = str(effective_opts.get("spec_method") or draft_kind)
+    if not draft_compatible_with_spec_method(draft_spec, method):
+        raise ModelingError(f"draft_structure_incompatible_for_speculative_method:{method}:{draft_spec.kind}")
     dspark_c8 = _is_dspark_c8_mla_active(
         draft_kind=draft_kind, draft_spec=draft_spec, hw=hw, effective_opts=effective_opts,
     )
+    companion_kv = ""
+    if any(row.method == method for row in list_speculative_companions(model.name)):
+        companion = resolve_speculative_companion(
+            model.name, target_tp=parallel.tp, target_kv_dtype=kv_mode, hw_family=hw,
+            method=Slot.of(method), num_speculative_tokens=Slot.of(speculative_k), dspark_c8_mla=dspark_c8,
+        )
+        companion_kv = companion.draft_kv_cache_dtype
+    if companion_kv:
+        return companion_kv.upper()
     if dspark_c8:
         return "FP8_E4M3" if hw == "a5" else "INT8"
-    try:
-        comp = resolve_speculative_companion(
-            model.name, target_tp=parallel.tp, target_kv_dtype=kv_mode,
-            hw_family=hw, method=draft_kind, num_speculative_tokens=speculative_k,
-            dspark_c8_mla=dspark_c8,
-        )
-        if comp.draft_kv_cache_dtype:
-            return str(comp.draft_kv_cache_dtype).strip().upper()
-    except ModelingError:
-        pass
-    if effective_opts is not None and bool(effective_opts.get("kv_cache_dtype_explicit", False)):
+    if bool(effective_opts.get("kv_cache_dtype_explicit", False)):
         opt_kv = str(effective_opts.get("kv_cache_dtype") or "").strip().upper()
         if opt_kv and opt_kv not in {"AUTO", "NONE"}:
             return opt_kv
-    return checkpoint.cache_rule.kv_tag or None
+    return checkpoint.cache_rule.kv_tag or kv_mode.upper()
+
+
+_draft_layer_plans: Callable[[ModelSpec, str], tuple[LayerPlan, ...]] = _catalog_draft_layer_plans
 
 
 def _append_draft_cache_abis(
@@ -2429,11 +2566,11 @@ def _append_draft_cache_abis(
     hw: str,
     delegated_rule: CacheQuantRule,
     parallel: ParallelSpec,
-    effective_opts: Mapping[str, Any],
-    model_meta: Mapping[str, Any],
+    effective_opts: Mapping[str, JsonValue],
+    cache_fields: Mapping[str, JsonValue],
     last_stage: int,
     kv_block_size: int,
-    index_kernel_block_size: int | None = None,
+    index_kernel_block_size: Slot[int] = EMPTY_SLOT,
     role: str,
     phase: str,
     native_float: str,
@@ -2453,21 +2590,21 @@ def _append_draft_cache_abis(
     [Cohesive-Pipeline] Single-pass speculative draft KV, indexer, and recurrent cache ABI emission.
     """
     spec_method = str(effective_opts.get("spec_method") or "").strip().lower()
-    aux = getattr(model, "auxiliary", None)
+    aux = model.auxiliary.value if model.auxiliary.present else None
     if speculative_k <= 0 or aux is None or spec_method in ZERO_NEURAL_DRAFT_METHODS:
         return ""
     draft_kind = (
-        "dspark" if (spec_method in {"dspark", "dflash"} and aux.dspark is not None)
-        else ("mtp" if aux.mtp is not None else ("dspark" if aux.dspark is not None else ""))
+        "dspark" if (spec_method in {"dspark", "dflash"} and aux.dspark.present)
+        else ("mtp" if aux.mtp.present else ("dspark" if aux.dspark.present else ""))
     )
-    d_plans = draft_layer_plans(model, draft_kind) if draft_kind else ()
+    d_plans = _draft_layer_plans(model, draft_kind) if draft_kind else ()
     if not d_plans:
         return draft_kind
     draft_spec = optional_draft_spec(model, draft_kind)
-    raw_dml = int(effective_opts.get("draft_max_model_len") or 0)
-    cap_hint = type("_DraftCapHint", (), {"metadata": (("draft_max_model_len", raw_dml),)})() if raw_dml > 0 else None
+    raw_dml = _numeric_option(effective_opts, "draft_max_model_len", 0)
+    cap_hint: tuple[tuple[str, JsonValue], ...] = (("draft_max_model_len", raw_dml),) if raw_dml > 0 else ()
     d_cap_val = effective_draft_context_cap(draft_spec, cap_hint)
-    d_cap = d_cap_val if d_cap_val > 0 else None
+    d_cap = Slot.of(d_cap_val) if d_cap_val > 0 else EMPTY_SLOT
 
     explicit_kv = bool(effective_opts.get("kv_cache_dtype_explicit", False))
     opt_kv_raw = str(effective_opts.get("kv_cache_dtype") or "").strip().upper()
@@ -2504,7 +2641,7 @@ def _append_draft_cache_abis(
     d_kv_mode, d_kv_scale, d_has_faq, _ = _detect_kv_mode(
         checkpoint, hw=hw, native_float=native_float, effective_opts=effective_opts,
         is_mla=d_has_mla, is_window_compressed_mla=d_has_unscoped_wc_mla,
-        kv_tag_override=d_tag_override,
+        kv_tag_override=Slot.of(d_tag_override),
     )
     d_eff_scale = "" if d_kv_mode == "qk_mxfp8_dynamic_v_mxfp8_per_channel" else d_kv_scale
     d_layer_tags: list[tuple[int, str]] = []
@@ -2520,7 +2657,7 @@ def _append_draft_cache_abis(
             dm, raw_ds, df, _ = _detect_kv_mode(
                 checkpoint, hw=hw, native_float=native_float, effective_opts=effective_opts,
                 is_mla=d_is_mla, is_window_compressed_mla=_is_window_compressed_mla(p),
-                kv_tag_override=scoped_tag,
+                kv_tag_override=Slot.of(scoped_tag),
             )
             ds = "" if dm == "qk_mxfp8_dynamic_v_mxfp8_per_channel" else raw_ds
         if (not d_is_mla) and dm == "int8" and str(role).lower() == "pd_prefill":
@@ -2562,7 +2699,7 @@ def _append_draft_cache_abis(
         d_plans, replace(checkpoint, cache_rule=draft_rule), parallel, native_float,
         role=role, phase=phase, kv_block_size=kv_block_size,
         index_kernel_block_size=index_kernel_block_size,
-        kda_parallel_axis="tp_x_pcp", stage=last_stage,
+        kda_parallel_axis="tp_x_pcp", stage=Slot.of(last_stage),
     )
     dspark_c8_nz_a5 = (
         hw == "a5"
@@ -2570,12 +2707,14 @@ def _append_draft_cache_abis(
             draft_kind=draft_kind, draft_spec=draft_spec, hw=hw, effective_opts=effective_opts,
         )
     )
-    draft_model_meta: Mapping[str, Any] = (
-        {**dict(model_meta), "cache_representations": {"mla_kv": {"dtype": "fp8_e4m3"}}}
-        if dspark_c8_nz_a5 else model_meta
+    draft_cache_fields: Mapping[str, JsonValue] = (
+        {**cache_fields, "cache_representations": {"mla_kv": {"dtype": "fp8_e4m3"}}}
+        if dspark_c8_nz_a5 else cache_fields
     )
     draft_model_for_abi = (
-        replace(model, metadata=tuple(draft_model_meta.items()))
+        replace(model, metadata=tuple(
+            (key, value) for key, value in model.metadata if key != "cache_representations"
+        ) + (("cache_representations", draft_cache_fields["cache_representations"]),))
         if dspark_c8_nz_a5 else model
     )
     d_plan_by_native = {(p.native_layer_id if p.native_layer_id >= 0 else p.index): p for p in d_plans}
@@ -2583,7 +2722,7 @@ def _append_draft_cache_abis(
         d_plan = d_plan_by_native[d_abi.native_layer]
         dm, ds, df = d_layer_meta.get(d_abi.native_layer, (d_kv_mode, d_eff_scale, d_has_faq))
         kv_abis.append(_finalize_kv_cache_abi(
-            d_abi, draft_model_for_abi, d_plan, parallel=parallel, model_meta=draft_model_meta, stage=last_stage,
+            d_abi, draft_model_for_abi, d_plan, parallel=parallel, cache_fields=draft_cache_fields, stage=last_stage,
             kv_block_size=kv_block_size, phase=phase, native_float=native_float,
             ckpt_digest=ckpt_digest, eff_kv_scale=d_eff_scale,
             l_mode=dm, l_scale=ds, l_faq=df,
@@ -2617,7 +2756,7 @@ def _append_draft_cache_abis(
 
 
 def _recurrent_plans(
-    plans: tuple[LayerPlan, ...], options: Mapping[str, Any],
+    plans: tuple[LayerPlan, ...], options: Mapping[str, JsonValue],
 ) -> tuple[LayerPlan, ...]:
     cache = str(options.get("mamba_cache_dtype") or "auto").strip().lower()
     ssm = str(options.get("mamba_ssm_cache_dtype") or "auto").strip().lower()
@@ -2627,7 +2766,7 @@ def _recurrent_plans(
     for plan in plans:
         if plan.recurrent_state_elements:
             state_dtype, conv_dtype = resolve_recurrent_dtypes(
-                plan, mamba_cache_dtype=cache, mamba_ssm_cache_dtype=ssm,
+                Slot.of(plan), mamba_cache_dtype=cache, mamba_ssm_cache_dtype=ssm,
             )
             overrides[plan.index] = replace(
                 plan, recurrent_state_dtype=state_dtype, conv_state_dtype=conv_dtype,
@@ -2637,17 +2776,18 @@ def _recurrent_plans(
 
 def _gdn_checkpoint_workspaces(
     plans: tuple[LayerPlan, ...], stage_map: tuple[int, ...], parallel: ParallelSpec, *,
-    native_float: str, role: str, phase: str, options: Mapping[str, Any], checkpoint_digest: str,
+    native_float: str, role: str, phase: str, options: Mapping[str, JsonValue], checkpoint_digest: str,
 ) -> tuple[CacheStateABI, ...]:
-    additional = dict(options.get("additional_config") or ())
-    enabled = options.get("gdn_internal_prefill_checkpoints", additional.get("gdn_internal_prefill_checkpoints"))
+    raw_additional = options.get("stack_extra_config")
+    additional = raw_additional if isinstance(raw_additional, dict) else {}
+    enabled = options.get("gdn_internal_prefill_checkpoints", additional.get("gdn_internal_prefill_checkpoints", False))
     if not enabled or role == "pd_decode":
         return ()
     mode = str(options.get("mamba_cache_mode") or (
         "align" if options.get("enable_prefix_caching") else "none"
     ))
     legacy_block_drop = bool(options.get("use_eagle_block_drop")) and not options.get("num_hash_lookahead_tokens")
-    workspaces = {}
+    workspaces: dict[tuple[int, tuple[int, int, int, int]], CacheStateABI] = {}
     for plan in plans:
         if not gdn_checkpoint_eligible(
             plan, model_dtype=native_float, mamba_cache_mode=mode, parallel=parallel,
@@ -2657,7 +2797,7 @@ def _gdn_checkpoint_workspaces(
         ):
             continue
         stage = stage_map[plan.index]
-        shape = gdn_workspace_shape(plan, parallel, int(options.get("max_num_seqs") or DEFAULT_MAX_NUM_SEQS))
+        shape = gdn_workspace_shape(plan, parallel, _numeric_option(options, "max_num_seqs", DEFAULT_MAX_NUM_SEQS))
         workspaces.setdefault((stage, shape), CacheStateABI(
             scope="target", native_layer=plan.native_layer_id if plan.native_layer_id >= 0 else plan.index,
             component_role="transient_state",
@@ -2681,7 +2821,7 @@ def build_cache_state_abis(
     hw: str,
     model_type: str = "",
     parallel: ParallelSpec,
-    effective_opts: Mapping[str, Any],
+    effective_opts: Mapping[str, JsonValue],
     role: str,
     phase: str,
     speculative_k: int,
@@ -2696,7 +2836,7 @@ def build_cache_state_abis(
 ]:
     """Validate vLLM-Ascend cache policy and delegate ABI instantiation to L0 ``schema.stack``."""
     del model_type
-    plans = _recurrent_plans(model.layer_plans, effective_opts)
+    plans = _recurrent_plans(tuple(model.layer_plans), effective_opts)
     native_float = _normalize_native_float(checkpoint, model)
     scoped_kv_layers = (
         {int(lid) for lid, _ in checkpoint.cache_rule.layer_scoped_kv}
@@ -2713,12 +2853,12 @@ def build_cache_state_abis(
         checkpoint, hw=hw, native_float=native_float, effective_opts=effective_opts,
         is_mla=has_mla, is_window_compressed_mla=has_unscoped_wc_mla,
     )
-    kv_block_size = int(effective_opts.get("kv_block_size") or DEFAULT_KV_BLOCK_SIZE)
-    raw_idx_kblock = effective_opts.get("index_kernel_block_size")
+    kv_block_size = _numeric_option(effective_opts, "kv_block_size", DEFAULT_KV_BLOCK_SIZE)
+    raw_idx_kblock = effective_opts.get("index_kernel_block_size", JsonNull.NULL)
     idx_kernel_block = resolve_vllm_ascend_index_kernel_block_size(
         model,
         kv_block_size=kv_block_size,
-        explicit_kernel_block_size=(int(raw_idx_kblock) if raw_idx_kblock is not None else None),
+        explicit_kernel_block_size=Slot.of(wire_integer(raw_idx_kblock, "index_kernel_block_size")) if not is_wire_null(raw_idx_kblock) else EMPTY_SLOT,
     )
     ckpt_digest = checkpoint.digest()
     engram_offload = bool(effective_opts.get("engram_cpu_offload", False))
@@ -2728,7 +2868,7 @@ def build_cache_state_abis(
     idx_source = (
         opt_idx_val
         if (explicit_idx and opt_idx_val and opt_idx_val.lower() not in {"auto", "none"})
-        else (ckpt_idx or effective_opts.get("indexer_kv_dtype"))
+        else (ckpt_idx or opt_idx_val)
     )
     default_idx_dtype = _resolve_index_dtype(
         idx_source,
@@ -2749,27 +2889,28 @@ def build_cache_state_abis(
     raw_kv, raw_idx, raw_rec = resolve_checkpoint_cache_abis(
         plans, replace(checkpoint, cache_rule=delegated_rule), parallel, native_float,
         role=role, phase=phase, kv_block_size=kv_block_size,
-        index_kernel_block_size=idx_kernel_block, kda_parallel_axis="tp_x_pcp",
+        index_kernel_block_size=Slot.of(idx_kernel_block), kda_parallel_axis="tp_x_pcp",
     )
-    pp_part = tuple(int(x) for x in (effective_opts.get("pp_layer_partition") or ()))
-    runtime_pp_hint = type("_PpHint", (), {"pp_layer_partition": pp_part})() if pp_part else None
-    stage_map = layer_stage_map(model, parallel, runtime_pp_hint)
+    pp_part = stack_partition(effective_opts.get("pp_layer_partition", JsonNull.NULL))
+    stage_map = layer_stage_map(model, parallel, pp_part.value_or(()))
     last_stage = max(0, int(parallel.pp) - 1)
-    model_meta = dict(getattr(model, "metadata", ()) or ())
+    cache_fields = _cache_fields(model)
 
     def _stage_for(plan: LayerPlan) -> int:
         return stage_map[plan.index] if 0 <= int(plan.index) < len(stage_map) else last_stage
 
+    cache_rule = checkpoint.cache_rule
     kv_abis: list[CacheStateABI] = []
     for abi in raw_kv:
         l_mode, l_scale, l_faq = layer_kv_meta.get(abi.native_layer, (kv_mode, eff_kv_scale, has_faquant))
         plan = plan_by_native[abi.native_layer]
         kv_abis.append(_finalize_kv_cache_abi(
-            abi, model, plan, parallel=parallel, model_meta=model_meta, stage=_stage_for(plan),
+            abi, model, plan, parallel=parallel, cache_fields=cache_fields, stage=_stage_for(plan),
             kv_block_size=kv_block_size, phase=phase, native_float=native_float,
             ckpt_digest=ckpt_digest, eff_kv_scale=eff_kv_scale,
             l_mode=l_mode, l_scale=l_scale, l_faq=l_faq,
             unaligned_mxfp=(abi.native_layer in unaligned_mxfp_layers),
+            cache_tag=cache_rule.kv_tag_for_layer(Slot.of(abi.native_layer)) if cache_rule.scope == "target" else "",
         ))
     idx_abis: list[CacheStateABI] = []
     for abi in raw_idx:
@@ -2780,7 +2921,7 @@ def build_cache_state_abis(
                 abi, model=model, plan=plan, native_float=native_float,
                 checkpoint_digest=ckpt_digest, placement=idx_place,
                 kv_block_size=kv_block_size,
-                kernel_block_size=idx_kernel_block,
+                kernel_block_size=Slot.of(idx_kernel_block),
                 phase=phase,
             ),
             cp_interleave_size=(kv_block_size if len(idx_place.rank_ids) > 1 else abi.cp_interleave_size),
@@ -2811,8 +2952,8 @@ def build_cache_state_abis(
 
     draft_kind = _append_draft_cache_abis(
         model, checkpoint, hw=hw, delegated_rule=delegated_rule, parallel=parallel,
-        effective_opts=effective_opts, model_meta=model_meta, last_stage=last_stage,
-        kv_block_size=kv_block_size, index_kernel_block_size=idx_kernel_block,
+        effective_opts=effective_opts, cache_fields=cache_fields, last_stage=last_stage,
+        kv_block_size=kv_block_size, index_kernel_block_size=Slot.of(idx_kernel_block),
         role=role, phase=phase, native_float=native_float,
         ckpt_digest=ckpt_digest, kv_mode=kv_mode, eff_kv_scale=eff_kv_scale,
         has_faquant=has_faquant, speculative_k=speculative_k, recoverssm_active=recoverssm_active,
@@ -2944,7 +3085,7 @@ def _resolve_port_abis_and_packs(
     bool,
 ]:
     """Resolve port ABIs & homogeneous packs purely structurally (zero global mutable cache)."""
-    hf_cfg = dict(checkpoint.hf_quant_config)
+    hf_cfg = {key: project_json(value) for key, value in checkpoint.hf_quant_config}
     expert_ids = _expert_boundary_ids(checkpoint, int(model.num_experts or 0))
     port_abis: list[tuple[tuple[str, int, str], TensorPrecisionABI]] = []
     packed_groups: list[tuple[str, tuple[str, ...], str]] = []
@@ -3032,8 +3173,11 @@ def instantiate_runtime_quant_plan(
         native_float=native_float, use_nz=use_nz, target_proj=target_proj,
         phase=phase, role=role,
     )
+    # LAOS requires a packed INT4 activation producer in the executable plan.
+    if any(abi.linear_method == "w4a4_laos" for _, abi in port_abis):
+        raise ModelingError("w4a4_activation_materialization_required")
 
-    spec_k = int(options.speculative.draft_len if options.speculative is not None else eff_opts.get("speculative_k", 0))
+    spec_k = options.speculative.value.draft_len if options.speculative.present else _numeric_option(eff_opts, "speculative_k", 0)
     recoverssm_active = bool(eff_opts.get("recoverssm_enabled", False))
     kv_abis, idx_abis, rec_abis, cache_disps, has_faquant, is_mxfp_gqa = build_cache_state_abis(
         model, checkpoint, hw=hw, parallel=parallel,
@@ -3072,7 +3216,7 @@ def instantiate_runtime_quant_plan(
     )
 
 
-__all__ = [
+__all__ = (
     "CONSTRUCTOR_UNQUANTIZED_ROLES",
     "DEFAULT_KV_BLOCK_SIZE",
     "MXFP_GROUP_SIZE",
@@ -3083,4 +3227,4 @@ __all__ = [
     "instantiate_runtime_quant_plan",
     "map_quant_prefix",
     "resolve_raw_tag_to_abi",
-]
+)

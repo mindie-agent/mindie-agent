@@ -12,9 +12,10 @@
 from dataclasses import replace
 
 import pytest
+from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim import api
-from mindie_agent.sim.prediction.disaggregated.handoff import _pad_mooncake_pull_transfer
-from mindie_agent.sim.prediction.pd_connector.handoff import PDHandoff, PDTransfer
+from mindie_agent.sim.prediction.capacity import Memory
+from mindie_agent.sim.prediction.disaggregated.handoff import compute_pd_handoff_plan
 from mindie_agent.sim.sweep.pd import (
     _prefill_prefix_split,
     _prefill_workspace_tokens,
@@ -37,30 +38,37 @@ def test_prefill_uses_prefix_suffix_and_input_token_cap(pd_cases):
     prefill = replace(prefill, workload=replace(prefill.workload, requests=(request,)))
     assert _prefill_prefix_split(prefill, 32) == (1, 31)
     runtime = replace(prefill.runtime, enable_chunked_prefill=True,
-                      max_num_batched_tokens=32, max_num_input_tokens=8)
+                      max_num_batched_tokens=32, max_num_input_tokens=Slot.of(8))
     assert _prefill_workspace_tokens(replace(prefill, runtime=runtime), 24) == 8
 
 
-def test_pd_sweep_finite_arrivals_raise_latency_and_reject_saturation(pd_cases):
+@pytest.mark.case_timeout(150)
+def test_pd_sweep_finite_arrivals_raise_latency_and_fail_tpot_sla(pd_cases):
     options = dict(total_dies=4, prompt_tokens=32, output_tokens=2, max_sequences_per_dp=1,
-                   ttft_sla_ms=100, tpot_sla_ms=100, kv_transfer_bw_gbps=25)
-    idle = sweep_pd_disaggregation_ratios(*pd_cases, **options)["ratios"][0]
-    capacity = idle["sustainable_rps"]
-    assert capacity > 0
-    low = sweep_pd_disaggregation_ratios(*pd_cases, **options, arrival_rps=0.05 * capacity)["ratios"][0]
-    high = sweep_pd_disaggregation_ratios(*pd_cases, **options, arrival_rps=0.15 * capacity)["ratios"][0]
+                   ttft_sla_ms=100, tpot_sla_ms=20, kv_transfer_bw_gbps=25, arrival_scv=0)
+    low, = sweep_pd_disaggregation_ratios(*pd_cases, **options, arrival_rps=20)["ratios"]
+    high, = sweep_pd_disaggregation_ratios(*pd_cases, **options, arrival_rps=500)["ratios"]
+    assert high["replay_request_count"] == low["replay_request_count"] > 1
     assert high["effective_ttft_ms"] > low["effective_ttft_ms"]
-    assert high["first_decode_itl_ms"] > idle["first_decode_itl_ms"]
-    unstable = sweep_pd_disaggregation_ratios(*pd_cases, **options, arrival_rps=capacity)["ratios"][0]
-    assert unstable["reason"] == f"queue_unstable_{idle['bottleneck_stage']}"
-    assert unstable["sustainable_rps"] == 0
+    assert high["first_decode_itl_ms"] > low["first_decode_itl_ms"]
+    assert low["effective_tpot_ms"] < options["tpot_sla_ms"] < high["effective_tpot_ms"]
+    assert low["sla_verdict"] == "PASS"
+    assert high["sla_verdict"] == "FAIL"
+    assert low["goodput_cluster_tps"] > 0
+    assert high["goodput_cluster_tps"] == 0
 
 
-def test_pull_transport_charges_physical_tail_pages():
-    transfer = PDTransfer(0, 1, 769 * 1152, component="mla_kv", destination_token_span=(0, 769))
-    padded = _pad_mooncake_pull_transfer(transfer, 769, 768)
-    handoff = PDHandoff.build("request", (padded,))
-    assert padded.payload_bytes == 769 * 1152
-    assert padded.destination_token_span == (0, 769)
-    assert handoff.flows()[0].payload_bytes == 1536 * 1152
-    assert handoff.capacity_for(1) == 1536 * 1152
+def test_kv_handoff_transfers_valid_rows_and_reserves_physical_tail_pages():
+    case = api.compose_case("deepseek-v3.2", "a5", options={
+        "layers": 1, "tp": 1, "kv_cache_dtype": "bf16",
+    })
+    page_tokens = case.runtime.kv_block_size
+    tokens = 6 * page_tokens + 1
+    memory = Memory(case)
+    plan = compute_pd_handoff_plan(case, case, tokens=tokens, prefill_memory=memory, decode_memory=memory)
+    mla, = (transfer for transfer in plan["transfers"] if transfer.component == "mla_kv")
+    assert mla.destination_token_span == (0, tokens)
+    assert mla.transport_bytes == mla.payload_bytes == tokens * 1152
+    allocation, = memory.cache_allocation(tokens)["components"]
+    assert allocation["valid"]["mla_kv"]["total"] == mla.payload_bytes
+    assert allocation["allocated"]["mla_kv"]["total"] == 7 * page_tokens * 1152

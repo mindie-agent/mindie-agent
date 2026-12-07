@@ -44,12 +44,7 @@ from mindie_agent.debugger.triage import build_remote_triage_script
 from mindie_agent.diagnostics.bundle_doctor import has_redaction_findings
 from mindie_agent.knowledge.api import DistillProposal, UnitProvenance, UnitTriggers
 from mindie_agent.knowledge.distill import redact_proposal_local
-from mindie_agent.remote.target import (
-    _load_ssh_config_blocks,
-    _lookup_ssh_config_host,
-    clear_caches,
-    parse_ssh_config,
-)
+from mindie_agent.remote.target import clear_caches, discover_ssh_binary, resolve_ssh_config
 from mindie_agent.sim.dfx_trace import redact_dfx_text
 
 from ._pbt import (
@@ -219,8 +214,22 @@ def test_pbt_rt_live_007_cann_version_cfg_never_returns_comment_headers() -> Non
 def test_pbt_rt_live_008_ssh_config_include_cycles_proxy_and_spaced_identity(
     tmp_path: Path,
 ) -> None:
-    """RT-LIVE-008: ~/.ssh/config Include cycles terminate cleanly and preserve Proxy/IdentityFile."""
+    """RT-LIVE-008: Resolve Include/Proxy/IdentityFile with native SSH and fail closed when it is missing."""
+    from mindie_agent.remote.api import RemoteError
+
+    try:
+        ssh = discover_ssh_binary()
+    except RemoteError as exc:
+        assert exc.code == "ssh_not_found"
+        ssh = None
+    msys_client = sys.platform == "win32" and ssh is not None and Path(ssh).with_name("msys-2.0.dll").is_file()
     counter = [0]
+
+    def include_path(path: Path) -> str:
+        if msys_client and path.drive.endswith(":"):
+            # Git for Windows OpenSSH treats a drive-letter Include as relative to ~/.ssh.
+            return f"/{path.drive[0].lower()}/{path.relative_to(path.anchor).as_posix()}"
+        return path.as_posix()
 
     def _prop(sample: dict[str, Any]) -> None:
         idx = counter[0]
@@ -235,42 +244,33 @@ def test_pbt_rt_live_008_ssh_config_include_cycles_proxy_and_spaced_identity(
         inc_a = sample["inc_a_host"]
         inc_b = sample["inc_b_host"]
 
-        # Circular includes MUST fail-closed with RemoteError instead of silently truncating.
-        (conf_d / "a.conf").write_text(
-            "Include conf.d/b.conf\n"
-            "Include conf.d/a.conf\n"
-            f"{inc_a['config_text']}",
-            encoding="utf-8",
-        )
-        (conf_d / "b.conf").write_text(
-            "Include conf.d/a.conf\n"
-            "Include config\n"
-            f"{inc_b['config_text']}",
-            encoding="utf-8",
-        )
         root_cfg = ssh_dir / "config"
+        conf_a = conf_d / "a.conf"
+        conf_b = conf_d / "b.conf"
+        conf_a.write_text(f'Include "{include_path(conf_b)}"\n', encoding="utf-8", newline="\n")
+        conf_b.write_text(f'Include "{include_path(root_cfg)}"\n', encoding="utf-8", newline="\n")
         root_cfg.write_text(
-            f"{root_host['config_text']}\nInclude conf.d/*.conf\n",
-            encoding="utf-8",
+            f'Include "{include_path(conf_a)}"\n{root_host["config_text"]}', encoding="utf-8", newline="\n",
         )
-        from mindie_agent.remote.api import RemoteError
+        if ssh is None:
+            with pytest.raises(RemoteError) as unavailable:
+                resolve_ssh_config(root_host["alias"], ssh_config_path=root_cfg)
+            assert unavailable.value.code == "ssh_not_found"
+            return
+
         with pytest.raises(RemoteError) as exc_inc:
-            _load_ssh_config_blocks(root_cfg)
-        assert exc_inc.value.code == "ssh_config_include_failed"
+            resolve_ssh_config(root_host["alias"], ssh_config_path=root_cfg, ssh_bin=ssh)
+        assert exc_inc.value.code == "ssh_config_invalid"
+        assert "too many recursive configuration includes" in str(exc_inc.value).lower()
 
-        # Non-cyclic Include DAG (config -> conf.d/*.conf, b -> a) preserves all hosts, Proxy, IdentityFile.
-        (conf_d / "a.conf").write_text(f"{inc_a['config_text']}", encoding="utf-8")
-        (conf_d / "b.conf").write_text(f"{inc_b['config_text']}", encoding="utf-8")
-        clear_caches()
-        blocks = _load_ssh_config_blocks(root_cfg)
-        parsed = parse_ssh_config(ssh_config_path=root_cfg)
-
+        conf_a.write_text(inc_a["config_text"], encoding="utf-8", newline="\n")
+        conf_b.write_text(inc_b["config_text"], encoding="utf-8", newline="\n")
+        root_cfg.write_text(
+            f'Include "{include_path(conf_d)}/*.conf"\n{root_host["config_text"]}', encoding="utf-8", newline="\n",
+        )
         for expected in (root_host, inc_a, inc_b):
-            alias = expected["alias"]
-            assert alias in parsed, f"Missing parsed alias {alias!r} in {sorted(parsed)}"
-            entry = parsed[alias]
-            direct = _lookup_ssh_config_host(alias, blocks)
-            assert direct == entry
+            entry, matched, _ = resolve_ssh_config(expected["alias"], ssh_config_path=root_cfg, ssh_bin=ssh)
+            assert matched
             assert entry["hostname"] == expected["hostname"]
             assert entry["user"] == expected["user"]
             assert entry["port"] == str(expected["port"])
@@ -285,7 +285,7 @@ def test_pbt_rt_live_008_ssh_config_include_cycles_proxy_and_spaced_identity(
                 assert "proxycommand" not in entry
 
     try:
-        for_all(_gen_ssh_include_scenario, _prop, examples=40, name="rt_live_008_ssh_config")
+        for_all(_gen_ssh_include_scenario, _prop, examples=40, name="rt_live_008_ssh_config", shrink=_no_shrink)
     finally:
         clear_caches()
 
@@ -676,9 +676,9 @@ def test_pbt_p1_p8_redaction_zero_leaks_and_rfc5737_preservation(tmp_path: Path)
         shrink=_no_shrink,
     )
 
-    # 6. core.redact.redact_outbound: both fail-closed (missing gitleaks) and dual-layer pass (stub >= 8.30.1)
-    stub_gl = tmp_path / "stub_gitleaks.py"
-    stub_gl.write_text(
+    # 6. core.redact.redact_outbound: both fail-closed (missing gitleaks) and dual-layer pass (CLI shim >= 8.30.1)
+    gitleaks_command = tmp_path / "gitleaks"
+    gitleaks_command.write_text(
         f"#!{sys.executable}\n"
         "import sys\n"
         "if len(sys.argv) > 1 and sys.argv[1] == 'version':\n"
@@ -688,7 +688,7 @@ def test_pbt_p1_p8_redaction_zero_leaks_and_rfc5737_preservation(tmp_path: Path)
         "raise SystemExit(0)\n",
         encoding="utf-8",
     )
-    stub_gl.chmod(stub_gl.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    gitleaks_command.chmod(gitleaks_command.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
     out_idx = [0]
 
@@ -711,7 +711,7 @@ def test_pbt_p1_p8_redaction_zero_leaks_and_rfc5737_preservation(tmp_path: Path)
 
         # With valid gitleaks >= 8.30.1 on POSIX, dual-layer succeeds cleanly after Layer 1 scrubs all secrets.
         if i < 3 and os.name == "posix":
-            res_ok = redact_outbound([src_file], gitleaks_bin=stub_gl, deadline=Deadline.from_timeout(15.0))
+            res_ok = redact_outbound([src_file], gitleaks_bin=gitleaks_command, deadline=Deadline.from_timeout(15.0))
             assert len(res_ok) == 1
             assert res_ok[0].blocked is False, res_ok[0].block_reason
             assert res_ok[0].gitleaks_version == "8.30.1"
@@ -800,7 +800,7 @@ def test_pbt_p1_8_failed_probe_never_leaves_stale_capacity_eligible(tmp_path: Pa
         mpath = tmp_path / f"machines_{case['idx']}.json"
         rec_fail = MachineRecord(
             alias=case["alias"],
-            ssh_host=f"10.10.{case['idx'] % 250}.1",
+            ssh_host="192.0.2.10",
             hardware=HardwareSummary(
                 machine_type="A2",
                 soc_name="910B4",
@@ -818,7 +818,7 @@ def test_pbt_p1_8_failed_probe_never_leaves_stale_capacity_eligible(tmp_path: Pa
         if case["include_healthy_backup"]:
             rec_ok = MachineRecord(
                 alias=backup_alias,
-                ssh_host=f"10.10.{case['idx'] % 250}.2",
+                ssh_host="192.0.2.11",
                 hardware=HardwareSummary(
                     machine_type="A2",
                     soc_name="910B4",
@@ -1004,17 +1004,9 @@ def test_pbt_p1_8_low_available_ram_excluded_despite_huge_total_ram() -> None:
 
 
 @pytest.mark.tier0
-def test_pbt_p2_5_heavy_guard_flag_contract_and_honest_swap_commit_telemetry(tmp_path: Path) -> None:
-    """PBT (P2-5): Guard never suggests unsupported flags + Windows/Linux commit-vs-swap telemetry invariants."""
-    import ctypes
-    from types import SimpleNamespace
-    from unittest.mock import patch
-
-    from mindie_agent.core.platform import (
-        PlatformKind,
-        _read_linux_swapinfo,
-        read_local_swap_usage,
-    )
+def test_pbt_p2_5_heavy_guard_flag_contract_and_honest_swap_telemetry(tmp_path: Path) -> None:
+    """PBT (P2-5): Guard flags stay within their contract and Linux swap counters conserve bytes."""
+    from mindie_agent.core.platform import _read_linux_swapinfo
     from mindie_agent.offload.api import OffloadPolicy, WorkloadTier
     from mindie_agent.offload.router import (
         LocalProbeSnapshot,
@@ -1045,10 +1037,6 @@ def test_pbt_p2_5_heavy_guard_flag_contract_and_honest_swap_commit_telemetry(tmp
                 k=rng.randint(1, 5),
             )
         )
-        phys_gib = rng.choice((8, 16, 32, 64))
-        pf_extra_gib = rng.choice((0, 4, 8, 16, 32))
-        commit_total = (phys_gib + pf_extra_gib) * (1024**3)
-        commit_avail = rng.randint(0, commit_total)
         linux_swap_total_kb = rng.choice((0, 2 * 1024**2, 8 * 1024**2, 16 * 1024**2))
         linux_swap_free_kb = rng.randint(0, linux_swap_total_kb) if linux_swap_total_kb else 0
         return {
@@ -1057,9 +1045,6 @@ def test_pbt_p2_5_heavy_guard_flag_contract_and_honest_swap_commit_telemetry(tmp
             "cmd": cmd,
             "default_exposed": default_exposed,
             "custom_flags": custom_flags,
-            "phys_bytes": phys_gib * (1024**3),
-            "commit_total": commit_total,
-            "commit_avail": commit_avail,
             "linux_swap_total_kb": linux_swap_total_kb,
             "linux_swap_free_kb": linux_swap_free_kb,
         }
@@ -1103,29 +1088,6 @@ def test_pbt_p2_5_heavy_guard_flag_contract_and_honest_swap_commit_telemetry(tmp
             if flag not in case["custom_flags"]:
                 assert flag not in custom_text, f"Custom contract leaked unsupported {flag}: {custom_text}"
 
-        # (3) Windows MEMORYSTATUSEX telemetry invariants (zero swap conflation, exact conservation).
-        def _fake_win_mem(ref: object) -> int:
-            obj = ref._obj  # type: ignore[attr-defined]
-            obj.ullTotalPhys = case["phys_bytes"]
-            obj.ullAvailPhys = case["phys_bytes"] // 2
-            obj.ullTotalPageFile = case["commit_total"]
-            obj.ullAvailPageFile = case["commit_avail"]
-            return 1
-
-        fake_windll = SimpleNamespace(kernel32=SimpleNamespace(GlobalMemoryStatusEx=_fake_win_mem))
-        with patch.object(ctypes, "WinDLL", lambda *_a, **_kw: fake_windll.kernel32, create=True):
-            win_usage = read_local_swap_usage(PlatformKind.WIN32)
-        assert win_usage.metric_kind == "commit_charge"
-        assert win_usage.total_bytes == 0
-        assert win_usage.used_bytes == 0
-        assert win_usage.free_bytes == 0
-        assert win_usage.used_pct == 0.0
-        assert win_usage.commit_total_bytes == case["commit_total"]
-        assert win_usage.commit_used_bytes + win_usage.commit_free_bytes == win_usage.commit_total_bytes
-        assert 0.0 <= win_usage.commit_used_pct <= 100.0
-        assert win_usage.pagefile_total_bytes == max(0, case["commit_total"] - case["phys_bytes"])
-
-        # (4) Linux /proc/meminfo swap conservation invariants.
         meminfo = tmp_path / f"meminfo_{case['idx']}"
         meminfo.write_text(
             f"SwapTotal: {case['linux_swap_total_kb']} kB\nSwapFree: {case['linux_swap_free_kb']} kB\n",
@@ -1140,6 +1102,25 @@ def test_pbt_p2_5_heavy_guard_flag_contract_and_honest_swap_commit_telemetry(tmp
         _gen_case,
         _prop,
         examples=40,
-        name="pbt_p2_5_guard_flags_and_swap_commit_invariants",
+        name="pbt_p2_5_guard_flags_and_swap_invariants",
         shrink=_no_shrink,
     )
+
+
+@pytest.mark.tier0
+def test_windows_commit_charge_is_distinct_from_swap() -> None:
+    from mindie_agent.core.platform import PlatformKind, PlatformProbeError, read_local_swap_usage
+
+    if sys.platform != "win32":
+        with pytest.raises(PlatformProbeError, match="GlobalMemoryStatusEx unavailable") as unavailable:
+            read_local_swap_usage(PlatformKind.WIN32)
+        assert unavailable.value.error_code == "COMMIT_CHARGE_PROBE_UNAVAILABLE"
+        return
+
+    usage = read_local_swap_usage(PlatformKind.WIN32)
+    assert usage.metric_kind == "commit_charge"
+    assert (usage.total_bytes, usage.used_bytes, usage.free_bytes, usage.used_pct) == (0, 0, 0, 0.0)
+    assert usage.commit_total_bytes > 0
+    assert usage.commit_used_bytes + usage.commit_free_bytes == usage.commit_total_bytes
+    assert usage.commit_used_pct == round(usage.commit_used_bytes / usage.commit_total_bytes * 100, 2)
+    assert 0 <= usage.pagefile_total_bytes <= usage.commit_total_bytes

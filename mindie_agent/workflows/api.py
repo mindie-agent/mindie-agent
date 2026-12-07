@@ -52,6 +52,8 @@ __all__ = (
     "CampaignSpecMismatchError",
     "CampaignState",
     "CampaignSummary",
+    "DomainResult",
+    "DomainVerdict",
     "FailureClass",
     "ModelBlueprint",
     "ReconcileRequest",
@@ -401,6 +403,20 @@ class WorkUnitSpec:
                 raise ValueError("oom_dominance_key[2] (seq) must be an int >= 0")
 
 
+class DomainVerdict(StrEnum):
+    OK = "ok"
+    INFEASIBLE = "infeasible"
+    PARTIAL = "partial"
+
+
+@dataclass(frozen=True, slots=True)
+class DomainResult:
+    verdict: DomainVerdict
+    exit_code: ExitCode
+    error_code: str | None = None
+    message: str = ""
+
+
 @dataclass(frozen=True, slots=True)
 class UnitExecutionResult:
     """Immutable outcome returned by a UnitExecutor or ReconcileRunningHook."""
@@ -418,6 +434,7 @@ class UnitExecutionResult:
     card_seconds: float = 0.0
     exit_code: int | None = None
     stderr_tail: str | None = None
+    domain_result: DomainResult | None = None
 
     def __post_init__(self) -> None:
         if self.state not in (
@@ -651,6 +668,14 @@ class CampaignSummary:
     receipt_warning: str | None = None
     receipt_unconfirmed: bool = False
     error_code: str | None = None
+    domain_verdict: DomainVerdict | None = None
+    domain_exit_code: ExitCode | None = None
+    domain_artifact_sha256: str | None = None
+    error_stage: str | None = None
+    error_unit: str | None = None
+    evidence_count: int | None = None
+    preflight: Mapping[str, Any] | None = None
+    lease_status: Literal["active", "expired", "released"] | None = None
     message: str = ""
     unknown_unit_ids: tuple[str, ...] = ()
     resume_command: str = ""
@@ -675,6 +700,14 @@ class CampaignSummary:
             "receipt_warning": self.receipt_warning,
             "receipt_unconfirmed": self.receipt_unconfirmed,
             "error_code": self.error_code,
+            "domain_verdict": self.domain_verdict,
+            "domain_exit_code": self.domain_exit_code,
+            "domain_artifact_sha256": self.domain_artifact_sha256,
+            "error_stage": self.error_stage,
+            "error_unit": self.error_unit,
+            "evidence_count": self.evidence_count,
+            "preflight": _to_plain_json(self.preflight),
+            "lease_status": self.lease_status,
             "message": self.message[:2048],
             "unknown_unit_ids": list(self.unknown_unit_ids),
             "resume_command": self.resume_command,
@@ -774,6 +807,7 @@ class WorkflowRunOptions:
     concurrency: int = 1
     include_terminal: bool = False
     out_path: Path | None = None
+    workers: int = 1
 
     def __post_init__(self) -> None:
         if self.campaign_id is not None:
@@ -782,8 +816,18 @@ class WorkflowRunOptions:
             raise ValueError(f"WorkflowRunOptions.max_failures must be >= 1, got {self.max_failures}")
         if self.concurrency < 1:
             raise ValueError(f"WorkflowRunOptions.concurrency must be >= 1, got {self.concurrency}")
+        if type(self.workers) is not int or not 1 <= self.workers <= 32:
+            raise ValueError("workers must be an integer in 1..32")
         if self.from_stage is not None:
             _validate_safe_identifier(self.from_stage, field_name="from_stage")
+
+
+@dataclass(frozen=True, slots=True)
+class ModelCeilingOptions(WorkflowRunOptions):
+    """Campaign execution options for the model-ceiling workflow."""
+
+    budget_s: float | None = None
+    allow_slow_local: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -818,7 +862,7 @@ class CalibrationSimAlignment:
 class CalibrationBundleManifest:
     """Portable user-space calibration bundle contract (mindie-calibration-bundle/1, Seam W2)."""
 
-    schema_version: Literal["mindie-calibration-bundle/1"] = "mindie-calibration-bundle/1"
+    schema_version: Literal["mindie-calibration-bundle/1", "mindie-calibration-bundle/2"] = "mindie-calibration-bundle/1"
     phase: Literal["phase_a_empirical", "phase_b_sim_aligned"] = "phase_a_empirical"
     target_stack: Mapping[str, Any] = field(default_factory=_empty_mapping)
     env_fingerprint_id: str = ""
@@ -834,7 +878,7 @@ class CalibrationBundleManifest:
     bundle_sha256: str = ""
 
     def __post_init__(self) -> None:
-        if self.schema_version != "mindie-calibration-bundle/1":
+        if self.schema_version not in {"mindie-calibration-bundle/1", "mindie-calibration-bundle/2"}:
             raise ValueError(f"Unsupported CalibrationBundleManifest schema_version: {self.schema_version!r}")
         if self.phase not in ("phase_a_empirical", "phase_b_sim_aligned"):
             raise ValueError(f"Unsupported CalibrationBundleManifest phase: {self.phase!r}")
@@ -1027,11 +1071,7 @@ class WorkflowRegistry:
         return self._runners[wf]
 
     def has(self, workflow_type: WorkflowType | str) -> bool:
-        try:
-            wf = WorkflowType(workflow_type)
-        except ValueError:
-            return False
-        return wf in self._runners
+        return workflow_type in self._runners
 
     def list_registered(self) -> tuple[WorkflowType, ...]:
         return tuple(sorted(self._runners, key=lambda item: item.value))

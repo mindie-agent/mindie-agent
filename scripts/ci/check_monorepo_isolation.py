@@ -298,6 +298,8 @@ def entry_points(root: Path) -> set[str]:
     if config.is_file():
         project = tomllib.loads(config.read_text(encoding="utf-8"))["project"]
         roots.update(value.partition(":")[0] for value in project.get("scripts", {}).values())
+        for group in project.get("entry-points", {}).values():
+            roots.update(value.partition(":")[0] for value in group.values())
     return roots
 
 

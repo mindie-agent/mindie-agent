@@ -78,7 +78,7 @@ def run_dbg_cli(argv: Sequence[str] | None = None, *, kb_lookup: Callable[[Seque
             cli_kit.apply_input_file_defaults(parser, ns, ns.input_file, cli_argv=triage_args)
         if ns.stdin and sys.stdin is None:
             raise MindieCoreError("debug triage error: stdin is unavailable (pythonw / detached stream)", error_code="STDIN_UNAVAILABLE", remediation="Pass --file, --root, or --text instead of --stdin.", reportable=False, exit_code=ExitCode.RUNTIME_ERROR, effect_state=EffectState.NOT_APPLIED, retryable=False)
-        report = dbg_cli.redact_triage_report(dbg_cli.triage_bounded_stream(sys.stdin, max_bytes=dbg_cli.MAX_STDIN_BYTES, source_name="<stdin>", include_guide=bool(ns.guide), proc_audit=(dbg_cli.audit_proc_pid(ns.pid) if ns.pid is not None else None)) if ns.stdin else dbg_cli.triage_ascend_plog(target_spec=ns.target, files=ns.files, root=ns.root, text=ns.text, pid=ns.pid, latest=int(ns.latest), window_sec=int(ns.window_sec), include_guide=bool(ns.guide)))
+        report = dbg_cli.redact_triage_report(dbg_cli.triage_bounded_stream(sys.stdin, max_bytes=dbg_cli.MAX_STDIN_BYTES, source_name="<stdin>", include_guide=bool(ns.guide), proc_audit=(dbg_cli.audit_proc_pid(ns.pid) if ns.pid is not None else None), tid=ns.tid) if ns.stdin else dbg_cli.triage_ascend_plog(target_spec=ns.target, files=ns.files, root=ns.root, text=ns.text, pid=ns.pid, tid=ns.tid, latest=int(ns.latest), window_sec=int(ns.window_sec), include_guide=bool(ns.guide)))
         dbg_cli.verify_triage_payload_contract(report)
     except TimeoutError:
         raise
@@ -119,7 +119,7 @@ def _resolve_exp_ctx(exp_id: str | None, campaign_id: str | None, data_home: Pat
     exp = exp_id or active.get("exp_id")
     if not exp:
         raise cli_kit.InputPayloadError("Missing --exp <exp_id> (and no active-campaign.json found).", error_code="MISSING_EXP_ID")
-    manifest = read_run_manifest(exp, data_home=data_home)
+    manifest = read_run_manifest(exp, data_home=data_home) if campaign_id is None else None
     camp = campaign_id or (manifest.campaign_id if manifest else None) or active.get("campaign_id")
     if not camp:
         raise cli_kit.InputPayloadError(f"Missing --campaign <id> for experiment {exp!r}.", error_code="MISSING_CAMPAIGN")
@@ -140,9 +140,9 @@ def _run_exp_promote_to_kb(rest: list[str], op_id: str) -> int:
     if isinstance(ns, int):
         return ns
     as_json, data_home = bool(ns.as_json or cli_kit.scan_cli_modes(rest)[0]), ns.data_home or resolve_data_home()
+    from mindie_agent.exp.cli import _default_ledger_path
+    from mindie_agent.exp.ledger import ExperimentLedger, ExperimentNotFoundError
     try:
-        from mindie_agent.exp.cli import _default_ledger_path
-        from mindie_agent.exp.ledger import ExperimentLedger
         from mindie_agent.knowledge.distill import parse_distill_payload, run_distill
         exp_id, camp = _resolve_exp_ctx(ns.exp_id, ns.campaign, data_home)
         ledger_path = ns.ledger if ns.ledger is not None else _default_ledger_path()
@@ -158,6 +158,12 @@ def _run_exp_promote_to_kb(rest: list[str], op_id: str) -> int:
             ec = ExitCode.DOMAIN_GATE_3 if rcpt.reason == "redaction_blocked" else ExitCode.RUNTIME_ERROR
             res = ToolResult(outcome=OutcomeState.FAILED, op_id=op_id, payload=payload, is_error=True, exit_code=ec, error_code=rcpt.reason.upper(), message=rcpt.reason, effect_state=EffectState.NOT_APPLIED)
         return cli_kit.emit_tool_result(res, as_json=as_json, data_home=data_home)
+    except ExperimentNotFoundError as exc:
+        err: ToolResult[None] = ToolResult(outcome=OutcomeState.FAILED, op_id=op_id, submission=SubmissionState.NOT_SENT, is_error=True, exit_code=ExitCode.PRECONDITION_DENIED, error_code="EXPERIMENT_NOT_FOUND", message=str(exc), remediation=f"Check recorded experiments via `mindie exp status --campaign {exc.campaign_id}`.", reportable=False, effect_state=EffectState.NOT_APPLIED)
+        return cli_kit.emit_tool_result(err, as_json=as_json)
+    except KeyError as exc:
+        err = ToolResult(outcome=OutcomeState.FAILED, op_id=op_id, submission=SubmissionState.NOT_SENT, is_error=True, exit_code=ExitCode.USAGE_ERROR, error_code="CAMPAIGN_NOT_FOUND", message=str(exc.args[0]) if exc.args else str(exc), remediation="Initialize the campaign first via `mindie exp init --campaign <id>`.", reportable=False, effect_state=EffectState.NOT_APPLIED)
+        return cli_kit.emit_tool_result(err, as_json=as_json)
     except Exception as exc:
         return cli_kit.emit_error_result(exc, as_json=as_json, op_id=op_id)
 

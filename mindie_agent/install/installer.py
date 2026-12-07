@@ -30,6 +30,8 @@ execution, and P4.1 Receipt Honesty.
 from __future__ import annotations
 
 import argparse
+import errno
+import importlib.util
 import json
 import os
 import re
@@ -40,7 +42,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path, PureWindowsPath
 from typing import TYPE_CHECKING, Any, Literal
@@ -50,10 +52,12 @@ from mindie_agent.core.consent import ConsentState, ConsentTier, read_consent, w
 from mindie_agent.core.io import atomic_write_text, retire_to_trash
 from mindie_agent.core.locks import is_generation_in_use, try_acquire_generation_retirement_lease
 from mindie_agent.core.net import sanitize_url
+from mindie_agent.core.observability import get_active_trace, record_degraded, register_trace_sink
 from mindie_agent.core.outcome import (
     Deadline,
     DrvFSUnsupportedError,
     ExitCode,
+    MindieCoreError,
     OutcomeState,
     PreconditionError,
 )
@@ -65,6 +69,7 @@ from mindie_agent.core.platform import (
     path_identity,
     resolve_config_home,
     resolve_data_home,
+    resolve_diagnostics_root,
     resolve_effective_cache_home,
     strip_extended_path_prefix,
     to_win_extended_path,
@@ -94,6 +99,7 @@ from mindie_agent.install.shim import (
     cli_wrapper_path_for,
     expose_posix_user_bin_symlinks,
     normalize_surface_spec,
+    read_launcher_homes,
     remove_posix_user_bin_symlinks,
     resolve_signed_python,
     shim_path_for,
@@ -231,6 +237,7 @@ class InstallPlan:
                     "hooks_count": hp.hooks_count,
                     "skill_path": str(hp.skill_path) if hp.skill_path is not None else None,
                     "actions": list(hp.actions),
+                    "missing_binary": hp.missing_binary,
                 }
                 for hp in self.host_plans
             ],
@@ -279,12 +286,14 @@ class InstallReceipt:
             "host_receipts": [
                 {
                     "host_id": hr.host_id,
-                    "outcome": hr.outcome.value,
+                    "outcome": "skipped" if hr.skipped else hr.outcome.value,
                     "written_paths": [str(p) for p in hr.written_paths],
                     "verified": hr.verified,
+                    "native_discovery": hr.native_discovery,
                     "message": hr.message,
                     "receipt_unconfirmed": hr.receipt_unconfirmed,
                     "receipt_warning": hr.receipt_warning,
+                    "skipped": hr.skipped,
                 }
                 for hr in self.host_receipts
             ],
@@ -292,35 +301,49 @@ class InstallReceipt:
         }
 
 
-def parse_host_selection(
-    raw_hosts: Sequence[str] | str,
-) -> tuple[Literal["auto"] | HostId, ...]:
-    """Parse `--host` tokens (supports `'auto'`, comma-separated lists, or repeated args)."""
-    items = (raw_hosts,) if isinstance(raw_hosts, str) else tuple(raw_hosts)
+def _host_tokens(raw_hosts: Sequence[str] | str) -> tuple[str, ...]:
+    items = (raw_hosts,) if isinstance(raw_hosts, str) else raw_hosts
+    return tuple(token for raw in items for piece in raw.split(",") if (token := piece.strip().lower()))
+
+
+def parse_host_selection(raw_hosts: Sequence[str] | str) -> tuple[Literal["auto"] | HostId, ...]:
+    """Normalize auto, all, CSV and repeated host selections."""
     selected: list[Literal["auto"] | HostId] = []
-    seen: set[str] = set()
-    for raw in items:
-        for piece in raw.split(","):
-            token = piece.strip().lower()
-            if not token:
-                continue
-            if token == "auto":
-                if "auto" not in seen:
-                    seen.add("auto")
-                    selected.append("auto")
-                continue
-            if token not in _VALID_HOSTS_SET:
-                raise PreconditionError(
-                    "UNKNOWN_HOST",
-                    f"Unsupported host identifier: {token!r}",
-                    f"Use 'auto' or one of: {', '.join(ALL_HOST_IDS)}.",
-                )
-            if token not in seen:
-                seen.add(token)
-                selected.append(token)  # type: ignore[arg-type]
-    if not selected:
-        return ("auto",)
-    return tuple(selected)
+    for token in _host_tokens(raw_hosts) or ("auto",):
+        if token == "all":
+            selected.extend(ALL_HOST_IDS)
+        elif token == "auto" or token in _VALID_HOSTS_SET:
+            selected.append(token)  # type: ignore[arg-type]
+        else:
+            raise MindieCoreError(
+                f"Unsupported host identifier: {token!r}",
+                error_code="UNKNOWN_HOST",
+                remediation=f"Use 'auto', 'all', or one of: {', '.join(ALL_HOST_IDS)}.",
+                exit_code=ExitCode.USAGE_ERROR,
+                reportable=False,
+            )
+    return tuple(dict.fromkeys(selected))
+
+
+def _selected_hosts(
+    requested: Sequence[Literal["auto"] | HostId], detections: Mapping[HostId, HostDetection],
+) -> tuple[HostId, ...]:
+    explicit = tuple(token for token in requested if token != "auto")
+    if "auto" not in requested:
+        return explicit
+    detected = (hid for hid in ALL_HOST_IDS if hid in detections and detections[hid].binary_path is not None)
+    return tuple(dict.fromkeys((*detected, *explicit)))
+
+
+def _host_skip_receipt(plan: HostInstallPlan, tokens: tuple[str, ...]) -> HostInstallReceipt | None:
+    if "all" not in tokens or plan.host_id in tokens or plan.missing_binary is None:
+        return None
+    return HostInstallReceipt(
+        plan.host_id, OutcomeState.SUCCEEDED, (), False,
+        f"Skipped {plan.host_id}: {plan.missing_binary} binary not found. "
+        f"Install the host and re-run `mindie install --host {plan.host_id}`.",
+        skipped=True,
+    )
 
 
 def _normalize_host_drivers(raw: Any) -> dict[HostId, HostInstaller]:
@@ -390,7 +413,8 @@ def detect_gh_hosts_readonly(*, platform_kind: PlatformKind | None = None) -> bo
                 return True
         except TimeoutError:
             raise
-        except OSError:
+        except OSError as exc:
+            record_degraded("gh_install_probe_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
             continue
     return False
 
@@ -469,6 +493,7 @@ def plan_install(
     host_installers: _HostRegistryInput = None,
 ) -> InstallPlan:
     """Compute a complete, auditable install plan with strictly 0 disk writes (<30ms)."""
+    requested_hosts = parse_host_selection(options.hosts)
     plat = current_platform() if options.platform_kind is None else options.platform_kind
     drivers = load_host_installers(host_installers, platform_kind=plat)
     started = time.perf_counter()
@@ -485,10 +510,13 @@ def plan_install(
         raise DrvFSUnsupportedError(data_home, "drvfs")
 
     free_disk_bytes = check_free_disk_bytes(data_home)
-    signed_python = resolve_signed_python(preferred=options.signed_python, platform_kind=plat)
+    preferred_python = options.signed_python
+    if preferred_python is None and not options.upgrade and (options.wheelhouse_dir or options.bundle_dir):
+        launcher_python = read_launcher_homes(data_home / LAUNCHER_HOMES_REL_PATH).get("python")
+        if launcher_python is not None:
+            preferred_python = Path(launcher_python)
+    signed_python = resolve_signed_python(preferred=preferred_python, platform_kind=plat)
     gh_hosts_present = detect_gh_hosts_readonly(platform_kind=plat)
-    requested_hosts = parse_host_selection(options.hosts)
-
     shim_path = shim_path_for(data_home)
     cli_wrapper_path = cli_wrapper_path_for(data_home, platform_kind=plat)
     pointers_path = data_home / "runtime" / "pointers.json"
@@ -525,19 +553,8 @@ def plan_install(
             detections_map[hid] = det
             detections_list.append(det)
 
-    selected_hosts: list[HostId] = []
+    selected_hosts = _selected_hosts(requested_hosts, detections_map)
     missing_drivers: list[HostId] = []
-    if "auto" in requested_hosts:
-        for hid in ALL_HOST_IDS:
-            det = detections_map.get(hid)
-            if det is not None and det.installed:
-                selected_hosts.append(hid)
-    for token in requested_hosts:
-        if token == "auto":
-            continue
-        if token not in selected_hosts:
-            selected_hosts.append(token)
-
     host_plans: list[HostInstallPlan] = []
     for hid in selected_hosts:
         drv = drivers.get(hid)
@@ -578,7 +595,11 @@ def plan_install(
     elif options.privacy_tier is not None and consent_decision.state is not ConsentState.UNAVAILABLE:
         actions.append(f"update_privacy_consent:{privacy_path}:tier={options.privacy_tier.value}")
     for hp in host_plans:
-        actions.extend(f"host:{hp.host_id}:{act}" for act in hp.actions)
+        skipped = _host_skip_receipt(hp, _host_tokens(options.hosts))
+        if skipped is not None:
+            actions.append(f"host:{hp.host_id}:skip_missing_binary:{hp.missing_binary}")
+        else:
+            actions.extend(f"host:{hp.host_id}:{act}" for act in hp.actions)
 
     elapsed_ms = (time.perf_counter() - started) * 1000.0
     return InstallPlan(
@@ -635,14 +656,7 @@ def apply_hosts_only(
         hid: drv.detect() for hid, drv in drivers.items()
     }
 
-    target_hosts: list[HostId] = []
-    if "auto" in requested:
-        target_hosts.extend(
-            hid for hid in ALL_HOST_IDS if hid in detections and detections[hid].installed
-        )
-    for token in requested:
-        if token != "auto" and token not in target_hosts:
-            target_hosts.append(token)
+    target_hosts = _selected_hosts(requested, detections)
 
     receipts: list[HostInstallReceipt] = []
     for hid in target_hosts:
@@ -665,7 +679,8 @@ def apply_hosts_only(
             surface=norm_surface,
         )
         _assert_non_generational_plan(hp)
-        receipts.append(drv.apply(hp, deadline=budget))
+        skipped = _host_skip_receipt(hp, _host_tokens(hosts))
+        receipts.append(skipped if skipped is not None else drv.apply(hp, deadline=budget))
     return tuple(receipts)
 
 
@@ -782,6 +797,7 @@ def _bootstrap_local_pip_slot(
             sweep_trash(trash_dir)
             return None
         atomic_write_text(sp_dirs[0] / "mindie_local_env.pth", str(pkg_parent) + "\n")
+        atomic_write_text(slot_dir / ".inuse", "", mode=0o644)
         cand_py = slot_python_path(slot_dir, platform_kind=platform_kind)
         if not cand_py.is_file():
             retire_to_trash(slot_dir, trash_dir)
@@ -887,6 +903,7 @@ def install_mindie_agent(
             channel_url=None if has_local_src else plan.effective_channel_url,
             allow_file_url=options.allow_file_url,
             allow_same_version=True,
+            reuse_offline=has_local_src and not options.upgrade,
             refresh_hosts=False,
             expected_version=options.expected_version,
             channel_revision=options.channel_revision,
@@ -929,7 +946,7 @@ def install_mindie_agent(
             deadline=budget,
         )
         privacy_initialized = True
-    elif options.privacy_tier is not None and existing_consent.state is not ConsentState.UNAVAILABLE:
+    elif existing_consent.record is not None and options.privacy_tier not in (None, existing_consent.record.tier):
         write_consent(
             tier=options.privacy_tier,
             updated_by="install",
@@ -941,7 +958,17 @@ def install_mindie_agent(
     host_receipts: list[HostInstallReceipt] = []
     for hp in plan.host_plans:
         drv = drivers[hp.host_id]
-        host_receipts.append(drv.apply(hp, deadline=budget))
+        skipped = _host_skip_receipt(hp, _host_tokens(options.hosts))
+        if skipped is not None:
+            host_receipts.append(skipped)
+            continue
+        try:
+            host_receipts.append(drv.apply(hp, deadline=budget))
+        except TimeoutError as exc:
+            record_degraded("INSTALL_HOST_REGISTRATION_TIMEOUT", f"{hp.host_id}: {exc}")
+            host_receipts.append(HostInstallReceipt(hp.host_id, OutcomeState.UNKNOWN, (), False, str(exc)))
+        except (OSError, MindieCoreError) as exc:
+            host_receipts.append(HostInstallReceipt(hp.host_id, OutcomeState.FAILED, (), False, str(exc)))
     for missing_hid in plan.missing_drivers:
         host_receipts.append(
             HostInstallReceipt(
@@ -954,58 +981,46 @@ def install_mindie_agent(
         )
 
     failed_hosts = [hr for hr in host_receipts if hr.outcome is not OutcomeState.SUCCEEDED]
-    if failed_hosts:
-        return InstallReceipt(
-            outcome=OutcomeState.FAILED,
-            dry_run=False,
-            plan=plan,
-            update=update_res,
-            host_receipts=tuple(host_receipts),
-            privacy_initialized=privacy_initialized,
-            exit_code=ExitCode.RUNTIME_ERROR,
-            error_code="HOST_REGISTRATION_FAILED",
-            message=(
-                f"Runtime installed ({update_res.slot_id}), but host registration failed for: "
-                + ", ".join(f"{hr.host_id}: {hr.message}" for hr in failed_hosts)
-            ),
-        )
-
-    # Step 7: P4.1 Receipt Honesty — local receipt write failure never flips primary success.
     receipt_path = plan.cache_home / "install-receipt.json"
-    writer = _default_receipt_writer if receipt_writer is None else receipt_writer
-    receipt_payload = {
-        "schema": _INSTALL_RECEIPT_SCHEMA,
-        "installed_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "slot_id": update_res.slot_id,
-        "previous_slot_id": update_res.previous_slot_id,
-        "version": update_res.version,
-        "channel_revision": update_res.channel_revision,
-        "hosts": [hr.host_id for hr in host_receipts],
-        "shim_path": str(plan.shim_path),
-    }
-    receipt_unconfirmed = False
-    receipt_warning: str | None = None
-    try:
-        writer(receipt_path, receipt_payload)
-    except TimeoutError:
-        raise
-    except OSError as exc:
-        receipt_unconfirmed = True
-        receipt_warning = f"Local install receipt write failed ({receipt_path}): {exc}"
-
-    return InstallReceipt(
-        outcome=OutcomeState.SUCCEEDED,
+    receipt = InstallReceipt(
+        outcome=OutcomeState.FAILED if failed_hosts else OutcomeState.SUCCEEDED,
         dry_run=False,
         plan=plan,
         update=update_res,
         host_receipts=tuple(host_receipts),
         privacy_initialized=privacy_initialized,
-        exit_code=ExitCode.OK,
-        message=f"Installed mindie-agent {update_res.version} ({update_res.slot_id}).",
+        exit_code=ExitCode.RUNTIME_ERROR if failed_hosts else ExitCode.OK,
+        error_code="HOST_REGISTRATION_FAILED" if failed_hosts else None,
+        message=(
+            f"Runtime installed ({update_res.slot_id}), but host registration failed for: "
+            + ", ".join(f"{hr.host_id}: {hr.message}" for hr in failed_hosts)
+            if failed_hosts else f"Installed mindie-agent {update_res.version} ({update_res.slot_id})."
+        ),
         receipt_path=receipt_path,
-        receipt_unconfirmed=receipt_unconfirmed,
-        receipt_warning=receipt_warning,
     )
+    writer = _default_receipt_writer if receipt_writer is None else receipt_writer
+    receipt_payload = {
+        **receipt.to_dict(),
+        "installed_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "slot_id": update_res.slot_id,
+        "previous_slot_id": update_res.previous_slot_id,
+        "version": update_res.version,
+        "channel_revision": update_res.channel_revision,
+        "hosts": [hr.host_id for hr in host_receipts if hr.outcome is OutcomeState.SUCCEEDED and not hr.skipped],
+        "shim_path": str(plan.shim_path),
+    }
+    try:
+        writer(receipt_path, receipt_payload)
+    except TimeoutError:
+        raise
+    except OSError as exc:
+        return replace(
+            receipt,
+            receipt_path=None,
+            receipt_unconfirmed=True,
+            receipt_warning=f"Local install receipt write failed ({receipt_path}): {exc}",
+        )
+    return receipt
 
 
 @dataclass(frozen=True, slots=True)
@@ -1063,6 +1078,7 @@ class UninstallReceipt:
                     "outcome": hr.outcome.value,
                     "written_paths": [str(p) for p in hr.written_paths],
                     "verified": hr.verified,
+                    "native_discovery": hr.native_discovery,
                     "message": hr.message,
                 }
                 for hr in self.host_receipts
@@ -1143,6 +1159,12 @@ _MINDIE_DATA_MANAGED_PURGE_SUBPATHS: tuple[str, ...] = (
     "exp-ledger.sqlite3-shm",
     "exp-ledger.sqlite3-journal",
     "active.json",
+)
+_MINDIE_CACHE_MANAGED_PURGE_SUBPATHS = (
+    "install-receipt.json",
+    "update-state.json",
+    "channel-cache.json",
+    "channels",
 )
 _MINDIE_RUNTIME_METADATA_FILES: tuple[str, ...] = (
     "pointers.json",
@@ -1227,11 +1249,12 @@ def _collect_protected_env_roots() -> tuple[Path, ...]:
         candidates.append(home_p)
     except TimeoutError:
         raise
-    except (RuntimeError, OSError):
-        pass
-    if os.name != "nt":
+    except (RuntimeError, OSError) as exc:
+        record_degraded("protected_home_probe_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
+    if os.name != "nt" and importlib.util.find_spec("pwd") is not None:
+        import pwd
+
         try:
-            import pwd
 
             pw_dir = pwd.getpwuid(os.getuid()).pw_dir
             if pw_dir:
@@ -1240,14 +1263,14 @@ def _collect_protected_env_roots() -> tuple[Path, ...]:
                 candidates.append(pw_path)
         except TimeoutError:
             raise
-        except (ImportError, KeyError, OSError):
-            pass
+        except (KeyError, OSError) as exc:
+            record_degraded("protected_account_home_probe_failed", type(exc).__name__)
     try:
         candidates.append(Path(tempfile.gettempdir()))
     except TimeoutError:
         raise
-    except (RuntimeError, OSError):
-        pass
+    except (RuntimeError, OSError) as exc:
+        record_degraded("protected_temp_probe_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
     for key in ("HOME", "USERPROFILE"):
         raw = os.environ.get(key, "").strip()
         if raw:
@@ -1299,13 +1322,13 @@ def _is_junction_target(target: str) -> bool:
                 return True
         except TimeoutError:
             raise
-        except OSError:
-            pass
+        except OSError as exc:
+            record_degraded("junction_probe_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
     try:
         st = os.lstat(target)
     except TimeoutError:
         raise
-    except OSError:
+    except FileNotFoundError:
         return False
     if os.path.islink(target):
         return False
@@ -1317,35 +1340,24 @@ def _is_junction_target(target: str) -> bool:
 
 def _is_symlink_leaf(path: Path) -> bool:
     target = to_win_extended_path(path)
-    try:
-        return os.path.islink(target) or _is_junction_target(target)
-    except TimeoutError:
-        raise
-    except OSError:
-        return False
+    return os.path.islink(target) or _is_junction_target(target)
 
 
 def _has_git_marker(resolved: Path) -> bool:
     target = to_win_extended_path(resolved / ".git")
     try:
-        return os.path.lexists(target)
-    except TimeoutError:
-        raise
-    except OSError:
+        os.lstat(target)
+    except FileNotFoundError:
         return False
+    return True
 
 
 def _dir_has_entries(path: Path) -> bool:
     target = to_win_extended_path(path)
-    try:
-        if not os.path.isdir(target) or os.path.islink(target) or _is_junction_target(target):
-            return False
-        with os.scandir(target) as it:
-            return next(it, None) is not None
-    except TimeoutError:
-        raise
-    except OSError:
+    if not os.path.isdir(target) or os.path.islink(target) or _is_junction_target(target):
         return False
+    with os.scandir(target) as it:
+        return next(it, None) is not None
 
 
 def _is_mindie_json_file(
@@ -1608,7 +1620,8 @@ def _try_rmdir_if_empty(
             return False
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        record_degraded("uninstall_directory_probe_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
         return False
     if dry_run:
         try:
@@ -1619,7 +1632,8 @@ def _try_rmdir_if_empty(
                         return False
         except TimeoutError:
             raise
-        except OSError:
+        except OSError as exc:
+            record_degraded("uninstall_directory_scan_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
             return False
         if planned_removed is not None:
             planned_removed.add(path_identity(path))
@@ -1629,7 +1643,9 @@ def _try_rmdir_if_empty(
         return True
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        if exc.errno not in {errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST}:
+            record_degraded("uninstall_rmdir_failed", f"errno={exc.errno}")
         return False
 
 
@@ -1686,15 +1702,15 @@ def _format_deferred_cleanup_command(
 ) -> str | None:
     if not deferred_slots:
         return None
-    runtimes_dir = data_home / "runtime" / "runtimes"
-    targets = [runtimes_dir / slot_id for slot_id in deferred_slots]
-    pointers_path = data_home / "runtime" / "pointers.json"
+    runtime_dir = data_home.absolute() / "runtime"
+    targets = [str(runtime_dir / "runtimes" / slot_id) for slot_id in deferred_slots]
+    pointers_path = runtime_dir / "pointers.json"
     if os.path.lexists(to_win_extended_path(pointers_path)):
-        targets.append(pointers_path)
+        targets.append(str(pointers_path))
     if platform_kind is PlatformKind.WIN32:
-        joined = ", ".join(f'"{t}"' for t in targets)
-        return f"Remove-Item -Recurse -Force {joined}"
-    return "rm -rf " + " ".join(shlex.quote(str(t)) for t in targets)
+        quoted = ", ".join("'" + target.replace("'", "''") + "'" for target in targets)
+        return f"Remove-Item -LiteralPath {quoted} -Recurse -Force"
+    return shlex.join(("rm", "-rf", "--", *targets))
 
 
 def _purge_managed_config_home(
@@ -1751,9 +1767,10 @@ def _purge_managed_data_home(
     """Remove ONLY known MindIE-managed subpaths inside `data_home`, then `rmdir` if empty."""
     for rel in _MINDIE_DATA_MANAGED_PURGE_SUBPATHS:
         sub_path = data_home / rel
-        if _safe_rm_path(sub_path, dry_run=dry_run):
+        identity = path_identity(sub_path)
+        if identity not in planned_removed and _safe_rm_path(sub_path, dry_run=dry_run):
             removed_paths.append(sub_path)
-            planned_removed.add(path_identity(sub_path))
+            planned_removed.add(identity)
 
     for empty_dir in (data_home / "bin", data_home / "current"):
         if _try_rmdir_if_empty(empty_dir, dry_run=dry_run, planned_removed=planned_removed):
@@ -1771,38 +1788,6 @@ def _purge_managed_data_home(
                 removed_paths.append(rt_sub)
         if _try_rmdir_if_empty(data_home, dry_run=dry_run, planned_removed=planned_removed):
             removed_paths.append(data_home)
-
-
-def _parse_uninstall_hosts(raw_hosts: Sequence[str] | None) -> tuple[tuple[HostId, ...], bool]:
-    raw_tokens: list[str] = []
-    for raw in raw_hosts or ("all",):
-        for piece in raw.split(","):
-            tok = piece.strip().lower()
-            if tok:
-                raw_tokens.append(tok)
-    if not raw_tokens:
-        raw_tokens = ["all"]
-
-    is_full = any(tok in ("all", "auto") for tok in raw_tokens)
-    selected: list[HostId] = []
-    seen_h: set[str] = set()
-    for tok in raw_tokens:
-        if tok in ("all", "auto"):
-            for hid in ALL_HOST_IDS:
-                if hid not in seen_h:
-                    seen_h.add(hid)
-                    selected.append(hid)
-        elif tok in _VALID_HOSTS_SET:
-            if tok not in seen_h:
-                seen_h.add(tok)
-                selected.append(tok)  # type: ignore[arg-type]
-        else:
-            raise PreconditionError(
-                "UNKNOWN_HOST",
-                f"Unsupported host identifier: {tok!r}",
-                f"Use 'all' or one of: {', '.join(ALL_HOST_IDS)}.",
-            )
-    return tuple(selected), is_full
 
 
 def _remove_shims_and_slots(
@@ -1878,7 +1863,9 @@ def uninstall_mindie_agent(
     if is_wsl_drvfs(data_home):
         raise DrvFSUnsupportedError(data_home, "drvfs")
 
-    selected_hosts, is_full_uninstall = _parse_uninstall_hosts(options.hosts)
+    tokens = _host_tokens(options.hosts or ("all",)) or ("all",)
+    requested = parse_host_selection(tokens)
+    is_full_uninstall = "all" in tokens
     if not is_full_uninstall and options.purge_data:
         raise PreconditionError(
             "SCOPED_HOST_PURGE_FORBIDDEN",
@@ -1886,15 +1873,46 @@ def uninstall_mindie_agent(
             "Re-run with `--host all --purge-data` to purge shared runtime and user data, or omit `--purge-data` to unregister only the selected host(s).",
         )
 
-    validate_uninstall_roots(
+    resolved_data, resolved_config = validate_uninstall_roots(
         data_home,
         config_home,
         purge_data=options.purge_data,
         platform_kind=plat,
     )
+    diagnostics_root = None
+    external_cache = None
+    if options.purge_data:
+        cache_home = resolve_effective_cache_home(data_home)
+        protected_roots = (
+            *_collect_protected_env_roots(), *_live_runtime_anchors(), resolved_data, resolved_config,
+        )
+        if cache_home.absolute() != (data_home / "cache").absolute():
+            external_cache, _ = _validate_single_uninstall_root(
+                "cache_home", cache_home, purge_data=True, plat=plat, protected_roots=protected_roots,
+            )
+            if is_subpath(external_cache, resolved_data / "runtime"):
+                raise PreconditionError(
+                    "UNSAFE_UNINSTALL_ROOT",
+                    f"Cache home overlaps runtime slots: {external_cache}",
+                    "Set MINDIE_CACHE_HOME to a dedicated cache directory.",
+                )
+        diagnostics_root, _ = _validate_single_uninstall_root(
+            "diagnostics_root",
+            resolve_diagnostics_root(data_home, diagnostics_root=os.environ.get("MINDIE_DIAGNOSTICS_ROOT") or None),
+            purge_data=True, plat=plat,
+            protected_roots=protected_roots,
+        )
+        if is_subpath(diagnostics_root, resolved_data / "runtime"):
+            raise PreconditionError(
+                "UNSAFE_UNINSTALL_ROOT",
+                f"Diagnostics root overlaps runtime slots: {diagnostics_root}",
+                "Set MINDIE_DIAGNOSTICS_ROOT to a dedicated diagnostics directory.",
+            )
 
     drivers = load_host_installers(host_installers, platform_kind=plat)
     host_receipts: list[HostInstallReceipt] = []
+    detections = {hid: drv.detect() for hid, drv in drivers.items() if "auto" in requested}
+    selected_hosts = _selected_hosts(requested, detections)
     for hid in selected_hosts:
         drv = drivers.get(hid)
         if drv is None:
@@ -1902,7 +1920,7 @@ def uninstall_mindie_agent(
         uninstall_fn = getattr(drv, "uninstall", None)
         if callable(uninstall_fn):
             try:
-                det = drv.detect()
+                det = detections[hid] if hid in detections else drv.detect()
                 host_receipts.append(uninstall_fn(det, dry_run=options.dry_run))
             except TimeoutError:
                 raise
@@ -1961,6 +1979,18 @@ def uninstall_mindie_agent(
     )
 
     if options.purge_data:
+        if diagnostics_root is not None and _safe_rm_path(diagnostics_root, dry_run=options.dry_run):
+            removed_paths.append(diagnostics_root)
+            planned_removed.add(path_identity(diagnostics_root))
+        if external_cache is not None:
+            for name in _MINDIE_CACHE_MANAGED_PURGE_SUBPATHS:
+                path = external_cache / name
+                if _safe_rm_path(path, dry_run=options.dry_run):
+                    removed_paths.append(path)
+                    planned_removed.add(path_identity(path))
+            if _try_rmdir_if_empty(external_cache, dry_run=options.dry_run, planned_removed=planned_removed):
+                removed_paths.append(external_cache)
+                planned_removed.add(path_identity(external_cache))
         _purge_managed_config_home(
             config_home,
             dry_run=options.dry_run,
@@ -1974,6 +2004,11 @@ def uninstall_mindie_agent(
             removed_paths=removed_paths,
             planned_removed=planned_removed,
         )
+
+        # The outer CLI dispatch flushes after this handler returns.
+        trace = get_active_trace()
+        if not options.dry_run and trace is not None and trace.surface == "cli" and trace.command_or_tool == "uninstall":
+            register_trace_sink(None)
 
     deferred_slots = tuple(skipped_in_use)
     deferred_cmd = _format_deferred_cleanup_command(
@@ -2037,12 +2072,14 @@ def _main(argv: Sequence[str] | None = None) -> int:
         payload = [
             {
                 "host_id": hr.host_id,
-                "outcome": hr.outcome.value,
+                "outcome": "skipped" if hr.skipped else hr.outcome.value,
                 "written_paths": [str(p) for p in hr.written_paths],
                 "verified": hr.verified,
+                "native_discovery": hr.native_discovery,
                 "message": hr.message,
                 "receipt_unconfirmed": hr.receipt_unconfirmed,
                 "receipt_warning": hr.receipt_warning,
+                "skipped": hr.skipped,
             }
             for hr in receipts
         ]

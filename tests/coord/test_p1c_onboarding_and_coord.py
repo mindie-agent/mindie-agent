@@ -71,34 +71,46 @@ def _run(argv: list[str], deps: CoordCliDeps) -> tuple[int, str, str]:
     return rc, out.getvalue(), err.getvalue()
 
 
+def _install_ssh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, script: str) -> None:
+    if os.name != "posix":
+        pytest.skip("POSIX SSH executable fixture")
+    ssh = tmp_path / "ssh"
+    ssh.write_text("#!/bin/sh\n" + script, encoding="utf-8")
+    ssh.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+
+
 @pytest.mark.tier1
-@pytest.mark.parametrize("override", [None, 2.5])
-def test_host_add_probe_deadline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, override: float | None) -> None:
-    from mindie_agent.coord import cli
-    from mindie_agent.coord.fleet_probe import probe_hosts
-
-    observed: list[float] = []
-
-    def probe(*args, timeout_s, **kwargs):
-        observed.append(timeout_s)
-        return probe_hosts(*args, timeout_s=timeout_s, **kwargs)
-
-    monkeypatch.setattr(cli, "probe_hosts", probe)
+@pytest.mark.parametrize(("override", "connect_timeout"), [(None, 8), (2.5, 1)])
+def test_host_add_probe_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, override: float | None, connect_timeout: int,
+) -> None:
+    ssh_args = tmp_path / "ssh-args"
+    monkeypatch.setenv("TEST_SSH_ARGS", str(ssh_args))
+    _install_ssh(tmp_path, monkeypatch, """\
+printf '%s\\n' "$@" > "$TEST_SSH_ARGS"
+cat >/dev/null
+printf '%s\\n' 'ssh: connect to host 203.0.113.3 port 22: Connection refused' >&2
+exit 255
+""")
     kwargs = [] if override is None else ["--timeout", str(override)]
     rc, out, _ = _run(
         ["host", "add", "probe-target", "--host", "203.0.113.3", "--json", *kwargs],
-        CoordCliDeps(
-            config_home=tmp_path / "cfg", data_home=tmp_path / "data",
-            machines_path=tmp_path / "machines.json", probe_runner=lambda *_args: (1, "", "synthetic unreachable"),
-        ),
+        CoordCliDeps(),
     )
-    assert rc == 0, out
-    assert observed == [10.0 if override is None else override]
+    assert rc == 1, out
+    result = json.loads(out)
+    assert result["registered"] and result["probe"]["attempted"]
+    assert result["error_code"] == "probe_ssh_failed"
+    argv = ssh_args.read_text(encoding="utf-8").splitlines()
+    assert f"ConnectTimeout={connect_timeout}" in argv
+    assert argv[-1] == "sh -s"
+    assert load_machines().machines["probe-target"].ssh_host == "203.0.113.3"
 
 
 @pytest.mark.tier1
 def test_host_add_ssh_config_import_default_user_auto_default_and_1rtt_probe(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """P0-5/P1-7: host add imports ~/.ssh/config, defaults user, promotes 1st host, probes hardware."""
     clear_caches()
@@ -116,6 +128,30 @@ def test_host_add_ssh_config_import_default_user_auto_default_and_1rtt_probe(
         f'  IdentityFile "{key_with_space}"\n',
         encoding="utf-8",
     )
+    if shutil.which("ssh") is None:
+        # The farm image can lack OpenSSH. Read the test's exact-match stanza for ssh -G.
+        _install_ssh(tmp_path, monkeypatch, r"""
+config="$HOME/.ssh/config"
+while [ "$#" -gt 1 ]; do
+    case "$1" in -G) config_only=yes ;; -F) shift; config=$1 ;; esac
+    shift
+done
+[ "$config_only" = yes ] || exit 2
+awk -v host="${1##*@}" '
+    $1 == "Host" {
+        matched = ($2 == host)
+        if (matched)
+            printf "debug1: %s line %d: Applying options for %s\n", FILENAME, NR, host > "/dev/stderr"
+        next
+    }
+    matched {
+        key = tolower($1)
+        sub(/^[[:space:]]*[^[:space:]]+[[:space:]]+/, "")
+        gsub(/^"|"$/, "")
+        print key, $0
+    }
+' "$config"
+""")
 
     mpath = tmp_path / "machines.json"
     probe_calls: list[str] = []
@@ -150,7 +186,7 @@ def test_host_add_ssh_config_import_default_user_auto_default_and_1rtt_probe(
     assert doc["machine"]["ssh_host"] == "ascend-bastion"
     assert doc["machine"]["ssh_user"] == "opsuser"
     assert doc["machine"]["ssh_port"] == 2222
-    assert doc["machine"]["identity_file"] == str(key_with_space)
+    assert doc["machine"]["identity_file"] is None
     assert probe_calls == ["ascend-bastion"]
     assert doc["machine"]["hardware"]["cpu_cores"] == 96
     assert doc["machine"]["hardware"]["memory_total_mb"] == 524288
@@ -378,7 +414,7 @@ docker() {
 
 @pytest.mark.tier1
 def test_host_queue_cold_upload_initializes_shared_dir_and_surfaces_permission_error(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Codex #22: cold upload sets shared dir perms before writing scripts & surfaces PermissionError."""
     # 1. Verify ensure_non_sticky_state_dir fixes pre-existing 0755 state_dir/scripts created under umask 022
@@ -404,37 +440,35 @@ def test_host_queue_cold_upload_initializes_shared_dir_and_surfaces_permission_e
 
     # 2. Verify SshHostQueueTransport cold upload bootstrap initializes shared dir perms BEFORE mkstemp
     #    and converts PermissionError stderr into `permission_denied` (not `host_queue_empty_response`)!
-    captured_cmds: list[str] = []
+    ssh_commands = tmp_path / "commands"
+    monkeypatch.setenv("TEST_SSH_COMMANDS", str(ssh_commands))
+    _install_ssh(tmp_path, monkeypatch, """\
+for arg do command=$arg; done
+printf '%s\\n' "$command" >> "$TEST_SSH_COMMANDS"
+case "$command" in
+  'if [ -r '*) exec /bin/sh -c "$command" ;;
+esac
+cat >/dev/null
+printf '%s\\n' "PermissionError: [Errno 13] Permission denied: 'scripts'" >&2
+exit 1
+""")
 
-    class _MockSshTransport(SshHostQueueTransport):
-        def _run_ssh(
-            self,
-            machine: MachineRecord,
-            remote_cmd: str,
-            stdin_bytes: bytes,
-            timeout_s: float,
-        ) -> tuple[int, str, str, bool]:
-            captured_cmds.append(remote_cmd)
-            if len(captured_cmds) == 1:
-                return (42, "", "", False)  # Cache miss -> trigger cold upload
-            return (1, "", "PermissionError: [Errno 13] Permission denied: '/var/tmp/mindie-coord/v2/scripts'\n", False)
-
-    mpath = tmp_path / "machines.json"
     rec = MachineRecord(alias="shared-a3", ssh_host="198.51.100.10", machine_type="A3")
-    upsert_machine(rec, path=mpath)
-    transport = _MockSshTransport()
+    upsert_machine(rec)
+    transport = SshHostQueueTransport()
     client = HostQueueClient(
-        registry=load_machines(path=mpath),
         transport=transport,
-        host_state_dir="/var/tmp/mindie-coord/v2",
+        host_state_dir=str(state_dir),
         shared_group="ascend-dev",
     )
     with pytest.raises(HostQueueError) as exc_perm:
         client.status("shared-a3")
     assert exc_perm.value.error_code == "permission_denied"
-    assert len(captured_cmds) == 2
-    assert "umask" in captured_cmds[1] and ("0o2770" in captured_cmds[1] or "1528" in captured_cmds[1])
-    assert "chmod" in captured_cmds[1]
+    assert transport.upload_count == 1
+    commands = ssh_commands.read_text(encoding="utf-8")
+    assert commands.count("python3 -I -c") == 2
+    assert commands.index("os.umask(0)") < commands.index("os.chmod(x,tm)") < commands.index("tempfile.mkstemp")
+    assert "0o2770" in commands
 
 
 @pytest.mark.tier1
@@ -459,6 +493,7 @@ def test_rt_live_007_cann_version_skips_comment_and_probe_persists_hardware(tmp_
         "+===========================+===============+====================================================+\n"
         "===NPU_SMI_RC===0\n"
         "===DOCKER_PS===\n"
+        "===DOCKER_PS_RC===0\n"
         "===PROC_NPU===\n"
         "===SYS===\n"
         "192\n"
@@ -535,8 +570,12 @@ def test_rt_live_008_host_add_proxy_jump_and_hq_sqlite_permissions(tmp_path: Pat
     rec = load_machines(path=mpath).get("jump-a2")
     assert rec is not None
     assert dict(rec.extra_fields).get("proxy_jump") == "ops@bastion.example"
-    argv = resolve_ssh_command_for_machine(rec, "uname -a", ssh_bin="/usr/bin/ssh")
+    mindie_key = Path.home() / ".mindie" / "ssh" / "id_ed25519"
+    mindie_key.parent.mkdir(parents=True)
+    mindie_key.write_text("MINDIE-KEY\n", encoding="utf-8")
+    argv = resolve_ssh_command_for_machine(rec, "uname -a", ssh_bin="ssh")
     assert "-J" in argv and argv[argv.index("-J") + 1] == "ops@bastion.example"
+    assert argv[argv.index("-i") + 1] == str(mindie_key)
 
     # Also verify SQLite queue.sqlite3 created by HostQueue is world-writable (0o666) without shared_group
     hq_dir = tmp_path / "hq_sqlite_perms"
@@ -561,3 +600,135 @@ def test_rt_live_008_host_add_proxy_jump_and_hq_sqlite_permissions(tmp_path: Pat
     db_file = hq_dir / "queue.sqlite3"
     assert db_file.is_file()
     assert stat.S_IMODE(db_file.stat().st_mode) == 0o666
+
+
+@pytest.mark.tier1
+def test_host_queue_ssh_exit_255_permission_denied_classifies_as_ssh_auth_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#449: SSH exit-255 `Permission denied (publickey,password)` must surface `ssh_auth_failed`, never state-dir `permission_denied`."""
+    _install_ssh(tmp_path, monkeypatch, """\
+printf '%s\\n' 'root@203.0.113.99: Permission denied (publickey,password).' >&2
+exit 255
+""")
+    upsert_machine(MachineRecord(alias="a3-authfail", ssh_host="203.0.113.99", machine_type="A3"))
+    client = HostQueueClient()
+    with pytest.raises(HostQueueError) as exc_info:
+        client.status("a3-authfail")
+    assert exc_info.value.error_code == "ssh_auth_failed"
+    assert "mindie host auth a3-authfail" in exc_info.value.remediation
+    assert "/var/tmp/mindie-coord" not in str(exc_info.value)
+
+
+@pytest.mark.tier1
+def test_probe_reports_empty_mixed_and_rejected_scopes(tmp_path: Path) -> None:
+    machines = tmp_path / "machines.json"
+    calls = []
+
+    def run_probe(machine, *_):
+        calls.append(machine.alias)
+        if machine.alias == "healthy":
+            return 0, f"===NPU_SMI===\n{_A2_NPU_SMI}===NPU_SMI_RC===0\n===DOCKER_PS===\n===DOCKER_PS_RC===0\n", ""
+        return 0, "===NPU_SMI===\ndriver unavailable\n===NPU_SMI_RC===1\n", ""
+
+    deps = CoordCliDeps(machines_path=machines, data_home=tmp_path / "data", probe_runner=run_probe)
+    code, out, _ = _run(["probe", "--refresh", "--json"], deps)
+    assert code == 1 and json.loads(out)["error_code"] == "no_hosts_probed"
+    for alias in ("healthy", "broken"):
+        upsert_machine(MachineRecord(alias=alias, ssh_host=f"{alias}.example"), path=machines)
+    code, out, _ = _run(["probe", "healthy", "--all", "--refresh", "--json"], deps)
+    assert code == 2 and not calls
+    assert _run(["probe", "healthy", "--devices", "", "--refresh", "--json"], deps)[0] == 2
+    assert not calls
+    code, out, _ = _run(["probe", "--all", "--refresh", "--json"], deps)
+    result = json.loads(out)
+    assert code == 1 and result["error_code"] == "npu_smi_failed"
+    hosts = {host["alias"]: host for host in result["snapshot"]["hosts"]}
+    assert hosts["healthy"]["hardware"]["npu_count"] == 1
+    assert hosts["broken"]["reachable"] is True and hosts["broken"]["hardware"] is None
+
+
+@pytest.mark.tier1
+@pytest.mark.parametrize("unknown_process", [False, True])
+def test_probe_scoped_a5_preserves_full_host_inventory(tmp_path: Path, unknown_process: bool) -> None:
+    from mindie_agent.coord.cli import probe_fleet
+    from mindie_agent.coord.fleet_probe import default_probe_cache_path
+
+    path = tmp_path / "machines.json"
+    data_home = tmp_path / "data"
+    machine = MachineRecord(alias="a5", ssh_host="a5.example", machine_type="A5")
+    upsert_machine(machine, path=path)
+
+    def full_host(*_):
+        telemetry = _A2_NPU_SMI.replace("910B4", "950DT")
+        return 0, f"===NPU_SMI===\n{telemetry}===NPU_SMI_RC===0\n", ""
+
+    full = CoordCliDeps(machines_path=path, data_home=data_home, probe_runner=full_host)
+    assert _run(["probe", "a5", "--refresh", "--json"], full)[0] == 0
+    cache_path = default_probe_cache_path(data_home=data_home)
+    cache, registry = cache_path.read_bytes(), path.read_bytes()
+    calls = []
+
+    def scoped(_machine, script, _timeout, _cancel):
+        calls.append(script)
+        if "info -m" in script:
+            return 0, "===TOPOLOGY===\n7 0 2 5 Ascend950DT\n8 0 3 6 Ascend950DT\n", ""
+        assert all(f"info -t {query} -i 8" in script for query in ("board", "usages", "proc-mem"))
+        assert "-c " not in script and "-i 7" not in script
+        process = "Unsupported query" if unknown_process else "No running processes found in NPU 8"
+        return 0, (
+            "===BOARD===\nChip Name: Ascend 950DT\n"
+            "===USAGES===\nHBM Capacity(MB): 98304\nHBM Used(MB): 4802\n"
+            f"===PROCESSES===\n{process}\n"
+        ), ""
+
+    deps = CoordCliDeps(machines_path=path, data_home=data_home, probe_runner=scoped)
+    result = probe_fleet("a5", devices="6", refresh=True, deps=deps)
+    assert len(calls) == 2 and all("npu-smi info\n" not in script for script in calls)
+    (host,) = result["hosts"]
+    assert host["scoped_phy_ids"] == [6] and host["reachable"] is True
+    if unknown_process:
+        assert result["error_code"] == "npu_smi_invalid_response"
+        assert host["hardware"] is None
+    else:
+        assert result["ok"]
+        (device,) = host["devices"]
+        assert (device["phy_id"], device["hbm_used_mb"], device["busy_exclusive"]) == (6, 4802, False)
+    assert cache_path.read_bytes() == cache and path.read_bytes() == registry
+
+
+@pytest.mark.tier1
+@pytest.mark.parametrize(("status", "output", "error", "count"), [
+    (0, "", "", 0),
+    (0, f"{_FAKE_CID_64}|worker|ascend:latest|Up 2 hours\n", "", 1),
+    (0, "unexpected output", "", None),
+    (1, "", "permission denied by Docker", None),
+    (127, "", "docker: not found", None),
+    (255, "", "ssh connection closed", None),
+])
+def test_container_list_verifies_docker_inventory(tmp_path: Path, status, output, error, count) -> None:
+    path = tmp_path / "machines.json"
+    deps = CoordCliDeps(machines_path=path, data_home=tmp_path / "data")
+    code, out, _ = _run(["host", "add", "lab", "--host", "lab.example", "--no-probe", "--json"], deps)
+    registered = json.loads(out)
+    assert code == 0 and registered["registered"] and registered["probe"]["reachable"] is None
+
+    def run_list(machine, script, *_):
+        assert machine.alias == "lab"
+        assert "docker ps --no-trunc" in script and "docker exec" not in script
+        return status, output, error
+
+    deps = CoordCliDeps(machines_path=path, data_home=tmp_path / "data", command_runner=run_list)
+    code, out, _ = _run(["container", "list", "--json"], deps)
+    result = json.loads(out)
+    if count is None:
+        assert code == 1 and result["error_code"] == "container_list_failed"
+        assert "containers" not in result
+        if status:
+            assert result["exit_status"] == status and result["stderr"] == error
+    else:
+        assert code == 0 and len(result["containers"]) == count
+        if count:
+            assert result["containers"][0] == {
+                "container_id": _FAKE_CID_64, "name": "worker", "image": "ascend:latest", "status": "Up 2 hours",
+            }

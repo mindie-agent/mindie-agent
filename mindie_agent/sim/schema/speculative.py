@@ -17,83 +17,123 @@
 [Side-Effect Policy] Immutable records.
 """
 import math
-from dataclasses import dataclass, fields
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from itertools import pairwise
+
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, JsonValue, Slot
+from mindie_agent.sim.schema.json_wire import WireEncoder
 
 from .common import ModelingError
+
+
+def _probabilities(values: Sequence[JsonValue]) -> tuple[float, ...]:
+    if isinstance(values, str):
+        raise ModelingError("acceptance_probability_invalid")
+    probabilities: list[float] = []
+    for value in values:
+        if not isinstance(value, (int, float)):
+            raise ModelingError("acceptance_probability_invalid")
+        probabilities.append(value)
+    return tuple(probabilities)
 
 
 @dataclass(frozen=True)
 class SpeculativeSpec:
     draft_len: int
-    acceptance: tuple[float, ...] = ()
+    acceptance: tuple[float, ...] = field(default_factory=tuple)
     acceptance_mode: str = "marginal"
-    accepted_distribution: tuple[float, ...] | None = None
+    accepted_distribution: Slot[tuple[float, ...]] = EMPTY_SLOT
     source: str = ""
     label: str = ""
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if self.draft_len < 0 or self.acceptance_mode not in {"marginal", "conditional"}:
             raise ModelingError("speculative_proposal_or_acceptance_mode_invalid")
-        if self.acceptance and self.accepted_distribution is not None:
+        if self.acceptance and self.accepted_distribution.present:
             raise ModelingError("speculative_acceptance_ambiguous")
-        if self.accepted_distribution is not None:
-            values = self.accepted_distribution
+        if self.accepted_distribution.present:
+            values = self.accepted_distribution.value
             if len(values) != self.draft_len + 1 or abs(sum(values) - 1) > 1e-8:
                 raise ModelingError("speculative_distribution_must_cover_all_accepted_counts")
         else:
             values = self.acceptance
             if len(values) != self.draft_len:
                 raise ModelingError("speculative_acceptance_requires_each_proposal_position")
-            if self.acceptance_mode == "marginal" and any(a < b for a, b in zip(values, values[1:])):
+            if self.acceptance_mode == "marginal" and any(a < b for a, b in pairwise(values)):
                 raise ModelingError("prefix_acceptance_must_be_nonincreasing")
         if any(not math.isfinite(v) or not 0 <= v <= 1 for v in values):
             raise ModelingError("acceptance_probability_invalid")
 
     @classmethod
-    def from_mapping(cls, raw):
-        names = {f.name for f in fields(cls)}
+    def from_mapping(cls, raw: Mapping[str, JsonValue | Sequence[JsonValue]]) -> "SpeculativeSpec":
+        names = {"draft_len", "acceptance", "acceptance_mode", "accepted_distribution", "source", "label"}
         # ``num_speculative_tokens`` is the upstream vLLM spelling of the
         # declared draft length.  A repeated declaration must agree.
         aliases = {"num_speculative_tokens"}
         unknown = raw.keys() - names - aliases
         if unknown:
             raise ModelingError("speculative_unknown_fields:" + ",".join(sorted(unknown)))
-        data = dict(raw)
-        if "num_speculative_tokens" in data:
-            tokens = data.pop("num_speculative_tokens")
+        draft_len = raw.get("draft_len")
+        if "num_speculative_tokens" in raw:
+            tokens = raw["num_speculative_tokens"]
             if isinstance(tokens, bool) or not isinstance(tokens, int) or tokens < 0:
                 raise ModelingError("speculative_num_speculative_tokens_invalid")
-            if "draft_len" in data and int(data["draft_len"]) != tokens:
+            if "draft_len" in raw and (
+                not isinstance(draft_len, (int, float, str)) or int(draft_len) != tokens
+            ):
                 raise ModelingError(
-                    f"speculative_draft_len_conflict:{data['draft_len']}!={tokens}")
-            data["draft_len"] = tokens
-        for key in ("acceptance", "accepted_distribution"):
-            if data.get(key) is not None:
-                data[key] = tuple(data[key])
-        return cls(**data)
+                    f"speculative_draft_len_conflict:{draft_len}!={tokens}")
+            draft_len = tokens
+        if not isinstance(draft_len, int):
+            raise ModelingError("speculative_proposal_or_acceptance_mode_invalid")
+        acceptance = raw.get("acceptance", ())
+        distribution = raw.get("accepted_distribution")
+        mode, source, label = raw.get("acceptance_mode", "marginal"), raw.get("source", ""), raw.get("label", "")
+        if (not isinstance(acceptance, Sequence) or not isinstance(mode, str)
+                or not isinstance(source, str) or not isinstance(label, str)):
+            raise ModelingError("speculative_proposal_or_acceptance_mode_invalid")
+        accepted: Slot[tuple[float, ...]] = EMPTY_SLOT
+        if distribution is not None and distribution is not JsonNull.NULL:
+            if not isinstance(distribution, Sequence):
+                raise ModelingError("speculative_distribution_must_cover_all_accepted_counts")
+            accepted = Slot.of(_probabilities(distribution))
+        return cls(draft_len, _probabilities(acceptance), mode, accepted, source, label)
 
-    def acceptance_marginals(self):
-        if self.accepted_distribution is not None:
-            return tuple(math.fsum(self.accepted_distribution[index + 1:]) for index in range(self.draft_len))
+    def acceptance_marginals(self) -> tuple[float, ...]:
+        if self.accepted_distribution.present:
+            values = self.accepted_distribution.value
+            return tuple(math.fsum(values[index + 1:]) for index in range(self.draft_len))
         if self.acceptance_mode == "marginal":
             return self.acceptance
-        result, survival = [], 1
+        result: list[float] = []
+        survival: float = 1
         for probability in self.acceptance:
             survival *= probability
             result.append(survival)
         return tuple(result)
 
-    def acceptance_distribution(self):
-        if self.accepted_distribution is not None:
-            return self.accepted_distribution
+    def acceptance_distribution(self) -> tuple[float, ...]:
+        if self.accepted_distribution.present:
+            return self.accepted_distribution.value
         survival = (1.0, *self.acceptance_marginals(), 0.0)
-        return tuple(a - b for a, b in zip(survival, survival[1:]))
+        return tuple(a - b for a, b in pairwise(survival))
 
-    def expected_committed_tokens(self):
+    def expected_committed_tokens(self) -> float:
         return 1 + math.fsum(self.acceptance_marginals())
 
+    def wire_fields(self, encode: WireEncoder) -> JsonObject:
+        return {
+            "draft_len": encode(self.draft_len),
+            "acceptance": encode(self.acceptance),
+            "acceptance_mode": encode(self.acceptance_mode),
+            "accepted_distribution": encode(self.accepted_distribution),
+            "source": encode(self.source),
+            "label": encode(self.label),
+        }
 
-def compute_speculative_accept_step(accept_rate, draft_tokens) -> float:
+
+def compute_speculative_accept_step(accept_rate: JsonValue, draft_tokens: JsonValue) -> float:
     """Expected accepted tokens in one verification step.
 
     ``(1 - a**(d+1)) / (1 - a)`` with an exact ``a == 1`` branch.

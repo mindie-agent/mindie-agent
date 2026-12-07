@@ -18,8 +18,10 @@ import json
 import os
 import shutil
 import sys
+import textwrap
 import threading
-from dataclasses import replace
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -29,13 +31,11 @@ from mindie_agent.core.dfx_progress import ProgressTracker
 from mindie_agent.core.observability import register_trace_sink
 from mindie_agent.core.outcome import Deadline, OutcomeState
 from mindie_agent.core.platform import resolve_machines_path
-from mindie_agent.core.process import ProcessOutcome, ProcessSpec, run_owned
+from mindie_agent.core.process import ProcessOutcome, ProcessSpec, SpawnSpec, run_owned, spawn_owned
 from mindie_agent.core.redact import redact_local
 from mindie_agent.mcp import server
 from mindie_agent.mcp.host_detect import resolve_host_session
 from mindie_agent.mcp.router import InProcessKernelExecutor, MCPRouter
-from mindie_agent.remote import ops_exec
-from mindie_agent.remote.api import RpcResponse
 from mindie_agent.remote.ssh_pool import RpcConnectionPool
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -67,6 +67,13 @@ def test_sim_json_trace_uses_shared_redaction(tmp_path):
     assert json.loads((tmp_path / "status.json").read_text())["state"] == "completed"
 
 
+def test_sim_child_trace_preserves_documentation_ips():
+    from mindie_agent.sim.dfx_trace import redact_dfx_text
+
+    docs = "192.0.2.0 198.51.100.123 203.0.113.255 127.0.0.1"
+    assert redact_dfx_text(f"{docs} {_PRIVATE_IP} 8.8.8.8") == f"{docs} [REDACTED:IP] [REDACTED:IP]"
+
+
 @pytest.mark.parametrize("error", [False, True])
 def test_progress_terminal_snapshot_clears_stall(tmp_path, error):
     with ProgressTracker("sim", "compose", dfx_dir=tmp_path, stall_threshold_s=0) as progress:
@@ -85,50 +92,106 @@ def test_progress_terminal_snapshot_clears_stall(tmp_path, error):
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Uses the Linux subreaper")
 def test_remote_job_status_finds_exited_jobs_dfx_and_reports_probe_timeout(tmp_path, monkeypatch):
-    from mindie_agent.remote.subreaper_daemon import SubreaperDaemon
+    from mindie_agent.remote.subreaper_daemon import SubreaperDaemon, uds_call
 
     cwd = tmp_path / "workspace"
-    daemon = SubreaperDaemon(run_dir=tmp_path / "run", jobs_dir=tmp_path / "jobs")
+    run_dir = tmp_path / "run"
+    jobs_dir = tmp_path / "jobs"
+    daemon = SubreaperDaemon(run_dir=run_dir, jobs_dir=jobs_dir)
     job = daemon._build_job_from_req({
         "job_id": "job-7", "command": "mindie profiler analyze --output 'run 1/report.json'",
         "cwd": str(cwd), "yield_ms": 0,
     })
     _, env = daemon._build_shell_argv_and_env(job)
     daemon._sel.close()
-    assert job.dfx_dir == str(cwd / "run 1/.mindie_dfx")
+    assert Path(job.dfx_dir) == cwd / "run 1/.mindie_dfx"
     assert env["MINDIE_DFX_DIR"] == job.dfx_dir
     with ProgressTracker("profiler", "analyze", dfx_dir=job.dfx_dir):
         pass
     job.state = "completed"
     job.lease_heartbeat_error = "fence_mismatch"
     job.lease_error = "release_denied"
-    monkeypatch.setattr(ops_exec, "_call_subreaper", lambda *a, **k: RpcResponse(1, True, {"job": job.to_state_dict()}))
+    job_dir = jobs_dir / job.job_id
+    job_dir.mkdir(parents=True)
+    (job_dir / "job.json").write_text(json.dumps(job.to_state_dict()), encoding="utf-8")
 
-    def local_probe(_target, script, payload, **kwargs):
-        del kwargs
-        run = run_owned(ProcessSpec((sys.executable, "-B", "-c", script), Deadline.from_timeout(2),
-                                    stdin_bytes=json.dumps(payload).encode()))
-        assert run.exit_code == 0, run.stderr
-        return json.loads(run.stdout)
+    # Forward the real worker bootstrap and RPC frames. Drop only the Python probe
+    # after the marker is written, so the daemon status still arrives over SSH.
+    hold_probe = tmp_path / "hold-probe"
+    ssh = tmp_path / "ssh"
+    ssh.write_text(f"#!{sys.executable}\n" + textwrap.dedent(f"""
+        import struct
+        import sys
+        from concurrent.futures import ThreadPoolExecutor
+        from pathlib import Path
 
-    monkeypatch.setattr(ops_exec, "run_remote_python_json", local_probe)
-    req = remote.RemoteJobRequest(action=remote.JobAction.STATUS, job_id=job.job_id,
-                                  target=remote.TargetSpec("test-host", 22, "test", root=str(cwd)))
-    receipt = remote.remote_job(req, state_dir=tmp_path / "state")
-    assert receipt.payload["dfx_status"]["classification"] == "completed"
-    assert receipt.payload["lease_heartbeat_error"] == "fence_mismatch"
-    assert receipt.payload["lease_error"] == "release_denied"
+        from mindie_agent.core.process import SpawnSpec, spawn_owned
+        from mindie_agent.remote.ssh_pool import decode_frame_from_stream, decode_frame_payload, encode_frame
 
-    def timed_out(*args, **kwargs):
-        raise TimeoutError(f"Probe timed out at {_PRIVATE_IP}")
+        assert sys.argv[-2].endswith("192.0.2.7"), sys.argv[1:]
+        source = sys.stdin.buffer
+        def forward(stream, destination):
+            for chunk in iter(stream.read1, b""):
+                destination.write(chunk)
+                destination.flush()
 
-    monkeypatch.setattr(ops_exec, "run_remote_python_json", timed_out)
-    receipt = remote.remote_job(req, state_dir=tmp_path / "state")
-    assert receipt.outcome is OutcomeState.SUCCEEDED
-    assert receipt.payload["state"] == "completed"
-    assert "dfx_status" not in receipt.payload
-    assert receipt.payload["dfx_probe_error"]["error_code"] == "TimeoutError"
-    assert "[REDACTED:PRIVATE_IP]" in receipt.payload["dfx_probe_error"]["message"]
+        with ThreadPoolExecutor(max_workers=2) as threads, spawn_owned(SpawnSpec(
+            ("/bin/sh", "-c", sys.argv[-1]),
+        )) as worker:
+            threads.submit(forward, worker.stdout, sys.stdout.buffer)
+            threads.submit(forward, worker.stderr, sys.stderr.buffer)
+            length = source.read(4)
+            worker.stdin.write(length + source.read(struct.unpack("!I", length)[0]))
+            worker.stdin.flush()
+            while source.peek(1):
+                frame = decode_frame_from_stream(source)
+                metadata, _ = decode_frame_payload(frame)
+                if Path({str(hold_probe)!r}).exists() and metadata.get("op") == "python":
+                    continue
+                worker.stdin.write(encode_frame(frame))
+                worker.stdin.flush()
+    """), encoding="utf-8")
+    ssh.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+    monkeypatch.setenv("PYTHONPATH", str(ROOT), prepend=os.pathsep)
+    req = remote.RemoteJobRequest(
+        action=remote.JobAction.STATUS, job_id=job.job_id,
+        target=remote.TargetSpec("192.0.2.7", 22, "tester", root=str(cwd),
+                                 default_python=sys.executable, source="ssh_config"),
+    )
+    pool = RpcConnectionPool()
+    try:
+        options = {
+            "pool": pool, "state_dir": tmp_path / "state",
+            "subreaper_run_dir": str(run_dir), "subreaper_jobs_dir": str(jobs_dir),
+        }
+        receipt = remote.remote_job(req, **options)
+        assert receipt.outcome is OutcomeState.SUCCEEDED, receipt.message
+        assert receipt.payload["dfx_status"]["classification"] == "completed"
+        assert receipt.payload["lease_heartbeat_error"] == "fence_mismatch"
+        assert receipt.payload["lease_error"] == "release_denied"
+
+        hold_probe.touch()
+        receipt = remote.remote_job(req, **options)
+        assert receipt.outcome is OutcomeState.SUCCEEDED, receipt
+        assert receipt.payload["state"] == "completed"
+        assert "dfx_status" not in receipt.payload
+        assert receipt.payload["dfx_probe_error"]["error_code"] == "rpc_timeout"
+
+        hold_probe.unlink()
+        status_path = Path(job.dfx_dir) / "status.json"
+        status = json.loads(status_path.read_bytes())
+        status_path.write_text(json.dumps(status | {"rank_states": [{"rank": 0, _PRIVATE_IP: 0}]}), encoding="utf-8")
+        receipt = remote.remote_job(req, **options)
+        assert receipt.outcome is OutcomeState.SUCCEEDED, receipt
+        probe_error = receipt.payload["dfx_probe_error"]
+        assert probe_error["error_code"] == "TypeError"
+        assert "[REDACTED:PRIVATE_IP]" in probe_error["message"]
+    finally:
+        pool.close_all()
+        socket = run_dir / "daemon.sock"
+        if socket.exists():
+            uds_call(socket, {"op": "shutdown"}, timeout_s=2)
 
 
 def _rpc_server(args, out, **kwargs):
@@ -141,45 +204,90 @@ def _rpc_server(args, out, **kwargs):
                                 out_stream=out, enable_update_check=False, **kwargs)
 
 
+@pytest.mark.case_timeout(60)
 def test_mcp_advisor_flags_and_uncertain_sync_receipt(tmp_path, monkeypatch):
-    def run_workflow(spec):
-        assert spec.cancel_token is not None
-        assert spec.argv[spec.argv.index("--host") + 1] == "checkpoint-host"
-        assert spec.argv[spec.argv.index("--target") + 1] == "compute-host"
-        assert "--force-local" in spec.argv and "--no-auto-calibration" in spec.argv
-        doc = {
-            "schema": "mindie.result/1", "op_id": "op_child", "exit_code": 11, "is_error": True,
-            "submission": "uncertain", "outcome": "unknown", "effect_state": "unknown",
-            "error_code": "UNKNOWN_EXTERNAL_RECONCILE_REQUIRED", "reconcile_command": "mindie workflow inspect run-7",
-            "payload": {
-                "schema": "mindie-workflow-summary/1", "campaign_id": "run-7", "workflow_type": "model-advisor",
-                "state": "NEEDS_RECONCILE", "persisted": True, "dry_run": False, "corrupt": False,
-                "exit_code": 11, "counts": {"UNKNOWN_EXTERNAL": 1},
-            },
-        }
-        return run_owned(replace(spec, argv=(
-            sys.executable, "-B", "-c", "import sys; print(sys.argv[1]); raise SystemExit(11)", json.dumps(doc),
-        )))
+    from mindie_agent.coord.api import HostProbeResult, MachineRecord
+    from mindie_agent.coord.fleet_probe import _write_probe_cache, default_probe_cache_path
+    from mindie_agent.coord.machines import upsert_machine
+    from mindie_agent.workflows.api import FailureClass, UnitExecutionResult, UnitState
+    from mindie_agent.workflows.kernel import CampaignKernel
+    from mindie_agent.workflows.model_advisor import build_model_advisor_campaign_spec
 
-    monkeypatch.setattr(server, "run_owned", run_workflow)
-    out = io.BytesIO()
-    snapshots = []
-    register_trace_sink(snapshots.append)
-    try:
-        srv = _rpc_server({"action": "start", "workflow": "model-advisor", "campaign_id": "run-7",
-                           "params": {"model": "checkpoint", "host": "checkpoint-host", "target": "compute-host",
-                                      "sync": True, "force_local": True, "no_auto_calibration": True}},
-                          out, data_home=tmp_path)
-        assert srv.serve() == 0
-    finally:
-        register_trace_sink(None)
-    response = next(msg["result"] for msg in map(json.loads, out.getvalue().splitlines()) if msg["id"] == 2)
+    monkeypatch.setenv("MINDIE_DATA_HOME", str(tmp_path))
+    campaigns = tmp_path / "campaigns"
+    compute = MachineRecord(alias="compute-host", ssh_host="192.0.2.12", ssh_user="tester")
+    upsert_machine(compute)
+    spec = build_model_advisor_campaign_spec(
+        model="/models/checkpoint", host="checkpoint-host", target=compute.alias,
+        campaign_id="run-7", auto_calibration=False,
+    )
+
+    def checkpoint_dispatch_lost(ctx):
+        ctx.register_pre_dispatch(remote_job_id="checkpoint-read")
+        return UnitExecutionResult(
+            state=UnitState.UNKNOWN_EXTERNAL, failure_class=FailureClass.UNKNOWN_EXTERNAL,
+            error_code="CHECKPOINT_DISPATCH_LOST", message="Checkpoint host disconnected after dispatch",
+            reconcile_hint={"job": "checkpoint-read"},
+        )
+
+    summary = CampaignKernel(state_dir=campaigns).run(spec, checkpoint_dispatch_lost)
+    assert summary.state.value == "NEEDS_RECONCILE"
+    diagnostics = tmp_path / "diagnostics"
+    with ThreadPoolExecutor(max_workers=2) as readers, spawn_owned(SpawnSpec(
+        (sys.executable, "-B", "-m", "mindie_agent", "mcp", "--host", "dsh", "--surface", "workflow"),
+        cwd=ROOT,
+        env_overrides=(("MINDIE_DATA_HOME", str(tmp_path)), ("MINDIE_DIAGNOSTICS_ROOT", str(diagnostics)),
+                       ("MINDIE_DISABLE_UPDATE_CHECK", "1"), ("MINDIE_SIM_DISABLE_ACCEL", "1")),
+    )) as proc:
+        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+        stderr = readers.submit(proc.stderr.read)
+
+        def request(request_id, method, params):
+            msg = {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}
+            proc.stdin.write(json.dumps(msg).encode() + b"\n")
+            proc.stdin.flush()
+            reply = readers.submit(proc.stdout.readline).result(timeout=35)
+            assert reply, stderr.result(timeout=5)
+            response = json.loads(reply)
+            assert response.get("id") == request_id and "result" in response, response
+            return response["result"]
+
+        request(1, "initialize", {"clientInfo": {"name": "dsh"}})
+        arguments = {
+            "action": "start", "workflow": "model-advisor", "campaign_id": "run-7",
+            "params": {"model": "/models/checkpoint", "host": "checkpoint-host", "target": "compute-host",
+                       "sync": True, "force_local": True, "no_auto_calibration": True, "state_dir": str(campaigns)},
+        }
+        assert "--no-auto-calibration" in server._build_workflow_cli_flags("model-advisor", arguments["params"])
+        conflict = request(2, "tools/call", {"name": "mindie_workflow", "arguments": arguments})
+        assert conflict["isError"]
+        conflict_body = _tool_result(conflict)
+        assert conflict_body["error_code"] == "CONFLICTING_TARGET_FLAGS", conflict_body
+        assert "compute-host" in conflict_body["message"]
+
+        # Give the valid request fresh capacity evidence without relying on the farm's local swap.
+        probe_time = datetime.now(UTC)
+        _write_probe_cache(default_probe_cache_path(), (HostProbeResult(
+            alias=compute.alias, canonical_host_id=compute.canonical_host_id, reachable=True,
+            probed_at=probe_time.isoformat(), latency_ms=1, cpu_cores=32,
+            memory_total_mb=65536, memory_avail_mb=32768,
+        ),), probe_time.timestamp())
+        arguments["params"]["force_local"] = False
+        response = request(3, "tools/call", {"name": "mindie_workflow", "arguments": arguments})
+        proc.stdin.close()
+        assert proc.wait(timeout=5) == 0, stderr.result(timeout=5)
     body = _tool_result(response)
-    assert response["isError"] and body["exit_code"] == 11 and body["persisted"] is True
-    assert body["state"] == "NEEDS_RECONCILE" and body["reconcile_command"] == "mindie workflow inspect run-7"
+    assert response["isError"] and body.get("exit_code") == 11 and body.get("persisted") is True, json.dumps(body)
+    assert body["state"] == "NEEDS_RECONCILE"
+    assert body["mode"] == "sync"
+    assert body["reconcile_command"] == summary.reconcile_commands[0]
     assert body["outcome"] == body["effect_state"] == "unknown"
-    snap = next(s for s in snapshots if s.op_id == body["op_id"])
-    assert snap.outcome.value == snap.effect_state.value == "unknown"
+
+    trace, = [
+        event for path in (diagnostics / "logs" / "trace").glob("trace-*.jsonl")
+        for event in map(json.loads, path.read_bytes().splitlines()) if event["op_id"] == body["op_id"]
+    ]
+    assert trace["outcome"] == trace["effect_state"] == "unknown"
 
 
 def test_mcp_watchdog_flushes_once_before_sending_timeout(tmp_path):
@@ -277,10 +385,15 @@ def test_profile_analysis_step_window_uses_profiler_grammar(tmp_path):
 
     (tmp_path / "kernel_details.csv").write_text(
         "Name,Type,Accelerator Core,Start Time(us),Duration(us),Stream ID,Task ID\n"
-        "kernel,MatMul,AI_CORE,1500,20,1,1\n", encoding="utf-8", newline="\n",
+        "before,MatMul,AI_CORE,100,75,1,1\n"
+        "selected,MatMul,AI_CORE,1500,20,1,2\n"
+        "after,MatMul,AI_CORE,3500,95,1,3\n", encoding="utf-8", newline="\n",
     )
     result = run_inplace_profile_analysis(tmp_path, step_window="8=1000:3000")
     assert result["ok"], result
+    assert [(row["name"], row["total_ms"]) for row in result["top_kernels"]] == [
+        ("selected", 0.020),
+    ]
     invalid = run_inplace_profile_analysis(tmp_path, step_window="1000:3000")
     assert invalid["error_code"] == "INPLACE_ANALYSIS_USAGE_ERROR"
 
@@ -296,7 +409,9 @@ def test_upgrade_bootstrap_receipt_and_cold_cli(tmp_path):
     imports = ast.parse((ROOT / "mindie_agent/cli/main.py").read_text()).body
     assert sum(isinstance(node, (ast.Import, ast.ImportFrom)) for node in imports) <= 4
     check = _run(sys.executable, "-B", "-c", "import sys; from mindie_agent.sim.cli import parser; "
-                 "parser(); assert 'mindie_agent.sim.schema.case' not in sys.modules")
+                 "parser(); assert not any(name.startswith("
+                 "('mindie_agent.sim.schema.case', 'mindie_agent.sim.schema.bench_matrix', "
+                 "'mindie_agent.sim.ir', 'mindie_agent.sim.prediction')) for name in sys.modules)")
     assert check.exit_code == 0, check.stderr
 
 
@@ -313,6 +428,23 @@ def test_built_wheel_contains_distribution_license_and_notices(tmp_path):
     assert licenses == {name: (ROOT / name).read_bytes() for name in ("LICENSE", "THIRD_PARTY_NOTICES.md")}
 
 
+def test_stdlib_wheel_preserves_all_entry_point_groups(tmp_path):
+    import tomllib
+    from configparser import ConfigParser
+
+    from scripts.release.build_release import _build_wheel_pure_stdlib
+
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    expected = {"console_scripts": project["scripts"], **project["entry-points"]}
+    wheel = _build_wheel_pure_stdlib(ROOT, tmp_path)
+    metadata = ConfigParser(interpolation=None, delimiters=("=",))
+    metadata.optionxform = str
+    with ZipFile(wheel) as archive:
+        (entry_points,) = [name for name in archive.namelist() if name.endswith(".dist-info/entry_points.txt")]
+        metadata.read_string(archive.read(entry_points).decode("utf-8"))
+    assert {group: dict(metadata[group]) for group in metadata.sections()} == expected
+
+
 def test_debugger_isolation():
     from mindie_agent.debugger import storage_graph
 
@@ -327,7 +459,10 @@ def test_generated_opencode_launcher_expands_user_home(tmp_path):
     from mindie_agent.install.plugins_gen import _render_oc_index_mjs, load_ssot
 
     node = shutil.which("node")
-    assert node is not None, "Node.js is required to run the generated OpenCode launcher"
+    if node is None:
+        node = shutil.which("nodejs")
+    if node is None:
+        pytest.skip("The generated OpenCode launcher requires Node.js")
     launcher = tmp_path / "launcher.mjs"
     launcher.write_text(_render_oc_index_mjs(load_ssot(), "python", []), encoding="utf-8", newline="\n")
     check = _run(node, "--input-type=module", "-e", """

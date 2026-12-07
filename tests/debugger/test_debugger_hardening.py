@@ -15,13 +15,17 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
+import struct
+import sys
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
 import pytest
 from mindie_agent.cli.workflows import run_dbg_cli
-from mindie_agent.core.outcome import MindieCoreError, OutcomeState
+from mindie_agent.core.outcome import Deadline, MindieCoreError, OutcomeState
+from mindie_agent.core.process import ProcessSpec, run_owned
 from mindie_agent.debugger import triage, watchpoint
 from mindie_agent.debugger.aclgraph import (
     ACLGraphAddressTracker,
@@ -31,6 +35,7 @@ from mindie_agent.debugger.aclgraph import (
 from mindie_agent.debugger.capsule import (
     CapsuleError,
     CapsuleIntegrityError,
+    _capture_rng_and_flags,
     load_capsule,
     save_capsule,
 )
@@ -58,6 +63,7 @@ from mindie_agent.debugger.watch_ring import WatchRingBuffer
 from tests.debugger import import_cpu_torch, run_remote_script
 
 pytestmark = pytest.mark.tier0
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def _remote_runner(_target: str, script: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -136,7 +142,7 @@ def test_oom_hints_include_model_spec() -> None:
     for actions in (
         triage.triage_ascend_plog(text="HBM memory exhausted").next_actions,
         decode_cann_error_code("EA0000").next_actions,
-        decode_cann_error_code("107010").next_actions,
+        decode_cann_error_code("207018").next_actions,
     ):
         assert any(command in action for action in actions)
 
@@ -246,23 +252,28 @@ def test_fp32_reference_rebuilds_strided_aliases(monkeypatch: pytest.MonkeyPatch
     assert tensor.tolist() == [0.0, 1.0, 2.0, 3.0, 4.0]
 
 
-def test_deferred_watchpoint_keeps_step_metadata_without_hashing_live_bytes(
+def test_watchpoint_preserves_mutation_step_with_defer_sync(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     torch = import_cpu_torch(monkeypatch)
-    if not torch.cuda.is_available():
-        pytest.skip("a real CUDA tensor is required for deferred device checksum evaluation")
-    tensor = torch.tensor([1.0], device="cuda")
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    tensor = torch.tensor([1.0], device=device)
     watch = watchpoint.MemoryWatchpoint(torch_mod=torch)
     watch.watch("tensor", tensor)
     tensor.fill_(2.0)
-    assert watch.check(step=1, defer_sync=True) == ()
+    first_check = watch.check(step=1, defer_sync=True, update_baseline_on_mutation=False)
     tensor.fill_(1.0)
     assert watch.check(step=2, defer_sync=True) == ()
     (diff,) = watch.report()
     assert diff.step == 1 and diff.watched_name == "tensor"
-    assert diff.observed_sha256 is None and diff.bytes_transferred_d2h == 0
-    assert "Deferred device checksum" in diff.note
+    assert diff.bytes_transferred_d2h == 0
+    if device == "cuda":
+        assert first_check == ()
+        assert diff.observed_sha256 is None
+        assert "Deferred device checksum" in diff.note
+    else:
+        assert first_check == (diff,)
+        assert diff.observed_sha256 == hashlib.sha256(struct.pack("<f", 2.0)).hexdigest()
 
 
 def _reject_nonfinite(token: str) -> None:
@@ -369,15 +380,23 @@ def test_aclgraph_replay_checks_lengths_and_exact_sentinel() -> None:
     }
 
 
-def test_aclgraph_guard_reports_unavailable_instrumentation(monkeypatch: pytest.MonkeyPatch) -> None:
-    torch = import_cpu_torch(monkeypatch)
-    with monkeypatch.context() as isolated:
-        isolated.delattr(torch.overrides, "TorchFunctionMode")
-        with ACLGraphCaptureGuard(torch_mod=torch) as guard:
-            report = guard.report()
-    assert report.status == "error"
-    assert report.error_code == "instrumentation_unavailable"
-    assert "TorchFunctionMode" in (report.error_message or "")
+def test_aclgraph_guard_reports_unavailable_instrumentation() -> None:
+    probe = """
+from mindie_agent.debugger.aclgraph import ACLGraphCaptureGuard
+
+with ACLGraphCaptureGuard() as guard:
+    report = guard.report()
+assert report.status == "error"
+assert report.error_code == "instrumentation_unavailable"
+assert "TorchFunctionMode" in report.error_message
+assert "ModuleNotFoundError" in report.error_message
+"""
+    result = run_owned(ProcessSpec(
+        argv=(sys.executable, "-E", "-S", "-B", "-c", probe),
+        cwd=REPO_ROOT,
+        deadline=Deadline.from_timeout(10),
+    ))
+    assert result.outcome is OutcomeState.SUCCEEDED, result.stderr.decode(errors="replace")
 
 
 def test_aclgraph_dumper_reports_missing_eager_layer(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -449,10 +468,35 @@ def test_triage_discovery_reports_an_unreadable_directory(tmp_path: Path) -> Non
     restricted.chmod(0)
     try:
         if os.access(restricted, os.R_OK):
-            pytest.skip("Requires enforced directory read permissions")
-        report = triage.triage_ascend_plog(root=tmp_path)
-        assert report.status == "error" and report.files_scanned == 1
-        assert "Cannot scan log directory" in report.next_actions[0]
+            if not sys.platform.startswith("linux"):
+                pytest.skip("Requires enforced directory read permissions or Linux setpriv")
+            setpriv = shutil.which("setpriv")
+            if setpriv is None:
+                pytest.skip("Requires Linux setpriv when running with read-bypass capabilities")
+            # Keep the test user and remove only the capabilities that bypass file permissions.
+            probe = """
+import json
+import sys
+from dataclasses import asdict
+
+from mindie_agent.debugger.triage import triage_ascend_plog
+
+print(json.dumps(asdict(triage_ascend_plog(root=sys.argv[1]))))
+"""
+            result = run_owned(ProcessSpec(
+                argv=(
+                    setpriv, "--bounding-set=-dac_override,-dac_read_search", "--",
+                    sys.executable, "-B", "-c", probe, str(tmp_path),
+                ),
+                cwd=REPO_ROOT,
+                deadline=Deadline.from_timeout(10),
+            ))
+            assert result.outcome is OutcomeState.SUCCEEDED, result.stderr.decode(errors="replace")
+            report = json.loads(result.stdout)
+        else:
+            report = asdict(triage.triage_ascend_plog(root=tmp_path))
+        assert report["status"] == "error" and report["files_scanned"] == 1
+        assert "Cannot scan log directory" in report["next_actions"][0]
     finally:
         restricted.chmod(0o700)
 
@@ -483,7 +527,7 @@ def test_triage_marks_missing_maps_as_unconfirmed_locally_and_remotely(tmp_path:
     maps = pid_dir / "maps"
     maps.write_bytes(b"")
     log = tmp_path / "plog-rank2.log"
-    log.write_text("[ERROR] 507015 AICORE_ERROR MTE2\n", encoding="utf-8", newline="\n")
+    log.write_text("[ERROR] pid=4321 507015 AICORE_ERROR MTE2\n", encoding="utf-8", newline="\n")
 
     def scan() -> tuple[Any, Any]:
         return (
@@ -570,44 +614,57 @@ def test_watch_summary_rejects_evidence_free_records_even_after_latch(tmp_path: 
         summarize_watch_json(watch, latch=True)
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda:3", "npu:3"])
-def test_determinism_required_capsule_refuses_failed_rng_capture(
-    device: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_determinism_required_capsule_refuses_missing_cpu_rng(tmp_path: Path) -> None:
+    probe = """
+import sys
+from pathlib import Path
+
+from mindie_agent.debugger.capsule import CapsuleError, load_capsule, save_capsule
+from mindie_agent.debugger.storage_graph import ArchivedTensor
+
+archive = Path(sys.argv[1])
+tensor = ArchivedTensor.from_values("float32", (1,), [1.0])
+try:
+    save_capsule(archive, (tensor,), det_lock=True, compression="none")
+except CapsuleError as exc:
+    assert exc.code == "capsule_rng_capture_failed"
+    assert "cpu RNG state unavailable" in str(exc)
+    assert isinstance(exc.__cause__, TypeError)
+else:
+    raise AssertionError("Determinism lock accepted a capture without CPU RNG state")
+assert not archive.exists()
+
+manifest = save_capsule(archive, (tensor,), compression="none")
+assert dict(manifest.runtime_flags)["rng_capture_status"] == "torch_unavailable"
+loaded = load_capsule(
+    archive,
+    tensor_factory=lambda view, _entry, data: ArchivedTensor(view["dtype"], tuple(view["shape"]), data),
+)
+assert loaded.pre_tree == (tensor,)
+"""
+    result = run_owned(ProcessSpec(
+        argv=(sys.executable, "-E", "-S", "-B", "-c", probe, str(tmp_path / "capture.mcap.tar")),
+        cwd=REPO_ROOT,
+        deadline=Deadline.from_timeout(10),
+    ))
+    assert result.outcome is OutcomeState.SUCCEEDED, result.stderr.decode(errors="replace")
+
+
+@pytest.mark.parametrize("backend", ["cuda", "npu"])
+def test_determinism_lock_refuses_missing_device_rng(backend: str, monkeypatch: pytest.MonkeyPatch) -> None:
     torch = import_cpu_torch(monkeypatch)
-    device_queries: list[int] = []
-
-    def cpu_failure() -> Any:
-        raise RuntimeError("CPU generator unavailable")
-
-    def cuda_failure(index: int) -> Any:
-        device_queries.append(index)
-        raise RuntimeError("Device generator unavailable")
-
-    if device == "cpu":
-        monkeypatch.setattr(torch, "get_rng_state", cpu_failure)
-        tensor = torch.ones(1)
-    else:
-        from tests.debugger.test_debugger_primitives import FakeTensor
-
-        monkeypatch.setattr(torch.cuda, "get_rng_state", cuda_failure)
-        tensor = FakeTensor([1.0], device=device)
-
-    capsule = tmp_path / "capture"
+    # The first out-of-range CUDA index has no generator even with CUDA installed.
+    device = f"cuda:{torch.cuda.device_count()}" if backend == "cuda" else "npu:3"
     with pytest.raises(CapsuleError, match=f"{device} RNG state unavailable") as failure:
-        save_capsule(capsule, (tensor,), det_lock=True, compression="none", torch_mod=torch)
+        _capture_rng_and_flags({device}, det_lock=True, torch_mod=torch)
     assert failure.value.code == "capsule_rng_capture_failed"
-    cause = failure.value.__cause__
-    if device == "npu:3":
-        assert isinstance(cause, TypeError)
-        assert str(cause) == "get_rng_state is unavailable"
-    else:
-        assert isinstance(cause, RuntimeError)
-    assert not capsule.exists()
-    manifest = save_capsule(capsule, (tensor,), compression="none", torch_mod=torch)
-    assert dict(manifest.runtime_flags)["rng_capture_status"] == "incomplete"
-    assert device in dict(manifest.runtime_flags)["rng_capture_issue"]
-    assert device_queries == ([3, 3] if device == "cuda:3" else [])
+    if backend == "npu":
+        assert isinstance(failure.value.__cause__, TypeError)
+        assert str(failure.value.__cause__) == "get_rng_state is unavailable"
+    cpu_rng, device_rngs, flags, effective, _ = _capture_rng_and_flags({device}, det_lock=False, torch_mod=torch)
+    assert cpu_rng and device_rngs == () and effective is False
+    assert dict(flags)["rng_capture_status"] == "incomplete"
+    assert f"{device} RNG state unavailable" in dict(flags)["rng_capture_issue"]
 
 
 @pytest.mark.parametrize("saved_device", [None, "", "cpu:broken"])
@@ -700,21 +757,20 @@ def test_lockstep_requires_explicit_mode_to_substitute_reference_output(monkeypa
     assert tgt_model.received[0] is reference
 
 
-def test_real_tensor_metrics_reject_duck_types_and_jitter_shape_changes(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_real_tensor_metrics_reject_sequences_and_jitter_shape_changes(monkeypatch: pytest.MonkeyPatch) -> None:
     torch = import_cpu_torch(monkeypatch)
-    from tests.debugger.test_debugger_primitives import FakeTensor
 
     a = torch.tensor([1.0 + 2j])
     b = torch.tensor([1.0 + 5j])
     result = compare_tensors(a, b)
     assert result.numeric_issue == "value_diverged" and result.max_abs_err == 3.0
     with pytest.raises(TypeError, match="torch.Tensor"):
-        compare_tensors(torch.ones(1), FakeTensor([1.0]))
+        compare_tensors(torch.ones(1), [1.0])
 
     accumulator = JitterAccumulator()
     accumulator.update(torch.tensor([1.0, 10.0]))
     with pytest.raises(TypeError, match="torch.Tensor"):
-        accumulator.update(FakeTensor([2.0, 10.0]))
+        accumulator.update([2.0, 10.0])
     with pytest.raises(ValueError, match="observation shape"):
         accumulator.update(torch.tensor([[2.0, 10.0]]))
     accumulator.update(torch.tensor([3.0, 10.0]))

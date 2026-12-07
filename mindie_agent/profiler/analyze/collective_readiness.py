@@ -37,12 +37,42 @@
 
 from __future__ import annotations
 
-import re, sqlite3, time
+import re
+import sqlite3
+import time
+from bisect import bisect_left, bisect_right
+from collections import Counter, defaultdict
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any
 
-from .accounting import merge_intervals
-from mindie_agent.profiler.sources.events import ProfilerUsageError
+from mindie_agent.contracts.capture_evidence import CaptureReference
+from mindie_agent.contracts.communication import (
+    CollectiveKind,
+    CollectiveMeasurement,
+    RankPlacement,
+    SampledLink,
+)
+from mindie_agent.core.ascend_communication import (
+    COLLECTIVE_MATCH_NS,
+    collective_kind,
+    is_launch_child,
+    matching_intervals,
+    read_communication,
+    read_sampled_links,
+    trace_communication,
+    vendor_operation,
+)
+from mindie_agent.core.io import sha256_file_with_size
+
+from ..sources.capture_bundle import capture_reference, read_capture_evidence
+from ..sources.events import Event, ProfilerQueryError, ProfilerSchemaError, ProfilerUsageError
+from ..sources.sources_csv import CsvSource, probe_csv
+from ..sources.sources_trace_stream import iter_trace_events
+from ..sources.sql import open_readonly
+from .accounting import merge_intervals, subtract_length, union_length
+from .analyze_windows import parallel_map
 from .collective_readiness_db import (
     MAX_CALLS,
     MAX_CHILDREN,
@@ -68,9 +98,14 @@ from .collective_readiness_db import (
     resolve_strings,
     table_names,
 )
-from mindie_agent.profiler.sources.events import ProfilerQueryError
-from .segment import RankSource, discover_rank_sources, resolve_ranks
-from mindie_agent.profiler.sources.sql import open_readonly
+from .segment import (
+    WORKER_SUMMARY,
+    RankSource,
+    chrome_event,
+    discover_rank_sources,
+    iter_chrome_rows,
+    resolve_ranks,
+)
 
 SCHEMA = "mindie-profiler/collective-readiness/1"
 MAX_OVERLAPS_PER_CALL = 32
@@ -343,7 +378,7 @@ def _call_rows(
                 limitations.add("overlap_scan_budget_reached")
                 shared_conn_ops.add(str(ec["opId"]))
                 continue
-            ec_tok = f"r:{ec['_rowid']}" if "_rowid" in ec.keys() else f"op:{ec['opId']}:{ec_idx}"
+            ec_tok = f"r:{ec['_rowid']}" if "_rowid" in set(ec.keys()) else f"op:{ec['opId']}:{ec_idx}"
             for t in ec_rel:
                 gid = str(t["globalTaskId"])
                 if gid in claimed_globals or gid in contested_unkeyed:
@@ -700,6 +735,423 @@ def _call_rows(
         db.close()
 
 
+@dataclass(frozen=True, slots=True)
+class _RankCommunication:
+    operations: tuple[CollectiveMeasurement, ...]
+    links: tuple[SampledLink, ...]
+    comm_union_ns: int | None
+    exposed_comm_union_ns: int | None
+    matches: Counter[str]
+    sources: tuple[CaptureReference, ...]
+
+
+def _time_remaining(deadline: float) -> float:
+    remainder = deadline - time.monotonic()
+    if remainder <= 0:
+        raise ProfilerQueryError("communication evidence deadline exceeded")
+    return remainder
+
+
+def _trace_rank(
+    item: RankSource, path: Path, deadline: float, max_rows: int, measurements: list[CollectiveMeasurement],
+) -> Iterator[Event]:
+    trace_source = replace(item, trace_path=str(path))
+    for index, row in iter_chrome_rows(path, timeout_s=_time_remaining(deadline), max_rows=max_rows):
+        measurements.extend(trace_communication((row,)))
+        event = chrome_event(trace_source, index, row)
+        if event is not None:
+            yield event
+
+
+def _merge_measurements(
+    primary: list[CollectiveMeasurement], evidence: Sequence[CollectiveMeasurement],
+    windows: Sequence[tuple[int, int]], coverage: Counter[str], *, basis: str,
+) -> None:
+    indexed: dict[tuple[str, str], list[int]] = defaultdict(list)
+    for index, event in enumerate(primary):
+        indexed[event.kind, event.operation.casefold()].append(index)
+    for indices in indexed.values():
+        indices.sort(key=lambda i: primary[i].start_ns)
+
+    def time_at(index: int) -> int:
+        return primary[index].start_ns
+
+    targets: dict[int, list[CollectiveMeasurement]] = defaultdict(list)
+    for event in evidence:
+        if windows and not any(matching_intervals(event.start_ns, event.end_ns, windows)):
+            coverage[f"{basis}_out_of_window"] += 1
+            continue
+        indices = indexed.get((event.kind, event.operation.casefold()), [])
+        first = bisect_left(indices, event.start_ns - COLLECTIVE_MATCH_NS, key=time_at)
+        last = bisect_right(indices, event.start_ns + COLLECTIVE_MATCH_NS, key=time_at)
+        candidates = [i for i in indices[first:last]
+                      if not event.communicator or not primary[i].communicator
+                      or event.communicator == primary[i].communicator]
+        if len(candidates) == 1:
+            target, = candidates
+            targets[target].append(event)
+        else:
+            classification = "ambiguous" if candidates else "unmatched"
+            coverage[f"{basis}_{classification}"] += 1
+    for index, candidates in targets.items():
+        unique = set(candidates)
+        coverage[f"{basis}_duplicates"] += len(candidates) - len(unique)
+        if len(unique) != 1:
+            coverage[f"{basis}_ambiguous"] += len(unique)
+            continue
+        event, = unique
+        base = primary[index]
+        primary[index] = replace(
+            base, communicator=event.communicator or base.communicator, scope=event.scope or base.scope,
+            wait_ns=event.wait_ns if event.wait_ns is not None else base.wait_ns,
+            transits=event.transits or base.transits,
+            payload_bytes=event.payload_bytes if event.payload_bytes is not None else base.payload_bytes,
+            payload_is_shard=event.payload_is_shard if event.payload_bytes is not None else base.payload_is_shard,
+            wire_bytes=event.wire_bytes if event.wire_bytes is not None else base.wire_bytes,
+        )
+        coverage[f"{basis}_matched"] += 1
+
+
+def _bind_launch_children(
+    operations: list[CollectiveMeasurement], children: list[tuple[int, int, CollectiveKind | None]],
+    coverage: Counter[str],
+) -> None:
+    starts = sorted(range(len(operations)), key=lambda index: operations[index].start_ns)
+    active = []
+    cursor = 0
+    for child_start, child_end, child_kind in sorted(children, key=lambda child: child[:2]):
+        while cursor < len(starts) and operations[starts[cursor]].start_ns < child_end:
+            active.append(starts[cursor])
+            cursor += 1
+        active = [index for index in active if operations[index].end_ns > child_start]
+        compatible = [index for index in active
+                      if operations[index].start_ns < child_end
+                      and (child_kind is None or operations[index].kind == child_kind)]
+        contained = [index for index in compatible
+                     if operations[index].start_ns <= child_start and operations[index].end_ns >= child_end]
+        candidates = contained or compatible
+        if len(candidates) == 1:
+            index, = candidates
+            parent = operations[index]
+            operations[index] = replace(parent, launch_child_count=parent.launch_child_count + 1)
+            coverage["launch_children_joined"] += 1
+        else:
+            label = "ambiguous" if candidates else "unmatched"
+            coverage[f"launch_children_{label}"] += 1
+
+
+@dataclass(slots=True)
+class CsvCommStreamFacts:
+    """Pre-collected CSV rank communication facts from a primary analysis pass."""
+
+    operations: list[CollectiveMeasurement] = field(default_factory=list)
+    comm: list[tuple[int, int]] = field(default_factory=list)
+    compute: list[tuple[int, int]] = field(default_factory=list)
+    children: list[tuple[int, int, CollectiveKind | None]] = field(default_factory=list)
+    invalid: bool = False
+
+
+def collect_csv_comm_event(
+    facts: CsvCommStreamFacts,
+    event: Event,
+    *,
+    physical_device: int | None,
+    source_name: str,
+    windows: Sequence[tuple[int, int]],
+    record_operations: bool = True,
+) -> None:
+    if physical_device is not None and event.device_id.isdecimal() and int(event.device_id) != physical_device:
+        raise ProfilerSchemaError(f"{source_name}: conflicting device IDs in rank stream")
+    child = is_launch_child(event.name, core=event.core)
+    comm_core = event.core.casefold() in {"communication", "hccl"}
+    kind = None
+    if comm_core or event.name.casefold().startswith(("hcom", "hccl")):
+        kind = collective_kind(event.name) or (collective_kind(event.op_type) if comm_core else None)
+    communication = child or kind is not None or comm_core
+    selected = tuple(matching_intervals(event.start_ns, event.end_ns, windows))
+    (facts.comm if communication else facts.compute).extend(selected)
+    if not selected:
+        return
+    if child:
+        facts.children.append((event.start_ns, event.end_ns, kind))
+    elif kind is not None and record_operations:
+        facts.operations.append(CollectiveMeasurement(
+            kind, event.name, None, None, event.start_ns, event.duration_ns, event.wait_ns,
+        ))
+
+
+def _read_rank_communication(
+    item: RankSource, calls: list[dict], windows: Sequence[tuple[int, int]], deadline: float, max_rows: int, root: Path,
+    *, precomputed_csv: CsvCommStreamFacts | None = None,
+) -> _RankCommunication:
+    facts = CsvCommStreamFacts()
+    coverage: Counter[str] = Counter()
+    measurements = []
+    source_path = Path(item.path) if item.path else Path(item.rank_dir)
+    worker_summary = WORKER_SUMMARY.fullmatch(source_path.name) is not None
+    trace_paths = list(dict.fromkeys(
+        path for path in (item.trace_path, *item.trace_candidates) if path and not worker_summary
+    ))
+    if item.kind == "csv" and precomputed_csv is not None and not precomputed_csv.invalid:
+        facts = CsvCommStreamFacts(
+            operations=list(precomputed_csv.operations),
+            comm=list(precomputed_csv.comm),
+            compute=list(precomputed_csv.compute),
+            children=list(precomputed_csv.children),
+        )
+    else:
+        events: Iterable[Event] = ()
+        if item.kind == "csv" and item.csv_path:
+            csv = CsvSource(probe_csv(item.csv_path), rank_id=item.rank_id, rank_index=item.rank_index)
+            events = csv.iter_events(timeout_s=_time_remaining(deadline), max_rows=max_rows, strict=True)
+        elif item.kind == "trace" and trace_paths:
+            events = _trace_rank(item, source_path, deadline, max_rows, measurements)
+        for event in events:
+            collect_csv_comm_event(
+                facts,
+                event,
+                physical_device=item.physical_device,
+                source_name=source_path.name,
+                windows=windows,
+                record_operations=item.kind != "trace",
+            )
+    operations, comm, compute, children = facts.operations, facts.comm, facts.compute, facts.children
+    if item.kind == "db":
+        for call in calls:
+            operation = call["operation"]
+            name = operation["op_name"]
+            kind = collective_kind(name or operation["collective"] or "")
+            if kind is not None:
+                start, end = call["entry"]["start_ns"], call["completion"]["end_ns"]
+                operations.append(CollectiveMeasurement(
+                    kind, name or kind, operation["communicator"], None, start, end - start,
+                    payload_bytes=operation["typed_bytes"],
+                ))
+    decoded = []
+    source_refs = [capture_reference(source_path, root)] if item.path else []
+    owners = tuple(dict.fromkeys((source_path.parent, Path(item.rank_dir))))
+    for name, reader in (("communication.json", read_communication), ("communication_matrix.json", read_sampled_links)):
+        paths = [directory / name for directory in owners if (directory / name).is_file()]
+        if len(paths) > 1:
+            digests = {sha256_file_with_size(candidate) for candidate in paths}
+            if len(digests) > 1:
+                raise ProfilerSchemaError(f"{source_path.name}: conflicting {name} sidecars for one rank")
+        if not paths:
+            decoded.append(())
+            continue
+        path = paths[0]
+        try:
+            decoded.append(reader(path))
+        except (ValueError, UnicodeError) as exc:
+            raise ProfilerSchemaError(f"{path.name}: {exc}") from exc
+        source_refs.append(capture_reference(path, root))
+    sidecar, links = decoded
+    if item.kind == "trace":
+        selected = [event for event in measurements if any(
+            matching_intervals(event.start_ns, event.end_ns, windows)
+        )]
+        operations = list(dict.fromkeys(selected))
+        coverage["trace_duplicates"] = len(selected) - len(operations)
+        coverage["trace_out_of_window"] = len(measurements) - len(selected)
+    else:
+        for raw_path in trace_paths:
+            path = Path(raw_path)
+            try:
+                measurements = tuple(trace_communication(
+                    iter_trace_events(path, timeout_s=_time_remaining(deadline), max_rows=max_rows)
+                ))
+            except (ValueError, UnicodeError) as exc:
+                raise ProfilerSchemaError(f"{path.name}: {exc}") from exc
+            _merge_measurements(operations, measurements, windows, coverage, basis="trace")
+            source_refs.append(capture_reference(path, root))
+    _merge_measurements(operations, sidecar, windows, coverage, basis="sidecar")
+    _bind_launch_children(operations, children, coverage)
+    has_intervals = item.kind in {"csv", "trace"} and not worker_summary
+    return _RankCommunication(
+        tuple(sorted(operations, key=lambda row: row.start_ns)), links, union_length(comm) if has_intervals else None,
+        subtract_length(comm, compute) if has_intervals else None, coverage, tuple(source_refs),
+    )
+
+
+def _placements(
+    sources: Sequence[RankSource], evidence: Sequence[_RankCommunication],
+    rank_map: Sequence[RankPlacement], tp: int | None, limitations: set[str],
+) -> list[RankPlacement]:
+    if rank_map:
+        mapped = {row.rank_id: row for row in rank_map}
+        if {row.rank_id for row in sources} - mapped.keys() or len(mapped) != len(rank_map):
+            raise ProfilerUsageError("--rank-map must contain one entry for each selected rank_id")
+        slots = {(row.replica, row.local_rank) for row in rank_map}
+        if len(slots) != len(rank_map):
+            raise ProfilerUsageError("--rank-map contains repeated replica/local_rank coordinates")
+        for source in sources:
+            row = mapped[source.rank_id]
+            if row.device is not None and source.physical_device is not None and row.device != source.physical_device:
+                raise ProfilerUsageError(f"--rank-map device disagrees with {source.rank_id}")
+        return [mapped[source.rank_id] for source in sources]
+
+    result = [RankPlacement(row.rank_id, row.physical_device, row.local_rank, row.replica,
+                            "recorded_rank_coordinates" if row.replica is not None else "unresolved")
+              for row in sources]
+    if all(row.replica is not None for row in result):
+        if len({(row.replica, row.local_rank) for row in result}) != len(result):
+            raise ProfilerSchemaError("recorded replica membership contains duplicate local ranks")
+        return result
+
+    observed = [row.local_rank for row in result]
+    if any(rank is None for rank in observed):
+        limitations.add("replica_membership_unavailable")
+        return result
+    local = set(observed)
+    if len(local) == len(result) and local == set(range(tp or len(result))):
+        return [replace(row, replica=0, basis="complete_local_rank_range") for row in result]
+    devices = {row.device for row in result}
+    if None not in devices and len(devices) == len(result) and not any(row.replica is not None for row in result):
+        groups = defaultdict(list)
+        for row, facts in zip(result, evidence, strict=True):
+            peers = {link.peer_rank for link in facts.links if link.source_rank == row.local_rank}
+            if not peers or peers | {row.local_rank} != local:
+                break
+            groups[row.device - row.local_rank].append(row)
+        if (sum(map(len, groups.values())) == len(result) and len(groups) > 1
+                and local == set(range(tp or len(local)))
+                and all({row.local_rank for row in rows} == local and len(rows) == len(local)
+                        for rows in groups.values())):
+            return [replace(row, replica=replica, basis="device_local_rank_pairs_and_matrix_peers")
+                    for replica, offset in enumerate(sorted(groups)) for row in groups[offset]]
+    limitations.add("replica_membership_unavailable_supply_rank_map")
+    return result
+
+
+def _operation_receipt(row: CollectiveMeasurement) -> dict:
+    return {
+        **asdict(row),
+        "transits": [{**asdict(transit), "duration_ms": transit.duration_ns / 1_000_000,
+                      "gb_s": transit.gb_s} for transit in row.transits],
+    }
+
+
+def _communication_report(
+    root, sources, calls, intervals, windows_by_rank, deadline, max_rows, rank_map, limitations,
+    *, jobs: int | None = None, precomputed_csv_comm: Mapping[str, CsvCommStreamFacts] | None = None,
+):
+    capture = read_capture_evidence(root)
+    calls_by_rank = defaultdict(list)
+    for call in calls:
+        calls_by_rank[call["rank_id"]].append(call)
+    ranks = {}
+
+    def _rank_communication(item: RankSource) -> tuple[_RankCommunication, set[str]]:
+        _time_remaining(deadline)
+        windows = intervals if windows_by_rank is None else merge_intervals(windows_by_rank[item.rank_id])
+        try:
+            rank = _read_rank_communication(
+                item, calls_by_rank.get(item.rank_id, []), windows, deadline, max_rows, capture.root,
+                precomputed_csv=precomputed_csv_comm.get(item.rank_id) if precomputed_csv_comm else None,
+            )
+        except TimeoutError:
+            raise
+        except (OSError, ValueError) as exc:
+            raise ProfilerSchemaError(f"{item.rank_id}: invalid communication evidence: {exc}") from exc
+        _time_remaining(deadline)
+        local_limits = set()
+        if any(not row.transits and row.wire_bytes is None for row in rank.operations):
+            local_limits.add("communication_transit_coverage_incomplete")
+        return rank, local_limits
+
+    facts = []
+    unavailable = False
+    for rank, local_limits in parallel_map(sources, _rank_communication, jobs=jobs):
+        facts.append(rank)
+        limitations.update(local_limits)
+        unavailable |= bool(local_limits)
+    tp = capture.launch.tp if capture.launch else None
+    dp = capture.launch.dp if capture.launch else None
+    placements = _placements(sources, facts, rank_map, tp, limitations)
+    placement_by_rank = {row.rank_id: row for row in placements}
+    replicas = defaultdict(dict)
+    for item, rank in zip(sources, facts, strict=True):
+        placement = placement_by_rank[item.rank_id]
+        counts = Counter(row.kind for row in rank.operations)
+        transport_bytes: Counter[str] = Counter()
+        transit_ns: Counter[str] = Counter()
+        for row in rank.operations:
+            for transit in row.transits:
+                transport_bytes[transit.transport] += transit.bytes
+                transit_ns[transit.transport] += transit.duration_ns
+        if placement.replica is not None:
+            operation_keys = defaultdict(list)
+            for row in rank.operations:
+                if row.communicator and (operation := vendor_operation(row.operation)):
+                    operation_keys[(row.scope, row.communicator, row.kind, operation)].append(row.duration_ns)
+            replicas[placement.replica][item.rank_id] = operation_keys
+        first = {}
+        for operation in rank.operations:
+            if operation.kind not in first:
+                first[operation.kind] = _operation_receipt(operation)
+        measured = sum(bool(row.transits) or row.wire_bytes is not None for row in rank.operations)
+        ranks[item.rank_id] = {
+            **asdict(placement), "collective_counts": dict(counts),
+            "operation_count": len(rank.operations), "operations_with_transit": measured,
+            "comm_union_ns": rank.comm_union_ns, "exposed_comm_union_ns": rank.exposed_comm_union_ns,
+            "overlap_fraction": (1 - rank.exposed_comm_union_ns / rank.comm_union_ns
+                                 if rank.comm_union_ns else None),
+            "transit_bytes_by_transport": dict(transport_bytes), "transit_ns_by_transport": dict(transit_ns),
+            "wait_ns_sum": sum(row.wait_ns for row in rank.operations if row.wait_ns is not None)
+            if any(row.wait_ns is not None for row in rank.operations) else None,
+            "first_by_kind": first, "coverage": dict(rank.matches),
+            "sampled_links": [asdict(link) for link in rank.links],
+            "sources": [asdict(reference) for reference in rank.sources],
+        }
+    groups = []
+    for replica, members in sorted(replicas.items()):
+        keys = list(members.values())
+        paired = set.intersection(*(set(table) for table in keys))
+        matched = Counter()
+        stragglers = {}
+        first_spread = {}
+        if len(members) > 1:
+            for key in keys[0]:
+                if key not in paired or any(len(table[key]) != 1 for table in keys):
+                    continue
+                kind = key[2]
+                matched[kind] += 1
+                durations = {rank: table[key][0] for rank, table in sorted(members.items())}
+                fastest, slowest = min(durations, key=durations.get), max(durations, key=durations.get)
+                if durations[fastest] <= 0:
+                    continue
+                ratio = durations[slowest] / durations[fastest]
+                spread = {
+                    "operation": key[3], "scope": key[0], "communicator": key[1],
+                    "fastest_rank": fastest, "slowest_rank": slowest,
+                    "duration_ns_by_rank": durations, "duration_ratio": ratio,
+                    "duration_spread_ns": durations[slowest] - durations[fastest],
+                }
+                first_spread.setdefault(kind, spread)
+                if kind not in stragglers or spread["duration_spread_ns"] > stragglers[kind]["duration_spread_ns"]:
+                    stragglers[kind] = spread
+        groups.append({
+            "replica": replica, "rank_ids": sorted(members), "participant_count": len(members),
+            "matched_collective_counts": dict(matched) if len(members) > 1 else None,
+            "straggler": {
+                "basis": "rank_local_elapsed_duration",
+                "first_by_kind": first_spread,
+                "max_spread_by_kind": stragglers,
+                "unavailable_reason": None if stragglers else (
+                    "single_participant" if len(members) == 1 else "no_matched_positive_duration"
+                ),
+            },
+        })
+    traffic = any(rank.operations for rank in facts)
+    status = "observed" if traffic else ("not_applicable" if tp == 1 and dp == 1 else "unavailable")
+    if "call_row_budget_reached" in limitations:
+        limitations.add("communication_operation_coverage_incomplete")
+    return {"status": status, "ranks": ranks, "replicas": groups,
+            "transport_coverage": ("partial" if unavailable else "complete") if traffic else "unavailable",
+            "capture_id": capture.capture_id, "cross_rank_clock_aligned": False,
+            "limitations": sorted(limitations)}
+
+
 def read_collective_readiness(
     root: str | Path,
     *,
@@ -708,9 +1160,13 @@ def read_collective_readiness(
     start_ns: int | None = None,
     end_ns: int | None = None,
     windows: Sequence[tuple[int, int]] | None = None,
-    windows_by_rank: dict[str, Sequence[tuple[int, int]]] | None = None,
+    windows_by_rank: Mapping[str, Sequence[tuple[int, int]]] | None = None,
     timeout_s: float = 20.0,
     resolved_sources: Sequence[RankSource] | None = None,
+    rank_map: Sequence[RankPlacement] = (),
+    max_rows: int = 5_000_000,
+    jobs: int | None = None,
+    precomputed_csv_comm: Mapping[str, CsvCommStreamFacts] | None = None,
 ) -> dict[str, Any]:
     """Return the public C7 readiness report for a captured bundle."""
     effective_timeout = max(0.1, float(timeout_s))
@@ -746,6 +1202,11 @@ def read_collective_readiness(
                     budgets=budgets,
                 )
             )
+    communication = _communication_report(
+        root, sources, calls, intervals, windows_by_rank, deadline, max_rows, rank_map, limitations,
+        jobs=jobs,
+        precomputed_csv_comm=precomputed_csv_comm,
+    )
     ordered_limitations: list[str] = []
     if db_sources == 0:
         ordered_limitations.append("no_db_source")
@@ -756,7 +1217,7 @@ def read_collective_readiness(
             ordered_limitations.append(code)
     return {
         "schema": SCHEMA,
-        "status": "observed" if calls else "unavailable",
+        "status": "observed" if calls or communication["status"] == "observed" else communication["status"],
         "calls": calls,
         "rank_count": len(sources),
         "clock": {
@@ -764,6 +1225,7 @@ def read_collective_readiness(
             "basis": "rank-local DB timestamps; no runtime clock correlation",
         },
         "limitations": ordered_limitations,
+        "communication": communication,
     }
 
 

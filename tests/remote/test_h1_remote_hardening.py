@@ -13,7 +13,6 @@
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import hashlib
 import json
 import os
@@ -25,7 +24,6 @@ import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
 
 import pytest
 from mindie_agent.coord import host_queue_remote as hqr
@@ -44,12 +42,17 @@ from mindie_agent.remote import cli as remote_cli
 from mindie_agent.remote import rpc_worker as rw
 from mindie_agent.remote import target as target_mod
 from mindie_agent.remote.api import (
+    PathPolicyError,
+    RemoteError,
     RemoteGrepRequest,
     TargetSpec,
 )
 from mindie_agent.remote.ops_search import remote_grep
 from mindie_agent.remote.ssh_pool import RpcConnection, RpcConnectionPool
 from mindie_agent.remote.subreaper_daemon import SubreaperDaemon, uds_call
+
+if sys.platform != "win32":
+    import fcntl
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SUBREAPER_SCRIPT = REPO_ROOT / "mindie_agent" / "remote" / "subreaper_daemon.py"
@@ -75,7 +78,8 @@ def _wait_until(pred: Any, *, timeout_s: float = 5.0, poll_s: float = 0.03) -> b
 @contextlib.contextmanager
 def _running_subreaper(tmp_path: Path) -> Iterator[tuple[Path, Path]]:
     """Launch a real local subreaper_daemon subprocess with macOS-safe <104B UDS sun_path."""
-    short_run = Path(tempfile.mkdtemp(prefix="msr-h1-", dir="/tmp"))
+    temp_root = tempfile.gettempdir() if sys.platform == "win32" else "/tmp"
+    short_run = Path(tempfile.mkdtemp(prefix="msr-h1-", dir=temp_root))
     jobs_dir = tmp_path / "sr_jobs"
     sock_path = short_run / "daemon.sock"
     proc = spawn_owned(
@@ -487,15 +491,14 @@ def test_subreaper_heartbeat_rejection_terminates_workload_and_records_error(tmp
 
 
 @pytest.mark.tier1
-def test_rpc_worker_edit_and_patch_cancel_during_lock_wait_and_before_write(tmp_path: Path) -> None:
-    """Codex P1 #11: Cancel during lock wait or right before commit aborts with 0 filesystem writes."""
+def test_rpc_worker_edit_cancel_during_lock_wait(tmp_path: Path) -> None:
+    """Cancel during the in-process lock wait without writing the file."""
     target_file = tmp_path / "sample.txt"
     orig_text = "alpha\nbeta\ngamma\n"
     target_file.write_text(orig_text, encoding="utf-8")
     lock_dir = tmp_path / "locks"
     lock_mgr = rw.BucketLockManager(lock_dir)
 
-    # 1. Cancel edit while blocked on Layer A (in-process) lock wait -> aborts promptly, 0 writes!
     tok_edit_lock = rw.InflightToken(req_id=101)
     edit_err: list[BaseException] = []
     started_edit = threading.Event()
@@ -531,7 +534,16 @@ def test_rpc_worker_edit_and_patch_cancel_during_lock_wait_and_before_write(tmp_
     assert edit_err[0].submission_state == "not_sent"
     assert target_file.read_text(encoding="utf-8") == orig_text
 
-    # 2. Cancel apply_patch while blocked on Layer B (cross-process POSIX flock) -> aborts promptly, 0 writes!
+
+@pytest.mark.tier1
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX flock contention")
+def test_rpc_worker_patch_cancel_during_flock_wait(tmp_path: Path) -> None:
+    target_file = tmp_path / "sample.txt"
+    orig_text = "alpha\nbeta\ngamma\n"
+    target_file.write_text(orig_text, encoding="utf-8")
+    lock_dir = tmp_path / "locks"
+    lock_mgr = rw.BucketLockManager(lock_dir)
+
     bucket_idx, _ = rw.bucket_index_for_path(str(target_file))
     lock_dir.mkdir(parents=True, exist_ok=True)
     bucket_file = lock_dir / f"bucket-{bucket_idx:02d}.lock"
@@ -581,62 +593,86 @@ def test_rpc_worker_edit_and_patch_cancel_during_lock_wait_and_before_write(tmp_
     assert patch_err[0].submission_state == "not_sent"
     assert target_file.read_text(encoding="utf-8") == orig_text
 
-    # 3. Cancel immediately BEFORE first filesystem write in _op_edit -> 0 writes!
-    tok_pre_edit = rw.InflightToken(req_id=103)
-    real_apply_hunk = rw._apply_edit_hunk
 
-    def _cancel_during_hunk(*args: Any, **kwargs: Any) -> Any:
-        out = real_apply_hunk(*args, **kwargs)
-        tok_pre_edit.cancel()
-        return out
+@pytest.mark.tier1
+@pytest.mark.parametrize("operation", ["edit", "apply_patch"])
+def test_rpc_worker_cancellation_after_staging_leaves_files_untouched(tmp_path: Path, operation: str) -> None:
+    target_file = tmp_path / "sample.txt"
+    original = "alpha\nbeta\ngamma\n"
+    target_file.write_text(original, encoding="utf-8")
+    added = tmp_path / "never_created.txt"
+    token = rw.InflightToken(req_id=103)
+    lock_mgr = rw.BucketLockManager(tmp_path / "locks")
 
-    with (
-        patch.object(rw, "_apply_edit_hunk", side_effect=_cancel_during_hunk),
-        pytest.raises(rw.WorkerOpError) as pre_edit_exc,
-    ):
-        rw._op_edit(
-            {"path": str(target_file), "edits": [{"old_string": "beta", "new_string": "SHOULD_NOT_WRITE"}]},
-            tok_pre_edit,
-            lock_mgr,
-        )
-    assert pre_edit_exc.value.code == "cancelled"
-    assert pre_edit_exc.value.submission_state == "not_sent"
-    assert target_file.read_text(encoding="utf-8") == orig_text
+    if operation == "edit":
+        run = rw._op_edit
+        staging = rw._apply_edit_hunk
+        params = {"path": str(target_file), "edits": [{"old_string": "beta", "new_string": "BETA"}]}
+    else:
+        run = rw._op_apply_patch
+        staging = rw._apply_hunks_to_bytes
+        params = {
+            "cwd": str(tmp_path),
+            "root": str(tmp_path),
+            "patch": (
+                "*** Begin Patch\n"
+                "*** Add File: never_created.txt\n"
+                "+should not exist\n"
+                "*** Update File: sample.txt\n"
+                "@@\n"
+                " alpha\n"
+                "-beta\n"
+                "+NEVER\n"
+                "*** End Patch\n"
+            ),
+        }
 
-    # 4. Cancel immediately BEFORE Phase 2 commit in _op_apply_patch -> 0 files created/modified!
-    tok_pre_patch = rw.InflightToken(req_id=104)
-    real_apply_hunks = rw._apply_hunks_to_text
-    new_added = tmp_path / "never_created.txt"
+    # Cancel at the real staging return so the assertion cannot race the first write.
+    def cancel_after_staging(frame, event, result):
+        if event == "return" and frame.f_code is staging.__code__ and result is not None:
+            token.cancel()
 
-    def _cancel_after_staging(*args: Any, **kwargs: Any) -> Any:
-        out = real_apply_hunks(*args, **kwargs)
-        tok_pre_patch.cancel()
-        return out
+    previous = sys.getprofile()
+    try:
+        sys.setprofile(cancel_after_staging)
+        with pytest.raises(rw.WorkerOpError) as error:
+            run(params, token, lock_mgr)
+    finally:
+        sys.setprofile(previous)
 
-    multi_patch = (
-        "*** Begin Patch\n"
-        "*** Add File: never_created.txt\n"
-        "+should not exist\n"
-        "*** Update File: sample.txt\n"
-        "@@\n"
-        " alpha\n"
-        "-beta\n"
-        "+NEVER\n"
-        "*** End Patch\n"
-    )
-    with (
-        patch.object(rw, "_apply_hunks_to_text", side_effect=_cancel_after_staging),
-        pytest.raises(rw.WorkerOpError) as pre_patch_exc,
-    ):
-        rw._op_apply_patch(
-            {"cwd": str(tmp_path), "root": str(tmp_path), "patch": multi_patch},
-            tok_pre_patch,
-            lock_mgr,
-        )
-    assert pre_patch_exc.value.code == "cancelled"
-    assert pre_patch_exc.value.submission_state == "not_sent"
-    assert not new_added.exists()
-    assert target_file.read_text(encoding="utf-8") == orig_text
+    assert error.value.code == "cancelled"
+    assert error.value.submission_state == "not_sent"
+    assert error.value.details["stage"] == "pre_commit"
+    assert not added.exists()
+    assert target_file.read_text(encoding="utf-8") == original
+
+
+@pytest.mark.tier0
+def test_target_parsing_separates_drive_letter_from_endpoint() -> None:
+    target = target_mod.parse_explicit_endpoint(r"tester@127.0.0.1:2222:C:\work\run")
+    assert (target.user, target.host, target.port, target.cwd) == ("tester", "127.0.0.1", 2222, r"C:\work\run")
+
+    target = target_mod.parse_explicit_endpoint("tester@[::1]:2222:D:/work/run")
+    assert (target.host, target.port, target.cwd) == ("::1", 2222, r"D:\work\run")
+
+    target = target_mod.parse_explicit_endpoint(r"alias:/work/C:\runs")
+    assert (target.host, target.cwd) == ("alias", r"/work/C:\runs")
+
+    with pytest.raises(RemoteError) as invalid:
+        target_mod.parse_explicit_endpoint("alias:path")
+    assert invalid.value.code == "invalid_target_port"
+
+
+@pytest.mark.tier0
+def test_target_cwd_keeps_root_boundary_for_drive_letter_paths() -> None:
+    target_mod.update_machine_entry("win-work", {"host": "127.0.0.1", "root": r"C:\Work"})
+    target = target_mod.resolve_target(r"win-work:c:\work\run")
+    assert (target.alias, target.cwd) == ("win-work", r"c:\work\run")
+
+    for cwd in (r"C:\Work\..\outside", r"C:\Workspace", r"D:\Work\run"):
+        with pytest.raises(PathPolicyError) as outside:
+            target_mod.resolve_target(f"win-work:{cwd}")
+        assert outside.value.code == "path_outside_root"
 
 
 # =============================================================================
@@ -808,7 +844,11 @@ def test_grep_read_error_marks_real_ripgrep_results_incomplete(tmp_path: Path, u
         if os.access(inaccessible, os.R_OK):
             pytest.skip("The test account can read files with mode 000")
         with _local_rpc_pool(tmp_path) as (pool, target):
-            result = remote_grep(RemoteGrepRequest(pattern="needle", path=str(tmp_path), target=target), pool=pool)
+            # Include the hidden candidate so ripgrep attempts to read it.
+            request = RemoteGrepRequest(
+                pattern="needle", path=str(tmp_path), target=target, hidden=inaccessible.name.startswith("."),
+            )
+            result = remote_grep(request, pool=pool)
         assert result.is_error and result.error_code == "remote_grep_incomplete"
         assert result.payload["incomplete"] is True
         assert result.payload["rg_exit_code"] == 2

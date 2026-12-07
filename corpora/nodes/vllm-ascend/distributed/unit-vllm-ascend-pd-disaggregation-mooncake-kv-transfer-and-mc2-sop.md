@@ -31,7 +31,7 @@ provenance:
   source_locator: cann/cannbot-knowledge/knowledge/model/inference/runbooks/runtime/mooncake_ascend_hixl_kv_transfer_bringup.md
   source_type: cannbot_runbook_and_transcript_distillation
   supersedes: []
-revision: 2
+revision: 3
 schema: mindie-graded-unit/1
 tier: L2
 title: PD disaggregation with Mooncake/LlmDataDist KV transfer and MC2 dispatch/combine bring-up SOP
@@ -129,7 +129,7 @@ It does not cover model-quality tuning, scheduler policy, or the internal arithm
    import torch_npu
    from mooncake.engine import TransferEngine
 
-   torch_npu.set_device(local_rank)          # must precede engine construction
+   torch.npu.set_device(local_rank)          # must precede engine construction
    engine = TransferEngine()
    ret = engine.initialize(hostname, "P2PHANDSHAKE", "ascend", device_name)
    if ret != 0:

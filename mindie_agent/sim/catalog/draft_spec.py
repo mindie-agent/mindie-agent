@@ -31,9 +31,12 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Literal
 
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, JsonValue, Slot
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.json_wire import is_wire_null, literal_names, wire_integer
+from mindie_agent.sim.schema.parallel import ParallelSpec
 from mindie_agent.sim.schema.model import ModelSpec
 from mindie_agent.sim.schema.model_types import (
     ALLOWED_CONTEXT_PROJECTION_MODES,
@@ -42,7 +45,14 @@ from mindie_agent.sim.schema.model_types import (
     REAL_CHECKPOINT_PROVENANCE,
     DraftSpec,
 )
-from mindie_agent.sim.schema.workload import SYNTHETIC_EAGLE3_GQA_PROVENANCE
+from mindie_agent.sim.schema.workload import (
+    SYNTHETIC_EAGLE3_GQA_PROVENANCE,
+    RequestView,
+    SpeculativeMethod,
+    is_mtp_speculative_method,
+    is_supported_speculative_method,
+    normalize_speculative_method,
+)
 
 MAX_SPECULATIVE_TOKENS = 15
 GEMM_FLOPS_PER_MAC = 2
@@ -55,12 +65,7 @@ SpeculativeArchetype = Literal["none", "mtp", "dspark", "eagle", "eagle3", "draf
 SPECULATIVE_ARCHETYPES: frozenset[str] = frozenset({
     "none", "mtp", "dspark", "eagle", "eagle3", "draft_model", "ngram",
 })
-SpeculativeMethod = Literal[
-    "none", "mtp", "dspark", "dflash", "eagle", "eagle3", "draft_model", "ngram", "ngram_gpu",
-]
-SPECULATIVE_METHODS: frozenset[str] = frozenset({
-    "none", "mtp", "dspark", "dflash", "eagle", "eagle3", "draft_model", "ngram", "ngram_gpu",
-})
+SPECULATIVE_METHODS: frozenset[str] = frozenset(literal_names(SpeculativeMethod))
 SpeculativeDraftProvenance = Literal[
     "real_checkpoint", "ngram_cpu_match", "synthetic_eagle3_gqa", "none",
 ]
@@ -75,19 +80,19 @@ _METHOD_TO_ARCHETYPE: dict[str, SpeculativeArchetype] = {
     "mtp": "mtp",
     "dspark": "dspark",
     "dflash": "dspark",
+    "dflash2": "dspark",
     "eagle": "eagle",
     "eagle3": "eagle3",
     "draft_model": "draft_model",
     "ngram": "ngram",
-    "ngram_gpu": "ngram",
 }
-def _check_nonneg_int(value: Any, code: str) -> int:
+def _check_nonneg_int(value: int, code: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise ModelingError(f"{code}:{value!r}")
     return int(value)
 
 
-def _check_pos_int(value: Any, code: str) -> int:
+def _check_pos_int(value: int, code: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise ModelingError(f"{code}:{value!r}")
     return int(value)
@@ -108,24 +113,20 @@ class DSparkPreparePlan:
     block_size: int = 1
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "prompt_tokens", _check_nonneg_int(self.prompt_tokens, "dspark_prepare_prompt_invalid"))
-        object.__setattr__(self, "draft_tp", _check_pos_int(self.draft_tp, "dspark_prepare_tp_invalid"))
-        object.__setattr__(self, "draft_layers", _check_pos_int(self.draft_layers, "dspark_prepare_layers_invalid"))
-        object.__setattr__(
-            self, "rd2h_tail_valid_bytes", _check_nonneg_int(self.rd2h_tail_valid_bytes, "dspark_prepare_rd2h_invalid")
-        )
-        object.__setattr__(
-            self, "exact_gemm_flops", _check_nonneg_int(self.exact_gemm_flops, "dspark_prepare_flops_invalid")
-        )
-        object.__setattr__(self, "block_size", _check_pos_int(self.block_size, "dspark_prepare_block_size_invalid"))
-        layer_ids = tuple(_check_nonneg_int(v, "dspark_prepare_target_layer_invalid") for v in self.target_layer_ids)
-        if len(set(layer_ids)) != len(layer_ids):
+        _check_nonneg_int(self.prompt_tokens, "dspark_prepare_prompt_invalid")
+        _check_pos_int(self.draft_tp, "dspark_prepare_tp_invalid")
+        _check_pos_int(self.draft_layers, "dspark_prepare_layers_invalid")
+        _check_nonneg_int(self.rd2h_tail_valid_bytes, "dspark_prepare_rd2h_invalid")
+        _check_nonneg_int(self.exact_gemm_flops, "dspark_prepare_flops_invalid")
+        _check_pos_int(self.block_size, "dspark_prepare_block_size_invalid")
+        for layer in self.target_layer_ids:
+            _check_nonneg_int(layer, "dspark_prepare_target_layer_invalid")
+        if len(set(self.target_layer_ids)) != len(self.target_layer_ids):
             raise ModelingError("dspark_prepare_duplicate_target_layer_ids")
-        object.__setattr__(self, "target_layer_ids", layer_ids)
         if not isinstance(self.zero_ffn_context_init, bool) or not isinstance(self.skip_write_when_slot_mapping_none, bool):
             raise ModelingError("dspark_prepare_flags_invalid")
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> JsonObject:
         return {
             "prompt_tokens": self.prompt_tokens,
             "draft_tp": self.draft_tp,
@@ -146,9 +147,9 @@ class DraftStepSchedule:
     archetype: SpeculativeArchetype
     serial: bool
     num_steps: int
-    body_q_len_per_step: tuple[int, ...] = ()
+    body_q_len_per_step: tuple[int, ...]
+    selected_logit_rows_per_req: tuple[int, ...]
     physical_draft_sp_rows: tuple[int, ...] = ()
-    selected_logit_rows_per_req: tuple[int, ...] = ()
     step_replay_scopes: tuple[str, ...] = ()
     markov_chain_steps: int = 0
 
@@ -158,24 +159,22 @@ class DraftStepSchedule:
         if not isinstance(self.serial, bool):
             raise ModelingError("draft_step_schedule_serial_invalid")
         steps = _check_nonneg_int(self.num_steps, "draft_step_schedule_num_steps_invalid")
-        object.__setattr__(self, "num_steps", steps)
-        body_q = tuple(_check_nonneg_int(v, "draft_step_schedule_body_q_invalid") for v in self.body_q_len_per_step)
-        sp_rows = tuple(_check_nonneg_int(v, "draft_step_schedule_sp_rows_invalid") for v in self.physical_draft_sp_rows)
-        logits = tuple(_check_nonneg_int(v, "draft_step_schedule_logits_invalid") for v in self.selected_logit_rows_per_req)
-        scopes = tuple(str(s) for s in self.step_replay_scopes)
-        object.__setattr__(self, "body_q_len_per_step", body_q)
-        object.__setattr__(self, "physical_draft_sp_rows", sp_rows)
-        object.__setattr__(self, "selected_logit_rows_per_req", logits)
-        object.__setattr__(self, "step_replay_scopes", scopes)
+        for values, code in (
+            (self.body_q_len_per_step, "draft_step_schedule_body_q_invalid"),
+            (self.physical_draft_sp_rows, "draft_step_schedule_sp_rows_invalid"),
+            (self.selected_logit_rows_per_req, "draft_step_schedule_logits_invalid"),
+        ):
+            for value in values:
+                _check_nonneg_int(value, code)
         markov = _check_nonneg_int(self.markov_chain_steps, "draft_step_schedule_markov_invalid")
-        object.__setattr__(self, "markov_chain_steps", markov)
+        body_q = self.body_q_len_per_step
         if self.archetype in {"none", "ngram"}:
-            if steps != 0 or body_q or sp_rows or logits or markov != 0:
+            if steps != 0 or body_q or self.physical_draft_sp_rows or self.selected_logit_rows_per_req or markov != 0:
                 raise ModelingError(f"draft_step_schedule_zero_neural_violated:{self.archetype}")
         elif body_q and len(body_q) != steps:
             raise ModelingError(f"draft_step_schedule_length_mismatch:body_q={len(body_q)}!=steps={steps}")
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> JsonObject:
         return {
             "archetype": self.archetype,
             "serial": self.serial,
@@ -189,9 +188,7 @@ class DraftStepSchedule:
 
 
 @dataclass(frozen=True, slots=True)
-class SpeculativeExecutionContract:
-    """Single-owner speculative execution contract encoding real-vs-synthetic draft policy."""
-
+class _SpeculativeExecutionFields:
     archetype: SpeculativeArchetype
     spec_method: SpeculativeMethod
     num_speculative_tokens: int
@@ -210,12 +207,39 @@ class SpeculativeExecutionContract:
     layout_kind: str = "standard"
     optimization_mode: Literal["simulation", "modeling"] = "simulation"
     allow_synthetic_gqa: bool = False
-    draft_provenance: SpeculativeDraftProvenance = REAL_CHECKPOINT_PROVENANCE
-    acceptance_rate: float | None = None
+    draft_provenance: SpeculativeDraftProvenance = "real_checkpoint"
+    acceptance_rate: Slot[float] = EMPTY_SLOT
 
-    def __post_init__(self) -> None:
-        if self.spec_method not in SPECULATIVE_METHODS:
-            raise ModelingError(f"speculative_contract_method_invalid:{self.spec_method!r}")
+@dataclass(frozen=True, slots=True, init=False)
+class SpeculativeExecutionContract(_SpeculativeExecutionFields):
+    """Single-owner speculative execution contract encoding real-vs-synthetic draft policy."""
+
+    def __init__(
+        self, archetype: SpeculativeArchetype, spec_method: str,
+        num_speculative_tokens: int, requires_draft_spec: bool,
+        draft_kv_dtype: str = "bf16", draft_tp: int = 1, draft_pp: int = 1, draft_dcp: int = 1,
+        draft_ep_enabled: bool = False, draft_eplb_enabled: bool = False,
+        neural_draft_forwards: int = 0, requires_draft_prepare: bool = False,
+        sample_from_anchor: bool = False, hc_collapse_before_sp_gather: bool = False,
+        connector_kind: str = "none", layout_kind: str = "standard",
+        optimization_mode: Literal["simulation", "modeling"] = "simulation",
+        allow_synthetic_gqa: bool = False,
+        draft_provenance: SpeculativeDraftProvenance = "real_checkpoint",
+        acceptance_rate: Slot[float] = EMPTY_SLOT,
+    ) -> None:
+        _SpeculativeExecutionFields.__init__(
+            self, archetype=archetype, spec_method=canonical_speculative_method(spec_method),
+            num_speculative_tokens=num_speculative_tokens, requires_draft_spec=requires_draft_spec,
+            draft_kv_dtype=draft_kv_dtype, draft_tp=draft_tp, draft_pp=draft_pp, draft_dcp=draft_dcp,
+            draft_ep_enabled=draft_ep_enabled, draft_eplb_enabled=draft_eplb_enabled,
+            neural_draft_forwards=neural_draft_forwards, requires_draft_prepare=requires_draft_prepare,
+            sample_from_anchor=sample_from_anchor, hc_collapse_before_sp_gather=hc_collapse_before_sp_gather,
+            connector_kind=connector_kind, layout_kind=layout_kind, optimization_mode=optimization_mode,
+            allow_synthetic_gqa=allow_synthetic_gqa, draft_provenance=draft_provenance, acceptance_rate=acceptance_rate,
+        )
+        self._validate()
+
+    def _validate(self) -> None:
         if self.archetype not in SPECULATIVE_ARCHETYPES:
             raise ModelingError(f"speculative_contract_archetype_invalid:{self.archetype!r}")
         if _METHOD_TO_ARCHETYPE[self.spec_method] != self.archetype:
@@ -225,13 +249,10 @@ class SpeculativeExecutionContract:
         spec_k = _check_nonneg_int(self.num_speculative_tokens, "speculative_contract_k_invalid")
         if spec_k > MAX_SPECULATIVE_TOKENS:
             raise ModelingError(f"speculative_contract_k_exceeds_max:{spec_k}>{MAX_SPECULATIVE_TOKENS}")
-        object.__setattr__(self, "num_speculative_tokens", spec_k)
-        object.__setattr__(self, "draft_tp", _check_pos_int(self.draft_tp, "speculative_contract_draft_tp_invalid"))
-        object.__setattr__(self, "draft_pp", _check_pos_int(self.draft_pp, "speculative_contract_draft_pp_invalid"))
-        object.__setattr__(self, "draft_dcp", _check_pos_int(self.draft_dcp, "speculative_contract_draft_dcp_invalid"))
-        object.__setattr__(
-            self, "neural_draft_forwards", _check_nonneg_int(self.neural_draft_forwards, "speculative_contract_forwards_invalid")
-        )
+        _check_pos_int(self.draft_tp, "speculative_contract_draft_tp_invalid")
+        _check_pos_int(self.draft_pp, "speculative_contract_draft_pp_invalid")
+        _check_pos_int(self.draft_dcp, "speculative_contract_draft_dcp_invalid")
+        _check_nonneg_int(self.neural_draft_forwards, "speculative_contract_forwards_invalid")
         if self.optimization_mode not in {"simulation", "modeling"}:
             raise ModelingError(f"speculative_contract_mode_invalid:{self.optimization_mode!r}")
         if not isinstance(self.allow_synthetic_gqa, bool) or not isinstance(self.requires_draft_spec, bool):
@@ -239,13 +260,12 @@ class SpeculativeExecutionContract:
         if self.draft_provenance not in SPECULATIVE_DRAFT_PROVENANCES:
             raise ModelingError(f"speculative_contract_provenance_invalid:{self.draft_provenance!r}")
         self._validate_mode_and_archetype(spec_k)
-        if self.acceptance_rate is not None:
-            if isinstance(self.acceptance_rate, bool):
+        if self.acceptance_rate.present:
+            rate = self.acceptance_rate.value
+            if isinstance(rate, bool):
                 raise ModelingError("speculative_contract_acceptance_rate_invalid")
-            rate = float(self.acceptance_rate)
             if not math.isfinite(rate) or rate < 0.0 or rate > 1.0:
                 raise ModelingError(f"speculative_contract_acceptance_rate_range:{rate!r}")
-            object.__setattr__(self, "acceptance_rate", rate)
 
     def _validate_mode_and_archetype(self, spec_k: int) -> None:
         if self.allow_synthetic_gqa:
@@ -273,18 +293,17 @@ class SpeculativeExecutionContract:
             if spec_k < 1 or not self.requires_draft_spec:
                 raise ModelingError(f"speculative_contract_neural_requires_draft_and_k:{self.archetype}")
 
-    def require_draft_for_execution(self, draft: DraftSpec | None) -> DraftSpec | None:
+    def require_draft_for_execution(self, candidate: Slot[DraftSpec]) -> Slot[DraftSpec]:
         """Fail fast when a real draft is missing or a synthetic draft enters simulation."""
         if self.archetype in {"none", "ngram"}:
-            if draft is not None:
+            if candidate.present:
                 raise ModelingError(f"speculative_contract_forbids_neural_draft:{self.archetype}")
-            return None
-        if draft is None:
+            return EMPTY_SLOT
+        if not candidate.present:
             raise ModelingError(
                 f"speculative_contract_missing_real_draft_spec:method={self.spec_method}:mode={self.optimization_mode}"
             )
-        if not isinstance(draft, DraftSpec):
-            raise ModelingError("speculative_contract_draft_type_invalid")
+        draft = candidate.value
         if draft.is_synthetic:
             if self.optimization_mode != "modeling" or not self.allow_synthetic_gqa:
                 raise ModelingError("speculative_contract_rejects_synthetic_draft_without_modeling_opt_in")
@@ -315,33 +334,32 @@ class SpeculativeExecutionContract:
                 f"speculative_contract_draft_incompatible_with_archetype:{self.archetype}:{draft.kind}"
             )
         draft.validate()
-        return draft
+        return candidate
 
     def validate_dcp_spec_gate(
         self,
-        draft_spec: DraftSpec | None,
-        parallel: Any,
+        draft_spec: Slot[DraftSpec],
+        parallel: ParallelSpec,
         *,
         dynamic_spec_widths: bool = False,
         use_v2_model_runner: bool = True,
-        draft_tp_override: int | None = None,
-        spec_draft_tp: int | None = None,
+        draft_tp_override: Slot[int] = EMPTY_SLOT,
+        spec_draft_tp: Slot[int] = EMPTY_SLOT,
     ) -> None:
         """Validate draft availability and verbatim VA/platform.py:2253-2321,2143 DCP/PCP precedence."""
-        dcp = int(getattr(parallel, "dcp", 1) or 1)
-        pcp = int(getattr(parallel, "pcp", 1) or 1)
-        target_tp = int(getattr(parallel, "tp", 1) or 1)
+        dcp = int(parallel.dcp or 1)
+        pcp = int(parallel.pcp or 1)
+        target_tp = int(parallel.tp or 1)
         if dcp < 1:
             raise ModelingError(f"speculative_contract_parallel_dcp_invalid:{dcp}")
         if dcp > 1 and dynamic_spec_widths:
             raise ModelingError("dynamic_spec_decode_incompatible_with_dcp")
-        checked = self.require_draft_for_execution(draft_spec)
-        if checked is not None and self.draft_dcp > dcp:
+        candidate = self.require_draft_for_execution(draft_spec)
+        if candidate.present and self.draft_dcp > dcp:
             raise ModelingError(f"speculative_contract_draft_dcp_exceeds_target:{self.draft_dcp}>{dcp}")
-        if dcp <= 1:
+        if dcp <= 1 or not candidate.present:
             return
-        if self.spec_method in {"ngram", "ngram_gpu"} or self.archetype in {"none", "ngram"} or checked is None:
-            return
+        checked = candidate.value
         if use_v2_model_runner and self.archetype == "dspark" and checked.attention_kind != "mla":
             return
         if checked.attention_kind == "mla":
@@ -350,10 +368,10 @@ class SpeculativeExecutionContract:
             if pcp != dcp:
                 raise ModelingError(f"eagle_gqa_draft_dcp_incompatible:pcp={pcp}!=dcp={dcp}")
             return
-        if draft_tp_override is not None and int(draft_tp_override) > 0:
-            eff_draft_tp = int(draft_tp_override)
-        elif spec_draft_tp is not None and int(spec_draft_tp) > 0:
-            eff_draft_tp = int(spec_draft_tp)
+        if draft_tp_override.present and draft_tp_override.value > 0:
+            eff_draft_tp = draft_tp_override.value
+        elif spec_draft_tp.present and spec_draft_tp.value > 0:
+            eff_draft_tp = spec_draft_tp.value
         elif self.draft_tp > 1:
             eff_draft_tp = int(self.draft_tp)
         else:
@@ -372,32 +390,33 @@ class SpeculativeExecutionContract:
             )
 
     def build_step_schedule(
-        self, batch_views: Sequence[Any], *, capture_bucket: int = 0,
+        self, batch_views: Sequence[RequestView], *, capture_bucket: int = 0,
     ) -> DraftStepSchedule:
         """Build the deterministic per-step draft schedule for the active decode batch."""
         if self.archetype in {"none", "ngram"}:
-            return DraftStepSchedule(archetype=self.archetype, serial=False, num_steps=0)
-        active_reqs = [v for v in batch_views if not getattr(v, "padding", False)]
+            return DraftStepSchedule(
+                archetype=self.archetype, serial=False, num_steps=0,
+                body_q_len_per_step=(), selected_logit_rows_per_req=(),
+            )
+        active_reqs = [v for v in batch_views if not v.padding]
         if not active_reqs:
             return DraftStepSchedule(
                 archetype=self.archetype, serial=(self.archetype != "dspark"), num_steps=0,
+                body_q_len_per_step=(), selected_logit_rows_per_req=(),
             )
         verify_rows = 0
         proposing_count = 0
         dspark_q_valid = 0
         max_req_k = 0
         for view in active_reqs:
-            q_len = int(getattr(view, "q_len", 1) or 1)
-            prop = int(getattr(view, "draft_proposal_tokens", 0) or 0)
-            raw_next = getattr(view, "next_draft_proposal_tokens", None)
-            req_k = (
-                int(raw_next)
-                if raw_next is not None
-                else (self.num_speculative_tokens if (prop > 0 or getattr(view, "draft_verify", False)) else 0)
+            q_len = int(view.q_len or 1)
+            prop = int(view.draft_proposal_tokens or 0)
+            req_k = view.next_draft_proposal_tokens.value_or(
+                self.num_speculative_tokens if prop > 0 or view.draft_verify else 0,
             )
             if prop > 0:
                 verify_rows += max(q_len, 1 + prop)
-            elif getattr(view, "draft_verify", False) or req_k > 0:
+            elif view.draft_verify or req_k > 0:
                 verify_rows += max(q_len, 1)
             if req_k > 0:
                 proposing_count += 1
@@ -406,6 +425,7 @@ class SpeculativeExecutionContract:
         if proposing_count <= 0 or self.num_speculative_tokens <= 0 or max_req_k <= 0:
             return DraftStepSchedule(
                 archetype=self.archetype, serial=(self.archetype != "dspark"), num_steps=0,
+                body_q_len_per_step=(), selected_logit_rows_per_req=(),
             )
         cap = _check_nonneg_int(capture_bucket, "draft_step_schedule_capture_bucket_invalid")
         if self.archetype == "dspark":
@@ -442,15 +462,15 @@ class SpeculativeExecutionContract:
         self,
         prompt_len: int,
         *,
-        draft_spec: DraftSpec | None = None,
+        draft_spec: DraftSpec,
         page_tokens: int = 0,
         row_bytes: int = 0,
         kernel_rows: int = 0,
     ) -> DSparkPreparePlan:
         """Build the DSpark prefill context-initialization plan (zero routed FFN)."""
-        checked = self.require_draft_for_execution(draft_spec)
-        if self.archetype != "dspark" or checked is None:
+        if self.archetype != "dspark":
             raise ModelingError(f"speculative_contract_prepare_plan_requires_dspark:{self.archetype}")
+        checked = self.require_draft_for_execution(Slot.of(draft_spec)).value
         prompt = _check_nonneg_int(prompt_len, "dspark_prepare_prompt_len_invalid")
         input_flops = GEMM_FLOPS_PER_MAC * prompt * checked.input_width * checked.hidden_size
         ctx_mode = str(checked.context_projection_mode or "").strip()
@@ -517,17 +537,22 @@ def dspark_rd2h_transfer_bytes(
 
 
 def parse_draft_max_position_embeddings(
-    config: Mapping[str, Any], *, is_standalone_draft: bool = False,
+    config: Mapping[str, JsonValue], *, is_standalone_draft: bool = False,
 ) -> int:
     """Extract an explicit draft context-length cap from HF/companion config mappings."""
-    def _pos_int(value: Any) -> int:
-        if isinstance(value, bool) or value is None:
+    def _cap(value: JsonValue, field: str) -> int:
+        if is_wire_null(value):
             return 0
+        error = f"draft_context_cap_invalid:{field}:{value!r}"
+        if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+            raise ModelingError(error)
         try:
             parsed = int(value)
-        except (TypeError, ValueError):
-            return 0
-        return parsed if parsed > 0 else 0
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ModelingError(error) from exc
+        if parsed < 0 or (not isinstance(value, str) and parsed != value):
+            raise ModelingError(error)
+        return parsed
 
     for key in (
         "dspark_max_model_len",
@@ -537,7 +562,7 @@ def parse_draft_max_position_embeddings(
         "mtp_max_model_len",
         "mtp_max_position_embeddings",
     ):
-        found = _pos_int(config.get(key))
+        found = _cap(config.get(key, JsonNull.NULL), key)
         if found > 0:
             return found
     for nested_key in (
@@ -548,89 +573,66 @@ def parse_draft_max_position_embeddings(
         "mtp_config",
     ):
         nested = config.get(nested_key)
-        if isinstance(nested, Mapping):
+        if isinstance(nested, dict):
             for key in ("draft_max_model_len", "max_model_len", "max_position_embeddings"):
-                found = _pos_int(nested.get(key))
+                found = _cap(nested.get(key, JsonNull.NULL), f"{nested_key}.{key}")
                 if found > 0:
                     return found
     if is_standalone_draft:
         for key in ("max_model_len", "max_position_embeddings"):
-            found = _pos_int(config.get(key))
+            found = _cap(config.get(key, JsonNull.NULL), key)
             if found > 0:
                 return found
     return 0
 
 
-def effective_draft_context_cap(draft: Any, runtime: Any) -> int:
+def effective_draft_context_cap(
+    draft: DraftSpec, runtime_fields: Sequence[tuple[str, JsonValue]],
+) -> int:
     """Return the smallest positive declared context-length cap for a drafter."""
-    candidates: list[int] = []
-    spec_cap = int(getattr(draft, "max_position_embeddings", 0) or 0)
-    if spec_cap > 0:
-        candidates.append(spec_cap)
-    if isinstance(runtime, Mapping):
-        meta = dict(runtime)
-    else:
-        meta = dict(getattr(runtime, "metadata", ()) or ())
-    rt_cap = int(meta.get("draft_max_model_len") or 0)
-    if rt_cap > 0:
-        candidates.append(rt_cap)
-    spec_cfg = meta.get("speculative_config")
-    if isinstance(spec_cfg, Mapping):
+    candidates = [draft.max_position_embeddings]
+    cap = next(
+        (value for key, value in reversed(runtime_fields) if key == "draft_max_model_len"), JsonNull.NULL,
+    )
+    if not is_wire_null(cap) and cap:
+        candidates.append(wire_integer(cap, "draft_context_cap_invalid:draft_max_model_len"))
+    spec_cfg = next(
+        (value for key, value in reversed(runtime_fields) if key == "speculative_config"), JsonNull.NULL,
+    )
+    if isinstance(spec_cfg, dict):
         for key in ("draft_max_model_len", "max_model_len", "max_position_embeddings"):
-            cfg_cap = int(spec_cfg.get(key) or 0)
-            if cfg_cap > 0:
-                candidates.append(cfg_cap)
-    return min(candidates) if candidates else 0
+            cfg_cap = spec_cfg.get(key, JsonNull.NULL)
+            if not is_wire_null(cfg_cap) and cfg_cap:
+                candidates.append(wire_integer(cfg_cap, f"draft_context_cap_invalid:{key}"))
+    return min((candidate for candidate in candidates if candidate > 0), default=0)
 
 
-SUPPORTED_SPECULATIVE_METHODS: frozenset[str] = frozenset({
-    "ngram", "ngram_gpu", "eagle", "eagle3", "mtp",
-    "deepseek_mtp", "qwen3_5_mtp", "dflash", "dspark", "draft_model",
-})
-MTP_SPECULATIVE_METHOD_ALIASES: frozenset[str] = frozenset({
-    "mtp", "deepseek_mtp", "qwen3_5_mtp",
-})
-SERIAL_MTP_STRICT_METHODS: frozenset[str] = frozenset({"qwen3_5_mtp"})
+SUPPORTED_SPECULATIVE_METHODS = SPECULATIVE_METHODS - {"none"}
+MTP_SPECULATIVE_METHOD_ALIASES: frozenset[str] = frozenset({"mtp"})
 
 
-def canonical_speculative_method(method: str | None) -> str:
-    """Normalize upstream vLLM MTP method enum aliases to canonical family name."""
-    norm = str(method or "none").strip().lower()
-    if norm in MTP_SPECULATIVE_METHOD_ALIASES:
-        return "mtp"
-    return norm or "none"
+def canonical_speculative_method(method: str) -> SpeculativeMethod:
+    """Return the canonical family spelling including the inactive method."""
+    family = normalize_speculative_method(method)
+    return family.value if family.present else "none"
 
 
-def is_mtp_speculative_method(method: str | None) -> bool:
-    """Return True for any upstream vLLM MTP speculative method enum."""
-    return str(method or "").strip().lower() in MTP_SPECULATIVE_METHOD_ALIASES
-
-
-def is_supported_speculative_method(method: str | None, *, allow_none: bool = False) -> bool:
-    """Return True when ``method`` is a documented Ascend V2 speculative method."""
-    norm = str(method or "").strip().lower()
-    if allow_none and norm == "none":
-        return True
-    return norm in SUPPORTED_SPECULATIVE_METHODS
-
-
-def draft_compatible_with_spec_method(draft: Any, method: str | None) -> bool:
+def draft_compatible_with_spec_method(draft: DraftSpec, method: str) -> bool:
     """Single source of truth for speculative method vs attached DraftSpec compatibility."""
-    norm = str(method or "").strip().lower()
-    if not norm or norm == "none":
+    family = normalize_speculative_method(method)
+    if not family.present:
         return True
+    norm = family.value
     is_block = bool(
         draft.kind in {"dspark", "mtp_dspark", "dflash"}
-        or getattr(draft, "noncausal_query_block", False)
-        or getattr(draft, "execution_mode", "") == "block_dspark"
+        or draft.noncausal_query_block
+        or draft.execution_mode == "block_dspark"
     )
-    if norm in {"ngram", "ngram_gpu"}:
+    if norm == "ngram":
         return False
-    if norm in {"dspark", "dflash"}:
+    if norm in {"dspark", "dflash", "dflash2"}:
         return is_block
-    if norm in SERIAL_MTP_STRICT_METHODS:
-        return draft.kind == "mtp" and not is_block
-    if norm in MTP_SPECULATIVE_METHOD_ALIASES:
+    if norm == "mtp":
         return draft.kind in {"mtp", "dspark", "mtp_dspark"}
     if norm in {"eagle", "eagle3"}:
         return draft.kind in {"eagle", "eagle3"} and not is_block
@@ -652,22 +654,22 @@ def validate_fia_speculative_tokens(num_speculative_tokens: int) -> int:
 
 
 def optional_draft_spec(model: ModelSpec, kind: str) -> DraftSpec:
-    aux = model.auxiliary
-    if aux is None:
+    if not model.auxiliary.present:
         raise ModelingError("catalog_draft_missing")
+    aux = model.auxiliary.value
     dspark_mode = kind in {"dspark", "verify", "draft_verify"}
     draft = aux.dspark if dspark_mode else aux.mtp
-    if draft is None:
-        if dspark_mode and aux.mtp is not None and aux.mtp.kind in {"mtp_dspark", "dspark"}:
+    if not draft.present:
+        if dspark_mode and aux.mtp.present and aux.mtp.value.kind in {"mtp_dspark", "dspark"}:
             draft = aux.mtp
-        elif not dspark_mode and aux.dspark is not None:
+        elif not dspark_mode and aux.dspark.present:
             raise ModelingError("catalog_draft_mode_unavailable:mtp")
         elif dspark_mode:
             raise ModelingError("catalog_draft_mode_unavailable:dspark")
-    if draft is None:
+    if not draft.present:
         raise ModelingError("catalog_draft_mode_missing")
-    draft.validate()
-    return draft
+    draft.value.validate()
+    return draft.value
 
 
 __all__ = [
@@ -679,7 +681,6 @@ __all__ = [
     "NGRAM_CPU_PROVENANCE",
     "NO_DRAFT_PROVENANCE",
     "REAL_CHECKPOINT_PROVENANCE",
-    "SERIAL_MTP_STRICT_METHODS",
     "SPECULATIVE_ARCHETYPES",
     "SPECULATIVE_DRAFT_PROVENANCES",
     "SPECULATIVE_METHODS",
@@ -696,6 +697,7 @@ __all__ = [
     "effective_draft_context_cap",
     "is_mtp_speculative_method",
     "is_supported_speculative_method",
+    "normalize_speculative_method",
     "parse_draft_max_position_embeddings",
     "validate_fia_speculative_tokens",
 ]

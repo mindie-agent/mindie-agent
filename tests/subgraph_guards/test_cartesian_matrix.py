@@ -12,14 +12,14 @@
 
 Locks programmatic coverage across:
   - Axis 1: All 6 HW SKUs / 7 concrete profiles (+ Ascend950DT_tilelang overlay + CANN 9.3 ABI)
-  - Axis 2: All 43 production model configs (mindie_agent/sim/_data/model_configs/*.json)
+  - Axis 2: All 46 production model configs (mindie_agent/sim/_data/model_configs/*.json)
   - Axis 3: All 71 curated checkpoints (curated_checkpoints.json) + BF16 baseline per model
   - Axis 4: Single + compound multi-axis parallelism (TP/DP/EP/SP/PCP/DCP/PP/PD/DiT)
   - Axis 5: All 49 feature mechanisms (27 verified active ON-vs-OFF locked hard PASS;
             2 TOGGLE_BROKEN + 20 SILENT_NOOP tracked under strict=True xfail; 27+2+20=49)
   - Axis 6: Execution regimes (prefill, decode eager vs ACLGraph, MC2/AllToAll/MegaMoE,
             BalancedRouting/SourceForceEplb vs Skewed, Spec 3->2 & 7->4)
-  - Axis 7: All 48 physically pruned fail-closed probes + 8 upstream contract rejections
+  - Axis 7: All 49 physically pruned fail-closed probes + 8 upstream contract rejections
   - Defect tracking: PURE-001..013 under @pytest.mark.xfail(strict=True)
 """
 from __future__ import annotations
@@ -33,10 +33,12 @@ import pytest
 from mindie_agent.sim import feature_mechanisms as fm
 from mindie_agent.sim.backends.abi_registry import default_abi_registry
 from mindie_agent.sim.compose import resolve_case_contracts
+from mindie_agent.sim.ir.linear_sharding import LinearShardingPlan
 from mindie_agent.sim.model_catalog import CONFIG_DIR, load_model
 from mindie_agent.sim.prediction.capacity import Memory
 from mindie_agent.sim.prediction.network.peaks import _resolve_speculative_tokens
 from mindie_agent.sim.primitives.tilelang import load_tilelang_calibration
+from mindie_agent.sim.rewrite.template_calibration import SEALED_TILELANG_CALIBRATION
 from mindie_agent.sim.schema.datapath import datapath_for_die
 from mindie_agent.sim.templates.fuse_region import resolve_tilelang_profile
 
@@ -57,6 +59,21 @@ EXPECTED_SCOPE_NOTICES = frozenset({
     "vision_encoder_and_projector:language_backbone_only",
     "vision_projector_unmodeled",
 })
+CATALOG_SCOPE_NOTICES = {
+    "glm-4.5": frozenset({
+        "attention_bias_qkv_not_in_layer_plan",
+        "partial_rope_64_of_128_not_in_attention_plan",
+        "router_sigmoid_correction_bias_and_routed_scaling_not_in_layer_plan",
+    }),
+    "minimax-m2": frozenset({
+        "minimax_m2_tp_qk_norm",
+        "unrecognized_config_field:mtp_transformer_layers",
+        "unrecognized_config_field:qk_norm_type",
+        "unrecognized_config_field:rotary_dim",
+        "unrecognized_config_field:use_mtp",
+        "unrecognized_config_field:use_routing_bias",
+    }),
+}
 PURE009_DEGRADED_MODELS = frozenset({
     "bailing-v3",
     "kimi-k2.5",
@@ -273,7 +290,8 @@ def _assert_graph_cost_invariants(
     cal = str(gc["parameters"]["calibration"]).lower()
     assert "uncalibrated" not in cal, f"uncalibrated runtime state: {cal}"
     if base_model not in PURE009_DEGRADED_MODELS:
-        unexpected = [u for u in gc["unmodeled_features"] if u not in EXPECTED_SCOPE_NOTICES]
+        expected = EXPECTED_SCOPE_NOTICES | CATALOG_SCOPE_NOTICES.get(base_model, frozenset())
+        unexpected = [u for u in gc["unmodeled_features"] if u not in expected]
         assert not unexpected, f"unexpected unmodeled_features={unexpected}"
         assert not gc["degraded_submodules"], f"degraded_submodules={gc['degraded_submodules']}"
 
@@ -283,22 +301,22 @@ def _assert_graph_cost_invariants(
             bad = [
                 op.op_id
                 for op in all_ops
-                if str(dict(op.metadata).get("comm_axis") or "") in {"tp", "tp_sp"}
+                if str((op.sharding.comm_axis.value.value if op.sharding.comm_axis.present else None) or "") in {"tp", "tp_sp"}
                 and op.family in {"allreduce", "reduce_scatter", "allgather"}
             ]
             assert not bad, f"DP>1/TP=1 emitted TP collectives: {bad[:4]}"
         if dp > 1 and tp > 1 and ep > 1 and ep != tp:
             tp_grps = {
-                int(dict(op.metadata)["comm_group_size"])
+                int(op.sharding.comm_group_size.value)
                 for op in all_ops
-                if str(dict(op.metadata).get("comm_axis") or "") in {"tp", "tp_sp"}
-                and "comm_group_size" in dict(op.metadata)
+                if str((op.sharding.comm_axis.value.value if op.sharding.comm_axis.present else None) or "") in {"tp", "tp_sp"}
+                and op.sharding.comm_group_size.present
             }
             ep_grps = {
-                int(dict(op.metadata)["comm_group_size"])
+                int(op.sharding.comm_group_size.value)
                 for op in all_ops
-                if str(dict(op.metadata).get("comm_axis") or "") == "ep"
-                and "comm_group_size" in dict(op.metadata)
+                if str((op.sharding.comm_axis.value.value if op.sharding.comm_axis.present else None) or "") == "ep"
+                and op.sharding.comm_group_size.present
             }
             if tp_grps:
                 assert tp in tp_grps and tp_grps != ep_grps, f"tp_grps={tp_grps} ep_grps={ep_grps}"
@@ -335,9 +353,9 @@ def _assert_graph_cost_invariants(
             if op.op_id.startswith("draft")
         }
         draft_steps = {
-            int(dict(op.metadata)["draft_step"])
+            int(op.capture.value.draft_step.value)
             for op in rep_ops
-            if "draft_step" in dict(op.metadata)
+            if (op.capture.present and op.capture.value.draft_step.present)
         }
         aux = parsed.model.auxiliary
         assert aux is not None and (aux.mtp is not None or aux.dspark is not None), "spec_k>0 missing draft spec"
@@ -355,7 +373,7 @@ def _assert_graph_cost_invariants(
 # ---------------------------------------------------------------------------
 def _build_s1_cells() -> list[Any]:
     params: list[Any] = []
-    # 1a. All 43 models BF16 x all 6 HW SKUs
+    # 1a. All 46 models BF16 x all 6 HW SKUs
     for mid in sorted(ALL_MODELS):
         for sku, _arch in ALL_SKUS:
             params.append(
@@ -545,7 +563,7 @@ ACTIVE_27_FEATURES: tuple[tuple[str, str, str, str, bool, str, int, int, int, di
     ("gdn_projection_multistream_overlap", "qwen3-next-80b-a3b", "Ascend950DT_9582", "proposed", False, "decode", 1, 1024, 4, {"dp": 1, "tp": 4, "ep": 4}, {}, False),
     ("kda_in_kernel_l2norm", "glm-5.3-flash", "Ascend950DT_9582", "shipping", False, "prefill", 512, 0, 1, {"dp": 1, "tp": 4, "ep": 4}, {}, False),
     ("latent_moe_dspark_c8_mla", "kimi-k3.1", "Ascend950DT_9582", "proposed", False, "decode", 4, 1024, 4, {"dp": 1, "tp": 4, "ep": 4, "spec_method": "dspark", "mtp_proposal_tokens": 3, "mtp_acceptance_length": 2.0}, {}, False),
-    ("local_projection_tp", "deepseek-v3.2", "Ascend950DT_9582", "shipping", False, "decode", 1, 1024, 4, {"dp": 2, "tp": 2, "ep": 4}, {"q_proj_tp": 2, "o_proj_tp": 2}, False),
+    ("local_projection_tp", "deepseek-v3.2", "Ascend950DT_9582", "shipping", False, "decode", 1, 1024, 4, {"dp": 2, "tp": 2, "ep": 4}, {"linear_sharding": LinearShardingPlan((("attention_input", 2), ("attention_output", 2)))}, False),
     ("mhc_boundary_fusion_overlap", "deepseek-v4-10t", "Ascend950DT_9582", "proposed", False, "decode", 1, 1024, 4, {"dp": 1, "tp": 2, "ep": 2}, {}, False),
     ("mla_prolog_fusion", "deepseek-v3.2", "Ascend950DT_9582", "shipping", False, "decode", 1, 1024, 4, {"dp": 1, "tp": 4, "ep": 4}, {}, False),
     ("moe_tail_residual_fusion", "deepseek-v3.2", "Ascend950DT_9582", "proposed", False, "decode", 1, 1024, 4, {"dp": 1, "tp": 2, "ep": 2}, {}, False),
@@ -564,8 +582,8 @@ ACTIVE_27_FEATURES: tuple[tuple[str, str, str, str, bool, str, int, int, int, di
     ("wy_cube_speculative_verify", "qwen3-next-80b-a3b", "Ascend950DT_9582", "target", True, "decode", 4, 1024, 4, {"dp": 1, "tp": 4, "ep": 4, "mtp_proposal_tokens": 3, "mtp_acceptance_length": 2.0}, {}, False),
 )
 
-# All 48 verified physically pruned fail-closed probes (every probe asserts exact error prefix!)
-def _build_48_failclosed_probes() -> list[Any]:
+# All 49 verified physically pruned fail-closed probes (every probe asserts exact error prefix!)
+def _build_failclosed_probes() -> list[Any]:
     probes: list[Any] = []
     a5_ckpts = [
         cid for cid, e in sorted(CURATED_CHECKPOINTS.items())
@@ -597,7 +615,7 @@ def _build_48_failclosed_probes() -> list[Any]:
 
 S1_CELLS = _build_s1_cells()
 S2_PARALLEL_CELLS = _build_s2_parallel_cells()
-FAILCLOSED_48_PROBES = _build_48_failclosed_probes()
+FAILCLOSED_PROBES = _build_failclosed_probes()
 
 
 # ---------------------------------------------------------------------------
@@ -606,7 +624,7 @@ FAILCLOSED_48_PROBES = _build_48_failclosed_probes()
 @pytest.mark.case_timeout(20)
 def test_cartesian_registry_completeness_abi_and_tilelang_overlay() -> None:
     assert len(ALL_SKUS) == 6
-    assert len(ALL_MODELS) == 43
+    assert len(ALL_MODELS) == 46
     assert len(CURATED_CHECKPOINTS) == 71
     vllm_raw = json.loads((DATA_DIR / "stacks" / "vllm_ascend.json").read_text(encoding="utf-8"))
     vllm_mids = {b["mechanism_id"] for b in vllm_raw["bindings"]}
@@ -619,7 +637,7 @@ def test_cartesian_registry_completeness_abi_and_tilelang_overlay() -> None:
     assert (len(active_ids), len(broken_ids), len(noop_ids)) == (27, 1, 10)
     assert active_ids.isdisjoint(broken_ids) and active_ids.isdisjoint(noop_ids) and broken_ids.isdisjoint(noop_ids)
     assert active_ids | broken_ids | noop_ids == set(fm.MECHANISM_CATALOG)
-    assert len(FAILCLOSED_48_PROBES) == 48
+    assert len(FAILCLOSED_PROBES) == 49
 
     reg = default_abi_registry()
     assert reg is not None
@@ -634,14 +652,16 @@ def test_cartesian_registry_completeness_abi_and_tilelang_overlay() -> None:
     dt_case = sim.parse_case(sim.compose_case("deepseek-v4.1-flash", hardware="Ascend950DT_9582", tp=2, ep=2, feature_track="proposed"))
     die_dp = datapath_for_die(dt_case.machine.dies[0])
     for blk in (False, True):
-        lowering, overlay = resolve_tilelang_profile(die_dp, backend="tilelang_simd", blockscaled=blk)
+        lowering, overlay_slot = resolve_tilelang_profile(die_dp, calibration_source=SEALED_TILELANG_CALIBRATION, backend="tilelang_simd", blockscaled=blk)
+        assert overlay_slot.present
+        overlay = overlay_slot.value
         assert lowering.ub_ceiling_bytes > 0
         assert lowering.calibration_sha256 == overlay.envelope_sha256
         assert 0.0 < overlay.cube_attainment("bf16") <= 1.0
 
 
 # ---------------------------------------------------------------------------
-# Section 2: Axis 1 x Axis 2 x Axis 3 — All 43 Models + 59 Direct Ckpts x 6 SKUs
+# Section 2: Axis 1 x Axis 2 x Axis 3 — All 46 Models + 59 Direct Ckpts x 6 SKUs
 # ---------------------------------------------------------------------------
 @pytest.mark.case_timeout(45)
 @pytest.mark.parametrize(("model_in", "base_model", "quant_arg", "sku"), S1_CELLS)
@@ -878,8 +898,8 @@ def test_cartesian_execution_regimes(arch_id: str, mid: str, sku: str, is_moe: b
         d_bal = float(sim.graph_costs(c_bal, g_bal)["duration_ms"])
         d_sk = float(sim.graph_costs(c_sk, g_sk)["duration_ms"])
         assert d_bal > 0.0 and d_sk > 0.0
-        bal_ep_bytes = sum(op.link_bytes for op in g_bal[0] if dict(op.metadata).get("comm_axis") == "ep")
-        sk_ep_bytes = sum(op.link_bytes for op in g_sk[0] if dict(op.metadata).get("comm_axis") == "ep")
+        bal_ep_bytes = sum(op.link_bytes for op in g_bal[0] if (op.sharding.comm_axis.value.value if op.sharding.comm_axis.present else None) == "ep")
+        sk_ep_bytes = sum(op.link_bytes for op in g_sk[0] if (op.sharding.comm_axis.value.value if op.sharding.comm_axis.present else None) == "ep")
         assert sk_ep_bytes > bal_ep_bytes, f"4.0x skew must raise EP transport bytes ({sk_ep_bytes} vs {bal_ep_bytes})"
 
         if SKU_TO_ARCH[sku] == "a5" and meta["zero_expert_num"] == 0:
@@ -1003,11 +1023,11 @@ def test_cartesian_moe_skew_4x_strictly_slower_at_expert_saturation(batch_size: 
 
 
 # ---------------------------------------------------------------------------
-# Section 7: Axis 7 — All 48 Physically Pruned Fail-Closed + 8 Upstream Contracts
+# Section 7: Axis 7 — All 49 Physically Pruned Fail-Closed + 8 Upstream Contracts
 # ---------------------------------------------------------------------------
 @pytest.mark.case_timeout(20)
-@pytest.mark.parametrize(("reason", "model_in", "sku", "kwargs", "inject_feplb", "expected_prefix"), FAILCLOSED_48_PROBES)
-def test_cartesian_48_pruned_cells_fail_closed(
+@pytest.mark.parametrize(("reason", "model_in", "sku", "kwargs", "inject_feplb", "expected_prefix"), FAILCLOSED_PROBES)
+def test_cartesian_pruned_cells_fail_closed(
     reason: str, model_in: str, sku: str, kwargs: dict[str, Any], inject_feplb: bool, expected_prefix: str,
 ) -> None:
     with pytest.raises((sim.ModelingError, ValueError), match=expected_prefix):

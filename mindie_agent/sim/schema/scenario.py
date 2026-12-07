@@ -31,11 +31,14 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field, fields, is_dataclass
-from typing import Any, Literal, get_args
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Literal
+
+from mindie_agent.sim.ir.origin_receipt import MemoryCapacityReceipt
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, JsonValue, Metric, Slot
+from mindie_agent.sim.schema.json_wire import WireEncoder, encode_json, literal_names, project_json
 
 from .checkpoint import CheckpointQuantMap
 from .common import ModelingError
@@ -145,19 +148,23 @@ DOMAIN_WORK_UNITS: dict[WorkloadDomain, frozenset[WorkUnitKind]] = {
         "custom_step",
     }),
 }
+if TYPE_CHECKING:
+    from .case import Case
+
+
+NONNEGATIVE = Slot.of(0)
+POSITIVE = Slot.of(1)
 FLOAT_TOL = 1e-9
 MIN_DISAGGREGATED_DEVICES = 2
 
 
-def _req_str(value: Any, code: str) -> str:
+def _req_str(value: JsonValue, code: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ModelingError(code)
     return value.strip()
 
 
-def _opt_pos_float(value: Any, code: str) -> float | None:
-    if value is None:
-        return None
+def _positive_float(value: float, code: str) -> float:
     if isinstance(value, bool):
         raise ModelingError(f"{code}:{value!r}")
     try:
@@ -169,7 +176,7 @@ def _opt_pos_float(value: Any, code: str) -> float | None:
     return num
 
 
-def _finite_float(value: Any, code: str, *, allow_negative: bool = False) -> float:
+def _finite_float(value: float, code: str, *, allow_negative: bool = False) -> float:
     if isinstance(value, bool):
         raise ModelingError(f"{code}:{value!r}")
     try:
@@ -181,21 +188,20 @@ def _finite_float(value: Any, code: str, *, allow_negative: bool = False) -> flo
     return num
 
 
-def _int_val(value: Any, code: str, *, minimum: int | None = None) -> int:
+def _int_val(value: JsonValue, code: str, *, minimum: Slot[int] = EMPTY_SLOT) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise ModelingError(f"{code}:{value!r}")
-    if minimum is not None and value < minimum:
+    if minimum.present and value < minimum.value:
         raise ModelingError(f"{code}:{value!r}")
     return int(value)
 
 
-def _opt_pos_int(value: Any, code: str) -> int | None:
-    if value is None:
-        return None
-    return _int_val(value, code, minimum=1)
+def _validate_positive_slot(value: Slot[int], code: str) -> None:
+    if value.present:
+        _int_val(value.value, code, minimum=POSITIVE)
 
 
-def validate_deployment_mode(mode: Any) -> DeploymentMode:
+def validate_deployment_mode(mode: JsonValue) -> DeploymentMode:
     """Validate an explicit deployment mode; reject missing, ``auto``, or unknown values."""
     if not isinstance(mode, str) or not mode.strip():
         raise ModelingError(
@@ -216,87 +222,153 @@ def validate_deployment_mode(mode: Any) -> DeploymentMode:
 
 
 @dataclass(frozen=True, slots=True)
-class PoolSpec:
-    """One physical device pool bound to a serving role."""
-
+class _PoolSpecFields:
     pool_id: str
     role: PoolRole
     num_devices: int
     device_ids: tuple[int, ...] = ()
-    parallel: ParallelSpec | None = None
+    parallel: Slot[ParallelSpec] = EMPTY_SLOT
     speculative_k: int = 0
+    instances: int = 1
 
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "pool_id", _req_str(self.pool_id, "pool_id_required"))
-        if self.role not in POOL_ROLES:
-            raise ModelingError(f"pool_role_invalid:{self.role!r}")
-        num = _int_val(self.num_devices, "pool_num_devices_invalid", minimum=1)
-        object.__setattr__(self, "num_devices", num)
-        ids = tuple(_int_val(d, "pool_device_id_invalid", minimum=0) for d in self.device_ids)
+
+@dataclass(frozen=True, slots=True, init=False)
+class PoolSpec(_PoolSpecFields):
+    """One physical device pool bound to a serving role."""
+
+    def __init__(
+        self,
+        pool_id: str,
+        role: PoolRole,
+        num_devices: int,
+        device_ids: tuple[int, ...] = (),
+        parallel: Slot[ParallelSpec] = EMPTY_SLOT,
+        speculative_k: int = 0,
+        instances: int = 1,
+    ) -> None:
+        pool_id = _req_str(pool_id, "pool_id_required")
+        if role not in POOL_ROLES:
+            raise ModelingError(f"pool_role_invalid:{role!r}")
+        num = _int_val(num_devices, "pool_num_devices_invalid", minimum=POSITIVE)
+        num_devices = num
+        ids = tuple(_int_val(d, "pool_device_id_invalid", minimum=NONNEGATIVE) for d in device_ids)
         if ids and len(set(ids)) != len(ids):
-            raise ModelingError(f"pool_duplicate_device_ids:{self.pool_id}")
+            raise ModelingError(f"pool_duplicate_device_ids:{pool_id}")
         if ids and len(ids) != num:
             raise ModelingError(
-                f"pool_device_count_mismatch:{self.pool_id}:len={len(ids)}!=num_devices={num}"
+                f"pool_device_count_mismatch:{pool_id}:len={len(ids)}!=num_devices={num}"
             )
-        object.__setattr__(self, "device_ids", ids)
-        if self.parallel is not None and not isinstance(self.parallel, ParallelSpec):
+        device_ids = ids
+        instances = _int_val(instances, "pool_instances_invalid", minimum=POSITIVE)
+        if num % instances:
+            raise ModelingError(f"pool_instances_do_not_divide_devices:{pool_id}")
+        if parallel.present and not isinstance(parallel.value, ParallelSpec):
             raise ModelingError("pool_parallel_invalid")
-        if self.parallel is not None:
-            world = self.parallel.world_size
+        if parallel.present:
+            world = parallel.value.world_size
             if world > num:
                 raise ModelingError(f"pool_parallel_exceeds_devices:{world}>{num}")
             if ids and world != len(ids):
                 raise ModelingError(f"pool_parallel_device_ids_mismatch:{world}!={len(ids)}")
-        object.__setattr__(self, "speculative_k", _int_val(self.speculative_k, "pool_spec_k_invalid", minimum=0))
+        speculative_k = _int_val(speculative_k, "pool_spec_k_invalid", minimum=NONNEGATIVE)
+        _PoolSpecFields.__init__(
+            self,
+            pool_id=pool_id,
+            role=role,
+            num_devices=num_devices,
+            device_ids=device_ids,
+            parallel=parallel,
+            speculative_k=speculative_k,
+            instances=instances,
+        )
+
+    def wire_fields(self, encode: WireEncoder) -> JsonObject:
+        return {
+            "pool_id": encode(self.pool_id),
+            "role": encode(self.role),
+            "num_devices": encode(self.num_devices),
+            "device_ids": encode(self.device_ids),
+            "parallel": encode(self.parallel),
+            "speculative_k": encode(self.speculative_k),
+            "instances": encode(self.instances),
+        }
 
 
 @dataclass(frozen=True, slots=True)
-class ReadyStateAssumption:
-    """Explicit ready KV/state context, layout, ownership, and optional restore cost for pd_decode."""
-
+class _ReadyStateAssumptionFields:
     source: ReadyStateSource
     context_tokens: int
     layout: str
     owner_ranges: tuple[tuple[int, int, int], ...] = ()
     capacity_bytes: int = 0
     cache_abi_digests: tuple[str, ...] = ()
-    restore_transfer_spec: PdKvTransferSpec | None = None
+    restore_transfer_spec: Slot[PdKvTransferSpec] = EMPTY_SLOT
 
-    def __post_init__(self) -> None:
-        if self.source not in READY_STATE_SOURCES:
-            raise ModelingError(f"ready_state_source_invalid:{self.source!r}")
-        object.__setattr__(self, "context_tokens", _int_val(self.context_tokens, "ready_state_context_invalid", minimum=1))
-        object.__setattr__(self, "layout", _req_str(self.layout, "ready_state_layout_required"))
-        object.__setattr__(self, "capacity_bytes", _int_val(self.capacity_bytes, "ready_state_capacity_invalid", minimum=0))
+
+@dataclass(frozen=True, slots=True, init=False)
+class ReadyStateAssumption(_ReadyStateAssumptionFields):
+    """Explicit ready KV/state context, layout, ownership, and optional restore cost for pd_decode."""
+
+    def __init__(
+        self,
+        source: ReadyStateSource,
+        context_tokens: int,
+        layout: str,
+        owner_ranges: tuple[tuple[int, int, int], ...] = (),
+        capacity_bytes: int = 0,
+        cache_abi_digests: tuple[str, ...] = (),
+        restore_transfer_spec: Slot[PdKvTransferSpec] = EMPTY_SLOT,
+    ) -> None:
+        if source not in READY_STATE_SOURCES:
+            raise ModelingError(f"ready_state_source_invalid:{source!r}")
+        context_tokens = _int_val(context_tokens, "ready_state_context_invalid", minimum=POSITIVE)
+        layout = _req_str(layout, "ready_state_layout_required")
+        capacity_bytes = _int_val(capacity_bytes, "ready_state_capacity_invalid", minimum=NONNEGATIVE)
         ranges: list[tuple[int, int, int]] = []
-        for item in self.owner_ranges:
+        for item in owner_ranges:
             if not isinstance(item, (tuple, list)) or len(item) != 3:
                 raise ModelingError("ready_state_owner_range_invalid")
-            rank = _int_val(item[0], "ready_state_owner_rank_invalid", minimum=0)
-            start = _int_val(item[1], "ready_state_owner_start_invalid", minimum=0)
-            end = _int_val(item[2], "ready_state_owner_end_invalid", minimum=0)
+            rank = _int_val(item[0], "ready_state_owner_rank_invalid", minimum=NONNEGATIVE)
+            start = _int_val(item[1], "ready_state_owner_start_invalid", minimum=NONNEGATIVE)
+            end = _int_val(item[2], "ready_state_owner_end_invalid", minimum=NONNEGATIVE)
             if end < start:
                 raise ModelingError(f"ready_state_owner_range_order_invalid:{start}>{end}")
             ranges.append((rank, start, end))
-        object.__setattr__(self, "owner_ranges", tuple(ranges))
-        object.__setattr__(self, "cache_abi_digests", tuple(str(d) for d in self.cache_abi_digests))
-        if self.restore_transfer_spec is not None and not isinstance(self.restore_transfer_spec, PdKvTransferSpec):
-            raise ModelingError("ready_state_restore_transfer_invalid")
-        if self.source in {"pooled_dram_restore", "pooled_ssd_restore"} and self.restore_transfer_spec is None:
+        owner_ranges = tuple(ranges)
+        cache_abi_digests = tuple(str(d) for d in cache_abi_digests)
+        if source in {"pooled_dram_restore", "pooled_ssd_restore"} and not restore_transfer_spec.present:
             raise ModelingError(
-                f"ready_state_pooled_restore_requires_transfer_spec:{self.source}"
+                f"ready_state_pooled_restore_requires_transfer_spec:{source}"
             )
+        _ReadyStateAssumptionFields.__init__(
+            self,
+            source=source,
+            context_tokens=context_tokens,
+            layout=layout,
+            owner_ranges=owner_ranges,
+            capacity_bytes=capacity_bytes,
+            cache_abi_digests=cache_abi_digests,
+            restore_transfer_spec=restore_transfer_spec,
+        )
+
+    def wire_fields(self, encode: WireEncoder) -> JsonObject:
+        return {
+            "source": encode(self.source),
+            "context_tokens": encode(self.context_tokens),
+            "layout": encode(self.layout),
+            "owner_ranges": encode(self.owner_ranges),
+            "capacity_bytes": encode(self.capacity_bytes),
+            "cache_abi_digests": encode(self.cache_abi_digests),
+            "restore_transfer_spec": encode(self.restore_transfer_spec),
+        }
 
 
 @dataclass(frozen=True, slots=True)
-class SLAContract:
-    """Nullable SLA limits and explicit measurement boundaries (zero 5000 ms coercion)."""
-
-    ttft_ms: float | None = None
-    tpot_ms: float | None = None
-    itl_ms: float | None = None
-    e2e_ms: float | None = None
+class _SLAContractFields:
+    ttft_ms: Slot[float] = EMPTY_SLOT
+    tpot_ms: Slot[float] = EMPTY_SLOT
+    itl_ms: Slot[float] = EMPTY_SLOT
+    e2e_ms: Slot[float] = EMPTY_SLOT
     ttft_boundary: Literal[
         "arrival_to_first_token", "prefill_completion_only", "unavailable",
     ] = "arrival_to_first_token"
@@ -304,19 +376,41 @@ class SLAContract:
         "inter_token_decode", "ready_state_decode", "unavailable",
     ] = "inter_token_decode"
 
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "ttft_ms", _opt_pos_float(self.ttft_ms, "sla_ttft_invalid"))
-        object.__setattr__(self, "tpot_ms", _opt_pos_float(self.tpot_ms, "sla_tpot_invalid"))
-        object.__setattr__(self, "itl_ms", _opt_pos_float(self.itl_ms, "sla_itl_invalid"))
-        object.__setattr__(self, "e2e_ms", _opt_pos_float(self.e2e_ms, "sla_e2e_invalid"))
-        if self.ttft_boundary not in {"arrival_to_first_token", "prefill_completion_only", "unavailable"}:
-            raise ModelingError(f"sla_ttft_boundary_invalid:{self.ttft_boundary!r}")
-        if self.tpot_boundary not in {"inter_token_decode", "ready_state_decode", "unavailable"}:
-            raise ModelingError(f"sla_tpot_boundary_invalid:{self.tpot_boundary!r}")
-        if self.ttft_boundary == "unavailable" and self.ttft_ms is not None:
+
+@dataclass(frozen=True, slots=True, init=False)
+class SLAContract(_SLAContractFields):
+    """SLA limits and explicit measurement boundaries."""
+
+    def __init__(
+        self,
+        ttft_ms: Slot[float] = EMPTY_SLOT,
+        tpot_ms: Slot[float] = EMPTY_SLOT,
+        itl_ms: Slot[float] = EMPTY_SLOT,
+        e2e_ms: Slot[float] = EMPTY_SLOT,
+        ttft_boundary: Literal[
+            "arrival_to_first_token", "prefill_completion_only", "unavailable",
+        ] = "arrival_to_first_token",
+        tpot_boundary: Literal[
+            "inter_token_decode", "ready_state_decode", "unavailable",
+        ] = "inter_token_decode",
+    ) -> None:
+        if ttft_ms.present:
+            ttft_ms = Slot.of(_positive_float(ttft_ms.value, "sla_ttft_invalid"))
+        if tpot_ms.present:
+            tpot_ms = Slot.of(_positive_float(tpot_ms.value, "sla_tpot_invalid"))
+        if itl_ms.present:
+            itl_ms = Slot.of(_positive_float(itl_ms.value, "sla_itl_invalid"))
+        if e2e_ms.present:
+            e2e_ms = Slot.of(_positive_float(e2e_ms.value, "sla_e2e_invalid"))
+        if ttft_boundary not in {"arrival_to_first_token", "prefill_completion_only", "unavailable"}:
+            raise ModelingError(f"sla_ttft_boundary_invalid:{ttft_boundary!r}")
+        if tpot_boundary not in {"inter_token_decode", "ready_state_decode", "unavailable"}:
+            raise ModelingError(f"sla_tpot_boundary_invalid:{tpot_boundary!r}")
+        if ttft_boundary == "unavailable" and ttft_ms.present:
             raise ModelingError("sla_ttft_limit_set_when_boundary_unavailable")
-        if self.tpot_boundary == "unavailable" and (self.tpot_ms is not None or self.itl_ms is not None):
+        if tpot_boundary == "unavailable" and (tpot_ms.present or itl_ms.present):
             raise ModelingError("sla_decode_limit_set_when_boundary_unavailable")
+        _SLAContractFields.__init__(self, ttft_ms, tpot_ms, itl_ms, e2e_ms, ttft_boundary, tpot_boundary)
 
     def to_slo_spec(self) -> SloSpec:
         return SloSpec(
@@ -326,55 +420,83 @@ class SLAContract:
             e2e_ms=self.e2e_ms,
         )
 
+    def wire_fields(self, encode: WireEncoder) -> JsonObject:
+        return {
+            "ttft_ms": encode(self.ttft_ms),
+            "tpot_ms": encode(self.tpot_ms),
+            "itl_ms": encode(self.itl_ms),
+            "e2e_ms": encode(self.e2e_ms),
+            "ttft_boundary": encode(self.ttft_boundary),
+            "tpot_boundary": encode(self.tpot_boundary),
+        }
+
 
 @dataclass(frozen=True, slots=True)
 class ConcurrencyLimits:
     """Strictly separates runtime admission limit, workload demand, and solver search cap."""
 
-    runtime_max_num_seqs: int | None = None
+    runtime_max_num_seqs: Slot[int] = EMPTY_SLOT
     runtime_max_num_seqs_origin: str = "unset"
-    workload_requested_concurrency: int | None = None
-    solver_search_cap: int | None = None
+    workload_requested_concurrency: Slot[int] = EMPTY_SLOT
+    solver_search_cap: Slot[int] = EMPTY_SLOT
 
     def __post_init__(self) -> None:
-        object.__setattr__(
-            self, "runtime_max_num_seqs", _opt_pos_int(self.runtime_max_num_seqs, "limits_runtime_max_seqs_invalid")
-        )
-        object.__setattr__(
-            self,
-            "workload_requested_concurrency",
-            _opt_pos_int(self.workload_requested_concurrency, "limits_requested_concurrency_invalid"),
-        )
-        object.__setattr__(
-            self, "solver_search_cap", _opt_pos_int(self.solver_search_cap, "limits_solver_cap_invalid")
-        )
+        _validate_positive_slot(self.runtime_max_num_seqs, "limits_runtime_max_seqs_invalid")
+        _validate_positive_slot(self.workload_requested_concurrency, "limits_requested_concurrency_invalid")
+        _validate_positive_slot(self.solver_search_cap, "limits_solver_cap_invalid")
         if not isinstance(self.runtime_max_num_seqs_origin, str) or not self.runtime_max_num_seqs_origin.strip():
             raise ModelingError("limits_origin_invalid")
 
+    def wire_fields(self, encode: WireEncoder) -> JsonObject:
+        return {
+            "runtime_max_num_seqs": encode(self.runtime_max_num_seqs),
+            "runtime_max_num_seqs_origin": encode(self.runtime_max_num_seqs_origin),
+            "workload_requested_concurrency": encode(self.workload_requested_concurrency),
+            "solver_search_cap": encode(self.solver_search_cap),
+        }
+
 
 @dataclass(frozen=True, slots=True)
-class ComparisonStageSpec:
-    """One causal stage in the 4-stage / 3-owner Engine waterfall."""
-
+class _ComparisonStageSpecFields:
     stage: ExecutionStage
     owner: StageOwner
     allowed_readiness: frozenset[KernelReadiness]
     allowed_rewrite_tracks: tuple[RewriteTrack, ...]
     description: str = ""
 
-    def __post_init__(self) -> None:
-        if self.stage not in EXECUTION_STAGES:
-            raise ModelingError(f"comparison_stage_invalid:{self.stage!r}")
-        if self.owner not in STAGE_OWNERS:
-            raise ModelingError(f"comparison_stage_owner_invalid:{self.owner!r}")
-        readiness = frozenset(self.allowed_readiness)
+
+@dataclass(frozen=True, slots=True, init=False)
+class ComparisonStageSpec(_ComparisonStageSpecFields):
+    """One causal stage in the 4-stage / 3-owner Engine waterfall."""
+
+    def __init__(
+        self,
+        stage: ExecutionStage,
+        owner: StageOwner,
+        allowed_readiness: frozenset[KernelReadiness],
+        allowed_rewrite_tracks: tuple[RewriteTrack, ...],
+        description: str = '',
+    ) -> None:
+        if stage not in EXECUTION_STAGES:
+            raise ModelingError(f"comparison_stage_invalid:{stage!r}")
+        if owner not in STAGE_OWNERS:
+            raise ModelingError(f"comparison_stage_owner_invalid:{owner!r}")
+        readiness = frozenset(allowed_readiness)
         if not readiness or any(item not in KERNEL_READINESS_VALUES for item in readiness):
             raise ModelingError(f"comparison_stage_readiness_invalid:{sorted(readiness)!r}")
-        tracks = tuple(self.allowed_rewrite_tracks)
+        tracks = tuple(allowed_rewrite_tracks)
         if any(item not in REWRITE_TRACKS for item in tracks):
             raise ModelingError(f"comparison_stage_tracks_invalid:{tracks!r}")
-        object.__setattr__(self, "allowed_readiness", readiness)
-        object.__setattr__(self, "allowed_rewrite_tracks", tracks)
+        allowed_readiness = readiness
+        allowed_rewrite_tracks = tracks
+        _ComparisonStageSpecFields.__init__(
+            self,
+            stage=stage,
+            owner=owner,
+            allowed_readiness=allowed_readiness,
+            allowed_rewrite_tracks=allowed_rewrite_tracks,
+            description=description,
+        )
 
 
 def canonical_comparison_stages(
@@ -431,9 +553,7 @@ def canonical_comparison_stages(
 
 
 @dataclass(frozen=True, slots=True)
-class MegaFusionBound:
-    """Physical boundary lower bound vs tiled Engine expectation for a mega-fusion region."""
-
+class _MegaFusionBoundFields:
     region_op_ids: tuple[str, ...]
     exposed_before_ms: float
     boundary_lower_bound_ms: float
@@ -444,19 +564,39 @@ class MegaFusionBound:
     ub_live_bytes: int
     ub_capacity_bytes: int
     requires_unabsorbed_split_cost_check: bool = True
-    tilelang_simt_gain_ms: float | None = None
-    tilelang_simd_or_ascendc_gain_ms: float | None = None
-    ub_wall_warning: str | None = None
+    tilelang_simt_gain_ms: Slot[float] = EMPTY_SLOT
+    tilelang_simd_or_ascendc_gain_ms: Slot[float] = EMPTY_SLOT
+    ub_wall_warning: Slot[str] = EMPTY_SLOT
 
-    def __post_init__(self) -> None:
-        ops = tuple(_req_str(op, "mega_fusion_op_id_invalid") for op in self.region_op_ids)
+
+@dataclass(frozen=True, slots=True, init=False)
+class MegaFusionBound(_MegaFusionBoundFields):
+    """Physical boundary lower bound vs tiled Engine expectation for a mega-fusion region."""
+
+    def __init__(
+        self,
+        region_op_ids: tuple[str, ...],
+        exposed_before_ms: float,
+        boundary_lower_bound_ms: float,
+        tiled_engine_ms: float,
+        gain_ceiling_ms: float,
+        gain_expected_ms: float,
+        eliminated_gm_bytes: int,
+        ub_live_bytes: int,
+        ub_capacity_bytes: int,
+        requires_unabsorbed_split_cost_check: bool = True,
+        tilelang_simt_gain_ms: Slot[float] = EMPTY_SLOT,
+        tilelang_simd_or_ascendc_gain_ms: Slot[float] = EMPTY_SLOT,
+        ub_wall_warning: Slot[str] = EMPTY_SLOT,
+    ) -> None:
+        ops = tuple(_req_str(op, "mega_fusion_op_id_invalid") for op in region_op_ids)
         if not ops:
             raise ModelingError("mega_fusion_region_ops_required")
-        before = _finite_float(self.exposed_before_ms, "mega_fusion_before_invalid")
-        l_star = _finite_float(self.boundary_lower_bound_ms, "mega_fusion_lstar_invalid")
-        tiled = _finite_float(self.tiled_engine_ms, "mega_fusion_tiled_invalid")
-        ceil_gain = _finite_float(self.gain_ceiling_ms, "mega_fusion_gain_ceiling_invalid", allow_negative=True)
-        exp_gain = _finite_float(self.gain_expected_ms, "mega_fusion_gain_expected_invalid", allow_negative=True)
+        before = _finite_float(exposed_before_ms, "mega_fusion_before_invalid")
+        l_star = _finite_float(boundary_lower_bound_ms, "mega_fusion_lstar_invalid")
+        tiled = _finite_float(tiled_engine_ms, "mega_fusion_tiled_invalid")
+        ceil_gain = _finite_float(gain_ceiling_ms, "mega_fusion_gain_ceiling_invalid", allow_negative=True)
+        exp_gain = _finite_float(gain_expected_ms, "mega_fusion_gain_expected_invalid", allow_negative=True)
         if tiled + FLOAT_TOL < l_star:
             raise ModelingError(
                 f"mega_fusion_primal_below_boundary_bound:tiled={tiled}<l_star={l_star}"
@@ -469,54 +609,85 @@ class MegaFusionBound:
             raise ModelingError("mega_fusion_gain_ceiling_inconsistent")
         if abs((before - tiled) - exp_gain) > FLOAT_TOL:
             raise ModelingError("mega_fusion_gain_expected_inconsistent")
-        elim = _int_val(self.eliminated_gm_bytes, "mega_fusion_eliminated_gm_invalid", minimum=0)
-        ub_live = _int_val(self.ub_live_bytes, "mega_fusion_ub_live_invalid", minimum=0)
-        ub_cap = _int_val(self.ub_capacity_bytes, "mega_fusion_ub_cap_invalid", minimum=0)
+        elim = _int_val(eliminated_gm_bytes, "mega_fusion_eliminated_gm_invalid", minimum=NONNEGATIVE)
+        ub_live = _int_val(ub_live_bytes, "mega_fusion_ub_live_invalid", minimum=NONNEGATIVE)
+        ub_cap = _int_val(ub_capacity_bytes, "mega_fusion_ub_cap_invalid", minimum=NONNEGATIVE)
         if ub_cap > 0 and ub_live > ub_cap:
             raise ModelingError(f"mega_fusion_ub_overflow:ub_live={ub_live}>ub_cap={ub_cap}")
         simt_gain = (
-            _finite_float(self.tilelang_simt_gain_ms, "mega_fusion_tilelang_simt_gain_invalid", allow_negative=True)
-            if self.tilelang_simt_gain_ms is not None else None
+            Slot.of(_finite_float(tilelang_simt_gain_ms.value, "mega_fusion_tilelang_simt_gain_invalid", allow_negative=True))
+            if tilelang_simt_gain_ms.present else EMPTY_SLOT
         )
         simd_gain = (
-            _finite_float(self.tilelang_simd_or_ascendc_gain_ms, "mega_fusion_tilelang_simd_gain_invalid", allow_negative=True)
-            if self.tilelang_simd_or_ascendc_gain_ms is not None else None
+            Slot.of(_finite_float(tilelang_simd_or_ascendc_gain_ms.value, "mega_fusion_tilelang_simd_gain_invalid", allow_negative=True))
+            if tilelang_simd_or_ascendc_gain_ms.present else EMPTY_SLOT
         )
-        if simt_gain is not None and simt_gain > ceil_gain + FLOAT_TOL:
+        if simt_gain.present and simt_gain.value > ceil_gain + FLOAT_TOL:
             raise ModelingError(
-                f"mega_fusion_simt_gain_exceeds_ceiling:simt={simt_gain}>ceiling={ceil_gain}"
+                f"mega_fusion_simt_gain_exceeds_ceiling:simt={simt_gain.value}>ceiling={ceil_gain}"
             )
-        if simd_gain is not None and simd_gain > ceil_gain + FLOAT_TOL:
+        if simd_gain.present and simd_gain.value > ceil_gain + FLOAT_TOL:
             raise ModelingError(
-                f"mega_fusion_simd_gain_exceeds_ceiling:simd={simd_gain}>ceiling={ceil_gain}"
+                f"mega_fusion_simd_gain_exceeds_ceiling:simd={simd_gain.value}>ceiling={ceil_gain}"
             )
-        if simt_gain is not None and simd_gain is not None and simt_gain > simd_gain + FLOAT_TOL:
+        if simt_gain.present and simd_gain.present and simt_gain.value > simd_gain.value + FLOAT_TOL:
             raise ModelingError(
-                f"mega_fusion_simt_gain_exceeds_simd:simt={simt_gain}>simd={simd_gain}"
+                f"mega_fusion_simt_gain_exceeds_simd:simt={simt_gain.value}>simd={simd_gain.value}"
             )
-        warning: str | None = None
-        if self.ub_wall_warning is not None:
-            if not isinstance(self.ub_wall_warning, str) or not self.ub_wall_warning.strip():
+        warning: Slot[str] = EMPTY_SLOT
+        if ub_wall_warning.present:
+            if not isinstance(ub_wall_warning.value, str) or not ub_wall_warning.value.strip():
                 raise ModelingError("mega_fusion_ub_wall_warning_invalid")
-            warning = self.ub_wall_warning.strip()
-        object.__setattr__(self, "region_op_ids", ops)
-        object.__setattr__(self, "exposed_before_ms", before)
-        object.__setattr__(self, "boundary_lower_bound_ms", l_star)
-        object.__setattr__(self, "tiled_engine_ms", tiled)
-        object.__setattr__(self, "gain_ceiling_ms", ceil_gain)
-        object.__setattr__(self, "gain_expected_ms", exp_gain)
-        object.__setattr__(self, "eliminated_gm_bytes", elim)
-        object.__setattr__(self, "ub_live_bytes", ub_live)
-        object.__setattr__(self, "ub_capacity_bytes", ub_cap)
-        object.__setattr__(self, "tilelang_simt_gain_ms", simt_gain)
-        object.__setattr__(self, "tilelang_simd_or_ascendc_gain_ms", simd_gain)
-        object.__setattr__(self, "ub_wall_warning", warning)
+            warning = Slot.of(ub_wall_warning.value.strip())
+        region_op_ids = ops
+        exposed_before_ms = before
+        boundary_lower_bound_ms = l_star
+        tiled_engine_ms = tiled
+        gain_ceiling_ms = ceil_gain
+        gain_expected_ms = exp_gain
+        eliminated_gm_bytes = elim
+        ub_live_bytes = ub_live
+        ub_capacity_bytes = ub_cap
+        tilelang_simt_gain_ms = simt_gain
+        tilelang_simd_or_ascendc_gain_ms = simd_gain
+        ub_wall_warning = warning
+        _MegaFusionBoundFields.__init__(
+            self,
+            region_op_ids=region_op_ids,
+            exposed_before_ms=exposed_before_ms,
+            boundary_lower_bound_ms=boundary_lower_bound_ms,
+            tiled_engine_ms=tiled_engine_ms,
+            gain_ceiling_ms=gain_ceiling_ms,
+            gain_expected_ms=gain_expected_ms,
+            eliminated_gm_bytes=eliminated_gm_bytes,
+            ub_live_bytes=ub_live_bytes,
+            ub_capacity_bytes=ub_capacity_bytes,
+            requires_unabsorbed_split_cost_check=requires_unabsorbed_split_cost_check,
+            tilelang_simt_gain_ms=tilelang_simt_gain_ms,
+            tilelang_simd_or_ascendc_gain_ms=tilelang_simd_or_ascendc_gain_ms,
+            ub_wall_warning=ub_wall_warning,
+        )
+
+    def wire_fields(self, encode: WireEncoder) -> JsonObject:
+        return {
+            "region_op_ids": encode(self.region_op_ids),
+            "exposed_before_ms": encode(self.exposed_before_ms),
+            "boundary_lower_bound_ms": encode(self.boundary_lower_bound_ms),
+            "tiled_engine_ms": encode(self.tiled_engine_ms),
+            "gain_ceiling_ms": encode(self.gain_ceiling_ms),
+            "gain_expected_ms": encode(self.gain_expected_ms),
+            "eliminated_gm_bytes": encode(self.eliminated_gm_bytes),
+            "ub_live_bytes": encode(self.ub_live_bytes),
+            "ub_capacity_bytes": encode(self.ub_capacity_bytes),
+            "requires_unabsorbed_split_cost_check": encode(self.requires_unabsorbed_split_cost_check),
+            "tilelang_simt_gain_ms": encode(self.tilelang_simt_gain_ms),
+            "tilelang_simd_or_ascendc_gain_ms": encode(self.tilelang_simd_or_ascendc_gain_ms),
+            "ub_wall_warning": encode(self.ub_wall_warning),
+        }
 
 
 @dataclass(frozen=True, slots=True)
-class SpaceTimeTradeoffSpec:
-    """Explicit HBM-vs-compute co-design trade-off (space-for-time or time-for-space)."""
-
+class _SpaceTimeTradeoffSpecFields:
     direction: SpaceTimeDirection
     mechanism: SpaceTimeMechanism
     delta_hbm_bytes: int
@@ -526,38 +697,58 @@ class SpaceTimeTradeoffSpec:
     delta_tps_per_die: float
     feasible_under_hbm_and_sla: bool
 
-    def __post_init__(self) -> None:
-        if self.direction not in {"space_for_time", "time_for_space"}:
-            raise ModelingError(f"space_time_direction_invalid:{self.direction!r}")
-        if self.mechanism not in SPACE_TIME_MECHANISMS:
-            raise ModelingError(f"space_time_mechanism_invalid:{self.mechanism!r}")
-        delta_hbm = _int_val(self.delta_hbm_bytes, "space_time_delta_hbm_invalid")
-        headroom = _int_val(self.free_hbm_headroom_bytes, "space_time_headroom_invalid")
-        if self.direction == "space_for_time" and delta_hbm < 0:
+
+@dataclass(frozen=True, slots=True, init=False)
+class SpaceTimeTradeoffSpec(_SpaceTimeTradeoffSpecFields):
+    """Explicit HBM-vs-compute co-design trade-off (space-for-time or time-for-space)."""
+
+    def __init__(
+        self,
+        direction: SpaceTimeDirection,
+        mechanism: SpaceTimeMechanism,
+        delta_hbm_bytes: int,
+        free_hbm_headroom_bytes: int,
+        delta_step_ms: float,
+        delta_concurrency_per_dp: int,
+        delta_tps_per_die: float,
+        feasible_under_hbm_and_sla: bool,
+    ) -> None:
+        if direction not in {"space_for_time", "time_for_space"}:
+            raise ModelingError(f"space_time_direction_invalid:{direction!r}")
+        if mechanism not in SPACE_TIME_MECHANISMS:
+            raise ModelingError(f"space_time_mechanism_invalid:{mechanism!r}")
+        delta_hbm = _int_val(delta_hbm_bytes, "space_time_delta_hbm_invalid")
+        headroom = _int_val(free_hbm_headroom_bytes, "space_time_headroom_invalid")
+        if direction == "space_for_time" and delta_hbm < 0:
             raise ModelingError("space_time_space_for_time_requires_nonneg_delta_hbm")
-        if self.direction == "time_for_space" and delta_hbm > 0:
+        if direction == "time_for_space" and delta_hbm > 0:
             raise ModelingError("space_time_time_for_space_requires_nonpos_delta_hbm")
-        if not isinstance(self.feasible_under_hbm_and_sla, bool):
+        if not isinstance(feasible_under_hbm_and_sla, bool):
             raise ModelingError("space_time_feasible_flag_invalid")
-        if self.feasible_under_hbm_and_sla and delta_hbm > headroom:
+        if feasible_under_hbm_and_sla and delta_hbm > headroom:
             raise ModelingError(
                 f"space_time_hbm_exceeds_headroom:delta={delta_hbm}>headroom={headroom}"
             )
-        object.__setattr__(self, "delta_hbm_bytes", delta_hbm)
-        object.__setattr__(self, "free_hbm_headroom_bytes", headroom)
-        object.__setattr__(self, "delta_step_ms", _finite_float(self.delta_step_ms, "space_time_step_ms_invalid", allow_negative=True))
-        object.__setattr__(
-            self, "delta_concurrency_per_dp", _int_val(self.delta_concurrency_per_dp, "space_time_concurrency_invalid")
-        )
-        object.__setattr__(
-            self, "delta_tps_per_die", _finite_float(self.delta_tps_per_die, "space_time_tps_invalid", allow_negative=True)
+        delta_hbm_bytes = delta_hbm
+        free_hbm_headroom_bytes = headroom
+        delta_step_ms = _finite_float(delta_step_ms, "space_time_step_ms_invalid", allow_negative=True)
+        delta_concurrency_per_dp = _int_val(delta_concurrency_per_dp, "space_time_concurrency_invalid")
+        delta_tps_per_die = _finite_float(delta_tps_per_die, "space_time_tps_invalid", allow_negative=True)
+        _SpaceTimeTradeoffSpecFields.__init__(
+            self,
+            direction=direction,
+            mechanism=mechanism,
+            delta_hbm_bytes=delta_hbm_bytes,
+            free_hbm_headroom_bytes=free_hbm_headroom_bytes,
+            delta_step_ms=delta_step_ms,
+            delta_concurrency_per_dp=delta_concurrency_per_dp,
+            delta_tps_per_die=delta_tps_per_die,
+            feasible_under_hbm_and_sla=feasible_under_hbm_and_sla,
         )
 
 
 @dataclass(frozen=True, slots=True)
-class CrossHwOffloadSpec:
-    """Cross-tier offload / multistream hide-window contract."""
-
+class _CrossHwOffloadSpecFields:
     target_component: str
     source_tier: OffloadSourceTier
     transfer_engine: OffloadTransferEngine
@@ -568,79 +759,140 @@ class CrossHwOffloadSpec:
     delta_concurrency_per_dp: int
     delta_tps_per_die: float
 
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "target_component", _req_str(self.target_component, "cross_hw_component_required"))
-        if self.source_tier not in OFFLOAD_SOURCE_TIERS:
-            raise ModelingError(f"cross_hw_source_tier_invalid:{self.source_tier!r}")
-        if self.transfer_engine not in OFFLOAD_TRANSFER_ENGINES:
-            raise ModelingError(f"cross_hw_transfer_engine_invalid:{self.transfer_engine!r}")
-        hide_ms = _finite_float(self.compute_hide_window_ms, "cross_hw_hide_window_invalid")
-        xfer_ms = _finite_float(self.transfer_ms, "cross_hw_transfer_ms_invalid")
-        exposed_ms = _finite_float(self.net_exposed_ms, "cross_hw_net_exposed_invalid")
+
+@dataclass(frozen=True, slots=True, init=False)
+class CrossHwOffloadSpec(_CrossHwOffloadSpecFields):
+    """Cross-tier offload / multistream hide-window contract."""
+
+    def __init__(
+        self,
+        target_component: str,
+        source_tier: OffloadSourceTier,
+        transfer_engine: OffloadTransferEngine,
+        compute_hide_window_ms: float,
+        transfer_ms: float,
+        net_exposed_ms: float,
+        freed_hbm_bytes: int,
+        delta_concurrency_per_dp: int,
+        delta_tps_per_die: float,
+    ) -> None:
+        target_component = _req_str(target_component, "cross_hw_component_required")
+        if source_tier not in OFFLOAD_SOURCE_TIERS:
+            raise ModelingError(f"cross_hw_source_tier_invalid:{source_tier!r}")
+        if transfer_engine not in OFFLOAD_TRANSFER_ENGINES:
+            raise ModelingError(f"cross_hw_transfer_engine_invalid:{transfer_engine!r}")
+        hide_ms = _finite_float(compute_hide_window_ms, "cross_hw_hide_window_invalid")
+        xfer_ms = _finite_float(transfer_ms, "cross_hw_transfer_ms_invalid")
+        exposed_ms = _finite_float(net_exposed_ms, "cross_hw_net_exposed_invalid")
         expected = max(0.0, xfer_ms - hide_ms)
         if abs(exposed_ms - expected) > FLOAT_TOL:
             raise ModelingError(
                 f"cross_hw_net_exposed_inconsistent:got={exposed_ms}:expected={expected}"
             )
-        object.__setattr__(self, "compute_hide_window_ms", hide_ms)
-        object.__setattr__(self, "transfer_ms", xfer_ms)
-        object.__setattr__(self, "net_exposed_ms", exposed_ms)
-        object.__setattr__(self, "freed_hbm_bytes", _int_val(self.freed_hbm_bytes, "cross_hw_freed_hbm_invalid", minimum=0))
-        object.__setattr__(
-            self, "delta_concurrency_per_dp", _int_val(self.delta_concurrency_per_dp, "cross_hw_concurrency_invalid")
-        )
-        object.__setattr__(
-            self, "delta_tps_per_die", _finite_float(self.delta_tps_per_die, "cross_hw_tps_invalid", allow_negative=True)
+        compute_hide_window_ms = hide_ms
+        transfer_ms = xfer_ms
+        net_exposed_ms = exposed_ms
+        freed_hbm_bytes = _int_val(freed_hbm_bytes, "cross_hw_freed_hbm_invalid", minimum=NONNEGATIVE)
+        delta_concurrency_per_dp = _int_val(delta_concurrency_per_dp, "cross_hw_concurrency_invalid")
+        delta_tps_per_die = _finite_float(delta_tps_per_die, "cross_hw_tps_invalid", allow_negative=True)
+        _CrossHwOffloadSpecFields.__init__(
+            self,
+            target_component=target_component,
+            source_tier=source_tier,
+            transfer_engine=transfer_engine,
+            compute_hide_window_ms=compute_hide_window_ms,
+            transfer_ms=transfer_ms,
+            net_exposed_ms=net_exposed_ms,
+            freed_hbm_bytes=freed_hbm_bytes,
+            delta_concurrency_per_dp=delta_concurrency_per_dp,
+            delta_tps_per_die=delta_tps_per_die,
         )
 
 
 @dataclass(frozen=True, slots=True)
-class CoDesignOpportunity:
-    """Typed co-design opportunity record shared across ComparisonPlan, Sheet 4, and agent_brief."""
-
+class _CoDesignOpportunityFields:
     opportunity_id: str
     kind: CoDesignKind
     track: RewriteTrack
     readiness: KernelReadiness
     title: str
     evidence_refs: tuple[str, ...] = ()
-    mega_fusion: MegaFusionBound | None = None
-    space_time: SpaceTimeTradeoffSpec | None = None
-    cross_hw: CrossHwOffloadSpec | None = None
+    mega_fusion: Slot[MegaFusionBound] = EMPTY_SLOT
+    space_time: Slot[SpaceTimeTradeoffSpec] = EMPTY_SLOT
+    cross_hw: Slot[CrossHwOffloadSpec] = EMPTY_SLOT
 
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "opportunity_id", _req_str(self.opportunity_id, "codesign_opportunity_id_required"))
-        object.__setattr__(self, "title", _req_str(self.title, "codesign_title_required"))
-        if self.kind not in CO_DESIGN_KINDS:
-            raise ModelingError(f"codesign_kind_invalid:{self.kind!r}")
-        if self.track not in REWRITE_TRACKS:
-            raise ModelingError(f"codesign_track_invalid:{self.track!r}")
-        if self.readiness not in KERNEL_READINESS_VALUES:
-            raise ModelingError(f"codesign_readiness_invalid:{self.readiness!r}")
-        object.__setattr__(self, "evidence_refs", tuple(str(r) for r in self.evidence_refs))
+
+@dataclass(frozen=True, slots=True, init=False)
+class CoDesignOpportunity(_CoDesignOpportunityFields):
+    """Typed co-design opportunity record shared across ComparisonPlan, Sheet 4, and agent_brief."""
+
+    def __init__(
+        self,
+        opportunity_id: str,
+        kind: CoDesignKind,
+        track: RewriteTrack,
+        readiness: KernelReadiness,
+        title: str,
+        evidence_refs: tuple[str, ...] = (),
+        mega_fusion: Slot[MegaFusionBound] = EMPTY_SLOT,
+        space_time: Slot[SpaceTimeTradeoffSpec] = EMPTY_SLOT,
+        cross_hw: Slot[CrossHwOffloadSpec] = EMPTY_SLOT,
+    ) -> None:
+        opportunity_id = _req_str(opportunity_id, "codesign_opportunity_id_required")
+        title = _req_str(title, "codesign_title_required")
+        if kind not in CO_DESIGN_KINDS:
+            raise ModelingError(f"codesign_kind_invalid:{kind!r}")
+        if track not in REWRITE_TRACKS:
+            raise ModelingError(f"codesign_track_invalid:{track!r}")
+        if readiness not in KERNEL_READINESS_VALUES:
+            raise ModelingError(f"codesign_readiness_invalid:{readiness!r}")
+        evidence_refs = tuple(str(r) for r in evidence_refs)
+        _CoDesignOpportunityFields.__init__(
+            self,
+            opportunity_id=opportunity_id,
+            kind=kind,
+            track=track,
+            readiness=readiness,
+            title=title,
+            evidence_refs=evidence_refs,
+            mega_fusion=mega_fusion,
+            space_time=space_time,
+            cross_hw=cross_hw,
+        )
         self._validate_payload()
 
     def _validate_payload(self) -> None:
         if self.kind == "mega_fusion":
-            if not isinstance(self.mega_fusion, MegaFusionBound) or self.space_time is not None or self.cross_hw is not None:
+            if (not self.mega_fusion.present or not isinstance(self.mega_fusion.value, MegaFusionBound)) or self.space_time.present or self.cross_hw.present:
                 raise ModelingError("codesign_mega_fusion_payload_mismatch")
         elif self.kind == "space_time_tradeoff":
-            if not isinstance(self.space_time, SpaceTimeTradeoffSpec) or self.mega_fusion is not None or self.cross_hw is not None:
+            if (not self.space_time.present or not isinstance(self.space_time.value, SpaceTimeTradeoffSpec)) or self.mega_fusion.present or self.cross_hw.present:
                 raise ModelingError("codesign_space_time_payload_mismatch")
         elif self.kind == "cross_hw_offload_multistream":
-            if not isinstance(self.cross_hw, CrossHwOffloadSpec) or self.mega_fusion is not None or self.space_time is not None:
+            if (not self.cross_hw.present or not isinstance(self.cross_hw.value, CrossHwOffloadSpec)) or self.mega_fusion.present or self.space_time.present:
                 raise ModelingError("codesign_cross_hw_payload_mismatch")
         elif self.kind == "tiler_tune":
-            if self.space_time is not None or self.cross_hw is not None:
+            if self.space_time.present or self.cross_hw.present:
                 raise ModelingError("codesign_tiler_tune_payload_mismatch")
-            if self.mega_fusion is not None and not isinstance(self.mega_fusion, MegaFusionBound):
+            if self.mega_fusion.present and (not self.mega_fusion.present or not isinstance(self.mega_fusion.value, MegaFusionBound)):
                 raise ModelingError("codesign_tiler_tune_bound_invalid")
+
+    def wire_fields(self, encode: WireEncoder) -> JsonObject:
+        return {
+            "opportunity_id": encode(self.opportunity_id),
+            "kind": encode(self.kind),
+            "track": encode(self.track),
+            "readiness": encode(self.readiness),
+            "title": encode(self.title),
+            "evidence_refs": encode(self.evidence_refs),
+            "mega_fusion": encode(self.mega_fusion),
+            "space_time": encode(self.space_time),
+            "cross_hw": encode(self.cross_hw),
+        }
 
 
 @dataclass(frozen=True, slots=True)
-class ScenarioContract:
-    """Single immutable, validated scenario contract binding all inputs and plugin plans."""
-
+class _ScenarioContractFields:
     deployment_mode: DeploymentMode
     deployment_mode_origin: DeploymentModeOrigin
     workload_domain: WorkloadDomain
@@ -656,55 +908,135 @@ class ScenarioContract:
     primitive_table_digest: str
     optimization_mode: OptimizationMode = "simulation"
     execution_stage: ExecutionStage = "before"
-    sla: SLAContract = field(default_factory=SLAContract)
-    limits: ConcurrencyLimits = field(default_factory=ConcurrencyLimits)
-    workload: WorkloadSpec | None = None
-    num_devices: int | None = None
+    sla: SLAContract = SLAContract()
+    limits: ConcurrencyLimits = ConcurrencyLimits()
+    workload: Slot[WorkloadSpec] = EMPTY_SLOT
+    num_devices: Slot[int] = EMPTY_SLOT
     pools: tuple[PoolSpec, ...] = ()
     allow_solver_pd_split: bool = False
-    ready_state: ReadyStateAssumption | None = None
-    pd_transfer: PdKvTransferSpec | None = None
+    ready_state: Slot[ReadyStateAssumption] = EMPTY_SLOT
+    pd_transfer: Slot[PdKvTransferSpec] = EMPTY_SLOT
     pinned_parallel: tuple[tuple[str, int], ...] = ()
     vision_accounting: VisionAccountingScope = "text_backbone"
     provenance: tuple[tuple[str, str], ...] = ()
-    speculative_policy: SpeculativeWorkloadPolicy | None = None
-    parallel: ParallelSpec | None = None
+    speculative_policy: Slot[SpeculativeWorkloadPolicy] = EMPTY_SLOT
+    parallel: Slot[ParallelSpec] = EMPTY_SLOT
 
-    def __post_init__(self) -> None:
-        mode = validate_deployment_mode(self.deployment_mode)
-        object.__setattr__(self, "deployment_mode", mode)
-        object.__setattr__(self, "pools", tuple(self.pools))
-        object.__setattr__(
+
+@dataclass(frozen=True, slots=True, init=False)
+class ScenarioContract(_ScenarioContractFields):
+    """Single immutable, validated scenario contract binding all inputs and plugin plans."""
+
+    def __init__(
+        self,
+        deployment_mode: DeploymentMode,
+        deployment_mode_origin: DeploymentModeOrigin,
+        workload_domain: WorkloadDomain,
+        work_unit_kind: WorkUnitKind,
+        model: ModelSpec,
+        checkpoint: CheckpointQuantMap,
+        stack_id: str,
+        stack_track: StackTrack,
+        stack_options: ResolvedStackOptions,
+        quant_plan: RuntimeQuantPlan,
+        lowering_plan: StackLoweringPlan,
+        hardware: Hardware,
+        primitive_table_digest: str,
+        optimization_mode: OptimizationMode = 'simulation',
+        execution_stage: ExecutionStage = 'before',
+        sla: SLAContract = SLAContract(),
+        limits: ConcurrencyLimits = ConcurrencyLimits(),
+        workload: Slot[WorkloadSpec] = EMPTY_SLOT,
+        num_devices: Slot[int] = EMPTY_SLOT,
+        pools: tuple[PoolSpec, ...] = (),
+        allow_solver_pd_split: bool = False,
+        ready_state: Slot[ReadyStateAssumption] = EMPTY_SLOT,
+        pd_transfer: Slot[PdKvTransferSpec] = EMPTY_SLOT,
+        pinned_parallel: tuple[tuple[str, int], ...] = (),
+        vision_accounting: VisionAccountingScope = 'text_backbone',
+        provenance: tuple[tuple[str, str], ...] = (),
+        speculative_policy: Slot[SpeculativeWorkloadPolicy] = EMPTY_SLOT,
+        parallel: Slot[ParallelSpec] = EMPTY_SLOT,
+    ) -> None:
+        mode = validate_deployment_mode(deployment_mode)
+        deployment_mode = mode
+        pools = tuple(pools)
+        pinned_parallel = tuple((str(k), _int_val(v, "scenario_pinned_parallel_invalid", minimum=POSITIVE)) for k, v in pinned_parallel)
+        provenance = tuple((str(k), str(v)) for k, v in provenance)
+        _ScenarioContractFields.__init__(
             self,
-            "pinned_parallel",
-            tuple((str(k), _int_val(v, "scenario_pinned_parallel_invalid", minimum=1)) for k, v in self.pinned_parallel),
+            deployment_mode=deployment_mode,
+            deployment_mode_origin=deployment_mode_origin,
+            workload_domain=workload_domain,
+            work_unit_kind=work_unit_kind,
+            model=model,
+            checkpoint=checkpoint,
+            stack_id=stack_id,
+            stack_track=stack_track,
+            stack_options=stack_options,
+            quant_plan=quant_plan,
+            lowering_plan=lowering_plan,
+            hardware=hardware,
+            primitive_table_digest=primitive_table_digest,
+            optimization_mode=optimization_mode,
+            execution_stage=execution_stage,
+            sla=sla,
+            limits=limits,
+            workload=workload,
+            num_devices=num_devices,
+            pools=pools,
+            allow_solver_pd_split=allow_solver_pd_split,
+            ready_state=ready_state,
+            pd_transfer=pd_transfer,
+            pinned_parallel=pinned_parallel,
+            vision_accounting=vision_accounting,
+            provenance=provenance,
+            speculative_policy=speculative_policy,
+            parallel=parallel,
         )
-        object.__setattr__(self, "provenance", tuple((str(k), str(v)) for k, v in self.provenance))
         validate_scenario_contract(self)
 
     def digest(self) -> str:
         """Identify the complete frozen contract, including placement and per-layer ABIs."""
-        def json_value(value: Any) -> Any:
-            if is_dataclass(value):
-                return {item.name: getattr(value, item.name) for item in fields(value)}
-            if isinstance(value, (set, frozenset)):
-                return sorted(value)
-            if isinstance(value, Mapping):
-                return dict(value)
-            raise TypeError(f"unsupported scenario digest value: {type(value).__name__}")
+        encoded = encode_json(project_json(self), ensure_ascii=True)
+        return hashlib.sha256(encoded.encode()).hexdigest()
 
-        # Stream the rank topology and layer plans without deep-copying the scenario.
-        encoder = json.JSONEncoder(default=json_value, sort_keys=True, separators=(",", ":"))
-        digest = hashlib.sha256()
-        for chunk in encoder.iterencode(self):
-            digest.update(chunk.encode("utf-8"))
-        return digest.hexdigest()
+    def wire_fields(self, encode: WireEncoder) -> JsonObject:
+        return {
+            "deployment_mode": encode(self.deployment_mode),
+            "deployment_mode_origin": encode(self.deployment_mode_origin),
+            "workload_domain": encode(self.workload_domain),
+            "work_unit_kind": encode(self.work_unit_kind),
+            "model": encode(self.model),
+            "checkpoint": encode(self.checkpoint),
+            "stack_id": encode(self.stack_id),
+            "stack_track": encode(self.stack_track),
+            "stack_options": encode(self.stack_options),
+            "quant_plan": encode(self.quant_plan),
+            "lowering_plan": encode(self.lowering_plan),
+            "hardware": encode(self.hardware),
+            "primitive_table_digest": encode(self.primitive_table_digest),
+            "optimization_mode": encode(self.optimization_mode),
+            "execution_stage": encode(self.execution_stage),
+            "sla": encode(self.sla),
+            "limits": encode(self.limits),
+            "workload": encode(self.workload),
+            "num_devices": encode(self.num_devices),
+            "pools": encode(self.pools),
+            "allow_solver_pd_split": encode(self.allow_solver_pd_split),
+            "ready_state": encode(self.ready_state),
+            "pd_transfer": encode(self.pd_transfer),
+            "pinned_parallel": encode(self.pinned_parallel),
+            "vision_accounting": encode(self.vision_accounting),
+            "provenance": encode(self.provenance),
+            "speculative_policy": encode(self.speculative_policy),
+            "parallel": encode(self.parallel),
+        }
+
 
 
 @dataclass(frozen=True, slots=True)
-class DeploymentOutcome:
-    """Honest solver deployment outcome separating feasible winners from infeasible/incomplete runs."""
-
+class _DeploymentOutcomeFields:
     status: OutcomeStatus
     deployment_mode: DeploymentMode
     actual_transfer_mode: str = "none"
@@ -712,40 +1044,103 @@ class DeploymentOutcome:
     physical_b_vram_max: int = 0
     configured_max_num_seqs: int = 0
     feasible_b_per_dp: int = 0
-    requested_concurrency: int | None = None
-    verified_ttft_ms: float | None = None
-    verified_tpot_ms: float | None = None
+    requested_concurrency: Slot[int] = EMPTY_SLOT
+    verified_ttft_ms: Metric[float] = Metric.unobserved()
+    verified_tpot_ms: Metric[float] = Metric.unobserved()
     ttft_availability: Literal["measured", "unconstrained", "unavailable"] = "measured"
     tpot_availability: Literal["measured", "unconstrained", "unavailable"] = "measured"
-    winner_case: Any | None = None
-    prefill_case: Any | None = None
-    decode_case: Any | None = None
-    capacity_receipt: Any | None = None
+    winner_case: Slot[Case] = EMPTY_SLOT
+    prefill_case: Slot[Case] = EMPTY_SLOT
+    decode_case: Slot[Case] = EMPTY_SLOT
+    capacity_receipt: Slot[MemoryCapacityReceipt] = EMPTY_SLOT
     search_coverage: tuple[tuple[str, int], ...] = ()
 
-    def __post_init__(self) -> None:
-        if self.status not in OUTCOME_STATUSES:
-            raise ModelingError(f"deployment_outcome_status_invalid:{self.status!r}")
-        mode = validate_deployment_mode(self.deployment_mode)
-        object.__setattr__(self, "deployment_mode", mode)
-        object.__setattr__(self, "verified_ttft_ms", _opt_pos_float(self.verified_ttft_ms, "outcome_ttft_invalid"))
-        object.__setattr__(self, "verified_tpot_ms", _opt_pos_float(self.verified_tpot_ms, "outcome_tpot_invalid"))
-        object.__setattr__(self, "physical_b_vram_max", _int_val(self.physical_b_vram_max, "outcome_b_vram_invalid", minimum=0))
-        object.__setattr__(self, "configured_max_num_seqs", _int_val(self.configured_max_num_seqs, "outcome_max_seqs_invalid", minimum=0))
-        object.__setattr__(self, "feasible_b_per_dp", _int_val(self.feasible_b_per_dp, "outcome_b_feasible_invalid", minimum=0))
-        if self.status != "feasible" and self.winner_case is not None:
-            raise ModelingError(f"deployment_outcome_winner_forbidden_for_status:{self.status}")
-        if self.status == "infeasible" and self.feasible_b_per_dp != 0:
-            raise ModelingError(f"deployment_outcome_infeasible_must_have_zero_batch:{self.feasible_b_per_dp}")
-        if mode == "pd_decode" and self.verified_ttft_ms is not None:
+
+@dataclass(frozen=True, slots=True, init=False)
+class DeploymentOutcome(_DeploymentOutcomeFields):
+    """Honest solver deployment outcome separating feasible winners from infeasible/incomplete runs."""
+
+    def __init__(
+        self,
+        status: OutcomeStatus,
+        deployment_mode: DeploymentMode,
+        actual_transfer_mode: str = 'none',
+        limiting_constraint: str = '',
+        physical_b_vram_max: int = 0,
+        configured_max_num_seqs: int = 0,
+        feasible_b_per_dp: int = 0,
+        requested_concurrency: Slot[int] = EMPTY_SLOT,
+        verified_ttft_ms: Metric[float] = Metric.unobserved(),
+        verified_tpot_ms: Metric[float] = Metric.unobserved(),
+        ttft_availability: Literal['measured', 'unconstrained', 'unavailable'] = 'measured',
+        tpot_availability: Literal['measured', 'unconstrained', 'unavailable'] = 'measured',
+        winner_case: Slot[Case] = EMPTY_SLOT,
+        prefill_case: Slot[Case] = EMPTY_SLOT,
+        decode_case: Slot[Case] = EMPTY_SLOT,
+        capacity_receipt: Slot[MemoryCapacityReceipt] = EMPTY_SLOT,
+        search_coverage: tuple[tuple[str, int], ...] = (),
+    ) -> None:
+        if status not in OUTCOME_STATUSES:
+            raise ModelingError(f"deployment_outcome_status_invalid:{status!r}")
+        mode = validate_deployment_mode(deployment_mode)
+        deployment_mode = mode
+        if verified_ttft_ms.status == "present":
+            verified_ttft_ms = Metric.present(_positive_float(verified_ttft_ms.value, "outcome_ttft_invalid"))
+        if verified_tpot_ms.status == "present":
+            verified_tpot_ms = Metric.present(_positive_float(verified_tpot_ms.value, "outcome_tpot_invalid"))
+        physical_b_vram_max = _int_val(physical_b_vram_max, "outcome_b_vram_invalid", minimum=NONNEGATIVE)
+        configured_max_num_seqs = _int_val(configured_max_num_seqs, "outcome_max_seqs_invalid", minimum=NONNEGATIVE)
+        feasible_b_per_dp = _int_val(feasible_b_per_dp, "outcome_b_feasible_invalid", minimum=NONNEGATIVE)
+        if status != "feasible" and winner_case.present:
+            raise ModelingError(f"deployment_outcome_winner_forbidden_for_status:{status}")
+        if status == "infeasible" and feasible_b_per_dp != 0:
+            raise ModelingError(f"deployment_outcome_infeasible_must_have_zero_batch:{feasible_b_per_dp}")
+        if mode == "pd_decode" and verified_ttft_ms.status == "present":
             raise ModelingError("deployment_outcome_pd_decode_ttft_must_be_none")
-        if mode == "pd_prefill" and self.verified_tpot_ms is not None:
+        if mode == "pd_prefill" and verified_tpot_ms.status == "present":
             raise ModelingError("deployment_outcome_pd_prefill_tpot_must_be_none")
-        object.__setattr__(
+        search_coverage = tuple((str(k), _int_val(v, "outcome_coverage_invalid", minimum=NONNEGATIVE)) for k, v in search_coverage)
+        _DeploymentOutcomeFields.__init__(
             self,
-            "search_coverage",
-            tuple((str(k), _int_val(v, "outcome_coverage_invalid", minimum=0)) for k, v in self.search_coverage),
+            status=status,
+            deployment_mode=deployment_mode,
+            actual_transfer_mode=actual_transfer_mode,
+            limiting_constraint=limiting_constraint,
+            physical_b_vram_max=physical_b_vram_max,
+            configured_max_num_seqs=configured_max_num_seqs,
+            feasible_b_per_dp=feasible_b_per_dp,
+            requested_concurrency=requested_concurrency,
+            verified_ttft_ms=verified_ttft_ms,
+            verified_tpot_ms=verified_tpot_ms,
+            ttft_availability=ttft_availability,
+            tpot_availability=tpot_availability,
+            winner_case=winner_case,
+            prefill_case=prefill_case,
+            decode_case=decode_case,
+            capacity_receipt=capacity_receipt,
+            search_coverage=search_coverage,
         )
+
+    def wire_fields(self, encode: WireEncoder) -> JsonObject:
+        return {
+            "status": encode(self.status),
+            "deployment_mode": encode(self.deployment_mode),
+            "actual_transfer_mode": encode(self.actual_transfer_mode),
+            "limiting_constraint": encode(self.limiting_constraint),
+            "physical_b_vram_max": encode(self.physical_b_vram_max),
+            "configured_max_num_seqs": encode(self.configured_max_num_seqs),
+            "feasible_b_per_dp": encode(self.feasible_b_per_dp),
+            "requested_concurrency": encode(self.requested_concurrency),
+            "verified_ttft_ms": encode(self.verified_ttft_ms),
+            "verified_tpot_ms": encode(self.verified_tpot_ms),
+            "ttft_availability": encode(self.ttft_availability),
+            "tpot_availability": encode(self.tpot_availability),
+            "winner_case": encode(self.winner_case),
+            "prefill_case": encode(self.prefill_case),
+            "decode_case": encode(self.decode_case),
+            "capacity_receipt": encode(self.capacity_receipt),
+            "search_coverage": encode(self.search_coverage),
+        }
 
 
 def _validate_pools_and_mode(contract: ScenarioContract) -> None:
@@ -754,31 +1149,31 @@ def _validate_pools_and_mode(contract: ScenarioContract) -> None:
     if any(not isinstance(p, PoolSpec) for p in pools):
         raise ModelingError("scenario_pools_invalid")
     if mode == "colocated":
-        if contract.ready_state is not None:
+        if contract.ready_state.present:
             raise ModelingError("colocated_forbids_ready_state_assumption")
-        if contract.pd_transfer is not None:
+        if contract.pd_transfer.present:
             raise ModelingError("colocated_forbids_pd_transfer_spec")
         if pools and (len(pools) != 1 or pools[0].role != "colocated"):
             raise ModelingError("colocated_requires_single_colocated_pool")
     elif mode == "pd_disaggregated":
         _validate_pd_disaggregated(contract)
     elif mode == "pd_prefill":
-        if contract.sla.tpot_ms is not None or contract.sla.itl_ms is not None:
+        if contract.sla.tpot_ms.present or contract.sla.itl_ms.present:
             raise ModelingError(
                 "pd_prefill_rejects_decode_sla:tpot_ms and itl_ms are not measurable at pd_prefill boundary"
             )
-        if contract.sla.ttft_ms is None:
+        if not contract.sla.ttft_ms.present:
             raise ModelingError("pd_prefill_requires_ttft_slo_ms")
-        if contract.ready_state is not None:
+        if contract.ready_state.present:
             raise ModelingError("pd_prefill_forbids_ready_state_assumption")
         if pools and (len(pools) != 1 or pools[0].role != "prefill"):
             raise ModelingError("pd_prefill_requires_single_prefill_pool")
     elif mode == "pd_decode":
-        if contract.ready_state is None:
+        if not contract.ready_state.present:
             raise ModelingError(
                 "pd_decode_requires_ready_state_assumption: specify ReadyStateAssumption(source, context_tokens, layout)"
             )
-        if contract.sla.ttft_ms is not None:
+        if contract.sla.ttft_ms.present:
             raise ModelingError(
                 "pd_decode_ttft_unavailable: prompt-arrival ttft_ms is unavailable in pd_decode mode (must be None)"
             )
@@ -788,8 +1183,9 @@ def _validate_pools_and_mode(contract: ScenarioContract) -> None:
 
 def _validate_pd_disaggregated(contract: ScenarioContract) -> None:
     pools = contract.pools
-    transfer = contract.pd_transfer or contract.lowering_plan.scheduling.pd_kv_transfer
-    if transfer is None:
+    transfer_slot = (contract.pd_transfer if contract.pd_transfer.present
+                     else contract.lowering_plan.scheduling.pd_kv_transfer)
+    if not transfer_slot.present:
         raise ModelingError(
             "pd_disaggregated_requires_transfer_spec: provide PdKvTransferSpec (blocking or layerwise_overlap)"
         )
@@ -803,13 +1199,14 @@ def _validate_pd_disaggregated(contract: ScenarioContract) -> None:
         p_pool, d_pool = p_pools[0], d_pools[0]
         if p_pool.device_ids and d_pool.device_ids and (set(p_pool.device_ids) & set(d_pool.device_ids)):
             raise ModelingError("pd_disaggregated_pools_must_be_physically_disjoint")
-        if contract.num_devices is not None and (p_pool.num_devices + d_pool.num_devices) > contract.num_devices:
+        if contract.num_devices.present and (p_pool.num_devices + d_pool.num_devices) > contract.num_devices.value:
             raise ModelingError("pd_disaggregated_pools_exceed_num_devices")
-    elif not (contract.allow_solver_pd_split and contract.num_devices is not None and contract.num_devices >= MIN_DISAGGREGATED_DEVICES):
+    elif not (contract.allow_solver_pd_split and contract.num_devices.present and contract.num_devices.value >= MIN_DISAGGREGATED_DEVICES):
         raise ModelingError(
             "pd_disaggregated_requires_pools_or_split_budget: provide two disjoint P/D PoolSpec entries "
             "or set allow_solver_pd_split=True with num_devices >= 2"
         )
+    transfer = transfer_slot.value
     for edge in transfer.layer_edges:
         if edge.source_abi_key != edge.dest_abi_key and not (edge.requires_repack or transfer.conversion_required):
             raise ModelingError(
@@ -858,8 +1255,8 @@ def _validate_domain_and_modes(contract: ScenarioContract) -> None:
             raise ModelingError(f"{stage.stage}_stage_forbids_rewrite_tracks:{plan.allowed_rewrite_tracks!r}")
         if plan.allowed_framework_rewrites and "framework" not in stage.allowed_rewrite_tracks:
             raise ModelingError(f"{stage.stage}_stage_forbids_framework_rewrites")
-    aux = contract.model.auxiliary
-    attached_drafts = tuple(d for d in (aux.mtp, aux.dspark) if d is not None) if aux else ()
+    aux = contract.model.auxiliary.value if contract.model.auxiliary.present else None
+    attached_drafts = tuple(d for d in (aux.mtp.value if aux.mtp.present else None, aux.dspark.value if aux.dspark.present else None) if d is not None) if aux else ()
     has_synthetic_draft = any(d.is_synthetic for d in attached_drafts)
     if has_synthetic_draft and contract.optimization_mode != "modeling":
         raise ModelingError(
@@ -867,10 +1264,10 @@ def _validate_domain_and_modes(contract: ScenarioContract) -> None:
             "actual_deployment_requires_real_speculative_checkpoint"
         )
     if has_synthetic_draft and (
-        contract.speculative_policy is None or not contract.speculative_policy.allow_synthetic_gqa
+        not contract.speculative_policy.present or not contract.speculative_policy.value.allow_synthetic_gqa
     ):
         raise ModelingError("scenario_synthetic_draft_requires_policy_opt_in")
-    policy = contract.speculative_policy
+    policy = contract.speculative_policy.value if contract.speculative_policy.present else None
     if policy is not None:
         if not isinstance(policy, SpeculativeWorkloadPolicy):
             raise ModelingError("scenario_speculative_policy_invalid")
@@ -888,7 +1285,7 @@ def _validate_domain_and_modes(contract: ScenarioContract) -> None:
         can_synthesize_gqa = (
             policy.allow_synthetic_gqa
             and contract.model.attention == "gqa"
-            and policy.spec_method in {None, "eagle3"}
+            and policy.spec_method == "eagle3"
         )
         if (
             policy.num_speculative_tokens
@@ -923,8 +1320,8 @@ def validate_scenario_contract(contract: ScenarioContract) -> None:
     ckpt_digest = contract.checkpoint.digest()
     if contract.quant_plan.checkpoint_digest and contract.quant_plan.checkpoint_digest != ckpt_digest:
         raise ModelingError("scenario_quant_plan_checkpoint_digest_mismatch")
-    if contract.num_devices is not None:
-        _int_val(contract.num_devices, "scenario_num_devices_invalid", minimum=1)
+    if contract.num_devices.present:
+        _int_val(contract.num_devices.value, "scenario_num_devices_invalid", minimum=POSITIVE)
     _validate_domain_and_modes(contract)
     _validate_pools_and_mode(contract)
 
@@ -933,142 +1330,192 @@ def _check_stack_capability(
     cap: StackCapabilitySpec,
     *,
     domain: WorkloadDomain,
-    work_unit: WorkUnitKind | None,
+    work_unit: Slot[WorkUnitKind],
     required_phases: Sequence[str],
-    hardware_backend: str | None,
-    checkpoint_format: str | None,
-    track: StackTrack | None,
+    hardware_backend: Slot[str],
+    checkpoint_format: Slot[str],
+    track: Slot[StackTrack],
     required_recipes: Sequence[str],
-) -> str | None:
+) -> Slot[str]:
     if not cap.supports_domain(domain):
-        return (
+        return Slot.of(
             f"stack_domain_mismatch:stack={cap.stack_id}:domain={domain}:"
             f"supported_domains={cap.supported_domains}"
         )
-    if work_unit is not None and not cap.supports_work_unit(work_unit):
-        return (
-            f"stack_work_unit_mismatch:stack={cap.stack_id}:work_unit={work_unit}:"
+    if work_unit.present and not cap.supports_work_unit(work_unit.value):
+        return Slot.of(
+            f"stack_work_unit_mismatch:stack={cap.stack_id}:work_unit={work_unit.value}:"
             f"supported_work_units={cap.supported_work_units}"
         )
     missing_phases = [p for p in required_phases if p not in cap.supported_phases]
     if missing_phases:
-        return f"stack_phase_unsupported:stack={cap.stack_id}:missing={missing_phases}"
-    if hardware_backend and hardware_backend.lower() not in cap.supported_hardware_backends:
-        return f"stack_hardware_unsupported:stack={cap.stack_id}:backend={hardware_backend}"
-    if checkpoint_format and checkpoint_format not in cap.supported_checkpoint_formats:
-        return f"stack_checkpoint_format_unsupported:stack={cap.stack_id}:format={checkpoint_format}"
-    if track and track not in cap.supported_tracks:
-        return f"stack_track_unsupported:stack={cap.stack_id}:track={track}"
+        return Slot.of(f"stack_phase_unsupported:stack={cap.stack_id}:missing={missing_phases}")
+    if (backend := hardware_backend.value_or("")) and backend.lower() not in cap.supported_hardware_backends:
+        return Slot.of(f"stack_hardware_unsupported:stack={cap.stack_id}:backend={hardware_backend.value}")
+    if (checkpoint := checkpoint_format.value_or("")) and checkpoint not in cap.supported_checkpoint_formats:
+        return Slot.of(f"stack_checkpoint_format_unsupported:stack={cap.stack_id}:format={checkpoint_format.value}")
+    if track.present and track.value not in cap.supported_tracks:
+        return Slot.of(f"stack_track_unsupported:stack={cap.stack_id}:track={track.value}")
     missing_recipes = [r for r in required_recipes if r not in cap.supported_recipe_ids]
     if missing_recipes:
-        return f"stack_recipes_unsupported:stack={cap.stack_id}:missing={missing_recipes}"
-    return None
+        return Slot.of(f"stack_recipes_unsupported:stack={cap.stack_id}:missing={missing_recipes}")
+    return EMPTY_SLOT
 
 
 def resolve_default_stack_for_domain(
     domain: WorkloadDomain,
     *,
-    work_unit: WorkUnitKind | None = None,
+    work_unit: Slot[WorkUnitKind] = EMPTY_SLOT,
     available_stacks: Sequence[StackCapabilitySpec] = (),
-    requested_stack: str | None = None,
-    domain_defaults: Mapping[WorkloadDomain, str] | None = None,
+    requested_stack: Slot[str] = EMPTY_SLOT,
+    domain_defaults: Slot[Mapping[WorkloadDomain, str]] = EMPTY_SLOT,
     required_phases: Sequence[str] = (),
-    hardware_backend: str | None = None,
-    checkpoint_format: str | None = None,
-    track: StackTrack | None = None,
+    hardware_backend: Slot[str] = EMPTY_SLOT,
+    checkpoint_format: Slot[str] = EMPTY_SLOT,
+    track: Slot[StackTrack] = EMPTY_SLOT,
     required_recipes: Sequence[str] = (),
 ) -> str:
     """Resolve and capability-check a runtime stack ID for ``domain`` without vendor hardcoding."""
     if domain not in WORKLOAD_DOMAINS:
         raise ModelingError(f"workload_domain_invalid:{domain!r}")
-    if work_unit is not None:
-        if work_unit not in WORK_UNIT_KINDS:
-            raise ModelingError(f"work_unit_kind_invalid:{work_unit!r}")
-        if work_unit not in DOMAIN_WORK_UNITS[domain]:
+    if work_unit.present:
+        if work_unit.value not in WORK_UNIT_KINDS:
+            raise ModelingError(f"work_unit_kind_invalid:{work_unit.value!r}")
+        if work_unit.value not in DOMAIN_WORK_UNITS[domain]:
             raise ModelingError(
-                f"workload_domain_work_unit_mismatch:domain={domain}:work_unit={work_unit}"
+                f"workload_domain_work_unit_mismatch:domain={domain}:work_unit={work_unit.value}"
             )
     by_id = {cap.stack_id: cap for cap in available_stacks}
-    check_kwargs: dict[str, Any] = {
-        "domain": domain,
-        "work_unit": work_unit,
-        "required_phases": required_phases,
-        "hardware_backend": hardware_backend,
-        "checkpoint_format": checkpoint_format,
-        "track": track,
-        "required_recipes": required_recipes,
-    }
-    if requested_stack is not None:
-        req = _req_str(requested_stack, "requested_stack_invalid")
+    def check(capability: StackCapabilitySpec) -> Slot[str]:
+        return _check_stack_capability(
+            capability, domain=domain, work_unit=work_unit, required_phases=required_phases,
+            hardware_backend=hardware_backend, checkpoint_format=checkpoint_format,
+            track=track, required_recipes=required_recipes,
+        )
+
+    if requested_stack.present:
+        req = _req_str(requested_stack.value, "requested_stack_invalid")
         if by_id:
             if req not in by_id:
                 raise ModelingError(f"stack_not_registered:{req}:available={sorted(by_id)}")
-            if err := _check_stack_capability(by_id[req], **check_kwargs):
-                raise ModelingError(err)
+            if (err := check(by_id[req])).present:
+                raise ModelingError(err.value)
         return req
-    preferred = domain_defaults.get(domain) if domain_defaults else None
+    preferred = domain_defaults.value.get(domain) if domain_defaults.present else None
     if preferred is not None:
         if by_id:
             if preferred not in by_id:
                 raise ModelingError(f"default_stack_not_registered:{preferred}:domain={domain}")
-            if err := _check_stack_capability(by_id[preferred], **check_kwargs):
-                raise ModelingError(err)
+            if (err := check(by_id[preferred])).present:
+                raise ModelingError(err.value)
         return preferred
     for cap in available_stacks:
-        if _check_stack_capability(cap, **check_kwargs) is None:
+        if not check(cap).present:
             return cap.stack_id
     raise ModelingError(
-        f"no_compatible_stack_for_domain:domain={domain}:work_unit={work_unit}:"
+        f"no_compatible_stack_for_domain:domain={domain}:work_unit={(work_unit.value if work_unit.present else None)}:"
         f"available={[cap.stack_id for cap in available_stacks]}"
     )
 
 
 BoundScope = Literal["current_op", "global_pre_lowering"]
-BOUND_SCOPES = frozenset(get_args(BoundScope))
+BOUND_SCOPES = frozenset(literal_names(BoundScope))
 EngineeringAttributionCategory = Literal["tune", "framework_integration", "extend_abi", "new_op", "unresolved"]
-ENGINEERING_ATTRIBUTION_CATEGORIES = frozenset(get_args(EngineeringAttributionCategory))
+ENGINEERING_ATTRIBUTION_CATEGORIES = frozenset(literal_names(EngineeringAttributionCategory))
 
 @dataclass(frozen=True, slots=True)
-class EngineeringAttributionRecord:
-    """One-way read-only post-witness ABI engineering attribution entry."""
+class _EngineeringAttributionRecordFields:
     region_id: str
     category: EngineeringAttributionCategory
     attributed_gain_ns: int
     abi_query_key: str = ""
     detail: str = ""
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "region_id", _req_str(self.region_id, "attribution_region_id_required"))
-        if self.category not in ENGINEERING_ATTRIBUTION_CATEGORIES or not isinstance(self.abi_query_key, str) or not isinstance(self.detail, str):
-            raise ModelingError(f"attribution_field_invalid:{self.category!r}")
-        object.__setattr__(self, "attributed_gain_ns", _int_val(self.attributed_gain_ns, "attribution_gain_invalid", minimum=0))
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class EngineeringAttributionRecord(_EngineeringAttributionRecordFields):
+    """One-way read-only post-witness ABI engineering attribution entry."""
+
+    def __init__(
+        self,
+        region_id: str,
+        category: EngineeringAttributionCategory,
+        attributed_gain_ns: int,
+        abi_query_key: str = '',
+        detail: str = '',
+    ) -> None:
+        region_id = _req_str(region_id, "attribution_region_id_required")
+        if category not in ENGINEERING_ATTRIBUTION_CATEGORIES or not isinstance(abi_query_key, str) or not isinstance(detail, str):
+            raise ModelingError(f"attribution_field_invalid:{category!r}")
+        attributed_gain_ns = _int_val(attributed_gain_ns, "attribution_gain_invalid", minimum=NONNEGATIVE)
+        _EngineeringAttributionRecordFields.__init__(
+            self,
+            region_id=region_id,
+            category=category,
+            attributed_gain_ns=attributed_gain_ns,
+            abi_query_key=abi_query_key,
+            detail=detail,
+        )
 
 @dataclass(frozen=True, slots=True)
-class DualTrackBoundSummary:
-    """Separated pre-lowering, current-op, witness, and observed bounds (zero clamping)."""
+class _DualTrackBoundSummaryFields:
     t_sim_ns: int
     l_global_ns: int
     l_cur_ship_ns: int
     l_cur_fused_ns: int
     u_cur_ns: int
     u_fused_ns: int
-    t_obs_ns: int | None = None
+    t_obs_ns: Metric[int] = Metric.unobserved()
     bound_scope: BoundScope = "global_pre_lowering"
     attributions: tuple[EngineeringAttributionRecord, ...] = ()
-    def __post_init__(self) -> None:
-        for name in ("t_sim_ns", "l_global_ns", "l_cur_ship_ns", "l_cur_fused_ns", "u_cur_ns", "u_fused_ns"):
-            object.__setattr__(self, name, _int_val(getattr(self, name), f"dual_track_{name}_invalid", minimum=0))
-        if self.t_obs_ns is not None:
-            object.__setattr__(self, "t_obs_ns", _int_val(self.t_obs_ns, "dual_track_t_obs_ns_invalid", minimum=0))
-        attrs = tuple(self.attributions)
-        if self.bound_scope not in BOUND_SCOPES or any(not isinstance(item, EngineeringAttributionRecord) for item in attrs):
-            raise ModelingError(f"dual_track_contract_invalid:{self.bound_scope!r}")
-        object.__setattr__(self, "attributions", attrs)
-        if not (self.l_global_ns <= self.l_cur_ship_ns <= self.u_cur_ns <= self.t_sim_ns):
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class DualTrackBoundSummary(_DualTrackBoundSummaryFields):
+    """Separated pre-lowering, current-op, witness, and observed bounds (zero clamping)."""
+
+    def __init__(
+        self,
+        t_sim_ns: int,
+        l_global_ns: int,
+        l_cur_ship_ns: int,
+        l_cur_fused_ns: int,
+        u_cur_ns: int,
+        u_fused_ns: int,
+        t_obs_ns: Metric[int] = Metric.unobserved(),
+        bound_scope: BoundScope = 'global_pre_lowering',
+        attributions: tuple[EngineeringAttributionRecord, ...] = (),
+    ) -> None:
+        _int_val(t_sim_ns, "dual_track_t_sim_ns_invalid", minimum=NONNEGATIVE)
+        _int_val(l_global_ns, "dual_track_l_global_ns_invalid", minimum=NONNEGATIVE)
+        _int_val(l_cur_ship_ns, "dual_track_l_cur_ship_ns_invalid", minimum=NONNEGATIVE)
+        _int_val(l_cur_fused_ns, "dual_track_l_cur_fused_ns_invalid", minimum=NONNEGATIVE)
+        _int_val(u_cur_ns, "dual_track_u_cur_ns_invalid", minimum=NONNEGATIVE)
+        _int_val(u_fused_ns, "dual_track_u_fused_ns_invalid", minimum=NONNEGATIVE)
+        if t_obs_ns.status == "present":
+            _int_val(t_obs_ns.value, "dual_track_t_obs_ns_invalid", minimum=NONNEGATIVE)
+        attrs = tuple(attributions)
+        if bound_scope not in BOUND_SCOPES or any(not isinstance(item, EngineeringAttributionRecord) for item in attrs):
+            raise ModelingError(f"dual_track_contract_invalid:{bound_scope!r}")
+        attributions = attrs
+        if not (l_global_ns <= l_cur_ship_ns <= u_cur_ns <= t_sim_ns):
             raise ModelingError("dual_track_left_chain_violated")
-        if not (self.l_global_ns <= self.l_cur_fused_ns <= self.u_fused_ns <= self.u_cur_ns):
+        if not (l_global_ns <= l_cur_fused_ns <= u_fused_ns <= u_cur_ns):
             raise ModelingError("dual_track_right_chain_violated")
-        if sum(item.attributed_gain_ns for item in attrs) != self.t_sim_ns - self.u_fused_ns:
+        if sum(item.attributed_gain_ns for item in attrs) != t_sim_ns - u_fused_ns:
             raise ModelingError("dual_track_attribution_conservation_violated")
+        _DualTrackBoundSummaryFields.__init__(
+            self,
+            t_sim_ns=t_sim_ns,
+            l_global_ns=l_global_ns,
+            l_cur_ship_ns=l_cur_ship_ns,
+            l_cur_fused_ns=l_cur_fused_ns,
+            u_cur_ns=u_cur_ns,
+            u_fused_ns=u_fused_ns,
+            t_obs_ns=t_obs_ns,
+            bound_scope=bound_scope,
+            attributions=attributions,
+        )
     @property
     def gap_global_ns(self) -> int: return self.t_sim_ns - self.l_global_ns
     @property
@@ -1076,53 +1523,74 @@ class DualTrackBoundSummary:
     @property
     def gap_witness_fused_ns(self) -> int: return self.t_sim_ns - self.u_fused_ns
     @property
-    def gap_sim_vs_obs_ns(self) -> int | None: return None if self.t_obs_ns is None else self.t_obs_ns - self.t_sim_ns
+    def gap_sim_vs_obs_ns(self) -> Metric[int]:
+        if self.t_obs_ns.status == "present":
+            return Metric.present(self.t_obs_ns.value - self.t_sim_ns)
+        return Metric(self.t_obs_ns.status, ())
     @property
     def fusion_breakthrough_ns(self) -> int: return max(0, self.l_cur_ship_ns - self.u_fused_ns)
+
+    def wire_fields(self, encode: WireEncoder) -> JsonObject:
+        return {
+            "t_sim_ns": encode(self.t_sim_ns),
+            "l_global_ns": encode(self.l_global_ns),
+            "l_cur_ship_ns": encode(self.l_cur_ship_ns),
+            "l_cur_fused_ns": encode(self.l_cur_fused_ns),
+            "u_cur_ns": encode(self.u_cur_ns),
+            "u_fused_ns": encode(self.u_fused_ns),
+            "t_obs_ns": encode(self.t_obs_ns),
+            "bound_scope": encode(self.bound_scope),
+            "attributions": encode(self.attributions),
+        }
 
 
 _MLA_ATTENTION_KINDS = frozenset({"mla", "mla_dsa", "dsa"})
 _WINDOW_FALLBACK_ATTENTION_KINDS = frozenset({"mla", "mla_dsa", "dsa", "swa"})
-_GEOMETRY_NONNEG_FIELDS = (
-    "layer_index", "hidden_size", "num_heads", "num_kv_heads",
-    "local_q_heads", "local_kv_heads", "head_dim", "v_head_dim",
-    "q_lora_rank", "kv_lora_rank", "qk_rope_head_dim", "qk_nope_head_dim",
-    "intermediate_size", "moe_intermediate_size", "num_routed_experts",
-    "num_experts_per_tok", "num_shared_experts", "shared_expert_intermediate_size",
-    "linear_num_key_heads", "linear_num_value_heads", "linear_key_head_dim",
-    "linear_value_head_dim", "linear_conv_kernel_dim",
-    "index_n_heads", "index_head_dim", "index_topk", "sliding_window",
-)
-_GEOMETRY_PARALLEL_FIELDS = ("tp", "ep", "dp", "pp", "dcp", "pcp")
 
 
 @dataclass(frozen=True, slots=True)
-class PhysicalFeasibilityVerdict:
-    """Pure hardware physical feasibility verdict (zero software-ABI checks, zero SRAM clamping)."""
-
+class _PhysicalFeasibilityVerdictFields:
     feasible: bool
     reason_code: str = ""
     detail: str = ""
     required_sram_bytes: int = 0
     available_sram_bytes: int = 0
 
-    def __post_init__(self) -> None:
-        if not isinstance(self.feasible, bool):
-            raise ValueError(f"physical_feasibility_feasible_must_be_bool:{type(self.feasible).__name__}")
-        if not isinstance(self.reason_code, str) or not isinstance(self.detail, str):
+
+@dataclass(frozen=True, slots=True, init=False)
+class PhysicalFeasibilityVerdict(_PhysicalFeasibilityVerdictFields):
+    """Pure hardware physical feasibility verdict (zero software-ABI checks, zero SRAM clamping)."""
+
+    def __init__(
+        self,
+        feasible: bool,
+        reason_code: str = '',
+        detail: str = '',
+        required_sram_bytes: int = 0,
+        available_sram_bytes: int = 0,
+    ) -> None:
+        if not isinstance(feasible, bool):
+            raise ValueError(f"physical_feasibility_feasible_must_be_bool:{type(feasible).__name__}")
+        if not isinstance(reason_code, str) or not isinstance(detail, str):
             raise ValueError("physical_feasibility_text_fields_must_be_str")
-        req = _int_val(self.required_sram_bytes, "physical_feasibility_required_sram_invalid", minimum=0)
-        avail = _int_val(self.available_sram_bytes, "physical_feasibility_available_sram_invalid", minimum=0)
-        object.__setattr__(self, "required_sram_bytes", req)
-        object.__setattr__(self, "available_sram_bytes", avail)
-        if avail > 0 and req > avail and self.feasible:
+        req = _int_val(required_sram_bytes, "physical_feasibility_required_sram_invalid", minimum=NONNEGATIVE)
+        avail = _int_val(available_sram_bytes, "physical_feasibility_available_sram_invalid", minimum=NONNEGATIVE)
+        required_sram_bytes = req
+        available_sram_bytes = avail
+        if avail > 0 and req > avail and feasible:
             raise ValueError("physical_feasibility_sram_overflow_must_be_infeasible")
+        _PhysicalFeasibilityVerdictFields.__init__(
+            self,
+            feasible=feasible,
+            reason_code=reason_code,
+            detail=detail,
+            required_sram_bytes=required_sram_bytes,
+            available_sram_bytes=available_sram_bytes,
+        )
 
 
 @dataclass(frozen=True, slots=True)
-class ResolvedLayerGeometry:
-    """Single-source normalized layer geometry derived from ``ModelSpec``, ``LayerPlan``, and ``ParallelSpec``."""
-
+class _ResolvedLayerGeometryFields:
     layer_index: int
     attention_type: str
     ffn_type: str
@@ -1159,26 +1627,135 @@ class ResolvedLayerGeometry:
     dcp: int
     pcp: int
 
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "attention_type", _req_str(self.attention_type, "layer_geometry_attention_required"))
-        object.__setattr__(self, "ffn_type", _req_str(self.ffn_type, "layer_geometry_ffn_required"))
-        for fname in _GEOMETRY_NONNEG_FIELDS:
-            object.__setattr__(self, fname, _int_val(getattr(self, fname), f"layer_geometry_{fname}_invalid", minimum=0))
-        for fname in _GEOMETRY_PARALLEL_FIELDS:
-            object.__setattr__(self, fname, _int_val(getattr(self, fname), f"layer_geometry_{fname}_invalid", minimum=1))
+
+@dataclass(frozen=True, slots=True, init=False)
+class ResolvedLayerGeometry(_ResolvedLayerGeometryFields):
+    """Single-source normalized layer geometry derived from ``ModelSpec``, ``LayerPlan``, and ``ParallelSpec``."""
+
+    def __init__(
+        self,
+        layer_index: int,
+        attention_type: str,
+        ffn_type: str,
+        hidden_size: int,
+        num_heads: int,
+        num_kv_heads: int,
+        local_q_heads: int,
+        local_kv_heads: int,
+        head_dim: int,
+        v_head_dim: int,
+        q_lora_rank: int,
+        kv_lora_rank: int,
+        qk_rope_head_dim: int,
+        qk_nope_head_dim: int,
+        intermediate_size: int,
+        moe_intermediate_size: int,
+        num_routed_experts: int,
+        num_experts_per_tok: int,
+        num_shared_experts: int,
+        shared_expert_intermediate_size: int,
+        linear_num_key_heads: int,
+        linear_num_value_heads: int,
+        linear_key_head_dim: int,
+        linear_value_head_dim: int,
+        linear_conv_kernel_dim: int,
+        index_n_heads: int,
+        index_head_dim: int,
+        index_topk: int,
+        sliding_window: int,
+        tp: int,
+        ep: int,
+        dp: int,
+        pp: int,
+        dcp: int,
+        pcp: int,
+    ) -> None:
+        attention_type = _req_str(attention_type, "layer_geometry_attention_required")
+        ffn_type = _req_str(ffn_type, "layer_geometry_ffn_required")
+        _int_val(layer_index, "layer_geometry_layer_index_invalid", minimum=NONNEGATIVE)
+        _int_val(hidden_size, "layer_geometry_hidden_size_invalid", minimum=NONNEGATIVE)
+        _int_val(num_heads, "layer_geometry_num_heads_invalid", minimum=NONNEGATIVE)
+        _int_val(num_kv_heads, "layer_geometry_num_kv_heads_invalid", minimum=NONNEGATIVE)
+        _int_val(local_q_heads, "layer_geometry_local_q_heads_invalid", minimum=NONNEGATIVE)
+        _int_val(local_kv_heads, "layer_geometry_local_kv_heads_invalid", minimum=NONNEGATIVE)
+        _int_val(head_dim, "layer_geometry_head_dim_invalid", minimum=NONNEGATIVE)
+        _int_val(v_head_dim, "layer_geometry_v_head_dim_invalid", minimum=NONNEGATIVE)
+        _int_val(q_lora_rank, "layer_geometry_q_lora_rank_invalid", minimum=NONNEGATIVE)
+        _int_val(kv_lora_rank, "layer_geometry_kv_lora_rank_invalid", minimum=NONNEGATIVE)
+        _int_val(qk_rope_head_dim, "layer_geometry_qk_rope_head_dim_invalid", minimum=NONNEGATIVE)
+        _int_val(qk_nope_head_dim, "layer_geometry_qk_nope_head_dim_invalid", minimum=NONNEGATIVE)
+        _int_val(intermediate_size, "layer_geometry_intermediate_size_invalid", minimum=NONNEGATIVE)
+        _int_val(moe_intermediate_size, "layer_geometry_moe_intermediate_size_invalid", minimum=NONNEGATIVE)
+        _int_val(num_routed_experts, "layer_geometry_num_routed_experts_invalid", minimum=NONNEGATIVE)
+        _int_val(num_experts_per_tok, "layer_geometry_num_experts_per_tok_invalid", minimum=NONNEGATIVE)
+        _int_val(num_shared_experts, "layer_geometry_num_shared_experts_invalid", minimum=NONNEGATIVE)
+        _int_val(shared_expert_intermediate_size, "layer_geometry_shared_expert_intermediate_size_invalid", minimum=NONNEGATIVE)
+        _int_val(linear_num_key_heads, "layer_geometry_linear_num_key_heads_invalid", minimum=NONNEGATIVE)
+        _int_val(linear_num_value_heads, "layer_geometry_linear_num_value_heads_invalid", minimum=NONNEGATIVE)
+        _int_val(linear_key_head_dim, "layer_geometry_linear_key_head_dim_invalid", minimum=NONNEGATIVE)
+        _int_val(linear_value_head_dim, "layer_geometry_linear_value_head_dim_invalid", minimum=NONNEGATIVE)
+        _int_val(linear_conv_kernel_dim, "layer_geometry_linear_conv_kernel_dim_invalid", minimum=NONNEGATIVE)
+        _int_val(index_n_heads, "layer_geometry_index_n_heads_invalid", minimum=NONNEGATIVE)
+        _int_val(index_head_dim, "layer_geometry_index_head_dim_invalid", minimum=NONNEGATIVE)
+        _int_val(index_topk, "layer_geometry_index_topk_invalid", minimum=NONNEGATIVE)
+        _int_val(sliding_window, "layer_geometry_sliding_window_invalid", minimum=NONNEGATIVE)
+        _int_val(tp, "layer_geometry_tp_invalid", minimum=POSITIVE)
+        _int_val(ep, "layer_geometry_ep_invalid", minimum=POSITIVE)
+        _int_val(dp, "layer_geometry_dp_invalid", minimum=POSITIVE)
+        _int_val(pp, "layer_geometry_pp_invalid", minimum=POSITIVE)
+        _int_val(dcp, "layer_geometry_dcp_invalid", minimum=POSITIVE)
+        _int_val(pcp, "layer_geometry_pcp_invalid", minimum=POSITIVE)
+        _ResolvedLayerGeometryFields.__init__(
+            self,
+            layer_index=layer_index,
+            attention_type=attention_type,
+            ffn_type=ffn_type,
+            hidden_size=hidden_size,
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
+            local_q_heads=local_q_heads,
+            local_kv_heads=local_kv_heads,
+            head_dim=head_dim,
+            v_head_dim=v_head_dim,
+            q_lora_rank=q_lora_rank,
+            kv_lora_rank=kv_lora_rank,
+            qk_rope_head_dim=qk_rope_head_dim,
+            qk_nope_head_dim=qk_nope_head_dim,
+            intermediate_size=intermediate_size,
+            moe_intermediate_size=moe_intermediate_size,
+            num_routed_experts=num_routed_experts,
+            num_experts_per_tok=num_experts_per_tok,
+            num_shared_experts=num_shared_experts,
+            shared_expert_intermediate_size=shared_expert_intermediate_size,
+            linear_num_key_heads=linear_num_key_heads,
+            linear_num_value_heads=linear_num_value_heads,
+            linear_key_head_dim=linear_key_head_dim,
+            linear_value_head_dim=linear_value_head_dim,
+            linear_conv_kernel_dim=linear_conv_kernel_dim,
+            index_n_heads=index_n_heads,
+            index_head_dim=index_head_dim,
+            index_topk=index_topk,
+            sliding_window=sliding_window,
+            tp=tp,
+            ep=ep,
+            dp=dp,
+            pp=pp,
+            dcp=dcp,
+            pcp=pcp,
+        )
 
 
-def _find_layer_plan(model: ModelSpec, layer_idx: int) -> LayerPlan | None:
+def _find_layer_plan(model: ModelSpec, layer_idx: int) -> Slot[LayerPlan]:
     plans = model.layer_plans
     if not plans:
         if model.layers > 0 and layer_idx >= model.layers:
             raise ModelingError(f"layer_index_out_of_range:{layer_idx}:layers={model.layers}")
-        return None
+        return EMPTY_SLOT
     if layer_idx < len(plans) and plans[layer_idx].index == layer_idx:
-        return plans[layer_idx]
+        return Slot.of(plans[layer_idx])
     for plan in plans:
         if plan.index == layer_idx:
-            return plan
+            return Slot.of(plan)
     raise ModelingError(f"layer_index_out_of_range:{layer_idx}:plans={len(plans)}")
 
 
@@ -1188,8 +1765,8 @@ def resolve_layer_geometry(
     layer_idx: int,
 ) -> ResolvedLayerGeometry:
     """Resolve authoritative per-layer geometry from ``ModelSpec`` and ``ParallelSpec``."""
-    idx = _int_val(layer_idx, "layer_geometry_index_invalid", minimum=0)
-    lp = _find_layer_plan(model, idx)
+    idx = _int_val(layer_idx, "layer_geometry_index_invalid", minimum=NONNEGATIVE)
+    lp = layer_slot.value if (layer_slot := _find_layer_plan(model, idx)).present else None
     attention_type = str((lp.attention if lp is not None and lp.attention else model.attention) or "gqa").strip().lower()
     ffn_type = str((lp.ffn if lp is not None and lp.ffn else model.ffn) or "dense").strip().lower()
 
@@ -1200,8 +1777,8 @@ def resolve_layer_geometry(
     dcp = max(1, int(parallel.dcp))
     pcp = max(1, int(parallel.pcp))
 
-    use_mla_fallback = model.mla is not None and (lp is None or attention_type in _MLA_ATTENTION_KINDS)
-    mla = model.mla if use_mla_fallback else None
+    use_mla_fallback = model.mla.present and (lp is None or attention_type in _MLA_ATTENTION_KINDS)
+    mla = (model.mla.value if model.mla.present else None) if use_mla_fallback else None
     q_lora_rank = int(lp.q_lora_rank) if (lp is not None and lp.q_lora_rank > 0) else (int(mla.q_lora_rank) if mla is not None else 0)
     kv_lora_rank = int(lp.kv_lora_rank) if (lp is not None and lp.kv_lora_rank > 0) else (int(mla.kv_lora_rank) if mla is not None else 0)
     qk_nope_head_dim = int(lp.qk_nope_head_dim) if (lp is not None and lp.qk_nope_head_dim > 0) else (int(mla.qk_nope_head_dim) if mla is not None else 0)
@@ -1254,13 +1831,13 @@ def resolve_layer_geometry(
         shared_experts = 0
         shared_inter = 0
 
-    allow_mla_idx = mla is not None and (lp is None or lp.indexer)
-    index_n_heads = int(lp.index_heads) if (lp is not None and lp.index_heads > 0) else (int(mla.index_n_heads) if allow_mla_idx else 0)
-    index_head_dim = int(lp.index_dim) if (lp is not None and lp.index_dim > 0) else (int(mla.index_head_dim) if allow_mla_idx else 0)
-    index_topk = int(lp.index_topk) if (lp is not None and lp.index_topk > 0) else (int(mla.index_topk) if allow_mla_idx else 0)
+    idx_mla = mla if lp is None or lp.indexer else None
+    index_n_heads = int(lp.index_heads) if (lp is not None and lp.index_heads > 0) else (int(idx_mla.index_n_heads) if idx_mla is not None else 0)
+    index_head_dim = int(lp.index_dim) if (lp is not None and lp.index_dim > 0) else (int(idx_mla.index_head_dim) if idx_mla is not None else 0)
+    index_topk = int(lp.index_topk) if (lp is not None and lp.index_topk > 0) else (int(idx_mla.index_topk) if idx_mla is not None else 0)
     sliding_window = int(lp.window) if (lp is not None and lp.window > 0) else (
-        int(model.mla.sliding_window)
-        if (model.mla is not None and (lp is None or attention_type in _WINDOW_FALLBACK_ATTENTION_KINDS))
+        int(model.mla.value.sliding_window)
+        if (model.mla.present and (lp is None or attention_type in _WINDOW_FALLBACK_ATTENTION_KINDS))
         else 0
     )
 
@@ -1394,7 +1971,7 @@ class MacroWallTrigger:
     tradeoff_direction: str
     recommended_actions: tuple[str, ...]
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> JsonObject:
         return {
             "wall_kind": self.wall_kind,
             "tpot_ms": round(float(self.tpot_ms), 3),
@@ -1403,7 +1980,7 @@ class MacroWallTrigger:
             "hbm_headroom_gib": round(float(self.hbm_headroom_gib), 2),
             "hbm_utilization_pct": round(float(self.hbm_utilization_pct), 1),
             "tradeoff_direction": self.tradeoff_direction,
-            "recommended_actions": list(self.recommended_actions),
+            "recommended_actions": [action for action in self.recommended_actions],
         }
 
 

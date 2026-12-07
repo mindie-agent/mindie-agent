@@ -21,11 +21,15 @@
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
 import re
-from typing import Any, Mapping, Sequence
-from .anomaly_discovery import KernelEvent
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from mindie_agent.contracts.cann_op_taxonomy import classify_cann_op
 from mindie_agent.profiler.sources.events import Event, Observation
+
+from .anomaly_discovery import KernelEvent
 
 ADVISOR_SCHEMA = "mindie-profile-advisor/1"
 
@@ -148,6 +152,8 @@ def _ms(ns: int | float | None) -> float:
 
 def _is_hccl_schedule_aicpu_name(op_type: str, name: str) -> bool:
     """Return True iff the kernel name matches a known HCCL AI_CPU schedule controller."""
+    if classify_cann_op(name, op_type).family == "HCCL_AICPU_Sched":
+        return True
     for raw in (op_type, name):
         base = re.sub(r"_\d+$", "", raw.strip())
         if base.replace("_", "").casefold() in HCCL_AICPU_SCHEDULE_KERNELS:

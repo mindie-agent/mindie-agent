@@ -23,10 +23,11 @@ from __future__ import annotations
 
 import math
 from bisect import bisect_left
-from collections.abc import Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import NamedTuple
 
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.schema.common import ModelingError
 
 DEFAULT_SECTOR_BYTES = 32
@@ -49,7 +50,7 @@ def _align_up(value: int, alignment: int) -> int:
 
 
 def _merge_byte_intervals(
-    intervals: Sequence[tuple[int, int]],
+    intervals: Iterable[tuple[int, int]],
 ) -> tuple[tuple[int, int], ...]:
     cleaned = [(lo, hi) for lo, hi in intervals if hi > lo]
     if not cleaned:
@@ -131,7 +132,7 @@ class AddressRun:
     row_bytes: int
     stride_bytes: int
     layout: str = "contiguous"
-    proven_alias_group: str | None = None
+    proven_alias_group: Slot[str] = EMPTY_SLOT
 
     def __post_init__(self) -> None:
         if self.base_byte < 0 or self.rows < 0 or self.row_bytes < 0 or self.stride_bytes < 0:
@@ -139,7 +140,7 @@ class AddressRun:
 
     @classmethod
     def from_gm_gap(cls, base_byte: int, rows: int, row_bytes: int, gap_bytes: int, *,
-                    layout: str = "contiguous", proven_alias_group: str | None = None) -> AddressRun:
+                    layout: str = "contiguous", proven_alias_group: Slot[str] = EMPTY_SLOT) -> AddressRun:
         """Convert a signed DataCopyPad GM gap into a byte stride."""
         return cls(base_byte, rows, row_bytes, row_bytes + gap_bytes, layout, proven_alias_group)
 
@@ -277,7 +278,7 @@ class PeriodicSectorRun:
 
 
 def _aligned_intervals_bytes(
-    intervals: tuple[tuple[int, int], ...], line_bytes: int,
+    intervals: Sequence[tuple[int, int]], line_bytes: int,
 ) -> int:
     """Exact byte span of sorted disjoint intervals rounded outward to ``line_bytes``."""
     if not intervals:
@@ -325,17 +326,18 @@ def _merge_interval_slices(
 def _plan_canonical_list_merge(
     left: list[tuple[int, int]],
     right: tuple[tuple[int, int], ...],
-    left_fp: int | None,
-    line_bytes: int | None,
-) -> tuple[int, int, list[tuple[int, int]], int | None]:
+    left_fp: Slot[int],
+    alignment: Slot[int],
+) -> tuple[int, int, list[tuple[int, int]], Slot[int]]:
     """Plan an in-place slice merge into canonical ``left`` and incremental ``line_bytes`` footprint."""
     if not right:
-        fp = (None if line_bytes is None
-              else (_aligned_intervals_bytes(left, line_bytes) if left_fp is None else left_fp))
+        fp = left_fp if alignment.present else EMPTY_SLOT
+        if alignment.present and not fp.present:
+            fp = Slot.of(_aligned_intervals_bytes(left, alignment.value))
         return 0, 0, [], fp
     nl = len(left)
     if not nl:
-        fp = None if line_bytes is None else _aligned_intervals_bytes(right, line_bytes)
+        fp = Slot.of(_aligned_intervals_bytes(right, alignment.value)) if alignment.present else EMPTY_SLOT
         return 0, 0, list(right), fp
     r_min, r_max = right[0][0], right[-1][1]
     if left[-1][1] < r_min:
@@ -351,11 +353,12 @@ def _plan_canonical_list_merge(
         hi_idx = bisect_left(left, (r_max + 1, 0), lo_idx)
         sub_left = left[lo_idx:hi_idx]
         merged_mid = list(right) if not sub_left else _merge_interval_slices(sub_left, right)
-    if line_bytes is None:
-        return lo_idx, hi_idx, merged_mid, None
-    if left_fp is None:
+    if not alignment.present:
+        return lo_idx, hi_idx, merged_mid, EMPTY_SLOT
+    line_bytes = alignment.value
+    if not left_fp.present:
         full = left[:lo_idx] + merged_mid + left[hi_idx:]
-        return lo_idx, hi_idx, merged_mid, _aligned_intervals_bytes(full, line_bytes)
+        return lo_idx, hi_idx, merged_mid, Slot.of(_aligned_intervals_bytes(full, line_bytes))
     lo_fp = bisect_left(left, (max(0, r_min - line_bytes), 0))
     if lo_fp > 0 and left[lo_fp - 1][1] + line_bytes >= r_min:
         lo_fp -= 1
@@ -363,7 +366,7 @@ def _plan_canonical_list_merge(
     old_sub_fp = _aligned_intervals_bytes(left[lo_fp:hi_fp], line_bytes)
     new_win = left[lo_fp:lo_idx] + merged_mid + left[hi_idx:hi_fp]
     new_sub_fp = _aligned_intervals_bytes(new_win, line_bytes)
-    return lo_idx, hi_idx, merged_mid, left_fp - old_sub_fp + new_sub_fp
+    return lo_idx, hi_idx, merged_mid, Slot.of(left_fp.value - old_sub_fp + new_sub_fp)
 
 
 def _merge_canonical_pairs(
@@ -397,9 +400,9 @@ def _merge_canonical_pairs(
 
 
 def _overlap_canonical_intervals(
-    left: tuple[tuple[int, int], ...], right: tuple[tuple[int, int], ...],
+    left: Sequence[tuple[int, int]], right: Sequence[tuple[int, int]],
 ) -> int:
-    """Exact overlap byte count between two canonical sorted disjoint interval tuples."""
+    """Exact overlap byte count between canonical sorted disjoint intervals."""
     if not left or not right:
         return 0
     if left[-1][1] <= right[0][0] or right[-1][1] <= left[0][0]:
@@ -445,28 +448,29 @@ def _overlap_canonical_intervals(
 
 def _strided_band_from_ints(
     base_byte: int, rows: int, row_bytes: int, stride: int,
-    sec: int, line_bytes: int | None, max_rows: int,
-) -> tuple[int, int, int, int, int, int] | None:
+    sec: int, alignment: Slot[int], max_rows: int,
+) -> Slot[tuple[int, int, int, int, int, int]]:
     """Return ``(stride, sec, r_lo, r_hi, c_lo, c_hi)`` when ``(base, rows, row_bytes, stride)`` is an exact 2D row band."""
     if rows <= 0 or rows > max_rows or row_bytes <= 0 or stride <= row_bytes or stride % sec != 0:
-        return None
-    if line_bytes is not None:
+        return EMPTY_SLOT
+    if alignment.present:
+        line_bytes = alignment.value
         if line_bytes < sec or stride < line_bytes or (line_bytes // math.gcd(stride, line_bytes)) > _MAX_BAND_LINE_PERIOD:
-            return None
+            return EMPTY_SLOT
     r_lo, off = divmod(base_byte, stride)
     c_lo = (off // sec) * sec
     c_hi = ((off + row_bytes + sec - 1) // sec) * sec
     if c_hi > stride or c_hi <= c_lo:
-        return None
-    return stride, sec, r_lo, r_lo + rows, c_lo, c_hi
+        return EMPTY_SLOT
+    return Slot.of((stride, sec, r_lo, r_lo + rows, c_lo, c_hi))
 
 
 def _strided_band_from_run(
-    run, sec: int, line_bytes: int | None, max_rows: int,
-) -> tuple[int, int, int, int, int, int] | None:
+    run: AddressRun, sec: int, alignment: Slot[int], max_rows: int,
+) -> Slot[tuple[int, int, int, int, int, int]]:
     """Return ``(stride, sec, r_lo, r_hi, c_lo, c_hi)`` when ``run`` is an exact 2D row band."""
     return _strided_band_from_ints(
-        run.base_byte, run.rows, run.row_bytes, run.stride_bytes, sec, line_bytes, max_rows,
+        run.base_byte, run.rows, run.row_bytes, run.stride_bytes, sec, alignment, max_rows,
     )
 
 
@@ -579,8 +583,8 @@ class _StridedBandSet:
     stride: int
     sector_bytes: int
     bands: list[tuple[int, int, tuple[tuple[int, int], ...]]]
-    line_aligned_to: int | None = None
-    aligned_cache: tuple[int, int] | None = None
+    line_aligned_to: Slot[int] = EMPTY_SLOT
+    aligned_cache: Slot[tuple[int, int]] = EMPTY_SLOT
 
     def overlap_rect(self, r_lo: int, r_hi: int, c_lo: int, c_hi: int) -> int:
         bands = self.bands
@@ -671,11 +675,11 @@ class _StridedBandSet:
         bands = self.bands
         req = ((c_lo, c_hi),)
         cache = self.aligned_cache
-        if cache is not None and cache[0] == line_bytes:
-            old_total = cache[1]
+        if cache.present and cache.value[0] == line_bytes:
+            old_total = cache.value[1]
         else:
             old_total = _strided_bands_aligned_bytes(bands, self.stride, line_bytes)
-            self.aligned_cache = (line_bytes, old_total)
+            self.aligned_cache = Slot.of((line_bytes, old_total))
         if not bands:
             new_total = (r_hi - r_lo) * _aligned_intervals_bytes(req, line_bytes)
             return 0, 0, [(r_lo, r_hi, req)], new_total
@@ -713,7 +717,7 @@ class _StridedBandSet:
         return lo_idx, hi_idx, mid, old_total - old_mid + new_mid
 
     def merge_inplace(self, r_lo: int, r_hi: int, c_lo: int, c_hi: int) -> None:
-        self.aligned_cache = None
+        self.aligned_cache = EMPTY_SLOT
         bands = self.bands
         req = ((c_lo, c_hi),)
         if not bands:
@@ -809,7 +813,9 @@ def _run_overlap_small_interval(run: PeriodicSectorRun, lo: int, hi: int) -> int
     return total
 
 
-def _iter_two_run_overlap(a: PeriodicSectorRun, b: PeriodicSectorRun, lo: int, hi: int):
+def _iter_two_run_overlap(
+    a: PeriodicSectorRun, b: PeriodicSectorRun, lo: int, hi: int,
+) -> Iterator[tuple[int, int]]:
     """Yield merged overlap intervals of ``a & b`` inside ``[lo, hi)`` in O(1) memory."""
     if hi <= lo or a.rows <= 0 or b.rows <= 0 or a.row_bytes <= 0 or b.row_bytes <= 0:
         return
@@ -893,7 +899,9 @@ def _measure_pair_overlap(a: PeriodicSectorRun, b: PeriodicSectorRun, lo: int, h
     return acc + (_ev(in_hi, s_hi) if s_hi > in_hi else 0)
 
 
-def _iter_union_stream(runs: tuple[PeriodicSectorRun, ...], lo: int, hi: int):
+def _iter_union_stream(
+    runs: tuple[PeriodicSectorRun, ...], lo: int, hi: int,
+) -> Iterator[tuple[int, int]]:
     """Stream merged disjoint intervals of ``runs`` inside ``[lo, hi)`` in O(K) memory."""
     if not runs or hi <= lo:
         return
@@ -1033,14 +1041,27 @@ def _stream_intersect_bytes(
     return total
 
 
+class _IntervalEdge(NamedTuple):
+    offset: int
+    delta: int
+    left: bool
+
+
+class _RunEdge(NamedTuple):
+    offset: int
+    delta: int
+    left: bool
+    run: PeriodicSectorRun
+
+
 def _measure_periodic_combo(
     left: tuple[PeriodicSectorRun, ...], right: tuple[PeriodicSectorRun, ...], *,
     intersect: bool, extra_left_ivs: tuple[tuple[int, int], ...] = (),
     extra_right_ivs: tuple[tuple[int, int], ...] = (),
 ) -> int:
     """Exact byte measure of union (``intersect=False``) or intersection of runs + intervals."""
-    left_c = tuple(dict.fromkeys(r.canonical() for r in left if r.rows > 0 and r.row_bytes > 0))
-    right_c = tuple(dict.fromkeys(r.canonical() for r in right if r.rows > 0 and r.row_bytes > 0))
+    left_c = tuple(dict.fromkeys((r.canonical() for r in left if r.rows > 0 and r.row_bytes > 0), True))
+    right_c = tuple(dict.fromkeys((r.canonical() for r in right if r.rows > 0 and r.row_bytes > 0), True))
     if not intersect and not left_c and not right_c:
         return _measure_byte_intervals(_merge_byte_intervals((*extra_left_ivs, *extra_right_ivs)))
     if intersect and ((not left_c and not extra_left_ivs) or (not right_c and not extra_right_ivs)):
@@ -1070,21 +1091,26 @@ def _measure_periodic_combo(
                 if ov_w > 0 and k_hi >= k_lo:
                     total += (k_hi - k_lo + 1) * ov_w
             return total
-    events: list[tuple[int, int, str, Any]] = []
-    for kind, src in (("li", extra_left_ivs), ("ri", extra_right_ivs)):
+    events: list[_IntervalEdge | _RunEdge] = []
+    for is_left, src in ((True, extra_left_ivs), (False, extra_right_ivs)):
         for lo, hi in src:
             if hi > lo:
-                events.extend(((lo, 1, kind, None), (hi, -1, kind, None)))
-    for kind, src in (("lr", left_c), ("rr", right_c)):
-        for r in src:
+                events.extend((_IntervalEdge(lo, 1, is_left), _IntervalEdge(hi, -1, is_left)))
+    for is_left, runs in ((True, left_c), (False, right_c)):
+        for r in runs:
             b_lo, b_hi = r._bounds()
             if b_hi > b_lo:
-                events.extend(((b_lo, 1, kind, r), (b_hi, -1, kind, r)))
+                events.extend((_RunEdge(b_lo, 1, is_left, r), _RunEdge(b_hi, -1, is_left, r)))
     if not events:
         return 0
-    events.sort(key=lambda item: item[0])
+    def edge_offset(edge: _IntervalEdge | _RunEdge) -> int:
+        return edge.offset
 
-    def _periodic_seg(act, s_lo, s_hi, eval_fn):
+    events.sort(key=edge_offset)
+
+    def _periodic_seg(
+        act: tuple[PeriodicSectorRun, ...], s_lo: int, s_hi: int, eval_fn: Callable[[int, int], int],
+    ) -> int:
         period = math.lcm(*(r._period() for r in act))
         in_lo = min(s_hi, max(s_lo, max(r._bounds()[0] + period for r in act)))
         in_hi = max(in_lo, min(s_hi, min(r._bounds()[1] - period for r in act)))
@@ -1107,29 +1133,34 @@ def _measure_periodic_combo(
             if not intersect:
                 if l_cov or r_cov:
                     total += s_hi - s_lo
-                elif act := tuple(dict.fromkeys((*l_act, *r_act))):
-                    total += _periodic_seg(act, s_lo, s_hi, lambda w0, w1, _a=act: _stream_union_bytes(_a, w0, w1))
+                elif act := tuple(dict.fromkeys((*l_act, *r_act), True)):
+                    def union_bytes(w0: int, w1: int) -> int:
+                        return _stream_union_bytes(act, w0, w1)
+
+                    total += _periodic_seg(act, s_lo, s_hi, union_bytes)
             elif (l_cov or l_act) and (r_cov or r_act):
                 if l_cov and r_cov:
                     total += s_hi - s_lo
                 else:
-                    act = tuple(dict.fromkeys((*l_act, *r_act)))
-                    total += _periodic_seg(
-                        act, s_lo, s_hi,
-                        lambda w0, w1, _lc=l_cov, _rc=r_cov, _la=l_act, _ra=r_act: _stream_intersect_bytes(
-                            _lc, _la, _rc, _ra, w0, w1,
-                        ),
-                    )
+                    act = tuple(dict.fromkeys((*l_act, *r_act), True))
+
+                    def intersect_bytes(w0: int, w1: int) -> int:
+                        return _stream_intersect_bytes(l_cov, l_act, r_cov, r_act, w0, w1)
+
+                    total += _periodic_seg(act, s_lo, s_hi, intersect_bytes)
         while idx < n_ev and events[idx][0] == cur_x:
-            _, delta, kind, obj = events[idx]
-            if kind == "li":
-                l_iv += delta
-            elif kind == "ri":
-                r_iv += delta
-            elif kind == "lr":
-                l_set.add(obj) if delta > 0 else l_set.discard(obj)
+            edge = events[idx]
+            if isinstance(edge, _IntervalEdge):
+                if edge.left:
+                    l_iv += edge.delta
+                else:
+                    r_iv += edge.delta
             else:
-                r_set.add(obj) if delta > 0 else r_set.discard(obj)
+                active = l_set if edge.left else r_set
+                if edge.delta > 0:
+                    active.add(edge.run)
+                else:
+                    active.discard(edge.run)
             idx += 1
         prev_x = cur_x
     return total

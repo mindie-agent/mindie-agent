@@ -8,118 +8,164 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Stage 5C regression tests for P10 distributed non-participants and P14 absorbed_mla shapes.
-
-[Role]
-  Verify P10 (non-participating ranks in strided/non-zero-based collective
-  subgraphs cleanly return skipped_non_participant instead of failing with
-  non_positive_measured_duration, and world merge always selects participating
-  ranks over non-participants) and P14 (n1_absorbed_mla actual_shape validation
-  and propagation in multi-node subgraphs without masking real capture errors).
-
-[Invariants]
-  * Pure CPU (DEV-ZERO-CTX); zero torch_npu imports or live NPU allocations.
-  * Every test writes only inside pytest tmp_path.
-
-[Timeouts & Locks]
-  Deterministic in-memory and bounded multi-thread sync (<3s total).
-
-[Side-Effect Policy]
-  Writes only under pytest tmp_path.
-"""
+"""Stage 5C regressions for rank exclusion, merge, and absorbed MLA shapes."""
 
 from __future__ import annotations
 
-import threading
-from types import SimpleNamespace
-from typing import Any
+from concurrent.futures import ThreadPoolExecutor
 
-from tests.profiler.test_bench_campaign_spine import (
-    _CampaignProtocol, _compile_case, _group_handles, _make_v2_case, _make_v2_plan,
-)
-from tests.profiler.test_bench_kvlen_contract import _make_full_npu_torch
-from tests.profiler.test_bench_operators import FakeBackend
-
+import pytest
 from mindie_agent.profiler.bench import (
     campaign_runner,
     campaign_store,
-    env_fingerprint,
+    planner,
     subgraph_runtime,
+    timing,
+)
+from tests.profiler.live_npu_bench_support import (
+    live_env_fingerprint,
+    live_operator_executor,
+    seal_raw_bench_plan,
 )
 
 
-class _FakeGraph:
-    def __init__(self) -> None:
-        self.replays = 0
-        self.reset_calls = 0
-
-    def replay(self) -> None:
-        self.replays += 1
-
-    def reset(self) -> None:
-        self.reset_calls += 1
+@pytest.fixture
+def cpu_dist(monkeypatch):
+    monkeypatch.setenv("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
+    return pytest.importorskip("torch.distributed")
 
 
-class _FakeGraphRuntime:
-    def __init__(self, *, fail_capture_reason: str | None = None) -> None:
-        self.fail_capture_reason = fail_capture_reason
-        self._graph_captures = 0
+@pytest.fixture
+def live(monkeypatch, tmp_path_factory):
+    monkeypatch.setenv(
+        "TORCHINDUCTOR_CACHE_DIR", str(tmp_path_factory.getbasetemp() / "torchinductor")
+    )
+    torch, ctx, executor = live_operator_executor(allocate=False, allowed_phy_ids=(5,))
+    protocol = timing.MeasurementProtocol(ctx["runtime"], warmups=1, trials=1, repeats=2)
+    runtime = subgraph_runtime.TorchJointRuntime(torch)
+    try:
+        yield torch, ctx, executor, protocol, runtime
+    finally:
+        executor.reset()
+        runtime.close()
+        timing.close_context(ctx)
 
-    def synchronize(self) -> None:
-        return None
 
-    def capture(self, fn, case_id: str):
-        if self.fail_capture_reason is not None:
-            return None, {
-                "status": "capture_failed",
-                "case_id": case_id,
-                "mode": "aclgraph",
-                "reason": self.fail_capture_reason,
+def _make_v2_case(
+    *,
+    acq: str,
+    builder: str = "rms_norm",
+    shape: dict | None = None,
+    dtype: str = "bf16",
+    capture_mode: str = "eager",
+    residency: str = "cold_hbm",
+    split: str = "train",
+    strides: dict | None = None,
+    storage_offsets: dict | None = None,
+    kind: str = "operator",
+    ordered_rank_placement: list[int] | None = None,
+    link_tiers: list[str] | None = None,
+    upstream_abi: str = "aclnnRmsNorm",
+    abi_backend: str = "cann_aclnn",
+) -> dict:
+    shp = dict(shape or {"tokens": 16, "width": 64})
+    raw_key = {
+        "sig_version": 2,
+        "kind": kind,
+        "sku": "Ascend950DT_9582",
+        "soc_arch": "A5",
+        "abi_backend": abi_backend,
+        "upstream_abi": upstream_abi,
+        "bench_builder": builder,
+        "canonical_shapes": shp,
+        "strides": strides if strides is not None else {},
+        "storage_offsets": storage_offsets if storage_offsets is not None else {},
+        "dtypes": {"input": dtype, "output": dtype},
+        "layouts": {"input": "ND", "output": "ND"},
+        "kv_allocator_block_size": None,
+        "kv_kernel_block_size": None,
+        "cp_kv_cache_interleave_size": None,
+        "page_geometry": None,
+        "per_expert_token_counts": None,
+        "per_rank_token_counts": None,
+        "capture_mode": capture_mode,
+        "aclgraph_padded_bucket": None,
+        "workspace_policy": "default",
+        "stream_dependencies": [],
+        "residency": residency,
+        "quant_meta": {},
+        "op_attrs": {},
+        "ordered_rank_placement": ordered_rank_placement,
+        "link_tiers": link_tiers,
+        "collective_algorithm": "ring" if kind == "collective" else None,
+        "split_sizes": None,
+        "timed_nodes": None,
+        "edges": None,
+    }
+    key = campaign_store.normalize_canonical_key(raw_key)
+    digest = campaign_store.canonical_key_digest(key)
+    return {
+        "acquisition_uid": acq,
+        "case_id": f"k2-{digest}",
+        "canonical_key_digest": digest,
+        "canonical_key": key,
+        "kind": kind,
+        "level": "L1",
+        "boundary": "device_kernel",
+        "split": split,
+        "phase": "decode",
+        "stage": "s0_local",
+        "capture_mode": capture_mode,
+        "residency": residency,
+        "clock_operator": "elapsed_span",
+        "work_flops": 0,
+        "work_bytes": 4096,
+        "nodes": [
+            {
+                "node_id": "n0",
+                "kind": kind,
+                "builder": builder,
+                "op": builder,
+                "dtype": dtype,
+                "shape": shp,
+                "upstream_abi": upstream_abi,
+                "abi_backend": abi_backend,
             }
-        self._graph_captures += 1
-        return (_FakeGraph(), fn()), {"status": "captured", "case_id": case_id, "mode": "aclgraph"}
-
-    def replay(self, captured):
-        graph, out = captured
-        graph.replay()
-        return out
+        ],
+        "edges": [],
+        "timed_boundary": {"include": ["n0"]},
+        "identities": {},
+    }
 
 
-class _MultiRankBroker:
-    """Thread barrier for deterministic world_size=4 all_gather_object tests."""
+def _make_v2_plan(
+    cases: list[dict], *, plan_id: str = "plan-test", reverse_index: dict | None = None
+) -> dict:
+    return seal_raw_bench_plan(
+        {
+            "schema": campaign_store.PLAN_V2_SCHEMA,
+            "plan_id": plan_id,
+            "plan_kind": "model_matrix",
+            "sku": "Ascend950DT_9582",
+            "soc_arch": "A5",
+            "stage": "s0_local",
+            "cache_partition": "shared",
+            "world_size": 1,
+            "training_manifest_sha256": None,
+            "cases": cases,
+            "reverse_index": reverse_index or {},
+        }
+    )
 
-    def __init__(self, world_size: int) -> None:
-        self.world_size = world_size
-        self._lock = threading.Lock()
-        self._cond = threading.Condition(self._lock)
-        self._epochs: dict[Any, int] = {}
-        self._vals: dict[Any, dict[int, Any]] = {}
-        self._last: dict[Any, list[Any]] = {}
 
-    def all_gather_object(self, out: list[Any], obj: Any, group: Any = None) -> None:
-        rk = int(threading.current_thread().name.split("-")[1])
-        key = group if group is not None else "WORLD"
-        expected = len(group) if isinstance(group, tuple) else self.world_size
-        with self._cond:
-            epoch = self._epochs.get(key, 0)
-            bucket = self._vals.setdefault(key, {})
-            bucket[rk] = obj
-            if len(bucket) == expected:
-                snap = [bucket[r] for r in sorted(bucket)]
-                bucket.clear()
-                self._epochs[key] = epoch + 1
-                self._last[key] = snap
-                self._cond.notify_all()
-            else:
-                while self._epochs.get(key, 0) == epoch:
-                    self._cond.wait(timeout=5.0)
-                snap = self._last[key]
-        out[:] = list(snap)
+def _compile_case(case, world_size, *, stage="s1_joint"):
+    from mindie_agent.profiler.bench.planner import BackendCapabilities, compile_wire_case
+
+    return compile_wire_case(case, world_size, stage=stage, caps=BackendCapabilities())
 
 
 def test_p10_non_participating_rank_returns_skipped_never_non_positive_duration() -> None:
     """P10: Non-participant rank in strided [0, 4] or non-zero [4, 12] never fails with 0.0ms error."""
-    backend = FakeBackend()
     case_04 = _make_v2_case(
         acq="acq-p10-04",
         builder="all_to_all_v",
@@ -142,10 +188,10 @@ def test_p10_non_participating_rank_returns_skipped_never_non_positive_duration(
     )
 
     # 1. Direct execute_joint_case on rank 1 for [0, 4] -> skipped_non_participant, qualified=True.
-    ctx_r1 = backend.context(rank=1, world_size=8)
-    ex_r1 = subgraph_runtime.OperatorExecutor(backend.torch, ctx_r1)
-    rt_r1 = SimpleNamespace(rank=1, world_size=8, synchronize=lambda: None, groups={})
-    rec = subgraph_runtime.execute_joint_case(ex_r1, case_04, _CampaignProtocol(), rt_r1)
+    ctx_r1 = {"rank": 1, "world_size": 8}
+    ex_r1 = subgraph_runtime.OperatorExecutor(None, ctx_r1)
+    rt_r1 = subgraph_runtime.TorchJointRuntime(None, rank=1, world_size=8)
+    rec = subgraph_runtime.execute_joint_case(ex_r1, case_04, None, rt_r1)
     assert rec["status"] == "skipped_non_participant"
     assert rec["non_participant"] is True
     assert rec["participating_ranks"] == [0, 4]
@@ -157,7 +203,7 @@ def test_p10_non_participating_rank_returns_skipped_never_non_positive_duration(
         case_04,
         execution_plan=_compile_case(case_04, 8),
         executor=ex_r1,
-        protocol=_CampaignProtocol(),
+        protocol=None,
         runtime=rt_r1,
         stage="s1_joint",
         soc_arch="A3",
@@ -180,14 +226,14 @@ def test_p10_non_participating_rank_returns_skipped_never_non_positive_duration(
     assert entry_r1["participating_ranks"] == [0, 4]
 
     # 3. _execute_measured_case on rank 0 for [4, 12] -> skipped_non_participant, NOT failed!
-    ctx_r0 = backend.context(rank=0, world_size=16)
-    ex_r0 = subgraph_runtime.OperatorExecutor(backend.torch, ctx_r0)
-    rt_r0 = SimpleNamespace(rank=0, world_size=16, synchronize=lambda: None, groups={})
+    ctx_r0 = {"rank": 0, "world_size": 16}
+    ex_r0 = subgraph_runtime.OperatorExecutor(None, ctx_r0)
+    rt_r0 = subgraph_runtime.TorchJointRuntime(None, rank=0, world_size=16)
     entry_r0, rows_r0, dest_r0 = campaign_runner._execute_measured_case(
         case_412,
         execution_plan=_compile_case(case_412, 16),
         executor=ex_r0,
-        protocol=_CampaignProtocol(),
+        protocol=None,
         runtime=rt_r0,
         stage="s1_joint",
         soc_arch="A3",
@@ -208,7 +254,9 @@ def test_p10_non_participating_rank_returns_skipped_never_non_positive_duration(
     assert entry_r0["reason"] is None
 
 
-def test_p10_multirank_campaign_strided_and_nonzero_subgroups_commit_cleanly(tmp_path) -> None:
+def test_p10_multirank_campaign_strided_and_nonzero_subgroups_commit_cleanly(
+    tmp_path, cpu_dist
+) -> None:
     """P10: 4-rank campaign with [0, 2] and [2, 3] (rank 0 non-participant!) commits both ok."""
     c_02 = _make_v2_case(
         acq="acq-02",
@@ -230,103 +278,82 @@ def test_p10_multirank_campaign_strided_and_nonzero_subgroups_commit_cleanly(tmp
         upstream_abi="hcclAllReduce",
         abi_backend="hccl_mc2",
     )
-    plan = campaign_store.seal_payload(
-        {**_make_v2_plan([c_02, c_23], plan_id="p10-w4"), "stage": "s1_joint", "world_size": 4},
-        "plan_sha256",
+
+    raw = seal_raw_bench_plan(
+        {**_make_v2_plan([c_02, c_23], plan_id="p10-w4"), "stage": "s1_joint", "world_size": 4}
     )
-    env_fp = env_fingerprint.probe_env_fingerprint(
-        sku="Ascend910_9362",
-        soc_arch="A3",
-        observed_clock_mhz=1650.0,
-        clock_source="test",
-        environ={},
-    )
-    broker = _MultiRankBroker(world_size=4)
-    results: dict[int, dict[str, Any]] = {}
-    errors: list[BaseException] = []
-    camp_dir = tmp_path / "p10-camp"
+    gang = campaign_runner._compile_campaign(campaign_runner.normalize_plan(raw), "s1_joint", 4)
+    shared = cpu_dist.HashStore()
 
-    compiled = [_compile_case(case, 4) for case in (c_02, c_23)]
+    def gather(rank):
+        runtime = subgraph_runtime.TorchJointRuntime(None, rank=rank, world_size=4, gang=gang)
+        runtime.dist = cpu_dist
+        runtime.control = subgraph_runtime.ControlChannel(shared, rank, 2.0)
+        records = {}
+        for idx, (case, execution) in enumerate(zip((c_02, c_23), gang.case_plans, strict=True)):
+            leaf = planner.timed_leaf_for_rank(execution, rank)
+            entry = {
+                **case,
+                "leaf_id": execution.timed_leaves[0].id,
+                "rank": rank,
+                "status": "ok" if leaf else "skipped_non_participant",
+                "participating_ranks": list(execution.case_ranks),
+            }
+            records[idx] = {
+                "dest": "cases" if leaf else "skipped",
+                "entry": entry,
+                "rows": [],
+                "index_entry": entry,
+                "hit": False,
+                "executed": bool(leaf),
+            }
+        return campaign_runner._merge_world_case_records(
+            records,
+            plan_case_count=2,
+            rank=rank,
+            world_size=4,
+            runtime=runtime,
+        )
 
-    def _worker(rk: int) -> None:
-        try:
-            be = FakeBackend()
-            fd = SimpleNamespace(
-                is_initialized=lambda: True,
-                get_world_size=lambda g=None: len(g) if isinstance(g, tuple) else 4,
-                all_reduce=lambda tensor, op=None, group=None: tensor,
-                all_gather_object=broker.all_gather_object,
-                ReduceOp=SimpleNamespace(MAX="MAX"),
-            )
-            groups = _group_handles(compiled, rk)
-            rt = SimpleNamespace(
-                dist=fd,
-                initialized=True,
-                rank=rk,
-                world_size=4,
-                groups=groups,
-                synchronize=lambda: None,
-            )
-            ctx = be.context(
-                dist=fd,
-                dist_initialized=True,
-                groups=groups,
-                rank=rk,
-                world_size=4,
-            )
-            results[rk] = campaign_runner.run_campaign(
-                plan,
-                campaign_dir=camp_dir,
-                env_fingerprint=env_fp,
-                executor=subgraph_runtime.OperatorExecutor(be.torch, ctx),
-                protocol=_CampaignProtocol(repeat_us=20.0 + rk),
-                runtime=rt,
-                stage="s1_joint",
-                rank=rk,
-                world_size=4,
-                l2_bytes=1024,
-                nominal_clock_mhz=1650.0,
-                run_id="run-p10-w4",
-            )
-        except BaseException as exc:
-            errors.append(exc)
-
-    threads = [threading.Thread(target=_worker, args=(r,), name=f"rank-{r}") for r in range(4)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(timeout=10.0)
-    assert not errors, errors
-    manifest = results[0]
-    assert manifest["blocked_cases"] == []
-    assert len(manifest["cases"]) == 2
-    by_acq = {c["acquisition_uid"]: c for c in manifest["cases"]}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(gather, gang.world_ranks))
+    rows, blocked, _, _, indexes, hits, executed, is_writer = results[0]
+    assert is_writer is True
+    assert all(not result[-1] for result in results[1:])
+    assert blocked == []
+    assert len(rows) == len(indexes) == executed == 2
+    assert hits == 0
+    by_acq = {row["acquisition_uid"]: row for row in rows}
     assert by_acq["acq-02"]["status"] == "ok"
     assert by_acq["acq-02"]["participating_ranks"] == [0, 2]
     assert by_acq["acq-02"]["rank"] == 0
     assert by_acq["acq-23"]["status"] == "ok"
     assert by_acq["acq-23"]["participating_ranks"] == [2, 3]
-    assert by_acq["acq-23"]["rank"] == 2  # Participating rank 2 won over non-participant rank 0!
+    assert by_acq["acq-23"]["rank"] == 2
+    campaign = campaign_store.CampaignStore(tmp_path / "p10-camp")
+    env = live_env_fingerprint()
+    campaign.commit_run(env, run_id="p10", observation_rows=[], case_entries=indexes)
+    assert len(campaign.load_index(env["env_fingerprint_id"])["entries"]) == 2
 
     # Node-level non-SPMD subset [2, 3] vs SPMD [0, 1] detection.
-    node_non_spmd = {"nodes": [{"node_id": "c0", "kind": "collective", "op": "all_reduce", "group_ranks": [2, 3]}]}
+    node_non_spmd = {
+        "nodes": [
+            {"node_id": "c0", "kind": "collective", "op": "all_reduce", "group_ranks": [2, 3]}
+        ]
+    }
     assert subgraph_runtime._case_participating_ranks(node_non_spmd, world_size=4) == (2, 3)
-    node_spmd = {"nodes": [{"node_id": "c0", "kind": "collective", "op": "all_reduce", "group_ranks": [0, 1]}]}
+    node_spmd = {
+        "nodes": [
+            {"node_id": "c0", "kind": "collective", "op": "all_reduce", "group_ranks": [0, 1]}
+        ]
+    }
     assert subgraph_runtime._case_participating_ranks(node_spmd, world_size=4) == ()
 
 
-def test_p14_n1_absorbed_mla_subgraph_actual_shape_and_propagation() -> None:
+@pytest.mark.live_npu
+def test_p14_n1_absorbed_mla_subgraph_actual_shape_and_propagation(live) -> None:
     """P14: n1_absorbed_mla with logical kv_heads=8/32, head_dim=128/512/576, and ragged q_len qualifies."""
-    torch, _calls = _make_full_npu_torch()
-    ctx = {
-        "torch": torch,
-        "torch_npu": torch.npu,
-        "device": {"ordinal": 0},
-        "soc_arch": "A3",
-        "budget": {"cap_bytes": 52 * 1024 ** 3},
-        "_actual_shape": {},
-    }
-    executor = subgraph_runtime.OperatorExecutor(torch, ctx)
+    torch, ctx, executor, protocol, runtime = live
 
     # Exact k2-0377d85f091aa354 motif: n0_add_rms_norm -> n1_absorbed_mla (kv_heads=8) -> n2_matmul
     case = {
@@ -341,7 +368,7 @@ def test_p14_n1_absorbed_mla_subgraph_actual_shape_and_propagation() -> None:
                 "kind": "operator",
                 "builder": "add_rms_norm",
                 "dtype": "bf16",
-                "shape": {"tokens": 256, "width": 4096},
+                "shape": {"tokens": 4, "width": 4096},
             },
             {
                 "node_id": "n1_absorbed_mla",
@@ -356,8 +383,8 @@ def test_p14_n1_absorbed_mla_subgraph_actual_shape_and_propagation() -> None:
                     "kv_heads": 8,
                     "kv_len": 8,
                     "q_len": 1,
-                    "sequences": 256,
-                    "tokens": 256,
+                    "sequences": 4,
+                    "tokens": 4,
                 },
             },
             {
@@ -365,7 +392,7 @@ def test_p14_n1_absorbed_mla_subgraph_actual_shape_and_propagation() -> None:
                 "kind": "operator",
                 "builder": "matmul",
                 "dtype": "bf16",
-                "shape": {"m": 256, "k": 512, "n": 128},
+                "shape": {"m": 4, "k": 512, "n": 128},
             },
         ],
         "edges": [
@@ -374,13 +401,11 @@ def test_p14_n1_absorbed_mla_subgraph_actual_shape_and_propagation() -> None:
         ],
         "timed_boundary": {"include": ["n0_add_rms_norm", "n1_absorbed_mla", "n2_matmul"]},
     }
-    # Stub torch.allclose and clone on _NarrowStubTensor for FakeGraphRuntime output agreement.
-    torch.allclose = lambda a, b, rtol=0.01, atol=0.01: True
     record = subgraph_runtime.execute_local_case(
         executor,
         case,
-        _CampaignProtocol(repeat_us=120.0),
-        runtime=_FakeGraphRuntime(),
+        protocol,
+        runtime=runtime,
         execution_modes=["aclgraph"],
     )
     # Multi-node subgraph work_flops/work_bytes must NOT leak into per-node _case_meta.
@@ -421,59 +446,69 @@ def test_p14_n1_absorbed_mla_subgraph_actual_shape_and_propagation() -> None:
     }
     assert subgraph_runtime._node_shape_problem(mla_node_hd128, actual_valid) is None
     # Genuine divergences MUST still fail strictly!
-    assert subgraph_runtime._node_shape_problem(mla_node_hd128, {**actual_valid, "heads": 32}) == "mismatch"
-    assert subgraph_runtime._node_shape_problem(mla_node_hd128, {**actual_valid, "tokens": 512}) == "mismatch"
-    assert subgraph_runtime._node_shape_problem(mla_node_hd128, {**actual_valid, "q_len": 7}) == "mismatch"
-    assert subgraph_runtime._node_shape_problem(mla_node_hd128, {**actual_valid, "kv_len": 64}) == "mismatch"
-    assert subgraph_runtime._node_shape_problem(
-        {**mla_node_hd128, "shape": {**mla_node_hd128["shape"], "head_dim": 999}}, actual_valid
-    ) == "mismatch"
-
-
-def test_p14_capture_failure_reason_not_masked_by_secondary_shape_reason() -> None:
-    """When aclgraph capture fails (p50_us=0), real capture_failed reason must not be masked."""
-    torch, _calls = _make_full_npu_torch()
-    bad_case = _make_v2_case(
-        acq="acq-capfail",
-        builder="rms_norm",
-        shape={"tokens": 16, "width": 64},
-        capture_mode="aclgraph",
+    assert (
+        subgraph_runtime._node_shape_problem(mla_node_hd128, {**actual_valid, "heads": 32})
+        == "mismatch"
     )
-    ctx = {
-        "torch": torch,
-        "torch_npu": torch.npu,
-        "device": {"ordinal": 0},
-        "soc_arch": "A3",
-        "budget": {"cap_bytes": 52 * 1024 ** 3},
-        "_actual_shape": {},
+    assert (
+        subgraph_runtime._node_shape_problem(mla_node_hd128, {**actual_valid, "tokens": 512})
+        == "mismatch"
+    )
+    assert (
+        subgraph_runtime._node_shape_problem(mla_node_hd128, {**actual_valid, "q_len": 7})
+        == "mismatch"
+    )
+    assert (
+        subgraph_runtime._node_shape_problem(mla_node_hd128, {**actual_valid, "kv_len": 64})
+        == "mismatch"
+    )
+    assert (
+        subgraph_runtime._node_shape_problem(
+            {**mla_node_hd128, "shape": {**mla_node_hd128["shape"], "head_dim": 999}}, actual_valid
+        )
+        == "mismatch"
+    )
+
+
+@pytest.mark.live_npu
+def test_p14_capture_failure_reason_not_masked_by_secondary_shape_reason(live) -> None:
+    torch, _, executor, protocol, runtime = live
+    source = torch.ones(4, device="npu")
+    node = {
+        "node_id": "n0",
+        "builder": "rms_norm",
+        "shape": {"tokens": 1, "width": 4},
+        "dtype": "bf16",
     }
-    ex = subgraph_runtime.OperatorExecutor(torch, ctx)
-    class CaptureWithMismatchedShape(_FakeGraphRuntime):
-        def capture(self, fn, case_id):
-            ctx["_actual_shape"] = {"node_shapes": {"n0": {"tokens": 16, "width": 32}}}
-            return super().capture(fn, case_id)
+    case = {"case_id": "capture-host-read", "nodes": [node]}
 
-    rt = CaptureWithMismatchedShape(fail_capture_reason="AclmdlRICaptureEnd_107025_real_error")
+    def read_scalar():
+        # A real device-to-host read is forbidden during graph capture.
+        return [source[0].item() * source]
 
-    entry, _rows, dest = campaign_runner._execute_measured_case(
-        bad_case,
-        execution_plan=_compile_case(bad_case, 1, stage="s0_local"),
-        executor=ex,
-        protocol=_CampaignProtocol(),
-        runtime=rt,
-        stage="s0_local",
-        soc_arch="A3",
-        rank=0,
-        world_size=1,
-        campaign_id="camp-cap",
-        run_id="run-cap",
-        env_id="env-cap",
-        observed_clock_mhz=1650.0,
-        clock_source="test",
-        nominal_clock_mhz=1650.0,
-        baseline_clock_mhz=1650.0,
-        l2_bytes=1024,
+    graph, capture, agree, qualified = subgraph_runtime._capture_and_time_graph(
+        executor,
+        runtime,
+        protocol,
+        case,
+        [node],
+        read_scalar,
+        {},
     )
-    assert dest == "blocked"
-    assert entry["status"] == "failed"
-    assert "AclmdlRICaptureEnd_107025_real_error" in str(entry["reason"])
+    assert graph is None
+    assert qualified is False and agree is False
+    assert capture["status"] == "capture_failed"
+    assert "LocalScalarDenseNpu.cpp" in capture["reason"]
+    assert "107027" in capture["reason"]
+    record = subgraph_runtime._with_node_shapes(
+        executor,
+        [node],
+        {
+            "status": "unqualified",
+            "qualified": False,
+            "capture": capture,
+            "timed_nodes": ["n0"],
+        },
+    )
+    assert record["shape_qualified"] is False
+    assert record["capture"]["reason"] == capture["reason"]

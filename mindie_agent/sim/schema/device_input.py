@@ -12,8 +12,7 @@
 
 [Role] Merge profile, machine and per-device inputs in physical resource units,
   resolve explicit placement tuples, and parse typed ``SubtileWaveSpec``,
-  ``StarsSpec``, ``DispatchSyncSpec``, ``MemoryAccessSpec`` and ``DeviceInput``
-  records.
+  ``StarsSpec``, ``DispatchSyncSpec`` and ``MemoryAccessSpec`` records.
 [Invariants] A later declaration overrides an inherited value. Within one
   declaration, neutral fields override native aliases. Partial resource maps
   and typed physical-mechanism sections preserve inherited siblings; rates
@@ -28,9 +27,28 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from itertools import pairwise
+from typing import TypeAlias
+
+from mindie_agent.sim.ir.bindings import CanonicalValueEncoder
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 
 from .common import ModelingError, _positive_float, align_up
+from .json_wire import (
+    JsonNull,
+    JsonObject,
+    JsonValue,
+    decode_slot,
+    is_wire_null,
+    slot_wire_value,
+    wire_array,
+    wire_integer,
+    wire_mapping,
+    wire_number,
+)
+
+Placement: TypeAlias = tuple[int, int, int]
+TransferChannels: TypeAlias = tuple[tuple[str, tuple[tuple[str, JsonValue], ...]], ...]
 
 HBM_CACHELINE_SERVICE = "gm_hbm_cacheline_128b"
 HBM_CACHELINE_BYTES = 128
@@ -98,19 +116,19 @@ _DATAPATH_DEVICE_FIELDS = (
 )
 
 
-def _req_pos_int(value: Any, label: str) -> int:
+def _req_pos_int(value: JsonValue, label: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise ModelingError(f"{label}_positive_int_required:{value}")
     return int(value)
 
 
-def _req_nonneg_int(value: Any, label: str) -> int:
+def _req_nonneg_int(value: JsonValue, label: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise ModelingError(f"{label}_nonneg_int_required:{value}")
     return int(value)
 
 
-def _req_nonneg_float(value: Any, label: str) -> float:
+def _req_nonneg_float(value: JsonValue, label: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ModelingError(f"{label}_nonneg_float_required:{value}")
     parsed = float(value)
@@ -119,7 +137,7 @@ def _req_nonneg_float(value: Any, label: str) -> float:
     return parsed
 
 
-def _req_nonempty_str(value: Any, label: str) -> str:
+def _req_nonempty_str(value: JsonValue, label: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ModelingError(f"{label}_nonempty_str_required:{value}")
     return value.strip()
@@ -135,21 +153,17 @@ class SubtileWaveSpec:
     tile_k: int
     independently_issuable_m: int
     owner_groups: int
-    cube_k: int | None = None
+    cube_k: Slot[int] = EMPTY_SLOT
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "native_mode", _req_nonempty_str(self.native_mode, "subtile_wave.native_mode"))
-        object.__setattr__(self, "tile_m", _req_pos_int(self.tile_m, "subtile_wave.tile_m"))
-        object.__setattr__(self, "tile_n", _req_pos_int(self.tile_n, "subtile_wave.tile_n"))
-        object.__setattr__(self, "tile_k", _req_pos_int(self.tile_k, "subtile_wave.tile_k"))
-        object.__setattr__(
-            self,
-            "independently_issuable_m",
-            _req_pos_int(self.independently_issuable_m, "subtile_wave.independently_issuable_m"),
-        )
-        object.__setattr__(self, "owner_groups", _req_pos_int(self.owner_groups, "subtile_wave.owner_groups"))
-        if self.cube_k is not None:
-            cube_k = _req_pos_int(self.cube_k, "subtile_wave.cube_k")
+        _req_nonempty_str(self.native_mode, "subtile_wave.native_mode")
+        _req_pos_int(self.tile_m, "subtile_wave.tile_m")
+        _req_pos_int(self.tile_n, "subtile_wave.tile_n")
+        _req_pos_int(self.tile_k, "subtile_wave.tile_k")
+        _req_pos_int(self.independently_issuable_m, "subtile_wave.independently_issuable_m")
+        _req_pos_int(self.owner_groups, "subtile_wave.owner_groups")
+        if self.cube_k.present:
+            cube_k = _req_pos_int(self.cube_k.value, "subtile_wave.cube_k")
             if self.tile_k % cube_k:
                 raise ModelingError("subtile_wave_cube_k_must_divide_tile_k")
 
@@ -161,20 +175,20 @@ class SubtileWaveSpec:
                 align_up(n, self.tile_n), align_up(k, self.tile_k))
 
     @classmethod
-    def from_mapping(cls, raw: Mapping[str, Any]) -> SubtileWaveSpec:
+    def from_mapping(cls, raw: Mapping[str, JsonValue]) -> SubtileWaveSpec:
         if not isinstance(raw, Mapping):
             raise ModelingError("subtile_wave_mapping_required")
         return cls(
-            native_mode=raw.get("native_mode", ""),
-            tile_m=raw.get("tile_m"),
-            tile_n=raw.get("tile_n"),
-            tile_k=raw.get("tile_k"),
-            independently_issuable_m=raw.get("independently_issuable_m"),
-            owner_groups=raw.get("owner_groups"),
-            cube_k=raw.get("cube_k"),
+            native_mode=_req_nonempty_str(raw.get("native_mode", ""), "subtile_wave.native_mode"),
+            tile_m=_req_pos_int(raw.get("tile_m", JsonNull.NULL), "subtile_wave.tile_m"),
+            tile_n=_req_pos_int(raw.get("tile_n", JsonNull.NULL), "subtile_wave.tile_n"),
+            tile_k=_req_pos_int(raw.get("tile_k", JsonNull.NULL), "subtile_wave.tile_k"),
+            independently_issuable_m=_req_pos_int(raw.get("independently_issuable_m", JsonNull.NULL), "subtile_wave.independently_issuable_m"),
+            owner_groups=_req_pos_int(raw.get("owner_groups", JsonNull.NULL), "subtile_wave.owner_groups"),
+            cube_k=decode_slot(raw.get("cube_k", JsonNull.NULL), _req_pos_int, "cube_k"),
         )
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> JsonObject:
         return {
             "native_mode": self.native_mode,
             "tile_m": self.tile_m,
@@ -182,7 +196,18 @@ class SubtileWaveSpec:
             "tile_k": self.tile_k,
             "independently_issuable_m": self.independently_issuable_m,
             "owner_groups": self.owner_groups,
-            **({"cube_k": self.cube_k} if self.cube_k is not None else {}),
+            **({"cube_k": self.cube_k.value} if self.cube_k.present else {}),
+        }
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "cube_k": encode(self.cube_k),
+            "independently_issuable_m": encode(self.independently_issuable_m),
+            "native_mode": encode(self.native_mode),
+            "owner_groups": encode(self.owner_groups),
+            "tile_k": encode(self.tile_k),
+            "tile_m": encode(self.tile_m),
+            "tile_n": encode(self.tile_n),
         }
 
 
@@ -199,32 +224,31 @@ class StarsSpec:
     evidence_id: str
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "queue_scope", _req_nonempty_str(self.queue_scope, "stars.queue_scope"))
-        object.__setattr__(self, "queue_depth", _req_pos_int(self.queue_depth, "stars.queue_depth"))
-        object.__setattr__(self, "lanes", _req_pos_int(self.lanes, "stars.lanes"))
-        object.__setattr__(self, "issue_interval_us", _req_nonneg_float(self.issue_interval_us, "stars.issue_interval_us"))
-        object.__setattr__(self, "first_issue_us", _req_nonneg_float(self.first_issue_us, "stars.first_issue_us"))
+        _req_nonempty_str(self.queue_scope, "stars.queue_scope")
+        _req_pos_int(self.queue_depth, "stars.queue_depth")
+        _req_pos_int(self.lanes, "stars.lanes")
+        _req_nonneg_float(self.issue_interval_us, "stars.issue_interval_us")
+        _req_nonneg_float(self.first_issue_us, "stars.first_issue_us")
         policy = _req_nonempty_str(self.release_policy, "stars.release_policy")
         if policy not in STARS_RELEASE_POLICIES:
             raise ModelingError(f"stars_release_policy_unsupported:{policy}")
-        object.__setattr__(self, "release_policy", policy)
-        object.__setattr__(self, "evidence_id", _req_nonempty_str(self.evidence_id, "stars.evidence_id"))
+        _req_nonempty_str(self.evidence_id, "stars.evidence_id")
 
     @classmethod
-    def from_mapping(cls, raw: Mapping[str, Any]) -> StarsSpec:
+    def from_mapping(cls, raw: Mapping[str, JsonValue]) -> StarsSpec:
         if not isinstance(raw, Mapping):
             raise ModelingError("stars_spec_mapping_required")
         return cls(
-            queue_scope=raw.get("queue_scope", "die"),
-            queue_depth=raw.get("queue_depth"),
-            lanes=raw.get("lanes"),
-            issue_interval_us=raw.get("issue_interval_us", 0.0),
-            first_issue_us=raw.get("first_issue_us", 0.0),
-            release_policy=raw.get("release_policy", "descriptor_ready"),
-            evidence_id=raw.get("evidence_id", "undeclared"),
+            queue_scope=_req_nonempty_str(raw.get("queue_scope", "die"), "stars.queue_scope"),
+            queue_depth=_req_pos_int(raw.get("queue_depth", JsonNull.NULL), "stars.queue_depth"),
+            lanes=_req_pos_int(raw.get("lanes", JsonNull.NULL), "stars.lanes"),
+            issue_interval_us=_req_nonneg_float(raw.get("issue_interval_us", 0.0), "stars.issue_interval_us"),
+            first_issue_us=_req_nonneg_float(raw.get("first_issue_us", 0.0), "stars.first_issue_us"),
+            release_policy=_req_nonempty_str(raw.get("release_policy", "descriptor_ready"), "stars.release_policy"),
+            evidence_id=_req_nonempty_str(raw.get("evidence_id", "undeclared"), "stars.evidence_id"),
         )
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> JsonObject:
         return {
             "queue_scope": self.queue_scope,
             "queue_depth": self.queue_depth,
@@ -233,6 +257,17 @@ class StarsSpec:
             "first_issue_us": self.first_issue_us,
             "release_policy": self.release_policy,
             "evidence_id": self.evidence_id,
+        }
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "evidence_id": encode(self.evidence_id),
+            "first_issue_us": encode(self.first_issue_us),
+            "issue_interval_us": encode(self.issue_interval_us),
+            "lanes": encode(self.lanes),
+            "queue_depth": encode(self.queue_depth),
+            "queue_scope": encode(self.queue_scope),
+            "release_policy": encode(self.release_policy),
         }
 
 
@@ -246,35 +281,36 @@ class DispatchSyncSpec:
     split_host_service: str
 
     def __post_init__(self) -> None:
-        if not isinstance(self.stars, StarsSpec):
-            raise ModelingError("dispatch_sync_stars_required")
-        object.__setattr__(
-            self, "host_submit_service", _req_nonempty_str(self.host_submit_service, "dispatch_sync.host_submit_service")
-        )
-        object.__setattr__(self, "d2h_channel", _req_nonempty_str(self.d2h_channel, "dispatch_sync.d2h_channel"))
-        object.__setattr__(
-            self, "split_host_service", _req_nonempty_str(self.split_host_service, "dispatch_sync.split_host_service")
-        )
+        _req_nonempty_str(self.host_submit_service, "dispatch_sync.host_submit_service")
+        _req_nonempty_str(self.d2h_channel, "dispatch_sync.d2h_channel")
+        _req_nonempty_str(self.split_host_service, "dispatch_sync.split_host_service")
 
     @classmethod
-    def from_mapping(cls, raw: Mapping[str, Any]) -> DispatchSyncSpec:
+    def from_mapping(cls, raw: Mapping[str, JsonValue]) -> DispatchSyncSpec:
         if not isinstance(raw, Mapping):
             raise ModelingError("dispatch_sync_mapping_required")
-        stars_raw = raw.get("stars")
-        stars = stars_raw if isinstance(stars_raw, StarsSpec) else StarsSpec.from_mapping(stars_raw)
+        stars = StarsSpec.from_mapping(wire_mapping(raw.get("stars", JsonNull.NULL), "stars_spec_mapping_required"))
         return cls(
             stars=stars,
-            host_submit_service=raw.get("host_submit_service", "host"),
-            d2h_channel=raw.get("d2h_channel", "d2h"),
-            split_host_service=raw.get("split_host_service", "host"),
+            host_submit_service=_req_nonempty_str(raw.get("host_submit_service", "host"), "dispatch_sync.host_submit_service"),
+            d2h_channel=_req_nonempty_str(raw.get("d2h_channel", "d2h"), "dispatch_sync.d2h_channel"),
+            split_host_service=_req_nonempty_str(raw.get("split_host_service", "host"), "dispatch_sync.split_host_service"),
         )
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> JsonObject:
         return {
             "stars": self.stars.to_dict(),
             "host_submit_service": self.host_submit_service,
             "d2h_channel": self.d2h_channel,
             "split_host_service": self.split_host_service,
+        }
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "d2h_channel": encode(self.d2h_channel),
+            "host_submit_service": encode(self.host_submit_service),
+            "split_host_service": encode(self.split_host_service),
+            "stars": encode(self.stars),
         }
 
 
@@ -284,42 +320,53 @@ class MemoryAccessBurstPenalty:
 
     domain: str
     min_stride_bytes: int
-    max_stride_bytes: int | None
+    max_stride_bytes: Slot[int]
     penalty_bytes: float
     evidence_id: str
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "domain", _req_nonempty_str(self.domain, "burst_turn_penalty.domain"))
+        _req_nonempty_str(self.domain, "burst_turn_penalty.domain")
         min_s = _req_nonneg_int(self.min_stride_bytes, "burst_turn_penalty.min_stride_bytes")
-        object.__setattr__(self, "min_stride_bytes", min_s)
-        if self.max_stride_bytes is not None:
-            max_s = _req_pos_int(self.max_stride_bytes, "burst_turn_penalty.max_stride_bytes")
+        if self.max_stride_bytes.present:
+            max_s = _req_pos_int(self.max_stride_bytes.value, "burst_turn_penalty.max_stride_bytes")
             if max_s <= min_s:
                 raise ModelingError(f"burst_turn_penalty_stride_range_invalid:{min_s}:{max_s}")
-            object.__setattr__(self, "max_stride_bytes", max_s)
-        object.__setattr__(self, "penalty_bytes", _req_nonneg_float(self.penalty_bytes, "burst_turn_penalty.penalty_bytes"))
-        object.__setattr__(self, "evidence_id", _req_nonempty_str(self.evidence_id, "burst_turn_penalty.evidence_id"))
+        _req_nonneg_float(self.penalty_bytes, "burst_turn_penalty.penalty_bytes")
+        _req_nonempty_str(self.evidence_id, "burst_turn_penalty.evidence_id")
 
     @classmethod
-    def from_mapping(cls, raw: Mapping[str, Any]) -> MemoryAccessBurstPenalty:
+    def from_mapping(cls, raw: Mapping[str, JsonValue]) -> MemoryAccessBurstPenalty:
         if not isinstance(raw, Mapping):
             raise ModelingError("burst_turn_penalty_mapping_required")
         return cls(
-            domain=raw.get("domain", "contiguous"),
-            min_stride_bytes=raw.get("min_stride_bytes", 0),
-            max_stride_bytes=raw.get("max_stride_bytes"),
-            penalty_bytes=raw.get("penalty_bytes", 0.0),
-            evidence_id=raw.get("evidence_id", "undeclared"),
+            domain=_req_nonempty_str(raw.get("domain", "contiguous"), "burst_turn_penalty.domain"),
+            min_stride_bytes=_req_nonneg_int(raw.get("min_stride_bytes", 0), "burst_turn_penalty.min_stride_bytes"),
+            max_stride_bytes=decode_slot(raw.get("max_stride_bytes", JsonNull.NULL), _req_pos_int, "max_stride_bytes"),
+            penalty_bytes=_req_nonneg_float(raw.get("penalty_bytes", 0.0), "burst_turn_penalty.penalty_bytes"),
+            evidence_id=_req_nonempty_str(raw.get("evidence_id", "undeclared"), "burst_turn_penalty.evidence_id"),
         )
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> JsonObject:
         return {
             "domain": self.domain,
             "min_stride_bytes": self.min_stride_bytes,
-            "max_stride_bytes": self.max_stride_bytes,
+            "max_stride_bytes": slot_wire_value(self.max_stride_bytes),
             "penalty_bytes": self.penalty_bytes,
             "evidence_id": self.evidence_id,
         }
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "domain": encode(self.domain),
+            "evidence_id": encode(self.evidence_id),
+            "max_stride_bytes": encode(self.max_stride_bytes),
+            "min_stride_bytes": encode(self.min_stride_bytes),
+            "penalty_bytes": encode(self.penalty_bytes),
+        }
+
+
+def _burst_order(penalty: MemoryAccessBurstPenalty) -> tuple[int, str]:
+    return penalty.min_stride_bytes, penalty.domain
 
 
 @dataclass(frozen=True, slots=True)
@@ -334,38 +381,39 @@ class MemoryAccessSpec:
     hbm_scatter_row_open_bytes: int = 0
 
     def __post_init__(self) -> None:
-        for name in ("sector_bytes", "l2_line_bytes", "l2_sector_bytes",
-                     "hbm_burst_granule_bytes"):
-            _req_pos_int(getattr(self, name), f"memory_access.{name}")
+        _req_pos_int(self.sector_bytes, "memory_access.sector_bytes")
+        _req_pos_int(self.l2_line_bytes, "memory_access.l2_line_bytes")
+        _req_pos_int(self.l2_sector_bytes, "memory_access.l2_sector_bytes")
+        _req_pos_int(self.hbm_burst_granule_bytes, "memory_access.hbm_burst_granule_bytes")
         _req_nonneg_int(self.hbm_scatter_row_open_bytes, "memory_access.hbm_scatter_row_open_bytes")
         if self.l2_line_bytes % self.l2_sector_bytes:
             raise ModelingError("memory_access_l2_sector_must_divide_line")
-        penalties = tuple(
-            item if isinstance(item, MemoryAccessBurstPenalty) else MemoryAccessBurstPenalty.from_mapping(item)
-            for item in self.burst_turn_penalty
-        )
-        ordered = sorted(penalties, key=lambda item: (item.min_stride_bytes, item.domain))
-        for left, right in zip(ordered, ordered[1:]):
-            if left.max_stride_bytes is None or right.min_stride_bytes < left.max_stride_bytes:
+        ordered = sorted(self.burst_turn_penalty, key=_burst_order)
+        for left, right in pairwise(ordered):
+            if not left.max_stride_bytes.present or right.min_stride_bytes < left.max_stride_bytes.value:
                 raise ModelingError(
                     f"burst_turn_penalty_domains_overlap:{left.domain}:{right.domain}"
                 )
-        object.__setattr__(self, "burst_turn_penalty", tuple(ordered))
 
     @classmethod
-    def from_mapping(cls, raw: Mapping[str, Any]) -> MemoryAccessSpec:
+    def from_mapping(cls, raw: Mapping[str, JsonValue]) -> MemoryAccessSpec:
         if not isinstance(raw, Mapping):
             raise ModelingError("memory_access_mapping_required")
+        penalties = raw.get("burst_turn_penalty", JsonNull.NULL)
+        decoded = (
+            MemoryAccessBurstPenalty.from_mapping(wire_mapping(item, "burst_turn_penalty_mapping_required"))
+            for item in (() if is_wire_null(penalties) else wire_array(penalties, "burst_turn_penalty_sequence_required"))
+        )
         return cls(
-            sector_bytes=raw.get("sector_bytes", ASCEND_SECTOR_BYTES),
-            burst_turn_penalty=tuple(raw.get("burst_turn_penalty") or ()),
-            l2_line_bytes=raw.get("l2_line_bytes", DEFAULT_L2_LINE_BYTES),
-            l2_sector_bytes=raw.get("l2_sector_bytes", DEFAULT_L2_SECTOR_BYTES),
-            hbm_burst_granule_bytes=raw.get("hbm_burst_granule_bytes", DEFAULT_HBM_BURST_GRANULE_BYTES),
-            hbm_scatter_row_open_bytes=raw.get("hbm_scatter_row_open_bytes", 0),
+            sector_bytes=_req_pos_int(raw.get("sector_bytes", ASCEND_SECTOR_BYTES), "memory_access.sector_bytes"),
+            burst_turn_penalty=tuple(sorted(decoded, key=_burst_order)),
+            l2_line_bytes=_req_pos_int(raw.get("l2_line_bytes", DEFAULT_L2_LINE_BYTES), "memory_access.l2_line_bytes"),
+            l2_sector_bytes=_req_pos_int(raw.get("l2_sector_bytes", DEFAULT_L2_SECTOR_BYTES), "memory_access.l2_sector_bytes"),
+            hbm_burst_granule_bytes=_req_pos_int(raw.get("hbm_burst_granule_bytes", DEFAULT_HBM_BURST_GRANULE_BYTES), "memory_access.hbm_burst_granule_bytes"),
+            hbm_scatter_row_open_bytes=_req_nonneg_int(raw.get("hbm_scatter_row_open_bytes", 0), "memory_access.hbm_scatter_row_open_bytes"),
         )
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> JsonObject:
         return {
             "sector_bytes": self.sector_bytes,
             "burst_turn_penalty": [item.to_dict() for item in self.burst_turn_penalty],
@@ -375,28 +423,26 @@ class MemoryAccessSpec:
             "hbm_scatter_row_open_bytes": self.hbm_scatter_row_open_bytes,
         }
 
-
-@dataclass(frozen=True, slots=True)
-class DeviceInput:
-    """Normalized typed device capability and supply summary."""
-
-    compute_arch: Any
-    datapath: Any
-    kernel_invocations: tuple[tuple[str, Any], ...]
-    transfer_channels: tuple[tuple[str, tuple[tuple[str, Any], ...]], ...]
-    rates: tuple[tuple[str, float], ...] = ()
-    units: tuple[tuple[str, int], ...] = ()
-    buffers: tuple[tuple[str, int], ...] = ()
-    peaks: tuple[tuple[str, float], ...] = ()
-    provenance: tuple[tuple[str, Any], ...] = ()
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "burst_turn_penalty": encode(self.burst_turn_penalty),
+            "hbm_burst_granule_bytes": encode(self.hbm_burst_granule_bytes),
+            "hbm_scatter_row_open_bytes": encode(self.hbm_scatter_row_open_bytes),
+            "l2_line_bytes": encode(self.l2_line_bytes),
+            "l2_sector_bytes": encode(self.l2_sector_bytes),
+            "sector_bytes": encode(self.sector_bytes),
+        }
 
 
-def parse_subtile_waves(raw: Sequence[Any] | None) -> tuple[SubtileWaveSpec, ...]:
+def parse_subtile_waves(raw: JsonValue | Sequence[SubtileWaveSpec | JsonValue]) -> tuple[SubtileWaveSpec, ...]:
     """Parse and verify unique native_mode sub-tile wave declarations."""
-    if not raw:
+    if raw is None or raw is JsonNull.NULL:
         return ()
+    if not isinstance(raw, (tuple, list)):
+        raise ModelingError("subtile_wave_sequence_required")
     specs = tuple(
-        item if isinstance(item, SubtileWaveSpec) else SubtileWaveSpec.from_mapping(item)
+        item if isinstance(item, SubtileWaveSpec) else
+        SubtileWaveSpec.from_mapping(wire_mapping(item, "subtile_wave_mapping_required"))
         for item in raw
     )
     seen: set[str] = set()
@@ -407,25 +453,25 @@ def parse_subtile_waves(raw: Sequence[Any] | None) -> tuple[SubtileWaveSpec, ...
     return specs
 
 
-def parse_dispatch_sync(raw: Any) -> DispatchSyncSpec | None:
-    """Parse an optional ``device.dispatch_sync`` mapping."""
-    if raw is None:
-        return None
+def parse_dispatch_sync(raw: JsonValue | DispatchSyncSpec) -> Slot[DispatchSyncSpec]:
+    """Parse an optional device dispatch declaration."""
     if isinstance(raw, DispatchSyncSpec):
-        return raw
-    return DispatchSyncSpec.from_mapping(raw)
+        return Slot.of(raw)
+    if is_wire_null(raw):
+        return EMPTY_SLOT
+    return Slot.of(DispatchSyncSpec.from_mapping(wire_mapping(raw, "dispatch_sync_mapping_required")))
 
 
-def parse_memory_access(raw: Any) -> MemoryAccessSpec | None:
-    """Parse an optional ``device.memory_access`` mapping."""
-    if raw is None:
-        return None
+def parse_memory_access(raw: JsonValue | MemoryAccessSpec) -> Slot[MemoryAccessSpec]:
+    """Parse an optional device memory access declaration."""
     if isinstance(raw, MemoryAccessSpec):
-        return raw
-    return MemoryAccessSpec.from_mapping(raw)
+        return Slot.of(raw)
+    if is_wire_null(raw):
+        return EMPTY_SLOT
+    return Slot.of(MemoryAccessSpec.from_mapping(wire_mapping(raw, "memory_access_mapping_required")))
 
 
-def validate_hbm_rw_alpha(value: Any) -> float:
+def validate_hbm_rw_alpha(value: JsonValue) -> float:
     """Validate finite HBM read/write turnaround alpha in ``[0, 1]``."""
     alpha = _req_nonneg_float(value, "hbm_rw_alpha")
     if alpha > 1.0:
@@ -433,7 +479,7 @@ def validate_hbm_rw_alpha(value: Any) -> float:
     return alpha
 
 
-def machine_device_defaults(raw):
+def machine_device_defaults(raw: Mapping[str, JsonValue]) -> JsonObject:
     """Extract common device supply; rank/node/package remain placement fields."""
     fields = {
         *_MAP_FIELDS, *_ARCH_FIELDS, "service_modes", "compute_arch",
@@ -445,18 +491,22 @@ def machine_device_defaults(raw):
     return {key: value for key, value in raw.items() if key in fields}
 
 
-def _normalize(raw):
+def _record_field(raw: Mapping[str, JsonValue], name: str) -> JsonObject:
+    return wire_mapping(raw.get(name, {}), f"device_{name}_requires_mapping")
+
+
+def _normalize(raw: Mapping[str, JsonValue]) -> JsonObject:
     data = dict(raw)
     if "architecture" in data:
         architecture = data.pop("architecture")
-        if architecture is not None:
+        if not is_wire_null(architecture):
             data["arch_family"] = architecture
-    rates = {}
+    rates: JsonObject = {}
     for field_name, roles in _RATE_FIELDS.items():
         if field_name in data:
             value = data.pop(field_name)
             rates.update((role, value) for role in roles)
-    explicit = data.get("rates", {})
+    explicit = _record_field(data, "rates")
     rates.update((_RATE_ALIASES[key], value) for key, value in explicit.items()
                  if key in _RATE_ALIASES)
     rates.update((key, value) for key, value in explicit.items()
@@ -467,11 +517,11 @@ def _normalize(raw):
     if "cube_flops_per_s" in data:
         value = data.pop("cube_flops_per_s")
         data["compute_peaks"] = {
-            "bf16": value, "fp16": value, **data.get("compute_peaks", {}),
+            "bf16": value, "fp16": value, **_record_field(data, "compute_peaks"),
         }
-    memory = {}
+    memory: JsonObject = {}
     if "hbm_gib" in data:
-        memory["memory_bytes"] = float(data.pop("hbm_gib")) * BYTES_PER_GIB
+        memory["memory_bytes"] = wire_number(data.pop("hbm_gib"), "hbm_gib_invalid") * BYTES_PER_GIB
     if "hbm_bytes" in data:
         memory["memory_bytes"] = data.pop("hbm_bytes")
     data = {**memory, **data}
@@ -479,194 +529,216 @@ def _normalize(raw):
         count = data.pop("aic_count")
         data.setdefault("compute_units", count)
     if "num_cores" in data or "cores" in data:
-        count = data.pop("num_cores", None)
-        cores = data.pop("cores", None)
-        count = count if count is not None else cores
-        if count is not None:
+        count = data.pop("num_cores", JsonNull.NULL)
+        cores = data.pop("cores", JsonNull.NULL)
+        count = cores if is_wire_null(count) else count
+        if not is_wire_null(count):
             data.setdefault("compute_units", count)
     if "aiv_count" in data:
         count = data.pop("aiv_count")
-        data["resource_units"] = {"vector": count, **data.get("resource_units", {})}
+        data["resource_units"] = {"vector": count, **_record_field(data, "resource_units")}
     buffers = {pool: data.pop(pool + "_bytes")
                for pool in _POOLS if pool + "_bytes" in data}
     if buffers:
-        data["buffers"] = {**buffers, **data.get("buffers", {})}
+        data["buffers"] = {**buffers, **_record_field(data, "buffers")}
     return data
 
 
-def _normalize_l2(data, inherited_buffers):
-    buffers = data.get("buffers", {})
-    mechanisms = data.get("physical_mechanisms") or {}
-    if not isinstance(mechanisms, Mapping):
-        raise ModelingError("device_physical_mechanisms_requires_mapping")
-    hierarchy = mechanisms.get("memory_hierarchy", {})
-    if not isinstance(hierarchy, Mapping):
-        raise ModelingError("device_physical_mechanisms_sections_require_mapping")
+def _normalize_l2(data: JsonObject, inherited_buffers: JsonObject) -> None:
+    buffers = _record_field(data, "buffers")
+    raw = data.get("physical_mechanisms", JsonNull.NULL)
+    mechanisms = {} if is_wire_null(raw) else wire_mapping(raw, "device_physical_mechanisms_requires_mapping")
+    hierarchy = wire_mapping(mechanisms.get("memory_hierarchy", {}),
+                             "device_physical_mechanisms_sections_require_mapping")
     if "l2" not in buffers and "l2_capacity_bytes" not in hierarchy:
         return
-    capacity = hierarchy.get("l2_capacity_bytes", buffers.get("l2"))
+    capacity = hierarchy.get("l2_capacity_bytes", buffers.get("l2", JsonNull.NULL))
     if "l2" in buffers and buffers["l2"] != capacity:
         raise ModelingError("device_l2_capacity_conflict")
-    if capacity or "l2" in buffers or "l2" in inherited_buffers:
+    if (not is_wire_null(capacity) and capacity) or "l2" in buffers or "l2" in inherited_buffers:
         data["buffers"] = {**buffers, "l2": capacity}
     data["physical_mechanisms"] = {
         **mechanisms, "memory_hierarchy": {**hierarchy, "l2_capacity_bytes": capacity},
     }
 
 
-def _deep_merge(base, patch):
+def _deep_merge(base: JsonValue, patch: Mapping[str, JsonValue]) -> JsonObject:
     """Merge nested mappings recursively; lists and scalars replace."""
-    result = dict(base) if isinstance(base, Mapping) else {}
+    result = dict(base) if isinstance(base, dict) else {}
     for key, value in dict(patch).items():
         previous = result.get(key)
         result[key] = (_deep_merge(previous, value)
-                       if isinstance(previous, Mapping) and isinstance(value, Mapping)
+                       if isinstance(previous, dict) and isinstance(value, dict)
                        else value)
     return result
 
 
-def _merge_physical_mechanisms(base, declared):
+def _merge_physical_mechanisms(base: JsonValue, declared: JsonValue) -> JsonValue:
     """Merge one typed-mechanism patch section-wise over the inherited record."""
-    if not isinstance(declared, Mapping):
+    if not isinstance(declared, dict):
         return declared
-    inherited = base if isinstance(base, Mapping) else {}
+    inherited = base if isinstance(base, dict) else {}
     merged = dict(inherited)
     for section in _PHYSICAL_MECHANISM_SECTIONS:
         if section not in declared:
             continue
         patch = declared[section]
-        if patch is None:
-            merged[section] = None
+        if is_wire_null(patch):
+            merged[section] = patch
         elif section == "matrix":
-            merged[section] = _merge_matrix(inherited.get(section), patch)
+            merged[section] = _merge_matrix(inherited.get(section, JsonNull.NULL), patch)
         else:
-            merged[section] = _deep_merge(inherited.get(section, {}), patch)
+            merged[section] = _deep_merge(inherited.get(section, {}),
+                                          wire_mapping(patch, f"device_{section}_requires_mapping"))
     for key, value in declared.items():
         if key not in _PHYSICAL_MECHANISM_SECTIONS:
             merged[key] = value
     return merged
 
 
-def _merge_matrix(inherited, declared):
+def _merge_matrix(inherited: JsonValue, declared: JsonValue) -> JsonValue:
     """Merge matrix fields, replacing the dtype schedule as one declaration."""
-    if not isinstance(declared, Mapping):
+    if not isinstance(declared, dict):
         return declared
-    merged = dict(inherited) if isinstance(inherited, Mapping) else {}
+    merged = dict(inherited) if isinstance(inherited, dict) else {}
     for key, value in declared.items():
-        if key == "micro_tiles_by_dtype" and isinstance(value, Mapping):
+        if key == "micro_tiles_by_dtype" and isinstance(value, dict):
             merged[key] = dict(value)
         else:
             merged[key] = value
     return merged
 
 
-def _merge_service_modes(base, declared, ratios):
+def _merge_service_modes(base: JsonObject, declared: JsonValue, ratios: Mapping[str, float]) -> JsonObject:
     """Keep inherited mode/base supply ratios under explicit rate overrides."""
-    merged = {name: dict(mode) for name, mode in base.items()}
-    for name, mode in merged.items():
-        if "rate" in mode and mode.get("resource") in ratios:
-            merged[name] = {**mode, "rate": mode["rate"] * ratios[mode["resource"]]}
-    for name, mode in (declared or {}).items():
-        merged[name] = {**merged.get(name, {}), **mode}
+    merged: JsonObject = {}
+    for name, value in base.items():
+        mode = wire_mapping(value, f"device_service_mode_invalid:{name}")
+        resource = mode.get("resource", JsonNull.NULL)
+        if "rate" in mode and isinstance(resource, str) and resource in ratios:
+            rate = wire_number(mode["rate"], f"device_service_rate_invalid:{name}")
+            mode = {**mode, "rate": rate * ratios[resource]}
+        merged[name] = dict(mode)
+    if not is_wire_null(declared):
+        for name, mode_patch in wire_mapping(declared, "device_service_modes_requires_mapping").items():
+            merged[name] = {
+                **_record_field(merged, name),
+                **wire_mapping(mode_patch, f"device_service_mode_invalid:{name}"),
+            }
     return merged
 
 
-def _update_cacheline_supply(device):
+def _update_cacheline_supply(device: JsonObject) -> None:
     """Redistribute the inherited HBM line service when its bus or owner count changes."""
-    arch = device.get("compute_arch", {})
-    services = arch.get("instruction_services", {})
-    service = services.get(HBM_CACHELINE_SERVICE)
-    if service is None or "per_owner_rate" not in service:
+    arch = _record_field(device, "compute_arch")
+    services = _record_field(arch, "instruction_services")
+    service = _record_field(services, HBM_CACHELINE_SERVICE)
+    if "per_owner_rate" not in service:
         return
-    owners = device.get("resource_units", {}).get(service["owner_axis"], device.get("compute_units", 1))
-    if owners < 1:
-        raise ModelingError("resource_units_must_be_positive")
-    rate = device["rates"]["hbm"] / (HBM_CACHELINE_BYTES * owners)
+    axis = _req_nonempty_str(service["owner_axis"], "instruction_service.owner_axis")
+    units = _record_field(device, "resource_units")
+    owners = _req_pos_int(units.get(axis, device.get("compute_units", 1)), "resource_units")
+    rate = wire_number(_record_field(device, "rates")["hbm"], "device_hbm_rate_invalid")
     device["compute_arch"] = {**arch, "instruction_services": {
-        **services, HBM_CACHELINE_SERVICE: {**service, "per_owner_rate": rate},
+        **services, HBM_CACHELINE_SERVICE: {
+            **service, "per_owner_rate": rate / (HBM_CACHELINE_BYTES * owners),
+        },
     }}
 
 
-def _scale_owner_units(units: dict[str, Any], s_c: float, s_v: float) -> dict[str, Any]:
+def _scale_units(
+    units: JsonObject, aic_scale: float, aiv_scale: float,
+    aic_units: frozenset[str], aiv_units: frozenset[str],
+) -> JsonObject:
     result = dict(units)
-    for name, value in list(result.items()):
-        if name in AIC_OWNER_UNITS:
-            result[name] = max(1, int(round(int(value) * s_c)))
-        elif name in AIV_OWNER_UNITS:
-            result[name] = max(1, int(round(int(value) * s_v)))
+    for name, value in units.items():
+        if name in aic_units:
+            result[name] = max(1, round(wire_integer(value, name) * aic_scale))
+        elif name in aiv_units:
+            result[name] = max(1, round(wire_integer(value, name) * aiv_scale))
     return result
 
 
-def _scale_rates(rates: dict[str, Any], s_c: float, s_v: float) -> dict[str, Any]:
+def _scale_owner_units(units: JsonObject, s_c: float, s_v: float) -> JsonObject:
+    return _scale_units(units, s_c, s_v, AIC_OWNER_UNITS, AIV_OWNER_UNITS)
+
+
+def _scale_buffer_units(units: JsonObject, s_c: float, s_v: float) -> JsonObject:
+    return _scale_units(units, s_c, s_v, AIC_BUFFER_UNITS, AIV_BUFFER_UNITS)
+
+
+def _scale_rates(rates: JsonObject, s_c: float, s_v: float) -> JsonObject:
     result = dict(rates)
-    for name in list(result):
+    for name, value in rates.items():
         if name in AIC_RATE_KEYS:
-            result[name] = float(result[name]) * s_c
-        elif name in AIV_RATE_KEYS and name in result:
-            result[name] = float(result[name]) * s_v
+            result[name] = wire_number(value, name) * s_c
+        elif name in AIV_RATE_KEYS:
+            result[name] = wire_number(value, name) * s_v
     return result
-
-
-def _scale_buffer_units(units: Mapping[str, int], s_c: float, s_v: float) -> dict[str, int]:
-    return {
-        name: (max(1, round(value * s_c)) if name in AIC_BUFFER_UNITS else
-               max(1, round(value * s_v)) if name in AIV_BUFFER_UNITS else value)
-        for name, value in units.items()
-    }
 
 
 def scale_explicit_placement_device(
-    data: dict[str, Any], explicit_decl: Mapping[str, Any],
+    data: JsonObject, explicit_decl: Mapping[str, JsonValue],
     new_aic: int, rec_base_aic: int, rec_base_aiv: int,
 ) -> None:
     """Scale inherited die supplies by owner count and retain explicit overrides."""
     s_c = new_aic / rec_base_aic
-    units = data.get("resource_units", {})
-    s_v = units.get("vector", rec_base_aiv) / rec_base_aiv
+    units = _record_field(data, "resource_units")
+    s_v = wire_integer(units.get("vector", rec_base_aiv), "vector") / rec_base_aiv
     if s_c == s_v == 1.0:
         return
-    data["compute_peaks"] = {
-        name: value * s_c for name, value in data.get("compute_peaks", {}).items()
-    } | explicit_decl.get("compute_peaks", {})
-    data["resource_units"] = _scale_owner_units(units, s_c, s_v) | explicit_decl.get("resource_units", {})
-    data["buffer_units"] = _scale_buffer_units(data.get("buffer_units", {}), s_c, s_v) | explicit_decl.get("buffer_units", {})
-    explicit_rates = explicit_decl.get("rates", {})
-    rates = _scale_rates(data.get("rates", {}), s_c, s_v) | explicit_rates
+    peaks: JsonObject = {
+        name: wire_number(value, name) * s_c
+        for name, value in _record_field(data, "compute_peaks").items()
+    }
+    data["compute_peaks"] = peaks | _record_field(explicit_decl, "compute_peaks")
+    data["resource_units"] = (
+        _scale_owner_units(units, s_c, s_v)
+        | _record_field(explicit_decl, "resource_units")
+    )
+    data["buffer_units"] = (
+        _scale_buffer_units(_record_field(data, "buffer_units"), s_c, s_v)
+        | _record_field(explicit_decl, "buffer_units")
+    )
+    explicit_rates = _record_field(explicit_decl, "rates")
+    rates = _scale_rates(_record_field(data, "rates"), s_c, s_v) | explicit_rates
     if "mte2" in rates and "mte2" not in explicit_rates:
         if "mte2_aic" in rates and "mte2_aiv" in rates:
-            rates["mte2"] = min(rates["mte2_aic"], rates["mte2_aiv"])
+            rates["mte2"] = min(wire_number(rates["mte2_aic"], "mte2_aic"),
+                                wire_number(rates["mte2_aiv"], "mte2_aiv"))
         else:
-            rates["mte2"] *= min(s_c, s_v)
+            rates["mte2"] = wire_number(rates["mte2"], "mte2") * min(s_c, s_v)
     data["rates"] = rates
-    explicit_modes = explicit_decl.get("service_modes", {})
-    for name, mode in data.get("service_modes", {}).items():
-        resource = mode["resource"]
+    explicit_modes = _record_field(explicit_decl, "service_modes")
+    for name, raw_mode in _record_field(data, "service_modes").items():
+        mode = wire_mapping(raw_mode, f"device_service_mode_invalid:{name}")
+        resource = _req_nonempty_str(mode["resource"], f"device_service_resource_invalid:{name}")
         if (name in DRAM_BOUND_MODES or resource in explicit_rates
-                or "rate" in explicit_modes.get(name, {})):
+                or "rate" in _record_field(explicit_modes, name)):
             continue
         if resource in AIC_RATE_KEYS:
-            mode["rate"] *= s_c
+            mode["rate"] = wire_number(mode["rate"], name) * s_c
         elif resource in AIV_RATE_KEYS:
-            mode["rate"] *= s_v
-    explicit_services = explicit_decl.get("compute_arch", {}).get("instruction_services", {})
+            mode["rate"] = wire_number(mode["rate"], name) * s_v
+    explicit_services = _record_field(_record_field(explicit_decl, "compute_arch"), "instruction_services")
     if HBM_CACHELINE_SERVICE not in explicit_services:
         _update_cacheline_supply(data)
 
 
-def merge_device_inputs(*declarations):
+def merge_device_inputs(*declarations: Mapping[str, JsonValue]) -> JsonObject:
     """Canonicalize each layer before later aliases override earlier defaults."""
-    result = {}
+    result: JsonObject = {}
     for raw in declarations:
         data = _normalize(raw)
-        _normalize_l2(data, result.get("buffers", {}))
+        _normalize_l2(data, _record_field(result, "buffers"))
         resync_cacheline = (
-            ("hbm" in data.get("rates", {}) or "resource_units" in data or "compute_units" in data)
-            and HBM_CACHELINE_SERVICE not in data.get("compute_arch", {}).get("instruction_services", {})
+            ("hbm" in _record_field(data, "rates") or "resource_units" in data or "compute_units" in data)
+            and HBM_CACHELINE_SERVICE not in _record_field(_record_field(data, "compute_arch"), "instruction_services")
         )
         changed_preset = False
         if "compute_arch" in data:
-            previous_arch = result.get("compute_arch", {})
-            current_arch = data["compute_arch"]
+            previous_arch = _record_field(result, "compute_arch")
+            current_arch = _record_field(data, "compute_arch")
             changed_preset = bool(current_arch.get("preset")
                                   and previous_arch.get("preset")
                                   and current_arch["preset"]
@@ -675,24 +747,27 @@ def merge_device_inputs(*declarations):
             merged_arch = {**base, **current_arch}
             for field_name in _CAPABILITY_MAP_FIELDS:
                 if field_name in base and field_name in current_arch:
-                    merged_arch[field_name] = {**base[field_name], **current_arch[field_name]}
+                    merged_arch[field_name] = {**_record_field(base, field_name), **_record_field(current_arch, field_name)}
                 elif field_name in base and field_name not in current_arch:
                     merged_arch[field_name] = base[field_name]
             data["compute_arch"] = merged_arch
-        if changed_preset and isinstance(result.get("physical_mechanisms"), Mapping):
-            inherited = dict(result["physical_mechanisms"])
-            inherited.pop("matrix", None)
+        inherited_mechanisms = result.get("physical_mechanisms", JsonNull.NULL)
+        if changed_preset and isinstance(inherited_mechanisms, dict):
+            inherited = {key: value for key, value in inherited_mechanisms.items() if key != "matrix"}
             result["physical_mechanisms"] = inherited
-        if "physical_mechanisms" in data and data["physical_mechanisms"] is None:
-            if result.get("physical_mechanisms") is not None:
-                data.pop("physical_mechanisms")
+        if (
+            "physical_mechanisms" in data and is_wire_null(data["physical_mechanisms"])
+            and not is_wire_null(inherited_mechanisms)
+        ):
+            data.pop("physical_mechanisms")
         for field_name in ("dispatch_sync", "memory_access"):
-            if (isinstance(data.get(field_name), Mapping)
-                    and isinstance(result.get(field_name), Mapping)):
-                data[field_name] = _deep_merge(result[field_name], data[field_name])
-        previous = result.get("rates", {})
+            patch = data.get(field_name, JsonNull.NULL)
+            base_field = result.get(field_name, JsonNull.NULL)
+            if isinstance(patch, dict) and isinstance(base_field, dict):
+                data[field_name] = _deep_merge(base_field, patch)
+        previous = _record_field(result, "rates")
         ratios = {}
-        for role, new_rate in data.get("rates", {}).items():
+        for role, new_rate in _record_field(data, "rates").items():
             old_rate = previous.get(role)
             if (isinstance(old_rate, (int, float)) and isinstance(new_rate, (int, float))
                     and not isinstance(old_rate, bool) and not isinstance(new_rate, bool)
@@ -700,48 +775,56 @@ def merge_device_inputs(*declarations):
                 ratios[role] = new_rate / old_rate
         if ratios or "service_modes" in data:
             data["service_modes"] = _merge_service_modes(
-                result.get("service_modes", {}), data.get("service_modes"), ratios)
+                _record_field(result, "service_modes"), data.get("service_modes", JsonNull.NULL), ratios)
         for field_name in _MAP_FIELDS:
             if field_name in data:
+                base_records = _record_field(result, field_name)
+                patch_records = _record_field(data, field_name)
                 if field_name == "store_queues":
-                    data[field_name] = {**result.get(field_name, {}), **{
-                        name: {**result.get(field_name, {}).get(name, {}), **queue}
-                        for name, queue in data[field_name].items()}}
+                    data[field_name] = {**base_records, **{
+                        name: {**_record_field(base_records, name), **_record_field(patch_records, name)}
+                        for name in patch_records}}
                 else:
-                    data[field_name] = {**result.get(field_name, {}), **data[field_name]}
+                    data[field_name] = {**base_records, **patch_records}
         if "physical_mechanisms" in data:
             data["physical_mechanisms"] = _merge_physical_mechanisms(
-                result.get("physical_mechanisms"), data["physical_mechanisms"])
+                result.get("physical_mechanisms", JsonNull.NULL), data["physical_mechanisms"])
         result.update(data)
         if resync_cacheline:
             _update_cacheline_supply(result)
     return result
 
 
-def resolve_device_placements(records, count, ranks_per_node, dies_per_package):
+def resolve_device_placements(
+    records: Sequence[JsonValue], count: int, ranks_per_node: int, dies_per_package: int,
+) -> tuple[Placement, ...]:
     """Resolve one ``(rank, node, package)`` fact for every placement index."""
     records = list(records or ())
     width = max(1, int(ranks_per_node))
     per_package = max(1, int(dies_per_package))
     packages_per_node = max(1, math.ceil(width / per_package))
-    next_package, occupancy, slots = {}, {}, []
+    next_package: dict[int, int] = {}
+    occupancy: dict[tuple[int, int], int] = {}
+    slots: list[tuple[int, int, Slot[int]]] = []
     for index in range(int(count)):
-        record = (records[index] if index < len(records)
-                  and isinstance(records[index], Mapping) else {})
-        rank = int(record.get("rank", index))
-        node = int(record.get("node", index // width))
+        item = records[index] if index < len(records) else JsonNull.NULL
+        record = item if isinstance(item, dict) else {}
+        rank = wire_integer(record.get("rank", index), "device_rank_invalid")
+        node = wire_integer(record.get("node", index // width), "device_node_invalid")
         next_package.setdefault(node, len(next_package) * packages_per_node)
-        package = record.get("package")
-        if package is not None:
-            package = int(package)
+        declared = decode_slot(record.get("package", JsonNull.NULL), wire_integer, "device_package_invalid")
+        if declared.present:
+            package = declared.value
             key = (node, package)
             occupancy[key] = occupancy.get(key, 0) + 1
             if occupancy[key] > per_package:
                 raise ModelingError(f"package_die_limit_exceeded:{node}:{package}")
-        slots.append((rank, node, package))
+        slots.append((rank, node, declared))
     placements = []
-    for rank, node, package in slots:
-        if package is None:
+    for rank, node, declared in slots:
+        if declared.present:
+            package = declared.value
+        else:
             package = next_package[node]
             while occupancy.get((node, package), 0) == per_package:
                 package += 1
@@ -752,9 +835,10 @@ def resolve_device_placements(records, count, ranks_per_node, dies_per_package):
     return tuple(placements)
 
 
-def placement_package_groups(placements):
+def placement_package_groups(placements: Sequence[Placement]) -> list[tuple[int, list[int]]]:
     """Actual rank groups sharing one ``(node, package)``."""
-    groups, positions = [], {}
+    groups: list[tuple[int, list[int]]] = []
+    positions: dict[tuple[int, int], int] = {}
     for first, (rank, node, package) in enumerate(placements):
         key = (node, package)
         if key not in positions:
@@ -764,22 +848,26 @@ def placement_package_groups(placements):
     return [(first, members) for first, members in groups]
 
 
-def placement_node_groups(placements, width=None):
+def placement_node_groups(
+    placements: Sequence[Placement], width: Slot[int] = EMPTY_SLOT,
+) -> list[tuple[int, list[int]]]:
     """Actual ranks per node, optionally chunked into structural tiers."""
-    nodes, groups = {}, []
+    nodes: dict[int, list[tuple[int, int]]] = {}
+    groups: list[tuple[int, list[int]]] = []
     for first, (rank, node, _package) in enumerate(placements):
         nodes.setdefault(node, []).append((first, rank))
     for members in nodes.values():
-        step = len(members) if width is None else max(1, int(width))
+        step = max(1, width.value) if width.present else len(members)
         for start in range(0, len(members), step):
             chunk = members[start:start + step]
             groups.append((chunk[0][0], [rank for _, rank in chunk]))
     return groups
 
 
-def placement_node_order(placements):
+def placement_node_order(placements: Sequence[Placement]) -> list[tuple[int, int]]:
     """``(index, rank)`` pairs grouped by node, preserving explicit rank order."""
-    ordered, nodes = [], {}
+    ordered: list[list[tuple[int, int]]] = []
+    nodes: dict[int, int] = {}
     for first, (rank, node, _package) in enumerate(placements):
         if node not in nodes:
             nodes[node] = len(ordered)
@@ -788,37 +876,45 @@ def placement_node_order(placements):
     return [item for group in ordered for item in group]
 
 
-def placement_node_order_groups(placements, size=None):
+def placement_node_order_groups(
+    placements: Sequence[Placement], size: Slot[int] = EMPTY_SLOT,
+) -> list[tuple[int, list[int]]]:
     """Actual ranks grouped by node, optionally chunked into SuperPod domains."""
     ordered = placement_node_order(placements)
-    if size is None:
+    if not size.present:
         return [(0, [rank for _, rank in ordered])] if ordered else []
-    return [(ordered[start][0], [rank for _, rank in ordered[start:start + size]])
-            for start in range(0, len(ordered), size)]
+    return [(ordered[start][0], [rank for _, rank in ordered[start:start + size.value]])
+            for start in range(0, len(ordered), size.value)]
 
 
-def resolve_same_pod_latency(raw, preset, declared, fallback):
+def resolve_same_pod_latency(
+    raw: Mapping[str, JsonValue], preset: Mapping[str, JsonValue],
+    declared: Mapping[str, set[str]], fallback: float,
+) -> float:
     """Latency precedence independent of the same-pod bandwidth declaration."""
     if {"latency_us", "alpha_us"} & declared.get("d2d_inter_node", set()):
         return fallback
     for source in (raw, preset):
         for key in ("superpod_latency_us", "inter_node_latency_us"):
-            if source.get(key) is not None:
+            if not is_wire_null(source.get(key, JsonNull.NULL)):
                 return _positive_float(source[key], f"{key}_invalid", allow_zero=True)
     return fallback
 
 
-def resolve_same_pod_tier(combined, raw, preset, declared, explicit,
-                          bw_caller, inter_tier, inter_latency):
+def resolve_same_pod_tier(
+    combined: Mapping[str, JsonValue], raw: Mapping[str, JsonValue],
+    preset: Mapping[str, JsonValue], declared: Mapping[str, set[str]], explicit: bool,
+    caller_overrides_bandwidth: bool, inter_tier: tuple[float, float, float], inter_latency: float,
+) -> tuple[float, float, float, float]:
     """Same-pod peak/util/capacity/latency, independent of any link cut."""
     peak, util, effective = inter_tier
     if not explicit:
-        if raw.get("superpod_bw_gbps") is not None:
+        if not is_wire_null(raw.get("superpod_bw_gbps", JsonNull.NULL)):
             peak = _positive_float(raw["superpod_bw_gbps"],
                                    "superpod_bw_gbps_invalid", allow_zero=True)
             effective = peak * util
-        elif (not bw_caller
-              and combined.get("superpod_bw_gbps") is not None):
+        elif (not caller_overrides_bandwidth
+              and not is_wire_null(combined.get("superpod_bw_gbps", JsonNull.NULL))):
             peak = _positive_float(combined["superpod_bw_gbps"],
                                    "superpod_bw_gbps_invalid", allow_zero=True)
             effective = peak * util
@@ -829,7 +925,6 @@ def resolve_same_pod_tier(combined, raw, preset, declared, explicit,
 __all__ = [
     "ASCEND_SECTOR_BYTES",
     "BYTES_PER_GIB",
-    "DeviceInput",
     "DispatchSyncSpec",
     "MemoryAccessBurstPenalty",
     "MemoryAccessSpec",

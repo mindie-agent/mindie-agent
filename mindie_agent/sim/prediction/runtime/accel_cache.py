@@ -30,22 +30,18 @@ from __future__ import annotations
 
 import contextlib
 import errno
-import json
+import logging
 import os
-from pathlib import Path
 import shutil
+import stat
 import sys
 import threading
 import time
+from collections.abc import Iterator
+from pathlib import Path
 
-try:  # POSIX advisory locks
-    import fcntl
-except ImportError:  # pragma: no cover - Windows
-    fcntl = None
-try:  # Windows advisory locks
-    import msvcrt
-except ImportError:  # pragma: no cover - POSIX
-    msvcrt = None
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, Slot
+from mindie_agent.sim.schema.json_wire import decode_json_object
 
 MAX_CACHED_ARTIFACTS = 16
 MAX_COMPILER_MARKERS = 16
@@ -59,56 +55,56 @@ DEPTH_ZERO = 0
 DEPTH_ONE = 1
 SINGLE_STEP = 1
 MIN_WAIT_SECONDS = 0.0
-MISSING_MTIME_NS = 0
 DIGEST_HEX_LENGTH = 64
 NS_PER_SECOND = 1_000_000_000
 _LOCK_POLL_SECONDS = 0.01
 _BUSY_ERRNOS = {errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK, errno.EDEADLK}
 
 _THREAD_LOCK = threading.RLock()
-_LOCK_STATE = threading.local()
+
+
+class _CacheLockState(threading.local):
+    def __init__(self) -> None:
+        self.depth = DEPTH_ZERO
+
+
+_LOCK_STATE = _CacheLockState()
+_LOG = logging.getLogger(__name__)
 
 
 def library_extension() -> str:
-    if sys.platform == "darwin":
+    return _library_extension_for(sys.platform, os.name)
+
+
+def _library_extension_for(platform: str, os_name: str) -> str:
+    if platform == "darwin":
         return ".dylib"
-    if os.name == "nt":
+    if os_name == "nt":
         return ".dll"
     return ".so"
 
 
-def _depth() -> int:
-    return getattr(_LOCK_STATE, "depth", DEPTH_ZERO)
+def _lock_descriptor(descriptor: int, *, acquire: bool) -> None:
+    if sys.platform == "win32":
+        import msvcrt
 
-
-def _try_lock(descriptor: int) -> None:
-    if fcntl is not None:
-        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    elif msvcrt is not None:
         os.lseek(descriptor, LOCK_OFFSET, os.SEEK_SET)
-        msvcrt.locking(descriptor, msvcrt.LK_NBLCK, LOCK_BYTES)
-    else:  # pragma: no cover - unsupported platform
-        raise OSError(errno.ENOTSUP, "advisory file locking unavailable")
+        mode = msvcrt.LK_NBLCK if acquire else msvcrt.LK_UNLCK
+        msvcrt.locking(descriptor, mode, LOCK_BYTES)
+        return
+    try:
+        import fcntl
+    except ImportError as error:  # pragma: no cover - unsupported platform
+        raise OSError(errno.ENOTSUP, "advisory file locking unavailable") from error
+    mode = fcntl.LOCK_EX | fcntl.LOCK_NB if acquire else fcntl.LOCK_UN
+    fcntl.flock(descriptor, mode)
 
 
 def _release(descriptor: int) -> None:
     try:
-        if fcntl is not None:
-            fcntl.flock(descriptor, fcntl.LOCK_UN)
-        elif msvcrt is not None:
-            os.lseek(descriptor, LOCK_OFFSET, os.SEEK_SET)
-            msvcrt.locking(descriptor, msvcrt.LK_UNLCK, LOCK_BYTES)
-    except TimeoutError:
-        raise
-    except OSError:
-        pass
+        _lock_descriptor(descriptor, acquire=False)
     finally:
-        try:
-            os.close(descriptor)
-        except TimeoutError:
-            raise
-        except OSError:
-            pass
+        os.close(descriptor)
 
 
 def _acquire(path: Path, timeout: float) -> int:
@@ -120,7 +116,7 @@ def _acquire(path: Path, timeout: float) -> int:
     deadline = time.monotonic() + max(MIN_WAIT_SECONDS, float(timeout))
     while True:
         try:
-            _try_lock(descriptor)
+            _lock_descriptor(descriptor, acquire=True)
             return descriptor
         except TimeoutError:
             os.close(descriptor)
@@ -137,7 +133,9 @@ def _acquire(path: Path, timeout: float) -> int:
 
 
 @contextlib.contextmanager
-def cache_lock(cache_dir: str | Path, *, timeout: float | None = None):
+def cache_lock(
+    cache_dir: str | Path, *, timeout: float = LOCK_TIMEOUT_SECONDS, read_only: bool = False,
+) -> Iterator[Path]:
     """Hold the cache-directory advisory lock (re-entrant per thread).
 
     The OS lock is taken only at depth zero; a nested enter records another
@@ -146,13 +144,15 @@ def cache_lock(cache_dir: str | Path, *, timeout: float | None = None):
     ``TimeoutError`` and never proceeds unlocked.
     """
     path = Path(cache_dir) / LOCK_NAME
-    wait = LOCK_TIMEOUT_SECONDS if timeout is None else float(timeout)
-    wait = max(MIN_WAIT_SECONDS, wait)
+    if read_only:
+        yield path
+        return
+    wait = max(MIN_WAIT_SECONDS, float(timeout))
     deadline = time.monotonic() + wait
     if not _THREAD_LOCK.acquire(timeout=wait):
         raise TimeoutError(f"accel_cache_lock_timeout:{path}")
     try:
-        depth = _depth()
+        depth = _LOCK_STATE.depth
         descriptor = None
         if depth == DEPTH_ZERO:
             remaining = max(MIN_WAIT_SECONDS, deadline - time.monotonic())
@@ -184,48 +184,31 @@ def touch_artifact(path: Path) -> None:
         os.utime(path, (stamp, stamp))
     except TimeoutError:
         raise
-    except OSError:
-        pass
+    except OSError as exc:
+        _LOG.warning("accel_cache_artifact_refresh_failed: %s: %s", path, exc)
 
 
-def read_manifest_payload(path: Path) -> dict | None:
+def read_manifest_payload(path: Path) -> Slot[JsonObject]:
     """Parse one manifest object; malformed or non-object JSON is absent."""
     try:
-        payload = json.loads(path.read_text())
-    except TimeoutError:
-        raise
-    except (OSError, ValueError):
-        return None
-    return payload if isinstance(payload, dict) else None
+        payload = decode_json_object(path.read_text())
+    except FileNotFoundError:
+        return EMPTY_SLOT
+    except ValueError as exc:
+        _LOG.warning("accel_cache_manifest_invalid: %s: %s", path, exc)
+        return EMPTY_SLOT
+    return Slot.of(payload)
 
 
 def _mtime_ns(path: Path) -> int:
-    try:
-        return path.stat().st_mtime_ns
-    except TimeoutError:
-        raise
-    except OSError:
-        return MISSING_MTIME_NS
+    return path.stat().st_mtime_ns
 
 
 def artifact_paths(cache_dir: Path) -> list[Path]:
     """Content-generation libraries: ``<64-hex digest>-<generation>.<ext>``."""
     extension = library_extension()
-    try:
-        entries = list(cache_dir.iterdir())
-    except TimeoutError:
-        raise
-    except OSError:
-        return []
     artifacts = []
-    for path in entries:
-        try:
-            if not path.is_file():
-                continue
-        except TimeoutError:
-            raise
-        except OSError:
-            continue
+    for path in cache_dir.iterdir():
         name = path.name
         if not name.endswith(extension):
             continue
@@ -234,7 +217,11 @@ def artifact_paths(cache_dir: Path) -> list[Path]:
         if (separator and len(digest) == DIGEST_HEX_LENGTH
                 and all(char in "0123456789abcdef" for char in digest)
                 and generation.isdigit()):
-            artifacts.append(path)
+            try:
+                if stat.S_ISREG(path.stat().st_mode):
+                    artifacts.append(path)
+            except FileNotFoundError:
+                continue
     return artifacts
 
 
@@ -252,29 +239,27 @@ def _discard_path(path: Path) -> bool:
         f"{time.monotonic_ns()}-{path.name}.tmp")
     try:
         os.replace(path, trash)
-    except TimeoutError:
-        raise
-    except PermissionError:
+    except FileNotFoundError:
         return False
-    except OSError:
+    except PermissionError as exc:
+        _LOG.warning("accel_cache_eviction_deferred: %s: %s", path, exc)
         return False
     try:
-        trash.unlink()
+        trash.unlink(missing_ok=True)
     except TimeoutError:
         raise
-    except PermissionError:
-        pass
-    except OSError:
-        pass
+    except OSError as exc:
+        _LOG.warning("accel_cache_trash_cleanup_deferred: %s: %s", trash, exc)
     return True
 
 
-def _keep_names(artifacts: list[Path], keep_key: str | Path | None) -> set[str]:
-    if keep_key is None:
+def _keep_names(artifacts: list[Path], keep_key: Slot[str | Path]) -> set[str]:
+    if not keep_key.present:
         return set()
-    if isinstance(keep_key, Path):
-        return {keep_key.name}
-    text = str(keep_key)
+    value = keep_key.value
+    if isinstance(value, Path):
+        return {value.name}
+    text = value
     if any(path.name == text for path in artifacts):
         return {text}
     if len(text) == DIGEST_HEX_LENGTH and all(char in "0123456789abcdef" for char in text):
@@ -298,7 +283,10 @@ def _sweep_stale_temporaries(cache_dir: Path, stale_before: float,
             stale = temporary.stat().st_mtime < stale_before
         except TimeoutError:
             raise
-        except OSError:
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            _LOG.warning("accel_cache_temporary_inspection_failed: %s: %s", temporary, exc)
             continue
         if stale and _discard_path(temporary):
             removed.append(temporary)
@@ -309,7 +297,10 @@ def _sweep_stale_temporaries(cache_dir: Path, stale_before: float,
             stale = directory.stat().st_mtime < stale_before
         except TimeoutError:
             raise
-        except OSError:
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            _LOG.warning("accel_cache_snapshot_inspection_failed: %s: %s", directory, exc)
             continue
         if not stale:
             continue
@@ -317,12 +308,15 @@ def _sweep_stale_temporaries(cache_dir: Path, stale_before: float,
             shutil.rmtree(directory)
         except TimeoutError:
             raise
-        except OSError:
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            _LOG.warning("accel_cache_snapshot_cleanup_deferred: %s: %s", directory, exc)
             continue
         removed.append(directory)
 
 
-def prune_engine_cache(cache_dir: Path, *, keep_key: str | Path | None = None,
+def prune_engine_cache(cache_dir: Path, *, keep_key: Slot[str | Path] = EMPTY_SLOT,
                        max_artifacts: int = MAX_CACHED_ARTIFACTS) -> list[Path]:
     """Bound engine libraries and manifests by oldest-first atomic eviction.
 
@@ -336,7 +330,10 @@ def prune_engine_cache(cache_dir: Path, *, keep_key: str | Path | None = None,
     removed: list[Path] = []
     artifacts = artifact_paths(cache_dir)
     keep = _keep_names(artifacts, keep_key)
-    ordered = sorted(artifacts, key=lambda path: (_mtime_ns(path), path.name))
+    def eviction_order(path: Path) -> tuple[int, str]:
+        return _mtime_ns(path), path.name
+
+    ordered = sorted(artifacts, key=eviction_order)
     remaining = len(ordered)
     limit = max(DEPTH_ZERO, int(max_artifacts))
     for path in ordered:
@@ -353,13 +350,11 @@ def prune_engine_cache(cache_dir: Path, *, keep_key: str | Path | None = None,
             removed.append(manifest)
     for manifest in sorted(cache_dir.glob("*.json")):
         payload = read_manifest_payload(manifest)
-        library = Path(str((payload or {}).get("library", "")))
-        try:
-            orphan = not library.is_file()
-        except TimeoutError:
-            raise
-        except OSError:
-            orphan = True
+        library = payload.value.get("library") if payload.present else None
+        orphan = True
+        if isinstance(library, str) and library:
+            with contextlib.suppress(FileNotFoundError):
+                orphan = not stat.S_ISREG(Path(library).stat().st_mode)
         if orphan and _discard_path(manifest):
             removed.append(manifest)
     markers = sorted(cache_dir.glob("compiler-*.id"),

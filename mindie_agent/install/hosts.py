@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import json
 import os
+import plistlib
 import re
 import shutil
 import socket
@@ -44,6 +45,7 @@ import urllib.parse
 import urllib.request
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType
@@ -229,15 +231,15 @@ class _TransactionalWriter:
                     atomic_write_bytes(path, prior)
             except TimeoutError:
                 raise
-            except OSError:
-                continue
+            except OSError as exc:
+                record_degraded("host_install_rollback_failed", f"{path.name}: errno={exc.errno}")
         for path in sorted(self._created_dirs, key=lambda p: len(p.parts), reverse=True):
             try:
                 path.rmdir()
             except TimeoutError:
                 raise
-            except OSError:
-                continue
+            except OSError as exc:
+                record_degraded("host_install_rollback_rmdir_failed", f"{path.name}: errno={exc.errno}")
 
 
 def _json_object(value: Any) -> dict[str, Any]:
@@ -278,7 +280,8 @@ def _read_local_version(binary_path: Path | None, config_dir: Path | None) -> st
             text = cand.read_text(encoding="utf-8-sig").strip()
         except TimeoutError:
             raise
-        except (OSError, UnicodeDecodeError):
+        except (OSError, UnicodeDecodeError) as exc:
+            record_degraded("host_version_read_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
             continue
         if not text:
             continue
@@ -374,13 +377,14 @@ def _is_junction_target(target: str) -> bool:
                 return True
         except TimeoutError:
             raise
-        except OSError:
-            pass
+        except OSError as exc:
+            record_degraded("junction_probe_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
     try:
         st = os.lstat(target)
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        record_degraded("junction_stat_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
         return False
     if os.path.islink(target):
         return False
@@ -431,7 +435,8 @@ def _has_any_native_skill(skills_dir: Path) -> bool:
                 return True
         except TimeoutError:
             raise
-        except OSError:
+        except OSError as exc:
+            record_degraded("native_skill_probe_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
             continue
     return False
 
@@ -469,7 +474,7 @@ _ANY_TOML_SECTION_RE = re.compile(r"^\s*\[[^\]]+\]\s*$")
 
 def _strip_codex_mindie_toml(existing_text: str) -> str:
     """Strip MindIE managed TOML block and any `[mcp_servers.mindie_agent|mindie-agent]` tables."""
-    lines = existing_text.replace("\r\n", "\n").splitlines()
+    lines = existing_text.lstrip("\ufeff").replace("\r\n", "\n").splitlines()
     out: list[str] = []
     in_managed = False
     in_mindie_table = False
@@ -573,6 +578,7 @@ def _merge_codex_config_toml(
 ) -> str:
     """Merge `[mcp_servers.mindie_agent]` into Codex `config.toml` and validate with `tomllib`."""
     if existing_text:
+        existing_text = existing_text.lstrip("\ufeff")
         try:
             tomllib.loads(existing_text)
         except tomllib.TOMLDecodeError as exc:
@@ -791,18 +797,21 @@ def _registered_command_surface(
     homes = read_launcher_homes(shim_path_for(home).parent / "launcher.json")
     saved_home = Path(homes["data_home"]) if homes else resolve_data_home()
     expected_home = saved_home if data_home is None else data_home
-    if homes and saved_home.resolve() != expected_home.resolve():
+    if homes and path_identity(saved_home) != path_identity(expected_home):
         raise ValueError(f"MCP launcher points to another data home: {saved_home}")
-    expected_shim = shim_path_for(expected_home.resolve())
-    if not shim.is_absolute() or shim != expected_shim:
+    expected_shim = shim_path_for(expected_home.expanduser().resolve())
+    if not shim.is_absolute():
         raise ValueError(f"MCP shim must be {expected_shim}, got {shim}")
-    if not shim.is_file() or shim.resolve(strict=True) != expected_shim:
+    if shim.is_symlink() or not shim.is_file():
         raise ValueError(f"MCP stable shim is missing or redirected: {shim}")
+    resolved_shim = shim.resolve(strict=True)
+    if path_identity(resolved_shim) != path_identity(expected_shim):
+        raise ValueError(f"MCP shim must be {expected_shim}, got {shim}")
     expected_python = Path(homes["python"]) if "python" in homes else resolve_signed_python(platform_kind=plat)
-    if python.resolve(strict=True) != expected_python.resolve(strict=True):
+    if path_identity(python.resolve(strict=True)) != path_identity(expected_python.resolve(strict=True)):
         raise ValueError(f"MCP executable must be {expected_python}, got {python}")
 
-    command_args = args[:6]
+    command_args = list(args[:6])
     surface = None
     flags = iter(args[6:])
     for flag in flags:
@@ -815,6 +824,8 @@ def _registered_command_surface(
             surface = normalize_surface_spec(value)
         else:
             command_args.append(flag)
+    # Normalize the verified shim path so ancestor symlinks (e.g. /tmp -> /private/tmp) pass canonical shape check.
+    command_args[3] = str(expected_shim)
     expected = build_host_mcp_command(host_id, shim_path=expected_shim, signed_python=python, platform_kind=plat)
     if tuple(command_args) != expected[1:]:
         raise ValueError(f"MCP command must use the canonical launcher and exact --host {host_id} operand")
@@ -1006,7 +1017,8 @@ def _is_native_executable(candidate: Path, plat: PlatformKind) -> bool:
         st = candidate.stat()
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        record_degraded("native_executable_probe_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
         return False
     if not stat.S_ISREG(st.st_mode) or st.st_size == 0:
         return False
@@ -1037,7 +1049,8 @@ def _detect_kimi_web_flags(kimi_binary: Path, *, deadline: Deadline) -> tuple[st
         )
     except TimeoutError:
         raise
-    except (OSError, PreconditionError):
+    except (OSError, PreconditionError) as exc:
+        record_degraded("kimi_web_probe_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
         return ()
     if res.outcome is not OutcomeState.SUCCEEDED:
         return ()
@@ -1165,6 +1178,29 @@ def register_kimi_via_loopback(
             proc.close()
 
 
+_MAC_APPLICATIONS_DIR = Path("/Applications")
+_MAC_HOST_BUNDLES = {"agy": "Antigravity.app", "wb": "WorkBuddy.app"}
+
+
+def _mac_host_binary(host_id: HostId) -> Path | None:
+    bundle = _MAC_HOST_BUNDLES[host_id]
+    for directory in (_MAC_APPLICATIONS_DIR, Path.home() / "Applications"):
+        contents = directory / bundle / "Contents"
+        manifest = contents / "Info.plist"
+        try:
+            with manifest.open("rb") as stream:
+                metadata = plistlib.load(stream)
+        except FileNotFoundError:
+            continue
+        except (plistlib.InvalidFileException, ValueError) as exc:
+            raise PreconditionError("HOST_BUNDLE_INVALID", f"Invalid property list: {manifest}", "Repair the application bundle.") from exc
+        name = _json_object(metadata).get("CFBundleExecutable")
+        if not isinstance(name, str) or name in ("", ".", "..") or any(char in name for char in ("/", "\\", "\0")):
+            raise PreconditionError("HOST_BUNDLE_INVALID", f"Invalid CFBundleExecutable in {manifest}", "Repair the application bundle.")
+        return which_native(str(contents / "MacOS" / name))
+    return None
+
+
 class _BaseHostInstaller(ABC):
     """Shared HostInstaller implementation for all 8 hosts with zero disk side effects on detect/plan."""
 
@@ -1209,18 +1245,14 @@ class _BaseHostInstaller(ABC):
             found = which_native(name)
             if found is not None:
                 return found
+        if self._platform() is PlatformKind.DARWIN and self._host_id in _MAC_HOST_BUNDLES:
+            return _mac_host_binary(self._host_id)
         return None
 
     def detect(self) -> HostDetection:
         binary = self._find_binary()
         cfg_dir = self._config_dir()
-        cfg_exists = False
-        try:
-            cfg_exists = cfg_dir.is_dir()
-        except TimeoutError:
-            raise
-        except OSError:
-            cfg_exists = False
+        cfg_exists = cfg_dir.is_dir()
 
         installed = (binary is not None) or cfg_exists
         version = _read_local_version(binary, cfg_dir if cfg_exists else None) if installed else None
@@ -1310,6 +1342,15 @@ class _BaseHostInstaller(ABC):
     def _verify_installed_readonly(self, detection: HostDetection) -> HostHealthItem: ...
 
 
+def _codex_marketplace(config: Mapping[str, Any]) -> dict[str, Any]:
+    return _json_object(_json_object(config.get("marketplaces")).get(_MINDIE_MARKETPLACE))
+
+
+def _codex_marketplace_matches(marketplace: Mapping[str, Any], bundle: Path) -> bool:
+    source = marketplace.get("source")
+    return marketplace.get("source_type") == "local" and isinstance(source, str) and path_identity(source) == path_identity(bundle)
+
+
 class CodexHostInstaller(_BaseHostInstaller):
     """Codex host driver: native `config.toml` + `$CODEX_HOME/hooks.json` + 3 skills + 660s MCP + 52 env_vars."""
 
@@ -1355,6 +1396,7 @@ class CodexHostInstaller(_BaseHostInstaller):
                 f"write_plugin_bundle:{self._plugin_bundle_root(cfg_dir)}",
                 f"register_mcp:{mcp_cfg}",
                 f"register_hooks:{hooks_cfg}",
+                f"codex_marketplace_add:{self._plugin_bundle_root(cfg_dir)}",
             ),
         )
 
@@ -1375,7 +1417,7 @@ class CodexHostInstaller(_BaseHostInstaller):
             _merge_mcp_json(cfg_dir / "mcp.json", ssot.mcp.server_name, server_entry, writer)
 
             toml_path = cfg_dir / "config.toml"
-            prior_toml = toml_path.read_text(encoding="utf-8") if toml_path.is_file() else None
+            prior_toml = toml_path.read_text(encoding="utf-8-sig") if toml_path.is_file() else None
             merged_toml = _merge_codex_config_toml(
                 prior_toml,
                 server_entry,
@@ -1396,6 +1438,15 @@ class CodexHostInstaller(_BaseHostInstaller):
             writer.write_text(hooks_cfg_path, json.dumps(merged_hooks, indent=2, ensure_ascii=False) + "\n")
 
             _copy_native_skills(bundle, cfg_dir / "skills", writer)
+            marketplace = _codex_marketplace(tomllib.loads(merged_toml))
+            if marketplace and not _codex_marketplace_matches(marketplace, bundle_root):
+                raise ValueError(f"Codex marketplace {_MINDIE_MARKETPLACE} belongs to another source.")
+            binary = self._find_binary()
+            if binary is not None and not marketplace:
+                _run_host_plugin(
+                    binary, ("marketplace", "add", str(bundle_root.resolve())),
+                    cwd=cfg_dir, deadline=deadline, env=(("CODEX_HOME", str(cfg_dir.resolve())),),
+                )
             health = self._verify_installed_readonly(self.detect())
             if health.status != "healthy":
                 writer.rollback()
@@ -1409,7 +1460,8 @@ class CodexHostInstaller(_BaseHostInstaller):
                 OutcomeState.SUCCEEDED,
                 writer.written_paths,
                 True,
-                f"Configured Codex native config.toml, hooks.json, 3 skills & bundle (1 MCP, 1 Interrupt hook, {len(toml_env_vars)} platform env_vars).",
+                f"Configured Codex MCP, 1 Interrupt hook and 3 skills ({len(toml_env_vars)} platform env_vars). {health.details}",
+                native_discovery=health.native_discovery,
             )
         except TimeoutError:
             writer.rollback()
@@ -1424,14 +1476,28 @@ class CodexHostInstaller(_BaseHostInstaller):
         try:
             toml_path = cfg_dir / "config.toml"
             if toml_path.is_file():
-                prior = toml_path.read_text(encoding="utf-8")
+                prior = toml_path.read_text(encoding="utf-8-sig")
+                bundle = self._plugin_bundle_root(cfg_dir)
+                marketplace = _codex_marketplace(tomllib.loads(prior))
+                if _codex_marketplace_matches(marketplace, bundle):
+                    if not dry_run:
+                        binary = detection.binary_path
+                        if binary is None:
+                            raise ValueError("codex binary not found. Restore Codex to remove its managed marketplace.")
+                        _run_host_plugin(
+                            binary, ("marketplace", "remove", _MINDIE_MARKETPLACE), cwd=cfg_dir,
+                            deadline=Deadline.from_timeout(30.0), env=(("CODEX_HOME", str(cfg_dir.resolve())),),
+                        )
+                        prior = toml_path.read_text(encoding="utf-8-sig")
+                    touched.append(toml_path)
                 cleaned = _strip_codex_mindie_toml(prior)
                 if cleaned != prior.replace("\r\n", "\n"):
                     if cleaned.strip():
                         tomllib.loads(cleaned)
                     if not dry_run:
                         atomic_write_text(toml_path, cleaned)
-                    touched.append(toml_path)
+                    if toml_path not in touched:
+                        touched.append(toml_path)
             touched.extend(_unmerge_codex_hooks_json(self._hooks_config_path(cfg_dir), dry_run=dry_run))
             touched.extend(_unmerge_mcp_json(cfg_dir / "mcp.json", dry_run=dry_run))
             touched.extend(_remove_tree_safe(self._plugin_bundle_root(cfg_dir), dry_run=dry_run))
@@ -1445,7 +1511,7 @@ class CodexHostInstaller(_BaseHostInstaller):
             )
         except TimeoutError:
             raise
-        except (OSError, tomllib.TOMLDecodeError, PreconditionError) as exc:
+        except (OSError, ValueError, PreconditionError) as exc:
             return HostInstallReceipt(self._host_id, OutcomeState.FAILED, tuple(touched), False, str(exc))
 
     def _verify_installed_readonly(self, detection: HostDetection) -> HostHealthItem:
@@ -1468,7 +1534,7 @@ class CodexHostInstaller(_BaseHostInstaller):
         has_toml_mindie = False
         if toml_path.is_file():
             try:
-                raw_toml = toml_path.read_text(encoding="utf-8")
+                raw_toml = toml_path.read_text(encoding="utf-8-sig")
                 parsed_t = tomllib.loads(raw_toml)
                 mcps_probe = parsed_t.get("mcp_servers")
                 has_toml_mindie = isinstance(mcps_probe, dict) and any(
@@ -1479,7 +1545,7 @@ class CodexHostInstaller(_BaseHostInstaller):
             except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
                 toml_err = str(exc)
                 try:
-                    raw_probe = toml_path.read_text(encoding="utf-8", errors="ignore")
+                    raw_probe = toml_path.read_text(encoding="utf-8-sig", errors="ignore")
                     has_toml_mindie = (
                         _CODEX_TOML_START in raw_probe
                         or _CODEX_MCP_KEY in raw_probe
@@ -1494,7 +1560,7 @@ class CodexHostInstaller(_BaseHostInstaller):
             return HostHealthItem(
                 self._host_id,
                 "not_installed",
-                "codex detected; mindie-agent integration not installed.",
+                "Codex MindIE integration is absent.",
                 remediation="Run `mindie-agent install --host codex`.",
             )
 
@@ -1597,15 +1663,38 @@ class CodexHostInstaller(_BaseHostInstaller):
                     remediation="Re-run `mindie-agent install --host codex`.",
                 )
 
+        marketplace_registered = _codex_marketplace_matches(_codex_marketplace(parsed_t), bundle_root)
+        market_detail = "Marketplace registered." if marketplace_registered else "Marketplace discovery unverified."
         return HostHealthItem(
-            self._host_id,
-            "healthy",
-            "codex configured (native config.toml, native hooks.json Interrupt hook, 660s MCP, 3 skills).",
+            self._host_id, "healthy", f"Codex native MCP and Interrupt hook verified. {market_detail}",
+            native_discovery="verified" if marketplace_registered else "unverified",
         )
 
 
+_MINDIE_MARKETPLACE = "mindie-agent-marketplace"
+_MINDIE_PLUGIN_ID = f"mindie-agent@{_MINDIE_MARKETPLACE}"
+
+
+def _run_host_plugin(
+    binary: Path, args: tuple[str, ...], *, cwd: Path, deadline: Deadline,
+    env: tuple[tuple[str, str], ...] = (),
+) -> bytes:
+    result = run_owned(ProcessSpec(
+        argv=(str(binary), "plugin", *args), cwd=cwd, env_overrides=env,
+        deadline=deadline, max_capture_bytes=256 * 1024,
+    ))
+    if result.outcome is not OutcomeState.SUCCEEDED:
+        detail = (result.stderr or result.stdout).decode("utf-8", "replace").strip()
+        operation = " ".join(("plugin", *args))
+        raise PreconditionError(
+            "HOST_PLUGIN_COMMAND_FAILED", f"{binary.name} {operation} failed (exit={result.exit_code}): {detail}",
+            "Check the native host command output and retry registration.",
+        )
+    return result.stdout
+
+
 class ClaudeCodeHostInstaller(_BaseHostInstaller):
-    """Claude Code (`cc`) driver: native `.claude.json` + 3 skills + zero hooks + cache-keys."""
+    """Register the user-scoped Claude marketplace plugin and its native MCP and skills."""
 
     _host_id: HostId = "cc"
     _hooks_count: int = 0
@@ -1615,123 +1704,238 @@ class ClaudeCodeHostInstaller(_BaseHostInstaller):
             return config_dir / ".claude.json"
         return Path.home() / ".claude.json"
 
-    def _mcp_config_path(self, config_dir: Path) -> Path:
-        return self._claude_json_path(config_dir)
+    def plan(
+        self, detection: HostDetection, *, shim_path: Path, signed_python: Path, surface: str = "all",
+    ) -> HostInstallPlan:
+        plan = super().plan(detection, shim_path=shim_path, signed_python=signed_python, surface=surface)
+        cfg = detection.config_dir if detection.config_dir is not None else self._config_dir()
+        bundle = self._plugin_bundle_root(cfg)
+        return replace(
+            plan, target_paths=(bundle / ".mcp.json", bundle / ".claude-plugin" / "marketplace.json", *plan.target_paths[1:]),
+            missing_binary="claude" if detection.binary_path is None else None,
+            actions=(
+                plan.actions[0], f"claude_plugin_validate:{bundle}", f"claude_marketplace_add:{bundle}",
+                f"claude_plugin_install:{_MINDIE_PLUGIN_ID}", "reconcile_loose_mcp_and_skills",
+            ),
+        )
 
-    def _skill_target_path(self, config_dir: Path) -> Path:
-        return config_dir / "skills" / "mindie-agent" / "SKILL.md"
+    def _marketplace_source(self, cfg: Path) -> Path | None:
+        path = cfg / "plugins" / "known_marketplaces.json"
+        registry, error = _read_json_safe(path)
+        if registry is None and error == "missing":
+            return None
+        if registry is None:
+            raise ValueError(f"Claude marketplace registry is unreadable: {error}")
+        if _MINDIE_MARKETPLACE not in registry:
+            return None
+        source = _json_object(_json_object(registry[_MINDIE_MARKETPLACE]).get("source"))
+        path_value = source.get("path")
+        if source.get("source") != "directory" or not isinstance(path_value, str):
+            raise ValueError(f"Claude marketplace {_MINDIE_MARKETPLACE} belongs to another source.")
+        return Path(path_value)
+
+    @staticmethod
+    def _installed_plugins(cfg: Path) -> dict[str, Any]:
+        path = cfg / "plugins" / "installed_plugins.json"
+        registry, error = _read_json_safe(path)
+        if registry is None and error == "missing":
+            return {}
+        if registry is None:
+            raise ValueError(f"Claude installed plugin registry is unreadable: {error}")
+        return _json_object(registry.get("plugins"))
+
+    @staticmethod
+    def _user_record(cfg: Path) -> dict[str, Any] | None:
+        rows = ClaudeCodeHostInstaller._installed_plugins(cfg).get(_MINDIE_PLUGIN_ID, [])
+        if not isinstance(rows, list):
+            raise ValueError(f"Invalid Claude registration for {_MINDIE_PLUGIN_ID}.")
+        user_rows = [row for row in rows if _json_object(row).get("scope") == "user"]
+        if len(user_rows) > 1:
+            raise ValueError(f"Duplicate Claude user registration for {_MINDIE_PLUGIN_ID}.")
+        return user_rows[0] if user_rows else None
+
+    @staticmethod
+    def _cache_root(cfg: Path) -> Path:
+        return cfg / "plugins" / "cache" / _MINDIE_MARKETPLACE / "mindie-agent"
+
+    def _managed_cache(self, cfg: Path, record: Mapping[str, Any], bundle: Path) -> Path:
+        cache_path = record.get("installPath")
+        cache_root = self._cache_root(cfg)
+        if isinstance(cache_path, str):
+            cache = Path(cache_path).resolve()
+            if cache == bundle.resolve() or cache.parent == cache_root.resolve():
+                return cache
+        raise ValueError(f"Claude plugin {_MINDIE_PLUGIN_ID} uses an unexpected install path.")
+
+    @staticmethod
+    def _plugin_command(binary: Path, cfg: Path, deadline: Deadline, *args: str) -> bytes:
+        env = (("CLAUDE_CONFIG_DIR", str(cfg)),) if os.environ.get("CLAUDE_CONFIG_DIR", "").strip() else ()
+        return _run_host_plugin(binary, args, cwd=cfg, deadline=deadline, env=env)
 
     def apply(self, plan: HostInstallPlan, *, deadline: Deadline) -> HostInstallReceipt:
         if deadline.is_expired():
             return HostInstallReceipt(self._host_id, OutcomeState.FAILED, (), False, "Deadline expired.")
-        cfg_dir = self._config_dir()
+        binary = self._find_binary()
+        if binary is None:
+            return HostInstallReceipt(
+                self._host_id, OutcomeState.FAILED, (), False,
+                "claude binary not found on PATH. Install Claude Code and re-run `mindie-agent install --host cc`.",
+            )
+        cfg = self._config_dir().resolve()
+        bundle_root = self._plugin_bundle_root(cfg)
         writer = _TransactionalWriter()
         try:
+            source = self._marketplace_source(cfg)
+            if source is not None and source.resolve() != bundle_root.resolve():
+                raise ValueError(f"Claude marketplace {_MINDIE_MARKETPLACE} already points to {source}.")
+            record = self._user_record(cfg)
+            if record is not None and source is None:
+                raise ValueError(f"Claude plugin {_MINDIE_PLUGIN_ID} has no managed marketplace source.")
             ssot = load_ssot()
             bundle = compile_host_plugin(self._host_id, ssot=ssot, mcp_command=plan.mcp_command)
-            bundle_root = self._plugin_bundle_root(cfg_dir)
+            cache = self._managed_cache(cfg, record, bundle_root) if record is not None else None
+            reinstall = cache is not None and any(
+                not (target := cache / rel).is_file() or target.read_bytes() != content.encode("utf-8")
+                for rel, content in bundle.items()
+            )
             _write_compiled_bundle(bundle, bundle_root, writer)
-            mcp_doc = json.loads(bundle[".mcp.json"])
-            srv_raw = dict(mcp_doc["mcpServers"][ssot.mcp.server_name])
-            _merge_mcp_json(cfg_dir / "mcp.json", ssot.mcp.server_name, srv_raw, writer)
-            native_srv = {
-                "type": "stdio",
-                "command": srv_raw["command"],
-                "args": list(srv_raw["args"]),
-                "env": dict(srv_raw.get("env") or {}),
-            }
-            _merge_mcp_json(self._claude_json_path(cfg_dir), ssot.mcp.server_name, native_srv, writer)
-            _copy_native_skills(bundle, cfg_dir / "skills", writer)
+            self._plugin_command(binary, cfg, deadline, "validate", str(bundle_root))
+            for path in (
+                cfg / "plugins" / "known_marketplaces.json", cfg / "plugins" / "installed_plugins.json",
+                cfg / "settings.json", self._claude_json_path(cfg), cfg / "mcp.json",
+            ):
+                writer.snapshot(path)
+            if source is None:
+                self._plugin_command(binary, cfg, deadline, "marketplace", "add", str(bundle_root))
+            if reinstall:
+                for path in cache.rglob("*"):
+                    if path.is_file():
+                        writer.snapshot(path)
+                self._plugin_command(binary, cfg, deadline, "uninstall", "--scope", "user", _MINDIE_PLUGIN_ID)
+            if record is None or reinstall:
+                self._plugin_command(binary, cfg, deadline, "install", "--scope", "user", _MINDIE_PLUGIN_ID)
+            else:
+                settings, _ = _read_json_safe(cfg / "settings.json")
+                if settings is None or _json_object(settings.get("enabledPlugins")).get(_MINDIE_PLUGIN_ID) is not True:
+                    self._plugin_command(binary, cfg, deadline, "enable", "--scope", "user", _MINDIE_PLUGIN_ID)
+
+            native = json.loads(self._plugin_command(binary, cfg, deadline, "list", "--json"))
+            if not isinstance(native, list) or not any(
+                _json_object(row).get("id") == _MINDIE_PLUGIN_ID and row.get("scope") == "user"
+                and row.get("enabled") is True and row.get("version") == ssot.package.version
+                for row in native
+            ):
+                raise ValueError(f"Claude did not report {_MINDIE_PLUGIN_ID} installed and enabled for the user.")
+            touched = _unmerge_mcp_json(self._claude_json_path(cfg))
+            touched.extend(_unmerge_mcp_json(cfg / "mcp.json"))
+            touched.extend(_remove_native_skills(cfg / "skills"))
             health = self._verify_installed_readonly(self.detect())
             if health.status != "healthy":
-                writer.rollback()
-                return HostInstallReceipt(self._host_id, OutcomeState.FAILED, (), False, health.details)
-            return HostInstallReceipt(
-                self._host_id,
-                OutcomeState.SUCCEEDED,
-                writer.written_paths,
-                True,
-                "Configured Claude Code native .claude.json, 3 skills & plugin (0 hooks).",
-            )
+                raise ValueError(health.details)
         except TimeoutError:
             writer.rollback()
             raise
         except (OSError, PreconditionError, ValueError, KeyError) as exc:
             writer.rollback()
             return HostInstallReceipt(self._host_id, OutcomeState.FAILED, (), False, str(exc))
+        return HostInstallReceipt(
+            self._host_id, OutcomeState.SUCCEEDED, (*writer.written_paths, *touched), True,
+            f"Registered and enabled Claude plugin {_MINDIE_PLUGIN_ID} (1 MCP, 3 skills, 0 hooks).",
+            native_discovery="verified",
+        )
 
     def uninstall(self, detection: HostDetection, *, dry_run: bool = False) -> HostInstallReceipt:
-        cfg_dir = detection.config_dir if detection.config_dir is not None else self._config_dir()
+        cfg = detection.config_dir if detection.config_dir is not None else self._config_dir()
+        bundle = self._plugin_bundle_root(cfg)
         touched: list[Path] = []
         try:
-            touched.extend(_unmerge_mcp_json(self._claude_json_path(cfg_dir), dry_run=dry_run))
-            touched.extend(_unmerge_mcp_json(cfg_dir / "mcp.json", dry_run=dry_run))
-            touched.extend(_remove_tree_safe(self._plugin_bundle_root(cfg_dir), dry_run=dry_run))
-            touched.extend(_remove_native_skills(cfg_dir / "skills", dry_run=dry_run))
-            return HostInstallReceipt(
-                self._host_id,
-                OutcomeState.SUCCEEDED,
-                tuple(touched),
-                True,
-                f"Uninstalled Claude Code MindIE integration ({len(touched)} path(s)).",
-            )
+            source = self._marketplace_source(cfg)
+            managed_source = source is not None and source.resolve() == bundle.resolve()
+            if managed_source or source is None:
+                cache_root = self._cache_root(cfg)
+                if cache_root.parent.resolve() != cfg.resolve() / "plugins" / "cache" / _MINDIE_MARKETPLACE:
+                    raise ValueError(f"Claude plugin cache has a redirected parent: {cache_root.parent}")
+                record = self._user_record(cfg)
+                if record is not None:
+                    self._managed_cache(cfg, record, bundle)
+                if not dry_run and (managed_source or record is not None):
+                    binary = detection.binary_path
+                    if binary is None:
+                        raise ValueError("claude binary not found. Restore Claude Code to remove its managed plugin.")
+                    deadline = Deadline.from_timeout(30.0)
+                    if record is not None:
+                        self._plugin_command(binary, cfg, deadline, "uninstall", "--scope", "user", _MINDIE_PLUGIN_ID)
+                        touched.append(cfg / "plugins" / "installed_plugins.json")
+                    if managed_source and not any(
+                        key.endswith(f"@{_MINDIE_MARKETPLACE}") and rows
+                        for key, rows in self._installed_plugins(cfg).items()
+                    ):
+                        self._plugin_command(binary, cfg, deadline, "marketplace", "remove", _MINDIE_MARKETPLACE)
+                installed = self._installed_plugins(cfg)
+                if not dry_run and record is not None and self._user_record(cfg) is not None:
+                    raise ValueError(f"Claude did not remove the user registration for {_MINDIE_PLUGIN_ID}.")
+                if any(
+                    key.endswith(f"@{_MINDIE_MARKETPLACE}") and any(not dry_run or row != record for row in rows)
+                    for key, rows in installed.items()
+                ):
+                    return HostInstallReceipt(
+                        self._host_id, OutcomeState.SUCCEEDED, tuple(touched), True,
+                        "The Claude marketplace still serves other registrations.",
+                    )
+                if managed_source:
+                    touched.append(cfg / "plugins" / "known_marketplaces.json")
+                touched.extend(_remove_tree_safe(cache_root, dry_run=dry_run))
+            touched.extend(_unmerge_mcp_json(self._claude_json_path(cfg), dry_run=dry_run))
+            touched.extend(_unmerge_mcp_json(cfg / "mcp.json", dry_run=dry_run))
+            touched.extend(_remove_tree_safe(bundle, dry_run=dry_run))
+            touched.extend(_remove_native_skills(cfg / "skills", dry_run=dry_run))
         except TimeoutError:
             raise
-        except (OSError, PreconditionError) as exc:
+        except (OSError, PreconditionError, ValueError) as exc:
             return HostInstallReceipt(self._host_id, OutcomeState.FAILED, tuple(touched), False, str(exc))
+        return HostInstallReceipt(
+            self._host_id, OutcomeState.SUCCEEDED, tuple(touched), True, "Uninstalled Claude Code MindIE integration.",
+        )
 
     def _verify_installed_readonly(self, detection: HostDetection) -> HostHealthItem:
-        cfg_dir = detection.config_dir if detection.config_dir is not None else self._config_dir()
-        bundle_root = self._plugin_bundle_root(cfg_dir)
-        plugin_mcp = bundle_root / ".mcp.json"
-        claude_json = self._claude_json_path(cfg_dir)
-        has_any = (
-            os.path.lexists(to_win_extended_path(bundle_root))
-            or _mcp_json_has_mindie(claude_json)
-            or _mcp_json_has_mindie(cfg_dir / "mcp.json")
-            or _has_any_native_skill(cfg_dir / "skills")
-        )
-        if not has_any:
-            return HostHealthItem(
-                self._host_id,
-                "not_installed",
-                "cc detected; mindie-agent plugin not installed.",
-                remediation="Run `mindie-agent install --host cc`.",
-            )
-        if not plugin_mcp.is_file():
-            return HostHealthItem(
-                self._host_id,
-                "misconfigured",
-                f"cc partial MindIE artifacts remain without plugin manifest: {plugin_mcp}",
-                remediation="Re-run `mindie-agent install --host cc`.",
-            )
-        if (bundle_root / "hooks" / "hooks.json").exists() or (bundle_root / "hooks.json").exists():
-            return HostHealthItem(self._host_id, "misconfigured", "cc must have 0 hooks")
-        doc, err = _read_json_safe(plugin_mcp)
-        if doc is None:
-            return HostHealthItem(self._host_id, "misconfigured", f"cc .mcp.json invalid: {err}")
-        srv = _json_object(doc.get("mcpServers")).get("mindie-agent")
-        if not isinstance(srv, dict):
-            return HostHealthItem(self._host_id, "misconfigured", "cc .mcp.json missing mindie-agent")
-        status, detail = _check_command_health(srv.get("command"), srv.get("args"), host_id="cc", platform_kind=self._platform())
-        if status != "healthy":
-            return HostHealthItem(self._host_id, status, detail)
-        if srv.get("timeout") != EXPECTED_TOOL_TIMEOUT_MS:
-            return HostHealthItem(self._host_id, "misconfigured", f"cc timeout={srv.get('timeout')} != 660000")
-        claude_json = self._claude_json_path(cfg_dir)
-        cdoc, cerr = _read_json_safe(claude_json)
+        cfg = detection.config_dir if detection.config_dir is not None else self._config_dir()
+        bundle = self._plugin_bundle_root(cfg)
+        loose_mcp = _mcp_json_has_mindie(self._claude_json_path(cfg)) or _mcp_json_has_mindie(cfg / "mcp.json")
+        loose_skills = _has_any_native_skill(cfg / "skills")
+        repair = "Run `mindie-agent install --host cc`."
         try:
-            if cdoc is None:
-                raise ValueError(cerr)
-            native = _registered_server(cdoc.get("mcpServers"), "mindie-agent")
-        except ValueError as exc:
-            return HostHealthItem(self._host_id, "misconfigured", f"cc native .claude.json invalid: {exc}")
+            source = self._marketplace_source(cfg)
+            record = self._user_record(cfg)
+            if record is None and not (bundle.exists() or loose_mcp or loose_skills):
+                return HostHealthItem(self._host_id, "not_installed", "Claude MindIE plugin is absent.")
+            if source is None or source.resolve() != bundle.resolve() or record is None:
+                raise ValueError(f"Claude plugin {_MINDIE_PLUGIN_ID} is missing its managed marketplace or user registration.")
+            settings = _required_native_json(cfg / "settings.json")
+            if _json_object(settings.get("enabledPlugins")).get(_MINDIE_PLUGIN_ID) is not True:
+                raise ValueError(f"Claude plugin {_MINDIE_PLUGIN_ID} is disabled.")
+            cache = self._managed_cache(cfg, record, bundle)
+            if loose_mcp or loose_skills:
+                raise ValueError("Claude has duplicate loose MindIE MCP or skill registrations.")
+            if (cache / "hooks" / "hooks.json").exists() or (cache / "hooks.json").exists():
+                raise ValueError("Claude plugin must have zero hooks.")
+            if not all((cache / "skills" / name / "SKILL.md").is_file() for name in _ALL_SKILL_NAMES):
+                raise ValueError("Claude plugin is missing MindIE skills.")
+            srv = _registered_server(_required_native_json(cache / ".mcp.json").get("mcpServers"), "mindie-agent")
+            if srv.get("timeout") != EXPECTED_TOOL_TIMEOUT_MS:
+                raise ValueError("Claude MindIE MCP timeout must be 660000 ms.")
+        except TimeoutError:
+            raise
+        except (OSError, ValueError, PreconditionError) as exc:
+            return HostHealthItem(self._host_id, "misconfigured", str(exc), remediation=repair)
         status, detail = _check_command_health(
-            native.get("command"), native.get("args"), host_id="cc", platform_kind=self._platform(),
+            srv.get("command"), srv.get("args"), host_id=self._host_id, platform_kind=self._platform(),
         )
         if status != "healthy":
-            return HostHealthItem(self._host_id, status, detail)
-        return HostHealthItem(self._host_id, "healthy", "cc configured (native .claude.json, 3 skills, 660000ms MCP, 0 hooks).")
+            return HostHealthItem(self._host_id, status, detail, remediation=repair)
+        return HostHealthItem(
+            self._host_id, "healthy", f"Claude plugin {_MINDIE_PLUGIN_ID} is enabled (1 MCP, 3 skills, 0 hooks).",
+            native_discovery="verified",
+        )
 
 
 class AntigravityHostInstaller(_BaseHostInstaller):
@@ -1828,7 +2032,7 @@ class AntigravityHostInstaller(_BaseHostInstaller):
             return HostHealthItem(
                 self._host_id,
                 "not_installed",
-                "agy detected; mindie-agent plugin not installed.",
+                "Antigravity MindIE plugin is absent.",
                 remediation="Run `mindie-agent install --host agy`.",
             )
         manifest, _err = _read_json_safe(bundle_root / "plugin.json")
@@ -2048,6 +2252,8 @@ def _dsh_patch_has_mindie_marker(patch_txt: str) -> bool:
 
 def _merge_dsh_profile_patch(existing_text: str | None, patch_body: str) -> str:
     """Structurally merge MindIE-Agent Cordis patch into top-level array `cordis.patch.yml` (migrating legacy maps)."""
+    if existing_text is not None:
+        existing_text = existing_text.lstrip("\ufeff")
     patch_items = _load_dsh_cordis_yaml(patch_body)
     if not isinstance(patch_items, list):
         raise PreconditionError(
@@ -2117,7 +2323,7 @@ class DshHostInstaller(_BaseHostInstaller):
 
     def _profile_patch_paths(self, config_dir: Path) -> tuple[Path, ...]:
         default_name = self._default_profile_name()
-        names: list[str] = [default_name]
+        names = list(dict.fromkeys(("headless", "web", default_name)))
         profiles_dir = config_dir / "profiles"
         try:
             if profiles_dir.is_dir():
@@ -2130,14 +2336,25 @@ class DshHostInstaller(_BaseHostInstaller):
                         names.append(child.name)
         except TimeoutError:
             raise
-        except OSError:
-            pass
+        except OSError as exc:
+            record_degraded("dsh_profiles_scan_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
         profile_patches = tuple(profiles_dir / name / "cordis.patch.yml" for name in names)
         root_patch = config_dir / "cordis.patch.yml"
         return (*profile_patches, root_patch) if root_patch.is_file() else profile_patches
 
     def _mcp_config_path(self, config_dir: Path) -> Path:
         return config_dir / "profiles" / self._default_profile_name() / "cordis.patch.yml"
+
+    def plan(
+        self, detection: HostDetection, *, shim_path: Path, signed_python: Path, surface: str = "all",
+    ) -> HostInstallPlan:
+        plan = super().plan(detection, shim_path=shim_path, signed_python=signed_python, surface=surface)
+        cfg_dir = detection.config_dir if detection.config_dir is not None else self._config_dir()
+        profiles = self._profile_patch_paths(cfg_dir)
+        return replace(
+            plan, target_paths=(*profiles, *plan.target_paths[1:]),
+            actions=(plan.actions[0], *(f"register_mcp:{path}" for path in profiles)),
+        )
 
     def apply(self, plan: HostInstallPlan, *, deadline: Deadline) -> HostInstallReceipt:
         if deadline.is_expired():
@@ -2163,12 +2380,12 @@ class DshHostInstaller(_BaseHostInstaller):
             for profile_patch in self._profile_patch_paths(cfg_dir):
                 prior_text: str | None = None
                 if profile_patch.is_file():
-                    prior_text = profile_patch.read_text(encoding="utf-8")
+                    prior_text = profile_patch.read_text(encoding="utf-8-sig")
                 merged = _merge_dsh_profile_patch(prior_text, profile_patch_body)
                 writer.write_text(profile_patch, merged)
 
             health = self._verify_installed_readonly(self.detect())
-            if health.status != "healthy":
+            if health.status != "healthy" or health.unregistered_profiles:
                 writer.rollback()
                 return HostInstallReceipt(self._host_id, OutcomeState.FAILED, (), False, health.details)
             return HostInstallReceipt(
@@ -2192,7 +2409,7 @@ class DshHostInstaller(_BaseHostInstaller):
             for profile_patch in self._profile_patch_paths(cfg_dir):
                 if not profile_patch.is_file():
                     continue
-                prior_txt = profile_patch.read_text(encoding="utf-8")
+                prior_txt = profile_patch.read_text(encoding="utf-8-sig")
                 if not _dsh_patch_has_mindie_marker(prior_txt):
                     continue
                 parsed = _load_dsh_cordis_yaml(prior_txt)
@@ -2222,53 +2439,32 @@ class DshHostInstaller(_BaseHostInstaller):
         bundle_root = self._plugin_bundle_root(cfg_dir)
         entry_path = bundle_root / "index.mjs"
         profile_patches = self._profile_patch_paths(cfg_dir)
-        primary_patch = self._mcp_config_path(cfg_dir)
-
-        profile_texts: dict[Path, str] = {}
-        any_profile_has_mindie = False
+        unregistered: list[str] = []
+        registered = 0
+        has_bundle = os.path.lexists(to_win_extended_path(bundle_root))
         for p_path in profile_patches:
+            name = p_path.parent.name
             if not p_path.is_file():
+                unregistered.append(name)
                 continue
             try:
-                txt = p_path.read_text(encoding="utf-8")
+                p_txt = p_path.read_text(encoding="utf-8-sig")
+                if not has_bundle and not _dsh_patch_has_mindie_marker(p_txt):
+                    continue
+                parsed_patch = _load_dsh_cordis_yaml(p_txt)
             except TimeoutError:
                 raise
-            except (OSError, UnicodeDecodeError) as exc:
-                return HostHealthItem(
-                    self._host_id,
-                    "misconfigured",
-                    f"dsh profile patch unreadable ({p_path.name}): {exc}",
-                    remediation="Run `mindie-agent install --host dsh`.",
-                )
-            profile_texts[p_path] = txt
-            if _dsh_patch_has_mindie_marker(txt):
-                any_profile_has_mindie = True
-
-        if (
-            not os.path.lexists(to_win_extended_path(bundle_root))
-            and not any_profile_has_mindie
-        ):
-            return HostHealthItem(
-                self._host_id,
-                "not_installed",
-                "dsh detected; mindie-agent Cordis plugin not installed.",
-                remediation="Run `mindie-agent install --host dsh`.",
-            )
-        if primary_patch not in profile_texts:
-            return HostHealthItem(self._host_id, "misconfigured", f"Missing native DSH profile registration: {primary_patch}")
-        # Every materialized profile must point to the same canonical bundle entry.
-        for p_path, p_txt in profile_texts.items():
-            try:
-                parsed_patch = _load_dsh_cordis_yaml(p_txt)
-            except PreconditionError as exc:
-                return HostHealthItem(self._host_id, "misconfigured", str(exc))
+            except (OSError, UnicodeDecodeError, PreconditionError) as exc:
+                return HostHealthItem(self._host_id, "misconfigured", f"dsh profile {name}: {exc}")
             if not isinstance(parsed_patch, list):
                 return HostHealthItem(
-                    self._host_id,
-                    "misconfigured",
-                    f"dsh cordis.patch.yml ({p_path.parent.name}) must be a top-level YAML array (Cordis patchList)",
+                    self._host_id, "misconfigured",
+                    f"dsh cordis.patch.yml ({name}) must be a top-level YAML array (Cordis patchList)",
                     remediation="Re-run `mindie-agent install --host dsh`.",
                 )
+            if not parsed_patch:
+                unregistered.append(name)
+                continue
             insert_entries: list[dict[str, Any]] = []
             for blk in parsed_patch:
                 if isinstance(blk, dict) and isinstance(blk.get("insert"), list):
@@ -2306,6 +2502,23 @@ class DshHostInstaller(_BaseHostInstaller):
                     "dsh cordis.patch.yml must set watch: false",
                     remediation="Re-run `mindie-agent install --host dsh`.",
                 )
+            mount_dirs = s_cfg.get("customSkillDirs")
+            expected_skills = (bundle_root / "skills").resolve()
+            if mount_dirs != [str(expected_skills)] or not expected_skills.is_dir():
+                return HostHealthItem(self._host_id, "misconfigured", f"{p_path} has an invalid MindIE skill mount")
+            registered += 1
+
+        if not registered and not has_bundle:
+            return HostHealthItem(
+                self._host_id, "not_installed", "DSH MindIE plugin is absent.",
+                remediation="Run `mindie-agent install --host dsh`.",
+            )
+        if not registered:
+            return HostHealthItem(
+                self._host_id, "misconfigured", "No DSH profile registers the MindIE plugin.",
+                remediation="Run `mindie-agent install --host dsh`.",
+                unregistered_profiles=tuple(unregistered),
+            )
         if entry_path.is_symlink():
             return HostHealthItem(self._host_id, "misconfigured", f"DSH plugin entry is redirected: {entry_path}")
         try:
@@ -2347,10 +2560,13 @@ class DshHostInstaller(_BaseHostInstaller):
         if status != "healthy":
             return HostHealthItem(self._host_id, status, detail)
 
+        detail = "dsh configured (Cordis array patch, dsh-mcp-client, dsh-skill-filesystem, watch=false, 0 hooks)."
+        if unregistered:
+            detail += f" Unregistered profiles: {', '.join(unregistered)}."
         return HostHealthItem(
-            self._host_id,
-            "healthy",
-            "dsh configured (Cordis array patch, dsh-mcp-client, dsh-skill-filesystem, watch=false, 0 hooks).",
+            self._host_id, "healthy", detail,
+            remediation="Run `mindie-agent install --host dsh`." if unregistered else None,
+            unregistered_profiles=tuple(unregistered),
         )
 
 
@@ -2518,8 +2734,14 @@ def _wb_read_registry(path: Path) -> dict[str, Any]:
     raise PreconditionError("HOST_CONFIG_CORRUPT", f"Invalid WorkBuddy registry at {path}: {err}", f"Repair {path}.")
 
 
-def _wb_upsert_record(path: Path, version: str, now: str) -> list[dict[str, str]]:
-    return [{"scope": "user", "installPath": str(path), "version": version, "installedAt": now, "lastUpdated": now}]
+def _wb_upsert_record(
+    prior: object, path: Path, version: str, now: str, *, changed: bool,
+) -> list[dict[str, Any]]:
+    record = _json_object(prior[0]) if isinstance(prior, list) and prior else {}
+    identity = {"scope": "user", "installPath": str(path), "version": version}
+    if not changed and all(record.get(key) == value for key, value in identity.items()):
+        return [record]
+    return [{**record, **identity, "installedAt": record.get("installedAt", now), "lastUpdated": now}]
 
 
 def _wb_without_plugin(entries: list[Any]) -> list[Any]:
@@ -2556,13 +2778,17 @@ def _wb_activate_accounts(
         path = root / "plugin-account-state" / f"{uid}.json"
         account = _wb_read_registry(path)
         plugins = _json_object(account.get("plugins"))
-        activated = _json_object(plugins.get(WB_CONNECTOR_ID)).get("activatedAt")
+        registration = _json_object(plugins.get(WB_CONNECTOR_ID))
+        identity = f"{uid}|{enterprise}"
+        if registration.get("enabled") is True and account.get("identityKey") == identity:
+            continue
+        activated = registration.get("activatedAt")
         plugins[WB_CONNECTOR_ID] = {
             "enabled": True,
             "activatedAt": activated if isinstance(activated, str) else now,
             "updatedAt": now,
         }
-        account.update(version=1, identityKey=f"{uid}|{enterprise}", plugins=plugins)
+        account.update(version=1, identityKey=identity, plugins=plugins)
         writer.write_json(path, account)
 
 
@@ -2687,25 +2913,34 @@ class WorkBuddyHostInstaller(_BaseHostInstaller):
             }
             cache_parent = _wb_cache_path(plugins, WB_MARKETPLACE)
             _write_compiled_bundle(bundle, marketplace, writer)
-            _write_compiled_bundle(plugin_bundle, cache_parent / version, writer)
+            plugin_cache = cache_parent / version
+            changed = any(
+                not (path := plugin_cache / rel).is_file() or path.read_bytes() != content.encode("utf-8")
+                for rel, content in plugin_bundle.items()
+            )
+            _write_compiled_bundle(plugin_bundle, plugin_cache, writer)
 
             known_path = plugins / "known_marketplaces.json"
             known = _wb_read_registry(known_path)
-            known[WB_MARKETPLACE] = {
+            market_registration = {
                 "manifestName": WB_MARKETPLACE,
                 "type": "directory",
                 "source": {"source": "directory", "path": str(marketplace)},
                 "installLocation": str(marketplace),
                 "description": "MindIE Agent official plugin and connector marketplace for Tencent WorkBuddy",
-                "lastUpdated": now,
                 "autoUpdate": False,
             }
-            writer.write_json(known_path, known)
+            prior_market = _json_object(known.get(WB_MARKETPLACE))
+            if any(prior_market.get(key) != value for key, value in market_registration.items()):
+                known[WB_MARKETPLACE] = {**prior_market, **market_registration, "lastUpdated": now}
+                writer.write_json(known_path, known)
 
             installed_path = plugins / "installed_plugins.json"
             installed = _wb_read_registry(installed_path)
             records = _json_object(installed.get("plugins"))
-            records[WB_PLUGIN_ID] = _wb_upsert_record(cache_parent / version, version, now)
+            records[WB_PLUGIN_ID] = _wb_upsert_record(
+                records.get(WB_PLUGIN_ID), plugin_cache, version, now, changed=changed,
+            )
             settings_path = cfg_dir / "settings.json"
             settings = _wb_read_registry(settings_path)
             enabled = _json_object(settings.get("enabledPlugins"))
@@ -2713,9 +2948,15 @@ class WorkBuddyHostInstaller(_BaseHostInstaller):
             connector = plugins / "marketplaces" / WB_CONNECTOR_MARKETPLACE
             if connector.is_dir():
                 connector_cache = _wb_cache_path(plugins, WB_CONNECTOR_MARKETPLACE) / version
+                connector_changed = any(
+                    not (path := connector_cache / rel).is_file() or path.read_bytes() != content.encode("utf-8")
+                    for rel, content in plugin_bundle.items()
+                )
                 _write_compiled_bundle(plugin_bundle, connector / "connectors" / "mindie-agent", writer)
                 _write_compiled_bundle(plugin_bundle, connector_cache, writer)
-                records[WB_CONNECTOR_ID] = _wb_upsert_record(connector_cache, version, now)
+                records[WB_CONNECTOR_ID] = _wb_upsert_record(
+                    records.get(WB_CONNECTOR_ID), connector_cache, version, now, changed=connector_changed,
+                )
                 enabled[WB_CONNECTOR_ID] = False
                 self._sync_connector_catalog(connector, bundle, writer)
                 _wb_activate_accounts(cfg_dir, settings, now, writer)
@@ -3017,7 +3258,7 @@ class OpenCodeHostInstaller(_BaseHostInstaller):
             return HostHealthItem(
                 self._host_id,
                 "not_installed",
-                "oc detected; mindie-agent ESM plugin not installed.",
+                "OpenCode MindIE ESM plugin is absent.",
                 remediation="Run `mindie-agent install --host oc`.",
             )
         if not entry_path.is_file():
@@ -3204,24 +3445,33 @@ def _omp_registry_entries(registry: Mapping[str, Any]) -> list[object]:
 
 
 def _omp_registry_confirms(
-    registry: Mapping[str, Any], registry_path: Path, plugin_dir: Path,
+    registry: Mapping[str, Any], registry_path: Path, plugin_dir: Path, version: str,
 ) -> bool:
-    entries = _omp_registry_entries(registry)
+    row = _json_object(registry.get("plugins")).get(_OMP_PLUGIN_NAMES[1])
+    return (
+        isinstance(row, dict)
+        and row.get("version") == version
+        and row.get("enabled") is True
+        and _omp_registry_sources_agree(registry, registry_path, plugin_dir)
+    )
+
+
+def _omp_registry_sources_agree(registry: Mapping[str, Any], registry_path: Path, plugin_dir: Path) -> bool:
     expected = plugin_dir.resolve(strict=True)
-    for entry in entries:
-        paths = [entry]
+    for entry in _omp_registry_entries(registry):
         if isinstance(entry, dict):
-            if entry.get("enabled", True) is not True:
-                return False
             paths = [entry[key] for key in ("path", "dir", "source") if key in entry]
-        if not paths or any(
-            not isinstance(path, str)
-            or not path.strip()
-            or (registry_path.parent / path.removeprefix("file:")).resolve() != expected
-            for path in paths
-        ):
-            return False
-    return bool(entries)
+        elif isinstance(entry, str) and entry.startswith(("file:", "link:", ".", "/", "\\")):
+            paths = [entry]
+        else:
+            continue
+        for path in paths:
+            if not isinstance(path, str) or not path.strip():
+                return False
+            source = path.removeprefix("file:").removeprefix("link:")
+            if (registry_path.parent / source).resolve() != expected:
+                return False
+    return True
 
 
 def _verify_omp_extension_entries(target_dir: Path) -> tuple[bool, str]:
@@ -3239,14 +3489,10 @@ def _verify_omp_extension_entries(target_dir: Path) -> tuple[bool, str]:
     if pkg_doc is None:
         return False, f"OMP plugin package.json invalid: {pkg_err}"
 
-    omp_section = pkg_doc.get("omp")
-    raw_entries: list[Any]
-    if isinstance(omp_section, dict) and isinstance(omp_section.get("extensions"), list) and omp_section["extensions"]:
-        raw_entries = list(omp_section["extensions"])
-    elif isinstance(pkg_doc.get("main"), str) and pkg_doc["main"].strip():
-        raw_entries = [pkg_doc["main"].strip()]
-    else:
-        raw_entries = ["./index.ts"]
+    omp_section = _json_object(pkg_doc.get("omp"))
+    raw_entries = omp_section.get("extensions")
+    if not isinstance(raw_entries, list) or not raw_entries:
+        return False, "OMP package.json must declare omp.extensions"
 
     for item in raw_entries:
         if not isinstance(item, str) or not item.strip():
@@ -3280,6 +3526,10 @@ def _verify_omp_nm_link(nm_link: Path, plugin_dir: Path) -> tuple[bool, str]:
     except OSError as exc:
         return False, f"Expected OMP plugin directory missing or unreadable: {plugin_dir} ({exc})"
     try:
+        link = nm_link.lstat()
+        junction = getattr(link, "st_reparse_tag", 0) == 0xA0000003  # IO_REPARSE_TAG_MOUNT_POINT
+        if not stat.S_ISLNK(link.st_mode) and not junction:
+            return False, f"OMP node_modules entry is not a symlink or junction: {nm_link}"
         actual_root = nm_link.resolve(strict=True)
     except TimeoutError:
         raise
@@ -3295,35 +3545,29 @@ def _verify_omp_nm_link(nm_link: Path, plugin_dir: Path) -> tuple[bool, str]:
 
 
 def _verify_omp_link_state(cfg_dir: Path, plugin_dir: Path) -> tuple[bool, Path, str]:
-    """Verify OMP's native lockfile or package registration and any installed link."""
+    """Verify the OMP lock entry and the linked extension that it enables."""
     registry_dir = cfg_dir / "plugins"
     lock_path = registry_dir / "omp-plugins.lock.json"
     pkg_path = registry_dir / "package.json"
     nm_link = registry_dir / "node_modules" / "@mindie-agent" / "omp-plugin"
-    try:
-        nm_link.lstat()
-    except FileNotFoundError:
-        nm_present = False
-    else:
-        nm_present = True
-        ok_link, detail = _verify_omp_nm_link(nm_link, plugin_dir)
-        if not ok_link:
-            return False, nm_link, detail
-
-    confirmed = []
-    for path in (lock_path, pkg_path):
-        doc, err = _read_json_safe(path)
-        if err == "missing":
-            continue
-        if doc is None or not _omp_registry_confirms(doc, path, plugin_dir):
-            return False, path, f"{path.name} missing or disagrees with the active link ({err or 'wrong registration'})"
-        confirmed.append(path)
-    if lock_path in confirmed:
-        ok_ext, detail = _verify_omp_extension_entries(plugin_dir)
-        return ok_ext, lock_path, detail
-    if pkg_path in confirmed and nm_present:
-        return True, pkg_path, "ok"
-    return False, pkg_path, "Native OMP registration is missing. Migrate with the supported OMP CLI and run omp plugin link."
+    package, error = _read_json_safe(plugin_dir / "package.json")
+    if package is None or package.get("name") != _OMP_PLUGIN_NAMES[1]:
+        return False, plugin_dir, f"Invalid OMP plugin package name or manifest ({error})"
+    version = package.get("version")
+    if not isinstance(version, str) or not version:
+        return False, plugin_dir, "OMP package.json is missing the plugin version"
+    lock, error = _read_json_safe(lock_path)
+    if lock is None or not _omp_registry_confirms(lock, lock_path, plugin_dir, version):
+        return False, lock_path, f"OMP lock row missing or disagrees with the active link ({error or 'wrong registration'})"
+    ok, detail = _verify_omp_nm_link(nm_link, plugin_dir)
+    if not ok:
+        return False, nm_link, detail
+    package_registry, error = _read_json_safe(pkg_path)
+    if package_registry is None and error != "missing" or (
+        package_registry is not None and not _omp_registry_sources_agree(package_registry, pkg_path, plugin_dir)
+    ):
+        return False, pkg_path, f"{pkg_path.name} disagrees with the active link ({error or 'wrong registration'})"
+    return True, lock_path, "ok"
 
 
 class OmpHostInstaller(_BaseHostInstaller):
@@ -3333,18 +3577,26 @@ class OmpHostInstaller(_BaseHostInstaller):
     _hooks_count: int = 0
 
     def _config_dir(self) -> Path:
-        return super()._config_dir().resolve()
+        if os.environ.get("OMP_HOME", "").strip():
+            return super()._config_dir()
+        native = Path.home() / (os.environ.get("PI_CONFIG_DIR") or ".omp").lstrip("/\\")
+        xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+        if xdg and (xdg_root := Path(xdg) / "omp").is_dir():
+            return xdg_root
+        return native
 
-    def _find_binary(self) -> Path | None:
-        found = super()._find_binary()
-        if found is not None:
-            return found
-        plat = self._platform()
-        if plat is not PlatformKind.WIN32:
-            bun_omp = Path.home() / ".bun" / "bin" / "omp"
-            if _is_native_executable(bun_omp, plat):
-                return bun_omp
-        return None
+    @staticmethod
+    def _link_env(cfg_dir: Path) -> tuple[tuple[str, str], ...]:
+        root = cfg_dir.resolve()
+        try:
+            relative = os.path.relpath(root, Path.home())
+        except ValueError:
+            # Windows relpath rejects paths on different drives.
+            return (
+                ("OMP_HOME", str(root)), ("HOME", str(root.parent)), ("USERPROFILE", str(root.parent)),
+                ("PI_CONFIG_DIR", root.name), ("PI_CODING_AGENT_DIR", str(root)),
+            )
+        return (("OMP_HOME", str(root)), ("PI_CONFIG_DIR", relative), ("PI_CODING_AGENT_DIR", str(root)))
 
     def _plugin_dir(self) -> Path:
         return resolve_data_home() / "plugins" / "omp"
@@ -3383,6 +3635,7 @@ class OmpHostInstaller(_BaseHostInstaller):
                 f"omp_plugin_link:{plugin_dir}",
                 f"verify_omp_lockfile:{self._config_dir() / 'plugins' / 'omp-plugins.lock.json'}",
             ),
+            missing_binary="omp" if detection.binary_path is None else None,
         )
 
     def apply(self, plan: HostInstallPlan, *, deadline: Deadline) -> HostInstallReceipt:
@@ -3394,6 +3647,14 @@ class OmpHostInstaller(_BaseHostInstaller):
         pkg_reg_path = cfg_dir / "plugins" / "package.json"
         linked_plugin = cfg_dir / "plugins" / "node_modules" / "@mindie-agent" / "omp-plugin"
         had_link = os.path.lexists(to_win_extended_path(linked_plugin))
+        if had_link and path_identity(linked_plugin) != path_identity(plugin_dir):
+            return HostInstallReceipt(self._host_id, OutcomeState.FAILED, (), False, f"OMP link belongs to another source: {linked_plugin}")
+        omp_bin = self._find_binary()
+        if omp_bin is None:
+            return HostInstallReceipt(
+                self._host_id, OutcomeState.FAILED, (), False,
+                "omp binary not found on PATH. Install OMP and re-run `mindie-agent install --host omp`.",
+            )
         writer = _TransactionalWriter()
         try:
             for registry in (lock_path, pkg_reg_path):
@@ -3402,30 +3663,23 @@ class OmpHostInstaller(_BaseHostInstaller):
             bundle = compile_host_plugin(self._host_id, ssot=ssot, mcp_command=plan.mcp_command)
             _write_compiled_bundle(bundle, plugin_dir, writer)
 
-            omp_bin = self._find_binary()
-            if omp_bin is None:
-                raise PreconditionError(
-                    "OMP_BINARY_MISSING",
-                    "omp binary not found on PATH; cannot run `omp plugin link`.",
-                    "Install OMP CLI and re-run `mindie-agent install --host omp`.",
+            if not _verify_omp_link_state(cfg_dir, plugin_dir)[0]:
+                link_res = run_owned(
+                    ProcessSpec(
+                        argv=(str(omp_bin), "plugin", "link", str(plugin_dir)),
+                        cwd=plugin_dir,
+                        env_overrides=self._link_env(cfg_dir),
+                        deadline=deadline,
+                        max_capture_bytes=64 * 1024,
+                    )
                 )
-
-            link_res = run_owned(
-                ProcessSpec(
-                    argv=(str(omp_bin), "plugin", "link", str(plugin_dir)),
-                    cwd=plugin_dir,
-                    env_overrides=(("OMP_HOME", str(cfg_dir)),),
-                    deadline=deadline,
-                    max_capture_bytes=64 * 1024,
-                )
-            )
-            if link_res.outcome is not OutcomeState.SUCCEEDED:
-                stderr_txt = link_res.stderr.decode("utf-8", errors="replace").strip()
-                raise PreconditionError(
-                    "OMP_LINK_FAILED",
-                    f"`omp plugin link` failed (exit={link_res.exit_code}): {stderr_txt}",
-                    "Check OMP CLI health and retry `mindie-agent install --host omp`.",
-                )
+                if link_res.outcome is not OutcomeState.SUCCEEDED:
+                    stderr_txt = link_res.stderr.decode("utf-8", errors="replace").strip()
+                    raise PreconditionError(
+                        "OMP_LINK_FAILED",
+                        f"`omp plugin link` failed (exit={link_res.exit_code}): {stderr_txt}",
+                        "Check OMP CLI health and retry `mindie-agent install --host omp`.",
+                    )
 
             ok_link, confirmed_path, link_detail = _verify_omp_link_state(cfg_dir, plugin_dir)
             if not ok_link:
@@ -3446,6 +3700,7 @@ class OmpHostInstaller(_BaseHostInstaller):
                 written,
                 True,
                 f"Linked and verified OMP plugin at {plugin_dir} (3 skills, 660000ms MCP, 0 hooks).",
+                native_discovery="verified",
             )
         except TimeoutError:
             writer.rollback()
@@ -3551,7 +3806,7 @@ class OmpHostInstaller(_BaseHostInstaller):
             return HostHealthItem(
                 self._host_id,
                 "not_installed",
-                "omp detected; mindie-agent plugin not installed.",
+                "OMP MindIE plugin is absent.",
                 remediation="Run `mindie-agent install --host omp`.",
             )
         if not mcp_path.is_file():
@@ -3616,15 +3871,6 @@ class OmpHostInstaller(_BaseHostInstaller):
                 "omp package.json must not declare monorepo-only workspace:* dependencies",
                 remediation="Re-run `mindie-agent install --host omp`.",
             )
-        ok_ext, ext_detail = _verify_omp_extension_entries(plugin_dir)
-        if not ok_ext:
-            return HostHealthItem(
-                self._host_id,
-                "misconfigured",
-                ext_detail,
-                remediation="Re-run `mindie-agent install --host omp`.",
-            )
-
         try:
             ok_link, _path, link_detail = _verify_omp_link_state(cfg_dir, plugin_dir)
         except TimeoutError:
@@ -3636,7 +3882,10 @@ class OmpHostInstaller(_BaseHostInstaller):
                 self._host_id, "misconfigured", f"OMP active registration: {link_detail}",
                 remediation="Re-run `mindie-agent install --host omp`.",
             )
-        return HostHealthItem(self._host_id, "healthy", "omp configured (660000ms MCP, UTF-8/TLS env, 0 hooks).")
+        return HostHealthItem(
+            self._host_id, "healthy", "omp configured (660000ms MCP, UTF-8/TLS env, 0 hooks).",
+            native_discovery="verified",
+        )
 
 
 def _dsh_registered_command(source: str) -> tuple[object, object]:
@@ -3689,7 +3938,12 @@ def read_registered_surface(
                 server = _registered_server(servers, _CODEX_MCP_KEY)
                 command, args = server.get("command"), server.get("args")
             case "cc":
-                path = ClaudeCodeHostInstaller(platform_kind=platform_kind)._claude_json_path(cfg)
+                drv = ClaudeCodeHostInstaller(platform_kind=platform_kind)
+                record = drv._user_record(cfg)
+                path = (
+                    drv._managed_cache(cfg, record, bundle) / ".mcp.json" if record is not None
+                    else drv._claude_json_path(cfg)
+                )
             case "agy":
                 path = bundle / "mcp_config.json"
             case "dsh":

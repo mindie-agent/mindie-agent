@@ -135,9 +135,11 @@ def test_request_batch_override_preserves_request_fields():
 
 def test_checkpoint_repo_resolves_through_sim_compose(tmp_path):
     source = tmp_path / "cmd.sh"
-    source.write_text("vllm serve Eco-Tech/DeepSeek-V3.2-w8a8-mtp-QuaRot\n", encoding="utf-8")
+    source.write_text("vllm serve Eco-Tech/DeepSeek-V3.2-w8a8-mtp-QuaRot --enforce-eager --max-model-len 4096\n", encoding="utf-8")
     with use_sim_export_services(_sim_export_services()):
-        case = export_sim_case(source, batch_size=1, seq_len=256, decode_steps=4, diagnostic=True)
+        case = export_sim_case(
+            source, chip="a3", batch_size=1, seq_len=256, decode_steps=4, prefix_len=0, phase="decode",
+        )
     assert case["model"]["name"].lower() == "deepseek-v3.2"
 
 

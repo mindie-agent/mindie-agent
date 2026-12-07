@@ -8,4 +8,7 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Whole-network evaluation and efficiency analysis."""
+"""Whole-network evaluation, transport bounds, and efficiency metrics.
+
+Capacity windows and SLA sizing share the prediction spine's physical inputs.
+"""

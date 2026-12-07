@@ -35,29 +35,57 @@
 from __future__ import annotations
 
 import math
-from collections import deque
-from collections.abc import Mapping
-from dataclasses import dataclass, field
+from collections import OrderedDict, deque
+from collections.abc import Iterable, Iterator, Mapping
+from dataclasses import dataclass, field, replace
+from types import MappingProxyType
+from typing import TYPE_CHECKING
 
 from mindie_agent.sim.ir import RuntimeEnvSemantics
+from mindie_agent.sim.ir.op_contracts import EMPTY_OP_SHARDING_CONTRACT, OpShardingContract
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonValue, Slot
+from mindie_agent.sim.primitives.schema import PrimitiveCell, PrimitiveTable
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.hardware_links import MessageFlow, parse_collective_bands
-from mindie_agent.sim.schema.parallel import ReplicaLocalRank
+from mindie_agent.sim.schema.hardware import Hardware
+from mindie_agent.sim.schema.hardware_links import (
+    CollectiveBandSpec,
+    Link,
+    MessageFlow,
+    parse_collective_bands,
+)
+from mindie_agent.sim.schema.json_codec import FrozenJsonMapping, FrozenJsonValue
+from mindie_agent.sim.schema.operators import OpSpec
+from mindie_agent.sim.schema.parallel import ParallelSpec, ReplicaLocalRank, ReshardAction
 
-from ..communication import CommunicationWork, RoutedHop, RoutedMessage
+from ..communication import (
+    CommunicationWork,
+    RoutedHop,
+    RoutedMessage,
+    _CommunicationReport,
+    _ResourceWork,
+)
 from ..engine import Resource
 from .peer_traffic import _declared_peer_traffic, _peer_declared_volume, _peer_totals_match
 from .plans import (
+    _DEFAULT_PLANNING_OPTIONS,
     DIRECT_MESH_FAMILIES,
     DIRECT_MESH_MAX_PEERS,
     DIRECT_MESH_PHASES,
+    CollectivePlanningOptions,
+    _BandPlanCacheKey,
+    _InvocationKey,
     _TopologyPlansMixin,
+    bind_peer_traffic,
+    collective_family,
+    collective_group_axis,
+    peer_declared_volume,
 )
 from .ports import (
     LoweredHop,
     PairKey,
     PortKey,
     SwitchKey,
+    _ChannelDeclaration,
     _resolved_rail_id,
     build_shared_port_resources,
     build_shared_switch_resources,
@@ -66,6 +94,7 @@ from .ports import (
     link_pair_key,
     link_port_key,
 )
+from .protocol import _unique
 from .transport import (
     DEFAULT_MAX_PHYSICAL_CHUNKS,
     MS_PER_S,
@@ -79,6 +108,13 @@ from .transport import (
     chunk_size_at,
     chunk_sizes,
 )
+
+if TYPE_CHECKING:
+    from .band_plan import BandCollectivePlan
+    from .direct_peer import DirectMeshPlan
+    from .protocol import LoweredCollective
+    from .ring_pairwise import OneShotPlan
+    from .startup import CollectiveStartup
 
 MAX_ROUTE_CACHE_ENTRIES = 8192
 MAX_SSSP_CACHE_ENTRIES = 65536
@@ -94,17 +130,17 @@ P19_UNCOALESCED_OP_RATIO = 1.5
 STARS_SYNC_EVENTS_PER_STEP = 2
 DUPLEX_SERIAL_OPS = 2.0
 ALLREDUCE_DEVICE_PHASES = 2
-_FAMILY_ALIASES = {"all_reduce": "allreduce", "all_gather": "allgather"}
-_SCOPE_PRIORITY = {
+_FAMILY_ALIASES = MappingProxyType({"all_reduce": "allreduce", "all_gather": "allgather"})
+_SCOPE_PRIORITY = MappingProxyType({
     "package": 0,
     "node": 1,
     "cross_node": 2,
     "any": UNDECLARED_SCOPE_PRIORITY,
-}
+})
 _ROUTABLE_EXPLICIT_SCOPES = frozenset({"package", "node", "cross_node", "any"})
 _NON_FABRIC_EXPLICIT_SCOPES = frozenset({"host", "device_local"})
 _GBPS_TO_BYTES_PER_MS = 1_000_000.0
-_DECLARED_CHANNEL_SCOPES: Mapping[str, str] = {
+_DECLARED_CHANNEL_SCOPES: Mapping[str, str] = MappingProxyType({
     "d2d_intra_package": "package",
     "d2d_intra_node": "node",
     "d2d_intra_4p": "node",
@@ -115,9 +151,9 @@ _DECLARED_CHANNEL_SCOPES: Mapping[str, str] = {
     "rh2d": "cross_node",
     "h2d": "host",
     "d2h": "host",
-}
+})
 
-_PORT_SEMANTICS = {"per_port", "fully_connected", "mesh"}
+_PORT_SEMANTICS = frozenset({"per_port", "fully_connected", "mesh"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,32 +205,70 @@ def _trace_sssp_closure(
             cur = prev
 
 
-def _is_cross_node_link(link, channel_decl: Mapping | None = None) -> bool:
+def _is_cross_node_link(link: Link, channel_decl: Mapping[str, JsonValue] | None = None) -> bool:
     """True iff the link's explicit declared fabric scope is ``cross_node``."""
     return _link_scope(link, channel_decl) == "cross_node"
 
 
 def _link_scope(
-    link,
-    channel_decl: Mapping | None = None,
+    link: Link,
+    channel_decl: Mapping[str, JsonValue] | None = None,
     *,
     synthetic_single_node_scope: str | None = None,
 ) -> str:
     """Resolve link scope strictly from explicit ``link.scope``, channel metadata, or closed channel schema."""
-    explicit = getattr(link, "scope", None)
+    explicit = (scope_entry.value if (scope_entry := link.scope).present else None)
     if explicit is None and channel_decl is not None:
-        explicit = channel_decl.get("scope")
+        raw_scope = channel_decl.get("scope")
+        explicit = None if raw_scope is None else str(raw_scope)
     if explicit is not None:
         normalized = str(explicit).strip().lower()
         if normalized in _ROUTABLE_EXPLICIT_SCOPES or normalized in _NON_FABRIC_EXPLICIT_SCOPES:
             return normalized
-        raise ModelingError(f"link_scope_unknown:{getattr(link, 'name', '')}:{explicit}")
-    channel_key = str(getattr(link, "channel", "") or "").strip().lower()
+        raise ModelingError(f"link_scope_unknown:{link.name}:{explicit}")
+    channel_key = str(link.channel or "").strip().lower()
     if channel_key in _DECLARED_CHANNEL_SCOPES:
         return _DECLARED_CHANNEL_SCOPES[channel_key]
     if channel_key == "fabric" and synthetic_single_node_scope is not None:
         return synthetic_single_node_scope
-    raise ModelingError(f"link_scope_undeclared:{getattr(link, 'name', '')}:{channel_key}")
+    raise ModelingError(f"link_scope_undeclared:{link.name}:{channel_key}")
+
+
+def _numeric(value: JsonValue | FrozenJsonValue) -> int | float | str:
+    if isinstance(value, (int, float, str)):
+        return value
+    raise ModelingError(f"topology_numeric_value_invalid:{value}")
+
+
+def _port_declaration(decl: Mapping[str, JsonValue]) -> _ChannelDeclaration:
+    rail = decl.get("rail_id")
+    if rail and not isinstance(rail, (int, str)):
+        raise ModelingError("channel_rail_id_invalid")
+    switch = decl.get("switch_id")
+    endpoints = decl.get("endpoint_ids")
+    pairs: list[tuple[int | str, int | str]] = []
+    if isinstance(endpoints, dict):
+        for key, endpoint in endpoints.items():
+            if not isinstance(endpoint, (int, str)):
+                raise ModelingError("channel_endpoint_ids_invalid")
+            pairs.append((key, endpoint))
+    elif isinstance(endpoints, list):
+        for item in endpoints:
+            if (not isinstance(item, list) or len(item) != 2
+                    or not isinstance(item[0], (int, str)) or not isinstance(item[1], (int, str))):
+                raise ModelingError("channel_endpoint_ids_invalid")
+            pairs.append((item[0], item[1]))
+    elif endpoints:
+        raise ModelingError("channel_endpoint_ids_invalid")
+    return {
+        "rail_id": rail if isinstance(rail, (int, str)) else None,
+        "switch_id": str(switch) if switch else None,
+        "endpoint_ids": tuple(pairs),
+    }
+
+
+class _TopologyResourceWork(_ResourceWork):
+    peak_bytes_per_ms: float
 
 
 @dataclass(frozen=True)
@@ -203,12 +277,13 @@ class TopologyCommunicationWork(CommunicationWork):
 
     capacity_by_resource: Mapping[str, float] = field(default_factory=dict)
 
-    def to_dict(self):
+    def to_dict(self) -> _CommunicationReport:
         result = super().to_dict()
         for name, row in result["resources"].items():
             capacity = self.capacity_by_resource.get(name)
             if capacity is not None:
-                row["peak_bytes_per_ms"] = float(capacity)
+                enriched: _TopologyResourceWork = {**row, "peak_bytes_per_ms": float(capacity)}
+                result["resources"][name] = enriched
         return result
 
 
@@ -218,17 +293,16 @@ class Topology(_TopologyPlansMixin):
 
         return expert_tp_groups(self, replica=replica, stage=stage)
 
-    def __init__(self, machine, parallel, namespace="", *,
-                 collective_startup_mode="legacy", primitive_table=None,
-                 runtime_env: RuntimeEnvSemantics | None = None):
+    def __init__(self, machine: Hardware, parallel: ParallelSpec, namespace: str = "", *,
+                 collective_startup_mode: str = "legacy", primitive_table: PrimitiveTable | None = None,
+                 runtime_env: RuntimeEnvSemantics | None = None) -> None:
         self.machine, self.parallel = machine, parallel
         self.namespace = namespace
         self.runtime_env = runtime_env
         self._lowered_hops: dict[tuple[str, int, int], LoweredHop] = {}
         self.collective_startup_mode = collective_startup_mode
-        self.collective_protocols = dict(
-            getattr(machine, "collective_protocols", ()) or ())
-        self.links = {link.name: link for link in machine.links}
+        self.collective_protocols = dict(machine.collective_protocols)
+        self.links: dict[str, Link] = {link.name: link for link in machine.links}
         self.p18_startup_us = 0.0
         self.p18_eager_startup_us = 0.0
         self._p18_link_bytes_per_ms = 0.0
@@ -237,7 +311,7 @@ class Topology(_TopologyPlansMixin):
         self._p18_measured_scope = ""
         self._p18_measured_collective = ""
         self._p18_measured_world_size = 0
-        self._has_primitive_table = bool(primitive_table is not None and hasattr(primitive_table, "cell"))
+        self._has_primitive_table = primitive_table is not None
         self._p15_aiv_first_issue_us = 0.0
         self._p15_issue_interval_us = 0.0
         self._p15_host_submit_us = 0.0
@@ -249,57 +323,54 @@ class Topology(_TopologyPlansMixin):
         self._p19_duplex_bytes_per_ms = 0.0
         self._p19_uncoalesced_duplex = False
         self._vector_invocation_us = self._extract_vector_invocation_us(machine)
-        if self._has_primitive_table:
+        if primitive_table is not None:
             self._load_calibrated_comm_primitives(primitive_table)
-        self.routes = {}
-        width = max(1, int(getattr(machine, "ranks_per_node", 1) or 1))
+        self.routes: dict[tuple[int, int], tuple[tuple[str, int, int], ...]] = {}
+        width = max(1, int(machine.ranks_per_node or 1))
         self._ranks_per_node = width
         self._dies_per_package = max(
-            1, int(getattr(machine, "dies_per_package", 1) or 1))
-        self._rank_node = {}
-        self._rank_package = {}
-        self._rank_device = {}
+            1, int(machine.dies_per_package or 1))
+        self._rank_node: dict[int, int] = {}
+        self._rank_package: dict[int, int] = {}
+        self._rank_device: dict[int, int] = {}
         for index, die in enumerate(machine.dies):
             rank = int(die.rank)
             self._rank_device[rank] = index
-            self._rank_node[rank] = int(getattr(
-                die, "node", rank // width))
-            self._rank_package[rank] = int(getattr(
-                die, "package", index // self._dies_per_package))
-        self._channel_decls: dict[str, dict] = {}
-        self._channel_bands: dict[str, tuple] = {}
+            self._rank_node[rank] = int(die.node)
+            self._rank_package[rank] = int(die.package)
+        self._channel_decls: dict[str, dict[str, JsonValue]] = {}
+        self._channel_bands: dict[str, tuple[CollectiveBandSpec, ...]] = {}
         self._channel_rail: dict[str, int | str] = {}
-        self._channel_startup_ms = {}
-        channels = getattr(machine, "transfer_channels", ()) or ()
-        entries = channels.items() if isinstance(channels, Mapping) else channels
-        for name, items in entries:
+        self._channel_startup_ms: dict[str, float] = {}
+        for name, items in machine.transfer_channels:
             decl = dict(items)
             ch_name = str(name)
             self._channel_decls[ch_name] = decl
             raw_bands = decl.get("protocol_bands")
             if raw_bands:
                 self._channel_bands[ch_name] = parse_collective_bands(raw_bands)
-            if decl.get("rail_id") not in (None, "", 0):
-                self._channel_rail[ch_name] = decl["rail_id"]
+            rail = decl.get("rail_id")
+            if isinstance(rail, (int, str)) and rail not in ("", 0):
+                self._channel_rail[ch_name] = rail
             value = decl.get("alpha_us")
             if value is None:
                 continue
             try:
-                amount = float(value)
+                amount = float(_numeric(value))
             except (TypeError, ValueError):
                 raise ModelingError(
                     f"transport_channel_alpha_invalid:{name}") from None
             if not math.isfinite(amount) or amount < 0:
                 raise ModelingError(f"transport_channel_alpha_invalid:{name}")
             self._channel_startup_ms[ch_name] = amount / MS_PER_S
-        self._link_scope = {}
+        self._link_scope: dict[str, str] = {}
         for name, link in self.links.items():
             ch_decl = self._channel_decls.get(link.channel)
             single_node_scope: str | None = None
             if (
-                getattr(link, "scope", None) is None
+                not link.scope.present
                 and (ch_decl is None or ch_decl.get("scope") is None)
-                and str(getattr(link, "channel", "") or "").strip().lower() == "fabric"
+                and str(link.channel or "").strip().lower() == "fabric"
             ):
                 if self.namespace == "pd:" and not self.machine.dies:
                     single_node_scope = "cross_node"
@@ -310,22 +381,13 @@ class Topology(_TopologyPlansMixin):
                 ch_decl,
                 synthetic_single_node_scope=single_node_scope,
             )
-        self._ordered_links = tuple(sorted(
-            self.links.values(),
-            key=lambda item: (
-                _SCOPE_PRIORITY.get(
-                    self._link_scope[item.name],
-                    UNDECLARED_SCOPE_PRIORITY),
-                len(item.members),
-                -item.capacity_bytes_per_ms,
-                item.name,
-            ),
-        ))
+        self._ordered_links = tuple(sorted(self.links.values(), key=self._link_order))
+        self._port_declarations = {name: _port_declaration(decl) for name, decl in self._channel_decls.items()}
         self._shared_port_rates, self._link_shared_ports = find_shared_port_keys(
             self.links.values(),
             self._node_of,
             port_semantics=_PORT_SEMANTICS,
-            channel_decls=self._channel_decls,
+            channel_decls=self._port_declarations,
         )
         self._shared_port_peak_rates: dict[PortKey, float] = {}
         for (lname, rk, _direction), shared_key in self._link_shared_ports.items():
@@ -340,14 +402,15 @@ class Topology(_TopologyPlansMixin):
         self._shared_switch_rates, self._link_shared_switches = find_shared_switch_keys(
             self.links.values(),
             self._node_of,
-            channel_decls=self._channel_decls,
+            channel_decls=self._port_declarations,
         )
         self._link_rail: dict[str, int | str] = {
-            name: _resolved_rail_id(link, self._channel_decls.get(link.channel))
+            name: _resolved_rail_id(link, self._port_declarations.get(link.channel))
             for name, link in self.links.items()
         }
-        self._resource_cache = None
-        self._resource_rates = None
+        self._resource_cache: tuple[Resource, ...] | None = None
+        self._resource_rates: dict[str, float] | None = None
+        self._rank_resource_cache: dict[frozenset[int], tuple[Resource, ...]] = {}
         self._rank_hyperedges: dict[int, tuple[tuple[_LinkHyperedge, int | None], ...]] | None = None
         self._sssp_parents: dict[int, dict[int, tuple[int, str]]] = {}
         self._sssp_entry_count = 0
@@ -357,9 +420,17 @@ class Topology(_TopologyPlansMixin):
         self._rail_sssp_parents: dict[tuple[int | str, int], dict[int, tuple[int, str]]] = {}
         self._rail_sssp_entry_count = 0
         self._rail_routes: dict[tuple[int | str, int, int], tuple[tuple[str, int, int], ...]] = {}
-        self._transport_bindings = {}
-        self._mesh_plans = {}
-        self._oneshot_plans = {}
+        self._transport_bindings: dict[_InvocationKey, TransportOptions] = {}
+        self._explicit_joint_ops: dict[_InvocationKey, str] = {}
+        self._band_collective_plans: OrderedDict[_BandPlanCacheKey, BandCollectivePlan | None] = OrderedDict()
+        self._mesh_plans: dict[tuple[str, int], DirectMeshPlan] = {}
+        self._oneshot_plans: dict[tuple[str | int, int], tuple[OneShotPlan, float | None]] = {}
+
+    def _link_order(self, link: Link) -> tuple[int, int, float, str]:
+        return (
+            _SCOPE_PRIORITY.get(self._link_scope[link.name], UNDECLARED_SCOPE_PRIORITY),
+            len(link.members), -link.capacity_bytes_per_ms, link.name,
+        )
 
     def _node_of(self, rank: int) -> int:
         key = int(rank)
@@ -376,66 +447,62 @@ class Topology(_TopologyPlansMixin):
         return (node, key // self._dies_per_package)
 
     @staticmethod
-    def _extract_vector_invocation_us(machine) -> float:
-        dies = getattr(machine, "dies", ()) or ()
+    def _extract_vector_invocation_us(machine: Hardware) -> float:
+        dies = machine.dies
         if not dies:
             return 0.0
-        ki = dict(getattr(dies[0], "kernel_invocations", ()) or ())
+        ki = dict(dies[0].kernel_invocations)
         vec = ki.get("vector")
         if vec is None:
             return 0.0
-        val = float(getattr(vec, "minimum_ms", 0.0) or 0.0) * MS_PER_S
+        val = float(vec.minimum_ms or 0.0) * MS_PER_S
         return val if val > 0.0 else 0.0
 
     @staticmethod
-    def _sealed_metric_p50(cell, metric_name: str) -> float:
+    def _sealed_metric_p50(cell: PrimitiveCell | None, metric_name: str) -> float:
         if cell is None:
             return 0.0
-        band = (getattr(cell, "metrics", None) or {}).get(metric_name)
-        if band is None or band.p50 is None:
+        band = cell.metrics.get(metric_name)
+        if band is None or not band.p50.present:
             return 0.0
-        val = float(band.p50)
+        val = float(band.p50.value)
         return val if val > 0.0 else 0.0
 
     @staticmethod
-    def _sealed_p19_diag_p50(p19_params: Mapping, metric_name: str) -> float:
-        entry = (p19_params.get("hccl_duplex_diagnostics") or {}).get(metric_name)
-        if not isinstance(entry, Mapping):
+    def _sealed_p19_diag_p50(p19_params: FrozenJsonMapping, metric_name: str) -> float:
+        entries = p19_params.get("hccl_duplex_diagnostics")
+        entry = entries.get(metric_name) if isinstance(entries, FrozenJsonMapping) else None
+        if not isinstance(entry, FrozenJsonMapping):
             return 0.0
-        diag = entry.get("diagnostic") or {}
-        band = entry.get("band") or {}
-        if diag.get("status") != "calibrated" or band.get("p50") is None:
+        diag = entry.get("diagnostic")
+        band = entry.get("band")
+        if (not isinstance(diag, FrozenJsonMapping) or diag.get("status") != "calibrated"
+                or not isinstance(band, FrozenJsonMapping) or "p50" not in band):
             return 0.0
-        val = float(band["p50"])
+        val = float(_numeric(band["p50"]))
         return val if val > 0.0 else 0.0
 
-    def _load_calibrated_comm_primitives(self, primitive_table) -> None:
-        def _cell(pid: str):
-            try:
-                return primitive_table.cell(pid)
-            except ModelingError:
-                return None
-
-        p18 = _cell(P18_PRIMITIVE_ID)
+    def _load_calibrated_comm_primitives(self, primitive_table: PrimitiveTable) -> None:
+        p18 = primitive_table.cell(P18_PRIMITIVE_ID)
         if p18 is not None:
-            p18_params = p18.parameters or {}
+            p18_params = p18.parameters
             raw_scope = str(p18_params.get("measured_scope") or "").strip().lower()
             if raw_scope and raw_scope not in _ROUTABLE_EXPLICIT_SCOPES:
                 raise ModelingError(f"p18_measured_scope_unknown:{raw_scope}")
             self._p18_measured_scope = raw_scope
             raw_sp_cap = p18_params.get("single_peer_flow_cap_bytes_per_s")
             if raw_sp_cap is not None:
-                sp_cap_val = float(raw_sp_cap)
+                sp_cap_val = float(_numeric(raw_sp_cap))
                 if math.isfinite(sp_cap_val) and sp_cap_val > 0.0:
                     self._p18_single_peer_cap_bytes_per_ms = sp_cap_val / MS_PER_S
             raw_sp_scopes = p18_params.get("single_peer_flow_cap_scopes")
-            if isinstance(raw_sp_scopes, (list, tuple, set, frozenset)):
+            if isinstance(raw_sp_scopes, tuple):
                 self._p18_single_peer_cap_scopes = frozenset(
                     str(s).strip().lower() for s in raw_sp_scopes if str(s).strip()
                 )
             raw_coll = str(p18_params.get("measured_collective") or "all_reduce").strip().lower()
             self._p18_measured_collective = _FAMILY_ALIASES.get(raw_coll, raw_coll)
-            self._p18_measured_world_size = int(p18_params.get("measured_world_size") or 0)
+            self._p18_measured_world_size = int(_numeric(p18_params.get("measured_world_size") or 0))
             lb = self._sealed_metric_p50(p18, "link_bytes_per_s")
             if lb > 0.0:
                 if not self._p18_measured_scope:
@@ -447,20 +514,20 @@ class Topology(_TopologyPlansMixin):
             se = self._sealed_metric_p50(p18, "startup_ns")
             if se > 0.0:
                 self.p18_eager_startup_us = se / NS_PER_US_TOPO
-        p15 = _cell(P15_PRIMITIVE_ID)
+        p15 = primitive_table.cell(P15_PRIMITIVE_ID)
         self._p15_aiv_first_issue_us = self._sealed_metric_p50(p15, "aiv_first_issue_ns") / NS_PER_US_TOPO
         self._p15_issue_interval_us = self._sealed_metric_p50(p15, "issue_interval_ns") / NS_PER_US_TOPO
         self._p15_host_submit_us = self._sealed_metric_p50(p15, "host_submit_ns") / NS_PER_US_TOPO
-        p16 = _cell(P16_PRIMITIVE_ID)
+        p16 = primitive_table.cell(P16_PRIMITIVE_ID)
         self._p16_stream_event_us = self._sealed_metric_p50(p16, "stream_event_ns") / NS_PER_US_TOPO
-        p17 = _cell(P17_PRIMITIVE_ID)
-        p20 = _cell(P20_PRIMITIVE_ID)
+        p17 = primitive_table.cell(P17_PRIMITIVE_ID)
+        p20 = primitive_table.cell(P20_PRIMITIVE_ID)
         eager_sync = self._sealed_metric_p50(p17, "eager_d2h_sync_ns") or self._sealed_metric_p50(p20, "eager_d2h_sync_ns")
         self._p17_eager_sync_us = eager_sync / NS_PER_US_TOPO
         self._p20_pinned_d2h_startup_us = self._sealed_metric_p50(p20, "pinned_d2h_startup_ns") / NS_PER_US_TOPO
-        p19 = _cell(P19_PRIMITIVE_ID)
+        p19 = primitive_table.cell(P19_PRIMITIVE_ID)
         if p19 is not None:
-            p19_params = p19.parameters or {}
+            p19_params = p19.parameters
             self._p19_duplex_blocked_us = self._sealed_p19_diag_p50(p19_params, "hccl_duplex_4k_blocked_ns") / NS_PER_US_TOPO
             self._p19_duplex_eager_us = self._sealed_p19_diag_p50(p19_params, "hccl_duplex_4k_ns") / NS_PER_US_TOPO
             p19_bw = self._sealed_p19_diag_p50(p19_params, "hccl_duplex_bytes_per_s")
@@ -574,13 +641,13 @@ class Topology(_TopologyPlansMixin):
 
     def _channel_decl_for_group(
         self, group: tuple[int, ...], *, channel: str = "",
-    ) -> Mapping | None:
+    ) -> Mapping[str, JsonValue] | None:
         if channel:
             return self._channel_decls.get(str(channel))
         if not group or len(group) < 2:
             return None
         scope = self.scope_for_group(group)
-        best_decl: Mapping | None = None
+        best_decl: Mapping[str, JsonValue] | None = None
         best_prio = -1
         for src, dst in ((group[0], group[1]), (group[0], group[-1])):
             if src == dst:
@@ -624,26 +691,26 @@ class Topology(_TopologyPlansMixin):
         if norm_coll == "p2p":
             raw_p2p = decl.get("device_startup_p2p_us")
             if raw_p2p is not None:
-                val = float(raw_p2p)
+                val = float(_numeric(raw_p2p))
                 return val if math.isfinite(val) and val > 0.0 else 0.0
         raw_base = decl.get("device_startup_base_us")
         if raw_base is None:
             return 0.0
-        base_us = float(raw_base)
+        base_us = float(_numeric(raw_base))
         if not math.isfinite(base_us) or base_us <= 0.0:
             return 0.0
         if norm_coll == "p2p":
             return base_us
-        min_ranks = int(decl.get("device_startup_log2w_min_ranks") or 2)
+        min_ranks = int(_numeric(decl.get("device_startup_log2w_min_ranks") or 2))
         if len(group) < min_ranks:
             return base_us
         coll_slopes = decl.get("device_startup_collective_per_log2w_us")
         raw_slope = (
             coll_slopes.get(norm_coll)
-            if isinstance(coll_slopes, Mapping) and norm_coll in coll_slopes
+            if isinstance(coll_slopes, dict) and norm_coll in coll_slopes
             else decl.get("device_startup_per_log2w_us")
         )
-        slope = float(raw_slope) if raw_slope is not None else 0.0
+        slope = float(_numeric(raw_slope)) if raw_slope is not None else 0.0
         if not math.isfinite(slope) or slope <= 0.0:
             return base_us
         return float(base_us + slope * math.log2(float(len(group))))
@@ -684,13 +751,13 @@ class Topology(_TopologyPlansMixin):
         if (
             raw_mesh_eta is not None
             and link.semantics == "per_pair"
-            and count >= int(ch_decl.get("mesh_contention_min_ranks") or 0)
+            and count >= int(_numeric(ch_decl.get("mesh_contention_min_ranks") or 0))
             and norm_alg in {
                 "direct", "direct_mesh", "mesh", "small_count_mesh",
                 "one_shot_mesh", "two_shot_mesh", "chunked_two_shot_mesh", "chunked_mesh",
             }
         ):
-            eta = float(raw_mesh_eta)
+            eta = float(_numeric(raw_mesh_eta))
             if math.isfinite(eta) and 0.0 < eta < 1.0:
                 base_service = base_service * eta
                 agg_cap = float(max(1, count - 1)) * base_service
@@ -702,8 +769,8 @@ class Topology(_TopologyPlansMixin):
                 raw_a2a_base = ch_decl.get("hccs_alltoall_base_bw_gbps")
                 raw_incast_slope = ch_decl.get("hccs_incast_per_pkg_slope")
                 if raw_a2a_base is not None and raw_incast_slope is not None:
-                    a2a_base = float(raw_a2a_base)
-                    incast_slope = float(raw_incast_slope)
+                    a2a_base = float(_numeric(raw_a2a_base))
+                    incast_slope = float(_numeric(raw_incast_slope))
                     if math.isfinite(a2a_base) and a2a_base > 0.0 and math.isfinite(incast_slope) and incast_slope >= 0.0:
                         incast_bpms = (a2a_base / (1.0 + incast_slope * float(n_pkgs - 1))) * _GBPS_TO_BYTES_PER_MS
                         if incast_bpms < base_service:
@@ -718,7 +785,7 @@ class Topology(_TopologyPlansMixin):
 
         raw_sdma_cap = ch_decl.get("single_peer_sdma_bw_gbps")
         if raw_sdma_cap is not None and (norm_coll == "p2p" or count == 2):
-            sdma_bpms = float(raw_sdma_cap) * _GBPS_TO_BYTES_PER_MS
+            sdma_bpms = float(_numeric(raw_sdma_cap)) * _GBPS_TO_BYTES_PER_MS
             if math.isfinite(sdma_bpms) and sdma_bpms > 0.0:
                 if sdma_bpms < base_service:
                     base_service = sdma_bpms
@@ -775,11 +842,11 @@ class Topology(_TopologyPlansMixin):
         if ch_decl is not None:
             raw_bpms = ch_decl.get("single_peer_flow_cap_bytes_per_ms")
             if raw_bpms is not None:
-                val = float(raw_bpms)
+                val = float(_numeric(raw_bpms))
                 return val if math.isfinite(val) and val > 0.0 else None
             raw_gbps = ch_decl.get("single_peer_flow_cap_gbps")
             if raw_gbps is not None:
-                val = float(raw_gbps) * _GBPS_TO_BYTES_PER_MS
+                val = float(_numeric(raw_gbps)) * _GBPS_TO_BYTES_PER_MS
                 return val if math.isfinite(val) and val > 0.0 else None
         link_scope = self._link_scope.get(link_name)
         if self._p18_single_peer_cap_bytes_per_ms > 0.0:
@@ -791,7 +858,7 @@ class Topology(_TopologyPlansMixin):
             return None
         return None
 
-    def link_protocol_bands(self, link_name: str):
+    def link_protocol_bands(self, link_name: str) -> tuple[CollectiveBandSpec, ...]:
         """Return piecewise ``CollectiveBandSpec``s declared on link or channel."""
         link = self.links[link_name]
         if link.protocol_bands:
@@ -803,28 +870,28 @@ class Topology(_TopologyPlansMixin):
         if ch_decl is not None:
             raw_alpha = ch_decl.get("latency_us", ch_decl.get("alpha_us"))
             if raw_alpha is not None and not math.isclose(
-                float(link.latency_us), float(raw_alpha), rel_tol=1e-6, abs_tol=1e-9
+                float(link.latency_us), float(_numeric(raw_alpha)), rel_tol=1e-6, abs_tol=1e-9
             ):
                 return ()
         return ch_bands
 
-    def port_key(self, link, rank: int, direction: str) -> PortKey:
+    def port_key(self, link: Link, rank: int, direction: str) -> PortKey:
         """Canonical physical ``PortKey`` for ``(link, rank, direction)``."""
         return link_port_key(
             link, int(rank), self._node_of(rank), direction,
-            channel_decl=self._channel_decls.get(link.channel),
+            channel_decl=self._port_declarations.get(link.channel),
         )
 
-    def pair_key(self, link, source: int, destination: int) -> PairKey:
+    def pair_key(self, link: Link, source: int, destination: int) -> PairKey:
         """Canonical physical ``PairKey`` for ``(link, source, destination)``."""
         return link_pair_key(
             link, int(source), int(destination),
-            channel_decl=self._channel_decls.get(link.channel),
+            channel_decl=self._port_declarations.get(link.channel),
         )
 
-    def switch_key(self, link) -> SwitchKey | None:
+    def switch_key(self, link: Link) -> SwitchKey | None:
         """Canonical physical ``SwitchKey`` when ``link`` traverses a switch plane."""
-        cap = getattr(link, "switch_capacity_bytes_per_ms", None)
+        cap = (switch_capacity_bytes_per_ms_entry.value if (switch_capacity_bytes_per_ms_entry := link.switch_capacity_bytes_per_ms).present else None)
         if cap is None:
             return None
         shared = self._link_shared_switches.get(link.name)
@@ -832,7 +899,7 @@ class Topology(_TopologyPlansMixin):
             return shared
         ch_decl = self._channel_decls.get(link.channel)
         sw_id = str(
-            getattr(link, "switch_id", "")
+            link.switch_id
             or (ch_decl.get("switch_id") if ch_decl else "")
             or link.name
         )
@@ -840,23 +907,23 @@ class Topology(_TopologyPlansMixin):
         scope_node = next(iter(nodes)) if len(nodes) == 1 else None
         return SwitchKey(scope_node, sw_id)
 
-    def port_capacity_bytes_per_ms(self, link, rank: int, direction: str) -> float:
+    def port_capacity_bytes_per_ms(self, link: Link, rank: int, direction: str) -> float:
         """Effective service TX/RX port rate (B/ms), honoring shared port cosets."""
         shared = self._link_shared_ports.get((link.name, int(rank), direction))
         if shared is not None and shared in self._shared_port_rates:
             return float(self._shared_port_rates[shared])
         return float(self._endpoint_rate(link, rank))
 
-    def physical_port_capacity_bytes_per_ms(self, link, rank: int, direction: str) -> float:
+    def physical_port_capacity_bytes_per_ms(self, link: Link, rank: int, direction: str) -> float:
         """Physical directional TX/RX port ceiling (B/ms), honoring shared port cosets."""
         shared = self._link_shared_ports.get((link.name, int(rank), direction))
         if shared is not None and shared in self._shared_port_peak_rates:
             return float(self._shared_port_peak_rates[shared])
         return float(self._endpoint_peak_rate(link, rank))
 
-    def switch_capacity_bytes_per_ms(self, link) -> float | None:
+    def switch_capacity_bytes_per_ms(self, link: Link) -> float | None:
         """Effective physical switch-plane rate (B/ms), honoring shared switch planes."""
-        cap = getattr(link, "switch_capacity_bytes_per_ms", None)
+        cap = (switch_capacity_bytes_per_ms_entry.value if (switch_capacity_bytes_per_ms_entry := link.switch_capacity_bytes_per_ms).present else None)
         if cap is None:
             return None
         shared = self._link_shared_switches.get(link.name)
@@ -874,7 +941,7 @@ class Topology(_TopologyPlansMixin):
         return None if val is None else float(val)
 
     def hop_resource_capacities(
-        self, link, source: int, destination: int,
+        self, link: Link, source: int, destination: int,
     ) -> tuple[tuple[str, float], ...]:
         """Exact ``(resource_name, capacity_bytes_per_ms)`` pairs for one physical hop."""
         rates = self._resource_rates
@@ -901,10 +968,10 @@ class Topology(_TopologyPlansMixin):
         return tuple(out)
 
     def hop_physical_resource_capacities(
-        self, link, source: int, destination: int,
+        self, link: Link, source: int, destination: int,
     ) -> tuple[tuple[str, float], ...]:
         """Exact ``(resource_name, physical_ceiling_bytes_per_ms)`` pairs for one physical hop."""
-        peak_link = float(getattr(link, "effective_peak_capacity_bytes_per_ms", link.capacity_bytes_per_ms))
+        peak_link = float(link.effective_peak_capacity_bytes_per_ms)
         out: list[tuple[str, float]] = []
         seen: set[str] = set()
         for res_name in self.capacity_resources(link, source, destination):
@@ -936,9 +1003,9 @@ class Topology(_TopologyPlansMixin):
             pair_key=self.pair_key(link, source, destination),
             tx_port=self.port_key(link, source, "tx"),
             rx_port=self.port_key(link, destination, "rx"),
-            resources=tuple(dict.fromkeys(self.capacity_resources(link, source, destination))),
+            resources=_unique(self.capacity_resources(link, source, destination)),
             propagation_ms=link.propagation_us / 1000.0,
-            switch_propagation_ms=link.switch_hops * link.switch_hop_latency_us / 1000.0,
+            switch_propagation_ms=link.additional_switch_propagation_us / 1000.0,
             flow_cap_bytes_per_ms=self.single_peer_flow_cap_bytes_per_ms(link_name),
             switch_key=self.switch_key(link),
             scope=self.link_scope(link_name),
@@ -955,7 +1022,7 @@ class Topology(_TopologyPlansMixin):
             self._lowered_hops[key] = hop
         return hop
 
-    def scope_for_group(self, ranks) -> str:
+    def scope_for_group(self, ranks: Iterable[int]) -> str:
         """Return tightest physical scope spanning all ranks in ``ranks``."""
         unique = tuple(int(r) for r in ranks)
         if len(unique) <= 1:
@@ -966,31 +1033,32 @@ class Topology(_TopologyPlansMixin):
         packages = {self._package_key(r) for r in unique}
         return "package" if len(packages) == 1 else "node"
 
-    def startup_descriptor(self, op, group_size):
+    def startup_descriptor(self, op: OpSpec, group_size: int, *, startup_mode: Slot[str] = EMPTY_SLOT) -> CollectiveStartup:
         """Resolve this collective's declared startup model once."""
-        from ..collectives.startup import resolve_collective_startup
+        from .startup import resolve_collective_startup
 
-        metadata = dict(op.metadata)
-        family = str(metadata.get("collective", op.family)).strip().lower()
+        steps = op.sharding.steps
         return resolve_collective_startup(
-            family=family, group_size=int(group_size), metadata=metadata,
+            family=collective_family(op).strip().lower(), group_size=group_size,
+            metadata={"steps": steps.value if steps.present else None, "collective_startup_mode": startup_mode.value if startup_mode.present else None},
             runtime_mode=self.collective_startup_mode,
-            topology_protocols=self.collective_protocols)
+            topology_protocols=self.collective_protocols,
+        )
 
-    def direct_mesh_groups(self, op, replica):
+    def direct_mesh_groups(self, op: OpSpec, replica: int) -> tuple[str, tuple[tuple[int, ...], ...]]:
         """Declared single-node full all-to-all pair mesh for this invocation."""
-        metadata = dict(op.metadata)
-        raw_family = str(metadata.get("collective", op.family)).strip().lower()
+        sharding = op.sharding
+        raw_family = collective_family(op).strip().lower()
         family = _FAMILY_ALIASES.get(raw_family, raw_family)
-        if family not in DIRECT_MESH_FAMILIES or "peer_traffic" in metadata:
+        if family not in DIRECT_MESH_FAMILIES or sharding.peer_traffic.present:
             return family, ()
-        axis = metadata.get("group_axis", "tp")
-        stage = int(metadata.get("source_stage", op.stage))
+        axis = collective_group_axis(sharding)
+        stage = sharding.source_stage.value_or(op.stage)
         if not 0 <= stage < self.parallel.pp:
             raise ModelingError(f"direct_mesh_source_stage_out_of_range:{stage}:pp={self.parallel.pp}")
         phases = DIRECT_MESH_PHASES[family]
         local = set(self.ranks(replica, stage))
-        groups = tuple(self.groups(axis, replica, stage, metadata=metadata))
+        groups = tuple(self.groups(axis, replica, stage, sharding=sharding))
         if not groups:
             return family, ()
         for ranks in groups:
@@ -1002,7 +1070,7 @@ class Topology(_TopologyPlansMixin):
             if len(nodes) != 1:
                 return family, ()
             rounds = len(phases) * (len(ranks) - 1)
-            if metadata.get("steps", rounds) != rounds:
+            if sharding.steps.value_or(rounds) != rounds:
                 return family, ()
             for source in ranks:
                 for destination in ranks:
@@ -1015,14 +1083,14 @@ class Topology(_TopologyPlansMixin):
                         return family, ()
         return family, groups
 
-    def declares_direct_mesh(self, op, replica) -> bool:
+    def declares_direct_mesh(self, op: OpSpec, replica: int, *, rail_id: int | str | None = None) -> bool:
         """True when this invocation declares the direct K_8 pair mesh without calibrated bands."""
         _, groups = self.direct_mesh_groups(op, replica)
         if not groups:
             return False
         if self._has_primitive_table:
             from .protocol import _candidate_bands, _infer_group_scope
-            rail_id = _normalize_rail_id(dict(op.metadata).get("transport_rail_id"))
+            rail_id = _normalize_rail_id(rail_id)
             if all(
                 _candidate_bands(ranks, self, _infer_group_scope(ranks, self), rail_id=rail_id)
                 for ranks in groups
@@ -1030,35 +1098,35 @@ class Topology(_TopologyPlansMixin):
                 return False
         return True
 
-    def bind_direct_mesh(self, op, replica, plan) -> None:
+    def bind_direct_mesh(self, op: OpSpec, replica: int, plan: DirectMeshPlan) -> None:
         """Publish the one mesh plan selected for an invocation."""
         if len(self._mesh_plans) >= MAX_ROUTE_CACHE_ENTRIES:
             self._mesh_plans.clear()
-        self._mesh_plans[(str(getattr(op, "op_id", "")), int(replica))] = plan
+        self._mesh_plans[(op.op_id, int(replica))] = plan
 
-    def bound_mesh_plan(self, op, replica):
+    def bound_mesh_plan(self, op: OpSpec, replica: int) -> DirectMeshPlan | None:
         if not self._mesh_plans:
             return None
         return self._mesh_plans.get(
-            (str(getattr(op, "op_id", "")), int(replica)))
+            (op.op_id, int(replica)))
 
     @staticmethod
-    def _oneshot_key(op, replica) -> tuple[object, int]:
-        op_id = str(getattr(op, "op_id", ""))
+    def _oneshot_key(op: OpSpec, replica: int) -> tuple[str | int, int]:
+        op_id = op.op_id
         return (op_id if op_id else id(op), int(replica))
 
-    def bind_oneshot_plan(self, op, replica, plan, *, volume=None) -> None:
+    def bind_oneshot_plan(self, op: OpSpec, replica: int, plan: OneShotPlan, *, volume: float | None = None) -> None:
         """Publish the executed one-shot plan for an invocation."""
         if len(self._oneshot_plans) >= MAX_ROUTE_CACHE_ENTRIES:
             self._oneshot_plans.clear()
         bound_vol = None if volume is None else float(volume)
         self._oneshot_plans[self._oneshot_key(op, replica)] = (plan, bound_vol)
 
-    def clear_oneshot_plan(self, op, replica) -> None:
+    def clear_oneshot_plan(self, op: OpSpec, replica: int) -> None:
         if self._oneshot_plans:
             self._oneshot_plans.pop(self._oneshot_key(op, replica), None)
 
-    def bound_oneshot_plan(self, op, replica, *, volume=None):
+    def bound_oneshot_plan(self, op: OpSpec, replica: int, *, volume: float | None = None) -> OneShotPlan | None:
         if not self._oneshot_plans:
             return None
         entry = self._oneshot_plans.get(self._oneshot_key(op, replica))
@@ -1070,7 +1138,7 @@ class Topology(_TopologyPlansMixin):
             return None
         return plan
 
-    def mesh_phase_startup_ms(self, links) -> float:
+    def mesh_phase_startup_ms(self, links: Iterable[Link]) -> float:
         """Declared per-phase protocol startup; unknown stays zero."""
         return max((self._channel_startup_ms.get(str(link.channel), 0.0)
                     for link in links), default=0.0)
@@ -1093,12 +1161,14 @@ class Topology(_TopologyPlansMixin):
         return self._vector_invocation_us / MS_PER_S
 
     def _work_with_capacity(
-        self, work, *, extra_rates: Mapping[str, float] | None = None,
+        self, work: CommunicationWork, *, extra_rates: Mapping[str, float] | None = None,
     ) -> TopologyCommunicationWork:
         rates = self._resource_rates
         if rates is None:
             self.resources()
             rates = self._resource_rates
+        if rates is None:
+            raise ModelingError("topology_resource_rates_uninitialized")
         cap_map = {
             name: rates[name] for name in work.wire_by_resource
             if name in rates
@@ -1114,7 +1184,7 @@ class Topology(_TopologyPlansMixin):
             work.path_latency_ms,
             capacity_by_resource=cap_map)
 
-    def location(self, rank: int) -> dict:
+    def location(self, rank: int) -> dict[str, int]:
         """Return the declared die/package/node placement of one rank."""
         key = int(rank)
         if key not in self._rank_node:
@@ -1128,31 +1198,36 @@ class Topology(_TopologyPlansMixin):
             raise ModelingError(f"link_unknown:{name}")
         return self._link_scope[name]
 
-    def _endpoint_rate(self, link, rank: int) -> float:
+    def _endpoint_rate(self, link: Link, rank: int) -> float:
         return float(link.capacity_at(int(rank)))
 
-    def _endpoint_peak_rate(self, link, rank: int) -> float:
-        peak = float(getattr(link, "effective_peak_capacity_bytes_per_ms", link.capacity_bytes_per_ms))
+    def _endpoint_peak_rate(self, link: Link, rank: int) -> float:
+        peak = float(link.effective_peak_capacity_bytes_per_ms)
         endpoint = link.endpoint_capacity_bytes_per_ms(int(rank))
-        if endpoint is None:
+        if not endpoint.present:
             return peak
         eff = float(link.capacity_bytes_per_ms)
-        if eff > 0.0 and endpoint < eff:
-            return min(peak, float(endpoint) * (peak / eff))
+        if eff > 0.0 and endpoint.value < eff:
+            return min(peak, endpoint.value * (peak / eff))
         return peak
 
-    def _endpoint_resource(self, link, direction: str, rank: int):
+    def _endpoint_resource(self, link: Link, direction: str, rank: int) -> Resource:
         return Resource(
             f"{self.namespace}link:{link.name}:{direction}:port{rank}",
             self._endpoint_rate(link, rank), "bytes")
 
-    def _has_endpoint_rate(self, link, rank: int) -> bool:
-        return link.endpoint_capacity_bytes_per_ms(int(rank)) is not None
+    def _has_endpoint_rate(self, link: Link, rank: int) -> bool:
+        return link.endpoint_capacity_bytes_per_ms(int(rank)).present
 
     @property
     def distinct_rails(self) -> tuple[int | str, ...]:
         """Declared distinct physical rail identifiers across topology links."""
-        return tuple(dict.fromkeys(self._link_rail.values()))
+        return _unique(self._link_rail.values())
+
+    @property
+    def has_shared_contention(self) -> bool:
+        """Whether a transfer can contend on shared switch or port resources."""
+        return bool(self._link_shared_switches or self._link_shared_ports)
 
     def link_rail(self, link_name: str) -> int | str:
         """Return the normalized physical rail identifier for ``link_name``."""
@@ -1181,8 +1256,8 @@ class Topology(_TopologyPlansMixin):
                     )
         return routed_links, routed_pairs, routed_endpoints
 
-    def _build_resources(self, active: frozenset[int] | None = None):
-        result = []
+    def _build_resources(self, active: frozenset[int] | None = None) -> tuple[Resource, ...]:
+        result: list[Resource] = []
         included_shared_ports: dict[PortKey, float] = {}
         included_shared_switches: dict[SwitchKey, float] = {}
         if active is not None:
@@ -1196,8 +1271,8 @@ class Topology(_TopologyPlansMixin):
                     and not (set(link.members) & active)):
                 continue
             if link.semantics == "per_pair":
-                link_routed_pairs = routed_pairs.get(link.name, ())
-                link_routed_endpoints = routed_endpoints.get(link.name, ())
+                link_routed_pairs = routed_pairs.get(link.name, set())
+                link_routed_endpoints = routed_endpoints.get(link.name, set())
                 emitted_pairs = [
                     (source, destination)
                     for source in link.members for destination in link.members
@@ -1251,13 +1326,13 @@ class Topology(_TopologyPlansMixin):
                             included_shared_ports[shared_key] = (
                                 self._shared_port_rates[shared_key]
                             )
-            if link.switch_capacity_bytes_per_ms is not None:
+            if link.switch_capacity_bytes_per_ms.present:
                 sw_key = self._link_shared_switches.get(link.name)
                 if sw_key is not None:
                     included_shared_switches[sw_key] = self._shared_switch_rates[sw_key]
                 else:
                     result.append(Resource(f"{self.namespace}link:{link.name}:switch_plane",
-                                           link.switch_capacity_bytes_per_ms, "bytes"))
+                                           link.switch_capacity_bytes_per_ms.value, "bytes"))
         if included_shared_ports:
             result.extend(
                 build_shared_port_resources(
@@ -1272,7 +1347,7 @@ class Topology(_TopologyPlansMixin):
             )
         return tuple(result)
 
-    def resources(self):
+    def resources(self) -> tuple[Resource, ...]:
         if self._resource_cache is not None:
             return self._resource_cache
         self._resource_cache = self._build_resources()
@@ -1280,13 +1355,10 @@ class Topology(_TopologyPlansMixin):
                                 for resource in self._resource_cache}
         return self._resource_cache
 
-    def resources_for_ranks(self, ranks):
+    def resources_for_ranks(self, ranks: Iterable[int]) -> tuple[Resource, ...]:
         """Link resources touching one replica, not the whole declared cluster."""
         active = frozenset(int(rank) for rank in ranks)
-        cache = getattr(self, "_rank_resource_cache", None)
-        if cache is None:
-            cache = {}
-            self._rank_resource_cache = cache
+        cache = self._rank_resource_cache
         if active not in cache:
             cache[active] = self._build_resources(active)
         return cache[active]
@@ -1357,7 +1429,7 @@ class Topology(_TopologyPlansMixin):
                 he = _LinkHyperedge(next_edge_id, link_name, members, member_nodes)
                 next_edge_id += 1
                 seen_in_link: set[int] = set()
-                for member, rank_node in zip(members, member_nodes, strict=False):
+                for member, rank_node in zip(members, member_nodes, strict=True):
                     if member not in seen_in_link:
                         seen_in_link.add(member)
                         rank_edges.setdefault(member, []).append((he, rank_node))
@@ -1368,6 +1440,7 @@ class Topology(_TopologyPlansMixin):
     def _sssp_for(
         self, source: int, *, rail_id: int | str | None = None,
     ) -> dict[int, tuple[int, str]]:
+        rank_edges: dict[int, tuple[tuple[_LinkHyperedge, int | None], ...]] | None
         if rail_id is None:
             parents = self._sssp_parents.get(source)
             if parents is not None:
@@ -1408,7 +1481,7 @@ class Topology(_TopologyPlansMixin):
                             or rank_node in done_nodes):
                         continue
                     done_nodes.add(rank_node)
-                    for neighbor, nb_node in zip(he.members, member_nodes, strict=False):
+                    for neighbor, nb_node in zip(he.members, member_nodes, strict=True):
                         if nb_node != rank_node and neighbor not in seen:
                             seen.add(neighbor)
                             parents[neighbor] = (rank, he.link_name)
@@ -1463,7 +1536,7 @@ class Topology(_TopologyPlansMixin):
             self._rail_routes[rkey] = path
         return path
 
-    def route(self, source, destination, *, rail_id=None):
+    def route(self, source: int, destination: int, *, rail_id: int | str | None = None) -> tuple[tuple[str, int, int], ...]:
         rail_id = _normalize_rail_id(rail_id)
         if rail_id is None:
             key = (source, destination)
@@ -1502,20 +1575,43 @@ class Topology(_TopologyPlansMixin):
     def _same_package(self, left: int, right: int) -> bool:
         return self._package_key(left) == self._package_key(right)
 
-    def ranks(self, replica, stage):
+    def ranks(self, replica: int, stage: int) -> tuple[int, ...]:
         p = self.parallel
         width = p.tp * p.pcp
         start = (replica * p.pp + stage) * width
         return tuple(device.rank for device in self.machine.dies[start:start + width])
 
-    def groups(self, axis, replica, stage, *, metadata=None):
+    def pipeline_peer_groups(
+        self, replica: int, source_stage: int, destination_stage: int,
+    ) -> tuple[tuple[int, int], ...]:
+        """Pair the same local lane at the sending and receiving stages."""
+        width = self.parallel.pp
+        if not (0 <= source_stage < width and 0 <= destination_stage < width
+                and source_stage != destination_stage):
+            raise ModelingError(
+                f"pp_p2p_invalid_terminal_stage:source={source_stage}:dest={destination_stage}:pp={width}"
+            )
+        return tuple(zip(self.ranks(replica, source_stage),
+                         self.ranks(replica, destination_stage), strict=True))
+
+    def groups(
+        self, axis: str, replica: int, stage: int, *,
+        sharding: OpShardingContract = EMPTY_OP_SHARDING_CONTRACT, metadata: Mapping[str, JsonValue] | None = None,
+    ) -> tuple[tuple[int, ...], ...]:
         """Rank axes are independent; EP absorbs PCP copies only when it spans them."""
         p = self.parallel
         sources = self.ranks(replica, stage)
         declared = dict(metadata or {})
+        if sharding.group_ranks:
+            group = sharding.group_ranks
+            if len(set(group)) != len(group):
+                raise ModelingError("communication_group_rank_duplicate")
+            return (group,) if any(rank in sources for rank in group) else ()
         if axis in {"ulysses", "ring", "cfg"}:
-            width = declared["comm_group_size"]
-            stride = declared["group_rank_stride"]
+            width = sharding.comm_group_size.value_or(int(_numeric(declared.get("comm_group_size", 0))))
+            stride = sharding.local_tp_stride.value_or(int(_numeric(declared.get("group_rank_stride", 1))))
+            if width <= 0 or stride <= 0:
+                raise ModelingError(f"dit_collective_groups_require_geometry:{axis}")
             if len(sources) % (width * stride):
                 raise ModelingError(f"dit_collective_groups_do_not_partition_replica:{axis}")
             return tuple(
@@ -1526,8 +1622,8 @@ class Topology(_TopologyPlansMixin):
         if axis == "local_tp":
             from mindie_agent.sim.schema.parallel import local_tp_groups
 
-            width = int(declared.get("local_tp_width", 0) or 0)
-            stride = int(declared.get("local_tp_stride", 1) or 1)
+            width = sharding.local_tp_width.value_or(int(_numeric(declared.get("local_tp_width", 0) or 0)))
+            stride = sharding.local_tp_stride.value_or(int(_numeric(declared.get("local_tp_stride", 1) or 1)))
             if width <= 0:
                 raise ModelingError("local_tp_group_requires_declared_width")
             all_groups = local_tp_groups(
@@ -1538,9 +1634,9 @@ class Topology(_TopologyPlansMixin):
                 raise ModelingError(f"local_tp_group_unmatched:replica={replica}:stage={stage}")
             return selected
         if axis in {"cp", "dcp"}:
-            pcp_w = int(declared.get("dcp_pcp_factor") or p.dcp_pcp_factor)
-            tp_w = int(declared.get("dcp_tp_gather") or p.dcp_tp_gather)
-            dp_w = int(declared.get("dcp_dp_width") or p.dcp_dp_width)
+            pcp_w = int(_numeric(declared.get("dcp_pcp_factor") or p.dcp_pcp_factor))
+            tp_w = int(_numeric(declared.get("dcp_tp_gather") or p.dcp_tp_gather))
+            dp_w = int(_numeric(declared.get("dcp_dp_width") or p.dcp_dp_width))
             if dp_w > 1:
                 first = (replica // dp_w) * dp_w
                 return tuple(
@@ -1565,29 +1661,29 @@ class Topology(_TopologyPlansMixin):
                 )
             return tuple(sources[i:i + tp_w] for i in range(0, len(sources), tp_w))
         if axis == "dcp_tp":
-            width = int(declared.get("dcp_tp_gather") or p.dcp_tp_gather)
+            width = int(_numeric(declared.get("dcp_tp_gather") or p.dcp_tp_gather))
             return tuple(
                 sources[copy * p.tp + i:copy * p.tp + i + width]
                 for copy in range(p.pcp)
                 for i in range(0, p.tp, width)
             )
         if axis == "dcp_pcp":
-            width = int(declared.get("dcp_pcp_factor") or p.dcp_pcp_factor)
+            width = int(_numeric(declared.get("dcp_pcp_factor") or p.dcp_pcp_factor))
             return tuple(
                 sources[lane::p.tp][i:i + width]
                 for lane in range(p.tp)
                 for i in range(0, p.pcp, width)
             )
         if axis == "dcp_dp":
-            count = int(declared.get("dcp_dp_width") or p.dcp_dp_width)
+            count = int(_numeric(declared.get("dcp_dp_width") or p.dcp_dp_width))
             first = (replica // count) * count
             return tuple(
                 tuple(self.ranks(r, stage)[idx] for r in range(first, first + count))
                 for idx in range(len(sources))
             )
         if axis == "dcp_a2a":
-            tp_w = int(declared.get("dcp_tp_gather") or p.dcp_tp_gather)
-            dp_w = int(declared.get("dcp_dp_width") or p.dcp_dp_width)
+            tp_w = int(_numeric(declared.get("dcp_tp_gather") or p.dcp_tp_gather))
+            dp_w = int(_numeric(declared.get("dcp_dp_width") or p.dcp_dp_width))
             if dp_w <= 1:
                 return tuple(
                     sources[copy * p.tp + i:copy * p.tp + i + tp_w]
@@ -1620,13 +1716,20 @@ class Topology(_TopologyPlansMixin):
             return self._expert_parallel_groups(replica, stage, sources)
         if axis == "tp":
             return tuple(sources[i:i + p.tp] for i in range(0, len(sources), p.tp))
+        if axis == "pp":
+            if sharding.destination_stage.present:
+                return self.pipeline_peer_groups(replica, sharding.source_stage.value_or(stage), sharding.destination_stage.value)
+            if "destination_stage" in declared:
+                source = int(_numeric(declared.get("source_stage", stage)))
+                return self.pipeline_peer_groups(replica, source, int(_numeric(declared["destination_stage"])))
+            return tuple(tuple(self.ranks(replica, stg)[idx] for stg in range(p.pp)) for idx in range(len(sources)))
         raise ModelingError(f"communication_group_axis_unknown:{axis}")
 
-    def _expert_parallel_groups(self, replica, stage, sources):
+    def _expert_parallel_groups(self, replica: int, stage: int, sources: tuple[int, ...]) -> tuple[tuple[int, ...], ...]:
         p = self.parallel
-        if p.rank_table is not None:
+        if p.rank_table.present:
             members = set(sources)
-            return tuple(tuple(group) for group in p.rank_table
+            return tuple(tuple(group) for group in p.rank_table.value
                          if members.intersection(group))
         rank_cache: dict[tuple[int, int], tuple[int, ...]] = {(replica, stage): sources}
         seen_groups: set[tuple[int, ...]] = set()
@@ -1647,39 +1750,42 @@ class Topology(_TopologyPlansMixin):
                 groups_out.append(group)
         return tuple(groups_out)
 
-    def messages(self, op, replica, volume):
+    def messages(
+        self, op: OpSpec, replica: int, volume: float, *,
+        rail_id: int | str | None = None, planning: CollectivePlanningOptions = _DEFAULT_PLANNING_OPTIONS,
+    ) -> Iterator[tuple[MessageFlow, int]]:
         """Yield compact repeated messages and the declared latency round count."""
-        p, metadata = self.parallel, dict(op.metadata)
-        family = metadata.get("collective", op.family)
-        axis = metadata.get("group_axis", "tp")
-        source_stage = int(metadata.get("source_stage", op.stage))
-        rail_id = _normalize_rail_id(metadata.get("transport_rail_id"))
+        sharding = op.sharding
+        family = collective_family(op)
+        axis = collective_group_axis(sharding)
+        source_stage = sharding.source_stage.value_or(op.stage)
+        rail = _normalize_rail_id(rail_id)
         sources = self.ranks(replica, source_stage)
         alltoall = str(family).strip().lower() in {"alltoall", "alltoallv"}
         if alltoall:
-            for group in self.groups(axis, replica, source_stage, metadata=metadata):
-                self.startup_descriptor(op, len(group))
-        if "peer_traffic" in metadata:
+            for group in self.groups(axis, replica, source_stage, sharding=sharding):
+                self.startup_descriptor(op, len(group), startup_mode=planning.startup_mode)
+        if sharding.peer_traffic.present:
             if family not in {"alltoall", "alltoallv"}:
                 raise ModelingError(
                     "peer_traffic_requires_peer_collective")
-            groups = tuple(self.groups(axis, replica, source_stage, metadata=metadata))
+            groups = tuple(self.groups(axis, replica, source_stage, sharding=sharding))
             if not groups:
                 return
             sizes = {len(group) for group in groups}
             if len(sizes) > 1:
                 raise ModelingError("peer_traffic_group_size_inconsistent")
-            peer = _declared_peer_traffic(metadata, len(groups[0]))
+            peer = bind_peer_traffic(sharding.peer_traffic.value, len(groups[0]))
             for group in groups:
                 if peer.size != len(group):
                     raise ModelingError(
                         f"peer_traffic_group_size_mismatch:"
                         f"{peer.size}!={len(group)}")
-                rounds = self.startup_descriptor(op, len(group)).startup_rounds
+                rounds = self.startup_descriptor(op, len(group), startup_mode=planning.startup_mode).startup_rounds
                 for index, source in enumerate(group):
                     if source not in sources:
                         continue
-                    actual = _peer_declared_volume(peer, metadata, index)
+                    actual = peer_declared_volume(peer, planning.peer_volume_basis, index)
                     if not _peer_totals_match(actual, volume):
                         raise ModelingError(
                             f"peer_traffic_source_volume_mismatch:{source}:"
@@ -1688,7 +1794,7 @@ class Topology(_TopologyPlansMixin):
                         payload = peer.payload(index, destination_index)
                         if payload:
                             yield MessageFlow(
-                                source, destination, payload, rail_id=rail_id), rounds
+                                source, destination, payload, rail_id=Slot.of(rail) if rail is not None else Slot()), rounds
             return
         if family == "alltoallv":
             raise ModelingError(
@@ -1696,25 +1802,17 @@ class Topology(_TopologyPlansMixin):
         if not volume:
             return
         if family == "pp_p2p" or axis == "pp":
-            if "destination_stage" in metadata:
-                stage = int(metadata["destination_stage"])
-            else:
-                stage = source_stage + 1
-            if not 0 <= source_stage < p.pp or not 0 <= stage < p.pp or stage == source_stage:
-                raise ModelingError(
-                    f"pp_p2p_invalid_terminal_stage:source={source_stage}:dest={stage}:pp={p.pp}"
-                )
-            for source, destination in zip(sources, self.ranks(replica, stage), strict=False):
-                if source != destination:
-                    yield MessageFlow(source, destination, volume, rail_id=rail_id), 1
+            stage = sharding.destination_stage.value_or(source_stage + 1)
+            for source, destination in self.pipeline_peer_groups(replica, source_stage, stage):
+                yield MessageFlow(source, destination, volume, rail_id=Slot.of(rail) if rail is not None else Slot()), 1
             return
-        for group in self.groups(axis, replica, source_stage, metadata=metadata):
+        for group in self.groups(axis, replica, source_stage, sharding=sharding):
             if len(group) <= 1:
                 continue
             if alltoall:
-                rounds = self.startup_descriptor(op, len(group)).startup_rounds
+                rounds = self.startup_descriptor(op, len(group), startup_mode=planning.startup_mode).startup_rounds
             else:
-                rounds = metadata.get("steps", (2 if family == "allreduce" else 1) * (len(group) - 1))
+                rounds = sharding.steps.value_or((2 if family == "allreduce" else 1) * (len(group) - 1))
                 if not isinstance(rounds, int) or isinstance(rounds, bool) or rounds < 1:
                     raise ModelingError(f"communication_round_count_invalid:{rounds}")
             for index, source in enumerate(group):
@@ -1725,15 +1823,15 @@ class Topology(_TopologyPlansMixin):
                         if source != destination:
                             yield MessageFlow(
                                 source, destination, volume / (len(group) - 1),
-                                rail_id=rail_id,
+                                rail_id=Slot.of(rail) if rail is not None else Slot(),
                             ), rounds
                 else:
                     yield MessageFlow(
                         source, group[(index + 1) % len(group)], volume / rounds, rounds,
-                        rail_id=rail_id,
+                        rail_id=Slot.of(rail) if rail is not None else Slot(),
                     ), rounds
 
-    def resource(self, link, source, destination):
+    def resource(self, link: Link, source: int, destination: int) -> str:
         name = f"{self.namespace}link:{link.name}"
         if link.semantics == "per_pair":
             return f"{name}:pair{source}>{destination}"
@@ -1741,7 +1839,7 @@ class Topology(_TopologyPlansMixin):
             return f"{name}:tx:port{source}"
         return name
 
-    def capacity_resources(self, link, source, destination):
+    def capacity_resources(self, link: Link, source: int, destination: int) -> tuple[str, ...]:
         names = [self.resource(link, source, destination)]
         if link.semantics in _PORT_SEMANTICS:
             names.append(f"{self.namespace}link:{link.name}:rx:port{destination}")
@@ -1756,7 +1854,7 @@ class Topology(_TopologyPlansMixin):
         rx_shared = self._link_shared_ports.get((link.name, int(destination), "rx"))
         if rx_shared is not None:
             names.append(rx_shared.resource_name(self.namespace))
-        if link.switch_capacity_bytes_per_ms is not None:
+        if link.switch_capacity_bytes_per_ms.present:
             sw_key = self._link_shared_switches.get(link.name)
             if sw_key is not None:
                 names.append(sw_key.resource_name(self.namespace))
@@ -1764,16 +1862,17 @@ class Topology(_TopologyPlansMixin):
                 names.append(f"{self.namespace}link:{link.name}:switch_plane")
         return tuple(names)
 
-    def route_message(self, flow):
+    def route_message(self, flow: MessageFlow) -> RoutedMessage:
         """Frame each physical hop once, shared by accounting and execution."""
         hops = []
         for name, source, destination in self.route(
-            flow.source, flow.destination, rail_id=flow.rail_id,
+            flow.source, flow.destination, rail_id=(rail_id_entry.value if (rail_id_entry := flow.rail_id).present else None),
         ):
             link = self.links[name]
-            wire, transactions = flow.on_link(link)
-            frame = ((link.transaction_bytes, link.transaction_bytes + link.protocol_overhead_bytes)
-                     if link.transaction_bytes is not None else None)
+            wire, transaction_count = flow.on_link(link)
+            transactions = (transaction_count.value if transaction_count.present else None)
+            frame = ((link.transaction_bytes.value, link.transaction_bytes.value + link.protocol_overhead_bytes)
+                     if link.transaction_bytes.present else None)
             hops.append(RoutedHop(
                 self.resource(link, source, destination), flow.useful_bytes, wire,
                 transactions, frame, link.propagation_us / MS_PER_S,
@@ -1783,56 +1882,44 @@ class Topology(_TopologyPlansMixin):
 
     def directed_obligations_for_reshard(
         self,
-        action,
+        action: ReshardAction,
         *,
         replica: int = 0,
         stage: int = 0,
         stack: str = "default",
         expansion_mode: str | None = None,
         dtype: str | None = None,
-        metadata: Mapping | None = None,
+        metadata: Mapping[str, JsonValue] | None = None,
         collective_algorithm: str | None = None,
-    ):
+    ) -> tuple[LoweredCollective, ...]:
         """Lower one L0 ``ReshardAction`` onto physical ``LoweredCollective`` obligations."""
         from .protocol import lower_reshard_action
 
-        axis = str(getattr(action, "axis", "") or "")
-        kind = str(getattr(action, "kind", "") or "")
+        axis = action.axis
+        kind = action.kind
         raw_algo = (
             collective_algorithm
             if collective_algorithm is not None
             else ((metadata or {}).get("collective_algorithm") if metadata else None)
         )
         resolved_algo = str(raw_algo).strip() if raw_algo else None
-        src_stage = (
-            int(action.source_stage)
-            if getattr(action, "source_stage", None) is not None
-            else int(stage)
-        )
+        src_stage = action.source_stage.value_or(stage)
         if action.group_ranks:
             target_groups: tuple[tuple[int, ...], ...] = (tuple(int(r) for r in action.group_ranks),)
         elif kind == "p2p" or axis == "pp":
-            dst_stage = (
-                int(action.destination_stage)
-                if getattr(action, "destination_stage", None) is not None
-                else src_stage + 1
-            )
+            dst_stage = action.destination_stage.value_or(src_stage + 1)
             if not (0 <= src_stage < self.parallel.pp and 0 <= dst_stage < self.parallel.pp and dst_stage != src_stage):
                 return ()
-            target_groups = tuple(
-                (int(s), int(d))
-                for s, d in zip(self.ranks(replica, src_stage), self.ranks(replica, dst_stage), strict=False)
-                if int(s) != int(d)
-            )
+            target_groups = self.pipeline_peer_groups(replica, src_stage, dst_stage)
         elif axis == "replicated" or kind in {"none", "local_slice"}:
             return ()
         else:
-            meta = dict(metadata or {})
-            if axis == "local_tp" and "local_tp_width" not in meta:
-                meta["local_tp_width"] = int(action.group_width)
+            sharding = EMPTY_OP_SHARDING_CONTRACT
+            if axis == "local_tp" and (metadata is None or "local_tp_width" not in metadata):
+                sharding = replace(sharding, local_tp_width=Slot.of(int(action.group_width)))
             target_groups = tuple(
                 tuple(int(r) for r in grp)
-                for grp in self.groups(axis, replica, src_stage, metadata=meta)
+                for grp in self.groups(axis, replica, src_stage, sharding=sharding, metadata=metadata)
                 if len(grp) > 1
             )
         if not target_groups:
@@ -1841,7 +1928,7 @@ class Topology(_TopologyPlansMixin):
             lower_reshard_action(
                 action, grp, self,
                 stack=stack, expansion_mode=expansion_mode, dtype=dtype,
-                communicator_id=str(getattr(action, "op_id", "") or ""),
+                communicator_id=action.op_id,
                 coset_id=f"g{idx}",
                 collective_algorithm=resolved_algo,
             )
@@ -1849,7 +1936,7 @@ class Topology(_TopologyPlansMixin):
         )
 
 
-__all__ = [
+__all__ = (
     "ChunkSequence",
     "DEFAULT_MAX_PHYSICAL_CHUNKS",
     "DIRECT_MESH_FAMILIES",
@@ -1872,4 +1959,4 @@ __all__ = [
     "chunk_count",
     "chunk_size_at",
     "chunk_sizes",
-]
+)

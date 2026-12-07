@@ -21,22 +21,26 @@
 """
 
 from dataclasses import replace
-from types import SimpleNamespace
 
 import pytest
 from mapping_fixtures import CARRIERS, Deadline, ReadOnly
-from test_public_mapping_parity import _fingerprint, _freeze
-
 from mindie_agent.integrations.profiler_adapter import _sim_export_services
-from mindie_agent.profiler.analyze.structure_mapping import StructureMapper, _seal_digest, read_metadata
+from mindie_agent.profiler.analyze.structure_mapping import (
+    StructureMapper,
+    _seal_digest,
+    read_metadata,
+)
 from mindie_agent.profiler.analyze.structure_subgraphs import StructureTargetError, StructureTargets
 from mindie_agent.profiler.sim_export import use_sim_export_services
 from mindie_agent.profiler.sources.events import (
     Event,
+    Observation,
     ProfilerUsageError,
+    QueryStats,
     SourceRef,
     Window,
 )
+from test_public_mapping_parity import _fingerprint, _freeze
 
 
 def _structure():
@@ -74,8 +78,15 @@ def test_structural_records_and_measured_mapping(carrier):
     assert event.locator == {"layout": "kernel_details", "metadata": {"line": 1}}
     assert _fingerprint(locator) == prior_locator
     source = SourceRef("0", 0, "csv", "capture.csv", "capture.csv", None, 0, "1", "test")
-    observation = SimpleNamespace(rank_id="0", rank_index=0, window=Window(0, 100),
-                                  events=[event], source=source)
+    observation = Observation(
+        rank_id="0",
+        rank_index=0,
+        window=Window(0, 100),
+        accounting={},
+        events=[event],
+        source=source,
+        stats=QueryStats("0", "w0"),
+    )
     structure = _structure()
     bindings = _bindings(structure, event.event_id)
     payload, evidence = _freeze(structure, carrier), _freeze(bindings, carrier)
@@ -200,8 +211,14 @@ def test_draft_prepare_ingress_runs_cohort_comparison_and_surfaces_modeling_bugs
         locator={"layout": "kernel_details"},
     )
     source = SourceRef("0", 0, "csv", "capture.csv", "capture.csv", None, 0, "1", "test")
-    observation = SimpleNamespace(
-        rank_id="0", rank_index=0, window=Window(0, 2000), events=[event], source=source,
+    observation = Observation(
+        rank_id="0",
+        rank_index=0,
+        window=Window(0, 2000),
+        accounting={},
+        events=[event],
+        source=source,
+        stats=QueryStats("0", "w0"),
     )
     bindings = {
         "schema_version": "mindie-profile-bindings/1",

@@ -19,10 +19,33 @@
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Mapping
+from typing import NotRequired, TypedDict
 
 from mindie_agent.sim.schema.hardware_links import MessageFlow as MessageFlow
+
+
+class _ResourceWork(TypedDict):
+    useful_bytes: float
+    wire_bytes: float
+    transactions: int | None
+    transaction_payload_bytes: NotRequired[int]
+    transaction_wire_bytes: NotRequired[int]
+
+
+class _CommunicationReport(TypedDict):
+    boundary: str
+    useful_bytes: float
+    routed_useful_bytes: float
+    wire_bytes: float
+    capacity_byte_service: float
+    resource_boundary: str
+    messages: int
+    setup_ms: float
+    path_latency_ms: float
+    useful_bytes_by_rank: dict[str, float]
+    resources: dict[str, _ResourceWork]
 
 
 @dataclass(frozen=True)
@@ -36,7 +59,7 @@ class RoutedHop:
     additional_resources: tuple[str, ...] = ()
 
     @property
-    def demand(self):
+    def demand(self) -> dict[str, float]:
         """One transmission simultaneously occupies all path capacities."""
         return {name: self.wire_bytes for name in (self.resource, *self.additional_resources)}
 
@@ -62,7 +85,17 @@ class CommunicationWork:
     physical_wire_bytes: float = 0
     path_latency_ms: float = 0.0
 
-    def to_dict(self):
+    def to_dict(self) -> _CommunicationReport:
+        resources: dict[str, _ResourceWork] = {}
+        for name, wire in self.wire_by_resource.items():
+            row: _ResourceWork = {
+                "useful_bytes": self.useful_by_resource[name],
+                "wire_bytes": wire,
+                "transactions": self.transactions_by_resource[name],
+            }
+            if name in self.transaction_frames:
+                row["transaction_payload_bytes"], row["transaction_wire_bytes"] = self.transaction_frames[name]
+            resources[name] = row
         return {
             "boundary": "sending_ranks_in_replica",
             "useful_bytes": sum(self.useful_by_rank.values()),
@@ -74,15 +107,5 @@ class CommunicationWork:
             "setup_ms": self.setup_ms,
             "path_latency_ms": self.path_latency_ms,
             "useful_bytes_by_rank": {str(rank): value for rank, value in self.useful_by_rank.items()},
-            "resources": {
-                name: {
-                    "useful_bytes": self.useful_by_resource[name],
-                    "wire_bytes": wire,
-                    "transactions": self.transactions_by_resource[name],
-                    **({"transaction_payload_bytes": self.transaction_frames[name][0],
-                        "transaction_wire_bytes": self.transaction_frames[name][1]}
-                       if name in self.transaction_frames else {}),
-                }
-                for name, wire in self.wire_by_resource.items()
-            },
+            "resources": resources,
         }

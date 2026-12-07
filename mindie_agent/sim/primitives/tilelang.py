@@ -11,14 +11,21 @@
 """Project sealed Ascend primitives into the TileLang lowering API."""
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import Literal
 
+from mindie_agent.sim.ir.bindings import (
+    CalibratedRateEntry,
+    CanonicalValueEncoder,
+    TileLangCalibrationBinding,
+)
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, JsonValue, LookupResult, Slot
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.json_codec import FrozenJsonMapping, FrozenJsonValue
 
 from .loader import default_primitives_dir, load_primitives
 from .schema import PrimitiveTable, compute_envelope_sha256, parse_primitive_table
@@ -55,16 +62,20 @@ _BF16_DTYPE_NAMES = frozenset({"bf16", "bfloat16"})
 _VALID_CUBE_EPILOGUES = frozenset({"fixpipe", "dual_copy", "atomic_add"})
 
 
-def compute_tilelang_envelope_sha256(payload: Mapping[str, Any]) -> str:
+def compute_tilelang_envelope_sha256(payload: Mapping[str, JsonValue]) -> str:
     """Return canonical SHA-256 digest of a TileLang calibration envelope."""
     return compute_envelope_sha256(payload)
 
 def _canonical_arch_preset(arch_preset: str) -> str:
-    key = str(arch_preset or "").strip().lower()
-    resolved = TILELANG_ARCH_ALIASES.get(key)
-    if resolved is None:
+    resolved = _lookup_arch_preset(arch_preset)
+    if not resolved.found:
         raise ModelingError(f"tilelang_calibration_arch_unsupported:{arch_preset}")
-    return resolved
+    return resolved.value
+
+
+def _lookup_arch_preset(arch_preset: str) -> LookupResult[str]:
+    result = TILELANG_ARCH_ALIASES.get(arch_preset.strip().lower())
+    return LookupResult.hit(result) if result is not None else LookupResult.miss()
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,7 +98,7 @@ class TileLangCalibration:
     aclgraph_issue_us: float
     eager_tvm_ffi_prealloc_us: float
     eager_tvm_ffi_callee_alloc_us: float
-    jit_compile_ms: float | None
+    jit_compile_ms: Slot[float]
     v_mte3_set_wait_pair_ns: float
     simt_reg_fma_gops_per_aiv: float
     simt_reg_exp_gops_per_aiv: float
@@ -99,6 +110,40 @@ class TileLangCalibration:
     simd_sfu_exp_gops_per_aiv: float
     simd_vcvt_bf16_gbps_per_aiv: float
     ascendc_l0_reference_p50: Mapping[str, float]
+
+    def to_binding(self) -> TileLangCalibrationBinding:
+        return TileLangCalibrationBinding(
+            schema_version=self.schema_version,
+            arch_preset=self.arch_preset,
+            observed_silicon=self.observed_silicon,
+            tilelang_version=self.tilelang_version,
+            bisheng_target=self.bisheng_target,
+            envelope_sha256=self.envelope_sha256,
+            ascendc_l0_envelope_sha256=self.ascendc_l0_envelope_sha256,
+            total_ub_per_aiv=self.total_ub_per_aiv,
+            simd_usable_ub_bytes=self.simd_usable_ub_bytes,
+            simt_usable_ub_bytes=self.simt_usable_ub_bytes,
+            simt_recommended_user_ub_bytes=self.simt_recommended_user_ub_bytes,
+            empirical_simt_launch_fail_dyn_ubuf_bytes=self.empirical_simt_launch_fail_dyn_ubuf_bytes,
+            aclgraph_supported=self.aclgraph_supported,
+            aclgraph_issue_us=self.aclgraph_issue_us,
+            eager_tvm_ffi_prealloc_us=self.eager_tvm_ffi_prealloc_us,
+            eager_tvm_ffi_callee_alloc_us=self.eager_tvm_ffi_callee_alloc_us,
+            jit_compile_ms=self.jit_compile_ms,
+            v_mte3_set_wait_pair_ns=self.v_mte3_set_wait_pair_ns,
+            simt_reg_fma_gops_per_aiv=self.simt_reg_fma_gops_per_aiv,
+            simt_reg_exp_gops_per_aiv=self.simt_reg_exp_gops_per_aiv,
+            simt_ub_fma_gops_per_aiv=self.simt_ub_fma_gops_per_aiv,
+            simt_ub_exp_gops_per_aiv=self.simt_ub_exp_gops_per_aiv,
+            simt_reducer_sum_gops_per_aiv=self.simt_reducer_sum_gops_per_aiv,
+            simd_reg_alu_gops_per_aiv=self.simd_reg_alu_gops_per_aiv,
+            simd_ub_stream_vadd_gops_per_aiv=self.simd_ub_stream_vadd_gops_per_aiv,
+            simd_sfu_exp_gops_per_aiv=self.simd_sfu_exp_gops_per_aiv,
+            simd_vcvt_bf16_gbps_per_aiv=self.simd_vcvt_bf16_gbps_per_aiv,
+            ascendc_l0_reference_entries=tuple(
+                CalibratedRateEntry(name, rate) for name, rate in sorted(self.ascendc_l0_reference_p50.items())
+            ),
+        )
 
     @property
     def eta_copy_rw11_stages1(self) -> float:
@@ -214,7 +259,7 @@ class TileLangCalibration:
         self,
         stages: int = TILELANG_DMA_STAGE_DOUBLE,
         *,
-        uses_simt: bool | None = None,
+        uses_simt: bool | Literal["auto"] = "auto",
         rw_pattern: str = "rw11",
     ) -> float:
         """Return capped (<= 1.0) DMA copy attainment for ``T.Pipelined`` stages or RW2:1."""
@@ -223,7 +268,7 @@ class TileLangCalibration:
         pattern = str(rw_pattern or "rw11").strip().lower()
         if pattern not in ("rw11", "rw21"):
             raise ModelingError(f"tilelang_dma_pattern_invalid:{rw_pattern}")
-        if pattern == "rw21" and uses_simt is None:
+        if pattern == "rw21" and uses_simt in {"auto", None}:
             raise ModelingError("tilelang_dma_rw21_requires_uses_simt")
         reads = 2 if pattern == "rw21" else 1
         read_time = reads / self.ascendc_l0_reference_p50["P01_hbm_read_gbps"]
@@ -232,7 +277,7 @@ class TileLangCalibration:
         pipeline_time = read_time + write_time if stages == TILELANG_DMA_STAGE_SINGLE else max(read_time, write_time)
         return shared_time / max(shared_time, pipeline_time)
 
-    def vector_gops_per_aiv(self, *, uses_simt: bool, op_kind: str | None = None) -> float:
+    def vector_gops_per_aiv(self, *, uses_simt: bool, op_kind: str = "") -> float:
         """Return calibrated per-AIV vector throughput (Gops/s/AIV) for SimtVF or SimdVF."""
         kind = str(op_kind or ("ub_fma" if uses_simt else "ub_stream")).strip().lower()
         if uses_simt:
@@ -256,29 +301,74 @@ class TileLangCalibration:
             raise ModelingError(f"tilelang_vector_mode_invalid:{kind}")
         return float(rate)
 
-    def vector_ops_per_s_per_aiv(self, *, uses_simt: bool, op_kind: str | None = None) -> float:
+    def vector_ops_per_s_per_aiv(self, *, uses_simt: bool, op_kind: str = "") -> float:
         """Return calibrated per-AIV vector throughput in elementary ops/s/AIV."""
         return self.vector_gops_per_aiv(uses_simt=uses_simt, op_kind=op_kind) * TILELANG_OPS_PER_GOP
 
-    def simt_vs_simd_ub_wall_warning(self, ub_live_bytes: int) -> str | None:
+    def simt_vs_simd_ub_wall_warning(self, ub_live_bytes: int) -> LookupResult[str]:
         """Return explicit ACL 107000 UB-wall warning when live bytes fall in (216 KiB, 248 KiB]."""
         live = int(ub_live_bytes)
         if self.simt_usable_ub_bytes < live <= self.simd_usable_ub_bytes:
             live_kib = float(live) / TILELANG_BYTES_PER_KIB
             simt_kib = float(self.simt_usable_ub_bytes) / TILELANG_BYTES_PER_KIB
             simd_kib = float(self.simd_usable_ub_bytes) / TILELANG_BYTES_PER_KIB
-            return (
+            return LookupResult.hit(
                 f"UB live footprint {live} B ({live_kib:.1f} KiB) exceeds T.SimtVF "
                 f"{simt_kib:.0f} KiB ({self.simt_usable_ub_bytes} B) ceiling "
                 f"({TILELANG_ACL_UB_OVERFLOW_CODE}); requires T.SimdVF "
                 f"(<= {simd_kib:.0f} KiB / {self.simd_usable_ub_bytes} B) or AscendC."
             )
-        return None
+        return LookupResult.miss()
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "aclgraph_issue_us": encode(self.aclgraph_issue_us),
+            "aclgraph_supported": encode(self.aclgraph_supported),
+            "arch_preset": encode(self.arch_preset),
+            "ascendc_l0_envelope_sha256": encode(self.ascendc_l0_envelope_sha256),
+            "ascendc_l0_reference_p50": encode(self.ascendc_l0_reference_p50),
+            "bisheng_target": encode(self.bisheng_target),
+            "eager_tvm_ffi_callee_alloc_us": encode(self.eager_tvm_ffi_callee_alloc_us),
+            "eager_tvm_ffi_prealloc_us": encode(self.eager_tvm_ffi_prealloc_us),
+            "empirical_simt_launch_fail_dyn_ubuf_bytes": encode(self.empirical_simt_launch_fail_dyn_ubuf_bytes),
+            "envelope_sha256": encode(self.envelope_sha256),
+            "jit_compile_ms": encode(self.jit_compile_ms),
+            "observed_silicon": encode(self.observed_silicon),
+            "schema_version": encode(self.schema_version),
+            "simd_reg_alu_gops_per_aiv": encode(self.simd_reg_alu_gops_per_aiv),
+            "simd_sfu_exp_gops_per_aiv": encode(self.simd_sfu_exp_gops_per_aiv),
+            "simd_ub_stream_vadd_gops_per_aiv": encode(self.simd_ub_stream_vadd_gops_per_aiv),
+            "simd_usable_ub_bytes": encode(self.simd_usable_ub_bytes),
+            "simd_vcvt_bf16_gbps_per_aiv": encode(self.simd_vcvt_bf16_gbps_per_aiv),
+            "simt_recommended_user_ub_bytes": encode(self.simt_recommended_user_ub_bytes),
+            "simt_reducer_sum_gops_per_aiv": encode(self.simt_reducer_sum_gops_per_aiv),
+            "simt_reg_exp_gops_per_aiv": encode(self.simt_reg_exp_gops_per_aiv),
+            "simt_reg_fma_gops_per_aiv": encode(self.simt_reg_fma_gops_per_aiv),
+            "simt_ub_exp_gops_per_aiv": encode(self.simt_ub_exp_gops_per_aiv),
+            "simt_ub_fma_gops_per_aiv": encode(self.simt_ub_fma_gops_per_aiv),
+            "simt_usable_ub_bytes": encode(self.simt_usable_ub_bytes),
+            "tilelang_version": encode(self.tilelang_version),
+            "total_ub_per_aiv": encode(self.total_ub_per_aiv),
+            "v_mte3_set_wait_pair_ns": encode(self.v_mte3_set_wait_pair_ns),
+        }
 
 
-def parse_tilelang_calibration(raw: Mapping[str, Any]) -> TileLangCalibration:
+def parse_tilelang_calibration(raw: Mapping[str, JsonValue]) -> TileLangCalibration:
     """Read the TileLang lowering parameters from a sealed primitive envelope."""
     return _project_tilelang(parse_primitive_table(raw))
+
+
+def _number(value: FrozenJsonValue, key: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ModelingError(f"tilelang_calibration_number_required:{key}")
+    return value
+
+
+def _integer(record: FrozenJsonMapping, key: str) -> int:
+    value = record[key]
+    if type(value) is not int:
+        raise ModelingError(f"tilelang_calibration_integer_required:{key}")
+    return value
 
 
 def _project_tilelang(table: PrimitiveTable) -> TileLangCalibration:
@@ -287,6 +377,12 @@ def _project_tilelang(table: PrimitiveTable) -> TileLangCalibration:
     simt = table.cell("P11_simt").parameters
     ub = simt["ub_ceilings_bytes"]
     rates = simt["vector_rates_per_aiv"]
+    if not isinstance(ub, FrozenJsonMapping) or not isinstance(rates, FrozenJsonMapping):
+        raise ModelingError("tilelang_calibration_parameters_invalid")
+
+    def rate(key: str) -> float:
+        return _number(rates[key], key) / TILELANG_OPS_PER_GOP
+
     stars = table.cell("P15_rts_stars")
     dma = table.cell("P01_datacopy")
     eager_us = stars.sim_rate_p50("host_submit_ns") / 1000
@@ -295,38 +391,45 @@ def _project_tilelang(table: PrimitiveTable) -> TileLangCalibration:
         schema_version=table.schema_version, arch_preset=table.arch_preset,
         observed_silicon=table.sku, tilelang_version="0.1.15", bisheng_target="dav-3510",
         envelope_sha256=sha, ascendc_l0_envelope_sha256=sha,
-        total_ub_per_aiv=ub["total_ub_per_aiv"], simd_usable_ub_bytes=ub["simd_usable_ub_bytes"],
-        simt_usable_ub_bytes=ub["simt_usable_ub_bytes"],
-        simt_recommended_user_ub_bytes=ub["simt_recommended_user_ub_bytes"],
-        empirical_simt_launch_fail_dyn_ubuf_bytes=ub["empirical_simt_launch_fail_dyn_ubuf_bytes"],
-        aclgraph_supported=True, aclgraph_issue_us=stars.parameters["aclgraph_replay_issue_ns"] / 1000,
-        eager_tvm_ffi_prealloc_us=eager_us, eager_tvm_ffi_callee_alloc_us=eager_us, jit_compile_ms=None,
-        v_mte3_set_wait_pair_ns=table.cell("P12_intracore_flag").parameters["v_mte3_set_wait_pair_ns"],
-        simt_reg_fma_gops_per_aiv=rates["simt_reg_fma_ops_per_s"] / TILELANG_OPS_PER_GOP,
-        simt_reg_exp_gops_per_aiv=rates["simt_reg_exp_ops_per_s"] / TILELANG_OPS_PER_GOP,
-        simt_ub_fma_gops_per_aiv=rates["simt_ub_fma_ops_per_s"] / TILELANG_OPS_PER_GOP,
-        simt_ub_exp_gops_per_aiv=rates["simt_ub_exp_ops_per_s"] / TILELANG_OPS_PER_GOP,
-        simt_reducer_sum_gops_per_aiv=rates["simt_reduce_ops_per_s"] / TILELANG_OPS_PER_GOP,
-        simd_reg_alu_gops_per_aiv=rates["simd_reg_alu_ops_per_s"] / TILELANG_OPS_PER_GOP,
-        simd_ub_stream_vadd_gops_per_aiv=rates["simd_ub_stream_ops_per_s"] / TILELANG_OPS_PER_GOP,
-        simd_sfu_exp_gops_per_aiv=rates["simd_sfu_exp_ops_per_s"] / TILELANG_OPS_PER_GOP,
-        simd_vcvt_bf16_gbps_per_aiv=rates["simd_cast_bytes_per_s"] / TILELANG_OPS_PER_GOP,
+        total_ub_per_aiv=_integer(ub, "total_ub_per_aiv"), simd_usable_ub_bytes=_integer(ub, "simd_usable_ub_bytes"),
+        simt_usable_ub_bytes=_integer(ub, "simt_usable_ub_bytes"),
+        simt_recommended_user_ub_bytes=_integer(ub, "simt_recommended_user_ub_bytes"),
+        empirical_simt_launch_fail_dyn_ubuf_bytes=_integer(ub, "empirical_simt_launch_fail_dyn_ubuf_bytes"),
+        aclgraph_supported=True, aclgraph_issue_us=_number(stars.parameters["aclgraph_replay_issue_ns"], "aclgraph_replay_issue_ns") / 1000,
+        eager_tvm_ffi_prealloc_us=eager_us, eager_tvm_ffi_callee_alloc_us=eager_us, jit_compile_ms=EMPTY_SLOT,
+        v_mte3_set_wait_pair_ns=_number(
+            table.cell("P12_intracore_flag").parameters["v_mte3_set_wait_pair_ns"], "v_mte3_set_wait_pair_ns",
+        ),
+        simt_reg_fma_gops_per_aiv=rate("simt_reg_fma_ops_per_s"),
+        simt_reg_exp_gops_per_aiv=rate("simt_reg_exp_ops_per_s"),
+        simt_ub_fma_gops_per_aiv=rate("simt_ub_fma_ops_per_s"),
+        simt_ub_exp_gops_per_aiv=rate("simt_ub_exp_ops_per_s"),
+        simt_reducer_sum_gops_per_aiv=rate("simt_reduce_ops_per_s"),
+        simd_reg_alu_gops_per_aiv=rate("simd_reg_alu_ops_per_s"),
+        simd_ub_stream_vadd_gops_per_aiv=rate("simd_ub_stream_ops_per_s"),
+        simd_sfu_exp_gops_per_aiv=rate("simd_sfu_exp_ops_per_s"),
+        simd_vcvt_bf16_gbps_per_aiv=rate("simd_cast_bytes_per_s"),
         ascendc_l0_reference_p50=MappingProxyType({
             **{f"P01_hbm_{kind}_gbps": dma.sim_rate_p50(f"hbm_{kind}_bytes_per_s") / TILELANG_OPS_PER_GOP
                for kind in ("read", "write", "rw11", "rw21")},
-            "P11_simt_scalar_gflops_per_aiv": simt["simt_scalar_flops_per_s_per_aiv_p50"] / TILELANG_OPS_PER_GOP,
+            "P11_simt_scalar_gflops_per_aiv": _number(simt["simt_scalar_flops_per_s_per_aiv_p50"], "simt_scalar_flops_per_s_per_aiv_p50") / TILELANG_OPS_PER_GOP,
             "P08_vec_sfu_gops_per_aiv": table.sim_rate_p50("P08_vec_sfu", "vec_sfu_ops_per_s_per_aiv")
             / TILELANG_OPS_PER_GOP,
         }),
     )
 
 
-@lru_cache(maxsize=TILELANG_CALIBRATION_CACHE_SIZE)
+_cached_calibration: Callable[
+    [Callable[[str, str, bool], TileLangCalibration]], Callable[[str, str, bool], TileLangCalibration],
+] = lru_cache(maxsize=TILELANG_CALIBRATION_CACHE_SIZE)
+
+
+@_cached_calibration
 def _load_tilelang_calibration_cached(
     canonical_arch: str, directory_str: str, verify_pinned_sha: bool,
 ) -> TileLangCalibration:
     directory = Path(directory_str)
-    table = load_primitives(directory / TILELANG_SEALED_FILES[canonical_arch], primitives_dir=directory)
+    table = load_primitives(directory / TILELANG_SEALED_FILES[canonical_arch], primitives_dir=Slot.of(directory))
     if verify_pinned_sha and table.envelope_sha256 != TILELANG_SEALED_ENVELOPE_SHA256[canonical_arch]:
         raise ModelingError("tilelang_calibration_sha256_mismatch")
     return _project_tilelang(table)
@@ -335,30 +438,29 @@ def _load_tilelang_calibration_cached(
 def load_tilelang_calibration(
     arch_preset: str = TILELANG_DEFAULT_ARCH_PRESET,
     *,
-    primitives_dir: Path | None = None,
+    primitives_dir: Slot[Path] = EMPTY_SLOT,
 ) -> TileLangCalibration:
     """Load, verify, and cache the sealed TileLang calibration table for ``arch_preset``."""
     canonical = _canonical_arch_preset(arch_preset)
-    directory = default_primitives_dir() if primitives_dir is None else Path(primitives_dir)
+    directory = primitives_dir.value_or(default_primitives_dir())
     return _load_tilelang_calibration_cached(
-        canonical, str(directory.resolve()), primitives_dir is None,
+        canonical, str(directory.resolve()), not primitives_dir.present,
     )
 
 
 def try_load_tilelang_calibration(
     arch_preset: str,
     *,
-    primitives_dir: Path | None = None,
-) -> TileLangCalibration | None:
-    """Return sealed ``TileLangCalibration`` when ``arch_preset`` is supported, else ``None``."""
-    try:
-        canonical = _canonical_arch_preset(arch_preset)
-    except ModelingError:
-        return None
-    directory = default_primitives_dir() if primitives_dir is None else Path(primitives_dir)
-    return _load_tilelang_calibration_cached(
-        canonical, str(directory.resolve()), primitives_dir is None,
-    )
+    primitives_dir: Slot[Path] = EMPTY_SLOT,
+) -> LookupResult[TileLangCalibration]:
+    """Return sealed calibration for a supported architecture."""
+    canonical = _lookup_arch_preset(arch_preset)
+    if not canonical.found:
+        return LookupResult.miss()
+    directory = primitives_dir.value_or(default_primitives_dir())
+    return LookupResult.hit(_load_tilelang_calibration_cached(
+        canonical.value, str(directory.resolve()), not primitives_dir.present,
+    ))
 
 
 __all__ = [

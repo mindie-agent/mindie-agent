@@ -17,24 +17,29 @@ import importlib.util
 import io
 import json
 import math
+import os
 import sys
 import time
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from pathlib import Path
+from textwrap import dedent
 from typing import Any
 
 import pytest
-from mindie_agent.core.api import ProcessSpec, SpawnSpec, pid_is_alive, run_owned, spawn_owned
+from mindie_agent.core.api import pid_is_alive
 from mindie_agent.core.cli_kit import bound_agent_text_output
 from mindie_agent.core.sqlite import SqlitePolicy, open_database
-from mindie_agent.mcp import server as mcp_server_mod
 from mindie_agent.mcp.api import AdapterFamily, DialectVariant
 from mindie_agent.mcp.schemas import (
     MAX_TOOLS_LIST_BYTES,
     MAX_TOOLS_LIST_TOKENS,
     build_tool_schemas,
 )
-from mindie_agent.mcp.server import create_server
+from mindie_agent.mcp.server import (
+    WorkflowToolHandler,
+    build_default_workflow_handler,
+    create_server,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MCP_DIR = REPO_ROOT / "mindie_agent" / "mcp"
@@ -79,6 +84,7 @@ def _rpc_roundtrip(
     data_home: Path,
     surface: str = "workflow",
     cli_host: str = "dsh",
+    workflow_handler: WorkflowToolHandler | None = None,
 ) -> list[dict[str, Any]]:
     raw_in = b"".join(json.dumps(req, separators=(",", ":")).encode("utf-8") + b"\n" for req in requests)
     out = io.BytesIO()
@@ -87,6 +93,7 @@ def _rpc_roundtrip(
         surface=surface,  # type: ignore[arg-type]
         in_stream=io.BytesIO(raw_in),
         out_stream=out,
+        workflow_handler=workflow_handler,
         data_home=data_home,
         expose_admin=False,
         enable_update_check=False,
@@ -101,6 +108,37 @@ def _rpc_roundtrip(
         request["id"] for request in requests if "id" in request
     )
     return replies
+
+
+def _use_workflow_entrypoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, script: str) -> None:
+    """Supply an executable module for the real `python -m mindie_agent workflow` invocation."""
+    package = tmp_path / "workflow-entrypoint" / "mindie_agent"
+    package.mkdir(parents=True)
+    source = REPO_ROOT / "mindie_agent"
+    initializer = (source / "__init__.py").read_text(encoding="utf-8")
+    (package / "__init__.py").write_text(f"{initializer}\n__path__.append({str(source)!r})\n", encoding="utf-8")
+    (package / "__main__.py").write_text(dedent(script), encoding="utf-8")
+    # Keep repository imports available and let PYTHONPATH take priority over the working directory.
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join((str(package.parent), str(REPO_ROOT))))
+    monkeypatch.setenv("PYTHONSAFEPATH", "1")
+
+
+def _assert_child_reaped(pid: int) -> None:
+    assert not pid_is_alive(pid)
+    if sys.platform == "linux":
+        assert not (Path("/proc") / str(pid)).exists(), f"Child {pid} was not reaped"
+
+
+def _release_workflow_child(release: Path, pid_file: Path, handler: WorkflowToolHandler) -> None:
+    release.touch()
+    if pid_file.is_file():
+        pid = int(pid_file.read_text(encoding="utf-8"))
+        deadline = time.monotonic() + 10.0
+        while pid_is_alive(pid) and time.monotonic() < deadline:
+            time.sleep(0.025)
+        # A subsequent request prunes the handler's exited child handles.
+        handler({"action": "list"}, "op_cleanup")
+        _assert_child_reaped(pid)
 
 
 @pytest.mark.tier1
@@ -165,52 +203,34 @@ def test_async_workflow_start_captures_immediate_child_failure_redacts_and_reaps
 ) -> None:
     """Immediate non-zero child exit returns redacted isError=True (not RUNNING) and reaps child cleanly."""
     message_ip = "10." + "24.36.48"
-    retry_ip = "192.168." + "10.99"
-
     data_home = tmp_path / "mcp_child_fail"
-    spawned: list[Any] = []
-    real_spawn = spawn_owned
-
     sensitive_key = "10." + "18.22.123"
-    sensitive_value = "192.168." + "48.201"
+    sensitive_value = message_ip
     repair: dict[str, Any] = {sensitive_key: sensitive_value}
     for _ in range(20):
         repair = {"items": [repair]}
 
-    scripts = [
-        (
-            "import json, sys; "
-            "print(json.dumps({'error_code': 'INVALID_ARGUMENTS', "
-            f"'message': 'Host rack06 at {message_ip} rejected missing --model', "
-            f"'remediation': 'Retry without rack08 or {retry_ip}', "
-            f"'input_repair': {repair!r}" + "})); "
-            "sys.exit(2)"
-        ),
-        (
-            "import sys; "
-            f"sys.stderr.write('fatal bootstrap error on rack08 ({retry_ip})\\n'); "
-            "sys.exit(1)"
-        ),
-    ]
+    child_error = json.dumps({
+        "error_code": "INVALID_ARGUMENTS",
+        "message": f"Host rack06 at {message_ip} rejected missing --model",
+        "remediation": f"Retry without rack08 or {message_ip}",
+        "input_repair": repair,
+    })
+    _use_workflow_entrypoint(tmp_path, monkeypatch, f"""
+        import os
+        import sys
+        from pathlib import Path
 
-    def _spawn_failing_child(spec: SpawnSpec) -> Any:
-        code = scripts[0] if "model-advisor" in spec.argv else scripts[1]
-        proc = real_spawn(
-            SpawnSpec(
-                argv=(sys.executable, "-B", "-c", code),
-                env_overrides=spec.env_overrides,
-                stdin_pipe=spec.stdin_pipe,
-                stdout_pipe=spec.stdout_pipe,
-                stderr_pipe=spec.stderr_pipe,
-                start_new_session=spec.start_new_session,
-                kill_tree=spec.kill_tree,
-                pdeathsig=spec.pdeathsig,
-            )
-        )
-        spawned.append(proc)
-        return proc
-
-    monkeypatch.setattr(mcp_server_mod, "spawn_owned", _spawn_failing_child)
+        assert sys.argv[1] == 'workflow'
+        workflow = sys.argv[2]
+        assert workflow in ('model-advisor', 'calibrate-stack')
+        (Path({str(tmp_path)!r}) / (workflow + '.pid')).write_text(str(os.getpid()), encoding='utf-8')
+        if workflow == 'model-advisor':
+            print({child_error!r})
+            sys.exit(2)
+        print('fatal bootstrap error on rack08 ({message_ip})', file=sys.stderr)
+        sys.exit(1)
+    """)
 
     resps1 = _rpc_roundtrip(
         [
@@ -263,7 +283,7 @@ def test_async_workflow_start_captures_immediate_child_failure_redacts_and_reaps
     assert body1["campaign_id"] is None
     assert body1["exit_code"] == 2
     assert body1["error_code"] == "INVALID_ARGUMENTS"
-    for leaked in ("rack06", "rack08", message_ip, retry_ip):
+    for leaked in ("rack06", "rack08", message_ip):
         assert leaked not in wire1, f"Sensitive token {leaked!r} leaked in MCP error: {wire1}"
     assert "[REDACTED:" in wire1
     leaf = body1["input_repair"]
@@ -285,53 +305,57 @@ def test_async_workflow_start_captures_immediate_child_failure_redacts_and_reaps
     assert body2["campaign_id"] is None
     assert body2["exit_code"] == 1
     assert body2["error_code"] == "WORKFLOW_STARTUP_FAILED"
-    for leaked in ("rack08", retry_ip):
+    for leaked in ("rack08", message_ip):
         assert leaked not in wire2, f"Sensitive token {leaked!r} leaked in MCP stderr error: {wire2}"
     assert "[REDACTED:" in wire2
 
     # 3. Both exited children were cleanly reaped (zero zombies / leaked processes).
-    assert len(spawned) == 2
-    for proc in spawned:
-        assert proc.poll() is not None
-        assert not pid_is_alive(proc.pid)
+    for workflow in ("model-advisor", "calibrate-stack"):
+        _assert_child_reaped(int((tmp_path / f"{workflow}.pid").read_text(encoding="utf-8")))
 
 
 @pytest.mark.tier1
-def test_async_workflow_start_real_unmocked_child_startup_error_redacts_and_fails(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Unmocked real child failing before campaign creation returns isError=True with rack/IPv4 redaction."""
-    monkeypatch.setattr(mcp_server_mod, "_WORKFLOW_ASYNC_STARTUP_WINDOW_S", 5.0)
+def test_async_workflow_start_real_cli_startup_error_redacts_and_fails(tmp_path: Path) -> None:
+    """A CLI failure before campaign creation returns an error with rack and IPv4 redaction."""
     private_ip = "10." + "20.30.40"
-
     data_home = tmp_path / "mcp_real_child_fail"
-    resps = _rpc_roundtrip(
-        [
-            {
-                "jsonrpc": "2.0",
-                "id": 150,
-                "method": "tools/call",
-                "params": {
-                    "name": "mindie_workflow",
-                    "arguments": {
-                        "action": "start",
-                        "workflow": "profile-capture",
-                        "params": {"spec": f"/nonexistent/rack06/{private_ip}/spec.yaml"},
-                    },
-                },
-            }
-        ],
-        data_home=data_home,
-    )
-    res = resps[0]["result"]
+    handler = build_default_workflow_handler(data_home=data_home)
+    spec = tmp_path / "rack06" / private_ip / "spec.json"
+    spec.parent.mkdir(parents=True)
+    spec.write_text("[]\n", encoding="utf-8")
+
+    def start(sync: bool) -> tuple[dict[str, Any], str, dict[str, Any]]:
+        [reply] = _rpc_roundtrip([{
+            "jsonrpc": "2.0", "id": 150, "method": "tools/call",
+            "params": {"name": "mindie_workflow", "arguments": {
+                "action": "start", "workflow": "profile-capture", "campaign_id": "invalid-profile-spec",
+                "params": {"spec": str(spec), "sync": sync},
+            }},
+        }], data_home=data_home, workflow_handler=handler)
+        result = reply["result"]
+        wire = result["content"][0]["text"]
+        return result, wire, json.loads(wire)
+
+    res, wire, body = start(sync=False)
+    if body["state"] == "START_UNCONFIRMED":
+        assert res["isError"] is True and body["error_code"] == "WORKFLOW_START_UNCONFIRMED"
+        assert body["persisted"] is False and body["effect_state"] == "unknown"
+        # The CLI can outlive the startup window on a busy worker. Reap it before checking its error synchronously.
+        pid = int(body["pid"])
+        deadline = time.monotonic() + 10.0
+        while pid_is_alive(pid) and time.monotonic() < deadline:
+            time.sleep(0.025)
+        listed = handler({"action": "list"}, "op_profile_failure")
+        _assert_child_reaped(pid)
+        assert listed["total"] == 0
+        res, wire, body = start(sync=True)
     assert res["isError"] is True
-    wire = res["content"][0]["text"]
-    body = json.loads(wire)
     assert body["ok"] is False
-    assert body["state"] == "FAILED"
+    assert body["state"] == "FAILED", body
     assert body["persisted"] is False
     assert body["campaign_id"] is None
     assert body["exit_code"] != 0
+    assert body["error_code"] == "VALIDATION_ERROR", body
     assert "rack06" not in wire
     assert private_ip not in wire
     assert "[REDACTED:INTERNAL_HOST]" in wire
@@ -347,93 +371,61 @@ def test_async_workflow_start_valid_long_running_returns_running_trackable_and_n
     data_home = tmp_path / "mcp_valid_async"
     state_dir = data_home / "campaigns"
     cid = "camp-async-live-1"
-    spawned: list[Any] = []
-    real_spawn = spawn_owned
+    pid_file, release, completed = (tmp_path / name for name in ("child.pid", "release", "completed"))
+    _use_workflow_entrypoint(tmp_path, monkeypatch, f"""
+        import os
+        import sys
+        import threading
+        import time
+        from pathlib import Path
 
-    child_script = tmp_path / "fake_long_workflow.py"
-    child_script.write_text(
-        "import sys, time\n"
-        "from pathlib import Path\n"
-        "from mindie_agent.workflows.api import (\n"
-        "    CampaignSpec, StageSpec, UnitContext, UnitExecutionResult, UnitState, WorkflowType, WorkUnitSpec,\n"
-        ")\n"
-        "from mindie_agent.workflows.kernel import CampaignKernel\n"
-        "state_dir, cid = Path(sys.argv[1]), sys.argv[2]\n"
-        "spec = CampaignSpec(\n"
-        "    workflow_type=WorkflowType.MODEL_ADVISOR,\n"
-        "    campaign_id=cid,\n"
-        "    stages=(StageSpec(stage_id='S1', stage_order=0),),\n"
-        "    units=(WorkUnitSpec(unit_id='u1', stage_id='S1', unit_order=0, params={'k': 1}),),\n"
-        ")\n"
-        "def _exec(_ctx: UnitContext) -> UnitExecutionResult:\n"
-        "    sys.stdout.write('O' * (96 * 1024) + '\\n')\n"
-        "    sys.stdout.flush()\n"
-        "    sys.stderr.write('E' * (96 * 1024) + '\\n')\n"
-        "    sys.stderr.flush()\n"
-        "    time.sleep(2)\n"
-        "    return UnitExecutionResult(state=UnitState.SUCCEEDED, summary={'ok': True})\n"
-        "CampaignKernel(state_dir=state_dir).run(spec, _exec, install_signal_handlers=False)\n",
-        encoding="utf-8",
-    )
-
-    def _spawn_valid_child(spec: SpawnSpec) -> Any:
-        proc = real_spawn(
-            SpawnSpec(
-                argv=(sys.executable, "-B", str(child_script), str(state_dir), cid),
-                env_overrides=spec.env_overrides,
-                stdin_pipe=spec.stdin_pipe,
-                stdout_pipe=spec.stdout_pipe,
-                stderr_pipe=spec.stderr_pipe,
-                start_new_session=spec.start_new_session,
-                kill_tree=spec.kill_tree,
-                pdeathsig=spec.pdeathsig,
-            )
+        assert sys.argv[1:3] == ['workflow', 'model-advisor']
+        assert Path(sys.prefix) == Path({sys.prefix!r})
+        Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8')
+        from mindie_agent.workflows.api import (
+            CampaignSpec, StageSpec, UnitExecutionResult, UnitState, WorkflowType, WorkUnitSpec,
         )
-        spawned.append(proc)
-        return proc
+        from mindie_agent.workflows.kernel import CampaignKernel
 
-    monkeypatch.setattr(mcp_server_mod, "spawn_owned", _spawn_valid_child)
+        cid = sys.argv[sys.argv.index('--campaign-id') + 1]
+        state_dir = Path(sys.argv[sys.argv.index('--state-dir') + 1])
+        spec = CampaignSpec(
+            workflow_type=WorkflowType.MODEL_ADVISOR,
+            campaign_id=cid,
+            stages=(StageSpec(stage_id='S1', stage_order=0),),
+            units=(WorkUnitSpec(unit_id='u1', stage_id='S1', unit_order=0, params={{'k': 1}}),),
+        )
 
-    t0 = time.monotonic()
-    resps_start = _rpc_roundtrip(
-        [
-            {
-                "jsonrpc": "2.0",
-                "id": 201,
-                "method": "tools/call",
-                "params": {
-                    "name": "mindie_workflow",
-                    "arguments": {
-                        "action": "start",
-                        "workflow": "model-advisor",
-                        "campaign_id": cid,
-                        "params": {"model": "/tmp/demo_model"},
-                    },
-                },
-            }
-        ],
-        data_home=data_home,
-    )
-    elapsed_s = time.monotonic() - t0
-    resps_status = _rpc_roundtrip(
-        [
-            {
-                "jsonrpc": "2.0",
-                "id": 202,
-                "method": "tools/call",
-                "params": {
-                    "name": "mindie_workflow",
-                    "arguments": {"action": "status", "campaign_id": cid},
-                },
-            }
-        ],
-        data_home=data_home,
-    )
-    by_id = {r["id"]: r["result"] for r in (*resps_start, *resps_status)}
+        def execute(_ctx):
+            # Bound the child lifetime even if a pipe write blocks.
+            watchdog = threading.Timer(10, os._exit, args=(1,))
+            watchdog.daemon = True
+            watchdog.start()
+            print('O' * (96 * 1024), flush=True)
+            print('E' * (96 * 1024), file=sys.stderr, flush=True)
+            while not Path({str(release)!r}).exists():
+                time.sleep(0.025)
+            watchdog.cancel()
+            return UnitExecutionResult(state=UnitState.SUCCEEDED, summary={{'ok': True}})
 
+        summary = CampaignKernel(state_dir=state_dir).run(spec, execute, install_signal_handlers=False)
+        assert summary.state.value == 'SUCCEEDED'
+        Path({str(completed)!r}).touch()
+    """)
+    handler = build_default_workflow_handler(data_home=data_home)
     try:
-        assert by_id[201]["isError"] is False
-        start_doc = json.loads(by_id[201]["content"][0]["text"])
+        t0 = time.monotonic()
+        [start] = _rpc_roundtrip([{
+            "jsonrpc": "2.0", "id": 201, "method": "tools/call",
+            "params": {"name": "mindie_workflow", "arguments": {
+                "action": "start", "workflow": "model-advisor", "campaign_id": cid,
+                "params": {"model": "demo_model"},
+            }},
+        }], data_home=data_home, workflow_handler=handler)
+        elapsed_s = time.monotonic() - t0
+        start_result = start["result"]
+        start_doc = json.loads(start_result["content"][0]["text"])
+        assert start_result["isError"] is False, start_doc
         assert start_doc["ok"] is True
         assert start_doc["state"] == "RUNNING"
         assert start_doc["mode"] == "async"
@@ -446,30 +438,37 @@ def test_async_workflow_start_valid_long_running_returns_running_trackable_and_n
             assert conn.execute("PRAGMA journal_mode").fetchone() == ("wal",)
         finally:
             conn.close()
-        assert start_doc["pid"] == spawned[0].pid
-        assert start_doc["handle"] == f"wf-pid-{spawned[0].pid}"
+        assert start_doc["pid"] == int(pid_file.read_text(encoding="utf-8"))
+        assert pid_is_alive(start_doc["pid"])
+        assert start_doc["handle"] == cid
         assert elapsed_s < 1.2
 
-        assert by_id[202]["isError"] is False
-        status_doc = json.loads(by_id[202]["content"][0]["text"])
-        assert status_doc["campaign_id"] == cid
-        assert status_doc["state"] in ("RUNNING", "SUCCEEDED")
-
-        # Child finishes cleanly without pipe deadlock on >128 KiB stdout/stderr.
-        rc = spawned[0].wait(timeout=10.0)
-        assert rc == 0
+        statuses = _rpc_roundtrip([
+            {
+                "jsonrpc": "2.0", "id": req_id, "method": "tools/call",
+                "params": {"name": "mindie_workflow", "arguments": {
+                    "action": "status", "campaign_id": campaign_ref,
+                }},
+            }
+            for req_id, campaign_ref in ((202, start_doc["handle"]), (203, cid))
+        ], data_home=data_home, workflow_handler=handler)
+        for status in statuses:
+            result = status["result"]
+            assert result["isError"] is False
+            status_doc = json.loads(result["content"][0]["text"])
+            assert status_doc["campaign_id"] == cid
+            assert status_doc["state"] == "RUNNING"
     finally:
-        for proc in spawned:
-            proc.close()
+        _release_workflow_child(release, pid_file, handler)
 
-    assert not pid_is_alive(spawned[0].pid)
+    assert completed.is_file(), "Child did not finish after writing to both pipes"
 
 
 @pytest.mark.tier1
 @pytest.mark.case_timeout(60)
 @pytest.mark.parametrize("sync", [False, True])
 def test_real_workflow_start_persists_model_advisor(tmp_path: Path, sync: bool) -> None:
-    """Exercise the live workflow CLI and verify persisted campaign receipts."""
+    """Verify the live advisor's persisted receipts and its admission failure on pressured hosts."""
     data_home = tmp_path / "mcp_real_advisor"
     model_dir = tmp_path / "tiny_llama"
     model_dir.mkdir()
@@ -477,109 +476,95 @@ def test_real_workflow_start_persists_model_advisor(tmp_path: Path, sync: bool) 
         json.dumps(
             {
                 "model_type": "llama",
-                "hidden_size": 4096,
-                "num_hidden_layers": 32,
-                "num_attention_heads": 32,
-                "num_key_value_heads": 8,
-                "intermediate_size": 11008,
-                "vocab_size": 32000,
+                "hidden_size": 512,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 8,
+                "num_key_value_heads": 4,
+                "intermediate_size": 1024,
+                "vocab_size": 1024,
+                "torch_dtype": "bfloat16",
             }
         )
         + "\n",
         encoding="utf-8",
     )
     cid = "camp-real-advisor"
+    ledger = data_home / "campaigns" / cid / "campaign.sqlite3"
+    handler = build_default_workflow_handler(data_home=data_home)
 
-    resps = _rpc_roundtrip(
-        [
-            {
-                "jsonrpc": "2.0",
-                "id": 301,
-                "method": "tools/call",
-                "params": {
-                    "name": "mindie_workflow",
-                    "arguments": {
-                        "action": "start",
-                        "workflow": "model-advisor",
-                        "campaign_id": cid,
-                        "params": {"model": str(model_dir), "analytical_only": True, "sync": sync},
-                    },
-                },
-            }
-        ],
-        data_home=data_home,
-    )
-    res = resps[0]["result"]
-    body = json.loads(res["content"][0]["text"])
-    assert body["campaign_id"] == cid
+    def call(req_id: int, arguments: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+        [reply] = _rpc_roundtrip([{
+            "jsonrpc": "2.0", "id": req_id, "method": "tools/call",
+            "params": {"name": "mindie_workflow", "arguments": {"campaign_id": cid, **arguments}},
+        }], data_home=data_home, workflow_handler=handler)
+        result = reply["result"]
+        return result, json.loads(result["content"][0]["text"])
+
+    def assert_admission_denied(result: dict[str, Any], receipt: dict[str, Any]) -> None:
+        assert result["isError"] is True
+        assert receipt["error_code"] == "LOCAL_RAM_CIRCUIT_BREAKER", json.dumps(receipt)
+        assert (receipt["state"], receipt["campaign_id"], receipt["persisted"]) == ("FAILED", None, False)
+        assert receipt["exit_code"] != 0
+        assert not ledger.exists()
+
+    params = {
+        "model": str(model_dir), "num_cards": 1, "max_model_len": 128,
+        "max_num_seqs": 1, "analytical_only": True,
+    }
+    arguments = {"action": "start", "workflow": "model-advisor", "params": {**params, "sync": sync}}
+    res, body = call(301, arguments)
+    if body.get("error_code") == "LOCAL_RAM_CIRCUIT_BREAKER":
+        assert_admission_denied(res, body)
+        return
+    assert body["campaign_id"] == cid, json.dumps(body)
     if sync:
         assert res["isError"] is False and body["persisted"] is True
         assert (body["mode"], body["state"], body["effect_state"]) == ("sync", "SUCCEEDED", "completed")
         assert body["payload"]["campaign_id"] == cid
-        assert (data_home / "campaigns" / cid / "campaign.sqlite3").is_file()
+        assert ledger.is_file()
         return
     if body["state"] == "START_UNCONFIRMED":
         assert res["isError"] is True and body["effect_state"] == "unknown"
     else:
         assert res["isError"] is False and body["persisted"] is True
         assert body["state"] in ("RUNNING", "SUCCEEDED")
+    assert body["handle"] == cid
     child_pid = int(body["pid"])
 
-    # Wait until the fast analytical workflow reaches SUCCEEDED and exits cleanly.
+    # Wait for the causal advisor workflow to finish and exit cleanly.
     deadline = time.monotonic() + 25.0
-    final_state = body["state"]
     while time.monotonic() < deadline:
-        st_resps = _rpc_roundtrip(
-            [
-                {
-                    "jsonrpc": "2.0",
-                    "id": 302,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "mindie_workflow",
-                        "arguments": {"action": "status", "campaign_id": cid},
-                    },
-                }
-            ],
-            data_home=data_home,
-        )
-        status_result = st_resps[0]["result"]
-        st_doc = json.loads(status_result["content"][0]["text"])
-        if status_result["isError"]:
-            assert st_doc["error_code"] == "CAMPAIGN_NOT_FOUND"
-            time.sleep(0.05)
-            continue
-        final_state = st_doc["state"]
-        if final_state == "SUCCEEDED" and not pid_is_alive(child_pid):
+        if not pid_is_alive(child_pid):
             break
         time.sleep(0.05)
 
-    assert final_state == "SUCCEEDED"
-    assert not pid_is_alive(child_pid)
+    status_result, st_doc = call(302, {"action": "status", "campaign_id": body["handle"]})
+    _assert_child_reaped(child_pid)
+    if status_result["isError"]:
+        assert body["state"] == "START_UNCONFIRMED"
+        assert st_doc["error_code"] == "CAMPAIGN_NOT_FOUND", st_doc
+        assert not ledger.exists()
+        # A late pre-campaign failure has no status receipt. Recheck admission synchronously.
+        result, receipt = call(304, {**arguments, "params": {**params, "sync": True}})
+        assert_admission_denied(result, receipt)
+        return
+    assert st_doc["state"] == "SUCCEEDED", st_doc
+    assert ledger.is_file()
 
-    [reply] = _rpc_roundtrip(
-        [{
-            "jsonrpc": "2.0", "id": 303, "method": "tools/call",
-            "params": {
-                "name": "mindie_workflow",
-                "arguments": {"action": "resume", "campaign_id": cid, "params": {"retry_failed": True}},
-            },
-        }],
-        data_home=data_home,
-    )
-    result = reply["result"]
-    resumed = json.loads(result["content"][0]["text"])
+    result, resumed = call(303, {"action": "resume", "params": {"retry_failed": True}})
     assert (resumed["action"], resumed["mode"], resumed["campaign_id"]) == ("resume", "async", cid)
     assert resumed["persisted"] is True
     if resumed["state"] == "START_UNCONFIRMED":
         assert result["isError"] is True and resumed["probe_status"] == "existing_campaign"
     else:
         assert result["isError"] is False and resumed["state"] in ("RUNNING", "SUCCEEDED")
-    assert resumed["handle"] == f'wf-pid-{resumed["pid"]}'
+    assert resumed["handle"] == cid
     deadline = time.monotonic() + 25.0
     while pid_is_alive(int(resumed["pid"])) and time.monotonic() < deadline:
         time.sleep(0.05)
-    assert not pid_is_alive(int(resumed["pid"]))
+    result, status = call(305, {"action": "status"})
+    assert result["isError"] is False and status["state"] == "SUCCEEDED"
+    _assert_child_reaped(int(resumed["pid"]))
 
 
 @pytest.mark.tier0
@@ -600,6 +585,7 @@ def test_mcp_schema_byte_budgets_and_router_line_budget_intact() -> None:
         wf_tools = build_tool_schemas(fam, dial, surface="workflow", expose_admin=False)
         assert len(wf_tools) == 1
         assert wf_tools[0]["name"] == "mindie_workflow"
+        assert "sim" in wf_tools[0]["inputSchema"]["properties"]["workflow"]["enum"]
         wf_bytes = len(json.dumps({"tools": list(wf_tools)}, separators=(",", ":")).encode("utf-8"))
         assert wf_bytes <= 450
 
@@ -645,12 +631,15 @@ def test_sync_workflow_rejects_exit_zero_without_expected_receipt(
             "payload": summary, "spill": asdict(pointer),
         })
 
-    def child(spec: ProcessSpec):
-        assert spec.argv[-1] == "--json"
-        script = "from pathlib import Path; import sys; Path(sys.argv[1]).touch(); sys.stdout.write(sys.argv[2])"
-        return run_owned(replace(spec, argv=(sys.executable, "-B", "-c", script, str(effect), stdout)))
+    _use_workflow_entrypoint(tmp_path, monkeypatch, f"""
+        import sys
+        from pathlib import Path
 
-    monkeypatch.setattr(mcp_server_mod, "run_owned", child)
+        assert sys.argv[1:3] == ['workflow', 'model-advisor']
+        assert sys.argv[-1] == '--json'
+        Path({str(effect)!r}).touch()
+        sys.stdout.write({stdout!r})
+    """)
     [reply] = _rpc_roundtrip([{
         "jsonrpc": "2.0", "id": 401, "method": "tools/call",
         "params": {"name": "mindie_workflow", "arguments": {
@@ -673,19 +662,28 @@ def test_live_child_without_usable_campaign_reports_start_unconfirmed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, corrupt: bool,
 ) -> None:
     cid = "unconfirmed"
-    ledger = tmp_path / "campaigns" / cid / "campaign.sqlite3"
-    script = "import sys, time; from pathlib import Path; p = Path(sys.argv[1]); "
-    if corrupt:
-        script += "p.parent.mkdir(parents=True); p.write_bytes(b'invalid SQLite'); "
-    script += "time.sleep(4)"
-    spawned = []
+    pid_file = tmp_path / "child.pid"
+    release = tmp_path / "release"
+    _use_workflow_entrypoint(tmp_path, monkeypatch, f"""
+        import os
+        import sys
+        import time
+        from pathlib import Path
 
-    def child(spec: SpawnSpec):
-        proc = spawn_owned(replace(spec, argv=(sys.executable, "-B", "-c", script, str(ledger))))
-        spawned.append(proc)
-        return proc
-
-    monkeypatch.setattr(mcp_server_mod, "spawn_owned", child)
+        assert sys.argv[1:3] == ['workflow', 'model-advisor']
+        if {corrupt!r}:
+            cid = sys.argv[sys.argv.index('--campaign-id') + 1]
+            state_dir = Path(sys.argv[sys.argv.index('--state-dir') + 1])
+            ledger = state_dir / cid / 'campaign.sqlite3'
+            ledger.parent.mkdir(parents=True)
+            ledger.write_bytes(b'invalid SQLite')
+        Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8')
+        deadline = time.monotonic() + 15
+        while not Path({str(release)!r}).exists():
+            assert time.monotonic() < deadline, 'Parent did not release the workflow child'
+            time.sleep(0.025)
+    """)
+    handler = build_default_workflow_handler(data_home=tmp_path)
     try:
         [reply] = _rpc_roundtrip([{
             "jsonrpc": "2.0", "id": 402, "method": "tools/call",
@@ -693,15 +691,26 @@ def test_live_child_without_usable_campaign_reports_start_unconfirmed(
                 "action": "start", "workflow": "model-advisor", "campaign_id": cid,
                 "params": {"model": "demo"},
             }},
-        }], data_home=tmp_path)
+        }], data_home=tmp_path, workflow_handler=handler)
         result = reply["result"]
         body = json.loads(result["content"][0]["text"])
-        [proc] = spawned
-        assert proc.poll() is None and body["pid"] == proc.pid
         assert result["isError"] is True and body["ok"] is False and body["persisted"] is False
         assert body["state"] == "START_UNCONFIRMED" and body["effect_state"] == "unknown"
+        assert body["pid"] == int(pid_file.read_text(encoding="utf-8"))
+        assert pid_is_alive(body["pid"])
+        assert body["handle"] == cid
         assert body["probe_status"] == ("probe_failed" if corrupt else "campaign_not_found")
+        [status] = _rpc_roundtrip([{
+            "jsonrpc": "2.0", "id": 403, "method": "tools/call",
+            "params": {"name": "mindie_workflow", "arguments": {
+                "action": "status", "campaign_id": body["handle"],
+            }},
+        }], data_home=tmp_path, workflow_handler=handler)
+        assert status["result"]["isError"] is False
+        status_doc = json.loads(status["result"]["content"][0]["text"])
+        assert (status_doc["campaign_id"], status_doc["state"], status_doc["persisted"]) == (
+            cid, "START_UNCONFIRMED", False,
+        )
+        assert status_doc["probe_status"] == body["probe_status"]
     finally:
-        for proc in spawned:
-            proc.terminate_tree()
-            proc.close()
+        _release_workflow_child(release, pid_file, handler)

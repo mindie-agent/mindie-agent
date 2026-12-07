@@ -20,7 +20,7 @@ provenance:
   source_locator: zhaochuang001/awesome-agent-skills@836e239f80cb76c45a5dd667839e40f336789472:vllm-ascend-accuracy/SKILL.md
   source_type: verification_and_debug_guide
   supersedes: []
-revision: 4
+revision: 5
 schema: mindie-graded-unit/1
 tier: L3
 title: vllm-ascend 4-symptom accuracy triage, 11-dimension ablation, runtime_guard/mindie-debugger
@@ -74,7 +74,7 @@ Before launching heavy tensor dumps, toggle **one execution axis at a time** to 
 | Dimension | Single-Variable Toggle | Subsystem / Historical Issue Anchor |
 | --- | --- | --- |
 | 1. Graph capture | Add `--enforce-eager` (`cudagraph_mode: "NONE"`) | Isolates `ACLGraph` capture/replay hazards (e.g., Qwen3-Next `FULL_DECODE_ONLY` accuracy drop `#3444`; Qwen2.5-VL `torch.compile` multimodal break `#2767`). |
-| 2. Operator fusion | Set `fuse_qknorm_rope: false`, `fuse_norm_quant: false`, or `VLLM_ASCEND_ENABLE_FUSED_MC2=0` | Isolates custom fused pass or MC2 communication-computation fusion bugs. |
+| 2. Operator fusion | Set `ascend_compilation_config.fuse_qknorm_rope: false`, `ascend_compilation_config.fuse_norm_quant: false`, or `--additional-config '{"enable_fused_mc2": 0}'` | Isolates custom fused pass or MC2 communication-computation fusion bugs. |
 | 3. Speculative decoding | Remove `--speculative-config` (disable MTP / EAGLE) | Isolates draft-head KV slot mapping or step-2+ acceptance collapse (`#13863`). |
 | 4. Quantization scheme | Compare `BF16` vs `W8A8` vs `W8A8_DYNAMIC` / `KV_C8` | Isolates static activation clipping or missing scale bindings (`#8359` Qwen3-235B W8A8 concurrency saturation; `#8989` DeepSeek-V3.2-Exp conversion). |
 | 5. Attention backend | Toggle `MLA` / `SFA` / `FIA` path or `sparse_mode` | Isolates Sparse Flash Attention (`#8863`) or rotary layout (`#13646` Qwen3.5 `apply_eagle_rotary_emb`). |

@@ -34,12 +34,14 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any
 
-from mindie_agent.sim.catalog.config import _int, _require
+from mindie_agent.sim.schema.json_wire import JsonValue, JsonNull, wire_integer
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.catalog.config import _int, _required_int, _float, config_sequence
 from mindie_agent.sim.catalog.draft_spec import parse_draft_max_position_embeddings
 from mindie_agent.sim.catalog.hf_config import declared_partial_rotary, rotary_dimensions
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.datapath import SourceRef
 from mindie_agent.sim.schema.model import LayerPlan
 from mindie_agent.sim.schema.model_types import AuxiliarySpec, DraftSpec, merge_source
 
@@ -51,23 +53,23 @@ DEFAULT_SWIGLU_OAI_ALPHA = 1.702
 DEFAULT_SWIGLU_OAI_BETA = 1.0
 MINIMAX_DSPARK_PP_CAPABILITY = (1, 2, 4, 8, 16)
 
-MINIMAX_DSPARK_SOURCE: dict[str, str] = {
-    "repository": "vllm-project/vllm-ascend",
-    "revision": "405617bae227fe5b097ff163efaa60bb7f22c698",
-    "relative_path": "vllm_ascend/models/minimax_m3/minimax_m3_dspark.py",
-    "source_sha256": "124448ab8840d1c07636b65d89b344e0a280fff1ef3d3782e58c407313d18b32",
-}
+MINIMAX_DSPARK_SOURCE: dict[str, str] = SourceRef(
+    repository="vllm-project/vllm-ascend",
+    revision="405617bae227fe5b097ff163efaa60bb7f22c698",
+    relative_path="vllm_ascend/models/minimax_m3/minimax_m3_dspark.py",
+    source_sha256="124448ab8840d1c07636b65d89b344e0a280fff1ef3d3782e58c407313d18b32",
+).to_dict()
 
 
 def build_minimax_auxiliary(
-    c: Mapping[str, Any], *, body_layers: int,
-) -> AuxiliarySpec | None:
+    c: Mapping[str, JsonValue], *, body_layers: int,
+) -> Slot[AuxiliarySpec]:
     """Build the MiniMax auxiliary from its checkpoint module declarations.
 
     [Cohesive-Pipeline] Keep draft geometry and execution policy coupled.
     """
     raw_dspark = c.get("dspark_config")
-    dspark_cfg: Mapping[str, Any] = raw_dspark if isinstance(raw_dspark, Mapping) else {}
+    dspark_cfg: Mapping[str, JsonValue] = raw_dspark if isinstance(raw_dspark, dict) else {}
     mtp_modules = _int(c, "num_mtp_modules")
     nextn_layers = _int(c, "num_nextn_predict_layers")
     cfg_layers = _int(dspark_cfg, "num_hidden_layers") or _int(c, "dspark_num_hidden_layers")
@@ -75,13 +77,13 @@ def build_minimax_auxiliary(
     is_parallel_dspark = bool(dspark_cfg or cfg_layers > 0 or cfg_block > SINGLE_PROPOSAL_BLOCK)
     layers = cfg_layers or mtp_modules or nextn_layers
     if layers <= 0:
-        return None
+        return EMPTY_SLOT
 
-    hidden = int(_require(c, "hidden_size"))
-    heads = int(_require(c, "num_attention_heads"))
-    kv_heads = int(_require(c, "num_key_value_heads"))
-    head_dim = int(_require(c, "head_dim"))
-    vocab = int(_require(c, "vocab_size"))
+    hidden = _required_int(c, "hidden_size")
+    heads = _required_int(c, "num_attention_heads")
+    kv_heads = _required_int(c, "num_key_value_heads")
+    head_dim = _required_int(c, "head_dim")
+    vocab = _required_int(c, "vocab_size")
     dense_i = (
         _int(dspark_cfg, "dspark_ffn_hidden_size")
         or _int(c, "dspark_ffn_hidden_size")
@@ -96,22 +98,23 @@ def build_minimax_auxiliary(
     rope_dim, nope_dim = rotary_dimensions(head_dim, declared_partial_rotary(c))
     activation = str(c.get("hidden_act", "silu"))
     if activation == "swigluoai":
-        oai_limit = float(c.get("swiglu_limit") or 0.0)
+        oai_limit = _float(c, "swiglu_limit") or 0.0
         if oai_limit <= 0.0:
             raise ModelingError("model_config_minimax_swigluoai_limit_missing")
-        oai_alpha = float(c.get("swiglu_alpha") or DEFAULT_SWIGLU_OAI_ALPHA)
-        oai_beta = float(c.get("swiglu_beta") or DEFAULT_SWIGLU_OAI_BETA)
+        oai_alpha = _float(c, "swiglu_alpha") or DEFAULT_SWIGLU_OAI_ALPHA
+        oai_beta = _float(c, "swiglu_beta") or DEFAULT_SWIGLU_OAI_BETA
     else:
         oai_limit = oai_alpha = oai_beta = 0.0
-    shared_limit = float(c.get("swiglu_limits_shared") or oai_limit)
+    shared_limit = _float(c, "swiglu_limits_shared") or oai_limit
 
     raw_targets = (
-        dspark_cfg.get("dspark_target_layer_ids")
-        or dspark_cfg.get("target_layer_ids")
-        or c.get("dspark_target_layer_ids")
+        dspark_cfg.get("dspark_target_layer_ids", [])
+        or dspark_cfg.get("target_layer_ids", [])
+        or c.get("dspark_target_layer_ids", [])
     )
     targets = (
-        tuple(int(v) for v in raw_targets)
+        tuple(wire_integer(v, "dspark_target_layer_ids")
+              for v in config_sequence(raw_targets, "dspark_target_layer_ids"))
         if isinstance(raw_targets, (list, tuple)) and raw_targets
         else (max(0, int(body_layers) - 1),)
     )
@@ -210,22 +213,22 @@ def build_minimax_auxiliary(
         max_position_embeddings=parse_draft_max_position_embeddings(c),
         source=merge_source(
             MINIMAX_DSPARK_SOURCE,
-            {
+            Slot.of({
                 "kind": "minimax_m3_dspark",
                 "independent_context": "true",
                 "context_projection_mode": "per_layer_qkv",
                 "dcp_sharded": "false",
-            },
+            }),
         ) if is_parallel_dspark else (("kind", "minimax_m3_nextn"),),
         execution_mode="block_dspark" if is_parallel_dspark else "cyclic_nextn",
         independent_context=is_parallel_dspark,
         context_projection_mode="per_layer_qkv" if is_parallel_dspark else "none",
         dcp_sharded=False,
     )
-    return AuxiliarySpec(
-        mtp=spec,
-        dspark=spec if is_parallel_dspark else None,
-    )
+    return Slot.of(AuxiliarySpec(
+        mtp=Slot.of(spec),
+        dspark=Slot.of(spec) if is_parallel_dspark else EMPTY_SLOT,
+    ))
 
 
 __all__ = ["MINIMAX_DSPARK_SOURCE", "build_minimax_auxiliary"]

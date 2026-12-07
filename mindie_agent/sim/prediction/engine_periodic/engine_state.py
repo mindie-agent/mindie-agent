@@ -18,12 +18,12 @@
 """
 from __future__ import annotations
 
-from functools import lru_cache
 import math
-from typing import Any
+from typing import Literal, TypeAlias, TypeGuard
+
+from mindie_agent.core.memo_scope import _bounded_lru_cache
 
 from .snapshots import (
-    PeriodicContractError,
     _EMPTY_TUPLE_NODE,
     _FALSE_NODE,
     _INT_TUPLE_MAX_LEN,
@@ -34,12 +34,29 @@ from .snapshots import (
     _TUPLE_BASE_SIZE,
     _TUPLE_PTR_SIZE,
     _ZERO_FLOAT_NODE,
-    _check_structural,
+    FrozenNode,
+    IntNode,
+    PeriodicContractError,
+    ScalarNode,
+    StructuralTuple,
+    StructuralValue,
+    TupleNode,
+    _all_exact_ints,
     _freeze_int_tuple,
     _freeze_snapshot,
+    _is_exact_tuple,
     _measure_retained,
 )
 
+_StrNode: TypeAlias = tuple[Literal["str"], str]
+_NumericNode: TypeAlias = IntNode | tuple[Literal["float"], float]
+_Placement: TypeAlias = tuple[tuple[str, tuple[int, ...]], ...]
+_EngineTupleKey: TypeAlias = tuple["_EngineTupleKey | str | int", ...]
+EngineStaticKey: TypeAlias = tuple[
+    tuple[_EngineTupleKey, int, tuple[tuple[_StrNode, _NumericNode], ...], _EngineTupleKey, bool, ScalarNode],
+    ...,
+]
+EngineDynamicInput: TypeAlias = tuple[StructuralTuple, StructuralTuple, StructuralTuple, StructuralTuple, StructuralTuple]
 
 _ENGINE_STATE_FIELDS = 5
 _DYNAMIC_TASK_FIELDS = 4
@@ -51,7 +68,7 @@ _TASK_NODE_BASE_SIZE = _PAIR_NODE_SIZE * 2
 _BLOCKED_EMPTY_TASK_SIZE = (
     _TUPLE_BASE_SIZE + _PAIR_NODE_SIZE + _SINGLE_NODE_SIZE + _TASK_NODE_BASE_SIZE
 )
-_BLOCKED_EMPTY_TASK_NODES = tuple(
+_BLOCKED_EMPTY_TASK_NODES: tuple[TupleNode, ...] = tuple(
     ("tuple", (_EMPTY_TUPLE_NODE, _SMALL_INT_NODES[w], _ZERO_FLOAT_NODE, _NONE_NODE))
     for w in range(_SMALL_INT_LIMIT)
 )
@@ -63,19 +80,18 @@ _INTERN_STR_MAX_LEN = 64
 _CAP_ENTRY_NODES = 3
 _PLACEMENT_PAIR_NODES = 3
 _TASK_SCALAR_NODES = 3
-_INT_TYPE_SET = frozenset((int,))
 _SIX_TUPLE_SIZE = _TUPLE_BASE_SIZE + _TUPLE_PTR_SIZE * _STATIC_TASK_FIELDS
 _FIVE_TUPLE_SIZE = _TUPLE_BASE_SIZE + _TUPLE_PTR_SIZE * _PERIODIC_KEY_ARITY
 _PAIR_BODY_SIZE = _TUPLE_BASE_SIZE + _TUPLE_PTR_SIZE * _OPAQUE_KEY_ARITY
 
 
-@lru_cache(maxsize=_STATIC_NODE_CACHE_LIMIT)
-def _intern_str_node(text: str) -> tuple[str, str]:
+@_bounded_lru_cache(maxsize=_STATIC_NODE_CACHE_LIMIT)
+def _intern_str_node(text: str) -> _StrNode:
     """Share canonical ``("str", text)`` leaves for short resource/kind labels."""
     return ("str", text)
 
 
-def _str_node(text: str) -> tuple[str, str]:
+def _str_node(text: str) -> _StrNode:
     """Intern only short labels so rejected oversized payloads never linger in caches."""
     return _intern_str_node(text) if len(text) <= _INTERN_STR_MAX_LEN else ("str", text)
 
@@ -88,8 +104,8 @@ def _clear_engine_state_caches() -> None:
     _freeze_int_tuple.cache_clear()
 
 
-@lru_cache(maxsize=_STATIC_NODE_CACHE_LIMIT)
-def _freeze_placement_pair(resource: str, units: tuple[int, ...]) -> tuple:
+@_bounded_lru_cache(maxsize=_STATIC_NODE_CACHE_LIMIT)
+def _freeze_placement_pair(resource: str, units: tuple[int, ...]) -> TupleNode:
     """Cache canonical placement entry ``("tuple", (("str", r), ("tuple", ints)))``."""
     units_node = (
         _EMPTY_TUPLE_NODE
@@ -109,8 +125,8 @@ def _freeze_placement_pair(resource: str, units: tuple[int, ...]) -> tuple:
     return ("tuple", (_str_node(resource), units_node))
 
 
-@lru_cache(maxsize=_STATIC_NODE_CACHE_LIMIT)
-def _freeze_placement_tuple(placement: tuple[tuple[str, tuple[int, ...]], ...]) -> tuple:
+@_bounded_lru_cache(maxsize=_STATIC_NODE_CACHE_LIMIT)
+def _freeze_placement_tuple(placement: _Placement) -> TupleNode:
     """Cache canonical placement tuple after exact-type validation."""
     if not placement:
         return _EMPTY_TUPLE_NODE
@@ -118,10 +134,11 @@ def _freeze_placement_tuple(placement: tuple[tuple[str, tuple[int, ...]], ...]) 
 
 
 def _freeze_static_key_node(
-    key: tuple, seen: set[int],
-) -> tuple[tuple, int, int]:
+    key: StructuralTuple, seen: set[int],
+) -> tuple[FrozenNode, int, int]:
     """Freeze a validated task key and return ``(node, node_count, retained_bytes)``."""
     kn = len(key)
+    n1: _StrNode | IntNode
     if kn == _OPAQUE_KEY_ARITY and type(key[0]) is str and type(key[1]) is str:
         n0 = _str_node(key[0])
         n1 = _str_node(key[1])
@@ -156,28 +173,30 @@ def _freeze_static_key_node(
 
 
 def _freeze_static_caps_node(
-    caps: tuple, seen: set[int],
-) -> tuple[tuple, int, int]:
+    caps: StructuralTuple, seen: set[int],
+) -> tuple[FrozenNode, int, int]:
     """Freeze validated task caps and return ``(node, node_count, retained_bytes)``."""
     if not caps:
         added = _measure_retained(_EMPTY_TUPLE_NODE, seen=seen) if id(_EMPTY_TUPLE_NODE) not in seen else 0
         return _EMPTY_TUPLE_NODE, 1, added
-    sub_caps = []
+    sub_caps: list[TupleNode] = []
     nodes = 1
     added = _PAIR_NODE_SIZE
-    for cname, camt in caps:
+    for pair in caps:
+        cname, camt = _static_cap_pair(pair)
         k_node = _str_node(cname)
-        if type(camt) is float:
-            a_node = (
-                _ZERO_FLOAT_NODE
-                if (camt == 0.0 and not math.copysign(1.0, camt) < 0.0)
-                else ("float", camt)
-            )
-        else:
+        a_node: _NumericNode
+        if type(camt) is int:
             a_node = (
                 _SMALL_INT_NODES[camt]
                 if 0 <= camt < _SMALL_INT_LIMIT
                 else ("int", camt)
+            )
+        else:
+            a_node = (
+                _ZERO_FLOAT_NODE
+                if (camt == 0.0 and not math.copysign(1.0, camt) < 0.0)
+                else ("float", camt)
             )
         sub_caps.append(("tuple", (k_node, a_node)))
         nodes += _CAP_ENTRY_NODES
@@ -191,67 +210,76 @@ def _freeze_static_caps_node(
     return ("tuple", inner), nodes, added
 
 
+def _cacheable_placement(placement: StructuralTuple) -> TypeGuard[_Placement]:
+    for pair in placement:
+        if not _is_exact_tuple(pair) or len(pair) != 2:
+            return False
+        resource, units = pair
+        if (
+            type(resource) is not str
+            or len(resource) > _INTERN_STR_MAX_LEN
+            or not _is_exact_tuple(units)
+            or len(units) > _INT_TUPLE_MAX_LEN
+            or not _all_exact_ints(units)
+        ):
+            return False
+    return True
+
+
 def _freeze_static_placement_node(
-    placement: tuple, seen: set[int],
-) -> tuple[tuple, int, int]:
+    placement: StructuralTuple, seen: set[int],
+) -> tuple[FrozenNode, int, int]:
     """Freeze validated task placement and return ``(node, node_count, retained_bytes)``."""
     if not placement:
         added = _measure_retained(_EMPTY_TUPLE_NODE, seen=seen) if id(_EMPTY_TUPLE_NODE) not in seen else 0
         return _EMPTY_TUPLE_NODE, 1, added
-    pl_nodes = 1
-    for pair in placement:
-        if (
-            type(pair) is tuple
-            and len(pair) == 2
-            and type(pair[0]) is str
-            and len(pair[0]) <= _INTERN_STR_MAX_LEN
-            and type(pair[1]) is tuple
-            and len(pair[1]) <= _INT_TUPLE_MAX_LEN
-            and (not pair[1] or set(map(type, pair[1])) == _INT_TYPE_SET)
-        ):
-            pl_nodes += _PLACEMENT_PAIR_NODES + len(pair[1])
-        else:
-            sub = [0]
-            node = _freeze_snapshot(placement, path="template.placement", counter=sub)
-            return node, sub[0], _measure_retained(node, seen=seen)
+    if not _cacheable_placement(placement):
+        sub = [0]
+        node = _freeze_snapshot(placement, path="template.placement", counter=sub)
+        return node, sub[0], _measure_retained(node, seen=seen)
+    pl_nodes = 1 + sum(_PLACEMENT_PAIR_NODES + len(units) for _, units in placement)
     pl_node = _freeze_placement_tuple(placement)
     added = _measure_retained(pl_node, seen=seen) if id(pl_node) not in seen else 0
     return pl_node, pl_nodes, added
 
 
-def _freeze_static_owner_node(owner: Any, seen: set[int]) -> tuple[tuple, int]:
+def _freeze_static_owner_node(owner: StructuralValue, seen: set[int]) -> tuple[ScalarNode, int]:
     """Freeze validated scalar owner and return ``(node, retained_bytes)``."""
+    node: ScalarNode
     if owner is None:
         node = _NONE_NODE
     else:
-        okind = type(owner)
-        if okind is str:
+        if type(owner) is str:
             node = _str_node(owner)
-        elif okind is int:
+        elif type(owner) is int:
             node = _SMALL_INT_NODES[owner] if 0 <= owner < _SMALL_INT_LIMIT else ("int", owner)
-        elif okind is bool:
+        elif type(owner) is bool:
             node = _TRUE_NODE if owner else _FALSE_NODE
-        elif okind is float:
+        elif type(owner) is float:
             node = (
                 _ZERO_FLOAT_NODE
                 if (owner == 0.0 and not math.copysign(1.0, owner) < 0.0)
                 else ("float", owner)
             )
-        else:
+        elif type(owner) is bytes:
             node = ("bytes", owner)
+        else:
+            raise PeriodicContractError("periodic_engine_static_invalid:owner")
     added = _measure_retained(node, seen=seen) if id(node) not in seen else 0
     return node, added
 
 
-def _freeze_engine_static(static: tuple, counter: list[int]) -> tuple[tuple, int, set[int]]:
+def _freeze_engine_static(static: StructuralTuple, counter: list[int]) -> tuple[TupleNode, int, set[int]]:
     """Freeze a validated Engine static tuple and return ``(snapshot, retained_bytes, seen)``."""
     nodes = 1
     seen: set[int] = set()
     # Account for the shared tag string ``"tuple"`` once, matching ``_measure_retained``.
     retained = _measure_retained("tuple", seen=seen)
-    frozen_tasks = []
+    frozen_tasks: list[TupleNode] = []
     for task in static:
-        key, priority, caps, placement, coupled, owner = task
+        key, priority, caps, placement, coupled, owner = _static_task_fields(task)
+        if not _is_exact_tuple(key) or not _is_exact_tuple(caps) or not _is_exact_tuple(placement):
+            raise PeriodicContractError("periodic_engine_static_task_invalid")
         nodes += _TASK_SCALAR_NODES
         key_node, k_nodes, k_bytes = _freeze_static_key_node(key, seen)
         nodes += k_nodes
@@ -285,30 +313,29 @@ def _freeze_engine_static(static: tuple, counter: list[int]) -> tuple[tuple, int
 
 
 def _freeze_engine_dynamic(
-    value: Any, counter: list[int] | None = None,
+    value: StructuralValue, counter: list[int] | None = None,
     sizes: list[int] | None = None,
-) -> tuple:
+) -> TupleNode:
     """Validate and freeze the known engine dynamic residue in one pass.
 
     ``sizes`` accumulates the real retained size of the frozen tree as it is
     produced.  A historical engine frame therefore knows its byte cost without
     a second recursive ``sys.getsizeof`` walk over the same nodes.
     """
-    if type(value) is not tuple or len(value) != _ENGINE_STATE_FIELDS:
+    if not _is_exact_tuple(value) or len(value) != _ENGINE_STATE_FIELDS:
         raise PeriodicContractError("periodic_engine_dynamic_shape_invalid")
     task_dynamic, runs, allocations, pools, releases = value
-    for part in (task_dynamic, runs, allocations, pools, releases):
-        if type(part) is not tuple:
-            raise PeriodicContractError("periodic_engine_dynamic_part_invalid")
+    if not all(_is_exact_tuple(part) for part in (runs, allocations, pools, releases)) or not _is_exact_tuple(task_dynamic):
+        raise PeriodicContractError("periodic_engine_dynamic_part_invalid")
     if counter is not None:
         counter[0] += _ENGINE_STATE_FIELDS
 
     track_size = sizes is not None
     added_size = 0
     seen_blocked_mask = 0
-    frozen_tasks = []
+    frozen_tasks: list[TupleNode] = []
     for entry in task_dynamic:
-        if type(entry) is not tuple or len(entry) != _DYNAMIC_TASK_FIELDS:
+        if not _is_exact_tuple(entry) or len(entry) != _DYNAMIC_TASK_FIELDS:
             raise PeriodicContractError("periodic_engine_task_dynamic_invalid")
         remaining, waiting, release, start = entry
         if (
@@ -330,22 +357,23 @@ def _freeze_engine_dynamic(
             if counter is not None:
                 counter[0] += _DYNAMIC_TASK_FIELDS
             continue
-        if type(remaining) is not tuple:
+        if not _is_exact_tuple(remaining):
             raise PeriodicContractError("periodic_engine_remaining_invalid")
+        rem_node: TupleNode
         if remaining:
-            frozen_remaining = []
+            frozen_remaining: list[TupleNode] = []
             for pair in remaining:
-                if type(pair) is not tuple or len(pair) != 2:
+                if not _is_exact_tuple(pair) or len(pair) != 2:
                     raise PeriodicContractError("periodic_engine_remaining_pair_invalid")
                 key, amount = pair
                 if type(key) is not str:
                     raise PeriodicContractError("periodic_engine_remaining_key_invalid")
-                amt_type = type(amount)
-                if amt_type is float:
+                amt_node: _NumericNode
+                if type(amount) is float:
                     if not math.isfinite(amount):
                         raise PeriodicContractError("periodic_engine_remaining_value_invalid")
                     amt_node = ("float", amount)
-                elif amt_type is int:
+                elif type(amount) is int:
                     amt_node = _SMALL_INT_NODES[amount] if 0 <= amount < _SMALL_INT_LIMIT else ("int", amount)
                 else:
                     raise PeriodicContractError("periodic_engine_remaining_value_invalid")
@@ -363,34 +391,34 @@ def _freeze_engine_dynamic(
                 added_size += _TUPLE_BASE_SIZE
         if type(waiting) is not int or waiting < 0:
             raise PeriodicContractError("periodic_engine_waiting_invalid")
-        wait_node = _SMALL_INT_NODES[waiting] if waiting < _SMALL_INT_LIMIT else ("int", waiting)
+        wait_node: IntNode = _SMALL_INT_NODES[waiting] if waiting < _SMALL_INT_LIMIT else ("int", waiting)
+        rel_node: ScalarNode
         if release is None:
             rel_node = _NONE_NODE
             if track_size:
                 added_size += _SINGLE_NODE_SIZE
         else:
-            rel_type = type(release)
-            if rel_type is float:
+            if type(release) is float:
                 if not math.isfinite(release):
                     raise PeriodicContractError("periodic_engine_offset_invalid")
                 rel_node = _ZERO_FLOAT_NODE if (release == 0.0 and not math.copysign(1.0, release) < 0.0) else ("float", release)
-            elif rel_type is int:
+            elif type(release) is int:
                 rel_node = _SMALL_INT_NODES[release] if 0 <= release < _SMALL_INT_LIMIT else ("int", release)
             else:
                 raise PeriodicContractError("periodic_engine_offset_invalid")
             if track_size:
                 added_size += _PAIR_NODE_SIZE
+        start_node: ScalarNode
         if start is None:
             start_node = _NONE_NODE
             if track_size:
                 added_size += _SINGLE_NODE_SIZE
         else:
-            start_type = type(start)
-            if start_type is float:
+            if type(start) is float:
                 if not math.isfinite(start):
                     raise PeriodicContractError("periodic_engine_offset_invalid")
                 start_node = _ZERO_FLOAT_NODE if (start == 0.0 and not math.copysign(1.0, start) < 0.0) else ("float", start)
-            elif start_type is int:
+            elif type(start) is int:
                 start_node = _SMALL_INT_NODES[start] if 0 <= start < _SMALL_INT_LIMIT else ("int", start)
             else:
                 raise PeriodicContractError("periodic_engine_offset_invalid")
@@ -401,7 +429,7 @@ def _freeze_engine_dynamic(
             added_size += _TASK_NODE_BASE_SIZE
         if counter is not None:
             counter[0] += _DYNAMIC_TASK_FIELDS
-    if track_size:
+    if sizes is not None:
         sizes[0] += added_size
     frozen_tail = tuple(
         _freeze_snapshot(part, path="engine_dynamic_tail", counter=counter,
@@ -411,10 +439,10 @@ def _freeze_engine_dynamic(
     # the retained path: the task tuple, its tag wrapper, the concatenated
     # body and the outer result.  Leaves were charged above.
     tasks_tuple = tuple(frozen_tasks)
-    tasks_wrapper = ("tuple", tasks_tuple)
+    tasks_wrapper: TupleNode = ("tuple", tasks_tuple)
     body = (tasks_wrapper,) + frozen_tail
-    result = ("tuple", body)
-    if track_size:
+    result: TupleNode = ("tuple", body)
+    if sizes is not None:
         sizes[0] += (
             (_TUPLE_BASE_SIZE + _TUPLE_PTR_SIZE * len(tasks_tuple))
             + _PAIR_NODE_SIZE
@@ -424,79 +452,71 @@ def _freeze_engine_dynamic(
     return result
 
 
-def _engine_scalar_key(value: Any, counter: list[int], *, path: str) -> tuple:
+def _engine_scalar_key(value: StructuralValue, counter: list[int], *, path: str) -> ScalarNode:
     """Type-exact scalar key used by the restricted Engine static schema."""
     counter[0] += 1
-    kind = type(value)
     if value is None:
         return ("none",)
-    if kind is bool:
+    if type(value) is bool:
         return ("bool", value)
-    if kind is int:
+    if type(value) is int:
         return ("int", value)
-    if kind is float:
+    if type(value) is float:
         if not math.isfinite(value):
             raise PeriodicContractError(
                 f"periodic_engine_static_invalid:{path}")
         return ("float", value)
-    if kind is str:
+    if type(value) is str:
         return ("str", value)
-    if kind is bytes:
+    if type(value) is bytes:
         return ("bytes", value)
     raise PeriodicContractError(f"periodic_engine_static_invalid:{path}")
 
 
-def _engine_caps_key(value: Any, counter: list[int]) -> tuple:
-    if type(value) is not tuple:
+def _static_cap_pair(pair: StructuralValue) -> tuple[str, int | float]:
+    if not _is_exact_tuple(pair) or len(pair) != 2:
         raise PeriodicContractError("periodic_engine_static_caps_invalid")
-    result = []
+    name, amount = pair
+    if type(name) is not str:
+        raise PeriodicContractError("periodic_engine_static_caps_invalid")
+    if type(amount) is int or (type(amount) is float and math.isfinite(amount)):
+        return name, amount
+    raise PeriodicContractError("periodic_engine_static_caps_invalid")
+
+
+def _engine_caps_key(
+    value: StructuralValue, counter: list[int],
+) -> tuple[tuple[_StrNode, _NumericNode], ...]:
+    if not _is_exact_tuple(value):
+        raise PeriodicContractError("periodic_engine_static_caps_invalid")
+    result: list[tuple[_StrNode, _NumericNode]] = []
     for pair in value:
-        if type(pair) is not tuple or len(pair) != 2:
-            raise PeriodicContractError("periodic_engine_static_caps_invalid")
-        name, amount = pair
-        if type(name) is not str:
-            raise PeriodicContractError("periodic_engine_static_caps_invalid")
-        if type(amount) is int:
-            amount_key = ("int", amount)
-        elif type(amount) is float:
-            if not math.isfinite(amount):
-                raise PeriodicContractError(
-                    "periodic_engine_static_caps_invalid")
-            amount_key = ("float", amount)
-        else:
-            raise PeriodicContractError("periodic_engine_static_caps_invalid")
+        name, amount = _static_cap_pair(pair)
+        amount_key: _NumericNode = ("int", amount) if type(amount) is int else ("float", amount)
         result.append((("str", name), amount_key))
         counter[0] += 2
     return tuple(result)
 
 
-def _engine_tuple_key(value: Any, counter: list[int]) -> tuple:
+def _engine_tuple_key(value: StructuralValue, counter: list[int]) -> _EngineTupleKey:
     """Exact key for small tuple identity/placement fields of the static schema."""
-    if type(value) is not tuple:
+    if not _is_exact_tuple(value):
         raise PeriodicContractError("periodic_engine_static_key_invalid")
     if not value:
         counter[0] += 1
         return ()
-    if type(value[0]) is int:
-        all_int = True
-        for item in value:
-            if type(item) is not int:
-                all_int = False
-                break
-        if all_int:
-            # Exact-int fast path (e.g. 31-unit placement tuples): index-0 string
-            # tag cannot collide with mixed tuple keys whose elements are tuples.
-            counter[0] += len(value) + 1
-            return ("ints", value)
-    result = []
+    if type(value[0]) is int and _all_exact_ints(value):
+        # Exact-int fast path cannot collide with tuple-node elements.
+        counter[0] += len(value) + 1
+        return ("ints", value)
+    result: list[_EngineTupleKey] = []
     for item in value:
-        kind = type(item)
-        if kind is tuple:
+        if _is_exact_tuple(item):
             result.append(_engine_tuple_key(item, counter))
-        elif kind is int:
+        elif type(item) is int:
             result.append(_SMALL_INT_NODES[item] if 0 <= item < _SMALL_INT_LIMIT else ("int", item))
             counter[0] += 1
-        elif kind is str:
+        elif type(item) is str:
             result.append(("str", item))
             counter[0] += 1
         else:
@@ -505,9 +525,9 @@ def _engine_tuple_key(value: Any, counter: list[int]) -> tuple:
     return tuple(result)
 
 
-def _engine_task_key(value: Any, counter: list[int]) -> tuple:
+def _engine_task_key(value: StructuralValue, counter: list[int]) -> _EngineTupleKey:
     """Fast-path exact key for Engine task keys (periodic 5-tuple or opaque 2-tuple)."""
-    if type(value) is tuple:
+    if _is_exact_tuple(value):
         n = len(value)
         if n == _OPAQUE_KEY_ARITY and type(value[0]) is str and type(value[1]) is str:
             counter[0] += _OPAQUE_KEY_ARITY + 1
@@ -532,42 +552,46 @@ def _engine_task_key(value: Any, counter: list[int]) -> tuple:
     return _engine_tuple_key(value, counter)
 
 
-def _engine_placement_key(value: Any, counter: list[int]) -> tuple:
+def _engine_placement_key(value: StructuralValue, counter: list[int]) -> _EngineTupleKey:
     """Fast-path exact key for Engine placement ``((resource, (unit, ...)), ...)``."""
-    if type(value) is not tuple:
+    if not _is_exact_tuple(value):
         raise PeriodicContractError("periodic_engine_static_key_invalid")
     if not value:
         counter[0] += 1
         return ()
-    result = []
+    result: list[_EngineTupleKey] = []
     for pair in value:
         if (
-            type(pair) is tuple
+            _is_exact_tuple(pair)
             and len(pair) == 2
             and type(pair[0]) is str
-            and type(pair[1]) is tuple
+            and _is_exact_tuple(units := pair[1])
         ):
-            units = pair[1]
             if not units:
                 result.append((("str", pair[0]), ()))
                 counter[0] += _OPAQUE_KEY_ARITY + 1
                 continue
-            if units:
-                if len(units) == 1:
-                    if type(units[0]) is int:
-                        result.append((_str_node(pair[0]), ("ints", units)))
-                        counter[0] += 1 + _OPAQUE_KEY_ARITY + 1
-                        continue
-                elif set(map(type, units)) == _INT_TYPE_SET:
-                    result.append((_str_node(pair[0]), ("ints", units)))
-                    counter[0] += len(units) + _OPAQUE_KEY_ARITY + 1
-                    continue
+            if _all_exact_ints(units):
+                result.append((_str_node(pair[0]), ("ints", units)))
+                counter[0] += len(units) + _OPAQUE_KEY_ARITY + 1
+                continue
         return _engine_tuple_key(value, counter)
     counter[0] += 1
     return tuple(result)
 
 
-def _engine_static_key(static: Any, counter: list[int]) -> tuple:
+def _static_task_fields(
+    task: StructuralValue,
+) -> tuple[StructuralValue, int, StructuralValue, StructuralValue, bool, StructuralValue]:
+    if not _is_exact_tuple(task) or len(task) != _STATIC_TASK_FIELDS:
+        raise PeriodicContractError("periodic_engine_static_task_invalid")
+    key, priority, caps, placement, coupled, owner = task
+    if type(priority) is not int or type(coupled) is not bool:
+        raise PeriodicContractError("periodic_engine_static_task_invalid")
+    return key, priority, caps, placement, coupled, owner
+
+
+def _engine_static_key(static: StructuralValue, counter: list[int]) -> EngineStaticKey:
     """Build the reusable exact lookup key for the restricted Engine static part.
 
     It validates the known schema directly and tags every scalar with its real
@@ -575,19 +599,15 @@ def _engine_static_key(static: Any, counter: list[int]) -> tuple:
     share a key.  A hit therefore needs no canonical-tree rebuild: the cached
     fixed tree is returned as-is.
     """
-    if type(static) is not tuple:
+    if not _is_exact_tuple(static):
         raise PeriodicContractError("periodic_engine_static_shape_invalid")
     result = []
     for task in static:
-        if type(task) is not tuple or len(task) != _STATIC_TASK_FIELDS:
-            raise PeriodicContractError("periodic_engine_static_task_invalid")
-        key, priority, caps, placement, coupled, owner = task
-        if type(priority) is not int or type(coupled) is not bool:
-            raise PeriodicContractError("periodic_engine_static_task_invalid")
+        key, priority, caps, placement, coupled, owner = _static_task_fields(task)
         result.append((
             _engine_task_key(key, counter),
             priority,
-            () if (type(caps) is tuple and not caps) else _engine_caps_key(caps, counter),
+            () if (_is_exact_tuple(caps) and not caps) else _engine_caps_key(caps, counter),
             _engine_placement_key(placement, counter),
             coupled,
             _engine_scalar_key(owner, counter, path="owner"),
@@ -596,7 +616,7 @@ def _engine_static_key(static: Any, counter: list[int]) -> tuple:
     return tuple(result)
 
 
-def split_engine_state(state: tuple) -> tuple[tuple, tuple] | None:
+def split_engine_state(state: StructuralTuple) -> tuple[StructuralTuple, EngineDynamicInput] | None:
     """Split the current Engine structural 5-tuple into static/dynamic parts.
 
     The known form is the T04 adapter's tile-index-independent state:
@@ -604,26 +624,28 @@ def split_engine_state(state: tuple) -> tuple[tuple, tuple] | None:
     ``(key, remaining, waiting, release, start, priority, caps, placement,
     coupled, owner)``.  The static fields are interned; only remaining/waiting/
     release/start plus the small runs/allocations/pools/releases part is
-    validated on every frame.  Any other shape, or static data that is not
-    hashable/immutable, returns ``None`` and keeps the full validation path.
+    validated on every frame.  A shape outside this contract returns ``None``.
+    The interner validates static fields before hashing the canonical key.
     """
     if type(state) is not tuple or len(state) != _ENGINE_STATE_FIELDS:
         return None
     tasks, runs, allocations, pools, releases = state
-    if not all(type(part) is tuple for part in (tasks, runs, allocations, pools, releases)):
+    if not (
+        _is_exact_tuple(tasks)
+        and _is_exact_tuple(runs)
+        and _is_exact_tuple(allocations)
+        and _is_exact_tuple(pools)
+        and _is_exact_tuple(releases)
+    ):
         return None
     static_parts = []
     dynamic_parts = []
     for task in tasks:
-        if type(task) is not tuple or len(task) != 10:
+        if not _is_exact_tuple(task) or len(task) != 10:
             return None
         (key, remaining, waiting, release, start, priority, caps, placement, coupled, owner) = task
         static_parts.append((key, priority, caps, placement, coupled, owner))
         dynamic_parts.append((remaining, waiting, release, start))
     static = tuple(static_parts)
-    try:
-        hash(static)
-    except TypeError:
-        return None
     dynamic = (tuple(dynamic_parts), runs, allocations, pools, releases)
     return static, dynamic

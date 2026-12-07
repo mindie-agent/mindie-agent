@@ -1,7 +1,7 @@
 ---
 schema: mindie-graded-unit/1
 id: unit-ascend-fused-infer-attention-and-flash-mla-c8-sop
-revision: 1
+revision: 2
 tier: L2
 category: sop
 domain_path: attention/fia-mla
@@ -265,7 +265,7 @@ PY
 A minimal capture/replay check:
 
 ```python
-g = torch.npu.CUDAGraph()
+g = torch.npu.NPUGraph()
 # warm up on a side stream, then capture the attention call with static buffers
 with torch.npu.graph(g):
     out = attention(query, key_cache, value_cache, block_table=block_table,

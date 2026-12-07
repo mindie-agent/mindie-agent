@@ -9,9 +9,19 @@
 # See the Mulan PSL v2 for more details.
 
 """Read-only structural graph projection from a sealed graph."""
-from mindie_agent.sim.schema.step import JsonObject, json_payload
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from mindie_agent.sim.schema.json_wire import plain_json_value, project_json
+
+if TYPE_CHECKING:
+    from mindie_agent.sim.schema.json_wire import JsonObject, PlainJsonValue
 
 
-def project_structure(payload: JsonObject) -> dict[str, object]:
+def project_structure(payload: JsonObject) -> dict[str, PlainJsonValue]:
     """Render the canonical graph with JSON-native containers."""
-    return dict(json_payload(payload))
+    projected = plain_json_value(project_json(payload))
+    if not isinstance(projected, dict):
+        raise TypeError("structure projection must be a JSON object")
+    return dict(projected)

@@ -23,9 +23,11 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
-from typing import Any
+from typing import TypedDict, TypeVar
 
 from mindie_agent.sim.schema.case import Case as CaseSpec
+from mindie_agent.sim.schema.json_wire import JsonTree, wire_array, wire_mapping, wire_number
+from mindie_agent.sim.schema.memory import ResidentMemoryReceipt
 from mindie_agent.sim.schema.workload import (
     RequestView,
     resolve_prefix_split,
@@ -36,14 +38,20 @@ from mindie_agent.sim.schema.workload import (
 
 from ..capacity import Memory
 from ..structure import parse_case
-from .analysis import scale_case_hardware
 from .peaks import (
     DEFAULT_CONTEXT,
     DEFAULT_OUTPUT_BUDGET,
+    _integer,
+    _number,
+    scale_case_hardware,
 )
 
 HBM_BYTES_PRECISION_DIGITS = 3
 HBM_UTILIZATION_PRECISION_DIGITS = 9
+
+
+def _hbm_fit_tolerance(supply: float) -> float:
+    return max(1e-9, abs(supply) * 1e-12)
 
 
 def _prefill_step_token_budget(case: CaseSpec) -> int:
@@ -61,7 +69,44 @@ def _workspace_tokens_for_window(
     return raw_tokens
 
 
-def _stage_rank_capacity_facts(memory: Memory) -> list[dict[str, Any]]:
+class _StageRankCapacity(TypedDict):
+    replica: int
+    stage: int
+    rank: int
+    basis: str
+    capacity_bytes: float
+    fixed_bytes: float
+    external_held_bytes: float
+    supply_bytes: float
+    workspace_bytes: float
+    fixed_allocations: dict[str, float]
+    hbm_bytes_per_die: float
+
+
+class _StageRankWindow(_StageRankCapacity):
+    active_kv_bytes: float
+    retiring_kv_bytes: float
+    batch_wave_kv_bytes: float
+    wave_retiring_kv_bytes: float
+    staging_bytes: float
+    peak_kv_bytes: float
+    headroom_bytes: float
+    active_headroom_bytes: float
+    used_bytes: float
+    hbm_utilization_ratio: float
+
+
+class CapacityTotals(TypedDict):
+    supply_bytes: float
+    workspace_bytes: float
+    active_kv_bytes: float
+    retiring_kv_bytes: float
+    peak_bytes: float
+    headroom_bytes: float
+    fits: bool
+
+
+def _stage_rank_capacity_facts(memory: Memory) -> list[_StageRankCapacity]:
     """Read the T08 per-rank supply from ``rank_capacity_plans``/``to_dict``.
 
     ``headroom_bytes`` is the AllocationPlan supply after resident weights,
@@ -72,9 +117,9 @@ def _stage_rank_capacity_facts(memory: Memory) -> list[dict[str, Any]]:
     case, p = memory.case, memory.case.runtime.parallel
     placement = case.machine.validate_placement(p)
     dp_inner = int(p.dp)
-    ext_dp = max(1, int(getattr(p, "external_dp", 1) or 1))
+    ext_dp = max(1, int(p.external_dp or 1))
     util = float(case.runtime.gpu_memory_utilization)
-    rows: list[dict[str, Any]] = []
+    rows: list[_StageRankCapacity] = []
     for ext_idx in range(ext_dp):
         for replica in range(dp_inner):
             physical = memory.physical_usage(replica)["hbm_bytes_per_stage_rank"]
@@ -84,8 +129,11 @@ def _stage_rank_capacity_facts(memory: Memory) -> list[dict[str, Any]]:
                 for rank, plan in enumerate(memory.rank_capacity_plans(
                         replica, stage, include_cache=False)):
                     report = plan.to_dict()
-                    allocations = {str(item["name"]): float(item["bytes"])
-                                   for item in report.get("allocations", ())}
+                    allocations = {
+                        str(item["name"]): wire_number(item["bytes"], "allocation_bytes_invalid")
+                        for raw in wire_array(report["allocations"], "allocations_invalid")
+                        for item in (wire_mapping(raw, "allocation_invalid"),)
+                    }
                     in_plan = (allocations.get("selected_plan", 0.0)
                                + allocations.get("shared_pages", 0.0)
                                + allocations.get("grants", 0.0)
@@ -93,14 +141,14 @@ def _stage_rank_capacity_facts(memory: Memory) -> list[dict[str, Any]]:
                     occupied = (float(physical[stage][rank])
                                 if ext_idx == 0 and rank < len(physical[stage]) else 0.0)
                     external_held = max(0.0, occupied - in_plan)
-                    fixed_bytes = float(report.get("peak_bytes") or 0.0)
+                    fixed_bytes = wire_number(report["peak_bytes"], "allocation_peak_invalid")
                     die_hbm = (
                         float(placement.die_for_rank(stage_ranks[rank]).hbm_bytes)
                         if rank < len(stage_ranks) else 0.0
                     )
                     if ext_idx == 0:
-                        cap_bytes = float(report.get("capacity_bytes") or 0.0)
-                        headroom = float(report.get("headroom_bytes") or 0.0)
+                        cap_bytes = plan.capacity_bytes.value_or(0.0)
+                        headroom = cap_bytes - fixed_bytes if plan.capacity_bytes.present else 0.0
                     else:
                         cap_bytes = die_hbm * util
                         headroom = cap_bytes - fixed_bytes
@@ -118,14 +166,36 @@ def _stage_rank_capacity_facts(memory: Memory) -> list[dict[str, Any]]:
     return rows
 
 
+class CapacityWindow(CapacityTotals):
+    schema: str
+    phase: str
+    context_tokens: int
+    query_tokens_per_sequence: int
+    emitted_tokens_per_sequence: float
+    output_budget: int
+    sequences: int
+    async_scheduling: bool
+    hbm_capacity_scale: float
+    window: dict[str, int]
+    fixed_bytes: float
+    external_held_bytes: float
+    weight_bytes_per_die: float
+    batch_wave_kv_bytes: float
+    wave_retiring_kv_bytes: float
+    staging_bytes: float
+    active_headroom_bytes: float
+    stages: list[dict[str, float]]
+    stage_rank: list[_StageRankWindow]
+
+
 def capacity_window(
-    case: CaseSpec | Mapping[str, Any], *, phase: str = "decode",
+    case: CaseSpec | Mapping[str, JsonTree], *, phase: str = "decode",
     context: int = DEFAULT_CONTEXT,
     tokens_per_seq: int = 1, sequences: int = 1,
     output_budget: int = DEFAULT_OUTPUT_BUDGET,
     emitted_tokens_per_seq: float | None = None, async_scheduling: bool | None = None,
     hbm_capacity_scale: float = 1.0, memory: Memory | None = None,
-) -> dict[str, Any]:
+) -> CapacityWindow:
     """Project one candidate B onto T08's per-rank supply and the real KV windows.
 
     The returned record binds the stage context/query/emitted facts used by the
@@ -193,7 +263,7 @@ def capacity_window(
         scaled, ledger, phase, context, q_tokens, b, delayed_steps,
         active_tokens, retiring_tokens, wave_tokens,
         staggered_delayed_b, wave_delayed_b)
-    stages: list[dict[str, Any]] = []
+    stages: list[dict[str, float]] = []
     for stage_index in range(int(scaled.runtime.parallel.pp)):
         stage_rows = [row for row in rows if int(row["stage"]) == stage_index]
         if not stage_rows:
@@ -226,7 +296,7 @@ def capacity_window(
             "hbm_utilization_ratio": round(max(float(row["hbm_utilization_ratio"]) for row in stage_rows), HBM_UTILIZATION_PRECISION_DIGITS),
         })
     fits = bool(rows) and all(float(row["peak_kv_bytes"]) <=
-                              float(row["supply_bytes"]) + max(1e-9, abs(float(row["supply_bytes"])) * 1e-12)
+                              float(row["supply_bytes"]) + _hbm_fit_tolerance(float(row["supply_bytes"]))
                               for row in rows)
     return {
         "schema": "mindie-sim.capacity-window/1",
@@ -293,7 +363,7 @@ def _window_request_views(
         else:
             hits, _ = resolve_prefix_split(src.prompt_tokens, src.prefix_tokens)
             pfx_tok, pfx_key = min(hits, seq_ctx), src.prefix_cache_key
-        views.append(RequestView(
+        views.append(RequestView.create(
             request_id=f"{id_prefix}{index}",
             q_len=seq_q,
             context=seq_ctx,
@@ -306,7 +376,7 @@ def _window_request_views(
 
 
 def _receipt_dynamic_by_rank(
-    receipt: Any,
+    receipt: ResidentMemoryReceipt,
     *,
     include_staging: bool,
     c8_by_key: Mapping[tuple[int, int, int], float],
@@ -328,9 +398,10 @@ def _receipt_dynamic_by_rank(
 
 
 def _capacity_window_rank_rows(
-    scaled, ledger, phase, context, q_tokens, b, delayed_steps,
-    active_tokens, retiring_tokens, wave_tokens, staggered_delayed_b, wave_delayed_b,
-):
+    scaled: CaseSpec, ledger: Memory, phase: str, context: int, q_tokens: int,
+    b: int, delayed_steps: int, active_tokens: int, retiring_tokens: int,
+    wave_tokens: int, staggered_delayed_b: int, wave_delayed_b: int,
+) -> list[_StageRankWindow]:
     rows = _stage_rank_capacity_facts(ledger)
     dp_inner = max(1, int(scaled.runtime.parallel.dp))
     c8_by_key = {
@@ -340,8 +411,7 @@ def _capacity_window_rank_rows(
         for row in rows
     }
     include_staging = ledger.kvc_hbm_ratio < 1.0
-    shared_prefix = getattr(
-        scaled.runtime, "prefix_cache_mode", "private") == "shared"
+    shared_prefix = scaled.runtime.prefix_cache_mode == "shared"
     zero_map: dict[tuple[int, int, int], tuple[float, float]] = {}
 
     def _project_views(views: tuple[RequestView, ...]) -> dict[tuple[int, int, int], tuple[float, float]]:
@@ -401,6 +471,7 @@ def _capacity_window_rank_rows(
             ret_map, wav_map, wret_map = zero_map, act_map, zero_map
         stag_union, wave_union = None, None
 
+    windows: list[_StageRankWindow] = []
     for row in rows:
         key = (int(row["replica"]) % dp_inner, int(row["stage"]), int(row["rank"]))
         active, active_stg = act_map.get(key, (0.0, 0.0))
@@ -420,7 +491,8 @@ def _capacity_window_rank_rows(
         else:
             peak, staging = stag_total, active_stg
         used = float(row["fixed_bytes"]) + float(row["external_held_bytes"]) + peak
-        row.update({
+        windows.append({
+            **row,
             "active_kv_bytes": round(active, HBM_BYTES_PRECISION_DIGITS),
             "retiring_kv_bytes": round(retiring, HBM_BYTES_PRECISION_DIGITS),
             "batch_wave_kv_bytes": round(batch_wave, HBM_BYTES_PRECISION_DIGITS),
@@ -433,7 +505,27 @@ def _capacity_window_rank_rows(
             "hbm_utilization_ratio": round(max(0.0, min(1.0, (
                 used) / max(float(row["hbm_bytes_per_die"]), 1e-12))), HBM_UTILIZATION_PRECISION_DIGITS),
         })
-    return rows
+    return windows
+
+
+_RankBytes = tuple[float, float, float]
+_CapacityProbe = tuple[bool, tuple[_RankBytes, ...]]
+
+
+def _capacity_probe_bytes(window: CapacityWindow) -> tuple[_RankBytes, ...]:
+    """Keep peak, supply and workspace from the same rank for each bound."""
+    # Legacy aggregate windows omit per-rank rows.
+    window_fields = window.keys()
+    if "stage_rank" not in window_fields:
+        fields = ("peak_bytes", "supply_bytes", "workspace_bytes")
+        if any(field not in window_fields for field in fields):
+            return ()
+        return ((window["peak_bytes"], window["supply_bytes"], window["workspace_bytes"]),)
+    rows = window["stage_rank"]
+    fields = ("peak_kv_bytes", "supply_bytes", "workspace_bytes")
+    if any(field not in row for row in rows for field in fields):
+        return ()
+    return tuple((row["peak_kv_bytes"], row["supply_bytes"], row["workspace_bytes"]) for row in rows)
 
 
 def _vram_max_sequences_per_dp(
@@ -460,52 +552,108 @@ def _vram_max_sequences_per_dp(
     if rt_cap < 1:
         return 0
 
-    base_ws = _workspace_tokens_for_window(scaled, phase=phase, q_tokens=q_tokens, sequences=1)
+    cap_ws = _workspace_tokens_for_window(scaled, phase=phase, q_tokens=q_tokens, sequences=rt_cap)
     base_memory = (
         memory if (memory is not None and memory.case == scaled)
-        else Memory(scaled, workspace_tokens=base_ws)
+        else Memory(scaled, workspace_tokens=cap_ws)
     )
-    memory_by_ws: dict[int, Memory] = {base_memory.workspace_tokens: base_memory}
+    memory_by_ws = {base_memory.workspace_tokens: base_memory}
 
-    def fits(b: int) -> bool:
+    probes: dict[int, _CapacityProbe] = {}
+
+    def probe(b: int) -> _CapacityProbe:
+        cached = probes.get(b)
+        if cached is not None:
+            return cached
         expected_ws = _workspace_tokens_for_window(scaled, phase=phase, q_tokens=q_tokens, sequences=b)
-        batch_memory = memory_by_ws.get(expected_ws)
-        if batch_memory is None:
-            batch_memory = base_memory.with_workspace_tokens(expected_ws)
-            memory_by_ws[expected_ws] = batch_memory
-        return capacity_window(
+        if expected_ws not in memory_by_ws:
+            memory_by_ws[expected_ws] = base_memory.with_workspace_tokens(expected_ws)
+        window = capacity_window(
             scaled, phase=phase, context=context, tokens_per_seq=q_tokens,
             sequences=b, output_budget=output_budget,
             emitted_tokens_per_seq=emitted_tokens_per_seq,
-            async_scheduling=None, memory=batch_memory,
-        )["fits"]
+            async_scheduling=None, memory=memory_by_ws[expected_ws],
+        )
+        result = window["fits"], _capacity_probe_bytes(window)
+        probes[b] = result
+        return result
 
-    if not fits(1):
-        return 0
-    lo, hi, best = 1, max(1, rt_cap), 1
-    while lo <= hi:
+    def scan(lo: int, hi: int) -> int:
+        return next((b for b in range(hi, lo - 1, -1) if probe(b)[0]), 0)
+
+    def workspace_free_oom(facts: tuple[_RankBytes, ...]) -> bool:
+        return any(peak > supply + workspace + _hbm_fit_tolerance(supply + workspace)
+                   for peak, supply, workspace in facts)
+
+    def search(lo: int, hi: int, low: _CapacityProbe, high: _CapacityProbe) -> int:
+        # hi is a known OOM. Keep it as the right bracket when pruning so
+        # the next probe bisects the interval instead of checking hi - 1.
+        low_fits, low_facts = low
+        if lo + 1 == hi:
+            return lo if low_fits else 0
+        plateau = (
+            _workspace_tokens_for_window(scaled, phase=phase, q_tokens=q_tokens, sequences=lo)
+            == _workspace_tokens_for_window(scaled, phase=phase, q_tokens=q_tokens, sequences=hi)
+        )
+        if plateau and not low_fits:
+            return 0
+
         mid = (lo + hi) // 2
-        best, lo, hi = (mid, mid + 1, hi) if fits(mid) else (best, lo, mid - 1)
-    return best
+        middle = probe(mid)
+        mid_fits, mid_facts = middle
+        if not mid_facts:
+            return scan(lo, hi - 1)
+        if mid_fits:
+            return search(mid, hi, middle, high)
+        # KV demand is nondecreasing. A constant workspace or failure even
+        # with workspace removed certifies the entire right interval.
+        if plateau or workspace_free_oom(mid_facts):
+            return search(lo, mid, low, middle)
+        return search(mid, hi, middle, high) or search(lo, mid, low, middle)
+
+    high = probe(rt_cap)
+    high_fits, high_facts = high
+    if high_fits:
+        return rt_cap
+    if rt_cap == 1:
+        return 0
+    if not high_facts:
+        return scan(1, rt_cap - 1)
+    # Fixed allocations alone can exceed HBM at every batch size.
+    if any(supply + workspace < -_hbm_fit_tolerance(supply + workspace)
+           for _, supply, workspace in high_facts):
+        return 0
+    low = probe(1)
+    low_fits, low_facts = low
+    if not low_facts:
+        return scan(1, rt_cap - 1)
+    if not low_fits and workspace_free_oom(low_facts):
+        return 0
+    return search(1, rt_cap, low, high)
 
 
-def select_jointly_feasible_candidate(records: Sequence[Mapping[str, Any]]) -> Mapping[str, Any] | None:
+_Candidate = TypeVar("_Candidate", bound=Mapping[str, JsonTree])
+
+
+def select_jointly_feasible_candidate(records: Sequence[_Candidate]) -> _Candidate | None:
     """Return the throughput-maximizing candidate that passed both SLA and capacity."""
     feasible = [record for record in records if record and bool(record.get("feasible"))]
     if not feasible:
         return None
 
-    def _objective(record: Mapping[str, Any]) -> tuple[float, int]:
-        b = int(record["b"])
-        step_ms = float(record.get("step_ms") or 0.0)
+    def _objective(record: Mapping[str, JsonTree]) -> tuple[float, int]:
+        b_value, step_value = record["b"], record.get("step_ms") or 0.0
+        if not isinstance(b_value, (int, float, str)) or not isinstance(step_value, (int, float, str)):
+            raise TypeError("candidate_batch_or_step_ms_invalid")
+        b, step_ms = int(b_value), float(step_value)
         tps = (float(b) / step_ms) if step_ms > 0.0 else math.inf
         return (tps, b)
 
     return max(feasible, key=_objective)
 
 
-def apply_sla_baseline_gains(results: Sequence[dict[str, Any]],
-                            base_r: Mapping[str, Any]) -> None:
+def apply_sla_baseline_gains(results: Sequence[dict[str, JsonTree]],
+                            base_r: Mapping[str, JsonTree]) -> None:
     """Populate baseline-relative throughput gains in place.
 
     Extracted so a caller that evaluates each counterfactual in its own worker
@@ -513,15 +661,17 @@ def apply_sla_baseline_gains(results: Sequence[dict[str, Any]],
     single-call solve publishes. Each throughput gain requires a positive
     baseline throughput at the same boundary.
     """
-    base_tps = base_r["tps_at_sla"]
-    base_feas_tps = base_r["tps_feasible"]
-    base_b = max(1, base_r["b_sla"])
+    base_tps = _number(base_r["tps_at_sla"])
+    base_feas_tps = _number(base_r["tps_feasible"])
+    base_sla_batch = _integer(base_r["b_sla"])
+    base_b = max(1, base_sla_batch)
     for row in results:
+        step_ms = _number(row["step_ms_at_b1"])
         row["tps_gain_vs_baseline"] = (
-            row["tps_at_sla"] / base_tps if base_tps > 0 else None)
+            _number(row["tps_at_sla"]) / base_tps if base_tps > 0 else None)
         row["tps_feasible_gain_vs_baseline"] = (
-            row["tps_feasible"] / base_feas_tps if base_feas_tps > 0 else None)
+            _number(row["tps_feasible"]) / base_feas_tps if base_feas_tps > 0 else None)
         row["concurrency_gain_vs_baseline"] = (
-            (row["b_sla"] / base_b) if base_r["b_sla"] > 0
-            else ((base_r["step_ms_at_b1"] / row["step_ms_at_b1"])
-                  if row["step_ms_at_b1"] > 0.0 else 0.0))
+            (_integer(row["b_sla"]) / base_b) if base_sla_batch > 0
+            else ((_number(base_r["step_ms_at_b1"]) / step_ms)
+                  if step_ms > 0.0 else 0.0))

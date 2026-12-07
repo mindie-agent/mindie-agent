@@ -17,24 +17,47 @@
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
-from typing import Any
+from dataclasses import replace
+from math import pow
+from typing import Protocol, TypedDict, runtime_checkable
 
-from mindie_agent.sim.schema.model_types import QuantSpec
 from mindie_agent.sim.catalog.weight_terms import term_bytes
 from mindie_agent.sim.catalog.weights import layer_weight_terms
+from mindie_agent.sim.ir.bindings import domain_id_text
+from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.capacity import Memory
+from mindie_agent.sim.prediction.runtime.contracts import Event
 from mindie_agent.sim.schema.case import Case as CaseSpec
+from mindie_agent.sim.schema.hardware import Device
+from mindie_agent.sim.schema.model_types import QuantSpec
+from mindie_agent.sim.schema.operators import OpSpec
 
-from .policy import _host_ddr_work, _offload_memory_for, _submit_offload_transfer
+from .policy import _host_ddr_work, _OffloadExecution, _submit_offload_transfer
 
 
-def _moe_geometry(parsed: CaseSpec, memory: Memory, batch_tokens: int) -> dict[str, Any]:
+class _ExpertLayer(TypedDict):
+    layer: int
+    stage: int
+    num_experts: int
+    top_k: int
+    local_experts_per_rank: int
+    one_expert_bytes_per_rank: float
+    routed_expert_bytes_per_rank: float
+    active_experts_per_rank: float
+    ddr_bytes: float
+
+
+class _MoeGeometry(TypedDict):
+    layers: list[_ExpertLayer]
+    stage_routed_bytes: list[float]
+
+
+def _moe_geometry(parsed: CaseSpec, memory: Memory, batch_tokens: int) -> _MoeGeometry:
     """Derive routed-expert bytes from the same weight terms that own HBM."""
     parallel = parsed.runtime.parallel
-    quant = parsed.model.quant or QuantSpec("bf16")
+    quant = parsed.model.quant.value_or(QuantSpec("bf16"))
     stage_routed = [0.0] * max(1, parallel.pp)
-    layers: list[dict[str, Any]] = []
+    layers: list[_ExpertLayer] = []
     for plan in parsed.model.layer_plans:
         if plan.ffn != "moe" or int(plan.num_experts) <= 0 or int(plan.moe_intermediate_size) <= 0:
             continue
@@ -64,7 +87,7 @@ def _expected_active_experts(num_experts: int, batch_tokens: int, top_k: int) ->
     if k >= num_experts:
         return float(num_experts)
     miss_per_token = 1.0 - float(k) / float(num_experts)
-    expected = float(num_experts) * (1.0 - (miss_per_token ** float(batch_tokens)))
+    expected = float(num_experts) * (1.0 - pow(miss_per_token, batch_tokens))
     return min(float(num_experts), max(0.0, expected))
 
 
@@ -72,152 +95,125 @@ def _active_experts_per_rank(num_experts: int, top_k: int, batch_tokens: int, ep
     return _expected_active_experts(num_experts, batch_tokens, top_k) / float(max(1, ep))
 
 
-def is_routed_expert_entry_op(op: Any) -> bool:
-    if getattr(op, "layer", -1) < 0:
+def is_routed_expert_entry_op(op: OpSpec) -> bool:
+    if op.layer < 0:
         return False
-    meta = dict(getattr(op, "metadata", ()) or ())
-    if getattr(op, "family", "") == "grouped_gemm" or getattr(op, "recipe", "") in {
-        "grouped_gate_up", "balanced_grouped_gate_up", "grouped_expert_gemm",
-    }:
-        return True
-    if meta.get("semantic_recipe") in {"grouped_gate_up", "balanced_grouped_gate_up"}:
-        return True
-    if meta.get("weight_category") == "routed_expert":
-        return True
-    return any(
-        isinstance(r, Mapping) and (
-            r.get("family") == "grouped_gemm"
-            or r.get("recipe") in {"grouped_gate_up", "balanced_grouped_gate_up"}
-        )
-        for r in meta.get("fusion_semantic_recipes", ())
+    recipes = {"grouped_gate_up", "balanced_grouped_gate_up", "grouped_expert_gemm"}
+    matrix = op.execution.matrix
+    return (
+        op.family == "grouped_gemm" or op.recipe in recipes
+        or matrix.present and domain_id_text(matrix.value.quant_category) == "routed_expert"
+        or bool(recipes.intersection(op.execution.fusion.member_recipes))
+        or any(domain_id_text(phase.family) == "grouped_gemm" for phase in op.execution.fusion.fusion_phases)
     )
 
 
-def _resolve_active_experts_from_op(op: Any) -> float | None:
+def _resolve_active_experts_from_op(op: OpSpec | None) -> float | None:
     if op is None:
         return None
-    op_meta = dict(getattr(op, "metadata", ()) or ())
-    sem_meta = op_meta.get("semantic_metadata")
-    sources = (op_meta, dict(sem_meta) if isinstance(sem_meta, Mapping) else {})
-    for meta in sources:
-        val = meta.get("expected_active_experts", meta.get("matrix_groups"))
-        if val is not None:
-            return float(val)
-        rows = meta.get("matrix_group_rows")
-        if isinstance(rows, (list, tuple)) and rows:
-            return float(sum(1 for r in rows if r > 0))
-        realization = meta.get("routing_realization")
-        if isinstance(realization, Mapping):
-            if realization.get("active") is not None:
-                return float(realization["active"])
-            r_rows = realization.get("local_expert_rows", realization.get("expert_rows"))
-            if isinstance(r_rows, (list, tuple)) and r_rows:
-                return float(sum(1 for r in r_rows if r > 0))
-        gmm = meta.get("grouped_gemm")
-        if isinstance(gmm, Mapping):
-            g_rows = gmm.get("expert_rows")
-            if isinstance(g_rows, (list, tuple)) and g_rows:
-                return float(sum(1 for r in g_rows if r > 0))
+    moe = op.execution.moe
+    lowering = op.execution.lowering
+    if moe.expected_active_experts.present:
+        return moe.expected_active_experts.value
+    if lowering.matrix_groups.present:
+        return float(lowering.matrix_groups.value)
+    if lowering.matrix_group_rows:
+        return float(sum(rows > 0 for rows in lowering.matrix_group_rows))
+    if moe.routing_realization.present:
+        return float(moe.routing_realization.value.active_experts_per_rank)
     return None
 
 
-def _resolve_rank_active_experts_from_op(op: Any) -> tuple[int, ...] | None:
-    """Return per-EP-rank active expert counts when ``routing_realization`` supplies them."""
-    if op is None:
-        return None
-    op_meta = dict(getattr(op, "metadata", ()) or ())
-    sem_meta = op_meta.get("semantic_metadata")
-    sources = (op_meta, dict(sem_meta) if isinstance(sem_meta, Mapping) else {})
-    for meta in sources:
-        realization = meta.get("routing_realization")
-        if not isinstance(realization, Mapping):
-            continue
-        rank_rows = realization.get("rank_expert_rows")
-        if not isinstance(rank_rows, (list, tuple)) or not rank_rows:
-            continue
-        counts = []
-        for bank_rows in rank_rows:
-            if not isinstance(bank_rows, (list, tuple)):
-                return None
-            counts.append(sum(1 for rows in bank_rows if rows > 0))
-        return tuple(counts)
-    return None
+class _Groups(Protocol):
+    def groups(self, axis: str, replica: int, stage: int) -> tuple[tuple[int, ...], ...]: ...
+
+
+@runtime_checkable
+class _TopologyOwner(Protocol):
+    @property
+    def topology(self) -> _Groups: ...
 
 
 def _ep_rank_indices_for_stage(
-    execution: Any, replica: int, stage: int, stage_dies: tuple[Any, ...], ep_count: int,
+    execution: _OffloadExecution, replica: int, stage: int, stage_dies: tuple[Device, ...], ep_count: int,
 ) -> dict[int, int]:
-    """Map each physical die rank in ``stage_dies`` to its EP rank index."""
+    """Map physical die ranks to their rank within the expert partition."""
     mapping: dict[int, int] = {}
-    topo = getattr(execution, "topology", None)
-    if topo is not None and hasattr(topo, "groups"):
-        try:
-            groups = topo.groups("ep", replica, stage)
-        except (KeyError, ValueError, TypeError):
-            groups = ()
-        for group in groups:
-            for pos, rank in enumerate(group):
-                mapping[int(rank)] = int(pos)
-    result: dict[int, int] = {}
-    for idx, die in enumerate(stage_dies):
-        rank_id = int(getattr(die, "rank", idx))
-        result[rank_id] = mapping.get(rank_id, idx % ep_count) % ep_count
-    return result
+    if isinstance(execution, _TopologyOwner):
+        for group in execution.topology.groups("ep", replica, stage):
+            mapping.update((rank, pos) for pos, rank in enumerate(group))
+    return {die.rank: mapping.get(die.rank, idx) % ep_count for idx, die in enumerate(stage_dies)}
+
+
+def _offloaded_experts(experts: tuple[int, ...], ratio: float) -> frozenset[int]:
+    """Place the configured whole-expert quota evenly across the local bank."""
+    size = len(experts)
+    quota = round(size * ratio)
+    return frozenset(expert for index, expert in enumerate(experts)
+                     if ((index + 1) * quota + size // 2) // size > (index * quota + size // 2) // size)
 
 
 def schedule_expert_layer_offload(
-    execution: Any, prefix: str, replica: int, stage: int, layer: int,
-    valid_tokens: int, input_ready: Any, op: Any = None,
-) -> Any | None:
-    """Submit per-MoE-layer DDR expert fetch contended on per-die DDR + RC buses."""
-    policy = getattr(execution, "offload_policy", None)
-    rank_active = _resolve_rank_active_experts_from_op(op)
+    execution: _OffloadExecution, prefix: str, replica: int, stage: int, layer: int,
+    valid_tokens: int, input_ready: Event, op: OpSpec | None = None,
+) -> Event | None:
+    """Fetch whole missed experts from the worker-local offload placement."""
+    policy = execution.offload_policy
+    if policy is None or policy.expert_ddr_ratio <= 0:
+        return None
+    case = execution.case
+    layers = case.model.layer_plans
+    if not 0 <= layer < len(layers) or layers[layer].ffn != "moe":
+        return None
+    plan = layers[layer]
+    expert_count = plan.num_experts
+    if expert_count <= 0:
+        return None
+    parallel = case.runtime.parallel
+    quant = case.model.quant.value_or(QuantSpec("bf16"))
+    terms = tuple(term for term in layer_weight_terms(plan, case.model) if term.category == "routed_expert")
+    ledger = op.execution.moe.assignment_ledger if op is not None else Slot.empty()
+    rows = ledger.value.rank_expert_rows if ledger.present else ()
+    ep = len(rows) or max(1, parallel.ep)
     active_override = _resolve_active_experts_from_op(op)
-    has_active = bool(active_override) or (rank_active is not None and any(rank_active))
-    if policy is None or policy.expert_ddr_ratio <= 0.0 or (valid_tokens <= 0 and not has_active):
-        return None
-    memory = _offload_memory_for(execution)
-    moe = _moe_geometry(execution.case, memory, max(1, int(valid_tokens)))
-    layer_info = next((item for item in moe["layers"] if item["layer"] == layer), None)
-    if layer_info is None:
-        return None
-    unit_ddr = float(
-        layer_info["one_expert_bytes_per_rank"]
-        * policy.expert_ddr_ratio
-        * (1.0 - policy.mtp_ffn_hit_rate)
-    )
-    if unit_ddr <= 0.0:
-        return None
-    stage_dies = tuple(getattr(execution, "stage_dies", {}).get((replica, stage), ()) or ())
-    rank_ddr_bytes: dict[int | None, float] | None = None
-    if rank_active is not None and stage_dies:
-        ep_map = _ep_rank_indices_for_stage(execution, replica, stage, stage_dies, len(rank_active))
-        rank_ddr_bytes = {
-            rank_id: float(rank_active[ep_idx]) * unit_ddr
-            for rank_id, ep_idx in ep_map.items()
-            if rank_active[ep_idx] > 0
-        }
-        if not rank_ddr_bytes:
-            return None
-        ddr_bytes = max(rank_ddr_bytes.values())
-    else:
-        active_experts = (
-            float(active_override)
-            if active_override is not None
-            else float(layer_info["active_experts_per_rank"])
+    active_count = round(active_override if active_override is not None else
+                         _active_experts_per_rank(expert_count, plan.top_k, valid_tokens, ep))
+    placement = ledger.value.expert_placement if ledger.present else "strided_ep"
+
+    def miss_bytes(rank: int) -> float:
+        experts: tuple[int, ...]
+        if ep > expert_count:
+            experts = (rank % expert_count,)
+        elif placement == "contiguous_ep":
+            quotient, remainder = divmod(expert_count, ep)
+            start = rank * quotient + min(rank, remainder)
+            experts = tuple(range(start, start + quotient + (rank < remainder)))
+        else:
+            experts = tuple(range(rank, expert_count, ep))
+        offloaded = _offloaded_experts(experts, policy.expert_ddr_ratio)
+        active = (tuple(expert for expert, count in zip(experts, rows[rank], strict=True) if count > 0)
+                  if rank < len(rows) else experts[:active_count])
+        misses = tuple(expert for expert in active if expert in offloaded)
+        # A hit retains the entire expert in the local working set.
+        misses = misses[round(len(misses) * policy.mtp_ffn_hit_rate):]
+        return sum(
+            term_bytes(replace(term, resident_count=Slot.of(1), expert_ids=(expert,)),
+                       quant, parallel, case.machine.ranks_per_node)
+            for expert in misses for term in terms
         )
-        ddr_bytes = float(active_experts) * unit_ddr
-        if ddr_bytes <= 0.0:
-            return None
+
+    stage_dies = execution.stage_dies.get((replica, stage), ())
+    ranks = _ep_rank_indices_for_stage(execution, replica, stage, stage_dies, ep)
+    by_ep = {rank: miss_bytes(rank) for rank in (set(ranks.values()) if ranks else {0})}
+    rank_ddr_bytes: dict[int | None, float] = {rank: by_ep[index] for rank, index in ranks.items()}
+    ddr_bytes = max(by_ep.values())
+    if ddr_bytes <= 0:
+        return None
     work = _host_ddr_work(
         execution, replica, stage, "h2d", ddr_bytes, rank_ddr_bytes=rank_ddr_bytes,
     )
     return _submit_offload_transfer(
-        execution.engine,
-        f"{prefix}:s{stage}.l{layer}:expert_ddr_offload",
-        work,
-        after=(input_ready,),
-        latency_us=policy.ddr_startup_latency_us("h2d"),
-        owner=f"replica:{replica}",
-        coupled=len(work) > 1,
+        execution.engine, f"{prefix}:s{stage}.l{layer}:expert_ddr_offload", work,
+        after=(input_ready,), latency_us=policy.ddr_startup_latency_us("h2d"),
+        owner=f"replica:{replica}", coupled=len(work) > 1,
     )

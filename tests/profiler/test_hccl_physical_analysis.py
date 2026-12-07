@@ -38,7 +38,9 @@
 from __future__ import annotations
 
 import sqlite3
+import sys
 import time
+from contextlib import closing, contextmanager
 from pathlib import Path
 from pathlib import Path as _ArchivePath
 
@@ -488,7 +490,7 @@ def test_real_glm45_golden_capture_hccl_alias_deduplicates_interval_union() -> N
 
 
 def test_reused_connection_id_join_is_sublinear_and_enforces_deadline(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path
 ) -> None:
     """Deliberate scalability/deadline probe: 4,000 calls sharing one connectionId."""
     db_path = tmp_path / "reused_conn.db"
@@ -532,28 +534,29 @@ def test_reused_connection_id_join_is_sublinear_and_enforces_deadline(
     assert all(ev.locator["task_join_status"] == "connection_and_interval" for ev in events)
     assert elapsed_s < 0.5
 
-    real_perf = time.perf_counter
-    tick = 0
+    from mindie_agent.profiler.sources.sources_db_comm import read_communication_events
+    from mindie_agent.profiler.sources.sources_db_schema import _columns, _text
 
-    def expired_perf() -> float:
-        nonlocal tick
-        tick += 1
-        return real_perf() + (1.0 if tick > 4 else 0.0)
-
-    monkeypatch.setattr('mindie_agent.profiler.sources.sources_db_comm.time.perf_counter', expired_perf)
-    with pytest.raises(ProfilerQueryError, match="exceeded"):
-        source.iter_window(win, max_rows=20_000, timeout_s=0.1)
+    with closing(sqlite3.connect(db_path)) as reader:
+        deadline = time.perf_counter() + 0.05
+        time.sleep(0.06)
+        with pytest.raises(ProfilerQueryError, match="reused_conn.db: query exceeded.*window 1"):
+            read_communication_events(
+                reader, schema_path=str(db_path), source_kind="ascend_pytorch_profiler_db",
+                tables=source.schema.tables, comm_table="COMMUNICATION_OP", task_table="TASK",
+                task_columns=_columns(reader, "TASK"), columns_fn=_columns, text_fn=_text,
+                strings={1: "hcom_allReduce_", 2: "COMMUNICATION"}, unresolved=[], window=win,
+                max_rows=20_000, stats=QueryStats("", "1"), deadline=deadline, timeout_s=0.05,
+            )
 
 
 @_archive_pytest.mark.archive_integration
 @_archive_pytest.mark.skipif(not (_ArchivePath(__file__).parent / "fixtures" / "profiler_core").exists(), reason='stripped Tier-3 archive fixture: fixtures/profiler_core')
 def test_competing_comm_ops_on_same_task_never_collapse_into_one_native_call(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path
 ) -> None:
     import copy
     import shutil
-
-    from mindie_agent.profiler.analyze.collective_readiness import read_collective_readiness
 
     real_db = REAL_GLM45_ROOT / "rank_0" / "ASCEND_PROFILER_OUTPUT" / "ascend_pytorch_profiler_0.db"
     db_copy = tmp_path / "glm_dup" / "rank_0" / "ASCEND_PROFILER_OUTPUT" / "ascend_pytorch_profiler_0.db"
@@ -676,6 +679,29 @@ def test_competing_comm_ops_on_same_task_never_collapse_into_one_native_call(
             results.append((dict(mapper.native_tracker.identity_counts), [r["implementation_correspondence"] for r in mapper.sample]))
         assert results[0] == results[1]
 
+
+@contextmanager
+def _observe_sql_execution(opener):
+    """Attach SQLite's read-only statement trace after production opens each connection."""
+    statements = []
+
+    def observe(frame, event, connection):
+        if event == "return" and frame.f_code is opener.__code__ and isinstance(connection, sqlite3.Connection):
+            connection.set_trace_callback(statements.append)
+
+    previous = sys.getprofile()
+    sys.setprofile(observe)
+    try:
+        yield statements
+    finally:
+        sys.setprofile(previous)
+
+
+def test_comm_child_row_cap_and_readiness_queries_preserve_task_ownership(tmp_path: Path) -> None:
+    from mindie_agent.profiler.analyze.collective_readiness import read_collective_readiness
+    from mindie_agent.profiler.sources.sources_db import _connect
+    from mindie_agent.profiler.sources.sql import open_readonly
+
     # 4. Child ownership query enforces max_rows budget without reading unbounded rows.
     child_db = tmp_path / "child_budget.db"
     ccon = sqlite3.connect(child_db)
@@ -727,26 +753,16 @@ def test_competing_comm_ops_on_same_task_never_collapse_into_one_native_call(
     scon.commit()
     scon.close()
 
-    from mindie_agent.profiler.sources import sql as sql_mod
-
-    real_open = sql_mod.open_readonly
-    post_open_sql: list[str] = []
-
-    def traced_open(*args, **kwargs):
-        conn = real_open(*args, **kwargs)
-        conn.set_trace_callback(post_open_sql.append)
-        return conn
-
-    monkeypatch.setattr('mindie_agent.profiler.analyze.collective_readiness.open_readonly', traced_open)
-    for r_windows in (None, [(10, 20)]):
-        post_open_sql.clear()
-        res = read_collective_readiness(tmp_path / "seq", source="db", windows=r_windows)
-        assert not any("busy_timeout" in stmt.lower() for stmt in post_open_sql)
+    for r_windows, expected in ((None, 2), ([(10, 20)], 1)):
+        with _observe_sql_execution(open_readonly) as statements:
+            res = read_collective_readiness(tmp_path / "seq", source="db", windows=r_windows)
+        assert any("FROM COMMUNICATION_OP" in stmt for stmt in statements)
+        assert not any("busy_timeout" in stmt.lower() for stmt in statements)
         assert "shared_connection_without_op_id" in res["limitations"]
+        assert len(res["calls"]) == expected
         for rcall in res["calls"]:
             assert rcall["observed_context"]["bound_task_global_id"] is None
             assert rcall["service_children"] == []
-    monkeypatch.undo()
 
     # 6. DbSource reuses TASK occurrence cache across chunks/windows; readiness distinguishes all_to_allv.
     cache_db = tmp_path / "cache" / "rank_0" / "ASCEND_PROFILER_OUTPUT" / "ascend_pytorch_profiler_0.db"
@@ -786,31 +802,20 @@ def test_competing_comm_ops_on_same_task_never_collapse_into_one_native_call(
     kcon.commit()
     kcon.close()
 
-    from mindie_agent.profiler.sources import sources_db as sdb_mod
-
-    orig_connect = sdb_mod._connect
-    src_sql: list[str] = []
-    monkeypatch.setattr(
-        sdb_mod,
-        "_connect",
-        lambda p, t: (c := orig_connect(p, t), c.set_trace_callback(src_sql.append))[0],
-    )
     cached_src = DbSource(probe_db(cache_db))
-    ev_w0, _ = cached_src.iter_window(Window(0, 6_000, step=0))
-    group_scans_w0 = [s for s in src_sql if "GROUP BY globalTaskId" in s]
-    assert len(group_scans_w0) == 1
-    src_sql.clear()
-    ev_w1, _ = cached_src.iter_window(Window(6_000, 11_000, step=1))
-    assert [s for s in src_sql if "GROUP BY globalTaskId" in s] == []
+    with _observe_sql_execution(_connect) as first_sql:
+        ev_w0, _ = cached_src.iter_window(Window(0, 6_000, step=0))
+    occurrence_query = "SELECT globalTaskId, COUNT(*) FROM TASK WHERE globalTaskId IS NOT NULL GROUP BY globalTaskId"
+    assert sum(stmt.startswith(occurrence_query) for stmt in first_sql) == 1
+    with _observe_sql_execution(_connect) as second_sql:
+        ev_w1, _ = cached_src.iter_window(Window(6_000, 11_000, step=1))
+    assert not any(stmt.startswith(occurrence_query) for stmt in second_sql)
     by_op = {e.locator["op_id"]: e for e in (*ev_w0, *ev_w1)}
     assert by_op["1"].locator["task_join_status"] == "connection_and_interval"
     assert by_op["1050"].locator["task_join_status"] == "unresolved_ambiguous_global_task_id"
-    monkeypatch.undo()
-
-    monkeypatch.setattr('mindie_agent.profiler.analyze.collective_readiness.open_readonly', traced_open)
-    post_open_sql.clear()
-    a2a_res = read_collective_readiness(tmp_path / "cache", source="db", windows=[(8, 48)])
-    assert len([s for s in post_open_sql if "FROM TASK" in s and "GROUP BY globalTaskId" in s]) == 1
+    with _observe_sql_execution(open_readonly) as readiness_sql:
+        a2a_res = read_collective_readiness(tmp_path / "cache", source="db", windows=[(8, 48)])
+    assert sum("FROM TASK" in stmt and "GROUP BY globalTaskId" in stmt for stmt in readiness_sql) == 1
     calls_4 = a2a_res["calls"]
     assert [c["operation"]["collective"] for c in calls_4] == [
         "all_to_allv", "all_to_all", "all_to_all", "all_to_allv"

@@ -22,7 +22,6 @@ from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
 
 import pytest
 from mindie_agent.coord import host_queue_remote as hqr
@@ -71,12 +70,11 @@ from mindie_agent.core.io import atomic_write_text
 from mindie_agent.core.sqlite import SqlitePolicy, open_database
 from mindie_agent.remote.api import JobAction, JobLifecycleState, RemoteJobRequest, RemoteJobState
 from mindie_agent.remote.ops_exec import remote_job
+from mindie_agent.remote.subreaper_daemon import default_run_dir, uds_call
 from mindie_agent.remote.target import get_job_state, machines_json_path
-from tests.remote.test_remote_ops import (
-    isolated_env as isolated_env,
-)
-from tests.remote.test_remote_ops import (
-    loopback_ssh as loopback_ssh,
+from tests.coord.test_coord_gang_container import (
+    install_ssh_fault_relay,
+    write_queue_probe_commands,
 )
 
 _ONE_CARD_A2_SMI = """\
@@ -131,32 +129,26 @@ def _make_local_hq(tmp_path: Path, mpath: Path, data_home: Path, hq_dir: Path) -
     )
 
 
-def _install_loopback_hardware_stubs(loopback_ssh: Path) -> None:
-    atomic_write_text(
-        loopback_ssh.with_name("npu-smi"),
-        f"#!/bin/sh\n[ \"$#\" -eq 1 ] && [ \"$1\" = info ] || exit 97\ncat <<'SMI'\n{_ONE_CARD_A2_SMI}SMI\n",
-        mode=0o755,
-    )
-    atomic_write_text(loopback_ssh.with_name("ss"), '#!/bin/sh\n[ "$#" -eq 1 ] && [ "$1" = -ltnH ]\n', mode=0o755)
-
-
 # ---------------------------------------------------------------------------
 # Item 2: Codex P1 #7 — Foreground `lease run` executes remotely on SSH host
 # ---------------------------------------------------------------------------
 @pytest.mark.tier1
-@pytest.mark.parametrize("stop_failure", [OSError("stop transport disconnected"), True], ids=["disconnect", "invalid-receipt"])
+@pytest.mark.parametrize("stop_failure", ["disconnect", "invalid-receipt"])
 def test_h1_foreground_lease_run_executes_remotely_and_stops_before_release(
-    tmp_path: Path, loopback_ssh: Path, stop_failure: object,
+    tmp_path: Path, loopback_ssh: Path, stop_failure: str,
 ) -> None:
     data = tmp_path / "data"
     mpath = machines_json_path()
     hq_dir = tmp_path / "hq"
-    upsert_machine(MachineRecord(alias="a3-remote", ssh_host="192.0.2.5", machine_type="A3"), path=mpath)
+    remote_machine = MachineRecord(alias="a3-remote", ssh_host="192.0.2.5", machine_type="A3")
+    upsert_machine(remote_machine, path=mpath)
     upsert_machine(MachineRecord(alias="local-dev", ssh_host="127.0.0.1", machine_type="A2"), path=mpath)
     hq = _make_local_hq(tmp_path, mpath, data, hq_dir)
 
     # The managed job's on-host helper probes hardware outside the local client's test hooks.
-    _install_loopback_hardware_stubs(loopback_ssh)
+    write_queue_probe_commands(loopback_ssh, _ONE_CARD_A2_SMI)
+    fault_path = install_ssh_fault_relay(loopback_ssh)
+    job_path = fault_path.with_name("interrupted-job")
 
     workload = [
         sys.executable, "-c",
@@ -169,45 +161,71 @@ def test_h1_foreground_lease_run_executes_remotely_and_stops_before_release(
     assert not status.is_error and status.payload["state"] == "completed"
     assert lookup_lease_entry(res.lease.lease_id, data_home=data).released_at
 
-    job_ids = []
-
-    def interrupt_wait(target: Any, job_id: str, *, timeout_s: float) -> Any:
-        job_ids.append((target, job_id))
-        assert get_job_state(job_id).state.value == "running"
-        raise KeyboardInterrupt
-
-    with (
-        patch.object(RemoteManagedJobBridge, "wait_with_receipt", side_effect=interrupt_wait),
-        pytest.raises(KeyboardInterrupt),
-    ):
+    fault_path.write_text("interrupt", encoding="utf-8")
+    with pytest.raises(KeyboardInterrupt):
         run_with_managed_lease("a3-remote", ["sleep", "20"], client=hq, data_home=data, cwd=str(tmp_path))
-    _, stopped_id = job_ids.pop()
+    stopped_id = job_path.read_text(encoding="utf-8")
     assert get_job_state(stopped_id).state.value == "killed"
     released = hq.status("a3-remote")["leases"]
     assert len(released) == 2 and {lease["state"] for lease in released} == {"released"}
 
-    stop_behavior = (
-        {"side_effect": stop_failure} if isinstance(stop_failure, OSError) else {"return_value": stop_failure}
-    )
-    with (
-        patch.object(RemoteManagedJobBridge, "wait_with_receipt", side_effect=interrupt_wait),
-        patch.object(RemoteManagedJobBridge, "stop", **stop_behavior),
-        pytest.raises(ManagedLeaseReleaseError) as exc_unc,
-    ):
-        run_with_managed_lease("a3-remote", ["sleep", "20"], client=hq, data_home=data, cwd=str(tmp_path))
-    assert int(exc_unc.value.exit_code) == int(ExitCode.UNCERTAIN)
-    target, job_id = job_ids.pop()
+    fault_path.write_text(f"interrupt-{stop_failure}", encoding="utf-8")
+    job_path.unlink()
+    target = machine_to_target_spec(remote_machine, cwd=str(tmp_path))
+    bridge = RemoteManagedJobBridge()
     try:
+        with pytest.raises(ManagedLeaseReleaseError) as exc_unc:
+            run_with_managed_lease("a3-remote", ["sleep", "20"], client=hq, data_home=data, cwd=str(tmp_path))
+        assert int(exc_unc.value.exit_code) == int(ExitCode.UNCERTAIN)
+        job_id = job_path.read_text(encoding="utf-8")
+        assert exc_unc.value.job_id == job_id
         active = [lease for lease in hq.status("a3-remote")["leases"] if lease["state"] == "active"]
         (lease,) = active
-        assert get_job_state(job_id).state.value == "running"
+        assert bridge.observe(target, job_id).state == "running"
         assert lookup_lease_entry(lease["lease_id"], data_home=data).released_at is None
     finally:
-        RemoteManagedJobBridge().stop(target, job_id)
+        fault_path.unlink()
+        if job_path.exists():
+            bridge.stop(target, job_path.read_text(encoding="utf-8"))
 
     local = run_with_managed_lease("local-dev", workload, client=hq, data_home=data)
     assert local.ok and local.released
     assert local.stdout.splitlines() == ["0", local.lease.lease_id]
+
+
+@pytest.mark.tier1
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Requires Linux pathname sockets")
+def test_foreground_lease_run_with_deep_remote_home_and_tmpdir(
+    tmp_path: Path, loopback_ssh: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data = tmp_path / "data"
+    machines_path = machines_json_path()
+    upsert_machine(MachineRecord(alias="a3-remote", ssh_host="192.0.2.5", machine_type="A3"), path=machines_path)
+    hq = _make_local_hq(tmp_path, machines_path, data, tmp_path / "hq")
+    write_queue_probe_commands(loopback_ssh, _ONE_CARD_A2_SMI)
+
+    home = tmp_path / ("home-" + "界" * 40)
+    remote_tmp = home / "tmp"
+    remote_tmp.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("TMPDIR", str(remote_tmp))
+    monkeypatch.delenv("MINDIE_SUBREAPER_RUN_DIR", raising=False)
+    sock_path = default_run_dir() / "daemon.sock"
+    assert len(os.fsencode(sock_path)) >= 108
+    assert len(os.fsencode(remote_tmp)) >= 108
+
+    try:
+        result = run_with_managed_lease(
+            "a3-remote", ("/usr/bin/printenv", "ASCEND_RT_VISIBLE_DEVICES"),
+            client=hq, data_home=data, cwd=str(tmp_path), timeout_s=20,
+        )
+        assert (result.ok, result.released, result.stdout) == (True, True, "0\n")
+        assert sock_path.is_socket()
+        (lease,) = hq.status("a3-remote")["leases"]
+        assert (lease["state"], lease["reason"]) == ("released", "released_clean")
+    finally:
+        if sock_path.is_socket():
+            uds_call(sock_path, {"op": "shutdown"}, timeout_s=2.0)
 
 
 @pytest.mark.tier1
@@ -216,7 +234,7 @@ def test_h1_background_lease_run_anchors_and_releases_through_real_subreaper(
     tmp_path: Path, loopback_ssh: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("MINDIE_COORD_SHARED_GROUP", raising=False)
-    _install_loopback_hardware_stubs(loopback_ssh)
+    write_queue_probe_commands(loopback_ssh, _ONE_CARD_A2_SMI)
     data = tmp_path / "data"
     mpath = machines_json_path()
     hq_dir = tmp_path / "hq"
@@ -238,10 +256,16 @@ def test_h1_background_lease_run_anchors_and_releases_through_real_subreaper(
         "print(os.environ['MINDIE_LEASE_ID'])\n"
         "print(os.environ['MINDIE_FENCE_TOKEN'], file=sys.stderr)\n"
     )
+    grant = hq.submit_acquire(
+        LeaseRequest(host_alias=machine.alias, owner="adoption", requested_devices=(0,), heartbeat_ttl_s=20.5),
+        machine=machine,
+    )
     result = run_with_managed_lease(
         machine.alias, (sys.executable, "-c", workload, str(finish)),
-        background=True, client=hq, data_home=data, cwd=str(tmp_path),
+        lease_id=grant.lease_id, owner="adoption", background=True, client=hq, data_home=data,
+        cwd=str(tmp_path), heartbeat_interval_s=0.25, timeout_s=12.5,
     )
+    assert (result.lease.lease_id, result.lease.fence_token) == (grant.lease_id, grant.fence_token)
     assert result.job_id is not None
     completed = False
     try:
@@ -261,10 +285,25 @@ def test_h1_background_lease_run_anchors_and_releases_through_real_subreaper(
         assert pid > 0 and ticks > 0 and boot and Path(lock_path).is_file()
         assert hqr.is_anchor_alive({"host_pid": pid, "start_ticks": ticks, "boot_id": boot, "lock_path": lock_path})
 
+        row_heartbeat = hq.status(machine)["leases"][0]["last_heartbeat_at"]
+        out = io.StringIO()
+        code = coord_main(
+            ["lease", "run", machine.alias, "--lease-id", grant.lease_id, "--owner", "adoption",
+             "--background", "--json", "--", "true"],
+            deps=CoordCliDeps(machines_path=mpath, data_home=data, host_queue_client=hq, stdout=out),
+        )
+        assert code == 1 and json.loads(out.getvalue())["error_code"] == "anchor_already_live"
+        assert len(hq.status(machine)["leases"]) == 1
+        stop_at = time.monotonic() + 4
+        while hq.status(machine)["leases"][0]["last_heartbeat_at"] <= row_heartbeat:
+            assert time.monotonic() < stop_at
+            time.sleep(0.05)
+
         atomic_write_text(finish, "finish\n")
-        code, stdout, stderr, state, drained, hooks = bridge.wait_with_receipt(target, result.job_id, timeout_s=10)
-        completed = state == "completed"
-        assert (code, state, drained) == (0, "completed", True)
+        observation = bridge.wait_with_receipt(target, result.job_id, timeout_s=10)
+        completed = observation.state == "completed"
+        assert (observation.exit_code, observation.state, observation.drained_clean) == (0, "completed", True)
+        stdout, stderr, hooks = observation.stdout, observation.stderr, observation.exit_hooks_receipt
         assert stdout.splitlines() == ["0", result.lease.lease_id]
         assert stderr.splitlines() == [str(result.lease.fence_token)]
         assert hooks is not None and hooks["job_id"] == result.job_id
@@ -272,9 +311,41 @@ def test_h1_background_lease_run_anchors_and_releases_through_real_subreaper(
         assert (hook["kind"], hook["status"], hook["effective_quiet"]) == ("hostqueue_release", "ok", True)
         (lease,) = hq.status(machine, lease_id=result.lease.lease_id)["leases"]
         assert lease["state"] == "released" and lease["reason"] == "released_clean"
+        db = open_database(hq_dir / "queue.sqlite3", policy=SqlitePolicy(create=False, readonly=True))
+        with closing(db):
+            event, = db.execute(
+                "SELECT detail_json FROM events WHERE lease_id = ? AND action = 'released'",
+                (result.lease.lease_id,),
+            ).fetchone()
+        assert json.loads(event)["quiet"] is hook["effective_quiet"]
     finally:
         if not completed:
             bridge.stop(target, result.job_id)
+
+
+@pytest.mark.tier1
+def test_lease_acquire_reports_pre_dispatch_ssh_refusal(tmp_path: Path, monkeypatch) -> None:
+    machines = tmp_path / "cfg" / "machines.json"
+    out = io.StringIO()
+    ssh = tmp_path / "ssh"
+    ssh.write_text(
+        "#!/bin/sh\nprintf '%s\\n' 'ssh: connect to host offline port 22: Connection refused' >&2\nexit 255\n",
+        encoding="utf-8",
+    )
+    ssh.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+    upsert_machine(MachineRecord(alias="offline", ssh_host="127.0.0.1"), path=machines)
+    rc = coord_main(
+        ["lease", "acquire", "offline", "--count", "1", "--json"],
+        deps=CoordCliDeps(machines_path=machines, data_home=tmp_path / "data", stdout=out),
+    )
+    report = json.loads(out.getvalue())
+    assert rc == ExitCode.PRECONDITION_DENIED
+    assert report["error_code"] == "ssh_connect_refused"
+    assert report["submission"] == "not_sent"
+    assert report["next"]["action"] == "retry_safe"
+    assert report["next"]["allow_blind_resubmit"] is True
+    assert "offline" in report["next"]["remediation"]
 
 
 @pytest.mark.tier1
@@ -336,11 +407,17 @@ def test_h1_host_queue_wait_loop_and_remote_probes_respect_deadline(
     occupied = client.submit_acquire(request)
     assert occupied.state == "active"
     calls = transport.call_count
-    waiter = client.submit_acquire(replace(request, wait_s=0.05))
-    assert waiter.state == "queued" and waiter.fence_token == 0
+    queued_nowait = client.submit_acquire(request)
+    assert queued_nowait.state == "queued" and queued_nowait.fence_token == 0
     assert transport.call_count == calls + 1
+    client.release("a2-0", lease_id=queued_nowait.lease_id, coordination_epoch=queued_nowait.coordination_epoch)
+
+    calls = transport.call_count
+    waiter = client.submit_acquire(replace(request, wait_s=0.05))
+    assert waiter.state == "released" and waiter.fence_token == 0
+    assert transport.call_count == calls + 2
     (persisted,) = client.status("a2-0", lease_id=waiter.lease_id)["leases"]
-    assert persisted["state"] == "queued"
+    assert persisted["state"] == "released"
     assert persisted["lease_id"] == waiter.lease_id
 
     # Run the standalone helper with real device commands. The per-device probe spends the budget.
@@ -714,7 +791,8 @@ def test_h1_fleet_probe_cann_topo_and_machine_record_persistence(tmp_path: Path)
         + _ONE_CARD_A2_SMI
         + "===NPU_SMI_RC===0\n"
         + "===DOCKER_PS===\n"
-        + "0123456789abcdef0123456789abcdef|mindie-dev|quay.io/ascend/vllm-ascend:v0.9-a2-cann8.1|Up 2 hours\n"
+        + "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef|mindie-dev|quay.io/ascend/vllm-ascend:v0.9-a2-cann8.1|Up 2 hours\n"
+        + "===DOCKER_PS_RC===0\n"
         + "===SYS===\n64\n0.50 0.40 0.30 1/100 99\nMemTotal: 268435456 kB\nMemAvailable: 200000000 kB\n"
         + "===CANN_INFO===\nVersion=8.1.RC1\nDRIVER_READY=1\n"
         + "===NPU_TOPO===\nNPU0  NPU1\nNPU0  X     HCCS\nNPU1  HCCS  X\n"
@@ -851,10 +929,13 @@ def test_fleet_scan_reports_incomplete_coverage_before_authoritative_misses(tmp_
     class PerHostTransport:
         def invoke(self, machine, *, payload, host_state_dir, request, timeout_s):
             directory = str(tmp_path / machine.alias)
-            return real.invoke(
+            response = real.invoke(
                 machine, payload=payload, host_state_dir=directory,
                 request={**request, "host_state_dir": directory}, timeout_s=timeout_s,
             )
+            if "host_state_dir" in response:
+                response["host_state_dir"] = host_state_dir
+            return response
 
     broken = tmp_path / "node-b" / "queue.sqlite3"
     broken.parent.mkdir()
@@ -920,11 +1001,129 @@ def test_managed_dispatch_requires_matching_typed_preparation(tmp_path, backgrou
         def go(self, *_):
             pytest.fail("An invalid preparation must never reach dispatch")
 
-    with pytest.raises(HostQueueError) as invalid:
+    with pytest.raises(ManagedLeaseReleaseError) as invalid:
         run_with_managed_lease(
             "a2-0", ["python3", "-V"], background=background, client=hq,
             subreaper_bridge=InvalidPreparation(), data_home=data,
         )
-    assert invalid.value.error_code == "invalid_prepared_job_receipt"
+    assert invalid.value.error_code == "LEASE_RELEASE_UNCERTAIN"
+    assert invalid.value.job_id
     (lease,) = hq.status("a2-0")["leases"]
-    assert lease["state"] == "released" and lease["reason"] == "released_clean"
+    assert lease["state"] == "active"
+
+
+@pytest.mark.tier1
+def test_cli_release_held_and_heartbeat_ttl_are_queue_authoritative(tmp_path: Path) -> None:
+    data_home = tmp_path / "data"
+    path = tmp_path / "machines.json"
+    machine = MachineRecord(alias="a2", ssh_host="192.0.2.15")
+    upsert_machine(machine, path=path)
+    transport = LocalHostQueueTransport(
+        test_hooks={"_test_npu_smi_text": _ONE_CARD_A2_SMI, "_test_listening_ports": []},
+        python_executable=sys.executable,
+    )
+    hq = HostQueueClient(
+        registry=load_machines(path=path), transport=transport, host_state_dir=str(tmp_path / "queue"),
+        data_home=data_home,
+    )
+
+    def cli(*args):
+        out = io.StringIO()
+        code = coord_main(list(args) + ["--json"], deps=CoordCliDeps(
+            machines_path=path, data_home=data_home, host_queue_client=hq, stdout=out,
+        ))
+        return code, json.loads(out.getvalue())
+
+    code, result = cli("lease", "acquire", "a2", "--devices", "0", "--service-port", "auto", "--ttl", "30.25")
+    assert code == 0
+    granted = result["receipt"]
+    lease_id = granted["lease_id"]
+    for action, args in (("renew", ("--ttl", "90.375")), ("heartbeat", ())):
+        code, result = cli("lease", action, lease_id, *args)
+        assert code == 0
+        assert result["command"] == "lease heartbeat"
+        assert result["receipt"]["fence_token"] == granted["fence_token"]
+        assert "." in result["receipt"]["expires_at"]
+    code, result = cli("lease", "status", lease_id)
+    assert code == 0
+    (lease,) = result["leases"]
+    assert lease["heartbeat_ttl_s"] == 90.375 and lease["ttl_elapsed"] is False
+    assert lease["expires_at"] - lease["last_heartbeat_at"] == 90.375
+
+    transport._test_hooks["_test_listening_ports"] = granted["service_ports"]
+    code, result = cli("lease", "release", lease_id, "--quiet")
+    assert code == 1 and not result["ok"] and result["error_code"] == "orphaned_busy"
+    assert result["receipt"]["resources_released"] is False
+    assert result["receipt"]["service_ports"] == granted["service_ports"]
+    assert result["receipt"]["busy_evidence"]["ports"] is True
+    assert cli("lease", "list", "--active-only")[1]["leases"] == []
+    assert cli("lease", "list")[1]["leases"][0]["state"] == "orphaned_busy"
+
+    transport._test_hooks["_test_listening_ports"] = []
+    for args in (("--settle",), ("--quiet",)):
+        code, result = cli("lease", "release", lease_id, *args)
+        assert code == 0 and result["receipt"]["resources_released"] is True
+        assert result["receipt"]["fence_token"] == granted["fence_token"]
+
+
+@pytest.mark.tier1
+@pytest.mark.parametrize("missing_evidence", ["drain", "exit_code", "hook", "fence", None])
+def test_foreground_requires_positive_cleanup_even_with_terminal_queue(
+    tmp_path: Path, missing_evidence: str | None,
+) -> None:
+    from mindie_agent.coord.lease_manager import ManagedJobObservation
+
+    data = tmp_path / "data"
+    path = tmp_path / "machines.json"
+    machine = MachineRecord(alias="a2", ssh_host="192.0.2.16")
+    upsert_machine(machine, path=path)
+    hq = _make_local_hq(tmp_path, path, data, tmp_path / "queue")
+
+    class EvidenceBridge:
+        def prepare(self, target, spec):
+            assert spec.lease_attachment is None and not spec.exit_hooks
+            return RemoteJobState(spec.job_id, target.host, JobLifecycleState.PREPARED)
+
+        def go(self, target, job_id, env, attachment, hooks):
+            self.hook = hooks[0]
+            self.release = hq.release(
+                machine, lease_id=attachment.lease_id, fence_token=attachment.fence_token,
+                coordination_epoch=attachment.coordination_epoch,
+            )
+
+        def wait_with_receipt(self, target, job_id, *, timeout_s):
+            fence = self.release.fence_token + (missing_evidence == "fence")
+            hooks = {
+                "job_id": job_id, "drained_clean": True,
+                "hooks": [{
+                    "hook_id": self.hook.hook_id, "kind": "hostqueue_release", "status": "ok",
+                    "detail": json.dumps({
+                        "ok": True, "host_state_dir": hq.host_state_dir,
+                        "coordination_epoch": self.release.coordination_epoch,
+                        "lease": {"lease_id": self.release.lease_id, "fence_token": fence, "state": "released"},
+                    }),
+                }],
+            }
+            return ManagedJobObservation.from_wire({
+                "job_id": job_id, "state": "failed",
+                "exit_code": None if missing_evidence == "exit_code" else 7,
+                "drained_clean": None if missing_evidence == "drain" else True,
+                "exit_hooks_receipt": None if missing_evidence == "hook" else hooks,
+            })
+
+    out = io.StringIO()
+    code = coord_main(
+        ["lease", "run", "a2", "--json", "--", "false"],
+        deps=CoordCliDeps(machines_path=path, data_home=data, host_queue_client=hq, stdout=out,
+                          subreaper_bridge=EvidenceBridge()),
+    )
+    result = json.loads(out.getvalue())
+    assert result["ok"] is False and result["job_id"]
+    assert result["receipt"]["state"] == "active"
+    if missing_evidence:
+        assert code == 11 and result["error_code"] == "LEASE_RELEASE_UNCERTAIN"
+        assert result["released"] is False and result["allow_blind_resubmit"] is False
+    else:
+        assert code == 1 and result["exit_code"] == 7
+        assert result["released"] is True and result["drained_clean"] is True
+        assert result["release_receipt"]["resources_released"] is True

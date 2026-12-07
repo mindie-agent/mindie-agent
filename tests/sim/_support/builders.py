@@ -20,6 +20,7 @@
 """
 from __future__ import annotations
 
+from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.schema.model_types import QuantSpec
 from mindie_agent.sim.schema.case import Case, Software
 from mindie_agent.sim.schema.compute_arch import ComputeArchSpec
@@ -51,7 +52,7 @@ def device(
     clock_hz: float = DEFAULT_CLOCK_HZ,
     package: int = 0,
 ) -> Device:
-    arch = ComputeArchSpec(clock_hz=float(clock_hz))
+    arch = ComputeArchSpec(clock_hz=Slot.of(float(clock_hz)))
     return Device(
         rank=rank,
         memory_bytes=int(memory_bytes),
@@ -65,7 +66,7 @@ def device(
         buffers=(("l2", int(l2_bytes)), ("ub", DEFAULT_UB_BYTES)),
         compute_arch=arch,
         physical_mechanisms=default_physical_mechanisms(
-            l2_capacity_bytes=int(l2_bytes), compute_arch=arch,
+            l2_capacity_bytes=int(l2_bytes), compute_arch=Slot.of(arch),
         ),
         launch_us=0.0,
     )
@@ -126,7 +127,7 @@ def dense_model(layers: int = 2, **overrides) -> ModelSpec:
         attention="gqa",
         ffn="dense",
         layer_plans=tuple(dense_layer(index) for index in range(layers)),
-        quant=QuantSpec("bf16"),
+        quant=Slot.of(QuantSpec("bf16")),
     )
     values.update(overrides)
     return ModelSpec(**values)
@@ -191,7 +192,7 @@ def linear_model(kind: str = "kda", layers: int = 2) -> ModelSpec:
         attention=kind,
         ffn="dense",
         layer_plans=tuple(linear_layer(index, kind) for index in range(layers)),
-        quant=QuantSpec("bf16"),
+        quant=Slot.of(QuantSpec("bf16")),
     )
 
 
@@ -209,7 +210,7 @@ def view(
     proposal: int = 0,
     padding: bool = False,
 ) -> RequestView:
-    return RequestView(
+    return RequestView.create(
         request_id,
         int(q_len),
         int(context),

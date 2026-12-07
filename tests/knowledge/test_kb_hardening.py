@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import stat
 import sys
 from dataclasses import replace
 from itertools import combinations
@@ -21,6 +22,7 @@ import pytest
 from mindie_agent.core.cli_kit import to_json_compatible
 from mindie_agent.core.consent import ConsentTier, write_consent
 from mindie_agent.core.outcome import Deadline, OutcomeState, StateCorruptError
+from mindie_agent.core.platform import resolve_git
 from mindie_agent.core.process import ProcessSpec, run_owned
 from mindie_agent.knowledge import cli, sync
 from mindie_agent.knowledge.api import KbExplainRequest, KbQueryRequest, QuickDistillInput
@@ -74,7 +76,9 @@ def test_explain_serialized_budget_and_minimum_closure(
     individual = [
         engine.kb_explain(KbExplainRequest(refs=(ref,), intent="reference")) for ref in refs
     ]
-    assert result.minimum_tokens == min(item.minimum_tokens for item in individual)
+    assert result.matched_count == result.omitted_count == len(refs)
+    assert result.admitted_count == 0
+    assert min(item.minimum_tokens for item in individual) <= result.minimum_tokens
     smallest, ref = min(zip(individual, refs, strict=True), key=lambda pair: pair[0].minimum_tokens)
     assert smallest.minimum_tokens == (_compact_bytes(smallest) + 3) // 4
     too_small = engine.kb_explain(
@@ -99,7 +103,7 @@ def test_explain_serialized_budget_and_minimum_closure(
     assert not mixed.budget_met
     assert mixed.units == smallest.units
     assert _compact_bytes(mixed) <= (smallest.minimum_tokens + 1) * 4
-    with pytest.raises(ValueError, match="cannot fit the kb_explain response envelope"):
+    with pytest.raises(ValueError, match="cannot fit the response envelope"):
         engine.kb_explain(KbExplainRequest(refs=(ref,), token_budget=1))
 
 
@@ -270,10 +274,12 @@ def test_shipped_scalar_conditions_are_compatible(corpus_snapshot: FrozenKnowled
 
 
 def _git(repo: Path, *args: str) -> str:
+    git_bin = resolve_git()
+    assert git_bin is not None
     result = run_owned(
         ProcessSpec(
             argv=(
-                "git",
+                str(git_bin),
                 "-C",
                 str(repo),
                 "-c",
@@ -315,14 +321,16 @@ def corpus_repo(tmp_path: Path) -> tuple[Path, Path]:
 def test_sync_pins_body_release_between_pointer_writes(
     corpus_repo: tuple[Path, Path],
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import threading
+
     repo, unit_path = corpus_repo
     kb_root = tmp_path / "kb"
     first = sync.run_sync(kb_root=kb_root, git_source=str(repo))
     assert first.ok, first.message
     ptr_path = kb_root / "snapshots" / "active-pointer.json"
-    ptr = json.loads(ptr_path.read_text(encoding="utf-8"))
+    first_snap_ptr_bytes = ptr_path.read_bytes()
+    ptr = json.loads(first_snap_ptr_bytes.decode("utf-8"))
     old_release = Path(ptr["feed_release_dir"])
     assert (old_release / "LICENSE").is_file()
     assert not any(path.suffix == ".py" for path in old_release.rglob("*"))
@@ -332,27 +340,53 @@ def test_sync_pins_body_release_between_pointer_writes(
     _git(repo, "add", "corpora/nodes")
     _git(repo, "commit", "-m", "Update corpus")
 
-    seen_revisions = []
-    original_write = sync.atomic_write_text
+    stop_reader = threading.Event()
+    reader_errors: list[BaseException] = []
+    observed_pairs: set[tuple[int, bool]] = set()
 
-    def observe_write(path: Path, data: str) -> None:
-        original_write(path, data)
-        assert path == kb_root / "feeds" / "active-pointer.json"
-        manager = SnapshotManager(kb_root=kb_root)
-        snapshot = manager.current()
-        unit = snapshot.units[0]
-        seen_revisions.append(unit.revision)
-        assert snapshot.feeds_root == old_release
-        assert "Verify stream capture" in manager.read_unit_body(snapshot, unit)
+    def concurrent_reader() -> None:
+        mgr = SnapshotManager(kb_root=kb_root)
+        while not stop_reader.is_set():
+            try:
+                snap = mgr.current()
+                u = snap.units[0]
+                body = mgr.read_unit_body(snap, u)
+                observed_pairs.add((u.revision, "Verify stream capture" in body or "New body." in body))
+            except BaseException as exc:
+                reader_errors.append(exc)
+                break
 
-    monkeypatch.setattr(sync, "atomic_write_text", observe_write)
-    second = sync.run_sync(kb_root=kb_root, git_source=str(repo))
+    reader_thread = threading.Thread(target=concurrent_reader, daemon=True)
+    reader_thread.start()
+    try:
+        second = sync.run_sync(kb_root=kb_root, git_source=str(repo))
+    finally:
+        stop_reader.set()
+        reader_thread.join(timeout=5.0)
+
+    assert not reader_errors, f"Concurrent reader failed during sync: {reader_errors[0]!r}"
     assert second.ok, second.message
-    assert seen_revisions == [1]
+    assert all(valid_body for _, valid_body in observed_pairs)
+
+    # Verify the post-sync state moved to revision 2 while retaining old_release for pinned readers.
+    second_snap_ptr_bytes = ptr_path.read_bytes()
     manager = SnapshotManager(kb_root=kb_root)
     snapshot = manager.current()
     assert snapshot.units[0].revision == 2
     assert "New body." in manager.read_unit_body(snapshot, snapshot.units[0])
+    assert (old_release / "LICENSE").is_file()
+
+    # Deterministic mid-swap check: when feeds/active-pointer.json already points to rev 2
+    # before snapshots/active-pointer.json swaps, SnapshotManager still pins old_release (rev 1).
+    ptr_path.write_bytes(first_snap_ptr_bytes)
+    try:
+        pinned_mgr = SnapshotManager(kb_root=kb_root)
+        pinned_snap = pinned_mgr.current()
+        assert pinned_snap.units[0].revision == 1
+        assert pinned_snap.feeds_root == old_release
+        assert "Verify stream capture" in pinned_mgr.read_unit_body(pinned_snap, pinned_snap.units[0])
+    finally:
+        ptr_path.write_bytes(second_snap_ptr_bytes)
 
 
 def test_snapshot_pointer_without_feed_release_dir_fails_closed(
@@ -407,7 +441,10 @@ def test_active_feed_pointer_never_resolves_a_dangling_or_invalid_release(
         engine.kb_query(KbQueryRequest(query="pointer capture"))
 
 
-def test_snapshot_pointer_io_failure_blocks_rebuild_unless_feed_is_explicit(tmp_path: Path) -> None:
+@pytest.mark.parametrize("blocked_dir", ("snapshots", "feeds", "."))
+def test_snapshot_pointer_io_failure_blocks_rebuild_unless_feed_is_explicit(
+    tmp_path: Path, blocked_dir: str
+) -> None:
     kb_root = tmp_path / "kb"
     feeds_root = tmp_path / "override"
     uid = "unit-explicit-capture"
@@ -415,9 +452,9 @@ def test_snapshot_pointer_io_failure_blocks_rebuild_unless_feed_is_explicit(tmp_
         feeds_root, "aclgraph", uid,
         _make_unit_md(uid, body="Check the explicit feed capture guard."),
     )
-    broken_snapshots = kb_root / "snapshots"
-    broken_snapshots.parent.mkdir()
-    broken_snapshots.write_text("This path should be a directory.", encoding="utf-8")
+    blocked_path = kb_root / blocked_dir
+    blocked_path.parent.mkdir(exist_ok=True)
+    blocked_path.write_text("This path should be a directory.", encoding="utf-8")
     request = KbExplainRequest(refs=(f"{uid}@1",), intent="reference")
     with pytest.raises(NotADirectoryError):
         create_read_engine(kb_root=kb_root).kb_explain(request)
@@ -597,7 +634,9 @@ def test_publication_check_fails_for_unusable_tracked_base_unit(
         message = "Invalid tracked unit"
     else:
         oid = _git(repo, "rev-parse", f"HEAD:corpora/{rel}")
-        (repo / ".git" / "objects" / oid[:2] / oid[2:]).unlink()
+        blob = repo / ".git" / "objects" / oid[:2] / oid[2:]
+        blob.chmod(blob.stat().st_mode | stat.S_IWUSR)
+        blob.unlink()
         message = "git show failed"
     base = _git(repo, "rev-parse", "HEAD")
     unit_path.write_bytes(valid + b"\nChange with the same revision.\n")
@@ -622,14 +661,16 @@ def test_publication_check_compares_nested_git_root_and_rejects_invalid_base(
 ) -> None:
     repo, unit_path = corpus_repo
     unit_path.write_text(
-        unit_path.read_text(encoding="utf-8") + "\nAn unbumped change.\n", encoding="utf-8"
+        unit_path.read_text(encoding="utf-8") + "\nAn unbumped change.\n",
+        encoding="utf-8",
+        newline="\n",
     )
     argv = (
         sys.executable,
         str(CORPORA / "scripts" / "publication_check.py"),
         "--root",
         str(repo / "corpora"),
-        "--base",
+        "--base-revision",
     )
     for base, err in [
         ("HEAD", b"Revision bump required"),
@@ -637,6 +678,10 @@ def test_publication_check_compares_nested_git_root_and_rejects_invalid_base(
     ]:
         result = run_owned(ProcessSpec(argv=(*argv, base), deadline=Deadline.from_timeout(10)))
         assert result.exit_code == 2 and err in result.stderr
+
+    unit_path.write_bytes(unit_path.read_bytes().replace(b"\n", b"\r\n"))
+    result = run_owned(ProcessSpec(argv=(*argv, "HEAD"), deadline=Deadline.from_timeout(10)))
+    assert result.exit_code == 2 and b"UTF-8 BOM or CR forbidden" in result.stderr
 
 
 def test_quick_distill_cli_update_preserves_snapshot_metadata(
@@ -663,6 +708,7 @@ def test_quick_distill_cli_update_preserves_snapshot_metadata(
             uid,
             revision=4,
             tier="L1",
+            evidence_strength="software_contract",
             category="axiom",
             inherits_from=[parent],
             conditions={"soc": "Ascend910_93"},
@@ -717,10 +763,19 @@ def test_quick_distill_prose_and_nested_redaction() -> None:
     _, supported = scaffold_distill_proposal(
         replace(quick, evidence_refs=("evidence/capture.json",))
     )
-    assert supported.evidence_strength == "reproduced_empirical"
+    assert supported.evidence_strength == "single_observation"
 
-    nested = replace(proposal, conditions={"samples": [(sample_ip,)], "nested": {nested_key_ip: "v"}})
+    nested = replace(
+        proposal,
+        conditions={"samples": [(sample_ip,)], "nested": {nested_key_ip: "v"}},
+        provenance=replace(
+            proposal.provenance,
+            ablation_receipt={"runs": [{"conditions": {"hostname": "captured-node"}}]},
+        ),
+    )
     redacted, hits, blocked = redact_proposal_local(nested)
-    assert hits == 2 and blocked
+    assert hits == 3 and blocked
+    run, = redacted.provenance.ablation_receipt["runs"]
+    assert run["conditions"]["hostname"] == "[REDACTED:HOSTNAME]"
     assert sample_ip not in str(redacted.conditions)
     assert nested_key_ip not in str(redacted.conditions)

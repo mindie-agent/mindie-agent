@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import io
 import json
-import shutil
+import os
 from pathlib import Path
 
 import pytest
@@ -25,10 +25,13 @@ from mindie_agent.mcp.server import create_server
 
 
 @pytest.mark.tier1
-def test_w3_mcp_server_sweep_truncated_and_broken_pipe(tmp_path: Path) -> None:
+def test_w3_mcp_server_sweep_truncated_and_broken_pipe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     # 1. _run_update_check calls sweep_trash without invalid min_age_s kwarg.
     trash_dir = tmp_path / "runtime" / ".trash"
     trash_dir.mkdir(parents=True)
+    monkeypatch.setenv("MINDIE_OFFLINE", "1")
     srv = create_server(in_stream=io.BytesIO(), out_stream=io.BytesIO(), data_home=tmp_path, enable_update_check=False)
     srv._run_update_check(tmp_path, tmp_path / "cache")
 
@@ -39,17 +42,21 @@ def test_w3_mcp_server_sweep_truncated_and_broken_pipe(tmp_path: Path) -> None:
     assert srv_trunc.serve() == 1
 
     # 3. Broken output pipe during tool execution exits non-zero (1).
-    class _BrokenOut(io.BytesIO):
-        def write(self, data: object) -> int:
-            raise BrokenPipeError("closed")
-
-    class _StubExec:
-        def execute(self, op: m.KernelOp, ctx: object) -> m.KbResult:
-            return m.KbResult(getattr(ctx, "op_id", "op"), {})
-
-    call_line = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "kb_query", "arguments": {"query": "x"}}}).encode() + b"\n"
-    srv_broken = create_server(in_stream=io.BytesIO(call_line), out_stream=_BrokenOut(), executor=_StubExec(), data_home=tmp_path, enable_update_check=False)
-    assert srv_broken.serve() == 1
+    call_line = json.dumps({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "kb_query", "arguments": {"query": "aclgraph"}},
+    }).encode() + b"\n"
+    reader_fd, writer_fd = os.pipe()
+    os.close(reader_fd)
+    receipts: list[m.KernelResult] = []
+    with os.fdopen(writer_fd, "wb", buffering=0) as out:
+        srv_broken = create_server(
+            cli_host="dsh", in_stream=io.BytesIO(call_line), out_stream=out,
+            on_receipt=receipts.append, data_home=tmp_path, enable_update_check=False, eof_drain_s=10.0,
+        )
+        assert srv_broken.serve() == 1
+    [receipt] = receipts
+    assert isinstance(receipt, m.KbResult)
 
 
 @pytest.mark.tier1
@@ -71,12 +78,8 @@ def test_w3_mcp_search_filters_and_codex_shell(remote_kernel, tmp_path: Path) ->
         "Query": "MCPRouter", "SearchPath": str(tmp_path), "MatchPerLine": False,
         "Includes": ["server.py", "router.py"], "Excludes": ["server.py"],
     })
-    if shutil.which("rg") is not None:
-        assert result["isError"] is False
-        assert json.loads(result["content"][0]["text"])["files"] == ["router.py"]
-    else:
-        assert result["isError"] is True
-        assert json.loads(result["content"][0]["text"])["error_code"] == "grep_dependency_unavailable"
+    assert result["isError"] is False
+    assert json.loads(result["content"][0]["text"])["files"] == ["router.py"]
 
     shell = tmp_path / "record-shell"
     shell.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n', encoding="utf-8")
@@ -197,10 +200,17 @@ def test_w3_patrol_004_kb_query_invalid_node_prefix_and_readonly_error_honesty()
 def test_mcp_probe_campaign_summary_clean_wal_readonly_zero_sidecars(
     tmp_path: Path,
 ) -> None:
-    import os
     from mindie_agent.mcp.server import _probe_campaign_summary
     from mindie_agent.workflows import kernel as wf_kernel
-    from mindie_agent.workflows.api import CampaignSpec, StageSpec, UnitExecutionResult, UnitState, WorkflowRunOptions, WorkflowType, WorkUnitSpec
+    from mindie_agent.workflows.api import (
+        CampaignSpec,
+        StageSpec,
+        UnitExecutionResult,
+        UnitState,
+        WorkflowRunOptions,
+        WorkflowType,
+        WorkUnitSpec,
+    )
 
     state_dir = tmp_path / "wf_state"
     spec = CampaignSpec(
@@ -232,3 +242,43 @@ def test_mcp_probe_campaign_summary_clean_wal_readonly_zero_sidecars(
         assert not (cdir / "campaign.sqlite3-wal").exists()
     finally:
         os.chmod(cdir, 0o755)
+
+
+@pytest.mark.tier0
+def test_xray08_mcp_per_tool_schemas_and_default_calls_within_450_bytes() -> None:
+    """XRAY-08: Every MCP tool schema across all 6 dialects and default/error calls stay <= 450 B."""
+    from mindie_agent.mcp.schemas import build_tool_schemas
+
+    for family, dialect in (
+        ("canonical", "canonical"),
+        ("canonical", "opencode"),
+        ("codex", "codex"),
+        ("claude_wb", "cc"),
+        ("agy", "agy"),
+        ("kimi", "kimi"),
+    ):
+        for surface in ("all", "workflow", "all,workflow"):
+            tools = build_tool_schemas(family, dialect, surface=surface, expose_admin=False)  # type: ignore[arg-type]
+            for tool in tools:
+                encoded = json.dumps(tool, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                assert len(encoded) <= 450, f"{family}/{dialect}/{surface}/{tool['name']}={len(encoded)} B"
+                for prop_name, prop_schema in tool["inputSchema"]["properties"].items():
+                    if prop_schema.get("type") == "array":
+                        assert "items" in prop_schema, f"{family}/{dialect}/{tool['name']}.{prop_name} missing items"
+
+    router = MCPRouter()
+    router.bind_session(resolve_host_session(cli_host="dsh"))
+    for name, args in (
+        ("kb_query", {"query": "OOM"}),
+        ("kb_query", {"query": "OOM", "navigation_only": True}),
+        ("kb_explain", {"refs": []}),
+        ("kb_explain", {}),
+        ("kb_explain", {"refs": ["nonexistent"]}),
+        ("remote_glob", {"pattern": "*.py"}),
+        ("remote_ls", {"path": "/tmp"}),
+        ("nonexistent", {}),
+        ("remote_job", {"action": "list"}),
+    ):
+        resp = router.call_tool(name, args)
+        text = resp["content"][0]["text"]
+        assert len(text.encode("utf-8")) <= 450, f"{name}({args})={len(text.encode('utf-8'))} B: {text}"

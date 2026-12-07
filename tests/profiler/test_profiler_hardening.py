@@ -10,17 +10,19 @@
 
 from __future__ import annotations
 
+import errno
 import importlib
 import json
 import os
 import shlex
+import sqlite3
 import sys
 import threading
 import time
 import tracemalloc
 from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
-from types import SimpleNamespace
 
 import pytest
 from mindie_agent import profiler
@@ -46,7 +48,9 @@ from mindie_agent.profiler.sources import sources_trace_stream as trace
 from mindie_agent.profiler.sources.assets import write_json_atomic
 from mindie_agent.profiler.sources.events import ProfilerQueryError, ProfilerSchemaError
 from mindie_agent.profiler.sources.sql import run_sql
+from mindie_agent.remote.api import JobLifecycleState, JobOutputChunk
 from mindie_agent.workflows import profile_capture
+from mindie_agent.workflows.api import UnitContext, WorkUnitSpec
 
 pytestmark = pytest.mark.tier1
 
@@ -143,6 +147,14 @@ def test_rollup_requires_attributed_cross_rank_skew_and_projects_c7_fields():
     assert [row["code"] for row in rollup()["anomalies"]] == ["memory"]
 
 
+@pytest.mark.parametrize("prefix", ["/home", "/Users"])
+def test_rollup_redacts_local_account_from_trace_dir(prefix):
+    summary = summarize_profiler_report_to_rollup(
+        {}, trace_dir=f"{prefix}/local-audit-account/traces/run", host="local", location="local", top_n=1,
+    )
+    assert summary["trace_dir"] == f"{prefix}/[REDACTED:USER]/traces/run"
+
+
 def test_rollup_preserves_top_three_positive_impacts_within_4_kib():
     name = "FlashAttention_" + "kernel_variant_" * 8
     report = {
@@ -205,10 +217,10 @@ def test_inplace_auto_step_fallback_matches_the_remote_worker(tmp_path):
     assert "--full-range" in commands[-1]
 
 
-def test_transformer_operator_patterns_drive_semantic_breakdown_and_layer_count(tmp_path):
+def test_transformer_operator_patterns_drive_semantic_breakdown_without_forward_endpoints(tmp_path):
     csv_path = tmp_path / "kernel_details.csv"
-    layer = ("Pow", "ReduceMean", "Add", "Rsqrt", "Mul", "MatMul", "MatMul", "MatMul",
-             "BatchMatMul", "Softmax", "BatchMatMul", "MatMul", "OpaqueKernel")
+    layer = ("RmsNorm", "ReduceMean", "Add", "Rsqrt", "Mul", "MatMul", "MatMul", "MatMul",
+             "BatchMatMul", "FlashAttentionScore", "BatchMatMul", "MatMul", "OpaqueKernel")
     csv_path.write_text(
         "Name,Type,Accelerator Core,Start Time(us),Duration(us),Stream ID,Task ID\n"
         + "".join(
@@ -221,11 +233,12 @@ def test_transformer_operator_patterns_drive_semantic_breakdown_and_layer_count(
     blocks = {row["block"]: row for row in report["semantic_block_breakdown"]}
     assert blocks["Attention"]["busy_union_ms_p50"] > 0
     assert blocks["Norm"]["busy_union_ms_p50"] > 0
-    assert blocks["Unclassified"]["share_of_busy_pct"] < 20
-    assert 80 < report["classified_pct"] < 100
-    assert report["layer_count"] == report["model_structure"]["layer_count"] == 4
-    assert len(report["per_layer_breakdown"]) == 4
-    assert all({"Attention", "Norm"} <= row["blocks"].keys() for row in report["per_layer_breakdown"])
+    assert blocks["Unclassified"]["share_of_busy_pct"] == pytest.approx(800 / 13)
+    assert report["classified_pct"] == pytest.approx(1100 / 13)
+    assert report["layer_count"] is report["model_structure"]["layer_count"] is None
+    assert report["complete_forward_count"] == 0
+    assert report["unsliceable_reason"] == "no_complete_layer"
+    assert report["per_layer_breakdown"] == []
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux worker enforces the RSS ceiling")
@@ -256,48 +269,89 @@ def test_cli_streaming_reducer_keeps_exact_totals_under_worker_rss_ceiling(tmp_p
     assert hotspot["distribution_sample_count"] < hotspot["complete_call_count"] == count
 
 
+@pytest.mark.skipif(os.name != "posix", reason="the msprof recorder uses an executable shebang")
 @pytest.mark.parametrize("host", ["local", "a3-worker"])
-@pytest.mark.parametrize("capture_exit", [0, 3])
-def test_capture_bounds_export_with_remaining_outer_budget(tmp_path, monkeypatch, host, capture_exit):
-    clock = [100.0]
-    seen = []
+@pytest.mark.parametrize(("capture_exit", "slow_export"), [(0, False), (0, True), (3, False)])
+def test_capture_bounds_export_with_remaining_outer_budget(tmp_path, monkeypatch, host, capture_exit, slow_export):
+    evidence = tmp_path / "phases.jsonl"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    executable = bin_dir / "msprof"
+    executable.write_text(f"""#!{sys.executable}
+import json
+import sys
+import time
 
-    def run(argv, budget):
-        seen.append((argv, budget))
-        if len(seen) == 1:
-            clock[0] += 4.0
-            return capture_exit
-        return 7
+export = "--export=on" in sys.argv[1:]
+with open({str(evidence)!r}, "a", encoding="utf-8") as handle:
+    print(json.dumps(sys.argv[1:]), file=handle)
+if export:
+    time.sleep({3 if slow_export else 0})
+    raise SystemExit(7)
+time.sleep(0.3)
+raise SystemExit({capture_exit})
+""", encoding="utf-8")
+    executable.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir), prepend=os.pathsep)
+    remote_runs = []
+    dispatches = []
 
-    def run_local(spec):
-        code = run(spec.argv, spec.deadline.remaining_s())
-        return SimpleNamespace(exit_code=code, stdout=b"", stderr=b"failed", cancelled=False, timed_out=False)
+    def run_remote(target, command, _cwd, budget):
+        argv = tuple(shlex.split(command))
+        outcome = run_owned(ProcessSpec(argv, Deadline.from_timeout(budget, cleanup_grace_s=0.05)))
+        remote_runs.append((target, budget, outcome))
+        state = JobLifecycleState.COMPLETED if outcome.exit_code == 0 else JobLifecycleState.FAILED
+        truncated = outcome.stdout_truncated or outcome.stderr_truncated
+        drained = not truncated and not outcome.output_errors
+        return JobOutputChunk(
+            job_id=f"job-{outcome.pid}", state=state, stdout=outcome.stdout.decode(),
+            stderr=outcome.stderr.decode(), cursor=len(outcome.stdout), eof=drained, truncated=truncated,
+            exit_code=outcome.exit_code, drained_clean=drained,
+        )
 
-    def run_remote(_host, command, _cwd, budget):
-        code = run(tuple(shlex.split(command)), budget)
-        return RemoteExecResult(code == 0, code, "", "failed")
-
-    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(profile_capture, "run_owned", run_local)
-    plan = capture_cli.build_capture_command("msprof", output_dir=tmp_path, command=["app"], msprof_options={"export_db": True})
-    ctx = SimpleNamespace(cancel_token=None, check_cancelled=lambda: False)
+    plan = capture_cli.build_capture_command("msprof", output_dir=tmp_path, command=["app"],
+                                             msprof_options={"export_db": True})
+    ctx = UnitContext(
+        "capture", tmp_path, tmp_path, tmp_path, WorkUnitSpec("capture", "s2"),
+        "capture-1", 1, _pre_dispatch_cb=lambda **entry: dispatches.append(entry),
+    )
+    started = time.monotonic()
     result = profile_capture._execute_default_capture(
         ctx, {"mode": "msprof", "host": host, "output_dir": str(tmp_path),
-              "timeouts": {"capture_s": 4.0, "export_s": 5.0, "outer_timeout_s": 6.0}},
+              "timeouts": {"capture_s": 0.8, "export_s": 2.0, "outer_timeout_s": 1.1,
+                           "cleanup_grace_s": 0.1}},
         {}, plan, remote_runner=run_remote,
     )
-    assert seen[0] == (tuple(plan["argv"]), 4.0)
-    if capture_exit == 0:
-        assert seen[1:] == [(tuple(plan["export_argv"]), 2.0)]
-        assert result["exit_code"] == 7
-        assert result["error_code"] == "EXPORT_FAILED"
-    else:
-        assert len(seen) == 1
-        assert result["exit_code"] == capture_exit
+    elapsed = time.monotonic() - started
+    assert evidence.exists(), result
+    argv_rows = [json.loads(line) for line in evidence.read_text().splitlines()]
+    assert argv_rows[0] == plan["argv"][1:]
     assert result["status"] == "failed"
+    if capture_exit == 0:
+        assert argv_rows[1:] == [plan["export_argv"][1:]]
+        assert elapsed < 1.65
+        if slow_export:
+            if host == "local":
+                assert result["error_code"] == "EXPORT_TIMEOUT"
+                assert "Local export timed out" in result["message"]
+            else:
+                assert remote_runs[1][2].timed_out is True
+        else:
+            assert result["exit_code"] == 7
+            if host == "local":
+                assert result["error_code"] == "EXPORT_FAILED"
+        if host == "a3-worker":
+            assert [target for target, _budget, _outcome in remote_runs] == [host, host]
+            assert remote_runs[0][1] == pytest.approx(0.8)
+            assert 0 < remote_runs[1][1] < 0.7
+            assert result["drained_clean"] is True
+            assert result["remote_job_id"] == dispatches[-1]["remote_job_id"]
+    else:
+        assert len(argv_rows) == 1
+        assert result["exit_code"] == capture_exit
 
 
-def test_ignored_trace_values_are_streamed_with_a_refill_deadline(tmp_path, monkeypatch):
+def test_ignored_trace_values_are_streamed_with_a_refill_deadline(tmp_path):
     path = tmp_path / "trace.json"
     path.write_text(
         '{"systemTraceEvents":"' + 'x' * (1024 * 1024) + '",'
@@ -313,66 +367,121 @@ def test_ignored_trace_values_are_streamed_with_a_refill_deadline(tmp_path, monk
     assert events == [{"name": "kernel"}]
     assert peak_bytes < 256 * 1024
 
-    ticks = iter(range(100))
-    monkeypatch.setattr(trace.time, "perf_counter", lambda: next(ticks))
+    # The first event can be delivered immediately. Time spent consuming it
+    # must still count when parsing resumes inside the same document.
+    path.write_text(
+        '{"traceEvents":[{"name":"kernel"}],"systemTraceEvents":"' + "x" * 40_000 + '"}',
+        encoding="utf-8",
+    )
     with trace._JsonStream(path, chunk_bytes=4096) as stream:
         stream.expect("{")
+        assert stream.value() == "traceEvents"
+        stream.expect(":")
+        assert list(stream.iter_array()) == [{"name": "kernel"}]
+        stream.expect(",")
         assert stream.value() == "systemTraceEvents"
         stream.expect(":")
-        with pytest.raises(ProfilerQueryError, match="deadline"):
-            stream.skip_value(deadline=4.0)
+        with pytest.raises(ProfilerQueryError, match="trace stream deadline exceeded"):
+            stream.skip_value(deadline=time.perf_counter() - 0.001)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the read deadline test uses a Linux FIFO")
+def test_ignored_trace_value_checks_deadline_on_every_refill(tmp_path):
+    path = tmp_path / "trace.fifo"
+    os.mkfifo(path)
+    prefix = b'{"systemTraceEvents":"'
+    chunk_size = 4096
+    with os.fdopen(os.open(path, os.O_RDWR), "wb", buffering=0) as writer:
+        writer.write(prefix.ljust(chunk_size, b"x"))
+        with trace._JsonStream(path, chunk_bytes=chunk_size) as stream:
+            stream.expect("{")
+            assert stream.value() == "systemTraceEvents"
+            stream.expect(":")
+
+            def resume_input():
+                time.sleep(0.2)
+                writer.write(b"x" * chunk_size)
+                writer.write(b'","traceEvents":[]}')
+
+            producer = threading.Thread(target=resume_input)
+            producer.start()
+            try:
+                with pytest.raises(ProfilerQueryError, match="trace stream deadline exceeded"):
+                    stream.skip_value(deadline=time.perf_counter() + 0.1)
+            finally:
+                producer.join()
+            assert stream._consumed_chars == chunk_size
 
 
 @pytest.mark.parametrize("content", ['[{"name":"a"}]', '{"traceEvents":[{"name":"a"}]}'])
-def test_trace_rejects_trailing_data_in_legacy_and_ijson_replay(tmp_path, monkeypatch, content):
+def test_trace_rejects_trailing_data_in_legacy_and_ijson_replay(tmp_path, content):
     path = tmp_path / "trace.json"
     path.write_text(content + " \n\t" + " " * 4096 + "trailing", encoding="utf-8")
 
-    class JsonError(Exception):
-        pass
-
-    def fast_items(*_args, **_kwargs):
-        yield {"name": "a"}
-        raise JsonError("trailing garbage")
-
-    monkeypatch.setitem(sys.modules, "ijson", SimpleNamespace(items=fast_items, JSONError=JsonError))
     assert not hasattr(trace, "iter_trace_events_legacy")
     events = trace.iter_trace_events(path, chunk_bytes=4096)
     assert next(events) == {"name": "a"}
     with pytest.raises(ProfilerSchemaError, match="trailing data"):
         next(events)
+    with pytest.raises(ProfilerSchemaError, match="trailing data"):
+        list(trace.iter_trace_events(path, chunk_bytes=8192))
 
 
-def test_receipt_actions_refresh_state_under_the_same_file_lock(tmp_path, monkeypatch):
+def test_receipt_actions_refresh_state_under_the_same_file_lock(tmp_path):
     receipt = tmp_path / "receipt.json"
-    injection = collect.ProfileWindowInjection(
-        enabled=True, framework="vllm", profiler="torch", profile_dir=str(tmp_path),
-        endpoint="http://localhost:8000", execution_id="capture-1", api_server_count=1, source="test",
-    )
-    first = collect.ProfileController(injection, receipt_path=receipt, timeout=3.0)
-    second = collect.ProfileController.from_receipt(receipt, timeout=3.0)
     dispatched = threading.Event()
     release = threading.Event()
-    actions = []
+    second_entered = threading.Event()
+    requests = []
 
-    def post(_endpoint, action, **_kwargs):
-        actions.append(action)
-        dispatched.set()
-        assert release.wait(2.0)
-        return {"action": action, "status": "unknown", "reconcile": {"request_id": "post-1"}}
+    class ProfileHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            requests.append(self.path)
+            dispatched.set()
+            release.wait(3)
+            self.close_connection = True
 
-    monkeypatch.setattr(collect, "post_profile_action", post)
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        one = pool.submit(first.start)
+        def log_message(self, _format, *_args):
+            return
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), ProfileHandler) as server:
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.start()
         try:
-            assert dispatched.wait(2.0)
-            two = pool.submit(second.start)
+            injection = collect.ProfileWindowInjection(
+                enabled=True, framework="vllm", profiler="torch", profile_dir=str(tmp_path),
+                endpoint=f"http://127.0.0.1:{server.server_port}", execution_id="capture-1",
+                api_server_count=1, source="test",
+            )
+            first = collect.ProfileController(injection, receipt_path=receipt, timeout=3)
+            second = collect.ProfileController.from_receipt(receipt, timeout=3)
+
+            def start_second():
+                second_entered.set()
+                return second.start()
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                one = pool.submit(first.start)
+                try:
+                    assert dispatched.wait(2)
+                    two = pool.submit(start_second)
+                    assert second_entered.wait(1)
+                    with pytest.raises(TimeoutError):
+                        two.result(timeout=0.05)
+                finally:
+                    release.set()
+                first_result = one.result(timeout=3)
+                second_result = two.result(timeout=3)
         finally:
-            release.set()
-        assert one.result(timeout=3.0)["status"] == "unknown"
-        assert two.result(timeout=3.0)["error"]["code"] == "needs_reconciliation"
-    assert actions == ["start_profile"]
-    assert collect.load_receipt(receipt)["pending_unknown"] == {"request_id": "post-1"}
+            server.shutdown()
+            thread.join()
+
+    assert first_result["status"] == "unknown"
+    assert first_result["error"]["code"] == "response_lost"
+    assert second_result["error"]["code"] == "needs_reconciliation"
+    assert second_result["sent"] is False
+    assert requests == ["/start_profile"]
+    assert collect.load_receipt(receipt)["pending_unknown"] == first_result["reconcile"]
 
 
 def test_http_capture_reports_receipt_lock_contention(tmp_path, capsys):
@@ -404,41 +513,39 @@ def test_http_capture_rejects_and_scrubs_credentials_before_creating_receipt(tmp
     assert not state.exists()
 
 
-def test_capture_clock_ignores_empty_ranges_and_interrupts_an_expired_scan(tmp_path, monkeypatch):
+def test_capture_clock_ignores_empty_ranges_and_interrupts_an_expired_scan(tmp_path):
     db = tmp_path / "capture.db"
     base = 1_760_000_000_000_000_000
     con = open_database(db)
     assert con is not None
+    step = {"step": 1, "wall_start_ns": base, "wall_end_ns": base + 10}
     try:
         con.execute("CREATE TABLE TASK(startNs INTEGER, endNs INTEGER)")
         con.executemany("INSERT INTO TASK VALUES(?, ?)", [(base + 5, base + 5), (base + 20, base + 21)])
-        step = {"step": 1, "wall_start_ns": base, "wall_end_ns": base + 10}
         clock_range = collector_evidence.inspect_kernel_db_clock_range(db, active_steps=[step])
         assert clock_range["row_count"] == 1
         assert clock_range["min_ns"] == base + 20
         assert clock_range["active_step_observations"][0]["task_overlap_count"] == 0
-        con.executemany("INSERT INTO TASK VALUES(?, ?)", [(base, base + 1)] * 3000)
+
+        # Expose a sizable TASK relation with a compact on-disk fixture. The
+        # real SQLite progress handler must interrupt the VM inside the scan.
+        con.executescript(f"""
+            ALTER TABLE TASK RENAME TO sample;
+            CREATE VIEW TASK(startNs, endNs) AS
+            WITH RECURSIVE seq(i) AS (
+                VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i < 10000000
+            )
+            SELECT {base} + i, {base} + i + 1 FROM seq;
+        """)
     finally:
         con.close()
 
-    clock = [100.0]
-    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
-
-    def open_with_trace(*args, **kwargs):
-        connection = open_database(*args, **kwargs)
-        assert connection is not None
-
-        def expire_on_second_query(sql):
-            if sql.startswith("SELECT COUNT(*) FROM TASK"):
-                clock[0] += 2.0
-
-        connection.set_trace_callback(expire_on_second_query)
-        return connection
-
-    monkeypatch.setattr(collector_evidence, "open_database", open_with_trace)
     with pytest.raises(collector_evidence.CollectorEvidenceError, match="timed out") as error:
-        collector_evidence.inspect_kernel_db_clock_range(db, busy_timeout_ms=1000, active_steps=[step])
+        collector_evidence.inspect_kernel_db_clock_range(db, busy_timeout_ms=100, active_steps=[step])
     assert error.value.code == "db_clock_query_timeout"
+    assert isinstance(error.value.__cause__, TimeoutError)
+    interrupted = error.value.__cause__.__cause__
+    assert interrupted.sqlite_errorcode == sqlite3.SQLITE_INTERRUPT
 
 
 def test_profiler_public_exports_keep_analyze_as_a_subpackage():
@@ -461,16 +568,26 @@ def test_graph_comparison_requires_finite_timings(measured):
     assert result["reason"]
 
 
+@pytest.mark.skipif(os.name != "posix", reason="write failure uses POSIX RLIMIT_FSIZE")
 @pytest.mark.parametrize("writer", [write_report, write_json_atomic])
-def test_atomic_report_writer_cleans_up_when_fsync_times_out(tmp_path, monkeypatch, writer):
-    def time_out(_descriptor):
-        raise TimeoutError("fsync expired")
+def test_atomic_report_writer_cleans_up_when_fsync_times_out(tmp_path, writer):
+    import resource
 
     path = tmp_path / "report.json"
-    monkeypatch.setattr(os, "fsync", time_out)
-    with pytest.raises(TimeoutError, match="fsync expired"):
-        writer({"ok": True}, path)
-    assert list(tmp_path.iterdir()) == []
+    writer({"original": True}, path)
+    limits = resource.getrlimit(resource.RLIMIT_FSIZE)
+    try:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (64, limits[1]))
+        with pytest.raises(OSError) as failed:
+            writer({"payload": "x" * 8192}, path)
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, limits)
+
+    assert failed.value.errno == errno.EFBIG
+    assert list(tmp_path.iterdir()) == [path]
+    assert json.loads(path.read_text()) == {"original": True}
+    writer({"updated": True}, path)
+    assert json.loads(path.read_text()) == {"updated": True}
 
 
 def test_sql_serializes_blob_as_hex(tmp_path):
@@ -485,7 +602,7 @@ def test_sql_serializes_blob_as_hex(tmp_path):
 def test_fast_capture_dry_run_needs_no_export_budget(capsys):
     assert capture_cli.main([
         "--dry-run", "--gear", "fast", "--warmup-timeout-s", "2", "--capture-timeout-s", "3",
-        "--cleanup-grace-s", "1", "--outer-timeout-s", "6", "--", "app",
+        "--cleanup-grace-s", "1", "--outer-timeout-s", "6", "--", sys.executable,
     ]) == 0
     timeouts = json.loads(capsys.readouterr().out)["timeouts"]
     assert timeouts["outer_timeout_s"] == 6.0

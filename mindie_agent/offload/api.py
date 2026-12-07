@@ -18,7 +18,6 @@
 
 from __future__ import annotations
 
-import importlib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -26,6 +25,8 @@ from typing import Any, Literal
 
 from mindie_agent.coord.api import LeaseReceipt
 from mindie_agent.core.api import DegradedReason, OutcomeState, SpillPointer
+from mindie_agent.offload.lease_execution import execute_with_auto_lease as execute_with_auto_lease
+from mindie_agent.remote.api import SUBREAPER_EXIT_HOOK_TIMEOUT_MS
 
 ALLOWED_PHY_IDS_CLI_COMMANDS: frozenset[str] = frozenset(
     {"fabric-probe", "bench:abi", "bench:sku", "bench:subgraph"}
@@ -100,7 +101,7 @@ class LeaseEnvInjection:
     node_rank: int = 0
     nproc_per_node: int = 1
     local_rank: int | None = None
-    exit_hook_timeout_ms: int = 5000
+    exit_hook_timeout_ms: int = SUBREAPER_EXIT_HOOK_TIMEOUT_MS
 
     def cli_flags(self, command_key: str | None = None) -> tuple[str, ...]:
         """Return gated CLI flags (`--allowed-phy-ids` only for explicit allowlisted commands; NEVER `--fence-token`)."""
@@ -236,9 +237,3 @@ class DoctorReadinessReport:
     profiler_version: str | None = None
     profiler_sim_decoupled: bool = True
     remote_probe_summary: tuple[tuple[str, str], ...] = field(default_factory=tuple)
-
-
-def __getattr__(name: str) -> Any:
-    if name == "execute_with_auto_lease":
-        return getattr(importlib.import_module("mindie_agent.offload.executor"), name)
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -17,7 +17,6 @@ import json
 from pathlib import Path
 
 import pytest
-
 from mindie_agent import contracts
 from mindie_agent.contracts import (
     ABI_ECOSYSTEMS,
@@ -336,7 +335,7 @@ def test_derivation_attention_mla_linear_moe_hccl_and_callsite_source() -> None:
             {"num_attention_heads": 16, "num_key_value_heads": 4, "head_dim": 128},
             softmax_scale=0.0883883476,
         ),
-        explicit_attrs={"sparse_mode": 0},
+        explicit_attrs={"sparse_mode": 0, "inner_precise": 0, "actual_seq_lengths_kv": (128,) * 4},
     )
     assert ctx_fia.status == "complete"
     assert ctx_fia.attr_map()["input_layout"].value == "BSND"
@@ -744,4 +743,36 @@ def test_v3b_veto_regressions_non_paged_4d_arity_digest_unicode_and_conv() -> No
     )
     assert conv_3d_varlen.attr_map()["is_varlen"].value is True
     assert conv_3d_varlen.attr_map()["batch_size"].value == 16
-    assert lookup_abi_signature(name="aclnnWeightQuantBatchMatmulV2").abi_id == "aclnnQuantMatmulV4"
+    assert lookup_abi_signature(name="aclnnWeightQuantBatchMatmulV2").abi_id == "aclnnWeightQuantBatchMatmulV2"
+
+
+def test_structural_suffix_normalizers_and_split_subkernels() -> None:
+    # Unseen HCCL numeric task-instance suffix
+    assert (
+        lookup_abi_signature(
+            name="MatmulReduceScatterV2Mc2AicpuKernel_504_99_1",
+            task_type="COMMUNICATION",
+        ).abi_id
+        == "MatmulReduceScatterV2Mc2AicpuKernel"
+    )
+    # Unseen 32-hex CANN binary-cache suffix routes structurally to aclnnSlice
+    slice_tmpl = lookup_abi_signature(
+        name="Slice_0123456789abcdef0123456789abcdef_high_performance_999"
+    )
+    assert slice_tmpl is not None and slice_tmpl.abi_id == "aclnnSlice"
+    slice_spec = derive_captured_abi_invocation(
+        name="Slice_0123456789abcdef0123456789abcdef_high_performance_999",
+        input_shapes="16,64;2;2",
+        input_dtypes="DT_BF16;INT64;INT64",
+        input_formats="ND;ND;ND",
+        output_shapes="16,32",
+        output_dtypes="DT_BF16",
+        output_formats="ND",
+    )
+    assert slice_spec.abi_id == "aclnnSlice"
+    assert [arg.name for arg in slice_spec.inputs] == ["self", "offsets", "size"]
+
+    # Unseen aclnnFoo_BarAiCore_MemSet resolves structurally to MemSet
+    assert (
+        lookup_abi_signature(name="aclnnFoo_BarAiCore_MemSet").abi_id == "MemSet"
+    )

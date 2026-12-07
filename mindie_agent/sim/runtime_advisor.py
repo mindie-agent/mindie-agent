@@ -34,10 +34,27 @@ from __future__ import annotations
 import os
 import platform
 import sys
-from typing import Any, Mapping
+from collections.abc import Iterable, Mapping
+from dataclasses import asdict, dataclass
+from math import isfinite
+from typing import Literal, NotRequired, Protocol, TypedDict, TypeVar
 
+from mindie_agent.sim.backends.abi_registry import registered_soc_archs
+from mindie_agent.sim.hub.abi_resolver import resolve_abi_registry
+from mindie_agent.sim.prediction.runtime.accel_runtime import NativeRuntime
+from mindie_agent.sim.schema.json_wire import (
+    JsonObject,
+    JsonTree,
+    PlainJsonValue,
+    normalize_json_object,
+    plain_json_object,
+)
 from mindie_agent.sim.sweep.mapreduce import (
     MAX_AUTO_POOL_WORKERS,
+    SMALL_RAM_HOST_GIB,
+    HostMemoryTelemetry,
+    PressureLevel,
+    probe_host_memory_telemetry,
     probe_memory_gib,
     resolve_jobs,
     usable_cpu_count,
@@ -52,13 +69,217 @@ CGROUP_ROOT = "/sys/fs/cgroup"
 CGROUP_V1_CPU_FIELDS = 2
 #: A cgroup memory limit at or above this value is the kernel's "no limit".
 MIB_PER_GIB = 1024
+PREFLIGHT_SLOW_LOCAL_GATE_S = 120.0
+_LOCAL_SWEEP_MIN_RAM_GIB = 3.5
+_BASELINE_CANDIDATE_S_C11: dict[str, float] = {
+    "solve": 0.45, "sweep": 0.60, "sla": 0.55,
+    "compare-skus": 1.20, "matrix": 0.90, "model-ceiling": 1.50, "export": 0.30,
+}
+_BASELINE_CANDIDATE_S_PYTHON: dict[str, float] = {
+    "solve": 12.0, "sweep": 18.0, "sla": 15.0,
+    "compare-skus": 28.0, "matrix": 22.0, "model-ceiling": 35.0, "export": 3.0,
+}
+_PREFLIGHT_ACTIONS = (
+    "1. List remote Linux servers with `mindie host list` and offload with "
+    "`--target auto` or `--target <alias>`.",
+    "2. Build native C11 accelerator locally (`mindie sim build-accel` or `mindie sim doctor`) for ~20-30x speedup.",
+    "3. Narrow the search space (`--devices`, `--parallel`, `--top-k`, or fewer SKUs/scenarios).",
+    "4. Explicitly acknowledge slow local execution with `--allow-slow-local` "
+    "(optionally paired with `--budget-s <seconds>`).",
+)
 
 #: Execution labels.  Build availability is never execution coverage.
-BACKEND_C11 = "c11_accel"
-BACKEND_PYTHON = "python_fallback"
-BACKEND_PYTHON_REQUESTED = "python"
-BACKEND_MIXED = "c11_accel+python"
+BACKEND_C11: Literal["c11_accel"] = "c11_accel"
+BACKEND_PYTHON: Literal["python_fallback"] = "python_fallback"
+BACKEND_PYTHON_REQUESTED: Literal["python"] = "python"
+BACKEND_MIXED: Literal["c11_accel+python"] = "c11_accel+python"
 C_NATIVE_BACKENDS = frozenset({"c_native", "c_native_ready"})
+
+
+class _Stringifiable(Protocol):
+    def __str__(self) -> str: ...
+
+
+_AdmissionValue = TypeVar("_AdmissionValue", PlainJsonValue, _Stringifiable)
+
+
+@dataclass(frozen=True, slots=True)
+class PreflightAdmissionResult:
+    """Host evidence and decision before dispatching simulation candidates."""
+
+    ok: bool
+    status: Literal["admitted", "local_compute_insufficient"]
+    error_code: Literal["local_compute_insufficient"] | None
+    decision: Literal["local_admitted", "offload_recommended"]
+    command: str
+    available_ram_gib: float
+    total_ram_gib: float
+    swap_used_gib: float
+    swap_used_pct: float
+    pressure_level: PressureLevel
+    safe_workers: int
+    c11_active: bool
+    candidate_count: int
+    estimated_local_eta_s: float
+    recommended_actions: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, _AdmissionValue]:
+        """Return a fresh receipt for JSON serialization or generic error reporting."""
+        receipt: dict[str, _AdmissionValue] = asdict(self)
+        recommended_actions: list[PlainJsonValue] = list(self.recommended_actions)
+        receipt["recommended_actions"] = recommended_actions
+        return receipt
+
+
+def evaluate_preflight_admission(
+    command: str,
+    *,
+    candidate_count: int,
+    safe_workers: int,
+    c11_active: bool,
+    telemetry: HostMemoryTelemetry | None = None,
+    allow_slow_local: bool = False,
+    budget_s: float | None = None,
+    target: str | None = None,
+) -> PreflightAdmissionResult:
+    """Apply the local ETA and pressure gates using the admitted worker count."""
+    if budget_s is not None and (not isfinite(budget_s) or budget_s <= 0.0):
+        raise ValueError("preflight budget must be positive and finite")
+    host = telemetry if telemetry is not None else probe_host_memory_telemetry()
+    name = command.split()[-1]
+    baseline = _BASELINE_CANDIDATE_S_C11 if c11_active else _BASELINE_CANDIDATE_S_PYTHON
+    workers = max(1, safe_workers)
+    eta = round(max(1, candidate_count) * baseline[name] / workers, 1)
+    slow = eta > PREFLIGHT_SLOW_LOCAL_GATE_S
+    constrained = workers == 1 and (host.total_gib <= SMALL_RAM_HOST_GIB or host.pressure_level != "ok")
+    bypass = allow_slow_local or budget_s is not None or target not in (None, "", "local")
+    below_local_sweep_floor = (
+        target == "local" and name in {"solve", "matrix"} and host.available_gib < _LOCAL_SWEEP_MIN_RAM_GIB
+    )
+    offload = below_local_sweep_floor or not bypass and (
+        (slow and (not c11_active or constrained))
+        or (host.pressure_level == "critical" and candidate_count > 1)
+    )
+    prefix = "workflow" if name == "model-ceiling" else "sim"
+    return PreflightAdmissionResult(
+        ok=not offload,
+        status="local_compute_insufficient" if offload else "admitted",
+        error_code="local_compute_insufficient" if offload else None,
+        decision="offload_recommended" if offload else "local_admitted",
+        command=command if " " in command else f"{prefix} {name}",
+        available_ram_gib=host.available_gib,
+        total_ram_gib=host.total_gib,
+        swap_used_gib=host.swap_used_gib,
+        swap_used_pct=host.swap_used_pct,
+        pressure_level=host.pressure_level,
+        safe_workers=workers,
+        c11_active=c11_active,
+        candidate_count=candidate_count,
+        estimated_local_eta_s=eta,
+        recommended_actions=(
+            (_PREFLIGHT_ACTIONS[0], f"Free local memory until {_LOCAL_SWEEP_MIN_RAM_GIB:g} GiB is available.")
+            if below_local_sweep_floor else _PREFLIGHT_ACTIONS if offload else ()
+        ),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class NativeExecutionReadiness:
+    """Independent evidence for the host C11 engine and the packaged CANN ABI."""
+
+    c11_available: bool
+    native_step_verified: bool
+    abi_snapshot_ready: bool
+    backend: Literal["c11_accel", "python_fallback"]
+    reason: str | None
+
+
+def _probe_native_step(path: str, status: JsonObject) -> bool:
+    """Run one known C11 task against the selected library without building."""
+    from ctypes import CDLL
+    from math import inf
+
+    from .prediction.runtime.accel_loader import _check_library
+    from .prediction.runtime.accel_tables import Arena
+
+    library = CDLL(path)
+    _check_library(library, status)
+    arena = Arena(library)
+    try:
+        arena.configure((1.0,), (1,), (0,))
+        arena.submit(((1, 0, 0, 1, 0, 0.0, 0.0, 0.0, ((0, 1.0, inf, ()),)),))
+        now, _, steps, completed, _ = arena.run(0.0, inf, inf, 8)
+        return now == 1.0 and steps > 0 and completed == 1
+    finally:
+        arena.close()
+
+
+def _native_engine_status(*, compile_accel: bool) -> tuple[bool, bool, str | None]:
+    from .prediction.runtime import accel_build
+
+    if _native_execution_disabled():
+        return False, False, "c11_disabled_by_env"
+    try:
+        status = accel_build.build_accel(check_only=not compile_accel)
+    except TimeoutError:
+        raise
+    except (OSError, RuntimeError, MemoryError) as error:
+        return False, False, f"native_probe_failed:{type(error).__name__}"
+    return _native_smoke_status(status)
+
+
+def _native_execution_disabled() -> bool:
+    from .prediction.runtime import accel_sync
+
+    return (os.environ.get("MINDIE_SIM_DISABLE_ACCEL", "").strip().lower() in {"1", "true", "yes", "on"}
+            or accel_sync.resolve_mode() == "python")
+
+
+def _native_smoke_status(status: JsonObject) -> tuple[bool, bool, str | None]:
+    path = status.get("cache_path")
+    available = bool(status.get("library_ready") and isinstance(path, str) and path)
+    if _native_execution_disabled():
+        return available, False, "c11_disabled_by_env"
+
+    if not available or not isinstance(path, str):
+        return False, False, str(status.get("reason") or "c11_library_unavailable")
+    try:
+        verified = _probe_native_step(path, status)
+        return True, verified, None if verified else "native_step_unverified"
+    except TimeoutError:
+        raise
+    except (OSError, RuntimeError, MemoryError) as error:
+        return available, False, f"native_probe_failed:{type(error).__name__}"
+
+
+def probe_preflight_c11() -> bool:
+    """Verify the cached native engine without compiling or loading ABI catalogs."""
+    _, verified, _ = _native_engine_status(compile_accel=False)
+    return verified
+
+
+def probe_native_execution_readiness(*, compile_accel: bool = False) -> NativeExecutionReadiness:
+    """Verify a native task and inspect sealed CANN catalogs with optional C11 compilation."""
+    c11_available, native_step_verified, reason = _native_engine_status(compile_accel=compile_accel)
+    reasons = [reason] if reason else []
+    abi_snapshot_ready = False
+
+    try:
+        archs = registered_soc_archs()
+        registry = resolve_abi_registry()
+        abi_snapshot_ready = all(arch in registry.archs and registry.get_snapshot(arch).entries for arch in archs)
+        if not abi_snapshot_ready:
+            reasons.append("abi_snapshots_incomplete")
+    except TimeoutError:
+        raise
+    except (OSError, ValueError) as error:
+        reasons.append(f"abi_snapshot_probe_failed:{type(error).__name__}")
+
+    return NativeExecutionReadiness(
+        c11_available, native_step_verified, abi_snapshot_ready,
+        BACKEND_C11 if native_step_verified else BACKEND_PYTHON,
+        ", ".join(reasons) or None,
+    )
 
 
 def _compiler_identity() -> tuple[bool, str | None, str | None]:
@@ -70,12 +291,59 @@ def _compiler_identity() -> tuple[bool, str | None, str | None]:
         raise
     except (OSError, RuntimeError) as error:
         return False, None, f"compiler_probe_failed:{error}"
-    if path is None:
+    if not path.present:
         return False, None, reason
-    return True, os.path.basename(str(path)), None
+    return True, os.path.basename(path.value), None
 
 
-def probe_host_environment(*, ensure_accel: bool = False) -> dict[str, Any]:
+class HostEnvironment(TypedDict):
+    engine_backend: str
+    execution_backend: str
+    c11_accel_available: bool
+    c11_accel_active: bool
+    compiler_available: bool
+    compiler: str | None
+    compiler_reason: str | None
+    library_ready: bool
+    library_reason: str | None
+    accel_reason: str | None
+    host_cpu_count: int
+    host_total_ram_gib: float
+    host_available_ram_gib: float
+    platform: str
+    warnings: list[str]
+    native_step_verified: NotRequired[bool]
+    native_smoke_reason: NotRequired[str | None]
+    cache_hit: NotRequired[bool]
+    execution_observed: NotRequired[bool]
+    native_steps: NotRequired[int]
+    python_steps: NotRequired[int]
+    workers_used: NotRequired[int]
+
+
+class _ServerSpec(TypedDict):
+    min_cpu_cores: int
+    min_ram_gib: int
+    requires_c11_compiler: bool
+
+
+class AgentAdvisory(TypedDict):
+    offload_recommended: bool
+    severity: Literal["warn", "info", "ok"]
+    reasons: list[str]
+    recommended_server_spec: _ServerSpec
+    agent_steps: list[str]
+
+
+class ExecutionTelemetry(TypedDict):
+    execution_backend: str
+    native_steps: int
+    python_steps: int
+    workers_reporting_build: int
+    fallback_reasons: list[str]
+
+
+def probe_host_environment(*, ensure_accel: bool = False, verify_accel: bool = False) -> HostEnvironment:
     """Inspect usable CPU/RAM headroom, compiler availability and build state."""
     from .prediction.runtime import accel_build
     cpu_count = usable_cpu_count()
@@ -83,42 +351,55 @@ def probe_host_environment(*, ensure_accel: bool = False) -> dict[str, Any]:
     compiler_available, compiler_name, compiler_reason = _compiler_identity()
     build_status = accel_build.build_accel(
         check_only=not (ensure_accel and compiler_available))
-    library_ready = bool(build_status.get("ok"))
+    library_ready = bool(build_status.get("ok") and build_status.get("library_ready"))
+    verified = False
+    smoke_reason = None
+    if verify_accel:
+        _, verified, smoke_reason = _native_smoke_status(build_status)
     warnings: list[str] = []
-    if not compiler_available:
+    if not compiler_available and not library_ready:
         warnings.append(
             "No C compiler (clang/gcc/cc/cl.exe) detected on PATH; "
-            "mindie-sim runs on the pure-Python Engine fallback (~20-60x slower)."
+            "`mindie sim` runs on the pure-Python Engine fallback (~20-60x slower)."
         )
     elif not library_ready:
         warnings.append(
             f"C11 _engine_accel is not built yet ({build_status.get('reason')}); "
-            "run `mindie-sim doctor` or `mindie-sim build-accel` to prebuild."
+            "run `mindie sim doctor` or `mindie sim build-accel` to prebuild."
         )
-    # An existing usable binary stays available even without a compiler.
-    return {
-        # Build availability and execution coverage are separate facts.
-        "engine_backend": BACKEND_PYTHON,
-        "execution_backend": BACKEND_PYTHON,
+    backend = BACKEND_C11 if verified else BACKEND_PYTHON
+    library_reason = None if library_ready else str(build_status.get("reason") or "unavailable")
+    host: HostEnvironment = {
+        "engine_backend": backend,
+        "execution_backend": backend,
         "c11_accel_available": library_ready,
         "c11_accel_active": False,
         "compiler_available": compiler_available,
         "compiler": compiler_name,
         "compiler_reason": compiler_reason,
         "library_ready": library_ready,
-        "library_reason": (None if library_ready
-                           else (build_status.get("reason") or "unavailable")),
-        "accel_reason": None if library_ready else (
-            build_status.get("reason") or "unavailable"),
+        "library_reason": library_reason,
+        "accel_reason": library_reason,
         "host_cpu_count": cpu_count,
         "host_total_ram_gib": total_ram_gib,
         "host_available_ram_gib": avail_ram_gib,
         "platform": platform.platform(),
         "warnings": warnings,
     }
+    if verify_accel:
+        host["native_step_verified"] = verified
+        host["native_smoke_reason"] = smoke_reason
+        host["cache_hit"] = bool(build_status.get("cache_hit"))
+        host["execution_observed"] = False
+        host["native_steps"] = 0
+    return host
 
 
-def canonical_engine_backend(status: Mapping[str, Any] | None) -> str:
+def _step_count(value: JsonTree) -> int:
+    return int(value) if isinstance(value, (str, int, float)) and value else 0
+
+
+def canonical_engine_backend(status: Mapping[str, JsonTree] | None) -> str:
     """Truthful label from real execution counters, never from build state.
 
     ``backend="python"`` stays Python even when a compiled library exists, and
@@ -129,8 +410,8 @@ def canonical_engine_backend(status: Mapping[str, Any] | None) -> str:
     if str(status.get("requested") or status.get("accel_backend") or "") in {
             BACKEND_PYTHON_REQUESTED, "py"}:
         return BACKEND_PYTHON_REQUESTED
-    native_steps = int(status.get("native_steps") or 0)
-    python_steps = int(status.get("python_steps") or 0)
+    native_steps = _step_count(status.get("native_steps"))
+    python_steps = _step_count(status.get("python_steps"))
     if native_steps <= 0:
         return BACKEND_PYTHON
     if python_steps > 0:
@@ -138,20 +419,21 @@ def canonical_engine_backend(status: Mapping[str, Any] | None) -> str:
     return BACKEND_C11
 
 
-def aggregate_execution_telemetry(statuses) -> dict[str, Any]:
+def aggregate_execution_telemetry(statuses: Iterable[Mapping[str, JsonTree] | None] | None) -> ExecutionTelemetry:
     """Sum worker execution counters into one honest coverage record."""
     native = python = build_true = 0
     reasons: list[str] = []
     for status in statuses or ():
         if not isinstance(status, Mapping):
             continue
-        native += int(status.get("native_steps") or 0)
-        python += int(status.get("python_steps") or 0)
+        native += _step_count(status.get("native_steps"))
+        python += _step_count(status.get("python_steps"))
         if status.get("c11_accel_available") or status.get("toolchain_ready"):
             build_true += 1
         reason = status.get("fallback_reason") or status.get("accel_reason")
-        if reason and reason not in reasons:
+        if reason and str(reason) not in reasons:
             reasons.append(str(reason))
+    backend: str
     if native and python:
         backend = BACKEND_MIXED
     elif native:
@@ -169,10 +451,10 @@ def aggregate_execution_telemetry(statuses) -> dict[str, Any]:
 
 def build_runtime_environment(
     *,
-    engine: Any = None,
+    engine: NativeRuntime | None = None,
     workers_used: int = 1,
     estimated_work_units: int = 1,
-) -> tuple[dict[str, Any], dict[str, Any]]:
+) -> tuple[HostEnvironment, AgentAdvisory]:
     """Build ``(runtime_environment, agent_advisory)`` for CLI/API outputs."""
     from .prediction.runtime import accel_bridge
     host = probe_host_environment(ensure_accel=False)
@@ -180,11 +462,16 @@ def build_runtime_environment(
         status = accel_bridge.accel_status(engine)
         host["execution_backend"] = canonical_engine_backend(status)
         host["engine_backend"] = host["execution_backend"]
-        host["native_steps"] = int(status.get("native_steps") or 0)
-        host["python_steps"] = int(status.get("python_steps") or 0)
-        host["accel_reason"] = status.get("fallback_reason")
-        host["c11_accel_active"] = int(status.get("native_steps") or 0) > 0
+        host["native_steps"] = _step_count(status.get("native_steps"))
+        host["python_steps"] = _step_count(status.get("python_steps"))
+        fallback = status.get("fallback_reason")
+        host["accel_reason"] = fallback if isinstance(fallback, str) else None
+        host["c11_accel_active"] = _step_count(status.get("native_steps")) > 0
     host["workers_used"] = max(1, int(workers_used))
+    return host, _agent_offload_guidance(host, estimated_work_units=estimated_work_units)
+
+
+def _agent_offload_guidance(host: HostEnvironment, *, estimated_work_units: int) -> AgentAdvisory:
     offload_recommended = (
         host["execution_backend"] == BACKEND_PYTHON
         or host["host_cpu_count"] <= LOW_CORE_THRESHOLD
@@ -193,12 +480,19 @@ def build_runtime_environment(
             and host["host_cpu_count"] < RECOMMENDED_OFFLOAD_CORES // 2)
     )
     reasons: list[str] = list(host["warnings"])
-    if host["host_cpu_count"] <= LOW_CORE_THRESHOLD:
+    if host["execution_backend"] == BACKEND_PYTHON and not reasons:
+        reasons.append(host.get("native_smoke_reason") or "Native C11 step execution has not been observed.")
+    if 0.0 < host["host_available_ram_gib"] < LOW_RAM_GIB_THRESHOLD:
+        reasons.append(f"Only {host['host_available_ram_gib']} GiB of RAM is available.")
+    if host["host_cpu_count"] <= LOW_CORE_THRESHOLD or (
+        estimated_work_units >= HEAVY_WORK_UNIT_THRESHOLD
+        and host["host_cpu_count"] < RECOMMENDED_OFFLOAD_CORES // 2
+    ):
         reasons.append(
             f"Only {host['host_cpu_count']} usable CPU cores; multi-SKU/SLA/sweep "
             f"workloads run faster on >= {RECOMMENDED_OFFLOAD_CORES}-core servers."
         )
-    advisory = {
+    return {
         "offload_recommended": offload_recommended,
         "severity": ("warn" if host["execution_backend"] == BACKEND_PYTHON
                      else ("info" if offload_recommended else "ok")),
@@ -209,13 +503,12 @@ def build_runtime_environment(
             "requires_c11_compiler": True,
         },
         "agent_steps": [
-            "1. Probe fleet CPU/RAM inventory via the coordinator or `remote-dev` SSH.",
+            "1. List SSH hosts with `mindie host list` and check connectivity with `mindie remote probe`.",
             "2. Select a Linux server with >= 32 usable cores, >= 64 GiB free RAM, gcc/clang.",
-            "3. Run `mindie-sim doctor` on the remote host to build and verify C11 accel.",
-            "4. Run `mindie-sim compare-skus ... --jobs auto` or `mindie-sim sla ... --jobs auto`.",
+            "3. Run `mindie sim doctor` on the remote host to build and verify C11 accel.",
+            "4. Run `mindie sim compare-skus ... --jobs auto` or `mindie sim sla ... --jobs auto`.",
         ] if offload_recommended else [],
     }
-    return host, advisory
 
 
 def emit_heavy_run_notice(command: str, *, workers: int, work_units: int) -> None:
@@ -226,23 +519,21 @@ def emit_heavy_run_notice(command: str, *, workers: int, work_units: int) -> Non
         return
     reason = "; ".join(advisory["reasons"]) or "large simulation batch"
     sys.stderr.write(
-        f"[mindie-sim:{command}] advisory: backend={env['execution_backend']} "
+        f"[mindie sim {command}] advisory: backend={env['execution_backend']} "
         f"workers={workers}/{env['host_cpu_count']}cpu "
         f"avail_ram={env['host_available_ram_gib']}GiB ({reason}). "
-        f"Run `mindie-sim doctor` for offload guidance.\n")
+        f"Run `mindie sim doctor` for offload guidance.\n")
     sys.stderr.flush()
 
 
-def doctor_report(*, compile_accel: bool = True) -> dict[str, Any]:
+def doctor_report(*, compile_accel: bool = True) -> dict[str, PlainJsonValue]:
     """Build and verify C11 ``_engine_accel`` and report agent readiness."""
-    host = probe_host_environment(ensure_accel=compile_accel)
+    host = probe_host_environment(ensure_accel=compile_accel, verify_accel=True)
     recommended = resolve_jobs("auto", task_count=MAX_AUTO_POOL_WORKERS)
-    _env, advisory = build_runtime_environment(
-        workers_used=recommended,
-        estimated_work_units=HEAVY_WORK_UNIT_THRESHOLD)
-    return {
+    advisory = _agent_offload_guidance(host, estimated_work_units=HEAVY_WORK_UNIT_THRESHOLD)
+    return plain_json_object(normalize_json_object({
         "ok": bool(host["c11_accel_available"]),
         "runtime_environment": host,
         "recommended_auto_workers": recommended,
         "agent_offload_guidance": advisory,
-    }
+    }))

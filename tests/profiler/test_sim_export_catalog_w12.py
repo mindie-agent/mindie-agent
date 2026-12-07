@@ -11,14 +11,14 @@
 """Regression coverage for the standalone Wave-12 model catalog."""
 
 import json
-from types import SimpleNamespace
 
 import pytest
-
+from mindie_agent.integrations.profiler_adapter import _sim_export_services
 from mindie_agent.profiler import sim_export
 from mindie_agent.profiler.sim_export.sim_bridge import export_sim_case
 from mindie_agent.profiler.sim_export.sim_bridge_catalog import resolve_sim_model_key
 from mindie_agent.profiler.sources.events import ProfilerUsageError
+from mindie_agent.sim.prediction.structure import parse_case
 
 pytestmark = pytest.mark.tier0
 
@@ -46,9 +46,20 @@ def test_standalone_alias_and_cell_spellings(model: str, expected: str) -> None:
     assert resolve_sim_model_key(model) == expected
 
 
-def test_export_custom_model_with_config(tmp_path, monkeypatch) -> None:
+def _declared_capture():
+    return {"run_meta": {
+        "graph_mode": "eager",
+        "parallel": {"tp": 1, "dp": 1, "ep": 1, "pp": 1, "cp": 1, "pcp": 1},
+        "workload": {"batch_size": 1, "prompt_len": 128, "output_len": 8, "prefix_len": 0, "phase": "decode"},
+        "runtime": {"max_model_len": 256, "max_num_seqs": 4, "max_num_batched_tokens": 256,
+                    "kv_block_size": 128, "enable_chunked_prefill": True},
+    }}
+
+
+def test_export_custom_model_with_config(tmp_path) -> None:
     config = {
         "model_type": "llama",
+        "torch_dtype": "bfloat16",
         "hidden_size": 1024,
         "num_attention_heads": 8,
         "num_key_value_heads": 4,
@@ -59,20 +70,13 @@ def test_export_custom_model_with_config(tmp_path, monkeypatch) -> None:
     config_path = tmp_path / "config.json"
     config_path.write_text(json.dumps({"text_config": config}), encoding="utf-8")
 
-    def compose_case(model, **kwargs):
-        assert model["hidden_size"] == config["hidden_size"]
-        assert model["num_hidden_layers"] == config["num_hidden_layers"]
-        return {"model": {"layers": model["num_hidden_layers"]}}
-
-    # Supply only the composition boundary, leaving catalog lookup standalone.
-    monkeypatch.setattr(
-        sim_export, "require_sim_export_services",
-        lambda: SimpleNamespace(compose_case=compose_case),
-    )
-    case = export_sim_case(
-        {}, model="my-private-checkpoint", model_config=config_path, diagnostic=True,
-    )
-    assert case["model"]["layers"] == 6
+    with sim_export.use_sim_export_services(_sim_export_services()):
+        case = export_sim_case(
+            _declared_capture(), chip="a3", model="my-private-checkpoint", model_config=config_path,
+        )
+    parsed = parse_case(case)
+    assert parsed.model.layers == 6
+    assert parsed.model.hidden_size == 1024
     assert (
         case["runtime"]["metadata"]["profiler_provenance"]["extracted_model"]
         == "my-private-checkpoint"
@@ -89,9 +93,9 @@ def test_unknown_models_fail_closed(model: str) -> None:
         export_sim_case({}, model=model, model_config={"hidden_size": 1024}, diagnostic=True)
 
 
-@pytest.mark.parametrize("phantom_model", ["llama-3.1-8b", "qwen3-14b"])
+@pytest.mark.parametrize("phantom_model", ["llama-3.1-8b-missing", "qwen3-14b"])
 def test_phantom_aliases_without_model_config_fail_closed_and_pass_with_config(
-    tmp_path, monkeypatch, phantom_model: str
+    tmp_path, phantom_model: str
 ) -> None:
     with pytest.raises(ProfilerUsageError, match="unsupported or unrecognized model"):
         resolve_sim_model_key(phantom_model)
@@ -100,6 +104,7 @@ def test_phantom_aliases_without_model_config_fail_closed_and_pass_with_config(
 
     config = {
         "model_type": "llama",
+        "torch_dtype": "bfloat16",
         "hidden_size": 1024,
         "num_attention_heads": 8,
         "num_key_value_heads": 4,
@@ -109,9 +114,7 @@ def test_phantom_aliases_without_model_config_fail_closed_and_pass_with_config(
     }
     config_path = tmp_path / f"{phantom_model}.json"
     config_path.write_text(json.dumps(config), encoding="utf-8")
-    monkeypatch.setattr(
-        sim_export, "require_sim_export_services",
-        lambda: SimpleNamespace(compose_case=lambda model, **_kw: {"model": {"layers": model["num_hidden_layers"]}}),
-    )
-    case = export_sim_case({}, model=phantom_model, model_config=config_path, diagnostic=True)
-    assert case["model"]["layers"] == 6
+    with sim_export.use_sim_export_services(_sim_export_services()):
+        case = export_sim_case(_declared_capture(), chip="a3", model=phantom_model, model_config=config_path)
+    assert parse_case(case).model.layers == 6
+    assert case["runtime"]["metadata"]["profiler_provenance"]["extracted_model"] == phantom_model

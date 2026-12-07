@@ -21,16 +21,17 @@
 from __future__ import annotations
 
 import io
+import logging
 import os
 import sys
 import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any, TextIO
+from typing import TextIO
 
 from mindie_agent.core.outcome import EffectState, OutcomeState
 from mindie_agent.core.result import DegradedReason
@@ -58,6 +59,8 @@ __all__ = (
     "start_span",
     "trace_operation",
 )
+
+_LOGGER = logging.getLogger(__name__)
 
 DiagnosticSink = Callable[[str, str, tuple[tuple[str, str], ...]], None]
 
@@ -102,7 +105,7 @@ class OpTraceSnapshot:
     original_error: str | None
     evidence_ref: str | None
     subprocess_records: tuple[tuple[tuple[str, ...], int | None, float, str], ...] = ()
-    domain_telemetry: tuple[tuple[str, Any], ...] = ()
+    domain_telemetry: tuple[tuple[str, object], ...] = ()
 
 
 TraceSink = Callable[[OpTraceSnapshot], None]
@@ -163,7 +166,7 @@ class OpTraceCollector:
         self._phase_timings_ms: dict[str, float] = {}
         self.degraded_reasons: list[tuple[str, str]] = []
         self._subprocess_records: list[tuple[tuple[str, ...], int | None, float, str]] = []
-        self._domain_telemetry: dict[str, Any] = {}
+        self._domain_telemetry: dict[str, object] = {}
 
     def record_phase_ms(self, phase_name: str, elapsed_ms: float) -> None:
         ms = max(0.0, float(elapsed_ms))
@@ -235,7 +238,7 @@ class OpTraceCollector:
             if evidence_ref is not None:
                 self.evidence_ref = evidence_ref
 
-    def attach_domain_telemetry(self, key: str, data: Any) -> None:
+    def attach_domain_telemetry(self, key: str, data: object) -> None:
         with self._lock:
             self._domain_telemetry[str(key)] = data
 
@@ -248,8 +251,8 @@ class OpTraceCollector:
             if gap > max(50.0, 0.2 * total_ms):
                 timings["unattributed_overhead_ms"] = round(gap, 3)
             timings["total_ms"] = total_ms
-            non_total = [(k, v) for k, v in timings.items() if k != "total_ms"]
-            bottleneck = max(non_total, key=lambda kv: kv[1])[0] if non_total else None
+            non_total = [phase for phase in timings if phase != "total_ms"]
+            bottleneck = max(non_total, key=timings.__getitem__) if non_total else None
             return OpTraceSnapshot(
                 op_id=self.op_id,
                 parent_op_id=self.parent_op_id,
@@ -292,12 +295,21 @@ def generate_op_id() -> str:
     return f"op_{uuid.uuid4().hex[:16]}"
 
 
+def _exception_attribute(exc: BaseException, name: str) -> object:
+    with suppress(AttributeError):
+        value: object = getattr(exc, name)  # ALLOWED_REFLECT: Exceptions may supply optional trace metadata.
+        return value
+    return None
+
+
 def _try_fileno(stream: TextIO) -> int | None:
     try:
         fd = stream.fileno()
     except TimeoutError:
         raise
-    except (AttributeError, io.UnsupportedOperation, OSError, ValueError):
+    except (AttributeError, io.UnsupportedOperation, OSError, ValueError) as exc:
+        error_number = _exception_attribute(exc, "errno")
+        record_degraded("stdio_fileno_unavailable", f"{type(exc).__name__} (errno={error_number})")
         return None
     return fd if isinstance(fd, int) and fd >= 0 else None
 
@@ -307,7 +319,8 @@ def _flush_best_effort(stream: TextIO) -> None:
         stream.flush()
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        record_degraded("stdio_flush_failed", f"{type(exc).__name__} (errno={exc.errno})")
         return
 
 
@@ -383,7 +396,8 @@ def emit_event(event_kind: str, op_id: str, fields: Sequence[tuple[str, str]] = 
     normalized = tuple((str(k), str(v)) for k, v in fields)
     try:
         sink(event_kind, op_id, normalized)
-    except Exception:  # dfx-allow: diagnostic-sink-isolation (diagnostic event sink must not break caller)
+    except Exception as exc:
+        _LOGGER.warning("diagnostic_sink_failed: %s", type(exc).__name__)
         return
 
 
@@ -393,7 +407,8 @@ def _flush_trace_snapshot(snapshot: OpTraceSnapshot) -> None:
         return
     try:
         sink(snapshot)
-    except Exception:  # dfx-allow: diagnostic-sink-isolation (trace snapshot sink must not break caller)
+    except Exception as exc:
+        _LOGGER.warning("trace_sink_failed: %s", type(exc).__name__)
         return
 
 
@@ -429,8 +444,8 @@ def _trace_operation_cm(
         yield collector
     except BaseException as exc:
         if not collector.outcome_explicit:
-            exc_effect = getattr(exc, "effect_state", None)
-            exc_code = getattr(exc, "error_code", None) or type(exc).__name__
+            exc_effect = _exception_attribute(exc, "effect_state")
+            exc_code = _exception_attribute(exc, "error_code") or type(exc).__name__
             out_state = (
                 OutcomeState.UNKNOWN
                 if exc_effect is EffectState.UNKNOWN
@@ -549,7 +564,7 @@ def set_trace_outcome(
         span_override[:] = [outcome]
 
 
-def attach_domain_telemetry(key: str, data: Any) -> None:
+def attach_domain_telemetry(key: str, data: object) -> None:
     """Attach structured domain telemetry (e.g. sim_provenance, profiler_integrity) to active trace."""
     collector = _ACTIVE_TRACE.get()
     if collector is not None:

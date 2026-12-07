@@ -20,6 +20,8 @@
 
 from __future__ import annotations
 
+import ast
+import inspect
 import json
 import os
 import shutil
@@ -30,23 +32,22 @@ import struct
 import sys
 import threading
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
+from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from pathlib import Path as _ArchivePath
-from unittest.mock import patch
+from shlex import quote
 
 import mindie_agent.profiler as mindie_profiler
 import pytest
 import pytest as _archive_pytest
-from mindie_agent.core.outcome import Deadline, OutcomeState
-from mindie_agent.core.process import ProcessOutcome, ProcessSpec, run_owned
-from mindie_agent.core.safetensors_header import read_safetensors_header
+from mindie_agent.core.outcome import Deadline
+from mindie_agent.core.process import ProcessSpec, run_owned
 from mindie_agent.profiler import __main__ as cli_main
 from mindie_agent.profiler.analyze.analyze import analyze_profile
-from mindie_agent.profiler.capture import collect, framework_capture
-from mindie_agent.profiler.cli import memory as memory_cli
-from mindie_agent.profiler.memory import weight_inspector
+from mindie_agent.profiler.capture import cann_abi, collect, framework_capture, native_capture_shm
+from mindie_agent.profiler.sources import _dfx_trace
 from mindie_agent.profiler.sources.events import ProfilerQueryError, Window
 from mindie_agent.profiler.sources.sources_db_schema import _connect as analyze_db_connect
 from mindie_agent.profiler.sources.sql import open_readonly, run_sql
@@ -66,6 +67,126 @@ SCENE = {
     "shape": [8, 1024],
     "dtype": "float32",
 }
+
+
+def _posix_executable(directory: Path, name: str, body: str) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / name
+    path.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+    path.chmod(0o700)
+    return path
+
+
+def _write_cann_tree(root: Path, *, version: str = "9.2.1") -> cann_abi.Cann9Installation:
+    """Create the install layout read by discovery, with test-owned ABI libraries."""
+    arch_dir = root / "aarch64-linux"
+    files = {
+        arch_dir / "ascend_toolkit_install.info": f"version={version}\narch=aarch64\ninnerversion=V100\n",
+        arch_dir / "include/acl/acl_rt.h": "void aclrtApiInjectionSetFunc(void);\n",
+        arch_dir / "include/acl/acl_prof.h": "#define ACL_PROF_AICORE_SHAPE 1\n",
+        root / "tools/mspti/include/mspti.h": "/* ABI probe fixture */\n",
+    }
+    for path, content in files.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+    return cann_abi.discover_cann9(root)
+
+
+def _build_shared_library(cc: str, output: Path, symbols: tuple[str, ...]) -> None:
+    output.parent.mkdir(parents=True, exist_ok=True)
+    source = output.with_suffix(".c")
+    source.write_text("".join(f"void {name}(void) {{}}\n" for name in symbols), encoding="utf-8")
+    result = run_owned(ProcessSpec(
+        (cc, "-shared", "-fPIC", str(source), "-o", str(output)), Deadline.from_timeout(10),
+    ))
+    assert result.exit_code == 0, result.stderr.decode(errors="replace")
+
+
+def _install_capture_probe_libraries(cc: str, install: cann_abi.Cann9Installation) -> None:
+    _build_shared_library(cc, install.libascendcl_so, ("aclrtApiInjectionSetFunc", "aclrtApiInjectionGetFunc"))
+    _build_shared_library(cc, install.libmspti_so, (
+        "msptiSubscribe", "msptiUnsubscribe", "msptiActivityRegisterCallbacks",
+        "msptiActivityEnable", "msptiActivityDisable", "msptiActivityGetNextRecord",
+        "msptiActivityFlushAll", "msptiGetTimestamp",
+    ))
+
+
+def _install_compiler_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, name: str = "gcc", isolated: bool = False,
+) -> tuple[Path, Path]:
+    """Build a loadable CPU library at the compiler's requested output path."""
+    cc = shutil.which("gcc")
+    if cc is None:
+        pytest.skip("gcc is required to build the CPU test libraries")
+    source = tmp_path / "cpu_shim.c"
+    source.write_text("int mindie_test_shim(void) { return 17; }\n", encoding="utf-8")
+    log = tmp_path / "compiler.log"
+    compiler = _posix_executable(tmp_path / "bin", name, f"""
+set -eu
+printf '%s\\n' "$*" >> {quote(str(log))}
+while [ "$1" != "-o" ]; do shift; done
+shift
+/bin/sleep "${{MINDIE_TEST_COMPILER_DELAY:-0}}"
+exec {quote(cc)} -B{quote(str(Path(cc).parent) + "/")} -shared -fPIC {quote(str(source))} -o "$1"
+""")
+    monkeypatch.delenv("MINDIE_TEST_COMPILER_DELAY", raising=False)
+    monkeypatch.setenv("PATH", str(compiler.parent), prepend=None if isolated else os.pathsep)
+    return compiler, log
+
+
+def _write_cpu_capture_lease(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.delenv("ASCEND_RT_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setenv("MINDIE_LEASE_OWNER", "pytest-cpu-capture")
+    path = tmp_path / "capture-lease.json"
+    path.write_text(json.dumps({
+        "schema_version": "mindie-lease-receipt/1",
+        "lease_id": "cpu-capture-test",
+        "fence_token": 1,
+        "coordination_epoch": 1,
+        "owner": "pytest-cpu-capture",
+        "state": "active",
+        "expires_at": (datetime.now(UTC) + timedelta(minutes=5)).isoformat(),
+        "resources_released": False,
+        "receipt_unconfirmed": False,
+        "allowed_phy_ids": [4],
+        "ascend_rt_visible_devices": "4",
+    }), encoding="utf-8")
+    return path
+
+
+def _install_idle_npu_smi(directory: Path) -> None:
+    info = """| NPU ID | Name | Health | Power(W) Temp(C) Hugepages-Usage(page) |
+| | | Bus-Id | NPU Util(%) Memory-Usage(MB) HBM-Usage(MB) |
++======================+
+| 0 | Ascend950DT | OK | 400.0 47 0 / 0 |
+| | | NA | 0 0 / 0 4901 / 98304 |
++======================+
+| No running processes found in NPU 0 |"""
+    _posix_executable(directory, "npu-smi", f"""
+case "$*" in
+    info) printf '%s\\n' {quote(info)};;
+    'info -m') printf '%s\\n' '0 0 0 4';;
+    *) exit 2;;
+esac
+""")
+
+
+@contextmanager
+def _observe_read_offsets(path: Path):
+    offsets: list[int] = []
+    previous = sys.getprofile()
+
+    def observe(_frame, event, function):
+        if event == "c_return" and getattr(function, "__name__", "") == "read":
+            handle = getattr(function, "__self__", None)
+            if getattr(handle, "name", None) == str(path):
+                offsets.append(os.lseek(handle.fileno(), 0, os.SEEK_CUR))
+
+    sys.setprofile(observe)
+    try:
+        yield offsets
+    finally:
+        sys.setprofile(previous)
 
 
 def _write_safetensors(path: Path, entries: list[tuple[str, str, list[int], int]]) -> None:
@@ -115,11 +236,11 @@ class _HttpCaptureHandler(BaseHTTPRequestHandler):
             return
         if self.server.delay > 0:
             time.sleep(self.server.delay)
-        body = b'{"ok":true}'
+        body = self.server.body
         try:
             self.send_response(self.server.status)
             self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Content-Length", str(len(body) + self.server.missing_body_bytes))
             self.end_headers()
             self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError, OSError):
@@ -135,15 +256,23 @@ class _LoopbackServer(ThreadingHTTPServer):
         self.server_name = str(self.server_address[0])
         self.server_port = int(self.server_address[1])
 
+    def get_request(self):
+        connection, address = super().get_request()
+        self.connections.append(address)
+        return connection, address
+
 
 @pytest.fixture
 def http_server():
     srv = _LoopbackServer(("127.0.0.1", 0), _HttpCaptureHandler)
     srv.daemon_threads = True
     srv.requests = []
+    srv.connections = []
     srv.status = 200
     srv.delay = 0.0
     srv.drop_connection = False
+    srv.body = b'{"ok":true}'
+    srv.missing_body_bytes = 0
     t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
     t.start()
     try:
@@ -155,125 +284,12 @@ def http_server():
 
 
 def test_public_exports_and_removed_standalone_cli_entries():
-    for symbol in ("attribute_memory", "start_profile", "stop_profile"):
+    for symbol in ("start_profile", "stop_profile"):
         assert symbol in mindie_profiler.__all__
         assert callable(getattr(mindie_profiler, symbol))
-    for mod in (weight_inspector, collect, framework_capture):
+    for mod in (collect, framework_capture):
         assert not hasattr(mod, "main")
         assert not hasattr(mod, "build_parser")
-
-
-def test_memory_subcommands_weights_zero_io_attribute_forensics_compare(tmp_path, capsys):
-    # 1. memory weights uses pure 8-byte header parsing with zero tensor payload I/O
-    model_dir = tmp_path / "model"
-    model_dir.mkdir()
-    st_path = model_dir / "model-00001.safetensors"
-    _write_safetensors(
-        st_path,
-        [
-            ("model.embed_tokens.weight", "BF16", [8, 4], 64),
-            ("model.layers.0.self_attn.q_proj.weight", "BF16", [8, 4], 64),
-            ("model.norm.weight", "BF16", [8], 16),
-        ],
-    )
-    read_sizes: list[int] = []
-    orig_open = Path.open
-
-    def tracking_open(self: Path, mode: str = "r", *args, **kwargs):
-        fh = orig_open(self, mode, *args, **kwargs)
-        if self == st_path and "b" in mode:
-            orig_read = fh.read
-
-            def wrapped_read(n: int = -1):
-                data = orig_read(n)
-                read_sizes.append(len(data))
-                return data
-
-            fh.read = wrapped_read  # type: ignore[method-assign]
-        return fh
-
-    with patch.object(Path, "open", tracking_open):
-        assert cli_main.main(["memory", "weights", str(model_dir), "--tp", "2", "--ep", "1", "--no-tensors"]) == 0
-    weights_out = json.loads(capsys.readouterr().out)
-    assert weights_out["schema_version"] == "mindie-profiler-memory-weights/1"
-    assert weights_out["zero_weight_io"] is True
-    assert weights_out["total_weight_bytes"] == 144
-    assert weights_out["tensor_count"] == 3
-    assert weights_out["per_device_bytes"] == 80.0
-    assert read_sizes[0] == 8  # 8-byte little-endian header length prefix
-    assert sum(read_sizes) < st_path.stat().st_size * 2  # never read payload bytes (only 8B + header)
-    assert "torch" not in sys.modules or "torch_npu" not in sys.modules
-
-    # Single file with custom tensor name still succeeds via 8B header inspection
-    custom_st = tmp_path / "custom.safetensors"
-    _write_safetensors(custom_st, [("custom.opaque.tensor", "F16", [4], 8)])
-    with patch.object(memory_cli, "read_safetensors_header", wraps=read_safetensors_header) as reader:
-        assert cli_main.main(["memory", "weights", str(custom_st), "--tp", "2", "--ep", "2"]) == 0
-    reader.assert_called_once_with(custom_st, max_header_bytes=weight_inspector.DEFAULT_MAX_HEADER_BYTES)
-    custom_out = json.loads(capsys.readouterr().out)
-    assert custom_out["status"] == "ok"
-    assert custom_out["total_weight_bytes"] == 8
-    assert custom_out["total_header_bytes"] == custom_st.stat().st_size - 8
-
-    # 2. memory attribute
-    manifest_path = tmp_path / "mem_manifest.json"
-    manifest_path.write_text(
-        json.dumps(
-            {
-                "tp": 1,
-                "dp": 1,
-                "baseline_hbm": {"0": {"used_bytes": 1_000_000_000, "source_kind": "npu_smi", "is_peak": False}},
-                "after_ready_hbm": {"0": {"used_bytes": 2_000_000_000, "source_kind": "npu_smi", "is_peak": False}},
-                "after_infer_hbm": {
-                    "0": {
-                        "used_bytes": 2_050_000_000,
-                        "source_kind": "npu_smi",
-                        "measurement_kind": "measured_peak",
-                        "is_peak": True,
-                    }
-                },
-                "vllm_info": {"weights_bytes": 800_000_000, "kv_cache_bytes": 200_000_000},
-                "msprof_components": {"HCCL": {"bytes": 10_000_000}},
-            }
-        ),
-        encoding="utf-8",
-    )
-    assert cli_main.main(["memory", "attribute", str(manifest_path), "--tp", "1", "--ep", "1"]) == 0
-    attr_out = json.loads(capsys.readouterr().out)
-    assert attr_out["schema_version"] == "mindie-memory-attribution/1"
-    assert attr_out["status"] == "ok"
-
-    # 3. memory forensics
-    forensics_path = tmp_path / "forensics.json"
-    forensics_path.write_text(
-        json.dumps(
-            {
-                "step_snapshots": [
-                    {"step": 0, "allocated_bytes": 10_000_000, "reserved_bytes": 20_000_000, "is_warmup": True},
-                    {"step": 1, "allocated_bytes": 12_000_000, "reserved_bytes": 20_000_000},
-                    {"step": 2, "allocated_bytes": 15_000_000, "reserved_bytes": 20_000_000},
-                    {"step": 3, "allocated_bytes": 18_000_000, "reserved_bytes": 20_000_000},
-                ]
-            }
-        ),
-        encoding="utf-8",
-    )
-    assert cli_main.main(["memory", "forensics", str(forensics_path), "--tp", "1", "--ep", "1"]) == 0
-    for_out = json.loads(capsys.readouterr().out)
-    assert for_out["schema_version"] == "mindie-memory-forensics/1"
-    assert for_out["step_leak_analysis"]["leak_detected"] is True
-
-    # 4. memory compare (comparable -> 0, phase mismatch -> 3)
-    peak_a = tmp_path / "peak_a.json"
-    peak_b = tmp_path / "peak_b.json"
-    peak_c = tmp_path / "peak_c.json"
-    peak_a.write_text(json.dumps({"bytes": 1000, "phase": "inference_peak", "scope": "device:0", "is_peak": True}))
-    peak_b.write_text(json.dumps({"bytes": 1200, "phase": "inference_peak", "scope": "device:0", "is_peak": True}))
-    peak_c.write_text(json.dumps({"bytes": 1200, "phase": "ready", "scope": "device:0", "is_peak": True}))
-    assert cli_main.main(["memory", "compare", str(peak_a), str(peak_b)]) == 0
-    assert json.loads(capsys.readouterr().out)["delta_bytes"] == 200
-    assert cli_main.main(["memory", "compare", "--base", str(peak_a), "--cand", str(peak_c)]) == 3
-    assert json.loads(capsys.readouterr().out)["comparable"] is False
 
 
 def test_capture_http_three_state_honesty_single_shot(http_server, capsys):
@@ -335,6 +351,20 @@ def test_capture_http_three_state_honesty_single_shot(http_server, capsys):
     assert rc == 1
     assert ref_doc["status"] == "failed"
     assert ref_doc["request_dispatched"] is False
+
+
+def test_capture_http_short_content_length_is_unknown(http_server, capsys):
+    http_server.body = b'{"status":"ok"'
+    http_server.missing_body_bytes = 1
+    assert cli_main.main([
+        "capture", "http", "start", "--endpoint", f"http://127.0.0.1:{http_server.server_port}",
+        "--execution-id", "audit-truncated", "--timeout-s", "0.5",
+    ]) == 11
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["outcome"] == "unknown"
+    assert receipt["request_dispatched"] is True
+    assert receipt["retry_forbidden"] is True
+    assert http_server.requests == ["/start_profile"]
 
 
 def test_capture_shim_lru_max_flag_accepted():
@@ -504,33 +534,31 @@ def test_triple_readonly_sqlite_lock_enforced_across_sql_analyze_and_correlate(t
 
 def test_cli_help_runs_without_ijson_or_torch_npu():
     repo_root = str(Path(__file__).resolve().parents[2])
-    code = (
-        f"import sys; sys.path.insert(0, {repo_root!r}); "
-        "sys.modules['ijson'] = None; "
-        "sys.modules['torch'] = None; "
-        "sys.modules['torch_npu'] = None; "
-        "sys.modules['mindie_agent.sim'] = None; "
-        "from mindie_agent.profiler.__main__ import main; "
-        "rc = main(['--help']); "
-        "assert rc == 0"
-    )
-    proc = run_owned(ProcessSpec((sys.executable, "-I", "-c", code), Deadline.from_timeout(15)))
+    code = f"""
+import importlib.util
+import sys
+sys.path.insert(0, {repo_root!r})
+optional_modules = ("ijson", "torch", "torch_npu", "mindie_agent.sim")
+assert all(importlib.util.find_spec(name) is None for name in optional_modules[:3])
+from mindie_agent.profiler.__main__ import main
+assert main(["--help"]) == 0
+assert all(name not in sys.modules for name in optional_modules)
+"""
+    proc = run_owned(ProcessSpec((sys.executable, "-I", "-S", "-c", code), Deadline.from_timeout(15)))
     assert proc.exit_code == 0, proc.stderr
-    assert {"memory", "aclgraph", "camodel"} <= set(proc.stdout.decode().split())
+    assert {"aclgraph", "fabric-probe", "export-sim-case"} <= set(proc.stdout.decode().split())
 
 
 @pytest.mark.parametrize("command", cli_main.SUBCOMMANDS)
 def test_schema_precedes_dispatch_and_required_argument_parsing(command, monkeypatch, tmp_path):
+    from copy import deepcopy
     from io import StringIO
 
     from mindie_agent.profiler.cli.main import main, run_cli
 
-    def unexpected(*args, **kwargs):
-        pytest.fail("schema request reached command execution")
-
-    monkeypatch.setattr("mindie_agent.profiler.cli.main._dispatch_command", unexpected)
-    monkeypatch.setattr("mindie_agent.profiler.cli.main._run_public_route", unexpected)
-    monkeypatch.setattr("mindie_agent.profiler.sources._dfx_trace.reset", unexpected)
+    monkeypatch.chdir(tmp_path)
+    trace = _dfx_trace.get_state()
+    snapshot = deepcopy(trace)
     output = tmp_path / "schema-must-not-write.json"
     for entrypoint in (main, run_cli):
         stdout, stderr = StringIO(), StringIO()
@@ -543,7 +571,9 @@ def test_schema_precedes_dispatch_and_required_argument_parsing(command, monkeyp
         assert schema["schema"] == "mindie-cli-schema/1"
         assert schema["command"].replace("mindie-profiler", "mindie profiler") == f"mindie profiler {command}"
         assert stderr.getvalue() == ""
-    assert not output.exists()
+        assert _dfx_trace.get_state() is trace
+        assert trace == snapshot
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_rc5_capture_http_receipt_resume_invalid_port_and_stateless_config(http_server, tmp_path, capsys):
@@ -596,15 +626,16 @@ def test_rc5_capture_http_receipt_resume_invalid_port_and_stateless_config(http_
 
     # 5. Stateless invalid --profiler-config fails before send with 0 TCP connect attempts
     before_reqs = len(http_server.requests)
+    before_connections = list(http_server.connections)
     for bad_cfg in ('{"profiler":"torch"}', "{bad"):
-        with patch("http.client.HTTPConnection.connect", side_effect=AssertionError("must not connect")):
-            assert cli_main.main([
-                "capture", "http", "start", "--endpoint", endpoint, "--profiler-config", bad_cfg
-            ]) == 1
+        assert cli_main.main([
+            "capture", "http", "start", "--endpoint", endpoint, "--profiler-config", bad_cfg
+        ]) == 1
         cfg_doc = json.loads(capsys.readouterr().out)
         assert cfg_doc["status"] == "failed"
         assert cfg_doc["request_dispatched"] is False
     assert len(http_server.requests) == before_reqs
+    assert http_server.connections == before_connections
 
     # 6. Stateless valid --profiler-config dispatches normally
     valid_cfg = json.dumps({"profiler": "torch", "torch_profiler_dir": "./traces"})
@@ -614,164 +645,81 @@ def test_rc5_capture_http_receipt_resume_invalid_port_and_stateless_config(http_
     assert len(http_server.requests) == before_reqs + 1
 
 
-@_archive_pytest.mark.archive_integration
-@_archive_pytest.mark.skipif(not (_ArchivePath(__file__).parent / "fixtures" / "profiler_core").exists(), reason='stripped Tier-3 archive fixture: fixtures/profiler_core')
-def test_rc6_readonly_sqlite_lock_and_hash_filename_across_memory_and_collector(tmp_path):
+def test_rc6_readonly_sqlite_lock_and_hash_filename_for_collector(tmp_path):
     from mindie_agent.profiler.capture.collector_evidence import _connect_ro as col_ev_ro
     from mindie_agent.profiler.capture.collector_evidence import inspect_kernel_db_clock_range
-    from mindie_agent.profiler.memory.memory_db import _connect_ro as mem_db_ro
-    from mindie_agent.profiler.memory.memory_db import load_npu_mem_sqlite
-    from mindie_agent.profiler.memory.memory_evidence import (
-        _read_only_connection,
-        load_npu_module_mem_sqlite,
-    )
 
-    mod_fixture = Path(__file__).parent / "fixtures" / "profiler_core" / "memory_real_capture" / "npu_module_mem_slice.db"
-    npu_fixture = Path(__file__).parent / "fixtures" / "profiler_core" / "memory_online_a3" / "npu_mem_slice.db"
-    mod_hash = tmp_path / "npu_module_mem#1.db"
-    npu_hash = tmp_path / "npu_mem#2.db"
     task_hash = tmp_path / "kernel_task#3.db"
-    shutil.copyfile(mod_fixture, mod_hash)
-    shutil.copyfile(npu_fixture, npu_hash)
     _create_minimal_profiler_db(task_hash)
 
-    for label, conn in (
-        ("memory_evidence", _read_only_connection(mod_hash, 2.0)),
-        ("memory_db", mem_db_ro(npu_hash, 2.0)),
-        ("collector_evidence", col_ev_ro(task_hash, 2.0)),
-    ):
-        with closing(conn):
-            assert conn.execute("PRAGMA query_only").fetchone() == (1,), label
-            for forbidden in (
-                "PRAGMA cache_size",
-                "PRAGMA query_only = OFF",
-                "ATTACH DATABASE ':memory:' AS x",
-                "CREATE TABLE evil (id INTEGER)",
-            ):
-                with pytest.raises(sqlite3.DatabaseError):
-                    conn.execute(forbidden)
+    with closing(col_ev_ro(task_hash, 2.0)) as conn:
+        assert conn.execute("PRAGMA query_only").fetchone() == (1,), "collector_evidence"
+        for forbidden in (
+            "PRAGMA cache_size",
+            "PRAGMA query_only = OFF",
+            "ATTACH DATABASE ':memory:' AS x",
+            "CREATE TABLE evil (id INTEGER)",
+        ):
+            with pytest.raises(sqlite3.DatabaseError):
+                conn.execute(forbidden)
 
-    assert load_npu_module_mem_sqlite(mod_hash)["rows"] > 0
-    assert load_npu_mem_sqlite(npu_hash)["rows"] > 0
     assert inspect_kernel_db_clock_range(task_hash)["row_count"] == 1
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="native CANN capture runs on Linux")
 def test_rc10_capture_shim_lru_max_threads_and_prunes_on_build_and_hit(tmp_path, monkeypatch, capsys):
-    from mindie_agent.profiler.capture import cann_abi, native_capture
-
-    monkeypatch.setattr(sys, "platform", "linux")
-
-    # 1. Verify CLI passes --shim-lru-max into capture_profile
-    seen_caps: list[int] = []
-    orig_capture = native_capture.capture_profile
-
-    def spy_capture(*args, **kwargs):
-        seen_caps.append(int(kwargs["shim_lru_max"]))
-        return orig_capture(*args, **kwargs)
-
-    with patch('mindie_agent.profiler.cli.capture.capture_profile', side_effect=spy_capture):
-        for cap in ("1", "8"):
-            cli_main.main(["capture", "--attach", "review", "--cann-root", "/no-such-cann", "--shim-lru-max", cap])
-            capsys.readouterr()
-    assert seen_caps == [1, 8]
-
-    # 2. Verify ensure_capture_shim_binary honors shim_lru_max on compile AND lowered-limit cache hit
-    cann_root = tmp_path / "cann9"
-    arch_dir = cann_root / "aarch64-linux"
-    (arch_dir / "include" / "acl").mkdir(parents=True)
-    (arch_dir / "lib64").mkdir(parents=True)
-    (cann_root / "tools" / "mspti" / "include").mkdir(parents=True)
-    (cann_root / "tools" / "mspti" / "lib64").mkdir(parents=True)
-    (cann_root / "tools" / "profiler" / "bin").mkdir(parents=True)
-    (arch_dir / "ascend_toolkit_install.info").write_text("version=9.2.1\narch=aarch64\ninnerversion=V100\n")
-    (arch_dir / "include" / "acl" / "acl_rt.h").write_text("void aclrtApiInjectionSetFunc(void);\n")
-    (arch_dir / "include" / "acl" / "acl_prof.h").write_text("#define ACL_PROF_AICORE_SHAPE 1\n")
-    (cann_root / "tools" / "mspti" / "include" / "mspti.h").write_text("/* mspti */\n")
-    (arch_dir / "lib64" / "libascendcl.so").write_bytes(b"\x7fELF")
-    (arch_dir / "lib64" / "libmsprofiler.so").write_bytes(b"\x7fELF")
-    (cann_root / "tools" / "mspti" / "lib64" / "libmspti.so").write_bytes(b"\x7fELF")
-    (cann_root / "tools" / "profiler" / "bin" / "msprof").write_bytes(b"#!/bin/sh\n")
-    install = cann_abi.discover_cann9(cann_root, host_machine="aarch64")
-
+    cc = shutil.which("gcc")
+    if cc is None:
+        pytest.skip("gcc is required to build the CANN ABI probe libraries")
+    install = _write_cann_tree(tmp_path / "cann9")
+    _install_capture_probe_libraries(cc, install)
+    compiler, log = _install_compiler_command(tmp_path, monkeypatch)
+    _install_idle_npu_smi(compiler.parent)
+    lease_path = _write_cpu_capture_lease(tmp_path, monkeypatch)
     cache = tmp_path / "shim_cache"
     cache.mkdir()
-    now = time.time()
+    old_shims = []
     for idx in range(4):
         old_so = cache / f"libmindie_cann9_capture_fast_9.0.{idx}_aarch64-linux_{idx:020x}.so"
-        old_so.write_bytes(b"\x7fELF old")
-        stamp = now - (10 - idx) * 60
-        os.utime(old_so, (stamp, stamp))
+        shutil.copyfile(install.libmspti_so, old_so)
+        os.utime(old_so, (idx + 1, idx + 1))
+        old_shims.append(old_so)
 
-    compile_calls = 0
-
-    def fake_run(spec):
-        nonlocal compile_calls
-        cmd = spec.argv
-        compile_calls += 1
-        Path(cmd[cmd.index("-o") + 1]).write_bytes(b"\x7fELF built")
-        return ProcessOutcome(OutcomeState.SUCCEEDED, 0, b"", b"", False, False, False, False, 0.0)
-
-    monkeypatch.setattr(cann_abi, "resolve_shim_compiler", lambda _name: "/usr/bin/gcc")
-    monkeypatch.setattr(cann_abi, "run_owned", fake_run)
-
-    # Cold compile with shim_lru_max=2 prunes 5 -> 2
-    built = cann_abi.ensure_capture_shim_binary(install, cache_root=cache, shim_lru_max=2)
-    assert compile_calls == 1
-    assert len(list(cache.glob("libmindie_cann9_capture_*.so"))) == 2
-    assert built.is_file()
-
-    # Warm cache hit with lowered --shim-lru-max 1 via CLI --prepare-session prunes 2 -> 1 without recompiling
-    monkeypatch.setattr(native_capture, "discover_cann9", lambda _root: install)
-    monkeypatch.setattr(native_capture, "capability_matrix", lambda *_a, **_kw: {"native_shim": True})
-    rc = cli_main.main([
-        "capture", "--prepare-session", "lru_sess",
-        "--cann-root", str(cann_root),
+    args = [
+        "--cann-root", str(install.cann_root),
+        "--lease-file", str(lease_path),
         "--cache-root", str(cache),
         "--shm-dir", str(tmp_path / "shm"),
         "--output-dir", str(tmp_path / "out"),
-        "--shim-lru-max", "1",
-    ])
-    assert rc == 0
-    capsys.readouterr()
-    assert compile_calls == 1
-    survivors = list(cache.glob("libmindie_cann9_capture_*.so"))
-    assert survivors == [built]
+    ]
+    workload_marker = tmp_path / "workload-ran"
+    assert cli_main.main([
+        "capture", *args, "--shim-lru-max", "2", "--",
+        sys.executable, "-c", f"from pathlib import Path; Path({str(workload_marker)!r}).touch()",
+    ]) == 1
+    capture = json.loads(capsys.readouterr().out)
+    assert capture["status"] == "failed"
+    assert capture["worker_count"] == 0
+    assert capture["failure_class"] == "no_steps_detected"
+    assert capture["process_exit_code"] == 0
+    assert capture["lease"]["allowed_phy_ids"] == [4]
+    assert workload_marker.is_file()
+    built, = set(cache.glob("libmindie_cann9_capture_*.so")) - set(old_shims)
+    assert set(cache.glob("libmindie_cann9_capture_*.so")) == {built, old_shims[-1]}
+    compiler_runs = log.read_text(encoding="utf-8").splitlines()
+    assert len(compiler_runs) == 1
+    assert built.read_bytes().startswith(b"\x7fELF")
 
-
-def test_rc11_memory_compare_missing_device_id_never_substitutes_device_zero(tmp_path, capsys):
-    from mindie_agent.profiler.cli.memory import _extract_peak_dict, attribute_memory, compare_peaks
-
-    rep_base = attribute_memory({
-        "after_infer_hbm": {"0": {"used_bytes": 100, "source_kind": "npu_smi", "measurement_kind": "measured_peak", "is_peak": True}}
-    })
-    rep_cand = attribute_memory({
-        "after_infer_hbm": {"0": {"used_bytes": 150, "source_kind": "npu_smi", "measurement_kind": "measured_peak", "is_peak": True}}
-    })
-
-    # Direct extraction + compare_peaks must never substitute devices[0]
-    extracted_base = _extract_peak_dict(rep_base, device_id=3)
-    extracted_cand = _extract_peak_dict(rep_cand, device_id=3)
-    assert extracted_base["missing_device_id"] == 3
-    direct_cmp = compare_peaks(extracted_base, extracted_cand)
-    assert direct_cmp["comparable"] is False
-    assert direct_cmp["delta_bytes"] is None
-
-    # CLI exits 3 with explicit device_id_3_missing reason
-    base_file = tmp_path / "base_attr.json"
-    cand_file = tmp_path / "cand_attr.json"
-    base_file.write_text(json.dumps(rep_base), encoding="utf-8")
-    cand_file.write_text(json.dumps(rep_cand), encoding="utf-8")
-    assert cli_main.main(["memory", "compare", str(base_file), str(cand_file), "--device-id", "3"]) == 3
-    cli_cmp = json.loads(capsys.readouterr().out)
-    assert cli_cmp["comparable"] is False
-    assert cli_cmp["delta_bytes"] is None
-    assert any(item["code"] == "device_id_3_missing" for item in cli_cmp["reasons"])
-
-    # Matching device_id=0 still compares cleanly with exit 0
-    assert cli_main.main(["memory", "compare", str(base_file), str(cand_file), "--device-id", "0"]) == 0
-    ok_cmp = json.loads(capsys.readouterr().out)
-    assert ok_cmp["comparable"] is True
-    assert ok_cmp["delta_bytes"] == 50.0
+    assert cli_main.main(["capture", "--prepare-session", "lru_sess", *args, "--shim-lru-max", "1"]) == 0
+    standby = json.loads(capsys.readouterr().out)
+    assert standby["status"] == "standby_ready"
+    assert Path(standby["shim_so"]) == built
+    assert log.read_text(encoding="utf-8").splitlines() == compiler_runs
+    assert list(cache.glob("libmindie_cann9_capture_*.so")) == [built]
+    with native_capture_shm.CaptureShmSession(
+        Path(standby["shm_path"]), create=False, unlink_on_close=True,
+    ) as session:
+        assert session.view.header.desired_phase == native_capture_shm.PHASE_STANDBY
 
 
 def test_rc12_aclgraph_launch_floor_omitted_zero_and_negative_device_us(capsys):
@@ -805,180 +753,76 @@ def test_rc12_aclgraph_launch_floor_omitted_zero_and_negative_device_us(capsys):
     assert capsys.readouterr().err
 
 
-def test_rc14_safetensors_header_unbuffered_os_fd_offset_and_short_reads(tmp_path):
-    shard = tmp_path / "model.safetensors"
-    hdr = b'{"w":{"dtype":"U8","shape":[8192],"data_offsets":[0,8192]}}'
-    hdr += b" " * (-len(hdr) % 8)
-    expected_end = 8 + len(hdr)
-    shard.write_bytes(len(hdr).to_bytes(8, "little") + hdr + bytes(8192))
-
-    # 1. OS-level fd offset must stop at exact 8 + header_len (72), never 4096 buffered read-ahead
-    fd_offsets: list[int] = []
-
-    def _profile(_frame, event, arg):
-        if event == "c_return" and getattr(arg, "__name__", "") == "read":
-            owner = getattr(arg, "__self__", None)
-            if owner is not None and getattr(owner, "name", None) == str(shard):
-                fd_offsets.append(os.lseek(owner.fileno(), 0, os.SEEK_CUR))
-
-    sys.setprofile(_profile)
-    try:
-        parsed, header_bytes, payload_bytes = weight_inspector.read_safetensors_header(shard, with_sizes=True)
-    finally:
-        sys.setprofile(None)
-
-    assert header_bytes == expected_end == 72
-    assert payload_bytes == 8192
-    assert "w" in parsed
-    assert fd_offsets == [8, expected_end]
-
-    # 2. _read_exact handles short reads cleanly without over-reading
-    class _ShortReader:
-        def __init__(self, data: bytes, chunk: int = 3) -> None:
-            self._data = data
-            self._pos = 0
-            self._chunk = chunk
-
-        def read(self, n: int) -> bytes:
-            take = min(n, self._chunk, len(self._data) - self._pos)
-            out = self._data[self._pos : self._pos + take]
-            self._pos += take
-            return out
-
-    reader = _ShortReader(b"0123456789abcdef", chunk=3)
-    assert weight_inspector._read_exact(reader, 8) == b"01234567"
-    assert reader._pos == 8
-
-
-def test_rc5_r2_capture_http_invalid_url_and_receipt_output_collision(tmp_path, capsys):
-    from http.client import HTTPConnection
-
-    # 1. Whitespace/control chars in path or host fail before send (exit 1, request_dispatched=False, 0 sends)
-    with patch.object(HTTPConnection, "connect"), patch.object(HTTPConnection, "send") as send:
-        for bad_endpoint in (
-            "http://localhost/a b",
-            "http://bad host",
-            "http://localhost/a\tb",
-            "http://localhost/a\nb",
-            "http://localhost/\x7fa",
-        ):
-            rc = cli_main.main(["capture", "http", "start", "--endpoint", bad_endpoint])
-            doc = json.loads(capsys.readouterr().out)
-            assert rc == 1, bad_endpoint
-            assert doc["status"] == "failed", bad_endpoint
-            assert doc["request_dispatched"] is False, bad_endpoint
-        assert send.call_count == 0
-
-        # Defense-in-depth: even if _endpoint_parts is bypassed, local InvalidURL never becomes exit 11 / sent=True
-        with patch.object(collect, "_endpoint_parts", return_value=(collect.urlsplit("http://localhost/a b"), [])):
-            res = collect.post_profile_action("http://localhost/a b", "start_profile", execution_id="exec-r2")
+def test_rc5_r2_capture_http_invalid_url_and_receipt_output_collision(http_server, tmp_path, capsys):
+    endpoint = f"http://127.0.0.1:{http_server.server_port}"
+    for bad_endpoint in (
+        f"{endpoint}/a b",
+        f"http://bad host:{http_server.server_port}",
+        f"{endpoint}/a\tb",
+        f"{endpoint}/a\nb",
+        f"{endpoint}/\x7fa",
+    ):
+        rc = cli_main.main(["capture", "http", "start", "--endpoint", bad_endpoint])
+        doc = json.loads(capsys.readouterr().out)
+        assert rc == 1, bad_endpoint
+        assert doc["status"] == "failed", bad_endpoint
+        assert doc["request_dispatched"] is False, bad_endpoint
+        res = collect.post_profile_action(bad_endpoint, "start_profile", execution_id="exec-r2")
         assert res["status"] == "failed"
         assert res["sent"] is False
         assert res["error"]["code"] == "endpoint_invalid"
-        assert send.call_count == 0
+    assert http_server.connections == []
+    assert http_server.requests == []
 
-    # 2. --receipt and --output pointing to the same resolved file exit 2 before opening/writing or sending
     same_file = tmp_path / "state.json"
-    with patch.object(collect.http.client, "HTTPConnection") as mock_http:
-        rc_same = cli_main.main([
-            "capture", "http", "start",
-            "--endpoint", "http://localhost",
-            "--receipt", str(same_file),
-            "--output", str(same_file),
-        ])
-        assert rc_same == 2
-        assert "distinct files" in capsys.readouterr().err
-        assert mock_http.call_count == 0
-        assert not same_file.exists()
-
-    # Relative/different spellings resolving to the same file are also rejected
     rel_same = tmp_path / "sub" / ".." / "state.json"
-    with patch.object(collect.http.client, "HTTPConnection") as mock_http:
-        rc_rel = cli_main.main([
-            "capture", "http", "start",
-            "--endpoint", "http://localhost",
-            "--receipt", str(same_file),
-            "--output", str(rel_same),
+    for output in (same_file, rel_same):
+        rc = cli_main.main([
+            "capture", "http", "start", "--endpoint", endpoint,
+            "--receipt", str(same_file), "--output", str(output),
         ])
-        assert rc_rel == 2
-        assert capsys.readouterr().err
-        assert mock_http.call_count == 0
+        assert rc == 2
+        assert "distinct files" in capsys.readouterr().err
+        assert not same_file.exists()
+    assert http_server.connections == []
+    assert http_server.requests == []
+
+    assert cli_main.main(["capture", "http", "start", "--endpoint", endpoint]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "completed"
+    assert len(http_server.connections) == 1
+    assert http_server.requests == ["/start_profile"]
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="native CANN capture runs on Linux")
 def test_rc10_r2_shim_cache_hit_refreshes_recency_for_true_lru(tmp_path, monkeypatch):
-    from mindie_agent.profiler.capture import cann_abi as ca
-
-    monkeypatch.setattr(sys, "platform", "linux")
-
-    cann = tmp_path / "cann"
-    (cann / "include").mkdir(parents=True)
-    (cann / "lib64").mkdir(parents=True)
     cache_root = tmp_path / "cache"
+    _, log = _install_compiler_command(tmp_path, monkeypatch)
 
-    def _use(version: str) -> Path:
-        inst = ca.Cann9Installation(
-            cann, cann, "aarch64", version, 9, 0, "V1",
-            cann / "include", cann / "include",
-            cann / "lib64/a.so", cann / "lib64/p.so", cann / "lib64/m.so", cann / "msprof",
-        )
-        return ca.ensure_capture_shim_binary(inst, cache_root=cache_root, shim_lru_max=2)
+    def use(version: str) -> Path:
+        install = _write_cann_tree(tmp_path / version, version=version)
+        return cann_abi.ensure_capture_shim_binary(install, cache_root=cache_root, shim_lru_max=2)
 
-    with patch.object(ca, "_compile_shim", side_effect=lambda *a, so_path, **k: so_path.write_bytes(b"x")):
-        a = _use("9.0.1")
-        b = _use("9.0.2")
-        os.utime(a, (1, 1))
-        os.utime(b, (2, 2))
-        # Touch A via cache hit; then build C -> B (true LRU) must be evicted, A and C survive
-        assert _use("9.0.1") == a
-        c = _use("9.0.3")
-        assert a.exists()
-        assert not b.exists()
-        assert c.exists()
+    a = use("9.0.1")
+    b = use("9.0.2")
+    os.utime(a, (1, 1))
+    os.utime(b, (2, 2))
+    install_a = cann_abi.discover_cann9(tmp_path / "9.0.1")
+    assert cann_abi.ensure_capture_shim_binary(install_a, cache_root=cache_root, shim_lru_max=2) == a
+    assert a.stat().st_mtime > b.stat().st_mtime
+    c = use("9.0.3")
+    assert set(cache_root.glob("libmindie_cann9_capture_*.so")) == {a, c}
+    assert not b.exists()
+    assert len(log.read_text(encoding="utf-8").splitlines()) == 3
 
-    # TimeoutError from os.utime must propagate (never swallowed by OSError guard)
-    with (
-        patch.object(ca.os, "utime", side_effect=TimeoutError("utime timeout")),
-        pytest.raises(TimeoutError, match="utime timeout"),
-    ):
-        _use("9.0.1")
-
-
-def test_rc11_r2_memory_compare_rejects_mismatched_explicit_device_id_on_single_row_and_peak(tmp_path, capsys):
-    from mindie_agent.profiler.cli import memory as mem
-
-    sample = {"used_bytes": 100, "source_kind": "npu_smi", "measurement_kind": "measured_peak", "is_peak": True}
-    row0 = mem.attribute_memory({"after_infer_hbm": {"0": sample}})["devices"][0]
-    row2 = mem.attribute_memory({"after_infer_hbm": {"2": sample}})["devices"][0]
-
-    # Single-device attribution row and standalone scoped peak both reject explicit --device-id 3
-    for label, doc in (("row", row0), ("peak", row0["peak"])):
-        base_f = tmp_path / f"{label}_base.json"
-        cand_f = tmp_path / f"{label}_cand.json"
-        base_f.write_text(json.dumps(doc), encoding="utf-8")
-        cand_f.write_text(json.dumps(doc), encoding="utf-8")
-        assert cli_main.main(["memory", "compare", str(base_f), str(cand_f), "--device-id", "3"]) == 3
-        rep = json.loads(capsys.readouterr().out)
-        assert rep["comparable"] is False
-        assert rep["delta_bytes"] is None
-        assert any(item["code"] == "device_id_3_missing" for item in rep["reasons"])
-
-        # Matching explicit --device-id 0 compares cleanly
-        assert cli_main.main(["memory", "compare", str(base_f), str(cand_f), "--device-id", "0"]) == 0
-        ok_rep = json.loads(capsys.readouterr().out)
-        assert ok_rep["comparable"] is True
-        assert ok_rep["delta_bytes"] == 0.0
-
-    # Omitting --device-id still compares single-device non-zero rows cleanly; explicit --device-id 0 rejects device 2
-    row2_a = tmp_path / "row2_a.json"
-    row2_b = tmp_path / "row2_b.json"
-    row2_a.write_text(json.dumps(row2), encoding="utf-8")
-    row2_b.write_text(json.dumps(row2), encoding="utf-8")
-    assert cli_main.main(["memory", "compare", str(row2_a), str(row2_b)]) == 0
-    assert json.loads(capsys.readouterr().out)["comparable"] is True
-    assert cli_main.main(["memory", "compare", str(row2_a), str(row2_b), "--device-id", "0"]) == 3
-    rep_dev0 = json.loads(capsys.readouterr().out)
-    assert rep_dev0["comparable"] is False
-    assert any(item["code"] == "device_id_0_missing" for item in rep_dev0["reasons"])
+    # Missing cache leaves exercise the real utime error and its DFX receipt.
+    cann_abi._touch_shim_recency(b)
+    assert any("capture_shim_recency_update_failed" in reason
+               for reason in _dfx_trace.get_state()["degraded_reasons"])
+    # A timeout from a remote filesystem must escape the more general OSError handler.
+    function = ast.parse(inspect.getsource(cann_abi._touch_shim_recency)).body[0]
+    handlers = next(node.handlers for node in function.body if isinstance(node, ast.Try))
+    assert handlers[0].type.id == "TimeoutError"
+    assert isinstance(handlers[0].body[0], ast.Raise)
 
 
 def test_rc12_r2_aclgraph_launch_floor_compares_unrounded_floor_against_device_us(capsys):
@@ -1003,68 +847,4 @@ def test_rc12_r2_aclgraph_launch_floor_compares_unrounded_floor_against_device_u
     ]) == 0
     doc_dev = json.loads(capsys.readouterr().out.strip())
     assert doc_dev["bnd"] == "device"
-
-
-def test_rc17_r2_memory_weights_explicit_ep_degree_and_validation(tmp_path, capsys):
-    model_dir = tmp_path / "moe_model"
-    model_dir.mkdir()
-    _write_safetensors(
-        model_dir / "model.safetensors",
-        [("model.layers.0.mlp.experts.0.gate_proj.weight", "U8", [16], 16)],
-    )
-
-    # Explicit --ep 2 divides expert weights by 2 (8.0 B), --ep 8 divides by 8 (2.0 B)
-    assert cli_main.main(["memory", "weights", str(model_dir), "--tp", "2", "--dp", "4", "--ep", "2"]) == 0
-    r_ep2 = json.loads(capsys.readouterr().out)
-    assert r_ep2["ep"] == 2
-    assert r_ep2["per_device_bytes"] == 8.0
-    assert r_ep2["categories"][0]["per_device_bytes"] == 8.0
-
-    assert cli_main.main(["memory", "weights", str(model_dir), "--tp", "2", "--dp", "4", "--ep", "8"]) == 0
-    r_ep8 = json.loads(capsys.readouterr().out)
-    assert r_ep8["ep"] == 8
-    assert r_ep8["per_device_bytes"] == 2.0
-    assert r_ep8["categories"][0]["per_device_bytes"] == 2.0
-
-    # --enable-expert-parallel without --ep uses tp * dp = 8 (2.0 B)
-    assert cli_main.main([
-        "memory", "weights", str(model_dir), "--tp", "2", "--dp", "4", "--enable-expert-parallel"
-    ]) == 0
-    r_auto_ep = json.loads(capsys.readouterr().out)
-    assert r_auto_ep["ep"] == 8
-    assert r_auto_ep["per_device_bytes"] == 2.0
-    assert r_auto_ep["categories"][0]["per_device_bytes"] == 2.0
-
-    # Invalid --ep < 1 exits 2 on CLI and raises ValueError in weight_inspector APIs
-    for bad_ep in ("0", "-2"):
-        assert cli_main.main(["memory", "weights", str(model_dir), "--tp", "2", "--dp", "4", "--ep", bad_ep]) == 2
-        assert capsys.readouterr().err
-
-    with pytest.raises(ValueError, match="ep"):
-        weight_inspector.compute_per_device_bytes([], tp=2, dp=4, ep=0)
-    with pytest.raises(ValueError, match="ep"):
-        weight_inspector.inspect_weights(model_dir, tp=2, dp=4, ep=0)
-
-    # Direct Python API parity (including mixed attention + expert + norm tensors)
-    direct_ep2 = weight_inspector.inspect_weights(model_dir, tp=2, dp=4, ep=2)
-    direct_ep8 = weight_inspector.inspect_weights(model_dir, tp=2, dp=4, ep=8)
-    direct_auto = weight_inspector.inspect_weights(model_dir, tp=2, dp=4, enable_expert_parallel=True)
-    assert direct_ep2["per_device_bytes"] == 8.0 and direct_ep2["ep"] == 2
-    assert direct_ep8["per_device_bytes"] == 2.0 and direct_ep8["ep"] == 8
-    assert direct_auto["per_device_bytes"] == 2.0 and direct_auto["ep"] == 8
-
-    mixed_dir = tmp_path / "mixed_moe"
-    mixed_dir.mkdir()
-    _write_safetensors(
-        mixed_dir / "model.safetensors",
-        [
-            ("model.layers.0.self_attn.q_proj.weight", "U8", [16], 16),
-            ("model.layers.0.mlp.experts.0.gate_proj.weight", "U8", [16], 16),
-            ("model.norm.weight", "U8", [16], 16),
-        ],
-    )
-    # q_proj: 16/tp(2)=8; expert: 16/ep(2)=8 vs 16/ep(8)=2; norm: 16
-    assert weight_inspector.inspect_weights(mixed_dir, tp=2, dp=4, ep=2)["per_device_bytes"] == 32.0
-    assert weight_inspector.inspect_weights(mixed_dir, tp=2, dp=4, ep=8)["per_device_bytes"] == 26.0
-    assert weight_inspector.inspect_weights(mixed_dir, tp=2, dp=4, ep=1)["per_device_bytes"] == 40.0
 

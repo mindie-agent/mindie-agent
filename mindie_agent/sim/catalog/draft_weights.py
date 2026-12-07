@@ -20,8 +20,9 @@ from typing import Literal
 
 from mindie_agent.sim.catalog.draft import draft_quant
 from mindie_agent.sim.catalog.weight_terms import WeightTerm, _t, term_bytes
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.model import ModelSpec
+from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
 from mindie_agent.sim.schema.model_types import DraftSpec, QuantSpec
 from mindie_agent.sim.schema.parallel import ParallelSpec
 
@@ -33,16 +34,15 @@ MULTI_TARGET_CONCAT_MIN = 2
 
 def require_model_quant(model: ModelSpec) -> QuantSpec:
     """Return normalized ``model.quant`` or construct strictly from declared native dtypes."""
-    quant = getattr(model, "quant", None)
-    if quant is not None:
-        return quant
-    w_dt = str(getattr(model, "weight_dtype", "") or "").strip().lower()
-    a_dt = str(getattr(model, "activation_dtype", "") or "").strip().lower()
-    kv_dt = str(getattr(model, "kv_dtype", "") or a_dt or w_dt).strip().lower()
+    if model.quant.present:
+        return model.quant.value
+    w_dt = str(model.weight_dtype or "").strip().lower()
+    a_dt = str(model.activation_dtype or "").strip().lower()
+    kv_dt = str(model.kv_dtype or a_dt or w_dt).strip().lower()
     if not w_dt or not a_dt:
         raise ModelingError("model_quant_missing")
     return QuantSpec(
-        name=str(getattr(model, "quantization", "") or w_dt),
+        name=str(model.quantization or w_dt),
         weight_format=w_dt,
         activation_format=a_dt,
         expert_weight_format=w_dt,
@@ -85,7 +85,7 @@ def lowrank_hc_draft_head_terms(draft: DraftSpec) -> list[WeightTerm]:
 
 
 def _resolved_input_width(draft: DraftSpec) -> int:
-    targets = tuple(getattr(draft, "target_layer_ids", ()) or ())
+    targets = draft.target_layer_ids
     if len(targets) >= MULTI_TARGET_CONCAT_MIN:
         return int(len(targets) * draft.hidden_size)
     return int(draft.input_width)
@@ -245,7 +245,7 @@ def _draft_ffn_terms(
 
 
 def _draft_plan_terms(
-    plan, draft: DraftSpec, model: ModelSpec, *, dq: QuantSpec | None = None,
+    plan: LayerPlan, draft: DraftSpec, model: ModelSpec, *, dq: QuantSpec,
 ) -> list[WeightTerm]:
     """Resident matrices owned by one declared draft ``LayerPlan``.
 
@@ -254,13 +254,12 @@ def _draft_plan_terms(
     plan.  They are counted here rather than synthesized from a donor layer.
     """
     terms: list[WeightTerm] = []
-    resolved_dq = dq or draft_quant(model, draft)
     if (plan.owns_index_k or plan.owns_topk or plan.indexer
             or plan.index_query_per_layer):
         from mindie_agent.sim.catalog.weight_layer_terms import _indexer_terms
         draft_model = replace(
             model, hidden_size=int(draft.hidden_size),
-            quant=resolved_dq)
+            quant=Slot.of(dq))
         terms.extend(_indexer_terms(plan, draft_model))
     if (plan.ffn == "moe" and plan.router_precast_weight_copy
             and plan.router_dtype):
@@ -274,7 +273,7 @@ def _draft_plan_terms(
 def draft_feature_projection_shard(draft: DraftSpec) -> Literal["replicated", "out_tp"]:
     """Resolve draft input projection sharding from the declared source geometry."""
     replicated = bool(
-        dict(draft.source).get("feature_projection") == "replicated"
+        next((value for key, value in reversed(draft.source) if key == "feature_projection"), "") == "replicated"
         or draft.kind in {"eagle", "eagle3"}
         or (draft.kind in {"dspark", "mtp_dspark", "standalone_draft"} and draft.attention_kind == "gqa")
     )
@@ -286,8 +285,8 @@ def draft_terms(
     ep: int = ONE,
 ) -> list[WeightTerm]:
     h = draft.hidden_size
-    resolved_model = model if getattr(model, "quant", None) is not None else replace(
-        model, quant=require_model_quant(model),
+    resolved_model = model if model.quant.present else replace(
+        model, quant=Slot.of(require_model_quant(model)),
     )
     dq = draft_quant(resolved_model, draft)
     feature_sharding = draft_feature_projection_shard(draft)
@@ -335,7 +334,7 @@ def draft_terms(
                 "draft_embedding", draft.vocab_size, h, "embedding",
                 "embedding", int(draft.embedding_count), 0, 0, 0,
                 False, True))
-        plans = tuple(getattr(draft, "layer_plans", ()) or ())
+        plans = draft.layer_plans
         for index in range(max(ZERO, draft.layers)):
             terms.extend(_draft_attention_terms(draft, dq))
             terms.extend(_draft_ffn_terms(draft, model, ep=ep))
@@ -349,6 +348,18 @@ def draft_terms(
                         "out_tp", ONE, 0, 0, 0, False, True))
         if draft.mhc_lowrank > ZERO:
             terms.extend(lowrank_hc_draft_head_terms(draft))
+        scorer = draft.block_scorer.value if draft.block_scorer.present else None
+        if scorer is not None and scorer.variant == "dflash2":
+            # CandidateSelector owns two replicated [vocab, rank] tables and
+            # one unquantized replicated [rank, hidden] projection.
+            terms.extend(
+                replace(_t(name, rows, cols, "linear_param_bf16"), runtime_dtype=draft.activation_dtype)
+                for name, rows, cols in (
+                    ("selector_predecessor_codebook", draft.vocab_size, scorer.rank),
+                    ("selector_successor_codebook", draft.vocab_size, scorer.rank),
+                    ("selector_hidden_projection", scorer.rank, h),
+                )
+            )
     if draft.kind in {"mtp", "eagle3"} and draft.target_shared_lm_head:
         terms.append(WeightTerm(
             "target_lm_head_alias", draft.vocab_size, h,
@@ -363,30 +374,30 @@ def draft_terms(
             width = draft.confidence_input_width or (h + draft.markov_rank)
             terms.append(_t("confidence_head", 1, width, "norm"))
     from mindie_agent.sim.catalog.projection_roles import projection_role
-    return [replace(term, quant=dq,
+    return [replace(term, quant=Slot.of(dq),
                     placement_role=projection_role(
-                        None, term.name, scope="draft"))
+                        EMPTY_SLOT, term.name, scope="draft"))
             for term in terms]
 
 
 def draft_weight_summary(
     model: ModelSpec, *, standalone_heads_only: bool = False,
 ) -> tuple[float, float]:
-    if model.auxiliary is None:
+    if not model.auxiliary.present:
         return 0.0, 0.0
     quant = require_model_quant(model)
     parallel = ParallelSpec()
     drafts: list[DraftSpec] = []
-    aux = model.auxiliary
-    if aux.standalone_draft and aux.dspark is not None:
+    aux = model.auxiliary.value
+    if aux.standalone_draft and aux.dspark.present:
         # Body layers are counted separately; only extra heads/projection here.
-        drafts = [aux.dspark]
+        drafts = [aux.dspark.value]
         standalone_heads_only = True
     else:
-        if aux.mtp is not None:
-            drafts.append(aux.mtp)
-        if aux.dspark is not None and aux.dspark != aux.mtp:
-            drafts.append(aux.dspark)
+        if aux.mtp.present:
+            drafts.append(aux.mtp.value)
+        if aux.dspark.present and aux.dspark != aux.mtp:
+            drafts.append(aux.dspark.value)
     params = 0.0
     weights = 0.0
     for draft in drafts:

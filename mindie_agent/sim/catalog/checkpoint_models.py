@@ -10,11 +10,11 @@
 
 """Offline architecture declarations for the curated checkpoint catalog."""
 
-from typing import Any
 
+from mindie_agent.sim.ir.total_values import JsonNull, JsonValue
 # Selected geometry fields from the published model configs. Quantization comes
 # from the exact curated descriptor in checkpoint_reader.
-CHECKPOINT_MODELS: dict[str, dict[str, Any]] = {
+CHECKPOINT_MODELS: dict[str, dict[str, JsonValue]] = {
     # https://huggingface.co/Qwen/Qwen3-Coder-480B-A35B-Instruct/blob/main/config.json
     'qwen3-coder-480b-a35b': {
         'architectures': ['Qwen3MoeForCausalLM'],
@@ -29,7 +29,7 @@ CHECKPOINT_MODELS: dict[str, dict[str, Any]] = {
         'vocab_size': 151936,
         'max_position_embeddings': 262144,
         'rope_theta': 10000000,
-        'rope_scaling': None,
+        'rope_scaling': JsonNull.NULL,
         'rms_norm_eps': 1e-06,
         'tie_word_embeddings': False,
         'hidden_act': 'silu',
@@ -42,7 +42,7 @@ CHECKPOINT_MODELS: dict[str, dict[str, Any]] = {
         'mlp_only_layers': [],
         'shared_expert_intermediate_size': 0,
         'use_sliding_window': False,
-        'sliding_window': None,
+        'sliding_window': JsonNull.NULL,
     },
     # https://huggingface.co/Qwen/Qwen3-VL-235B-A22B-Instruct/blob/main/config.json
     'qwen3-vl-235b-a22b': {
@@ -188,6 +188,7 @@ CHECKPOINT_MODELS: dict[str, dict[str, Any]] = {
     'minimax-m2.5': {
         'architectures': ['MiniMaxM2ForCausalLM'],
         'model_type': 'minimax_m2',
+        'dtype': 'bfloat16',
         'hidden_size': 3072,
         'intermediate_size': 1536,
         'num_hidden_layers': 62,
@@ -278,8 +279,8 @@ CHECKPOINT_MODELS: dict[str, dict[str, Any]] = {
          'num_attention_groups': 8,
          'num_attention_heads': 96,
          'true_head_dim': 128},
-        'moe_layer_list': tuple(range(3, 45)),
-        'layer_types': ('full_attention', 'sliding_attention', 'sliding_attention', 'sliding_attention',
+        'moe_layer_list': list(range(3, 45)),
+        'layer_types': ['full_attention', 'sliding_attention', 'sliding_attention', 'sliding_attention',
          'full_attention', 'sliding_attention', 'sliding_attention', 'sliding_attention',
          'full_attention', 'sliding_attention', 'sliding_attention', 'sliding_attention',
          'full_attention', 'sliding_attention', 'sliding_attention', 'sliding_attention',
@@ -290,10 +291,10 @@ CHECKPOINT_MODELS: dict[str, dict[str, Any]] = {
          'full_attention', 'sliding_attention', 'sliding_attention', 'sliding_attention',
          'full_attention', 'sliding_attention', 'sliding_attention', 'sliding_attention',
          'full_attention', 'sliding_attention', 'sliding_attention', 'sliding_attention',
-         'full_attention', 'sliding_attention', 'sliding_attention', 'sliding_attention'),
-        'partial_rotary_factors': (0.5, 1.0, 1.0, 1.0, 0.5, 1.0, 1.0, 1.0, 0.5, 1.0, 1.0, 1.0, 0.5, 1.0, 1.0, 1.0, 0.5, 1.0, 1.0, 1.0, 0.5, 1.0, 1.0, 1.0, 0.5, 1.0, 1.0, 1.0, 0.5, 1.0, 1.0, 1.0, 0.5, 1.0, 1.0, 1.0, 0.5, 1.0, 1.0, 1.0, 0.5, 1.0, 1.0, 1.0, 0.5, 1.0, 1.0, 1.0),
-        'swiglu_limits': (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 7, 7, 0.0, 0.0, 0.0),
-        'swiglu_limits_shared': (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 16, 0.0, 0.0, 0.0),
+         'full_attention', 'sliding_attention', 'sliding_attention', 'sliding_attention'],
+        'partial_rotary_factors': [0.5, 1.0, 1.0, 1.0, 0.5, 1.0, 1.0, 1.0, 0.5, 1.0, 1.0, 1.0, 0.5, 1.0, 1.0, 1.0, 0.5, 1.0, 1.0, 1.0, 0.5, 1.0, 1.0, 1.0, 0.5, 1.0, 1.0, 1.0, 0.5, 1.0, 1.0, 1.0, 0.5, 1.0, 1.0, 1.0, 0.5, 1.0, 1.0, 1.0, 0.5, 1.0, 1.0, 1.0, 0.5, 1.0, 1.0, 1.0],
+        'swiglu_limits': [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 7, 7, 0.0, 0.0, 0.0],
+        'swiglu_limits_shared': [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 16, 0.0, 0.0, 0.0],
     },
     # https://huggingface.co/stepfun-ai/Step-3.7-Flash/blob/main/config.json
     'step-3.7-flash': {
@@ -336,15 +337,15 @@ CHECKPOINT_MODELS: dict[str, dict[str, Any]] = {
          'image_size': 728,
          'layers': 47,
          'ls_init_value': 0.1,
-         'output_dim': None,
+         'output_dim': JsonNull.NULL,
          'patch_size': 14,
          'pool_type': 'none',
          'use_cls_token': False,
          'use_ln_post': False,
          'width': 1536},
         'image_token_id': 128001,
-        'moe_layer_list': tuple(range(3, 45)),
-        'layer_types': ('full_attention', 'sliding_attention', 'sliding_attention', 'sliding_attention',
+        'moe_layer_list': list(range(3, 45)),
+        'layer_types': ['full_attention', 'sliding_attention', 'sliding_attention', 'sliding_attention',
          'full_attention', 'sliding_attention', 'sliding_attention', 'sliding_attention',
          'full_attention', 'sliding_attention', 'sliding_attention', 'sliding_attention',
          'full_attention', 'sliding_attention', 'sliding_attention', 'sliding_attention',
@@ -355,14 +356,14 @@ CHECKPOINT_MODELS: dict[str, dict[str, Any]] = {
          'full_attention', 'sliding_attention', 'sliding_attention', 'sliding_attention',
          'full_attention', 'sliding_attention', 'sliding_attention', 'sliding_attention',
          'full_attention', 'sliding_attention', 'sliding_attention', 'sliding_attention',
-         'full_attention', 'sliding_attention', 'sliding_attention', 'sliding_attention'),
-        'partial_rotary_factors': (0.5, 1.0, 1.0, 1.0, 0.5, 1.0, 1.0, 1.0, 0.5, 1.0, 1.0, 1.0, 0.5, 1.0, 1.0, 1.0, 0.5, 1.0, 1.0, 1.0, 0.5, 1.0, 1.0, 1.0, 0.5, 1.0, 1.0, 1.0, 0.5, 1.0, 1.0, 1.0, 0.5, 1.0, 1.0, 1.0, 0.5, 1.0, 1.0, 1.0, 0.5, 1.0, 1.0, 1.0, 0.5, 1.0, 1.0, 1.0),
-        'swiglu_limits': (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 7, 7, 0.0, 0.0, 0.0),
-        'swiglu_limits_shared': (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 16, 16, 0.0, 0.0, 0.0),
+         'full_attention', 'sliding_attention', 'sliding_attention', 'sliding_attention'],
+        'partial_rotary_factors': [0.5, 1.0, 1.0, 1.0, 0.5, 1.0, 1.0, 1.0, 0.5, 1.0, 1.0, 1.0, 0.5, 1.0, 1.0, 1.0, 0.5, 1.0, 1.0, 1.0, 0.5, 1.0, 1.0, 1.0, 0.5, 1.0, 1.0, 1.0, 0.5, 1.0, 1.0, 1.0, 0.5, 1.0, 1.0, 1.0, 0.5, 1.0, 1.0, 1.0, 0.5, 1.0, 1.0, 1.0, 0.5, 1.0, 1.0, 1.0],
+        'swiglu_limits': [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 7, 7, 0.0, 0.0, 0.0],
+        'swiglu_limits_shared': [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 16, 16, 0.0, 0.0, 0.0],
     },
     # https://huggingface.co/Qwen/Qwen3-8B/blob/47719a2/config.json
     "qwen3-8b": {
-        "architectures": ("Qwen3ForCausalLM",),
+        "architectures": ["Qwen3ForCausalLM",],
         "model_type": "qwen3",
         "torch_dtype": "bfloat16",
         "hidden_size": 4096,

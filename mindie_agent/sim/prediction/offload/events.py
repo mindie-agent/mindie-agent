@@ -17,207 +17,192 @@
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
-from typing import Any
 import weakref
+from collections.abc import Hashable, Iterable, Mapping
+from contextlib import suppress
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Protocol, TypeAlias, TypedDict, runtime_checkable
+
+from mindie_agent.sim.prediction.runtime.contracts import Event
+from mindie_agent.sim.schema.operators import IterationWork
 
 from .accesses import StateAccess, _accesses_from_ops, _unique_accesses
+from .policy import _OffloadExecution
+
+_Issued: TypeAlias = dict[Hashable, tuple[Event, ...]]
 
 
-def _work_ref(work: Any):
+@dataclass(slots=True)
+class _EventTable:
+    by_access: dict[Hashable, Event] = field(default_factory=dict)
+    by_output: dict[tuple[str, str], Event] = field(default_factory=dict)
+    by_producer: dict[str, Event] = field(default_factory=dict)
+
+    def __len__(self) -> int:
+        return len(self.by_access) + len(self.by_output) + len(self.by_producer)
+
+
+class _BindingRow(TypedDict, total=False):
+    event: Event
+    access: StateAccess
+    key: tuple[Hashable, ...] | list[Hashable]
+    producer: str
+    output: str
+    occurrence: str
+
+
+EventBindings: TypeAlias = Mapping[Hashable, Event | None] | Iterable[_BindingRow]
+
+
+@dataclass(slots=True)
+class _Batch:
+    issued: _Issued = field(default_factory=dict)
+    accesses: tuple[StateAccess, ...] | None = None
+    events: _EventTable = field(default_factory=_EventTable)
+
+
+_Batches: TypeAlias = dict[int, tuple[weakref.ReferenceType[Hashable], _Batch]]
+
+
+@runtime_checkable
+class _BatchOwner(Protocol):
+    _offload_access_batches: _Batches
+
+
+def _batches(execution: _OffloadExecution) -> _Batches:
+    if TYPE_CHECKING:
+        assert isinstance(execution, _BatchOwner)
+    with suppress(AttributeError):
+        return execution._offload_access_batches
+    execution._offload_access_batches = {}
+    return execution._offload_access_batches
+
+
+def _batch(execution: _OffloadExecution, work: Hashable) -> _Batch:
+    batches = _batches(execution)
+    # IterationWork is slotted. Its plan is weak-referenceable and the graph
+    # releases the explicit per-invocation scope after the last access.
+    anchor = work.plan if isinstance(work, IterationWork) else work
+    key = id(work)
+    entry = batches.get(key)
+    if entry is not None and entry[0]() is anchor:
+        return entry[1]
+
+    def clear(reference: weakref.ReferenceType[Hashable]) -> None:
+        current = batches.get(key)
+        if current is not None and current[0] is reference:
+            del batches[key]
+
+    batch = _Batch()
     try:
-        return weakref.ref(work)
+        reference = weakref.ref(anchor, clear)
     except TypeError:
-        def _strong() -> Any:
-            return work
-        return _strong
+        return batch
+    batches[key] = reference, batch
+    return batch
 
 
-def _access_registry(execution: Any, work: Any) -> dict:
-    """Issued-access registry for one actual IterationWork invocation.
-
-    The same work shares layer/draft/fallback accounting; a later batch has a
-    new work object and is charged independently even for the same request or
-    op name.  A weak reference prevents the registry from owning the batch.
-    """
-    batches = getattr(execution, "_offload_access_batches", None)
-    if batches is None:
-        batches = {}
-        execution._offload_access_batches = batches
-    for key, (reference, _registry) in list(batches.items()):
-        if reference() is None:
-            batches.pop(key, None)
-    entry = batches.get(id(work))
-    if entry is not None and entry[0]() is work:
-        return entry[1]
-    registry: dict = {}
-    batches[id(work)] = (_work_ref(work), registry)
-    return registry
+def _access_registry(execution: _OffloadExecution, work: Hashable) -> _Issued:
+    return _batch(execution, work).issued
 
 
-def _accesses_for_work(execution: Any, work: Any) -> tuple[StateAccess, ...]:
-    """One actual access set for all four paths of this IterationWork."""
-    bindings = getattr(execution, "_offload_actual_accesses", None)
-    if bindings is None:
-        bindings = {}
-        execution._offload_actual_accesses = bindings
-    for key, (reference, _accesses) in list(bindings.items()):
-        if reference() is None:
-            bindings.pop(key, None)
-    entry = bindings.get(id(work))
-    if entry is not None and entry[0]() is work:
-        return entry[1]
-    accesses = _accesses_from_ops(work)
-    bindings[id(work)] = (_work_ref(work), accesses)
-    return accesses
+def _accesses_for_work(execution: _OffloadExecution, work: IterationWork) -> tuple[StateAccess, ...]:
+    batch = _batch(execution, work)
+    if batch.accesses is None:
+        batch.accesses = _accesses_from_ops(work)
+    return batch.accesses
 
 
-def release_offload_access(execution: Any, work: Any) -> int:
-    """Drop one batch's issued registry and actual Event bindings.
-
-    This is the explicit batch-end hook T04 calls after real last use.  Event
-    history must not accumulate with the number of iterations.
-    """
-    batches = getattr(execution, "_offload_access_batches", None) or {}
-    entry = batches.pop(id(work), None)
-    bindings = getattr(execution, "_offload_actual_accesses", None)
-    if bindings is not None:
-        bindings.pop(id(work), None)
-    event_bindings = getattr(execution, "_offload_access_events", None)
-    if event_bindings is not None:
-        event_bindings.pop(id(work), None)
-    return len(entry[1]) if entry is not None else 0
+def release_offload_access(execution: _OffloadExecution, work: Hashable) -> int:
+    """Drop the issued transfers and producer bindings after this invocation."""
+    if not isinstance(execution, _BatchOwner):
+        return 0
+    entry = execution._offload_access_batches.pop(id(work), None)
+    return len(entry[1].issued) if entry is not None else 0
 
 
-def _event_table(source: Any) -> dict:
-    """Normalize actual access->Event bindings without inspecting Event.name.
-
-    Accepted shapes are an ``access key``/``StateAccess``/``(producer,
-    output)``/``producer`` mapping, or an iterable of rows carrying ``event``
-    plus those identity fields.  This is the same physical identity used by
-    ``StateAccess.key``; display names are irrelevant.
-    """
-    table = {"key": {}, "producer_output": {}, "producer": {}}
+def _event_table(source: EventBindings | None) -> _EventTable:
+    """Normalize producer bindings using physical access and output identities."""
+    table = _EventTable()
     if source is None:
         return table
     if isinstance(source, Mapping):
-        items = source.items()
-    else:
-        items = ((None, row) for row in source)
-    for key, value in items:
-        if key is None:
-            if not isinstance(value, Mapping):
-                continue
-            row = dict(value)
-            event = row.get("event")
+        for key, event in source.items():
             if event is None:
                 continue
-            access = row.get("access")
-            if isinstance(access, StateAccess):
-                table["key"][access.key] = event
-                continue
-            identity = row.get("key")
-            if isinstance(identity, (tuple, list)) and identity:
-                table["key"][tuple(identity)] = event
-                continue
-            producer = str(row.get("producer") or "")
-            output = str(row.get("output") or "")
-            occurrence = str(row.get("occurrence") or "")
-            if producer and output:
-                table["producer_output"][(producer, output)] = event
-            elif producer:
-                table["producer"][producer] = event
-            elif occurrence:
-                table["producer"][occurrence] = event
+            match key:
+                case StateAccess():
+                    table.by_access[key.key] = event
+                case str():
+                    table.by_producer[key] = event
+                case (str() as producer, str() as output):
+                    table.by_output[producer, output] = event
+                case _:
+                    table.by_access[key] = event
+        return table
+    for row in source:
+        event = row.get("event")
+        if event is None:
             continue
-        if value is None:
-            continue
-        if isinstance(key, StateAccess):
-            table["key"][key.key] = value
-        elif isinstance(key, (tuple, list)):
-            identity = tuple(key)
-            if (len(identity) == 2
-                    and all(isinstance(item, str) for item in identity)):
-                table["producer_output"][identity] = value
-            else:
-                table["key"][identity] = value
-        elif isinstance(key, str):
-            table["producer"][key] = value
+        access = row.get("access")
+        identity = row.get("key")
+        row_producer = row.get("producer") or row.get("occurrence", "")
+        row_output = row.get("output")
+        if access is not None:
+            table.by_access[access.key] = event
+        elif identity:
+            table.by_access[tuple(identity)] = event
+        elif row_producer and row_output:
+            table.by_output[row_producer, row_output] = event
+        elif row_producer:
+            table.by_producer[row_producer] = event
     return table
 
 
-def _merge_event_tables(*tables) -> dict:
-    merged = {"key": {}, "producer_output": {}, "producer": {}}
+def _merge_event_tables(*tables: _EventTable) -> _EventTable:
+    merged = _EventTable()
     for table in tables:
-        if not table:
-            continue
-        for field in merged:
-            merged[field].update(table.get(field, {}))
+        merged.by_access.update(table.by_access)
+        merged.by_output.update(table.by_output)
+        merged.by_producer.update(table.by_producer)
     return merged
 
 
-def _has_event_bindings(table: Mapping | None) -> bool:
-    return bool(table and any(table.get(field) for field in
-                              ("key", "producer_output", "producer")))
+def _has_event_bindings(table: _EventTable | None) -> bool:
+    return bool(table)
 
 
-def _event_for_access(access: StateAccess, table: Mapping | None) -> Any:
-    """Resolve the actual producer.output Event for one physical access."""
+def _event_for_access(access: StateAccess, table: _EventTable | None) -> Event | None:
     if not table:
         return None
-    event = table.get("key", {}).get(access.key)
-    if event is not None:
-        return event
-    event = table.get("producer_output", {}).get(
-        (access.producer, access.output))
-    if event is not None:
-        return event
-    return table.get("producer", {}).get(access.producer)
+    return (table.by_access.get(access.key)
+            or table.by_output.get((access.producer, access.output))
+            or table.by_producer.get(access.producer))
 
 
-def bind_offload_access_events(execution: Any, work: Any, bindings: Any) -> int:
-    """Bind the same batch's actual producer.output Events once.
-
-    All four schedule_* paths consume this table through their optional
-    ``access_events`` argument or this explicit per-work registration.  A
-    later real output can be added before the unissued write is submitted.
-    """
-    events = getattr(execution, "_offload_access_events", None)
-    if events is None:
-        events = {}
-        execution._offload_access_events = events
-    for key, (reference, _table) in list(events.items()):
-        if reference() is None:
-            events.pop(key, None)
-    current = _work_event_table(execution, work)
-    table = _merge_event_tables(current, _event_table(bindings))
-    if not _has_event_bindings(table):
-        return 0
-    events[id(work)] = (_work_ref(work), table)
-    return sum(len(rows) for rows in table.values())
+def bind_offload_access_events(execution: _OffloadExecution, work: Hashable, bindings: EventBindings) -> int:
+    """Bind actual producer outputs for subsequent offload scheduling."""
+    batch = _batch(execution, work)
+    batch.events = _merge_event_tables(batch.events, _event_table(bindings))
+    return len(batch.events)
 
 
-def _work_event_table(execution: Any, work: Any) -> dict:
-    events = getattr(execution, "_offload_access_events", None)
-    if not events:
-        return {}
-    entry = events.get(id(work))
-    if entry is None or entry[0]() is not work:
-        return {}
-    return entry[1]
+def _work_event_table(execution: _OffloadExecution, work: Hashable) -> _EventTable:
+    return _batch(execution, work).events
 
 
-def _registered_events(execution: Any, work: Any, accesses) -> tuple[Any, ...]:
+def _registered_events(
+    execution: _OffloadExecution, work: Hashable, accesses: Iterable[StateAccess],
+) -> tuple[Event, ...]:
     registry = _access_registry(execution, work)
-    events = []
-    for access in _unique_accesses(accesses):
-        events.extend(registry.get(access.key, ()))
-    return tuple(dict.fromkeys(events))
+    events = (event for access in _unique_accesses(accesses) for event in registry.get(access.key, ()))
+    return tuple(dict.fromkeys(events, False))
 
 
-def _register_access_events(execution: Any, work: Any, accesses, events) -> None:
-    if not events:
-        return
+def _register_access_events(
+    execution: _OffloadExecution, work: Hashable, accesses: Iterable[StateAccess], events: tuple[Event, ...],
+) -> None:
+    # An empty tuple also records a resident access already considered.
     registry = _access_registry(execution, work)
     for access in _unique_accesses(accesses):
-        registry[access.key] = tuple(events)
+        registry[access.key] = events

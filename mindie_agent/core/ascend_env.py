@@ -10,12 +10,18 @@
 
 """Host-side Ascend device masks, toolkit discovery, and environment decoding."""
 
+from __future__ import annotations
+
 import os
 import platform
 import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Literal
+
+from mindie_agent.contracts.ascend_topology import (
+    normalize_a3_dual_die_phy_ids as normalize_a3_dual_die_phy_ids,
+)
 
 ALLOWED_REMOTE_ENV_PREFIXES = (
     "ASCEND_",
@@ -41,7 +47,7 @@ SECRET_ENV_KEY_RE = re.compile(
 )
 _ASCII_ID = re.compile(r"[0-9]+")
 _DEVICE_NODE = re.compile(r"(?:/dev/)?davinci([0-9]+)")
-_ARCH_DIRS = ("aarch64-linux", "x86_64-linux")
+_ARCH_DIRS: tuple[str, ...] = ("aarch64-linux", "x86_64-linux")
 
 
 def parse_visible_devices(
@@ -114,7 +120,8 @@ def candidate_cann_roots(
     candidates.append(base / "cann")
     candidates.extend(sorted(base.glob(version_glob), reverse=True))
     candidates.append(base / "ascend-toolkit" / "latest")
-    return tuple(dict.fromkeys(candidates))
+    unique: dict[Path, None] = dict.fromkeys(candidates)
+    return tuple(unique)
 
 
 def discover_cann_root(
@@ -184,6 +191,3 @@ def filter_allowed_env(raw_env: Mapping[str, str]) -> dict[str, str]:
         )
         and not SECRET_ENV_KEY_RE.search(key)
     }
-
-
-from mindie_agent.contracts.ascend_topology import normalize_a3_dual_die_phy_ids as normalize_a3_dual_die_phy_ids

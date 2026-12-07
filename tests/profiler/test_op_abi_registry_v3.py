@@ -44,22 +44,15 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-import subprocess
-import sys
 
 import pytest
-
 from mindie_agent.profiler.__main__ import main as profiler_main
-from mindie_agent.profiler.abi import op_api_paging, op_api_registry as registry
-from mindie_agent.profiler.cli import advisor as cli_advisor
-from mindie_agent.profiler.repro import repro_op
-from mindie_agent.profiler.sources.events import ProfilerUsageError
-from mindie_agent.profiler.bench import abi as bench_abi, operators as bench_operators
-from mindie_agent.profiler.repro.repro_preconditions import (
-    SUPPORTED_PRECONDITION_KINDS,
-    declared_precondition_kinds,
-)
+from mindie_agent.profiler.abi import op_api_paging
+from mindie_agent.profiler.abi import op_api_registry as registry
 from mindie_agent.profiler.abi.token_budget import estimate_tokens
+from mindie_agent.profiler.bench import abi as bench_abi
+from mindie_agent.profiler.bench import operators as bench_operators
+from mindie_agent.profiler.sources.events import ProfilerUsageError
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PKG_ROOT = REPO_ROOT / "mindie_agent" / "profiler"
@@ -139,39 +132,40 @@ def test_inspect_op_abi_paging_bounds_and_zero_mcp(capsys):
         for forbidden in ("MCP_TOOL_SPECS", "call_mcp_tool", "MCP_TOKEN_LIMIT"):
             assert not hasattr(mod, forbidden), (mod.__name__, forbidden)
 
-    # CLI --list --page 1 defaults to 25 items/page & deterministic repeatability
+    # CLI --list --page 1 defaults to 1 item/page (<= 250 tokens honest budget) & deterministic repeatability
     assert profiler_main(["inspect-op-abi", "--list", "--page", "1"]) == 0
     raw_p1 = capsys.readouterr().out
     page1 = json.loads(raw_p1)
     assert page1["schema"] == "mindie-op-abi-registry/3"
     assert page1["page"] == 1
-    assert page1["page_size"] == 25
-    assert page1["pages"] == 8
+    assert page1["page_size"] == 1
+    assert page1["pages"] == 181
     assert page1["total"] == 181
-    assert len(page1["items"]) == 25
+    assert len(page1["items"]) == 1
     assert page1["next_page"] == 2
     assert page1["receipt"]["within_budget"] is True
 
     assert profiler_main(["inspect-op-abi", "--list", "--page", "1"]) == 0
     assert capsys.readouterr().out == raw_p1
 
-    # Explicit --page-size 50 slices cleanly and rejects non-positive sizes
+    # Explicit --page-size 50 slices cleanly, reports honest over-budget, and rejects non-positive sizes
     assert profiler_main(["inspect-op-abi", "--list", "--page", "1", "--page-size", "50"]) == 0
     page_50 = json.loads(capsys.readouterr().out)
     assert page_50["page_size"] == 50
     assert page_50["pages"] == 4
     assert len(page_50["items"]) == 50
+    assert page_50["receipt"]["within_budget"] is False
     assert profiler_main(["inspect-op-abi", "--list", "--page", "1", "--page-size", "0"]) == 2
     capsys.readouterr()
 
-    # CLI --family filtering respects page_size across pages
+    # CLI --family filtering respects default page_size across pages
     assert profiler_main(["inspect-op-abi", "--list", "--family", "attention", "--page", "1"]) == 0
     raw_fam = capsys.readouterr().out
     fam_page = json.loads(raw_fam)
     assert fam_page["family"] == "attention"
     assert fam_page["total"] == 41  # 20 C-ABI attention ops + 21 attention builders
-    assert fam_page["pages"] == 2
-    assert len(fam_page["items"]) == 25
+    assert fam_page["pages"] == 41
+    assert len(fam_page["items"]) == 1
     assert fam_page["next_page"] == 2
     assert all(item["family"] == "attention" for item in fam_page["items"])
 
@@ -275,113 +269,6 @@ def test_bench_abi_export_builders_contract_and_abi_id_repro_lookup(capsys):
     assert registry.resolve_repro_recipe("aclnnMatmulBogusV999") is None
 
 
-def test_advisor_preconditions_and_dev_zero_ctx_isolation():
-    doc = cli_advisor.doctor_report()
-    assert doc["status"] == "ok"
-    cat = doc["op_api_catalog"]
-    assert cat["present"] is True
-    assert cat["schema"] == "mindie-op-abi-registry/3"
-    assert cat["operator_count"] == 53
-    assert cat["builder_count"] == 128
-    assert cat["canonical_builder_count"] == 107
-
-    declared = declared_precondition_kinds()
-    assert declared
-    assert declared <= SUPPORTED_PRECONDITION_KINDS
-
-    probe = (
-        f"import json, sys; sys.path.insert(0, {str(REPO_ROOT)!r})\n"
-        "from mindie_agent.profiler.abi import op_api_registry, op_api_paging\n"
-        "from mindie_agent.profiler.cli import advisor\n"
-        "from mindie_agent.profiler.repro import repro_preconditions\n"
-        "from mindie_agent.profiler.bench import operators\n"
-        "exp = operators.export_builder_catalog()\n"
-        "pg = op_api_registry.inspect_op_abi_list(page=1)\n"
-        "assert exp['registry_schema'] == 'mindie-op-abi-registry/3'\n"
-        "assert pg['receipt']['within_budget'] is True\n"
-        "leaked = sorted(m for m in ('torch', 'torch_npu', 'mindie_agent.sim') if m in sys.modules)\n"
-        "print(json.dumps({'leaked': leaked}))\n"
-    )
-    proc = subprocess.run(
-        [sys.executable, "-I", "-c", probe],
-        cwd=str(REPO_ROOT),
-        capture_output=True,
-        text=True,
-        timeout=10,
-        check=True,
-    )
-    assert json.loads(proc.stdout)["leaked"] == []
-
-
-def test_repro_op_abi_id_lookup_and_repro_recipe_resolution(capsys):
-    rope_entry = registry.catalog_entry("aclnnApplyRotaryPosEmbV2")
-    assert rope_entry is not None
-    rope_abi_id = rope_entry["abi_id"]
-
-    # 1. Direct programmatic lookup by C-ABI abi_id and builder abi_id
-    resolved_op = repro_op.resolve_repro_entry_by_abi_id(rope_abi_id)
-    assert resolved_op["kind"] == "operator"
-    assert resolved_op["name"] == "aclnnApplyRotaryPosEmbV2"
-    assert resolved_op["abi_id"] == rope_abi_id
-    assert resolved_op["repro_recipe"]["status"] == "ready"
-
-    resolved_builder = repro_op.resolve_repro_entry_by_abi_id("builder.grouped_matmul")
-    assert resolved_builder["kind"] == "builder"
-    assert resolved_builder["abi_id"] == "builder.grouped_matmul"
-    assert resolved_builder["catalog_operator"] == "aclnnGroupedMatmulV4"
-    assert resolved_builder["catalog_repro_recipe"]["status"] == "ready"
-
-    with pytest.raises(ProfilerUsageError, match="unknown_abi_id"):
-        repro_op.resolve_repro_entry_by_abi_id("sha256:0000000000000000")
-
-    # 2. CLI `repro-op --abi-id <id>` returns repro_recipe from unified v3 registry and fails closed on unknown
-    assert profiler_main(["repro-op", "--abi-id", rope_abi_id]) == 0
-    cli_op = json.loads(capsys.readouterr().out)
-    assert cli_op["abi_id"] == rope_abi_id
-    assert cli_op["name"] == "aclnnApplyRotaryPosEmbV2"
-    assert cli_op["repro_recipe"]["call"] == rope_entry["repro_recipe"]["call"]
-
-    assert profiler_main(["repro-op", "--abi-id", "builder.grouped_matmul"]) == 0
-    cli_builder = json.loads(capsys.readouterr().out)
-    assert cli_builder["abi_id"] == "builder.grouped_matmul"
-    assert cli_builder["catalog_operator"] == "aclnnGroupedMatmulV4"
-    assert cli_builder["catalog_repro_recipe"]["status"] == "ready"
-
-    assert profiler_main(["repro-op", "--abi-id", "builder.does_not_exist"]) == 2
-    assert "unknown_abi_id" in capsys.readouterr().err
-
-    # 3. Raw occurrence row keyed ONLY by abi_id resolves through lookup_by_abi_id and emits runnable repro.py
-    raw_by_abi = {
-        "abi_id": rope_abi_id,
-        "cann_version": "9.0",
-        "input_shapes": ["[4,8,128]"] * 4,
-        "input_names": ["query_ref", "key_ref", "cos", "sin"],
-        "input_dtypes": ["BF16"] * 4,
-        "input_formats": ["ND"] * 4,
-        "attrs": {"layout": 1, "rotary_mode": "half"},
-    }
-    generated = repro_op.generate_single_op_reproducer(raw_by_abi)
-    assert generated["status"] == "ready"
-    assert generated["syntax_ok"] is True
-    assert generated["api"] == "aclnnApplyRotaryPosEmbV2"
-    assert generated["manifest"]["catalog_abi_id"] == rope_abi_id
-
-    # 4. Compact binding without embedded `repro` resolves `repro_recipe` via resolve_repro_recipe(catalog_abi_id)
-    bound = registry.bind_captured_occurrence(
-        {**raw_by_abi, "op_type": "aclnnApplyRotaryPosEmbV2"}
-    )
-    compact_bound = {**bound, "repro": {}}
-    from_registry_recipe = repro_op.generate_single_op_reproducer(compact_bound)
-    assert from_registry_recipe["status"] == "ready"
-    assert from_registry_recipe["api"] == "aclnnApplyRotaryPosEmbV2"
-
-    # 5. Explicit op_type paired with mismatched abi_id still fails closed (no silent override)
-    with pytest.raises(ProfilerUsageError):
-        repro_op.generate_single_op_reproducer(
-            {**raw_by_abi, "op_type": "aclnnApplyRotaryPosEmbV2", "abi_id": "sha256:deadbeef"}
-        )
-
-
 def test_rc4_unique_abi_ids_and_duplicate_rejection(tmp_path):
     doc = registry.load_catalog()
     hc_ids = {}
@@ -419,192 +306,6 @@ def test_rc4_unique_abi_ids_and_duplicate_rejection(tmp_path):
     cross_path.write_text(json.dumps(cross_doc), encoding="utf-8")
     with pytest.raises(ProfilerUsageError, match="duplicate abi_id"):
         registry.load_catalog(cross_path)
-
-
-def test_rc4_cann_version_gating_repro_commands_and_ssot_dispatch(capsys, tmp_path):
-    import ast
-    import shlex
-
-    # (b) resolve_repro_recipe and repro-op --abi-id enforce cann_version gating matching inspect-op-abi
-    fa_abi = registry.catalog_entry("aclnnFlashAttentionVarLenScore")["abi_id"]
-    assert profiler_main(["inspect-op-abi", "--op", "aclnnFlashAttentionVarLenScore", "--version", "9.0"]) == 2
-    capsys.readouterr()
-    assert profiler_main(["repro-op", "--abi-id", fa_abi, "--version", "9.0", "--dry-run"]) == 2
-    assert "not declared for CANN 9.0" in capsys.readouterr().err
-    assert profiler_main(["repro-op", "--abi-id", fa_abi, "--version", "8.0", "--dry-run"]) == 0
-    capsys.readouterr()
-
-    # Builder linked to CANN 9.2-only operator also gates on --version
-    assert profiler_main(["repro-op", "--abi-id", "builder.mc2_dispatch_v3", "--version", "9.0", "--dry-run"]) == 2
-    capsys.readouterr()
-    assert profiler_main(["repro-op", "--abi-id", "builder.mc2_dispatch_v3", "--version", "9.2", "--dry-run"]) == 0
-    capsys.readouterr()
-
-    # Synthetic CANN 9.3-only operator fails on --version 9.0 and succeeds on --version 9.3
-    custom_doc = json.loads(REGISTRY_FILE.read_text(encoding="utf-8"))
-    custom_doc["operators"]["aclnnMatmul"]["cann_versions"] = ["9.3"]
-    custom_path = tmp_path / "cann93_only.json"
-    custom_path.write_text(json.dumps(custom_doc), encoding="utf-8")
-    mm_abi = custom_doc["operators"]["aclnnMatmul"]["abi_id"]
-    with pytest.raises(ProfilerUsageError, match="not declared for CANN 9.0"):
-        registry.resolve_repro_recipe(mm_abi, cann_version="9.0", path=custom_path)
-    ok_93 = registry.resolve_repro_recipe(mm_abi, cann_version="9.3", path=custom_path)
-    assert ok_93 is not None and ok_93["name"] == "aclnnMatmul"
-
-    # (c) All 127 builder repro_recipe.command strings use --abi-id and execute with --dry-run -> exit 0
-    doc = registry.load_catalog()
-    for b_id, b_entry in sorted(doc["builders"].items()):
-        cmd = b_entry["repro_recipe"]["command"]
-        assert f"--abi-id builder.{b_id}" in cmd, (b_id, cmd)
-        assert "--row " not in cmd, (b_id, cmd)
-        argv = shlex.split(cmd)[1:] + ["--dry-run"]
-        assert profiler_main(argv) == 0, (b_id, cmd)
-        out = json.loads(capsys.readouterr().out)
-        assert out["abi_id"] == f"builder.{b_id}"
-
-    # (d) Rule #0 SSOT: duplicate override tables deleted, zero placeholder upstream_abis, 100% strict dispatch parity
-    for deleted_attr in ("_default_spec", "_NON_CANN_BACKEND_OVERRIDES", "_BUILDER_CANDIDATE_OVERRIDES"):
-        assert not hasattr(bench_operators, deleted_attr), deleted_attr
-    exported_by_id = bench_operators.export_builder_catalog()["builders_by_id"]
-    for b_id, item in exported_by_id.items():
-        assert not item["upstream_abi"].startswith(("aclnn_", "hccl_")), (b_id, item["upstream_abi"])
-    ops_tree = ast.parse((PKG_ROOT / "bench" / "operators.py").read_text(encoding="utf-8"))
-    checked_branches = 0
-    for node in ast.walk(ops_tree):
-        if isinstance(node, ast.FunctionDef) and node.name == "resolve_builder_strict":
-            for sub in ast.walk(node):
-                if isinstance(sub, ast.Return) and sub.value is not None:
-                    tuples = []
-                    if isinstance(sub.value, ast.Tuple) and len(sub.value.elts) == 2:
-                        tuples.append(sub.value)
-                    elif isinstance(sub.value, ast.IfExp):
-                        for branch in (sub.value.body, sub.value.orelse):
-                            if isinstance(branch, ast.Tuple) and len(branch.elts) == 2:
-                                tuples.append(branch)
-                    for tup in tuples:
-                        b_node, a_node = tup.elts
-                        if isinstance(b_node, ast.Constant) and b_node.value == "graph_boundary":
-                            continue
-                        assert isinstance(b_node, ast.Constant) and isinstance(a_node, ast.Constant), (
-                            f"non-constant resolve_builder_strict return at line {sub.lineno}: {ast.unparse(tup)}"
-                        )
-                        checked_branches += 1
-                        assert exported_by_id[b_node.value]["upstream_abi"] == a_node.value, (
-                            b_node.value, exported_by_id[b_node.value]["upstream_abi"], a_node.value,
-                        )
-    assert checked_branches >= 100
-
-
-def test_rc4_r2_hc_attnres_contracts_mhc_abi_parity_and_version_gating(capsys, tmp_path):
-    # 1. Genuine HcPre, HcPost, AttnResFwd c_abi_slots (never copy-pasted RmsNorm placeholders)
-    rmsnorm_params = ["x", "gamma", "residual", "y", "epsilon"]
-
-    hc_pre = registry.resolve_repro_recipe("HcPre")
-    assert hc_pre is not None
-    hc_pre_slots = hc_pre["c_abi_slots"]
-    hc_pre_names = [p["name"] for p in hc_pre_slots["parameters"]]
-    assert hc_pre_names != rmsnorm_params
-    assert hc_pre_slots["input_slots"] == ["x", "hc_fn", "hc_scale", "hc_base", "pre_mix"]
-    assert hc_pre_slots["attr_slots"] == ["hc_mult", "hc_sinkhorn_iters", "norm_eps", "hc_eps"]
-    assert hc_pre_slots["output_slots"] == ["y", "post", "comb_frag", "pre"]
-    assert hc_pre_slots["returns"] == 4
-    assert [p["name"] for p in hc_pre_slots["parameters"] if p["mutable"]] == ["y", "post", "comb_frag", "pre"]
-    assert next(p for p in hc_pre_slots["parameters"] if p["name"] == "pre_mix")["optional"] is True
-
-    hc_post = registry.resolve_repro_recipe("HcPost")
-    assert hc_post is not None
-    hc_post_slots = hc_post["c_abi_slots"]
-    hc_post_names = [p["name"] for p in hc_post_slots["parameters"]]
-    assert hc_post_names != rmsnorm_params
-    assert "gamma" not in hc_post_names and "epsilon" not in hc_post_names
-    assert hc_post_slots["input_slots"] == ["x", "residual", "post", "comb"]
-    assert hc_post_slots["output_slots"] == ["y"]
-    assert hc_post_slots["attr_slots"] == []
-    assert hc_post_slots["returns"] == 1
-    assert [p["name"] for p in hc_post_slots["parameters"] if p["mutable"]] == ["y"]
-
-    attn_res = registry.resolve_repro_recipe("AttnResFwd")
-    assert attn_res is not None
-    attn_res_slots = attn_res["c_abi_slots"]
-    attn_res_names = [p["name"] for p in attn_res_slots["parameters"]]
-    assert attn_res_names != rmsnorm_params
-    assert attn_res_slots["input_slots"] == [
-        "prefix_sum", "addend", "block_residual", "proj_weight", "norm_weight", "output_norm_weight",
-    ]
-    assert attn_res_slots["attr_slots"] == [
-        "norm_eps", "num_valid_blocks", "output_norm_eps", "block_write_idx",
-        "return_materialized", "mix", "optimize_prefill",
-    ]
-    assert len(attn_res_slots["input_slots"]) + len(attn_res_slots["attr_slots"]) == 13
-    assert attn_res_slots["output_slots"] == ["hidden_states", "prefix_out", "materialized"]
-    assert attn_res_slots["returns"] == 3
-    assert next(p for p in attn_res_slots["parameters"] if p["name"] == "block_residual")["mutable"] is True
-    assert attn_res["repro_recipe"]["mutable_aliases"] == ["block_residual"]
-
-    # attn_res_prefix & mHC builder candidates match operators_recurrent_mhc.py
-    attn_spec = bench_operators.BUILDER_SPECS["attn_res_prefix"]
-    assert attn_spec.candidates == ("npu_attn_res_fwd", "attn_res_fwd", "attn_res_prefix")
-    assert "npu_hc_pre_v2" in bench_operators.BUILDER_SPECS["hc_pre"].candidates
-    assert "npu_hc_post" in bench_operators.BUILDER_SPECS["hc_post"].candidates
-    assert "hc_gate_mix" in bench_operators.BUILDER_SPECS["mhc_stream_mix"].candidates
-
-    # Paging stays <= 250 tokens on the expanded HcPre/HcPost/AttnResFwd entries
-    for op_name in ("HcPre", "HcPost", "AttnResFwd"):
-        assert profiler_main(["inspect-op-abi", op_name, "--page", "0"]) == 0
-        page0 = json.loads(capsys.readouterr().out)
-        assert page0["receipt"]["within_budget"] is True
-        assert estimate_tokens(page0) <= 250
-
-    # 2. Zero dynamic mhc_stream_mix ABI drift in resolve_builder_strict
-    for recipe in ("hc_gate_mix", "hc_combine", "stream_mix"):
-        b_id, abi = bench_operators.resolve_builder_strict("mhc", recipe, "")
-        assert b_id == "mhc_stream_mix"
-        assert abi == bench_operators.BUILDER_SPECS[b_id].upstream_abi == "mhc_hc_combine_kernel"
-
-    # 3. --version gating enforced BEFORE span_page on --page and exact --span
-    fa_op = "aclnnFlashAttentionVarLenScore"
-    assert profiler_main(["inspect-op-abi", fa_op, "--version", "9.0"]) == 2
-    capsys.readouterr()
-    assert profiler_main(["inspect-op-abi", fa_op, "--version", "9.0", "--page", "0"]) == 2
-    assert "not declared for CANN 9.0" in capsys.readouterr().err
-    assert profiler_main(["inspect-op-abi", fa_op, "--version", "8.0", "--page", "0"]) == 0
-    fa_p0 = json.loads(capsys.readouterr().out)
-    assert fa_p0["receipt"]["within_budget"] is True
-    assert estimate_tokens(fa_p0) <= 250
-    fa_span = fa_p0["artifact"]["span"]
-    assert profiler_main(["inspect-op-abi", "--span", f"{fa_span[0]}:{fa_span[1]}", "--version", "9.0", "--page", "0"]) == 2
-    capsys.readouterr()
-    assert profiler_main(["inspect-op-abi", "--span", f"{fa_span[0]}:{fa_span[1]}", "--version", "8.0", "--page", "0"]) == 0
-    capsys.readouterr()
-    assert profiler_main(["inspect-op-abi", "builder.mc2_dispatch_v3", "--version", "9.0", "--page", "0"]) == 2
-    capsys.readouterr()
-    assert profiler_main(["inspect-op-abi", "builder.mc2_dispatch_v3", "--version", "9.2", "--page", "0"]) == 0
-    capsys.readouterr()
-
-    # 4. Unlinked builders reject undeclared CANN versions across repro-op and inspect-op-abi
-    assert profiler_main(["repro-op", "--abi-id", "builder.silu_mul", "--version", "7.0"]) == 2
-    assert "not declared for CANN 7.0" in capsys.readouterr().err
-    assert profiler_main(["repro-op", "--abi-id", "builder.silu_mul", "--version", "9.0"]) == 0
-    assert json.loads(capsys.readouterr().out)["abi_id"] == "builder.silu_mul"
-    assert profiler_main(["inspect-op-abi", "builder.silu_mul", "--version", "7.0"]) == 2
-    capsys.readouterr()
-    assert profiler_main(["inspect-op-abi", "builder.silu_mul", "--version", "7.0", "--page", "0"]) == 2
-    capsys.readouterr()
-    assert profiler_main(["inspect-op-abi", "builder.silu_mul", "--version", "9.0"]) == 0
-    silu_card = json.loads(capsys.readouterr().out)
-    assert silu_card["identity"]["version_supported"] is True
-
-    # Unlinked builder declaring its own subset of cann_versions is also enforced
-    custom_doc = json.loads(REGISTRY_FILE.read_text(encoding="utf-8"))
-    custom_doc["builders"]["silu_mul"]["cann_versions"] = ["9.2"]
-    custom_path = tmp_path / "builder_v92.json"
-    custom_path.write_text(json.dumps(custom_doc), encoding="utf-8")
-    with pytest.raises(ProfilerUsageError, match="not declared for CANN 9.0"):
-        registry.resolve_repro_recipe("builder.silu_mul", cann_version="9.0", path=custom_path)
-    with pytest.raises(ProfilerUsageError, match="not declared for CANN 9.0"):
-        registry.inspect_op_abi("builder.silu_mul", cann_version="9.0", path=custom_path)
-    ok_b92 = registry.resolve_repro_recipe("builder.silu_mul", cann_version="9.2", path=custom_path)
-    assert ok_b92 is not None and ok_b92["abi_id"] == "builder.silu_mul"
 
 
 def test_rc15_zero_width_span_returns_empty_and_nonempty_rounds_whole_record(capsys):

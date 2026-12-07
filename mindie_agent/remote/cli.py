@@ -47,6 +47,7 @@ from mindie_agent.core.api import (
     ToolResult,
 )
 from mindie_agent.core.cli_kit import (
+    SPILL_THRESHOLD_BYTES,
     InputPayloadError,
     emit_error_result,
     emit_raw_json,
@@ -81,7 +82,11 @@ from mindie_agent.remote.artifact_stream import (
 )
 from mindie_agent.remote.auth import auth_status, forget_access, setup_access
 from mindie_agent.remote.command_policy import evaluate_command
-from mindie_agent.remote.media_image import inspect_image_bytes, render_image
+from mindie_agent.remote.media_image import (
+    INLINE_IMAGE_MAX_BYTES,
+    inspect_image_bytes,
+    render_image,
+)
 from mindie_agent.remote.ops_exec import (
     diagnose_remote_connection,
     remote_bash,
@@ -131,10 +136,24 @@ def _render_tool_payload_text(payload: Any) -> str:
 
 
 def _emit_tool_result(res: ToolResult[dict[str, Any]], *, as_json: bool) -> int:
+    payload = res.payload
+    small_image = (
+        payload is not None
+        and payload.get("kind") == "image"
+        and payload["transport"] == "rpc_bin"
+        and payload["size_bytes"] <= INLINE_IMAGE_MAX_BYTES
+    )
+    if small_image and not as_json:
+        emit_raw_json(payload, indent=2)
+        return int(res.exit_code)
     return _cli_kit_emit_tool_result(
         res,
         as_json=as_json,
         text_renderer=_render_tool_payload_text,
+        spill_threshold_bytes=(
+            4 * ((INLINE_IMAGE_MAX_BYTES + 2) // 3) + SPILL_THRESHOLD_BYTES
+            if small_image else SPILL_THRESHOLD_BYTES
+        ),
     )
 
 
@@ -548,7 +567,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_grep.add_argument("--pattern", default=None)
     p_grep.add_argument("--path", default=None)
     p_grep.add_argument("--glob", default=None)
-    p_grep.add_argument("--output-mode", choices=["content", "files", "count"], default="content")
+    p_grep.add_argument("--output-mode", choices=["content", "files", "files_with_matches", "count"], default="content")
     p_grep.add_argument("-i", "--case-insensitive", action="store_true")
     p_grep.add_argument("-F", "--fixed-strings", action="store_true")
     p_grep.add_argument("--context-lines", type=int, default=0)
@@ -654,7 +673,12 @@ def run(argv: Sequence[str] | None = None, *, pool: RpcConnectionPool | None = N
 
         if cmd == "write":
             if args.content_file:
-                content = Path(args.content_file).read_text(encoding="utf-8")
+                try:
+                    content = Path(args.content_file).read_bytes().decode("utf-8", errors="strict")
+                except UnicodeDecodeError as exc:
+                    raise InputPayloadError(
+                        "--content-file must contain valid UTF-8", error_code="INVALID_ARGUMENTS",
+                    ) from exc
             elif args.content is not None:
                 content = args.content
             else:
@@ -699,7 +723,7 @@ def run(argv: Sequence[str] | None = None, *, pool: RpcConnectionPool | None = N
 
         if cmd == "apply-patch":
             if args.patch_file:
-                patch_text = Path(args.patch_file).read_text(encoding="utf-8")
+                patch_text = Path(args.patch_file).read_bytes().decode("utf-8-sig")
             elif args.patch is not None:
                 patch_text = args.patch
             else:
@@ -727,12 +751,13 @@ def run(argv: Sequence[str] | None = None, *, pool: RpcConnectionPool | None = N
             return _emit_tool_result(remote_glob(req_g, pool=pool), as_json=as_json)
 
         if cmd == "grep":
+            output_mode = str(data.get("output_mode", args.output_mode))
             req_gr = RemoteGrepRequest(
                 pattern=str(args.pattern or data["pattern"]),
                 target=args.target if args.target is not None else data.get("target"),
                 path=args.path if args.path is not None else data.get("path"),
                 glob=args.glob if args.glob is not None else data.get("glob"),
-                output_mode=GrepOutputMode(str(data.get("output_mode", args.output_mode))),
+                output_mode=GrepOutputMode("files" if output_mode == "files_with_matches" else output_mode),
                 case_insensitive=bool(data.get("case_insensitive", args.case_insensitive)),
                 fixed_strings=bool(data.get("fixed_strings", args.fixed_strings)),
                 context_lines=int(data.get("context_lines", args.context_lines)),
@@ -757,7 +782,7 @@ def run(argv: Sequence[str] | None = None, *, pool: RpcConnectionPool | None = N
 
         if cmd == "bash":
             if args.content_file:
-                bash_cmd = Path(args.content_file).read_text(encoding="utf-8")
+                bash_cmd = Path(args.content_file).read_text(encoding="utf-8-sig")
             elif args.bash_command is not None:
                 bash_cmd = args.bash_command
             else:

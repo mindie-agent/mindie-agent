@@ -17,23 +17,31 @@
 """
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Literal, Protocol, TypeAlias, TypeGuard, Unpack
 
-from mindie_agent.contracts.wire import ONE_LAYER_PROBE_SUMMARY_SCHEMA
+from mindie_agent.sim.schema.json_wire import normalize_json_object, plain_json_object
 
+from ...contracts.wire import ONE_LAYER_PROBE_SUMMARY_SCHEMA
+from ..ir.origin_receipt import EvaluatedOriginReceipt
+from ..primitives.schema import PrimitiveTable
+from ..schema.json_wire import PlainJsonValue
+from ..schema.scenario import missing_scenario_error
+from ..schema.step import StepRequest
 from .calibration_bundle import (
     CALIBRATION_BUNDLE_SCHEMA,
+    CalibrationBundleInfo,
     _build_calibrated_solver_hardware,
     load_bound_primitives,
     load_calibration_bundle,
 )
-from .calibration_reconciliation import CALIBRATION_RECONCILE_SCHEMA, reconcile_calibration_bundle
-from .values import _safe_float, _unwrap_model_input
+from .values import _safe_float
 from .workflow_catalog import (
     PUBLIC_CAPABILITIES_SCHEMA,
     WORKFLOW_FACADE_HOOKS,
+    _SupportedHardware,
     list_ascend_profiles,
     list_catalog_models,
     list_hardware_skus,
@@ -43,15 +51,35 @@ from .workflow_catalog import (
     require_hardware,
     resolve_model_catalog_key,
 )
-from .workflow_efficiency import EFFICIENCY_4D_SCHEMA, analyze_efficiency_4d
+from .workflow_efficiency import (
+    EFFICIENCY_4D_SCHEMA,
+    _BundleInput,
+    _CaseInput,
+    _CaseRecord,
+    _CaseValue,
+    _ModelInput,
+    _unwrap_model_input,
+    analyze_efficiency_4d,
+    project_origin_efficiency_4d,
+)
 from .workflow_experiments import (
+    CALIBRATION_RECONCILE_SCHEMA,
     RSI_TARGET_PLAN_SCHEMA,
     SERVICE_RECONCILIATION_SCHEMA,
     formulate_rsi_targets,
+    reconcile_bundle_observations,
     reconcile_service_observation,
 )
-from .workflow_launch import LAUNCH_CONFIG_SCHEMA, render_stack_launch_config
+from .workflow_launch import (
+    DEFAULT_SERVING_STACK,
+    LAUNCH_CONFIG_SCHEMA,
+    StackAdapterUnshipped,
+    render_stack_launch_config,
+)
 from .workflow_screen import SCREEN_CANDIDATE_SCHEMA, screen_candidate_public
+
+if TYPE_CHECKING:
+    from .reporting import _SolveOptions, _SolveOptionsWithoutMode
 
 DEFAULT_INPUT_LEN = 2048
 DEFAULT_OUTPUT_LEN = 128
@@ -80,7 +108,33 @@ _FORBIDDEN_READONLY_EXPORT_KWARGS = frozenset({
 })
 
 
-def _reject_readonly_export_kwargs(entry_name: str, kwargs: Mapping[str, Any]) -> None:
+class _EfficiencyAnalyzer(Protocol):
+    def __call__(
+        self, case_or_spec: _CaseInput, *, sku: str | None = None,
+        calibration_bundle: _BundleInput | None = None, allow_cross_sku_overlay: bool = False,
+        primitive_table: PrimitiveTable | None = None, **kwargs: _CaseValue,
+    ) -> dict[str, PlainJsonValue]: ...
+
+
+_EfficiencyProjector: TypeAlias = Callable[[EvaluatedOriginReceipt, StepRequest], dict[str, PlainJsonValue]]
+_SolverOption: TypeAlias = "_CaseValue | Path | PrimitiveTable | _EfficiencyAnalyzer | _EfficiencyProjector"
+_WorkflowValue: TypeAlias = "None | bool | int | float | str | Sequence[_WorkflowValue] | Mapping[str, _WorkflowValue] | _SupportedHardware | _CaseValue"
+_WorkflowRecord: TypeAlias = dict[str, _WorkflowValue]
+
+
+class _PublicSolver(Protocol):
+    def __call__(
+        self, model: _ModelInput, /, *, sku: str, deployment_mode: str, stack: str,
+        calibration_bundle: _BundleInput | None, allow_cross_sku_overlay: bool,
+        **kwargs: _SolverOption,
+    ) -> _WorkflowRecord: ...
+
+
+def _mutable_record(value: _WorkflowValue) -> TypeGuard[_WorkflowRecord]:
+    return isinstance(value, dict)
+
+
+def _reject_readonly_export_kwargs(entry_name: str, kwargs: Iterable[str]) -> None:
     """Enforce strictly read-only contract by rejecting any file-export keyword arguments."""
     forbidden = sorted(str(k) for k in kwargs if str(k) in _FORBIDDEN_READONLY_EXPORT_KWARGS)
     if forbidden:
@@ -90,45 +144,43 @@ def _reject_readonly_export_kwargs(entry_name: str, kwargs: Mapping[str, Any]) -
         )
 
 
-def _filter_vllm_ascend_representable_solution(result: dict[str, Any]) -> dict[str, Any]:
-    """Annotate/check partial EP compatibility for vLLM-Ascend when solver lacks native filter."""
-    rec = result.get("recommended_deployment")
-    if not isinstance(rec, Mapping):
-        return result
-    best = rec.get("best_configuration")
-    if not isinstance(best, Mapping):
-        return result
-    par = best.get("parallel") if isinstance(best.get("parallel"), Mapping) else best
-    ep = int(par.get("ep") or 1)
-    tp = int(par.get("tp") or 1)
-    dp = int(par.get("dp") or 1)
-    pcp = int(par.get("pcp") or 1)
-    if ep not in {1, dp * tp * pcp}:
-        result.setdefault("warnings", []).append(
-            f"vllm_ascend_partial_ep_unrepresentable:ep={ep},domain={dp * tp * pcp}"
-        )
-    return result
+def reconcile_calibration_bundle(
+    bundle_path_or_dict: _BundleInput,
+    *,
+    model_spec_or_id: _ModelInput | None = None,
+    sku: str | None = None,
+    observed_subgraphs: Mapping[str, _CaseValue] | Sequence[Mapping[str, _CaseValue]] | None = None,
+) -> _WorkflowRecord:
+    """Validate a calibration bundle and project its measured-to-modeled parity."""
+    loaded = load_calibration_bundle(bundle_path_or_dict, target_sku=sku)
+    report: _WorkflowRecord = {**reconcile_bundle_observations(loaded, model_spec_or_id, observed_subgraphs)}
+    return report
 
 
 def solve_deployment_public(
-    model_spec_or_id: str | Path | Mapping[str, Any],
+    model_spec_or_id: _ModelInput,
     *,
     sku: str,
     deployment_mode: str = "colocated",
-    stack: str = "vllm-ascend",
-    calibration_bundle: Path | str | Mapping[str, Any] | None = None,
+    stack: str = DEFAULT_SERVING_STACK,
+    calibration_bundle: _BundleInput | None = None,
     allow_cross_sku_overlay: bool = False,
     stack_representable_only: bool = False,
-    **kwargs: Any,
-) -> dict[str, Any]:
-    """Solve a deployment using the normalized hardware and calibration inputs."""
-    _reject_readonly_export_kwargs("solve_deployment_public", kwargs)
+    render_launch: bool = False,
+    **kwargs: Unpack[_SolveOptionsWithoutMode],
+) -> _WorkflowRecord:
+    """Solve a deployment using the normalized hardware and calibration inputs.
+
+    Shipping policy qualification is applied to every serving-stack winner. The
+    ``stack_representable_only`` keyword remains accepted by existing callers.
+    """
+    _reject_readonly_export_kwargs("solve_deployment_public", kwargs.keys())
     if deployment_mode not in _VALID_DEPLOYMENT_MODES:
         raise ValueError(
             f"Invalid deployment_mode={deployment_mode!r}; expected one of {sorted(_VALID_DEPLOYMENT_MODES)}"
         )
     hw = require_hardware(sku, "solve_deployment_public")
-    bundle_info: dict[str, Any] | None = None
+    bundle_info: CalibrationBundleInfo | None = None
     if calibration_bundle is not None:
         bundle_info = load_calibration_bundle(
             calibration_bundle,
@@ -136,19 +188,21 @@ def solve_deployment_public(
             allow_cross_sku_overlay=allow_cross_sku_overlay,
         )
 
-    from ..solve import solve_deployment
+    from .reporting import solve_deployment
 
-    call_kwargs = dict(kwargs)
+    call_kwargs: _SolveOptions = {**kwargs, "deployment_mode": deployment_mode}
     call_kwargs.setdefault("topology_preset", hw["topology_preset"])
-    call_kwargs["deployment_mode"] = deployment_mode
     call_kwargs["runtime_stack"] = stack
+    if "efficiency_options" in call_kwargs and call_kwargs["efficiency_options"] is not None:
+        call_kwargs.setdefault("efficiency_analyzer", analyze_efficiency_4d)
+        call_kwargs.setdefault("winner_efficiency_projector", project_origin_efficiency_4d)
 
-    solver_hw_arg: str | dict[str, Any] = hw["sku"]
+    solver_hw_arg: str | _CaseRecord = hw["sku"]
     overlay_applied = False
     applied_override_keys: list[str] = []
     overlay_extra_warnings: list[str] = []
     if bundle_info is not None:
-        hw_override, derived_kv_bw, applied_override_keys, overlay_extra_warnings = (
+        calibration = (
             _build_calibrated_solver_hardware(
                 hw["sku"],
                 bundle_info,
@@ -156,8 +210,9 @@ def solve_deployment_public(
                 caller_kv_bw_gbps=_safe_float(call_kwargs.get("kv_transfer_bw_gbps")),
             )
         )
+        hw_override, derived_kv_bw, applied_override_keys, overlay_extra_warnings = calibration
         if hw_override is not None:
-            solver_hw_arg = hw_override
+            solver_hw_arg = {**hw_override}
             overlay_applied = True
             if (
                 derived_kv_bw is not None
@@ -171,9 +226,16 @@ def solve_deployment_public(
         call_kwargs["primitive_table"] = primitive_table
         overlay_applied = True
 
-    out = solve_deployment(_unwrap_model_input(model_spec_or_id), solver_hw_arg, **call_kwargs)
-    if stack_representable_only and stack == "vllm-ascend":
-        _filter_vllm_ascend_representable_solution(out)
+    model = _unwrap_model_input(model_spec_or_id)
+    solved = solve_deployment(str(model) if isinstance(model, Path) else model, solver_hw_arg, **call_kwargs)
+    out: _WorkflowRecord = {**solved}
+    if render_launch and out.get("feasible"):
+        if not out.get("resolved_deployment_bindings"):
+            raise StackAdapterUnshipped(stack)
+        launch_config = render_stack_launch_config(
+            solved, stack=stack, runtime_binding=call_kwargs.get("launch_runtime_binding"),
+        )
+        out["launch_config"] = launch_config
 
     provenance = (
         bundle_info["provenance"]
@@ -181,10 +243,15 @@ def solve_deployment_public(
         else "sim-builtin-baseline"
     )
     out["provenance"] = provenance
+    if _mutable_record(efficiency := out.get("efficiency_4d")):
+        efficiency["provenance"] = provenance
     out["dev_zero_ctx_verified"] = True
     out["normalized_hardware"] = hw
     if bundle_info is not None:
-        overlay_warnings = [*bundle_info["warnings"], *overlay_extra_warnings]
+        bundle_warnings = bundle_info["warnings"]
+        if not isinstance(bundle_warnings, list):
+            raise ValueError("calibration_bundle_warnings_not_array")
+        overlay_warnings: list[_WorkflowValue] = [*bundle_warnings, *overlay_extra_warnings]
         out["calibration_overlay"] = {
             "applied": overlay_applied,
             "reason": None if overlay_applied else "no_applicable_overlay_parameters",
@@ -198,20 +265,23 @@ def solve_deployment_public(
             "warnings": overlay_warnings,
         }
         if overlay_extra_warnings:
-            out.setdefault("warnings", []).extend(overlay_extra_warnings)
+            warnings = out.setdefault("warnings", [])
+            if not isinstance(warnings, list):
+                raise ValueError("deployment_warnings_not_array")
+            warnings.extend(overlay_extra_warnings)
     return out
 
 
 def compare_skus_public(
-    model_spec_or_id: str | Path | Mapping[str, Any],
+    model_spec_or_id: _ModelInput,
     *,
     skus: Sequence[str],
     deployment_mode: str = "colocated",
-    stack: str = "vllm-ascend",
-    calibration_bundle: Path | str | Mapping[str, Any] | None = None,
+    stack: str = DEFAULT_SERVING_STACK,
+    calibration_bundle: _BundleInput | None = None,
     allow_cross_sku_overlay: bool = False,
-    **kwargs: Any,
-) -> dict[str, Any]:
+    **kwargs: _SolverOption,
+) -> _WorkflowRecord:
     """Compare a model across multiple canonical Ascend SKUs read-only."""
     _reject_readonly_export_kwargs("compare_skus_public", kwargs)
     if not skus:
@@ -221,72 +291,58 @@ def compare_skus_public(
             f"Invalid deployment_mode={deployment_mode!r}; expected one of {sorted(_VALID_DEPLOYMENT_MODES)}"
         )
 
+    compare_options = dict(kwargs)
+    incompatible = set(compare_options).intersection({
+        "scenarios", "sensitivity", "phase", "scope", "query_tokens_per_sequence",
+        "emit_advisory", "c11_active", "deadline", "progress_cb",
+    })
+    if incompatible:
+        raise ValueError(f"compare_skus_public_incompatible_options:{','.join(sorted(incompatible))}")
+    sla_key = "ttft_slo_ms" if deployment_mode == "pd_prefill" else "tpot_slo_ms"
+    for alias, key in (
+        ("context", "prompt_tokens"),
+        ("output_budget", "output_tokens"),
+        ("sla_ms", sla_key),
+        ("max_batch", "max_sequences_per_dp"),
+    ):
+        if alias in compare_options:
+            compare_options.setdefault(key, compare_options.pop(alias))
+    required: tuple[str, ...] = ("num_devices", "prompt_tokens", "output_tokens")
+    if deployment_mode == "pd_prefill" or compare_options.get("output_tokens") != 1:
+        required = (*required, sla_key)
+    missing = [key for key in required if compare_options.get(key) is None]
+    if missing:
+        raise missing_scenario_error(missing)
+
     hw_records = [require_hardware(sku, "compare_skus_public") for sku in skus]
     normalized_skus = [hw["sku"] for hw in hw_records]
-
     if calibration_bundle is not None:
-        for canon_sku in normalized_skus:
+        for normalized_sku in normalized_skus:
             load_calibration_bundle(
-                calibration_bundle,
-                target_sku=canon_sku,
+                calibration_bundle, target_sku=normalized_sku,
                 allow_cross_sku_overlay=allow_cross_sku_overlay,
             )
 
     model_arg = _unwrap_model_input(model_spec_or_id)
-    solver_only_keys = {
-        "num_devices",
-        "tpot_slo_ms",
-        "ttft_slo_ms",
-        "pinned_parallel",
-        "pinned_prefill_parallel",
-        "pinned_decode_parallel",
-        "mode",
-        "stack_representable_only",
-        "granted_workers",
-        "kv_pooling",
-        "max_sequences_per_dp",
-        "ablate_prs",
-        "compare_track",
-        "target_track",
-        "rewrite_plan",
-    }
-    use_per_sku_solver = (
-        not isinstance(model_arg, str)
-        or deployment_mode != "colocated"
-        or calibration_bundle is not None
-        or bool(solver_only_keys.intersection(kwargs))
-    )
+    per_sku = {}
     bundle_provenances: set[str] = set()
-    if not use_per_sku_solver:
-        from ..sku_comparison import compare_skus
-
-        comp_kwargs = dict(kwargs)
-        comp_kwargs.setdefault("runtime_stack", stack)
-        comparison = compare_skus(model_arg, [
-            {"sku": hw["sku"], "topology_preset": comp_kwargs.get("topology_preset", hw["topology_preset"])}
-            for hw in hw_records
-        ], **comp_kwargs)
-    else:
-        per_sku: dict[str, Any] = {}
-        for raw_sku, canon_sku in zip(skus, normalized_skus, strict=True):
-            sku_res = solve_deployment_public(
-                model_arg,
-                sku=raw_sku,
-                deployment_mode=deployment_mode,
-                stack=stack,
-                calibration_bundle=calibration_bundle,
-                allow_cross_sku_overlay=allow_cross_sku_overlay,
-                **kwargs,
-            )
-            per_sku[canon_sku] = sku_res
-            prov_item = str(sku_res.get("provenance") or "")
-            if prov_item and prov_item != "sim-builtin-baseline":
-                bundle_provenances.add(prov_item)
-        comparison = {"per_sku": per_sku}
+    solve: _PublicSolver = partial(solve_deployment_public)
+    for raw_sku, hw in zip(skus, hw_records, strict=True):
+        sku_result = solve(
+            model_arg,
+            sku=raw_sku,
+            deployment_mode=deployment_mode,
+            stack=stack,
+            calibration_bundle=calibration_bundle,
+            allow_cross_sku_overlay=allow_cross_sku_overlay,
+            **compare_options,
+        )
+        per_sku[hw["sku"]] = sku_result
+        bundle_provenances.add(str(sku_result["provenance"]))
 
     if "user-calibrated-bundle-cross-sku-warning" in bundle_provenances:
         provenance = "user-calibrated-bundle-cross-sku-warning"
-    elif bundle_provenances:
+    elif "user-calibrated-bundle" in bundle_provenances:
         provenance = "user-calibrated-bundle"
     else:
         provenance = "sim-builtin-baseline"
@@ -299,19 +355,18 @@ def compare_skus_public(
         "normalized_hardware": hw_records,
         "provenance": provenance,
         "dev_zero_ctx_verified": True,
-        "comparison": comparison,
+        "comparison": {"per_sku": per_sku},
     }
 
 
 def export_one_layer_probe_plan(
-    model_spec_or_id: str | Path | Mapping[str, Any], *,
-    sku: str, stack: str = "vllm-ascend", batch_size: int = 1,
+    model_spec_or_id: _ModelInput, *,
+    sku: str, stack: str = DEFAULT_SERVING_STACK, batch_size: int = 1,
     input_len: int = DEFAULT_INPUT_LEN, output_len: int = DEFAULT_OUTPUT_LEN,
-) -> dict[str, Any]:
+) -> _WorkflowRecord:
     """Return timing-free structural references for one-layer prefill and decode probes."""
-    from mindie_agent.sim.public.structure import export_structure
-
     from ..compose import compose_case
+    from .structure import export_structure
 
     hw = require_hardware(sku, "export_one_layer_probe_plan")
     case = compose_case(
@@ -319,21 +374,29 @@ def export_one_layer_probe_plan(
         prompt_tokens=input_len, output_tokens=output_len, concurrency=batch_size,
         topology_preset=hw["topology_preset"], runtime_stack=stack,
     )
-    cases = []
-    for phase, tokens, context, signature in (
+    cases: list[_WorkflowRecord] = []
+    geometries: tuple[tuple[Literal["prefill", "decode"], int, int, str], ...] = (
         ("prefill", input_len, 0, f"s{input_len}"),
         ("decode", 1, input_len, f"c{input_len}"),
-    ):
+    )
+    for phase, tokens, context, signature in geometries:
         structure = export_structure(
-            case, phase=phase, tokens=tokens, context=context, sequences=batch_size, scope="model",
+            normalize_json_object(case), phase=phase, tokens=tokens, context=context, sequences=batch_size, scope="model",
         )
+        structure_fields = plain_json_object(normalize_json_object(structure))
+        nodes, subgraphs = structure_fields["nodes"], structure_fields["subgraphs"]
+        if not isinstance(nodes, list) or not isinstance(subgraphs, list):
+            raise ValueError("one_layer_probe_structure_rows_required")
         cases.append({
             "case_id": f"1layer-{phase}-b{batch_size}-{signature}", "phase": phase, "scope": "model",
             "layers": 1, "batch_size": batch_size, "input_len": input_len, "output_len": output_len,
-            "tokens": tokens, "context": context, "graph_id": structure["graph_id"],
-            "node_count": len(structure["nodes"]), "subgraph_count": len(structure["subgraphs"]),
+            "tokens": tokens, "context": context, "graph_id": structure_fields["graph_id"],
+            "node_count": len(nodes), "subgraph_count": len(subgraphs),
         })
-    model = case["model"]["name"]
+    model_record = case["model"]
+    if not isinstance(model_record, Mapping):
+        raise ValueError("one_layer_probe_model_not_mapping")
+    model = model_record["name"]
     return {
         "schema": ONE_LAYER_PROBE_PLAN_SCHEMA, "plan_id": f"one-layer-{model}-{hw['sku']}",
         "model": model, "sku": hw["sku"], "arch": hw["arch"], "topology_preset": hw["topology_preset"],

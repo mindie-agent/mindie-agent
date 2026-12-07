@@ -22,6 +22,7 @@ import shutil
 import stat
 import sys
 import zipfile
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
@@ -34,6 +35,7 @@ from mindie_agent.core.api import (
     ProcessSpec,
     run_owned,
 )
+from mindie_agent.core.io import sha256_file
 from mindie_agent.offload import executor as ex
 from mindie_agent.offload.api import OffloadPolicy, WorkloadTier
 from mindie_agent.offload.router import RemoteHostCandidate, route_workload
@@ -42,12 +44,6 @@ from mindie_agent.remote.api import JobAction, JobLifecycleState, RemoteJobReque
 from mindie_agent.remote.artifact_stream import ArtifactPushResult
 from mindie_agent.remote.cli import _build_parser as build_remote_parser
 from mindie_agent.remote.target import get_job_state, machines_json_path
-from tests.remote.test_remote_ops import (
-    isolated_env as isolated_env,
-)
-from tests.remote.test_remote_ops import (
-    loopback_ssh as loopback_ssh,
-)
 
 
 def _make_unified_source_tree(root: Path, *, marker: str = "v1") -> Path:
@@ -86,6 +82,56 @@ def _make_unified_source_tree(root: Path, *, marker: str = "v1") -> Path:
         fpath.parent.mkdir(parents=True, exist_ok=True)
         fpath.write_text(content, encoding="utf-8")
     return root
+
+
+@dataclass
+class LocalStaging:
+    home: Path
+    commands: list[str] = field(default_factory=list)
+    uploads: list[Path] = field(default_factory=list)
+
+    def create_python(self, name: str, *, with_pip: bool) -> Path:
+        env = self.home / name
+        flags = () if with_pip else ("--without-pip",)
+        result = run_owned(ProcessSpec(
+            (sys.executable, "-m", "venv", *flags, str(env)),
+            deadline=Deadline.from_timeout(20.0),
+        ))
+        assert result.exit_code == 0, result.stderr.decode()
+        return env / "bin" / "python3"
+
+    def run(self, host: str, command: str, cwd: str | None, timeout_s: float) -> ex.RemoteExecResult:
+        self.commands.append(command)
+        result = run_owned(ProcessSpec(
+            ("/bin/sh", "-c", command),
+            deadline=Deadline.from_timeout(timeout_s),
+            cwd=Path(cwd) if cwd is not None else self.home,
+            env_overrides=(("HOME", str(self.home)), ("PYTHONPATH", "")),
+        ))
+        exit_code = result.exit_code if result.exit_code is not None else 1
+        return ex.RemoteExecResult(
+            result.outcome is OutcomeState.SUCCEEDED, exit_code,
+            result.stdout.decode(), result.stderr.decode(),
+        )
+
+    def push(self, host: str, local_path: Path, remote_path: str) -> ArtifactPushResult:
+        destination = Path(remote_path)
+        assert destination.is_absolute() and destination.is_relative_to(self.home)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(local_path, destination)
+        self.uploads.append(destination)
+        digest = sha256_file(destination)
+        assert digest == sha256_file(local_path)
+        return ArtifactPushResult(local_path.name, remote_path, destination.stat().st_size, digest)
+
+
+@pytest.fixture
+def local_staging(tmp_path: Path) -> LocalStaging:
+    if os.name != "posix":
+        pytest.skip("Requires POSIX package staging commands")
+    home = tmp_path / "remote-home"
+    home.mkdir()
+    return LocalStaging(home)
 
 
 # ---------------------------------------------------------------------------
@@ -467,9 +513,9 @@ def test_p1_6_stale_020_rejected_and_real_isolated_venv_end_to_end(tmp_path: Pat
     # An incomplete receipt has the genuine digest and key but lacks runtime identity.
     cache_file, = stage_cache.glob("*.json")
     valid_cache = json.loads(cache_file.read_text(encoding="utf-8"))
-    for field in ("required_specifier", "installed_version", "remote_python_bin", "wheel_sha256"):
+    for receipt_field in ("required_specifier", "installed_version", "remote_python_bin", "wheel_sha256"):
         incomplete = dict(valid_cache)
-        del incomplete[field]
+        del incomplete[receipt_field]
         cache_file.write_text(json.dumps(incomplete), encoding="utf-8")
         repaired, cache_hit, _ = ex._sync_remote_package_cached(
             "mindie-agent", target_host="asc-real-venv", python_bin=base_python,
@@ -530,16 +576,21 @@ def test_l1_exact_python_module_operand(argv, module, entry):
 def test_l1_dotted_probe_distinguishes_absent_and_broken_parent(tmp_path, engine):
     def runner(_host, command, _cwd, timeout):
         tokens = shlex.split(command)
+        # The probe uses -I, which still loads the verification venv's site-packages.
+        tokens[1:1] = ["-S", "-B"]
         tokens[-1] = f"import sys; sys.path.insert(0, {str(tmp_path)!r})\n" + tokens[-1]
         process = run_owned(ProcessSpec(tuple(tokens), Deadline.from_timeout(timeout), cwd=tmp_path))
-        return ex.RemoteExecResult(process.exit_code == 0, process.exit_code or 0,
+        assert process.exit_code is not None, process.stderr
+        return ex.RemoteExecResult(process.exit_code == 0, process.exit_code,
                                    process.stdout.decode(), process.stderr.decode())
 
     def probe():
         return ex._probe_remote_package("test", f"mindie-{engine}", sys.executable, runner,
                                         entry_point=f"mindie_agent.{engine}.cli", runtime_dependencies=())
 
-    assert probe()["has_module"] is False
+    absent = probe()
+    assert absent["has_module"] is False
+    assert absent["has_entry_point"] is False
     parent = tmp_path / "mindie_agent"
     parent.mkdir()
     (parent / "__init__.py").write_text("import unavailable_w1c_test_dependency\n", encoding="utf-8")
@@ -593,18 +644,35 @@ def test_sync_rejects_broken_source_manifest_before_remote_io(tmp_path: Path) ->
 
 
 @pytest.mark.tier1
-def test_dependency_wheel_requires_installed_version(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_dependency_wheel_requires_installed_version(tmp_path: Path) -> None:
     module = tmp_path / "example_dependency"
     module.mkdir()
     (module / "__init__.py").write_text("VALUE = 'staged dependency'\n", encoding="utf-8")
-    monkeypatch.syspath_prepend(str(tmp_path))
     output = tmp_path / "wheels"
 
-    with pytest.raises(ex.WheelSyncError) as raised:
-        ex._build_local_runtime_dep_wheel("example-dependency>=1", output)
-    assert raised.value.error_code == "RUNTIME_DEPENDENCY_SOURCE_INVALID"
+    def build_wheel() -> dict[str, str]:
+        result = run_owned(ProcessSpec(
+            argv=(
+                sys.executable, "-B", "-c",
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                "from mindie_agent.offload.executor import WheelSyncError, _build_local_runtime_dep_wheel\n"
+                "try:\n"
+                "    wheel, digest = _build_local_runtime_dep_wheel('example-dependency>=1', Path(sys.argv[1]))\n"
+                "except WheelSyncError as error:\n"
+                "    print(json.dumps({'error_code': error.error_code}))\n"
+                "else:\n"
+                "    print(json.dumps({'wheel': str(wheel), 'digest': digest}))\n",
+                str(output),
+            ),
+            deadline=Deadline.from_timeout(5.0),
+            cwd=tmp_path,
+            env_overrides=(("PYTHONPATH", os.pathsep.join((str(tmp_path), str(Path(__file__).resolve().parents[2])))),),
+        ))
+        assert result.exit_code == 0, result.stderr.decode()
+        return json.loads(result.stdout)
+
+    assert build_wheel() == {"error_code": "RUNTIME_DEPENDENCY_SOURCE_INVALID"}
     assert not output.exists()
 
     metadata = tmp_path / "example_dependency-1.4.dist-info"
@@ -612,8 +680,9 @@ def test_dependency_wheel_requires_installed_version(
     (metadata / "METADATA").write_text(
         "Metadata-Version: 2.1\nName: example-dependency\nVersion: 1.4\n", encoding="utf-8",
     )
-    wheel, digest = ex._build_local_runtime_dep_wheel("example-dependency>=1", output)
-    assert hashlib.sha256(wheel.read_bytes()).hexdigest() == digest
+    built = build_wheel()
+    wheel = Path(built["wheel"])
+    assert hashlib.sha256(wheel.read_bytes()).hexdigest() == built["digest"]
     with zipfile.ZipFile(wheel) as archive:
         assert b"Version: 1.4\n" in archive.read("example_dependency-1.4.dist-info/METADATA")
         assert b"staged dependency" in archive.read("example_dependency/__init__.py")
@@ -621,18 +690,20 @@ def test_dependency_wheel_requires_installed_version(
 
 @pytest.mark.tier0
 def test_exact_sync_surfaces_missing_package_tree_before_version_only_reuse(
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
-    import mindie_agent
-
-    monkeypatch.setattr(mindie_agent.__spec__, "submodule_search_locations", [])
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "mindie-agent"\nversion = "0.2.0"\ndependencies = []\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "mindie_agent.py").write_text("__version__ = '0.2.0'\n", encoding="utf-8")
 
     def unexpected_remote(*_args):
         pytest.fail("A version-only remote probe cannot certify a missing local digest")
 
     with pytest.raises(ex.WheelSyncError) as raised:
         ex.sync_remote_package(
-            "mindie-agent", target_host="build.example",
+            "mindie-agent", target_host="build.example", source_root=tmp_path,
             remote_runner=unexpected_remote, require_exact_digest=True,
         )
     assert raised.value.error_code == "PACKAGE_ROOT_NOT_FOUND"

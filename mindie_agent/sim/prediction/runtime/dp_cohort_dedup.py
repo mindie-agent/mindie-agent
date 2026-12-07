@@ -11,7 +11,7 @@
 """Symmetric homogeneous DP-cohort deduplication for multi-replica execution.
 
 [Role] Detect provably symmetric homogeneous ``dp > 1`` cohorts in
-  ``Execution.add_group`` / ``graph_costs``, execute one canonical DP replica
+  ``graph_costs``, execute one canonical DP replica
   while preserving exact cross-DP collective contention width (EP, DCP, PCP,
   Local-TP, MC2), and conserve cluster-wide work/service/timeline accounting.
 [Invariants] Fail-closed: any rank-asymmetric workload skew, differing
@@ -25,16 +25,161 @@
 [Timeouts & Locks] Pure bounded in-memory structural checks and dict scaling;
   no threads, locks, sleeps or I/O.
 [Side-Effect Policy] Read-only over input ``IterationWork``/``OpSpec`` graphs;
-  mutates only the owning ``Execution``/``Engine`` accounting structures on
+  mutates only the owning ``Engine`` accounting structures on
   explicit post-pass calls.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
 import dataclasses
 import os
 import re
-from typing import Any
+from collections.abc import Hashable, Mapping, Sequence, Sized
+from typing import TYPE_CHECKING, Protocol, TypedDict, Unpack, runtime_checkable
+
+from mindie_agent.sim.ir.op_semantics import CollectiveSemantics
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonValue, Slot
+from mindie_agent.sim.schema.case import Case
+from mindie_agent.sim.schema.hardware import Device
+from mindie_agent.sim.schema.hardware_links import Link
+from mindie_agent.sim.schema.operators import IterationWork, OpSpec
+from mindie_agent.sim.schema.workload import RequestView
+
+if TYPE_CHECKING:
+    from ..program.stages import NativeProgram, Program
+    from .engine import Engine
+    from .engine_types import Event
+    from .host_submission import ScheduledIteration
+
+_ReplicaInputs = Mapping[int, Mapping[str, "Event"]]
+_RequestAliases = Mapping[str, str]
+_ResourceSignature = tuple[float, int, str]
+_LinkClass = tuple[str | int, ...]
+_RankSignature = tuple[
+    str, int, tuple[tuple[int, int], ...], tuple[tuple[int, int], ...],
+    tuple[tuple[int, float], ...], tuple[tuple[int, float], ...],
+]
+
+
+class _CohortTopology(Protocol):
+    @property
+    def links(self) -> Mapping[str, Link]: ...
+    @property
+    def namespace(self) -> str: ...
+    @property
+    def has_shared_contention(self) -> bool: ...
+
+    def ranks(self, replica: int, stage: int) -> tuple[int, ...]: ...
+    def groups(self, axis: str, replica: int, stage: int) -> tuple[tuple[int, ...], ...]: ...
+    def link_rail(self, link_name: str) -> int | str: ...
+
+
+class _CohortPlacement(Protocol):
+    @property
+    def case(self) -> Case: ...
+    @property
+    def engine(self) -> Engine: ...
+    @property
+    def topology(self) -> _CohortTopology: ...
+
+
+class _DedupEligibilityView(_CohortPlacement, Protocol):
+    @property
+    def stage_dies(self) -> Mapping[tuple[int, int], tuple[Device, ...]]: ...
+    @property
+    def stage_names(self) -> Mapping[tuple[int, int], Mapping[str, str]]: ...
+    @property
+    def readiness_report(self) -> Sized | None: ...
+    @property
+    def participant_profile(self) -> Sized | None: ...
+    @property
+    def stream_owners(self) -> Sized: ...
+    @property
+    def stream_quota_by_res(self) -> Sized: ...
+    @property
+    def stars_queues(self) -> Sized: ...
+    @property
+    def offload_policy(self) -> Hashable | None: ...
+    @property
+    def _joint_collective_trace(self) -> Sized | None: ...
+
+
+class _DedupCost(Protocol):
+    @property
+    def counts(self) -> dict[str, int]: ...
+
+
+class _DedupAccounting(Protocol):
+    @property
+    def work(self) -> dict[str, float]: ...
+    @property
+    def recipes_used(self) -> dict[str, int]: ...
+    @property
+    def cost(self) -> _DedupCost: ...
+
+
+class _DedupCohort(TypedDict):
+    canonical: int
+    peers: tuple[int, ...]
+    mirror_links: bool
+
+
+class _DedupArtifacts(_CohortPlacement, Protocol):
+    @property
+    def _dedup_cohorts(self) -> Sequence[_DedupCohort]: ...
+
+
+class _TimelineEntry(TypedDict):
+    id: str
+    op: OpSpec
+    replica: int
+    predecessors: tuple[str, ...]
+    program: Program | NativeProgram
+    ready: Event
+    complete: Event
+    collective_algorithm: str
+
+
+class _TimelineFilter(TypedDict, total=False):
+    timeline_replicas: frozenset[int]
+
+
+@runtime_checkable
+class _NativePeerShape(Protocol):
+    @property
+    def peer_count(self) -> int: ...
+    def start_with_handles(self, engine: Engine, name: str, ready: Event) -> Event: ...
+
+
+@runtime_checkable
+class _RouteMatrix(Protocol):
+    @property
+    def route_matrix(self) -> Sequence[Sequence[int]]: ...
+
+
+@runtime_checkable
+class _RouteFrames(Protocol):
+    def frames_for(self, rank: int) -> Mapping[int, int] | Sequence[tuple[int, int]]: ...
+
+
+@runtime_checkable
+class _RouteByteMatrix(Protocol):
+    @property
+    def route_matrix_bytes(self) -> Sequence[Sequence[float]]: ...
+
+
+@runtime_checkable
+class _RoutePayload(Protocol):
+    def payload_bytes(self, source: int, destination: int) -> float: ...
+
+
+@runtime_checkable
+class _PayloadBasis(Protocol):
+    def payload_basis_for(self, rank: int) -> str: ...
+
+
+@runtime_checkable
+class _LocalFrames(Protocol):
+    def local_frames_for(self, rank: int) -> int: ...
 
 _ENV_TOGGLE = "MINDIE_SIM_DP_DEDUP"
 _FALSE_TOKENS = frozenset({"0", "off", "false", "no"})
@@ -45,7 +190,6 @@ _CANONICAL_INDEX = 0
 _BYTE_RECIPROCITY_REL_TOL = 1e-9
 _BYTE_SIG_ROUND_DIGITS = 6
 _NATIVE_MC2_FAMILIES = frozenset({"mc2_protocol", "mc2_transport"})
-_RANK_LABEL_METADATA_KEYS = frozenset({"ep_rank", "dp_rank", "replica", "rank_id"})
 _PAIR_RE = re.compile(r"^(?P<pfx>.+):pair(?P<src>\d+)>(?P<dst>\d+)$")
 _PORT_RE = re.compile(r"^(?P<pfx>.+):(?P<dir>tx|rx):port(?P<rk>\d+)$")
 _UB_INJ_RE = re.compile(r"^(?P<pfx>.*)ub_inj:(?P<dir>tx|rx):r(?P<rk>\d+)$")
@@ -57,7 +201,7 @@ def dp_dedup_enabled() -> bool:
     return raw not in _FALSE_TOKENS
 
 
-def _norm_str(value: str, self_prefix: str, req_map: Mapping[str, str] | None) -> str:
+def _norm_str(value: str, self_prefix: str, req_map: _RequestAliases) -> str:
     out = value.replace(self_prefix, "__self__:") if self_prefix and self_prefix in value else value
     if req_map:
         mapped = req_map.get(out)
@@ -70,153 +214,85 @@ def _norm_str(value: str, self_prefix: str, req_map: Mapping[str, str] | None) -
 
 
 def _values_symmetric(
-    v0: Any,
-    vr: Any,
+    v0: JsonValue,
+    vr: JsonValue,
     self0: str,
-    req0: Mapping[str, str] | None,
+    req0: _RequestAliases,
     self_r: str,
-    req_r: Mapping[str, str] | None,
+    req_r: _RequestAliases,
 ) -> bool:
-    """Zero-allocation recursive symmetry comparison across two DP replicas."""
+    """Compare canonical causal fields using replica-relative names."""
     if v0 == vr:
         return True
-    t0 = type(v0)
-    tr = type(vr)
-    if t0 is str and tr is str:
-        return _norm_str(v0, self0, req0) == _norm_str(vr, self_r, req_r)
-    if (t0 is tuple or t0 is list) and (tr is tuple or tr is list):
-        if len(v0) != len(vr):
+    match v0, vr:
+        case str() as left, str() as right:
+            return _norm_str(left, self0, req0) == _norm_str(right, self_r, req_r)
+        case (tuple() | list()) as left_items, (tuple() | list()) as right_items:
+            left_values: Sequence[JsonValue] = left_items
+            right_values: Sequence[JsonValue] = right_items
+            return len(left_items) == len(right_items) and all(
+                _values_symmetric(a, b, self0, req0, self_r, req_r)
+                for a, b in zip(left_values, right_values, strict=True)
+            )
+        case Mapping() as left_fields, Mapping() as right_fields:
+            return left_fields.keys() == right_fields.keys() and all(
+                _values_symmetric(value, right_fields[key], self0, req0, self_r, req_r)
+                for key, value in left_fields.items()
+            )
+        case _:
             return False
-        for a, b in zip(v0, vr):
-            if a != b and not _values_symmetric(a, b, self0, req0, self_r, req_r):
-                return False
-        return True
-    if t0 is dict and tr is dict:
-        if len(v0) != len(vr) or v0.keys() != vr.keys():
-            return False
-        for k, a in v0.items():
-            b = vr[k]
-            if a != b and not _values_symmetric(a, b, self0, req0, self_r, req_r):
-                return False
-        return True
-    return _freeze_value(v0, self0, req0) == _freeze_value(vr, self_r, req_r)
 
 
-def _freeze_value(
-    value: Any,
-    self_prefix: str = "",
-    req_map: Mapping[str, str] | None = None,
-) -> Any:
-    kind = type(value)
-    if kind is str:
-        return _norm_str(value, self_prefix, req_map)
-    if kind is int or kind is float or kind is bool or value is None:
-        return value
-    if kind is tuple or kind is list:
-        return tuple(_freeze_value(item, self_prefix, req_map) for item in value)
-    if kind is dict:
-        return tuple(
-            sorted((str(k), _freeze_value(v, self_prefix, req_map)) for k, v in value.items())
-        )
-    if isinstance(value, Mapping):
-        return tuple(
-            sorted((str(k), _freeze_value(v, self_prefix, req_map)) for k, v in value.items())
-        )
-    if isinstance(value, (set, frozenset)):
-        return tuple(sorted(_freeze_value(item, self_prefix, req_map) for item in value))
-    return value
+def _replica_req_map(work: IterationWork) -> dict[str, str]:
+    return {
+        view.request_id: f"__req_{idx}__"
+        for idx, view in enumerate(work.plan.requests)
+        if view.request_id
+    }
 
 
-def _replica_req_map(work: Any) -> dict[str, str]:
-    reqs = getattr(work.plan, "requests", ()) or ()
-    out: dict[str, str] = {}
-    for idx, view in enumerate(reqs):
-        rid = getattr(view, "request_id", None)
-        if isinstance(rid, str) and rid:
-            out[rid] = f"__req_{idx}__"
-    return out
-
-
-def _request_view_signature(view: Any) -> tuple[Any, ...]:
+def _request_view_signature(view: RequestView) -> RequestView:
     """Structural signature of one RequestView ignoring its request_id."""
-    if dataclasses.is_dataclass(view):
-        return tuple(
-            (f.name, _freeze_value(getattr(view, f.name)))
-            for f in dataclasses.fields(view)
-            if f.name != "request_id"
-        )
-    return (
-        getattr(view, "q_len", None),
-        getattr(view, "logical_q_len", None),
-        getattr(view, "kv_len", None),
-        getattr(view, "phase", None),
-        getattr(view, "prefix_len", None),
+    return dataclasses.replace(view, request_id="")
+
+
+def _replica_relative_op(op: OpSpec) -> OpSpec:
+    sharding = op.sharding
+    relative = dataclasses.replace(
+        sharding,
+        group_ranks=tuple(range(len(sharding.group_ranks))),
+        ep_rank=Slot.of(0) if sharding.ep_rank.present else EMPTY_SLOT,
     )
+    semantics = op.semantics.value if op.semantics.present else None
+    if isinstance(semantics, CollectiveSemantics) and semantics.ordered_group_ranks:
+        op = op.with_semantics(dataclasses.replace(
+            semantics, ordered_group_ranks=tuple(range(len(semantics.ordered_group_ranks))),
+        ))
+    return op.with_sharding(relative)
 
 
 def _ops_symmetric(
-    op0: Any,
-    op_r: Any,
+    op0: OpSpec,
+    op_r: OpSpec,
     self0: str,
-    req0: Mapping[str, str],
+    req0: _RequestAliases,
     self_r: str,
-    req_r: Mapping[str, str],
+    req_r: _RequestAliases,
 ) -> bool:
-    """Fast fail-closed structural equality of two OpSpecs across DP replicas."""
-    if op0 == op_r:
+    """Compare causal declarations while allowing replica-local request and rank names."""
+    if op0 is op_r:
         return True
-    if (op0.op_id != op_r.op_id or op0.family != op_r.family
-            or op0.stage != op_r.stage or op0.layer != op_r.layer
-            or op0.deps != op_r.deps or op0.flops != op_r.flops
-            or op0.matrix_flops != op_r.matrix_flops
-            or op0.vector_ops != op_r.vector_ops
-            or op0.hbm_bytes != op_r.hbm_bytes
-            or op0.mte2_bytes != op_r.mte2_bytes
-            or op0.mte3_bytes != op_r.mte3_bytes
-            or op0.link_bytes != op_r.link_bytes
-            or op0.link_scope != op_r.link_scope
-            or op0.local_shape != op_r.local_shape
-            or op0.padded_shape != op_r.padded_shape
-            or op0.launch_shape != op_r.launch_shape
-            or op0.layout != op_r.layout
-            or op0.returns != op_r.returns
-            or op0.dtype != op_r.dtype or op0.recipe != op_r.recipe
-            or op0.stream != op_r.stream or op0.phase != op_r.phase
-            or op0.source_boundary != op_r.source_boundary):
+    if op0.op_id != op_r.op_id or op0.deps != op_r.deps:
         return False
-    if op0.semantic_shape != op_r.semantic_shape:
-        if not _values_symmetric(
-            op0.semantic_shape, op_r.semantic_shape, self0, req0, self_r, req_r,
-        ):
-            return False
-    m0 = op0.metadata
-    mr = op_r.metadata
-    if m0 == mr:
-        return True
-    d0 = dict(m0) if m0 else {}
-    dr = dict(mr) if mr else {}
-    if d0.keys() != dr.keys():
-        return False
-    for key, v0 in d0.items():
-        vr = dr[key]
-        if v0 == vr:
-            continue
-        if (key == "group_ranks"
-                and isinstance(v0, (tuple, list))
-                and isinstance(vr, (tuple, list))):
-            if len(v0) != len(vr):
-                return False
-            continue
-        if (key in _RANK_LABEL_METADATA_KEYS
-                and isinstance(v0, int) and not isinstance(v0, bool)
-                and isinstance(vr, int) and not isinstance(vr, bool)):
-            continue
-        if not _values_symmetric(v0, vr, self0, req0, self_r, req_r):
-            return False
-    return True
+    return _values_symmetric(
+        _replica_relative_op(op0).semantic_projection(),
+        _replica_relative_op(op_r).semantic_projection(),
+        self0, req0, self_r, req_r,
+    )
 
-
-def _stage_hardware_signature(execution: Any, replica: int) -> tuple[Any, ...]:
+def _stage_hardware_signature(
+    execution: _DedupEligibilityView, replica: int,
+) -> tuple[tuple[int, tuple[tuple[Hashable, ...], ...], tuple[tuple[str, float, int, str], ...]], ...]:
     """Exact per-stage die count and Engine resource tuple for one replica."""
     pp = max(1, int(execution.case.runtime.parallel.pp))
     engine = execution.engine
@@ -224,7 +300,7 @@ def _stage_hardware_signature(execution: Any, replica: int) -> tuple[Any, ...]:
     for stage in range(pp):
         ranks = tuple(execution.topology.ranks(replica, stage))
         dies = execution.stage_dies.get((replica, stage), ())
-        die_sigs = tuple(getattr(d, "resource_signature", None) for d in dies)
+        die_sigs = tuple(d.resource_signature for d in dies)
         stage_names = execution.stage_names.get((replica, stage), {})
         res_sigs = tuple(
             (
@@ -240,10 +316,12 @@ def _stage_hardware_signature(execution: Any, replica: int) -> tuple[Any, ...]:
     return tuple(stages)
 
 
-def _external_input_signature(engine: Any, mapping: Mapping | None) -> tuple[Any, ...]:
+def _external_input_signature(
+    engine: Engine, mapping: Mapping[str, Event],
+) -> tuple[tuple[str, bool, float, float] | tuple[str, str, int], ...]:
     if not mapping:
         return ()
-    out = []
+    out: list[tuple[str, bool, float, float] | tuple[str, str, int]] = []
     for key in sorted(mapping):
         ev = mapping[key]
         if ev.time is not None:
@@ -256,17 +334,19 @@ def _external_input_signature(engine: Any, mapping: Mapping | None) -> tuple[Any
                 task.remaining
                 or task.waiting
                 or task.acquire
-                or task.callback is not None
-                or task.start_callback is not None
+                or task.callback.present
+                or task.start_callback.present
             ):
                 out.append((key, "unresolved_task", ev.sequence))
             else:
-                eff_start = float(task.start) if task.start is not None else float(task.release)
+                eff_start = float(task.event.started) if task.event.started is not None else float(task.release)
                 out.append((key, False, eff_start, float(task.latency)))
     return tuple(out)
 
 
-def _work_symmetry_signature(work: Any) -> tuple[Any, ...]:
+def _work_symmetry_signature(
+    work: IterationWork,
+) -> tuple[str, str, str, int, int, int, Slot[int], int, int, tuple[RequestView, ...]]:
     return (
         work.mode,
         work.recipe,
@@ -281,7 +361,11 @@ def _work_symmetry_signature(work: Any) -> tuple[Any, ...]:
     )
 
 
-def _rank_topology_profile(topology: Any, engine: Any, ranks: tuple[int, ...]) -> tuple[Any, ...]:
+def _rank_topology_profile(
+    topology: _CohortTopology, engine: Engine, ranks: tuple[int, ...],
+) -> tuple[tuple[str, str, str, int, int, float, float,
+                 tuple[tuple[_ResourceSignature, ...], ...],
+                 tuple[tuple[_ResourceSignature, ...], ...]], ...]:
     """Per-replica interconnect profile verifying identical link rates, rails & fanout."""
     rank_set = set(ranks)
     entries = []
@@ -296,21 +380,17 @@ def _rank_topology_profile(topology: Any, engine: Any, ranks: tuple[int, ...]) -
             rx_name = f"{topology.namespace}link:{link.name}:rx:port{rk}"
             tx_r = engine.resources.get(tx_name)
             rx_r = engine.resources.get(rx_name)
-            tx_rates.append(None if tx_r is None else (tx_r.rate, tx_r.units, tx_r.policy))
-            rx_rates.append(None if rx_r is None else (rx_r.rate, rx_r.units, rx_r.policy))
-        rail_val = (
-            topology.link_rail(link.name)
-            if hasattr(topology, "link_rail")
-            else getattr(link, "rail_id", None)
-        )
+            tx_rates.append(() if tx_r is None else ((tx_r.rate, tx_r.units, tx_r.policy),))
+            rx_rates.append(() if rx_r is None else ((rx_r.rate, rx_r.units, rx_r.policy),))
+        rail_val = topology.link_rail(link.name)
         entries.append((
             link.semantics,
-            str(getattr(link, "channel", "") or ""),
+            link.channel,
             repr(rail_val),
             len(link.members),
             len(touched),
             float(link.capacity_bytes_per_ms),
-            float(getattr(link, "latency_ms", 0.0) or 0.0),
+            link.latency_us,
             tuple(sorted(tx_rates, key=repr)),
             tuple(sorted(rx_rates, key=repr)),
         ))
@@ -318,7 +398,7 @@ def _rank_topology_profile(topology: Any, engine: Any, ranks: tuple[int, ...]) -
     return tuple(entries)
 
 
-def _dag_reachability_masks(ops: Sequence[Any]) -> tuple[list[int], list[int]]:
+def _dag_reachability_masks(ops: Sequence[OpSpec]) -> tuple[list[int], list[int]]:
     """Exact ancestor and descendant bitmasks for one replica's op DAG."""
     n = len(ops)
     id_to_idx = {op.op_id: idx for idx, op in enumerate(ops)}
@@ -465,23 +545,25 @@ def _matrices_are_replica_reciprocal(
     return True
 
 
-def _raw_mc2_matrices_reciprocal(mc2_phase: Mapping[str, Any], ep_width: int, local_k: int) -> bool:
-    """Pure read-only replica-block reciprocity and per-rank total check over raw ``mc2_phase`` metadata."""
-    route_matrix = mc2_phase.get("route_matrix")
-    route_bytes = mc2_phase.get("route_matrix_bytes")
+def _mc2_matrices_reciprocal(
+    route_matrix: tuple[tuple[int, ...], ...],
+    route_bytes: tuple[tuple[float, ...], ...],
+    ep_width: int,
+    local_k: int,
+    *,
+    reverse: bool,
+) -> bool:
+    """Validate replica-block reciprocity and per-rank totals."""
     if not route_matrix and not route_bytes:
         return True
-    if route_matrix and len(route_matrix) != ep_width:
+    if route_matrix and (len(route_matrix) != ep_width or any(len(row) != ep_width for row in route_matrix)):
         return False
     if route_bytes and len(route_bytes) != ep_width:
         return False
-    reverse = bool(mc2_phase.get("route_reverse", False))
     matrix: list[dict[int, int]] = [{} for _ in range(ep_width)]
     if route_matrix:
         for u in range(ep_width):
             row = route_matrix[u]
-            if len(row) != ep_width:
-                return False
             for v in range(ep_width):
                 val = int(route_matrix[v][u] if reverse else row[v])
                 if u != v and val > 0:
@@ -509,8 +591,8 @@ def _raw_mc2_matrices_reciprocal(mc2_phase: Mapping[str, Any], ep_width: int, lo
 
 
 def _mc2_op_can_run_canonical(
-    execution: Any,
-    op: Any,
+    execution: _CohortPlacement,
+    op: OpSpec,
     r0: int,
     source_stage: int,
     *,
@@ -520,27 +602,19 @@ def _mc2_op_can_run_canonical(
     """True only when an MC2 op is guaranteed to execute canonical r0-only."""
     if not can_r0_only or len(replicas) < _MIN_DEDUP_REPLICAS:
         return False
-    if not getattr(execution.topology, "links", None):
+    if not execution.topology.links:
         return False
-    if not hasattr(execution, "_verify_canonical_cohort_reciprocity"):
+    route = op.execution.moe.moe_route
+    if not route.present:
         return False
-    meta = op.metadata
-    mc2_phase = None
-    if meta:
-        items = meta.items() if isinstance(meta, Mapping) else meta
-        for key, value in items:
-            if key == "mc2_phase":
-                mc2_phase = value
-                break
-    if not isinstance(mc2_phase, Mapping):
-        return False
+    geometry = route.value
     r0_ranks = tuple(execution.topology.ranks(r0, source_stage))
     local_k = len(r0_ranks)
-    ep_width = int(mc2_phase.get("ep", 0) or 0)
+    ep_width = geometry.world_size.value_or(op.sharding.ep.value_or(0))
     if local_k <= 0 or ep_width <= 1 or ep_width % local_k != 0:
         return False
     peer_replicas = replicas
-    ep_groups = tuple(execution.topology.groups("ep", r0, source_stage)) if hasattr(execution.topology, "groups") else ()
+    ep_groups = tuple(execution.topology.groups("ep", r0, source_stage))
     r0_rank_set = set(r0_ranks)
     ep_group = next((grp for grp in ep_groups if r0_rank_set & set(grp)), ())
     if ep_group:
@@ -556,12 +630,34 @@ def _mc2_op_can_run_canonical(
     for rep in peer_replicas:
         if len(execution.topology.ranks(rep, source_stage)) != local_k:
             return False
-    return _raw_mc2_matrices_reciprocal(mc2_phase, ep_width, local_k)
+    assignments = geometry.assignments
+    if assignments and tuple(row.index for row in assignments) != tuple(range(ep_width)):
+        return False
+    peer = op.sharding.peer_traffic.value if op.sharding.peer_traffic.present else None
+    route_bytes: tuple[tuple[float, ...], ...] = ()
+    if peer is not None:
+        if peer.cells or peer.source_bytes or tuple(row.source_rank for row in peer.rows) != tuple(range(ep_width)):
+            return False
+        if any(row.scale_bytes and len(row.scale_bytes) != len(row.payload_bytes) for row in peer.rows):
+            return False
+        route_bytes = tuple(
+            tuple(payload + scale for payload, scale in zip(row.payload_bytes, row.scale_bytes, strict=True))
+            if row.scale_bytes else row.payload_bytes
+            for row in peer.rows
+        )
+        if peer.direction == "transpose":
+            if any(len(row) != ep_width for row in route_bytes):
+                return False
+            route_bytes = tuple(tuple(row[column] for row in route_bytes) for column in range(ep_width))
+    return _mc2_matrices_reciprocal(
+        tuple(row.counts for row in assignments), route_bytes, ep_width, local_k,
+        reverse=geometry.route_reverse.value_or(False),
+    )
 
 
 def _has_unsynced_peer_die_overlap(
-    execution: Any,
-    w0: Any,
+    execution: _CohortPlacement,
+    w0: IterationWork,
     r0: int,
     *,
     replicas: tuple[int, ...] = (),
@@ -583,28 +679,17 @@ def _has_unsynced_peer_die_overlap(
         requires_peer_collectives=requires_peer_collectives,
     )
     stage_non_barrier: dict[int, int] = {}
-    stage_stream_non_barrier: dict[tuple[int, Any], int] = {}
-    collectives: list[tuple[int, Any, int, Any, bool, bool]] = []
+    stage_stream_non_barrier: dict[tuple[int, str], int] = {}
+    collectives: list[tuple[int, OpSpec, int, str, bool, bool]] = []
     for idx, op in enumerate(ops0):
         if op.family != "barrier":
             bit = 1 << idx
             stage_non_barrier[op.stage] = stage_non_barrier.get(op.stage, 0) | bit
             ss_key = (op.stage, op.stream)
             stage_stream_non_barrier[ss_key] = stage_stream_non_barrier.get(ss_key, 0) | bit
-        meta = op.metadata
-        has_mc2_phase = False
-        has_group_axis = False
-        source_stage = op.stage
-        if meta:
-            items = meta.items() if isinstance(meta, Mapping) else meta
-            for key, value in items:
-                if key == "mc2_phase" and value:
-                    has_mc2_phase = True
-                elif key == "group_axis" and value is not None:
-                    has_group_axis = True
-                elif key == "source_stage" and value is not None:
-                    source_stage = int(value)
-        is_mc2 = op.family in _NATIVE_MC2_FAMILIES or has_mc2_phase
+        has_group_axis = op.sharding.group_axis.present or op.sharding.comm_axis.present
+        source_stage = op.sharding.source_stage.value_or(op.stage)
+        is_mc2 = op.family in _NATIVE_MC2_FAMILIES or op.execution.moe.moe_transport_kind.text_or("") == "mc2"
         if is_mc2 or has_group_axis:
             collectives.append((idx, op, source_stage, op.stream, is_mc2, has_group_axis))
     if not collectives:
@@ -627,24 +712,14 @@ def _has_unsynced_peer_die_overlap(
     return False
 
 
-def _has_megamoe_cross_dp_group(ops: Sequence[Any]) -> bool:
+def _has_megamoe_cross_dp_group(ops: Sequence[OpSpec]) -> bool:
     """Fail-closed on fused MegaMoE ops whose peer RX links require full cohort."""
     for op in ops:
-        meta = op.metadata
-        if not meta:
-            continue
-        items = meta.items() if isinstance(meta, Mapping) else meta
-        is_megamoe = False
-        has_group_axis = False
-        for key, value in items:
-            if key == "megamoe_geometry" and value:
-                is_megamoe = True
-            elif key == "device_kernel_group" and isinstance(value, Mapping):
-                if value.get("kernel") == "megamoe":
-                    is_megamoe = True
-            elif key == "group_axis" and value is not None:
-                has_group_axis = True
-        if is_megamoe and (has_group_axis or float(getattr(op, "link_bytes", 0.0) or 0.0) > 0.0):
+        is_megamoe = (
+            op.execution.moe.megamoe_geometry.present
+            or op.execution.lowering.implementation.value_or("") == "megamoe"
+        )
+        if is_megamoe and (op.sharding.group_axis.present or op.sharding.comm_axis.present or op.link_bytes > 0.0):
             return True
     return False
 
@@ -662,30 +737,29 @@ class CohortDedupEligibility:
 
 
 def evaluate_dp_cohort_dedup(
-    execution: Any,
-    works: Mapping[int, Any],
+    execution: _DedupEligibilityView,
+    works: Mapping[int, IterationWork],
     *,
-    external_inputs: Mapping[int, Any] | None = None,
-    emitted_tokens: Any = None,
-    memory_bindings: Any = None,
-    state_accesses: Any = None,
+    external_inputs: _ReplicaInputs | None = None,
+    emitted_tokens: Mapping[str, int] | Mapping[int, Mapping[str, int]] | None = None,
+    memory_bindings: Sized | None = None,
+    state_accesses: Sized | None = None,
 ) -> CohortDedupEligibility:
     """Fail-closed typed check that all DP replicas in ``works`` are strictly symmetric."""
     if not dp_dedup_enabled() or len(works) < _MIN_DEDUP_REPLICAS:
         return CohortDedupEligibility(False, reason="disabled_or_singleton")
     engine = execution.engine
+    external_inputs = external_inputs or {}
     if (execution.readiness_report or execution.participant_profile
-            or execution.legacy_diagnostics
-            or getattr(execution, "stream_owners", None)
-            or getattr(execution, "stream_quota_by_res", None)
-            or getattr(execution, "stars_queues", None)
+            or execution.stream_owners
+            or execution.stream_quota_by_res
+            or execution.stars_queues
             or execution.offload_policy is not None
             or execution._joint_collective_trace is not None
-            or engine.memory is not None or engine._memory_grants
-            or engine._trace_maxlen > 0 or engine._wave_recorder is not None):
+            or engine.memory.present or engine._memory_grants
+            or engine._trace_maxlen > 0 or engine._wave_recorder.present):
         return CohortDedupEligibility(False, reason="execution_state_active")
-    if (emitted_tokens is not None or memory_bindings is not None
-            or state_accesses is not None):
+    if emitted_tokens is not None or memory_bindings is not None or state_accesses is not None:
         return CohortDedupEligibility(False, reason="per_replica_io_bindings")
 
     replicas = tuple(sorted(works))
@@ -702,7 +776,7 @@ def evaluate_dp_cohort_dedup(
 
     w0_sig = _work_symmetry_signature(w0)
     hw0 = _stage_hardware_signature(execution, r0)
-    ext0 = _external_input_signature(engine, (external_inputs or {}).get(r0))
+    ext0 = _external_input_signature(engine, external_inputs.get(r0, {}))
     pp = max(1, int(execution.case.runtime.parallel.pp))
     ranks0 = tuple(
         rk for stg in range(pp) for rk in execution.topology.ranks(r0, stg)
@@ -718,7 +792,7 @@ def evaluate_dp_cohort_dedup(
             return CohortDedupEligibility(False, reason="work_signature_mismatch")
         if _stage_hardware_signature(execution, rep) != hw0:
             return CohortDedupEligibility(False, reason="hardware_signature_mismatch")
-        if _external_input_signature(engine, (external_inputs or {}).get(rep)) != ext0:
+        if _external_input_signature(engine, external_inputs.get(rep, {})) != ext0:
             return CohortDedupEligibility(False, reason="external_input_mismatch")
         ranks_r = tuple(
             rk for stg in range(pp) for rk in execution.topology.ranks(rep, stg)
@@ -727,7 +801,7 @@ def evaluate_dp_cohort_dedup(
             return CohortDedupEligibility(False, reason="topology_profile_mismatch")
         rep_prefix = f"analysis{rep}:"
         req_map_r = _replica_req_map(wr)
-        for op0, op_r in zip(ops0, wr.ops):
+        for op0, op_r in zip(ops0, wr.ops, strict=True):
             if not _ops_symmetric(op0, op_r, self0, req_map0, rep_prefix, req_map_r):
                 return CohortDedupEligibility(False, reason="op_asymmetry")
     return CohortDedupEligibility(
@@ -737,25 +811,22 @@ def evaluate_dp_cohort_dedup(
 
 
 def is_symmetric_dp_cohort(
-    execution: Any,
-    works: Mapping[int, Any],
+    execution: _DedupEligibilityView,
+    works: Mapping[int, IterationWork],
     *,
-    external_inputs: Mapping[int, Any] | None = None,
-    emitted_tokens: Any = None,
-    memory_bindings: Any = None,
-    state_accesses: Any = None,
+    external_inputs: _ReplicaInputs | None = None,
+    emitted_tokens: Mapping[str, int] | Mapping[int, Mapping[str, int]] | None = None,
+    memory_bindings: Sized | None = None,
+    state_accesses: Sized | None = None,
 ) -> bool:
     """Boolean convenience wrapper over ``evaluate_dp_cohort_dedup``."""
     return evaluate_dp_cohort_dedup(
-        execution, works,
-        external_inputs=external_inputs,
-        emitted_tokens=emitted_tokens,
-        memory_bindings=memory_bindings,
-        state_accesses=state_accesses,
+        execution, works, external_inputs=external_inputs, emitted_tokens=emitted_tokens,
+        memory_bindings=memory_bindings, state_accesses=state_accesses,
     ).symmetric
 
 
-def _row_frame_map(raw: Any, peer_count: int) -> dict[int, int]:
+def _row_frame_map(raw: Mapping[int, int] | Sequence[tuple[int, int]], peer_count: int) -> dict[int, int]:
     """Normalize a rank's outgoing directed frame map ``dst -> frames``."""
     out: dict[int, int] = {}
     items = raw.items() if isinstance(raw, Mapping) else (raw or ())
@@ -768,7 +839,7 @@ def _row_frame_map(raw: Any, peer_count: int) -> dict[int, int]:
 
 
 def is_symmetric_native_program(
-    program: Any,
+    program: NativeProgram,
     peer_count: int,
     *,
     local_rank_count: int = 1,
@@ -780,31 +851,26 @@ def is_symmetric_native_program(
     identical per-rank local frames/basis, and isomorphic intra/cross-replica
     slices when ``local_rank_count > 1``.
     """
-    inner = getattr(program, "program", None)
-    if inner is None or not hasattr(inner, "start_with_handles"):
+    inner = program.program
+    if not isinstance(inner, _NativePeerShape):
         return False
-    width = int(getattr(inner, "peer_count", 0) or 0)
+    width = int(inner.peer_count)
     if width <= 0 or width != int(peer_count):
         return False
     local_k = max(1, int(local_rank_count))
     if width % local_k != 0:
         return False
-    route_matrix = getattr(inner, "route_matrix", None)
-    route_bytes = getattr(inner, "route_matrix_bytes", None)
-    payload_bytes_fn = getattr(inner, "payload_bytes", None)
-    has_byte_matrix = bool(route_bytes) or callable(payload_bytes_fn)
-    if not route_matrix and not has_byte_matrix:
-        return True
-    frames_for = getattr(inner, "frames_for", None)
-    basis_for = getattr(inner, "payload_basis_for", None)
-    local_for = getattr(inner, "local_frames_for", None)
-    if route_matrix and not callable(frames_for):
-        return False
-
-    matrix = (
-        [_row_frame_map(frames_for(rk), width) for rk in range(width)]
-        if route_matrix else [{} for _ in range(width)]
-    )
+    route_bytes = inner.route_matrix_bytes if isinstance(inner, _RouteByteMatrix) else ()
+    payload = inner if isinstance(inner, _RoutePayload) else None
+    has_byte_matrix = bool(route_bytes) or payload is not None
+    if isinstance(inner, _RouteMatrix) and inner.route_matrix:
+        if not isinstance(inner, _RouteFrames):
+            return False
+        matrix = [_row_frame_map(inner.frames_for(rk), width) for rk in range(width)]
+    else:
+        matrix = [{} for _ in range(width)]
+        if not has_byte_matrix:
+            return True
     # 1) Replica-block reciprocity M[r1*K+u0][r2*K+v0] == M[r2*K+u0][r1*K+v0]
     #    (reduces to M[u][v] == M[v][u] when local_k == 1; rejects directed cycles).
     byte_rows: list[dict[int, float]] = [{} for _ in range(width)]
@@ -813,8 +879,8 @@ def is_symmetric_native_program(
             for v in range(width):
                 if u == v:
                     continue
-                if callable(payload_bytes_fn):
-                    b_uv = float(payload_bytes_fn(u, v) or 0.0)
+                if payload is not None:
+                    b_uv = float(payload.payload_bytes(u, v) or 0.0)
                 else:
                     b_uv = float(route_bytes[u][v] or 0.0)
                 if b_uv > 0.0:
@@ -823,7 +889,7 @@ def is_symmetric_native_program(
         return False
 
     # 2) Identical per-rank basis, local frames, and off-diagonal frame/byte histograms.
-    def _rank_sig(rk: int) -> tuple[Any, ...]:
+    def _rank_sig(rk: int) -> _RankSignature:
         rep_base = (rk // local_k) * local_k
         rep_end = rep_base + local_k
         intra = tuple(sorted(
@@ -842,8 +908,8 @@ def is_symmetric_native_program(
             (dst % local_k, round(b, _BYTE_SIG_ROUND_DIGITS)) for dst, b in byte_rows[rk].items()
             if dst != rk and not (rep_base <= dst < rep_end)
         ))
-        basis = str(basis_for(rk)) if callable(basis_for) else ""
-        loc = int(local_for(rk)) if callable(local_for) else 0
+        basis = str(inner.payload_basis_for(rk)) if isinstance(inner, _PayloadBasis) else ""
+        loc = int(inner.local_frames_for(rk)) if isinstance(inner, _LocalFrames) else 0
         return (basis, loc, intra, cross, intra_b, cross_b)
 
     n_replicas = width // local_k
@@ -856,17 +922,15 @@ def is_symmetric_native_program(
 
 
 def can_dedup_collective_to_canonical(
-    topology: Any,
-    engine: Any,
+    topology: _CohortTopology,
+    engine: Engine,
     *,
     requires_peer_collectives: bool = False,
 ) -> bool:
     """True when all topology links are symmetric full-duplex and peer collectives are uncoupled."""
     if requires_peer_collectives:
         return False
-    if getattr(topology, "_shared_switches", None):
-        return False
-    if getattr(topology, "_link_shared_ports", None):
+    if topology.has_shared_contention:
         return False
     ns = topology.namespace
     for link in topology.links.values():
@@ -881,16 +945,16 @@ def can_dedup_collective_to_canonical(
     return True
 
 
-def mirror_deduplicated_step(step0: Any, replica: int, work: Any) -> Any:
+def mirror_deduplicated_step(step0: ScheduledIteration, replica: int, work: IterationWork) -> ScheduledIteration:
     """Build a peer replica's ScheduledIteration sharing canonical events."""
     req_ids_0 = [v.request_id for v in work.plan.requests]
 
-    def _remap_events(mapping: Mapping[str, Any]) -> dict[str, Any]:
+    def _remap_events(mapping: Mapping[str, Event]) -> dict[str, Event]:
         if not mapping:
             return {}
         vals = list(mapping.values())
         if len(vals) == len(req_ids_0):
-            return dict(zip(req_ids_0, vals))
+            return dict(zip(req_ids_0, vals, strict=True))
         return dict(mapping)
 
     return dataclasses.replace(
@@ -905,7 +969,7 @@ def mirror_deduplicated_step(step0: Any, replica: int, work: Any) -> Any:
 
 
 def scale_dedup_accounting(
-    execution: Any,
+    execution: _DedupAccounting,
     base_work: Mapping[str, float],
     base_recipes: Mapping[str, int],
     base_cost_counts: Mapping[str, int],
@@ -930,21 +994,17 @@ def scale_dedup_accounting(
 
 
 def _build_link_mirror_classes(
-    topology: Any,
+    topology: _CohortTopology,
     cohort_ranks: frozenset[int],
 ) -> dict[str, tuple[str, str, str, str, int, str]]:
     """Map each topology link name to its symmetric mirror equivalence class."""
     by_partition: dict[tuple[frozenset[int], str, str, str, str], list[str]] = {}
     meta_by_name: dict[str, tuple[frozenset[int], str, str, str, str]] = {}
     for link_name, link in topology.links.items():
-        channel = str(getattr(link, "channel", "") or "")
-        scope = str(getattr(link, "scope", "") or "")
-        semantics = str(getattr(link, "semantics", "") or "")
-        rail_val = (
-            topology.link_rail(link_name)
-            if hasattr(topology, "link_rail")
-            else getattr(link, "rail_id", None)
-        )
+        channel = link.channel
+        scope = link.scope.value_or("")
+        semantics = link.semantics
+        rail_val = topology.link_rail(link_name)
         members = frozenset(int(m) for m in link.members)
         part_key = (members, channel, scope, semantics, repr(rail_val))
         meta_by_name[link_name] = part_key
@@ -970,7 +1030,7 @@ def _build_link_mirror_classes(
 def _link_mirror_class(
     pfx: str,
     link_classes: Mapping[str, tuple[str, str, str, str, int, str]],
-) -> tuple[Any, ...]:
+) -> _LinkClass:
     """Classify a link resource prefix preserving channel, scope, rail, and partition identity."""
     if "link:" not in pfx:
         return (pfx,)
@@ -982,7 +1042,7 @@ def _link_mirror_class(
 
 
 def _mirror_replica_resources(
-    engine: Any, topology: Any, r0: int, peers: tuple[int, ...],
+    engine: Engine, topology: _CohortTopology, r0: int, peers: tuple[int, ...],
     pp: int, *, mirror_links: bool,
 ) -> None:
     """Mirror canonical die-local, UB die-injection, and symmetric link counters onto peer ranks."""
@@ -1009,9 +1069,9 @@ def _mirror_replica_resources(
     }
     cohort_ranks = frozenset(rk for rk_list in all_ranks_by_rep.values() for rk in rk_list)
     link_classes = _build_link_mirror_classes(topology, cohort_ranks)
-    port_by_class: dict[tuple[Any, str, int, float], tuple[float, float]] = {}
-    pair_by_class: dict[tuple[Any, float], tuple[float, float]] = {}
-    intra_pair_by_pos: dict[tuple[Any, int, int, float], tuple[float, float]] = {}
+    port_by_class: dict[tuple[_LinkClass, str, int, float], tuple[float, float]] = {}
+    pair_by_class: dict[tuple[_LinkClass, float], tuple[float, float]] = {}
+    intra_pair_by_pos: dict[tuple[_LinkClass, int, int, float], tuple[float, float]] = {}
     ub_inj_by_pos: dict[tuple[str, str, int, float], tuple[float, float]] = {}
     resources = engine.resources
     rank_to_rep_pos = {
@@ -1029,7 +1089,7 @@ def _mirror_replica_resources(
         m_ub = _UB_INJ_RE.match(res_name)
         if m_ub:
             pfx = m_ub.group("pfx")
-            direction = m_ub.group("dir")
+            direction = m_ub.groupdict("")["dir"]
             rk_id = int(m_ub.group("rk"))
             if direction == "rx" and mirror_links:
                 info = rank_to_rep_pos.get(rk_id)
@@ -1045,7 +1105,7 @@ def _mirror_replica_resources(
         m_port = _PORT_RE.match(res_name)
         if m_port:
             pfx = m_port.group("pfx")
-            direction = m_port.group("dir")
+            direction = m_port.groupdict("")["dir"]
             rk_id = int(m_port.group("rk"))
             lclass = _link_mirror_class(pfx, link_classes)
             if direction == "rx" and mirror_links:
@@ -1078,7 +1138,7 @@ def _mirror_replica_resources(
         m_ub = _UB_INJ_RE.match(res_name)
         if m_ub:
             pfx = m_ub.group("pfx")
-            direction = m_ub.group("dir")
+            direction = m_ub.groupdict("")["dir"]
             rk_id = int(m_ub.group("rk"))
             info = rank_to_rep_pos.get(rk_id)
             if info is None or (info[0] == r0 and not (direction == "rx" and mirror_links)):
@@ -1092,7 +1152,7 @@ def _mirror_replica_resources(
         m_port = _PORT_RE.match(res_name)
         if m_port:
             pfx = m_port.group("pfx")
-            direction = m_port.group("dir")
+            direction = m_port.groupdict("")["dir"]
             rk_id = int(m_port.group("rk"))
             info = rank_to_rep_pos.get(rk_id)
             if info is None or (info[0] == r0 and not (direction == "rx" and mirror_links)):
@@ -1125,23 +1185,23 @@ def _mirror_replica_resources(
 
 
 def expand_dedup_graph_artifacts(
-    execution: Any,
-    records: list[dict[str, Any]],
-    graphs: Mapping[int, tuple[Any, ...]],
-    *,
-    timeline_replicas: frozenset[int] | None = None,
+    execution: _DedupArtifacts,
+    records: list[_TimelineEntry],
+    graphs: Mapping[int, tuple[OpSpec, ...]],
+    **options: Unpack[_TimelineFilter],
 ) -> int:
     """Reconstruct peer-replica timeline records and conserved resource counters."""
-    dedup_meta = getattr(execution, "_dedup_cohorts", None)
+    timeline_replicas = options.get("timeline_replicas")
+    dedup_meta = execution._dedup_cohorts
     if not dedup_meta:
         return 0
     engine = execution.engine
     topology = execution.topology
     pp = max(1, int(execution.case.runtime.parallel.pp))
-    r0_records_by_rep: dict[int, list[dict[str, Any]]] = {}
+    r0_records_by_rep: dict[int, list[_TimelineEntry]] = {}
     for rec in records:
         r0_records_by_rep.setdefault(rec["replica"], []).append(rec)
-    new_records: list[dict[str, Any]] = []
+    new_records: list[_TimelineEntry] = []
     skipped_occurrences = 0
     for entry in dedup_meta:
         r0 = entry["canonical"]

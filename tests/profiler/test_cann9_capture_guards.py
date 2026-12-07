@@ -39,14 +39,14 @@ import time
 from pathlib import Path
 
 import pytest
-from mindie_agent.core.outcome import OutcomeState
-from mindie_agent.core.process import ProcessOutcome, ProcessSpec, SpawnSpec, spawn_owned
+from mindie_agent.core.process import SpawnSpec, spawn_owned
 from mindie_agent.profiler import ProfilerUsageError
 from mindie_agent.profiler.analyze.inventory import inventory_profile
 from mindie_agent.profiler.capture import native_capture
 from mindie_agent.profiler.capture.cann_abi import (
     default_shim_cache_dir,
     discover_cann9,
+    ensure_capture_shim_binary,
     shim_source_path,
 )
 from mindie_agent.profiler.capture.native_capture import (
@@ -57,6 +57,7 @@ from mindie_agent.profiler.capture.native_capture import (
 from mindie_agent.profiler.capture.native_capture_shm import (
     GEAR_DEEP_ACLPROF,
     GEAR_FAST_MSPTI,
+    GEAR_L0_MSPTI,
     MODE_COORDINATED,
     PHASE_ARMED,
     PHASE_STANDBY,
@@ -64,7 +65,13 @@ from mindie_agent.profiler.capture.native_capture_shm import (
     CaptureShmSession,
     resolve_shm_backing_path,
 )
-from test_cann9_native_capture import _create_synthetic_cann_tree
+from test_cann9_native_capture import (
+    _cpu_capture_lease,
+    _create_cpu_cann_tree,
+    _create_synthetic_cann_tree,
+    _write_capture_headers,
+    _write_tool,
+)
 
 
 def _group_has_live_process(pgid: int) -> bool:
@@ -101,7 +108,8 @@ def _isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     ("output", "expected"),
     [
         (
-            b"Ascend tools\n+===\n"
+            b"| NPU Name | Health | Power(W) Temp(C) |\n"
+            b"| Chip | Bus-Id | Aicore(%) HBM-Usage(MB) |\n+===\n"
             b"| 0 910B4 | OK | 80 40 |\n"
             b"| 0 | 0000:01:00.0 | 5 0 / 65536 |\n",
             "Ascend910B4-1",
@@ -109,34 +117,32 @@ def _isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         (b"| 0 Ascend 950dt_9582 | OK |\n", "Ascend950DT_9582"),
     ],
 )
-def test_probe_local_chip(output: bytes, expected: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(native_capture, "which_native", lambda name: f"/tools/{name}")
-
-    def run(spec: ProcessSpec) -> ProcessOutcome:
-        assert spec.argv == ("/tools/npu-smi", "info")
-        assert before + 3.0 <= spec.deadline.deadline_monotonic <= time.monotonic() + 3.0
-        return ProcessOutcome(OutcomeState.SUCCEEDED, 0, output, b"", False, False, False, False, 0.0)
-
-    monkeypatch.setattr(native_capture, "run_owned", run)
-    before = time.monotonic()
+@pytest.mark.skipif(os.name == "nt", reason="Executable npu-smi fixture uses a shebang")
+def test_probe_local_chip(tmp_path: Path, output: bytes, expected: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    receipt = tmp_path / "smi.json"
+    tool = _write_tool(tmp_path / "bin" / "npu-smi", f"""import json
+import sys
+from pathlib import Path
+Path({str(receipt)!r}).write_text(json.dumps(sys.argv))
+sys.stdout.buffer.write({output!r})
+""")
+    monkeypatch.setenv("PATH", str(tool.parent), prepend=os.pathsep)
     assert native_capture._probe_local_chip() == expected
+    assert json.loads(receipt.read_text()) == [str(tool), "info"]
+
+    # A tool that emits a recognizable chip and then stalls must not be trusted.
+    _write_tool(tool, f"import sys, time\nsys.stdout.buffer.write({output!r})\nsys.stdout.flush()\ntime.sleep(10)\n")
+    started = time.monotonic()
+    assert native_capture._probe_local_chip() is None
+    assert 2.8 <= time.monotonic() - started < 4.0
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Native CANN capture requires Linux")
 def test_overlapping_controller_rejected_and_dropped_or_overflow_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(sys, "platform", "linux")
-    cann_dir = _create_synthetic_cann_tree(tmp_path / "cann9", version="9.2.1")
-    install = discover_cann9(cann_dir, host_machine="aarch64")
-    stub_so = tmp_path / "stub_shim.so"
-    stub_so.write_bytes(b"\x7fELF")
-    monkeypatch.setattr('mindie_agent.profiler.capture.native_capture.discover_cann9', lambda _r=None: install)
-    monkeypatch.setattr(native_capture, "capability_matrix", lambda *_a, **_kw: {"native_shim": True})
-    monkeypatch.setattr(
-        'mindie_agent.profiler.capture.native_capture.ensure_capture_shim_binary',
-        lambda *_a, **_kw: stub_so,
-    )
-
+    cann_root = _create_cpu_cann_tree(tmp_path)
+    lease = _cpu_capture_lease(tmp_path, monkeypatch)
     shm_path = resolve_shm_backing_path("overlap_sess", shm_dir=tmp_path)
     with CaptureShmSession(
         shm_path, create=True, unlink_on_close=False, exclusive_controller=True
@@ -199,6 +205,8 @@ def test_overlapping_controller_rejected_and_dropped_or_overflow_fails(
 
     rep = capture_profile(
         attach_session_id="overlap_sess",
+        cann_root=cann_root,
+        lease_overlay=lease,
         shm_dir=tmp_path,
         output_dir=tmp_path / "out_drop",
         gear="fast",
@@ -268,7 +276,6 @@ def test_gear2_requires_every_worker_prof_dir_and_exported_source(tmp_path: Path
 def test_inventory_discovers_mindstudio_csv_and_process_group_cleanup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(sys, "platform", "linux")
     # 1. inventory_profile discovers CANN 9.x mindstudio_profiler_output & infers rank_index from parent
     prof_dir = tmp_path / "gen_1" / "rank_3_device_3_pid123_gen1" / "PROF_0001" / "mindstudio_profiler_output"
     prof_dir.mkdir(parents=True)
@@ -285,17 +292,12 @@ def test_inventory_discovers_mindstudio_csv_and_process_group_cleanup(
     assert str(csv_file.resolve()) in inv["ranks"][0]["csv_candidates"]
 
     # 2. --terminate-after-capture still reports independent nonzero crash when child died on its own
-    cann_dir = _create_synthetic_cann_tree(tmp_path / "cann_term", version="9.2.1")
-    install = discover_cann9(cann_dir, host_machine="aarch64")
-    stub_so = tmp_path / "stub.so"
-    stub_so.write_bytes(b"\x7fELF")
-    monkeypatch.setattr('mindie_agent.profiler.capture.native_capture.discover_cann9', lambda _r=None: install)
-    monkeypatch.setattr(native_capture, "capability_matrix", lambda *_a, **_kw: {"native_shim": True})
-    monkeypatch.setattr(
-        'mindie_agent.profiler.capture.native_capture.ensure_capture_shim_binary',
-        lambda *_a, **_kw: stub_so,
-    )
+    cann_root = _create_cpu_cann_tree(tmp_path)
+    lease = _cpu_capture_lease(tmp_path, monkeypatch)
     rep_crash = capture_profile(
+        cann_root=cann_root,
+        lease_overlay=lease,
+        shm_dir=tmp_path,
         command=[sys.executable, "-c", "import sys; sys.exit(7)"],
         output_dir=tmp_path / "out_crash",
         gear="fast",
@@ -421,14 +423,10 @@ def test_preload_env_resolves_relative_paths_and_gear2_rejects_empty_export(
 def test_outer_deadline_reserves_cleanup_grace_against_sigterm_ignoring_child(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(sys, "platform", "linux")
-    cann_dir = _create_synthetic_cann_tree(tmp_path / "cann_budget", version="9.2.1")
-    install = discover_cann9(cann_dir, host_machine="aarch64")
-    stub_so = tmp_path / "stub_budget.so"
-    stub_so.write_bytes(b"\x7fELF")
-    monkeypatch.setattr('mindie_agent.profiler.capture.native_capture.discover_cann9', lambda _r=None: install)
-    monkeypatch.setattr(native_capture, "capability_matrix", lambda *_a, **_kw: {"native_shim": True})
-    monkeypatch.setattr('mindie_agent.profiler.capture.native_capture.ensure_capture_shim_binary', lambda *_a, **_kw: stub_so)
+    cann_root = _create_cpu_cann_tree(tmp_path)
+    lease = _cpu_capture_lease(tmp_path, monkeypatch)
+    cache_root = tmp_path / "shim-cache"
+    ensure_capture_shim_binary(discover_cann9(cann_root), cache_root=cache_root)
 
     # Child ignores SIGTERM immediately before imports, marks worker DONE in /dev/shm, then sleeps 30s.
     child_code = (
@@ -455,6 +453,10 @@ def test_outer_deadline_reserves_cleanup_grace_against_sigterm_ignoring_child(
     t0 = time.monotonic()
     rep = capture_profile(
         command=[sys.executable, "-c", child_code],
+        cann_root=cann_root,
+        lease_overlay=lease,
+        cache_root=cache_root,
+        shm_dir=tmp_path,
         output_dir=tmp_path / "out_budget",
         gear="fast",
         target_capture_steps=2,
@@ -480,50 +482,7 @@ def test_compiled_shim_standby_zero_sync_stream_match_eager_dev_and_lazy_slot(tm
 
     inc = tmp_path / "inc"
     (inc / "acl").mkdir(parents=True)
-    (inc / "acl" / "acl_rt.h").write_text(
-        "#ifndef MOCK_ACL_RT_H\n#define MOCK_ACL_RT_H\n#include <stddef.h>\n#include <stdint.h>\n"
-        "typedef int aclError;\ntypedef void *aclrtStream;\ntypedef void *aclrtEvent;\ntypedef void *aclrtApiFunc;\n"
-        "typedef void *aclmdlRI;\ntypedef int aclmdlRICaptureMode;\ntypedef int aclrtMemMallocPolicy;\n"
-        "aclError aclrtSynchronizeDevice(void);\n"
-        "aclError aclrtSynchronizeStreamWithTimeout(aclrtStream stream, int32_t timeout);\n"
-        "aclError aclrtSynchronizeDeviceWithTimeout(int32_t timeout);\n"
-        "aclError aclrtSynchronizeEvent(aclrtEvent event);\n"
-        "aclError aclrtSynchronizeEventWithTimeout(aclrtEvent event, int32_t timeout);\n"
-        "aclError aclrtStreamWaitEvent(aclrtStream stream, aclrtEvent event);\n"
-        "aclError aclrtApiInjectionGetFunc(const char *n, aclrtApiFunc *o, aclrtApiFunc *c);\n"
-        "aclError aclrtApiInjectionSetFunc(const char *n, aclrtApiFunc f);\n#endif\n",
-        encoding="utf-8",
-    )
-    (inc / "acl" / "acl_prof.h").write_text(
-        "#ifndef MOCK_ACL_PROF_H\n#define MOCK_ACL_PROF_H\n#include <stddef.h>\n#include <stdint.h>\n"
-        "typedef struct aclprofConfig aclprofConfig;\ntypedef int aclprofAicoreMetrics;\n"
-        "typedef void aclprofAicoreEvents;\n"
-        "#define ACL_PROF_ACL_API 1ULL\n#define ACL_PROF_TASK_TIME 2ULL\n"
-        "#define ACL_PROF_AICORE_METRICS 4ULL\n#define ACL_PROF_AICPU 8ULL\n"
-        "#define ACL_PROF_HCCL_TRACE 16ULL\n#define ACL_PROF_MSPROFTX 32ULL\n"
-        "#define ACL_PROF_RUNTIME_API 64ULL\n#define ACL_PROF_OP_ATTR 128ULL\n"
-        "#define ACL_PROF_AICORE_SHAPE 256ULL\n#endif\n",
-        encoding="utf-8",
-    )
-    (inc / "mspti.h").write_text(
-        "#ifndef MOCK_MSPTI_H\n#define MOCK_MSPTI_H\n#include <stddef.h>\n#include <stdint.h>\n"
-        "typedef int msptiResult;\n#define MSPTI_SUCCESS 0\ntypedef void *msptiSubscriberHandle;\n"
-        "typedef int msptiCallbackDomain;\ntypedef int msptiCallbackId;\ntypedef void msptiCallbackData;\n"
-        "typedef void (*msptiCallbackFunc)(void *, msptiCallbackDomain, msptiCallbackId, const msptiCallbackData *);\n"
-        "typedef void (*msptiBuffersCallbackRequestFunc)(uint8_t **, size_t *, size_t *);\n"
-        "typedef void (*msptiBuffersCallbackCompleteFunc)(uint8_t *, size_t, size_t);\n"
-        "typedef enum { MSPTI_ACTIVITY_KIND_KERNEL = 1, MSPTI_ACTIVITY_KIND_HCCL = 2, "
-        "MSPTI_ACTIVITY_KIND_COMMUNICATION = 3 } msptiActivityKind;\n"
-        "typedef struct { msptiActivityKind kind; } msptiActivity;\n"
-        "typedef struct { msptiActivityKind kind; uint64_t start; uint64_t end; struct { uint32_t streamId; } ds; "
-        "const char *type; const char *name; } msptiActivityKernel;\n"
-        "typedef struct { msptiActivityKind kind; uint64_t start; uint64_t end; struct { uint32_t streamId; } ds; "
-        "double bandWidth; const char *name; const char *commName; } msptiActivityHccl;\n"
-        "typedef struct { msptiActivityKind kind; uint64_t start; uint64_t end; struct { uint32_t streamId; } ds; "
-        "uint64_t count; const char *algType; const char *name; const char *commName; } msptiActivityCommunication;\n"
-        "#endif\n",
-        encoding="utf-8",
-    )
+    _write_capture_headers(inc, inc)
 
     shim_c = shim_source_path()
     harness_c = tmp_path / "harness.c"
@@ -532,7 +491,10 @@ def test_compiled_shim_standby_zero_sync_stream_match_eager_dev_and_lazy_slot(tm
         '#include "acl/acl_rt.h"\n'
         '#include "_cann9_capture_mspti.h"\n'
         "extern void mindie_capture_mark_step(void);\n"
+        "extern aclError aclFinalize(void);\n"
         "static int g_cur_dev = -1, g_sync_stream_calls = 0, g_sync_dev_calls = 0, g_ri_begin_rc = 0, g_subs = 0;\n"
+        "static int g_enables = 0, g_disables = 0, g_unsubs = 0, g_fail_enable_kind = -1;\n"
+        "static int g_disabled_order[16], g_acl_finalize_calls = 0, g_acl_finalize_saw_subs = -1, g_unsub_pipe_fd = -1;\n"
         "static size_t g_mock_drops = 0;\n"
         "static aclError base_set_dev(int32_t d) { g_cur_dev = d; return 0; }\n"
         "static aclError base_get_dev(int32_t *d) { if (g_cur_dev < 0) return 1; *d = g_cur_dev; return 0; }\n"
@@ -543,10 +505,19 @@ def test_compiled_shim_standby_zero_sync_stream_match_eager_dev_and_lazy_slot(tm
         "static aclError base_sync_dev(void) { g_sync_dev_calls++; return 0; }\n"
         "static aclError base_ri_begin(aclrtStream s, aclmdlRICaptureMode m) { (void)s; (void)m; return g_ri_begin_rc; }\n"
         "static aclError base_ri_async(aclmdlRI r, aclrtStream s) { (void)r; (void)s; return 0; }\n"
+        '__attribute__((visibility("default"))) aclError mindie_test_on_acl_finalize(void) {\n'
+        "  g_acl_finalize_calls++; g_acl_finalize_saw_subs = g_subs; return g_subs == 0 ? 0 : 99;\n}\n"
         '__attribute__((visibility("default"))) msptiResult msptiSubscribe(msptiSubscriberHandle *s, msptiCallbackFunc cb, void *ud) {\n'
         "  (void)cb; (void)ud; if (g_subs > 0) return 2; g_subs++; *s = (void *)0x1; return 0;\n}\n"
+        '__attribute__((visibility("default"))) msptiResult msptiUnsubscribe(msptiSubscriberHandle s) {\n'
+        "  if (s != (void *)0x1 || g_subs <= 0) return 4; g_subs--; g_unsubs++;\n"
+        "  if (g_unsub_pipe_fd >= 0) { char mark = (char)('0' + (g_disables & 0x7)); (void)write(g_unsub_pipe_fd, &mark, 1); }\n"
+        "  return 0;\n}\n"
         '__attribute__((visibility("default"))) msptiResult msptiActivityRegisterCallbacks(msptiBuffersCallbackRequestFunc r, msptiBuffersCallbackCompleteFunc c) { (void)r; (void)c; return 0; }\n'
-        '__attribute__((visibility("default"))) msptiResult msptiActivityEnable(msptiActivityKind k) { (void)k; return 0; }\n'
+        '__attribute__((visibility("default"))) msptiResult msptiActivityEnable(msptiActivityKind k) {\n'
+        "  if (g_fail_enable_kind >= 0 && (int)k == g_fail_enable_kind) return 3; g_enables++; return 0;\n}\n"
+        '__attribute__((visibility("default"))) msptiResult msptiActivityDisable(msptiActivityKind k) {\n'
+        "  if (g_disables < 16) g_disabled_order[g_disables] = (int)k; g_disables++; return 0;\n}\n"
         '__attribute__((visibility("default"))) msptiResult msptiActivityGetNextRecord(uint8_t *b, size_t s, msptiActivity **r) { (void)b; (void)s; *r = NULL; return 1; }\n'
         '__attribute__((visibility("default"))) msptiResult msptiActivityFlushAll(uint32_t f) { (void)f; return 0; }\n'
         '__attribute__((visibility("default"))) msptiResult msptiActivityGetNumDroppedRecords(void *c, uint32_t s, size_t *n) { (void)c; (void)s; *n = g_mock_drops; g_mock_drops = 0; return 0; }\n'
@@ -630,25 +601,65 @@ def test_compiled_shim_standby_zero_sync_stream_match_eager_dev_and_lazy_slot(tm
         "      g_mock_drops = 7;\n"
         "      usleep(500); mindie_capture_mark_step(); usleep(500); mindie_capture_mark_step();\n"
         "      assert(shm->slots[0].worker_state == WORKER_DONE && shm->slots[0].mspti_records_dropped == 7ULL);\n"
+        "      assert(g_subs == 0 && g_disables == 3 && g_unsubs == 1);\n"
+        "      assert(g_disabled_order[0] == MSPTI_ACTIVITY_KIND_COMMUNICATION && g_disabled_order[1] == MSPTI_ACTIVITY_KIND_HCCL && g_disabled_order[2] == MSPTI_ACTIVITY_KIND_KERNEL);\n"
         "      shm->header.min_warmup_steps = 4; shm->header.steady_window_steps = 2;\n"
         "      shm->header.desired_phase = PHASE_ARMED; shm->header.generation = 2;\n"
         "      for (int i = 0; i < 4; ++i) { usleep(500); mindie_capture_mark_step(); }\n"
         "      assert(shm->slots[0].worker_state == 1U);\n"
         "      for (int i = 0; i < 3; ++i) { usleep(500); mindie_capture_mark_step(); }\n"
         "      assert(shm->slots[0].worker_state == 2U);\n"
+        "      shm->header.desired_phase = PHASE_START_NOW;\n"
+        "      mindie_capture_mark_step(); assert(shm->slots[0].worker_state == 3U && g_subs == 1 && g_enables == 6);\n"
+        "      usleep(500); mindie_capture_mark_step(); usleep(500); mindie_capture_mark_step();\n"
+        "      assert(shm->slots[0].worker_state == WORKER_DONE && g_subs == 0 && g_disables == 6 && g_unsubs == 2);\n"
+        "      assert(aclFinalize() == 0 && g_acl_finalize_calls == 1 && g_acl_finalize_saw_subs == 0);\n"
         "      _exit(0);\n"
         "    }\n"
         "    int st = 0; assert(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);\n"
+        "  } else if (strcmp(argv[1], \"mspti_acl_finalize\") == 0) {\n"
+        "    set_dev(0); assert(g_subs == 1 && g_enables == 3);\n"
+        "    assert(aclFinalize() == 0);\n"
+        "    assert(g_acl_finalize_calls == 1 && g_acl_finalize_saw_subs == 0);\n"
+        "    assert(g_subs == 0 && g_disables == 3 && g_unsubs == 1);\n"
+        "  } else if (strcmp(argv[1], \"mspti_l0_and_partial_rollback\") == 0) {\n"
+        "    g_fail_enable_kind = MSPTI_ACTIVITY_KIND_KERNEL;\n"
+        "    set_dev(0); assert(g_subs == 0 && g_enables == 0 && g_disables == 0 && g_unsubs == 1);\n"
+        "    g_fail_enable_kind = -1;\n"
+        "    set_dev(0); assert(g_subs == 1 && g_enables == 1);\n"
+        "    for (int i = 0; i < 6; ++i) { usleep(500); mindie_capture_mark_step(); }\n"
+        "    assert(shm->slots[0].worker_state == 2U);\n"
+        "    shm->header.desired_phase = PHASE_START_NOW;\n"
+        "    mindie_capture_mark_step(); assert(shm->slots[0].worker_state == 3U);\n"
+        "    usleep(500); mindie_capture_mark_step(); usleep(500); mindie_capture_mark_step();\n"
+        "    assert(shm->slots[0].worker_state == WORKER_DONE && g_subs == 0 && g_disables == 1 && g_disabled_order[0] == MSPTI_ACTIVITY_KIND_KERNEL && g_unsubs == 2);\n"
+        "  } else if (strcmp(argv[1], \"mspti_fini_disarm\") == 0) {\n"
+        "    int pfd[2]; assert(pipe(pfd) == 0);\n"
+        "    pid_t pid = fork(); assert(pid >= 0);\n"
+        "    if (pid == 0) {\n"
+        "      close(pfd[0]); g_unsub_pipe_fd = pfd[1];\n"
+        "      set_dev(0); assert(g_subs == 1 && g_enables == 3);\n"
+        "      return 0;\n"
+        "    }\n"
+        "    close(pfd[1]);\n"
+        "    int st = 0; assert(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);\n"
+        "    char mark = 0; assert(read(pfd[0], &mark, 1) == 1 && mark == '3');\n"
+        "    close(pfd[0]);\n"
         "  }\n"
         "  return 0;\n}\n",
         encoding="utf-8",
     )
     runtime_c = tmp_path / "runtime.c"
     runtime_c.write_text(
+        "#define _GNU_SOURCE\n#include <dlfcn.h>\n"
         '#include "acl/acl_rt.h"\n'
         "aclError aclrtSynchronizeDevice(void) { return 0; }\n"
         "aclError aclrtSynchronizeDeviceWithTimeout(int32_t timeout) {\n"
         "  return timeout == 42 ? aclrtSynchronizeDevice() : 56;\n"
+        "}\n"
+        "aclError aclFinalize(void) {\n"
+        '  aclError (*cb)(void) = (aclError (*)(void))dlsym(RTLD_DEFAULT, "mindie_test_on_acl_finalize");\n'
+        "  return cb ? cb() : 0;\n"
         "}\n",
         encoding="utf-8",
     )
@@ -684,6 +695,9 @@ def test_compiled_shim_standby_zero_sync_stream_match_eager_dev_and_lazy_slot(tm
         ("timeout_hooks", PHASE_ARMED, GEAR_DEEP_ACLPROF),
         ("eager_dev", PHASE_ARMED, GEAR_DEEP_ACLPROF),
         ("fork_drops_rollback_gen", PHASE_ARMED, GEAR_FAST_MSPTI),
+        ("mspti_acl_finalize", PHASE_ARMED, GEAR_FAST_MSPTI),
+        ("mspti_l0_and_partial_rollback", PHASE_ARMED, GEAR_L0_MSPTI),
+        ("mspti_fini_disarm", PHASE_ARMED, GEAR_FAST_MSPTI),
     ):
         out_m = tmp_path / f"out_{mode}"
         out_m.mkdir(parents=True, exist_ok=True)

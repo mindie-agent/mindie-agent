@@ -10,13 +10,20 @@
 
 """Typed Gated DeltaNet execution programs for the canonical leaf registry."""
 
-from collections import Counter
-from dataclasses import dataclass, replace
-from itertools import pairwise
-from math import ceil
-from typing import cast
+from __future__ import annotations
 
-from mindie_agent.sim.ir import ResolvedHardwareEnv
+import math
+from collections import Counter, defaultdict
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from itertools import pairwise, zip_longest
+from math import ceil
+from types import SimpleNamespace
+from typing import Final, Literal
+
+from mindie_agent.contracts.abi_registry import symbols as cann_symbols
+from mindie_agent.sim.ir import ResolvedAbiCapability, ResolvedHardwareEnv
+from mindie_agent.sim.ir.bindings import DieMicroarchSpec
 from mindie_agent.sim.ir.hub_contracts import LeafKernelDescriptor
 from mindie_agent.sim.ir.leaf_linkage import (
     CaptureAndCalibrationLineage,
@@ -30,6 +37,9 @@ from mindie_agent.sim.ir.leaf_program import (
     LeafExecutionProgram,
     LeafStageSpec,
     MemoryFootprintDelta,
+    PipeCapTerm,
+    PipeName,
+    PipePlacement,
     ResourceWorkTerms,
     SyncEdge,
     TileWaveSpec,
@@ -37,11 +47,770 @@ from mindie_agent.sim.ir.leaf_program import (
 )
 from mindie_agent.sim.ir.leaf_specs import GdnParams, RecoverSsmParams, RecurrentKernelSpec
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
-from mindie_agent.sim.schema.common import align_up, dtype_bytes
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.prediction.runtime.l2_residency import AdmissionMemoryView
+from mindie_agent.sim.prediction.runtime.memory_physics import (
+    AddressRun,
+    AddressRunPlan,
+    MemoryAccessPattern,
+    ReuseKey,
+    VisibilityContract,
+)
+from mindie_agent.sim.prediction.runtime.tile_solver import (
+    LiveBufferSpec,
+    TileCandidate,
+    TilePipelineSpec,
+    TileShape,
+    solve,
+)
+from mindie_agent.sim.schema.abi import OperandPortSig
+from mindie_agent.sim.schema.common import (
+    ModelingError,
+    UnmodeledCapabilityError,
+    align_up,
+    dtype_bytes,
+)
+from mindie_agent.sim.schema.datapath import DatapathCapabilitySpec, SourceRef
+from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
+from mindie_agent.sim.schema.scenario import PhysicalFeasibilityVerdict
+
+# Arch35 VectorCompute (chunk_gated_delta_rule_vector_compute.h & stage{1,2}_vf.h)
+# Exact 64-FP32-lane SIMD issue counts per AIV per full 64-token chunk (2 AIVs/head):
+#   [2a] CumSumExpExactVF (6 Hillis-Steele rounds + Gather/Cast) = 45 issues
+#   [2b] PrepareStage1FullDimSliceVF (32 rows * (5 scalar/exp + 2*25 vec/cast/pack)) = 1760 issues
+#   [3a] BuildLowerAndMaskedQktExactSliceVF (32 rows * 19 ops incl. Exp) = 608 issues
+#   [3b] InverseAIVPanel8DirectBrcVFImpl (496 Brc+MulAddDst + 32*(Dup+Load+Sub+Store+Cast+Pack+Store)) = 1216 issues
+#   [6c] Cast R32->R16 (4096/64) = 64 issues
+#   [9a/9b] Cast delta + UpdateFp32StateByExpVF + RowMajorFp32ToCompactZnBf16VF (128*9) = 1152 issues
+ARCH35_VF_LANES = 64
+ARCH35_VF_GATE_ISSUES_PER_AIV = 1805
+ARCH35_VF_INV_ISSUES_PER_AIV = 1824
+ARCH35_VF_CAST_ISSUES_PER_AIV = 64
+ARCH35_VF_STATE_ISSUES_PER_AIV = 1152
+GDN_CHUNK64_TOKENS: Final = 64
+GDN_CHUNK32_TOKENS: Final = 32
+GDN_HEAD_DIM_K: Final = 128
+GDN_CHUNK32_HEAD_DIM_V: Final = 128
+GDN_CHUNK64_VALUE_DIMS: Final = frozenset({128, 256})
+GDN_CHUNK64_GQA_RATIOS: Final = frozenset({1, 2, 3, 4})
+GDN_CHUNK_ACTIVATION_DTYPE: Final = "bf16"
+DIAG_BLOCK_WIDTH: Final = GDN_CHUNK32_TOKENS
+DEFAULT_KEY_TILE: Final = 64
+DEFAULT_VALUE_TILE: Final = 128
+MASK_OPS_PER_PAIR: Final = 4
+SYNC_SCRATCH_BYTES: Final = 32
+RECOVER_SSM_FAMILIES: Final = ("kda", "gdn", "deltanet", "gla", "lightning", "retnet", "mamba")
+CANN_GDN_ABI: Final = cann_symbols.ChunkGatedDeltaRule
+CHUNK_GDN_FWD_ABI: Final = cann_symbols.ChunkGatedDeltaRuleFwd
+RECURRENT_GDN_ABI: Final = cann_symbols.RecurrentGatedDeltaRule
+NATIVE_CHUNK_GDN_ABIS: Final = frozenset({
+    CANN_GDN_ABI, cann_symbols.ChunkGatedDeltaRuleArch22,
+    cann_symbols.ChunkGatedDeltaRuleArch35, CHUNK_GDN_FWD_ABI,
+})
+NATIVE_GDN_ABIS: Final = NATIVE_CHUNK_GDN_ABIS | {RECURRENT_GDN_ABI}
+_FP32_STATE_DTYPES: Final = frozenset({"fp32", "float32"})
+ARCH35_GDN_AIVS_PER_HEAD = 2
+GDN_REF_HEAD_DIM = 128
+GDN_REF_DIM_SUM = float(GDN_REF_HEAD_DIM * 2)
+
+CHUNK32_KERNELS = (
+    "gdn_prepare_arch35_chunk32", "gdn_state_arch35_chunk32", "gdn_output_arch35_chunk32",
+)
+CHUNK32_ABIS = frozenset({
+    "gdn_chunk32", *CHUNK32_KERNELS, "gdn_chunk32_prepare", "gdn_chunk32_state", "gdn_chunk32_output",
+})
+PCP_GDN_HUPDATE_RECIPE = "pcp_gdn_hupdate"
+PCP_GDN_HUPDATE_ABIS = frozenset({
+    PCP_GDN_HUPDATE_RECIPE,
+    "chunk_gated_delta_rule_fwd_hupdate",
+    "chunk_gated_delta_rule_fwd_kernel_hupdate_blockdim64",
+})
+OPERATIONS = frozenset({
+    "gdn_prefill", "gdn_chunk32", PCP_GDN_HUPDATE_RECIPE, "kda_prefill", "gdn_recurrent", "kda_recurrent",
+    "causal_conv1d", "recover_ssm_verify", "recover_ssm_commit",
+})
+REPLAY_OPS_PER_STATE_ELEMENT = 4
+REVERSE_FMA_OPS_PER_STATE_ELEMENT = 2
+STATE_LIVE_COPY_COUNTS = (1, 2)
+QK_INPUT_COUNT = 2
+
+
+def ceil_div(value: int, width: int) -> int:
+    return (value + width - 1) // width
+
+def _positive(*values: int) -> None:
+    if any(type(value) is not int or value < 1 for value in values):
+        raise ModelingError("linear_attention_requires_positive_integer_geometry")
+
+def _lengths(lengths: Sequence[int]) -> tuple[int, ...]:
+    if not isinstance(lengths, (list, tuple)) or not lengths:
+        raise ModelingError("linear_attention_requires_sequence_lengths")
+    _positive(*lengths)
+    return tuple(lengths)
+
+def element_bytes(dtype: str) -> int:
+    width = dtype_bytes(dtype)
+    if not width.is_integer():
+        raise ModelingError(f"linear_attention_requires_byte_addressable_dtype:{dtype}")
+    return int(width)
+
+def _validate_flags(*flags: bool) -> None:
+    if any(type(flag) is not bool for flag in flags):
+        raise ModelingError("linear_attention_requires_boolean_flags")
+
+@dataclass(frozen=True, slots=True)
+class LinearAttentionContract:
+    operation: str
+    lengths: tuple[int, ...]
+    hq: int
+    hk: int
+    hv: int
+    dk: int
+    dv: int
+    bt: int = GDN_CHUNK64_TOKENS
+    bv: int = DEFAULT_VALUE_TILE
+    bk: int = DEFAULT_KEY_TILE
+    dtype: str = "bf16"
+    state_dtype: str = "fp32"
+    stored_chunk_state_dtype: str = "bf16"
+    gate_dtype: str = "fp32"
+    beta_dtype: str = "bf16"
+    use_initial_state: bool = True
+    output_final_state: bool = True
+    save_intermediate_state: bool = False
+    save_matrices: bool = False
+    abi: str = ""
+    kda_template_request: str = "auto"
+    l2_capacity_bytes: int | None = None
+    active_l2_streams: int = 1
+    chunk32: bool = False
+    state_blocks: Slot[int] = EMPTY_SLOT
+    state_capacity: Slot[int] = EMPTY_SLOT
+    allow_empty: bool = False
+
+    def __post_init__(self) -> None:
+        if self.lengths or not self.allow_empty:
+            _lengths(self.lengths)
+        _positive(self.hq, self.hk, self.hv, self.dk, self.dv, self.bt, self.bv, self.bk,
+                  self.active_l2_streams)
+        pinned = self.abi in CHUNK32_ABIS or self.chunk32
+        if pinned and (self.hv % self.hk or self.hv // self.hk not in GDN_CHUNK64_GQA_RATIOS):
+            raise ModelingError("gdn_chunk32_unsupported_value_to_key_head_ratio")
+        if self.hv % self.hk or self.hq % self.hk:
+            raise ModelingError("linear_attention_head_groups_not_divisible")
+        if self.operation not in OPERATIONS - {"causal_conv1d", PCP_GDN_HUPDATE_RECIPE}:
+            raise ModelingError(f"linear_attention_operation_unsupported:{self.operation}")
+        if self.bt == DIAG_BLOCK_WIDTH and not pinned:
+            raise ModelingError("linear_attention_chunk32_requires_pinned_abi")
+        if (self.bt not in (GDN_CHUNK64_TOKENS, DIAG_BLOCK_WIDTH)
+                or pinned and (self.bt != DIAG_BLOCK_WIDTH
+                               or self.operation not in {"gdn_chunk32", "gdn_prefill"})
+                or self.operation == "gdn_chunk32" and not pinned):
+            raise ModelingError("linear_attention_chunk_size_unsupported")
+        if self.kda_template_request not in {"auto", "staged", "persistent"}:
+            raise ModelingError("flash_kda_template_unsupported")
+        capacity = self.l2_capacity_bytes
+        if capacity is not None and (type(capacity) is not int or capacity < 0):
+            raise ModelingError("linear_attention_invalid_l2_capacity")
+        for dtype in (self.dtype, self.state_dtype, self.stored_chunk_state_dtype,
+                      self.gate_dtype, self.beta_dtype):
+            element_bytes(dtype)
+        _validate_flags(self.use_initial_state, self.output_final_state,
+                        self.save_intermediate_state, self.save_matrices)
+
+def missing(code: str, message: str) -> UnmodeledCapabilityError:
+    return UnmodeledCapabilityError(capability="linear_attention", entry="linear_attention.build",
+                                    code=code, message=message)
+
+def project_native_gdn_ports(
+    contract: LinearAttentionContract,
+    *,
+    abi_id: str,
+) -> tuple[str, tuple[OperandPortSig, ...], tuple[OperandPortSig, ...]]:
+    """Project canonical ordered native GDN ``OperandPortSig`` inputs/outputs for ABI verification."""
+    if not isinstance(contract, LinearAttentionContract):
+        raise ModelingError(f"linear_attention_contract_required:{type(contract).__name__}")
+    dtype = contract.dtype.strip().lower()
+    beta_dtype = contract.beta_dtype.strip().lower()
+    state_dtype = contract.state_dtype.strip().lower()
+    tokens = max(1, sum(contract.lengths))
+    seqs = max(1, len(contract.lengths))
+    operands: tuple[OperandPortSig, ...]
+    if abi_id in NATIVE_CHUNK_GDN_ABIS:
+        operands = (
+            OperandPortSig.create("query", dtype, "ND", False, (tokens, contract.hk, contract.dk), "dense", (), "none", ()),
+            OperandPortSig.create("key", dtype, "ND", False, (tokens, contract.hk, contract.dk), "dense", (), "none", ()),
+            OperandPortSig.create("value", dtype, "ND", False, (tokens, contract.hv, contract.dv), "dense", (), "none", ()),
+            OperandPortSig.create("beta", beta_dtype, "ND", False, (tokens, contract.hv), "dense", (), "none", ()),
+            OperandPortSig.create("initial_state", state_dtype, "ND", False, (seqs, contract.hv, contract.dv, contract.dk), "dense", (), "none", ()),
+            OperandPortSig.create("actual_seq_lengths", "int32", "ND", False, (seqs,), "none", (), "none", ()),
+        )
+        outputs = (
+            OperandPortSig.create("out", dtype, "ND", False, (tokens, contract.hv, contract.dv), "dense", (), "none", ()),
+            OperandPortSig.create("final_state", state_dtype, "ND", False, (seqs, contract.hv, contract.dv, contract.dk), "dense", (), "none", ()),
+        )
+        return "chunk_gdn", operands, outputs
+    if abi_id == RECURRENT_GDN_ABI:
+        state_blocks = contract.state_blocks.value_or(contract.state_capacity.value_or(tokens))
+        if state_blocks < tokens:
+            raise missing(
+                "linear_attention_gdn_state_blocks_insufficient",
+                f"{abi_id} requires state BlockNum >= T (got BlockNum={state_blocks}, T={tokens})",
+            )
+        operands = (
+            OperandPortSig.create("query", dtype, "ND", False, (tokens, contract.hk, contract.dk), "dense", (), "none", ()),
+            OperandPortSig.create("key", dtype, "ND", False, (tokens, contract.hk, contract.dk), "dense", (), "none", ()),
+            OperandPortSig.create("value", dtype, "ND", False, (tokens, contract.hv, contract.dv), "dense", (), "none", ()),
+            OperandPortSig.create("beta", beta_dtype, "ND", False, (tokens, contract.hv), "dense", (), "none", ()),
+            OperandPortSig.create("state", state_dtype, "ND", False, (state_blocks, contract.hv, contract.dv, contract.dk), "dense", (), "none", ()),
+            OperandPortSig.create("actual_seq_lengths", "int32", "ND", False, (seqs,), "none", (), "none", ()),
+            OperandPortSig.create("ssm_state_indices", "int32", "ND", False, (tokens,), "none", (), "none", ()),
+        )
+        outputs = (
+            OperandPortSig.create("out", dtype, "ND", False, (tokens, contract.hv, contract.dv), "dense", (), "none", ()),
+            OperandPortSig.create("state", state_dtype, "ND", False, (state_blocks, contract.hv, contract.dv, contract.dk), "dense", (), "none", ()),
+        )
+        return "recurrent_gdn", operands, outputs
+    raise ModelingError(f"linear_attention_native_gdn_abi_unsupported:{abi_id}")
+
+@dataclass(frozen=True, slots=True)
+class StateResidencyReport:
+    total_chunks: int
+    state_tile_bytes: int
+    live_copies: int
+    owner_ub_bytes: int
+    chunk_bank_bytes: int
+    l2_hit_bytes: int
+    dram_miss_bytes: int
+    evicted_chunks: int
+    compulsory_store_bytes: int
+    reload_bytes: int
+    persistent_ub_resident: bool
+    l1_state_ring_bytes: int = 0
+
+    @property
+    def staged_chunk_bank_bytes(self) -> int:
+        return self.chunk_bank_bytes
+
+def analyze_state_residency(
+    contract: LinearAttentionContract, datapath: DatapathCapabilitySpec,
+    *, persistent: bool = False, live_copies: int = 1,
+    qkv_gate_correction_scratch: int | None = None, sync_scratch: int = SYNC_SCRATCH_BYTES,
+    l1_state_ring_bytes: int = 0,
+) -> StateResidencyReport:
+    path = datapath
+    if live_copies not in STATE_LIVE_COPY_COUNTS or type(live_copies) is not int:
+        raise ModelingError("linear_attention_invalid_state_copies")
+    tile = FP32_BYTES * contract.bv * contract.bk
+    scratch = qkv_gate_correction_scratch
+    if scratch is None:
+        gate_width = contract.bk if contract.operation.startswith("kda_") else 1
+        # Ascend AIV decode recurrences upcast BF16/FP16 Q/K/V/gate/beta inputs
+        # into FP32 (4B/elem) UB working vectors; chunked prefill Q/K/V stay
+        # in Cube L1 so only recurrent ops budget 4B/elem UB scratch here.
+        is_recurrent = contract.operation.endswith("_recurrent")
+        qkv_elem = max(FP32_BYTES, element_bytes(contract.dtype)) if is_recurrent else element_bytes(contract.dtype)
+        gate_elem = max(FP32_BYTES, element_bytes(contract.gate_dtype)) if is_recurrent else element_bytes(contract.gate_dtype)
+        beta_elem = max(FP32_BYTES, element_bytes(contract.beta_dtype)) if is_recurrent else element_bytes(contract.beta_dtype)
+        scratch_tokens = min(max(contract.lengths, default=1), contract.bt) if is_recurrent else contract.bt
+        scratch = scratch_tokens * (
+            (QK_INPUT_COUNT * contract.bk + contract.bv) * qkv_elem
+            + gate_width * gate_elem + beta_elem
+            + FP32_BYTES * contract.bv
+        )
+    chunks = sum(ceil_div(length, contract.bt) for length in contract.lengths)
+    buffers: tuple[LiveBufferSpec, ...] = (
+        LiveBufferSpec("fp32_state", "ub", tile, 0, 1, owner_kind="aiv", slots=live_copies),
+        LiveBufferSpec("operands_and_correction", "ub", scratch, 0, 1, owner_kind="aiv"),
+        LiveBufferSpec("sync", "ub", sync_scratch, 0, 1, owner_kind="aiv"),
+    )
+    capacities = {"ub": path.usable_bytes("ub")}
+    if l1_state_ring_bytes:
+        buffers += (LiveBufferSpec("state_ring", "l1", l1_state_ring_bytes, 0, 1, owner_kind="aic"),)
+        capacities["l1"] = path.usable_bytes("l1")
+    candidate = TileCandidate(
+        "chunk_recurrence", TileShape(contract.bt, contract.bv, contract.bk), live_copies,
+        (path.aic_count, path.aiv_count), len(contract.lengths) * contract.hv, 1,
+        buffers, owner_axis="aiv",
+    )
+    hw = SimpleNamespace(buffers=capacities, datapath=path, stream_owners=None)
+    solve(TilePipelineSpec("linear_attention", (candidate,)), EMPTY_SLOT, hw)
+    ub = live_copies * tile + scratch + sync_scratch
+    if persistent or contract.operation not in {"gdn_prefill", "gdn_chunk32", "kda_prefill"}:
+        return StateResidencyReport(chunks, tile, live_copies, ub, 0, 0, 0, 0, 0, 0,
+                                    persistent, l1_state_ring_bytes)
+
+    head_bytes = contract.dv * contract.dk * element_bytes(contract.stored_chunk_state_dtype)
+    chunk_bytes = contract.hv * head_bytes
+    size = chunks * chunk_bytes
+    capacity = (path.usable_bytes("l2") if contract.l2_capacity_bytes is None else contract.l2_capacity_bytes)
+    die = 0
+    allocation = "chunk_state_bank"
+    view = AdmissionMemoryView({die: capacity})
+    for stream in range(contract.active_l2_streams):
+        view.enter_stream(die, str(stream))
+    key = ReuseKey(die, allocation, 0, "0")
+    runs = AddressRunPlan((AddressRun(0, chunks * contract.hv, head_bytes, head_bytes),))
+    read = MemoryAccessPattern(allocation, 0, die, 0, "read", "mte2_aic", size, runs, Slot.of(key))
+    write = replace(read, direction="write", pipe="mte3",
+                    visibility=VisibilityContract(live_out=True))
+    aligned = runs.aligned_copy_bytes()
+    _, stores = view.admit_access(write, Slot.of(aligned))
+    hits, misses = view.preview_access(read, Slot.of(aligned))
+    return StateResidencyReport(chunks, tile, live_copies, ub, size, hits, misses,
+                                min(chunks, ceil_div(misses, chunk_bytes)), stores, misses, False)
+
+@dataclass(frozen=True, slots=True)
+class RankOneTransition:
+    family: str
+    state_axes: tuple[str, str]
+    decay_kind: str
+    correction_field_bytes: int
+    key_field_bytes: int
+    decay_field_bytes: int
+    extra_field_bytes: int
+    reconstruction_rule: str
+    rounding_points: tuple[str, ...]
+    record_dtype: str
+    state_dtype: str
+    kg_dtype: str
+    upstream_verified: bool
+
+    @property
+    def record_bytes(self) -> int:
+        return self.correction_field_bytes + self.key_field_bytes + self.decay_field_bytes + self.extra_field_bytes
+
+def rank_one_transition(family: str, dk: int, dv: int, *, state_dtype: str = "fp32",
+                        kg_dtype: str = "bf16", gated: bool = False,
+                        factors: Mapping[str, tuple[int, ...]] | None = None) -> RankOneTransition:
+    _positive(dk, dv)
+    element_bytes(state_dtype)
+    packed = element_bytes(kg_dtype)
+    _validate_flags(gated)
+    if family not in RECOVER_SSM_FAMILIES:
+        raise ModelingError(f"recover_ssm_family_unsupported:{family}")
+    if factors is not None and (
+        family != "mamba" or dict(factors) != {"B": (dk,), "dt": (), "A_diag": (dk,), "C_proj": (dk,)}
+    ):
+        raise ModelingError("recover_ssm_mamba_requires_selective_rank_one_factors")
+    decay_kind, rule = {
+        "kda": ("keywise", "exp(gate) * S + correction outer raw_K"),
+        "gdn": ("scalar", "decay * S + correction outer normalized_K"),
+        "deltanet": ("scalar" if gated else "identity", "decay * S + correction outer K"),
+        "gla": ("separable", "g_v[:, None] * S * g_k[None, :] + correction outer K"),
+        "lightning": ("head", "head_decay * S + V outer K"),
+        "retnet": ("head", "retention_decay * S + projected_V outer projected_K"),
+        "mamba": ("diagonal_selective", "exp(dt * A_diag) * S + dt * input outer B; read with C_proj"),
+    }[family]
+    key, decay, extra = FP32_BYTES * dk, FP32_BYTES, 0
+    if family in {"kda", "gla"}:
+        key = decay = dk * packed
+        if family == "gla":
+            extra = dv * packed  # Value-axis decay remains live with a zero correction.
+    elif family == "deltanet" and not gated:
+        decay = 0
+    elif family == "mamba" and gated:
+        key, decay, extra = dk * packed, packed, dk * packed
+    mixed = family in {"kda", "gla"} or family == "mamba" and gated
+    return RankOneTransition(
+        family, ("value", "key"), decay_kind, FP32_BYTES * dv, key, decay, extra, rule,
+        ("record_store", "checkpoint_publish") if mixed else ("checkpoint_publish",),
+        f"fp32+{kg_dtype}" if mixed else "fp32", state_dtype, kg_dtype, family in {"gdn", "kda"},
+    )
+
+@dataclass(frozen=True, slots=True)
+class RecoverSsmVerifyPlan:
+    transition: RankOneTransition
+    q: int
+    state_read_bytes: int
+    record_write_bytes: int
+    output_tokens: int
+    single_checkpoint: bool
+
+@dataclass(frozen=True, slots=True)
+class RecoverSsmCommitPlan:
+    transition: RankOneTransition
+    q: int
+    a: int
+    state_read_bytes: int
+    record_read_bytes: int
+    vector_ops: int
+    state_write_bytes: int
+    base_version: int
+    published_version: int
+    skipped_zero_accept: bool
+    boundary_checkpoints: tuple[int, ...] = ()
+
+def build_recover_ssm_verify(family: str, dk: int, dv: int, *, q: int, heads: int = 1,
+                             sequences: int = 1, state_dtype: str = "fp32",
+                             kg_dtype: str = "bf16", gated: bool = False,
+                             factors: Mapping[str, tuple[int, ...]] | None = None) -> RecoverSsmVerifyPlan:
+    _positive(q, heads, sequences)
+    transition = rank_one_transition(family, dk, dv, state_dtype=state_dtype,
+                                     kg_dtype=kg_dtype, gated=gated, factors=factors)
+    owners = heads * sequences
+    return RecoverSsmVerifyPlan(transition, q, owners * dk * dv * element_bytes(state_dtype),
+                               owners * q * transition.record_bytes if q > 1 else 0, q * sequences, q == 1)
+
+def build_recover_ssm_commit(family: str, dk: int, dv: int, *, q: int, a: int, heads: int = 1,
+                             sequences: int = 1, state_dtype: str = "fp32", kg_dtype: str = "bf16",
+                             gated: bool = False, base_version: int = 0,
+                             boundary_checkpoints: tuple[int, ...] = (),
+                             factors: Mapping[str, tuple[int, ...]] | None = None) -> RecoverSsmCommitPlan:
+    _positive(q, heads, sequences)
+    if type(a) is not int or not 0 <= a <= q:
+        raise ModelingError("recover_ssm_requires_integer_acceptance")
+    if type(base_version) is not int or base_version < 0:
+        raise ModelingError("recover_ssm_base_version_invalid")
+    boundaries = tuple(boundary_checkpoints)
+    if any(type(point) is not int or not 1 <= point <= q for point in boundaries) or (
+        tuple(sorted(set(boundaries))) != boundaries
+    ):
+        raise ModelingError("recover_ssm_boundary_checkpoints_invalid")
+    verify = build_recover_ssm_verify(family, dk, dv, q=q, heads=heads, sequences=sequences,
+                                     state_dtype=state_dtype, kg_dtype=kg_dtype, gated=gated, factors=factors)
+    state = verify.state_read_bytes if a else 0
+    checkpoints = tuple(point for point in boundaries if point <= a)
+    replay_tokens = a * heads * sequences if q > 1 else 0
+    if family in {"gdn", "kda"}:
+        vec_ops = (
+            REVERSE_FMA_OPS_PER_STATE_ELEMENT * (a + 1) * heads * sequences * dk * dv
+            if (q > 1 and a > 0) else 0
+        )
+    else:
+        vec_ops = (REPLAY_OPS_PER_STATE_ELEMENT + (family == "gla")) * replay_tokens * dk * dv
+    return RecoverSsmCommitPlan(
+        verify.transition, q, a, state, replay_tokens * verify.transition.record_bytes,
+        vec_ops,
+        state * (1 + sum(point < a for point in checkpoints)),
+        base_version, base_version + int(a > 0), a == 0, checkpoints,
+    )
+
+
+def can_run_gdn_chunk64(
+    local_hk: int,
+    local_hv: int,
+    k_dim: int,
+    v_dim: int,
+    *,
+    activation_dtype: str = GDN_CHUNK_ACTIVATION_DTYPE,
+    state_dtype: str = "fp32",
+    composite_v128_only: bool = False,
+) -> bool:
+    """True when local head geometry satisfies the Arch35 ``Chunk64`` tiling domain."""
+    if local_hk <= 0 or local_hv <= 0 or local_hv % local_hk != 0:
+        return False
+    if (local_hv // local_hk) not in GDN_CHUNK64_GQA_RATIOS:
+        return False
+    if int(k_dim) != GDN_HEAD_DIM_K:
+        return False
+    if composite_v128_only:
+        if int(v_dim) != GDN_CHUNK32_HEAD_DIM_V:
+            return False
+    elif int(v_dim) not in GDN_CHUNK64_VALUE_DIMS:
+        return False
+    return activation_dtype == GDN_CHUNK_ACTIVATION_DTYPE and state_dtype == "fp32"
+
+
+def can_run_gdn_chunk32(
+    local_hk: int,
+    local_hv: int,
+    k_dim: int,
+    v_dim: int,
+    *,
+    activation_dtype: str = GDN_CHUNK_ACTIVATION_DTYPE,
+    state_dtype: str = "fp32",
+) -> bool:
+    """True when local head geometry satisfies the Arch35 ``Chunk32`` (PR #22147) domain."""
+    if local_hk <= 0 or local_hv <= 0 or local_hv % local_hk != 0:
+        return False
+    if (local_hv // local_hk) not in GDN_CHUNK64_GQA_RATIOS:
+        return False
+    if int(k_dim) != GDN_HEAD_DIM_K or int(v_dim) != GDN_CHUNK32_HEAD_DIM_V:
+        return False
+    return activation_dtype == GDN_CHUNK_ACTIVATION_DTYPE and state_dtype == "fp32"
+
+
+def local_gdn_geometry(plan: LayerPlan, tp: int) -> tuple[int, int, int, int]:
+    """Return ``(local_hk, local_hv, dk, dv)`` for one GDN ``LayerPlan`` at ``tp``."""
+    degree = max(1, int(tp))
+    raw_hk = int(plan.linear_key_heads or plan.linear_heads)
+    raw_hv = int(plan.linear_value_heads or plan.linear_heads)
+    dk = int(plan.linear_key_head_dim or plan.linear_head_dim)
+    dv = int(plan.linear_head_dim)
+    return math.ceil(raw_hk / degree), math.ceil(raw_hv / degree), dk, dv
+
+
+def model_supports_gdn_chunk64(model: ModelSpec, tp: int) -> bool:
+    """True when every GDN layer of ``model`` fits the native ``Chunk64`` composite."""
+    gdn_plans = [p for p in model.layer_plans if p.attention == "gdn"]
+    if not gdn_plans:
+        return False
+    act = model.activation_dtype
+    for plan in gdn_plans:
+        if plan.conv_state_dtype != act:
+            return False
+        hk, hv, dk, dv = local_gdn_geometry(plan, tp)
+        state_dt = plan.recurrent_state_dtype
+        if not can_run_gdn_chunk64(
+            hk, hv, dk, dv,
+            activation_dtype=act, state_dtype=state_dt, composite_v128_only=True,
+        ):
+            return False
+    return True
+
+
+def model_supports_gdn_chunk32(model: ModelSpec, tp: int) -> bool:
+    """True when every GDN layer of ``model`` fits the native ``Chunk32`` composite."""
+    gdn_plans = [p for p in model.layer_plans if p.attention == "gdn"]
+    if not gdn_plans:
+        return False
+    act = model.activation_dtype
+    for plan in gdn_plans:
+        if plan.conv_state_dtype != act:
+            return False
+        hk, hv, dk, dv = local_gdn_geometry(plan, tp)
+        state_dt = plan.recurrent_state_dtype
+        if not can_run_gdn_chunk32(
+            hk, hv, dk, dv, activation_dtype=act, state_dtype=state_dt,
+        ):
+            return False
+    return True
+
+@dataclass(frozen=True, slots=True)
+class WyChunkWork:
+    kkt_flops: int
+    qkt_flops: int
+    offdiag_inv_flops: int
+    kcd_flops: int
+    u_flops: int
+    r_flops: int
+    o_inter_flops: int
+    delta_flops: int
+    o_intra_flops: int
+    gate_ops: int
+    mask_ops: int
+    diag_inv_ops: int
+    cast_ops: int
+    state_update_ops: int
+
+    @property
+    def vector_ops(self) -> int:
+        return self.gate_ops + self.mask_ops + self.diag_inv_ops + self.cast_ops + self.state_update_ops
+
+
+def compute_wy_chunk_work(c: int, dk: int, dv: int, bt: int = GDN_CHUNK64_TOKENS) -> WyChunkWork:
+    if any(type(value) is not int or value < 1 for value in (c, dk, dv, bt)):
+        raise ModelingError("linear_attention_requires_positive_integer_geometry")
+    if c > bt or bt not in (DIAG_BLOCK_WIDTH, GDN_CHUNK64_TOKENS):
+        raise ModelingError("linear_attention_invalid_wy_chunk")
+    blocks = (min(c, DIAG_BLOCK_WIDTH), max(0, c - DIAG_BLOCK_WIDTH))
+    diagonal = sum(2 * sum(row * (row - 1) // 2 for row in range(width)) for width in blocks)
+    strict_lower = c * (c - 1) // 2
+    # cumsum, expG, beta/exp and Q scale/exp products, Kg exponent then scale.
+    gates = c - 1 + c + 2 * c + (2 * c * dk + c * dv + c * (2 + dk))
+    masks = MASK_OPS_PER_PAIR * (2 * strict_lower + c)
+    score = 2 * c * c * dk
+    value = 2 * c * c * dv
+    cross = 2 * c * dk * dv
+    inverse = 2 * (2 * DIAG_BLOCK_WIDTH * DIAG_BLOCK_WIDTH**2) if c > DIAG_BLOCK_WIDTH else 0
+    return WyChunkWork(score, score, inverse, score, value, cross, cross, cross, value,
+                       gates, masks, diagonal, c * dv, 2 * dk * dv)
+
+
+def check_linear_attn_physical_feasibility(
+    *,
+    chunk_size: int,
+    wy_transform_flops: int,
+    state_dtype: str,
+    required_ub_bytes: int,
+    available_ub_bytes: int,
+    is_recover_ssm: bool = False,
+    rollback_depth: int = 0,
+) -> PhysicalFeasibilityVerdict:
+    """Check pure hardware-physics feasibility for linear attention and RecoverSSM.
+
+    Enforces non-zero WY ``q(q-1)/2`` transform work for ``chunk_size > 1``,
+    FP32 recurrent state precision, fail-closed UB residency (zero clamping),
+    and positive ``rollback_depth`` when ``is_recover_ssm`` is active.
+    """
+    if isinstance(required_ub_bytes, bool) or not isinstance(required_ub_bytes, int) or required_ub_bytes < 0:
+        raise ModelingError(f"linear_attn_required_ub_invalid:{required_ub_bytes!r}")
+    if isinstance(available_ub_bytes, bool) or not isinstance(available_ub_bytes, int) or available_ub_bytes < 0:
+        raise ModelingError(f"linear_attn_available_ub_invalid:{available_ub_bytes!r}")
+
+    req_ub = required_ub_bytes
+    avail_ub = available_ub_bytes
+
+    def _reject(reason: str, detail: str) -> PhysicalFeasibilityVerdict:
+        return PhysicalFeasibilityVerdict(
+            feasible=False,
+            reason_code=reason,
+            detail=detail,
+            required_sram_bytes=req_ub,
+            available_sram_bytes=avail_ub,
+        )
+
+    if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size < 1:
+        return _reject("linear_attention_invalid_wy_chunk", f"chunk_size={chunk_size!r}")
+
+    strict_pairs = chunk_size * (chunk_size - 1) // 2 if chunk_size > 1 else 0
+    if isinstance(wy_transform_flops, bool) or not isinstance(wy_transform_flops, int) or wy_transform_flops < 0:
+        return _reject(
+            "linear_attn_wy_transform_omitted",
+            f"chunk_size={chunk_size}:wy_transform_flops={wy_transform_flops!r}",
+        )
+    if chunk_size > 1 and (strict_pairs <= 0 or wy_transform_flops <= 0):
+        return _reject(
+            "linear_attn_wy_transform_omitted",
+            f"chunk_size={chunk_size}:strict_lower_pairs={strict_pairs}:wy_transform_flops={wy_transform_flops}",
+        )
+
+    norm_state = str(state_dtype or "").strip().lower()
+    if norm_state not in _FP32_STATE_DTYPES:
+        return _reject(
+            "linear_attn_state_precision_mismatch",
+            f"state_dtype={norm_state}:required=fp32",
+        )
+
+    if req_ub > avail_ub:
+        return _reject(
+            "linear_attn_state_ub_overflow",
+            f"required_ub_bytes={req_ub}>available_ub_bytes={avail_ub}",
+        )
+
+    eff_depth = 0
+    if is_recover_ssm:
+        if isinstance(rollback_depth, bool) or not isinstance(rollback_depth, int) or rollback_depth <= 0:
+            return _reject(
+                "recover_ssm_rollback_depth_invalid",
+                f"rollback_depth={rollback_depth!r}:required>=1",
+            )
+        eff_depth = rollback_depth
+
+    return PhysicalFeasibilityVerdict(
+        feasible=True,
+        reason_code="linear_attn_wy_and_state_verified",
+        detail=(
+            f"chunk_size={chunk_size}:pairs={strict_pairs}:wy_flops={wy_transform_flops}"
+            f":ub={req_ub}/{avail_ub}:rollback_depth={eff_depth}"
+        ),
+        required_sram_bytes=req_ub,
+        available_sram_bytes=avail_ub,
+    )
+
+
+def arch35_gdn_vf_vector_ops(rows: int, dk: int, dv: int) -> tuple[int, int, int, int]:
+    """Return exact (gate, mask_inv, cast_r, state_upd) 64-lane VF ops per head-chunk."""
+    row_scale = rows / float(GDN_CHUNK64_TOKENS)
+    dim_scale = (dk * dv) / float(GDN_REF_HEAD_DIM * GDN_REF_HEAD_DIM)
+    scale_2a2b = row_scale * (dk + dv) / GDN_REF_DIM_SUM
+    # BuildLowerAndMaskedQktExactSliceVF + InverseAIVPanel8DirectBrcVFImpl execute fixed 64x64 VF panels.
+    scale_3a3b = 1.0
+    gate_ops = int(round(ARCH35_GDN_AIVS_PER_HEAD * ARCH35_VF_GATE_ISSUES_PER_AIV * ARCH35_VF_LANES * scale_2a2b))
+    inv_ops = int(round(ARCH35_GDN_AIVS_PER_HEAD * ARCH35_VF_INV_ISSUES_PER_AIV * ARCH35_VF_LANES * scale_3a3b))
+    cast_ops = int(round(ARCH35_GDN_AIVS_PER_HEAD * ARCH35_VF_CAST_ISSUES_PER_AIV * ARCH35_VF_LANES * scale_2a2b))
+    state_ops = int(round(ARCH35_GDN_AIVS_PER_HEAD * ARCH35_VF_STATE_ISSUES_PER_AIV * ARCH35_VF_LANES * dim_scale))
+    return gate_ops, inv_ops, cast_ops, state_ops
+
+
+def recurrent_cube_caps(
+    work: ResourceWorkTerms, hw: ResolvedHardwareEnv, arch: DieMicroarchSpec,
+) -> tuple[PipeCapTerm, ...]:
+    """Bind the MTE1 and Fixpipe ceilings for aggregate recurrent cube stages."""
+    caps = []
+    if work.mte1_bytes:
+        rate = arch.chip_pipe_rate("mte1")
+        for metric in ("l1_to_l0a_bytes_per_s_per_aic", "l1_to_l0b_bytes_per_s_per_aic"):
+            measured_band = hw.primitive_band("P02_load_data", metric)
+            measured = measured_band.value if measured_band.found else None
+            if measured is not None:
+                cap = PipeCapTerm("mte1", measured, rate_scope="per_aic")
+                rate = min(rate, cap.resolved_chip_rate(arch))
+        caps.append(PipeCapTerm("mte1", rate / 1000, rate_scope="chip_total"))
+    if work.fixpipe_bytes:
+        rate = arch.chip_pipe_rate("fixpipe")
+        measured_band = hw.primitive_band("P03_fixpipe", "fixpipe_out_bytes_per_s_per_aic")
+        measured = measured_band.value if measured_band.found else None
+        if measured is not None:
+            cap = PipeCapTerm("fixpipe", measured, rate_scope="per_aic")
+            rate = min(rate, cap.resolved_chip_rate(arch))
+        caps.append(PipeCapTerm("fixpipe", rate / 1000, rate_scope="chip_total"))
+    return tuple(caps)
+
+
+def recurrent_pipe_time_us(work: ResourceWorkTerms, arch: DieMicroarchSpec) -> float:
+    return max(
+        (amount * 1e6 / arch.chip_pipe_rate(pipe) for pipe, amount in (
+            ("mte1", work.mte1_bytes),
+            ("fixpipe", work.fixpipe_bytes),
+            ("mte2_aic", work.mte2_aic_bytes),
+            ("mte2_aiv", work.mte2_aiv_bytes),
+            ("mte3", work.mte3_bytes),
+        ) if amount),
+        default=0.0,
+    )
+
+
+VECTOR_LANE_ALIGNMENT = 16
+_STATE_TILE_ELEMENTS = 8192
+_VALUE_TILE_COLUMN_LIMIT = 256
+QK_CAST_SCALE_OPS_PER_LANE = 3
+
+
+def head_ownership(
+    lengths: Sequence[int], heads: int, blocks: int,
+) -> tuple[tuple[tuple[int, int], ...], ...]:
+    """Source IsCurrentBlock accumulates whole-head lengths before advancing."""
+    target = max(math.ceil(sum(lengths) * heads / blocks), max(lengths))
+    owners: list[list[tuple[int, int]]] = [[] for _ in range(blocks)]
+    owner, load = 0, 0
+    for seq, q in enumerate(lengths):
+        if q == 0:
+            continue
+        remaining = heads
+        while remaining:
+            count = min(remaining, math.ceil((target - load) / q))
+            owners[owner].append((seq, count))
+            remaining -= count
+            load += count * q
+            if load >= target:
+                owner += 1
+                load = 0
+    return tuple(tuple(segments) for segments in owners if segments)
+
+
+def state_value_step(aligned_key: int) -> int:
+    columns = _STATE_TILE_ELEMENTS // aligned_key
+    if columns > _VALUE_TILE_COLUMN_LIMIT:
+        columns = _VALUE_TILE_COLUMN_LIMIT - 1
+    return columns // VECTOR_LANE_ALIGNMENT * VECTOR_LANE_ALIGNMENT
+
+
+def token_vector_ops(aligned_key: int, aligned_value: int, dv: int) -> int:
+    dot_ops = 2 * (2 * aligned_key - 1)
+    state_ops = aligned_key + 2 * aligned_key + aligned_key  # Decay, rank-one update, state copy.
+    value_ops = dot_ops + state_ops + 2 + 1  # Delta and output cast.
+    key_ops = (1 + 2 + QK_CAST_SCALE_OPS_PER_LANE) * aligned_key
+    return value_ops * dv + key_ops + aligned_value
+
+
+# Caller citations used when projecting source evidence.
+_CALLER_MODELS_QWEN_GDN_RECOVERSSM_PY = SourceRef('', '', 'vllm_ascend/models/qwen_gdn_recoverssm.py', '')
+_CALLER_OPS_GDN_CHECKPOINT_PY = SourceRef('', '', 'vllm_ascend/ops/gdn_checkpoint.py', '')
 
 _CUBE_TILE = 16
+_TRIANGULAR_SOLVE_DIVISOR = 3
+FP32_BYTES: Final = 4
+_NATIVE_DECODE_MAX_ROWS = 8
+_NATIVE_DECODE_MAX_DIM = 512
+_GDN_PREFIX_OPERANDS = 4
+_CUBE_SCORE_OPERANDS = 3
+_CUBE_SCORE_LOADS = 5
 _WY_MIN_ROWS = 2
 _WY_MAX_ROWS = 8
+_GDN_DECODE_IMPL = "ascend_gdn_decode"
+_STATE_TRANSFER_ABIS = frozenset({"_gather_ssm_states_kernel", "_scatter_ssm_states_kernel"})
 
 
 def _bytes(elements: int, dtype: str) -> int:
@@ -56,7 +825,7 @@ def _bytes(elements: int, dtype: str) -> int:
 def _matrix_dtype(
     spec: RecurrentKernelSpec, gdn: GdnParams, hw: ResolvedHardwareEnv
 ) -> ComputePrecision:
-    if gdn.fp32_mmad_mode and "hf32" in hw.microarch.native_matrix_dtypes:
+    if gdn.fp32_mmad_mode and "hf32" in hw.microarch.value.native_matrix_dtypes:
         return "hf32"
     if spec.dtype in {"fp16", "float16"}:
         return "fp16"
@@ -72,6 +841,10 @@ def _load(size: int) -> ResourceWorkTerms:
     return ResourceWorkTerms(hbm_read_bytes=size, mte2_aiv_bytes=size)
 
 
+def _load_cube(size: int) -> ResourceWorkTerms:
+    return ResourceWorkTerms(hbm_read_bytes=size, mte2_aic_bytes=size)
+
+
 def _store(size: int) -> ResourceWorkTerms:
     return ResourceWorkTerms(hbm_write_bytes=size, mte3_bytes=size)
 
@@ -85,27 +858,39 @@ def _cube(
     )
 
 
-def _total(runs) -> ResourceWorkTerms:
-    cube: Counter[ComputePrecision] = Counter()
-    vector: Counter[ComputePrecision] = Counter()
-    mte1 = mte2 = mte3 = fixpipe = reads = writes = 0
+def _total(runs: Iterable[tuple[LeafStageSpec, int]]) -> ResourceWorkTerms:
+    cube: defaultdict[ComputePrecision, float] = defaultdict(int)
+    vector: defaultdict[ComputePrecision, float] = defaultdict(int)
+    generic_vector = 0.0
+    mte1: float = 0
+    mte2_aic: float = 0
+    mte2_aiv: float = 0
+    mte3: float = 0
+    fixpipe: float = 0
+    reads: float = 0
+    writes: float = 0
     for stage, repeats in runs:
         work = stage.work
         for dtype, flops in work.aic_flops:
             cube[dtype] += flops * repeats
         for dtype, ops in work.aiv_ops_by_dtype:
             vector[dtype] += ops * repeats
+        if not work.aiv_ops_by_dtype:
+            generic_vector += work.aiv_ops * repeats
         mte1 += work.mte1_bytes * repeats
-        mte2 += work.mte2_aiv_bytes * repeats
+        mte2_aic += work.mte2_aic_bytes * repeats
+        mte2_aiv += work.mte2_aiv_bytes * repeats
         mte3 += work.mte3_bytes * repeats
         fixpipe += work.fixpipe_bytes * repeats
         reads += work.hbm_read_bytes * repeats
         writes += work.hbm_write_bytes * repeats
     return ResourceWorkTerms(
         aic_flops=tuple(cube.items()),
+        aiv_ops=generic_vector,
         aiv_ops_by_dtype=tuple(vector.items()),
         mte1_bytes=mte1,
-        mte2_aiv_bytes=mte2,
+        mte2_aic_bytes=mte2_aic,
+        mte2_aiv_bytes=mte2_aiv,
         mte3_bytes=mte3,
         fixpipe_bytes=fixpipe,
         hbm_read_bytes=reads,
@@ -117,12 +902,29 @@ def _chain(stages: tuple[LeafStageSpec, ...]) -> tuple[SyncEdge, ...]:
     return tuple(SyncEdge(src.stage_id, dst.stage_id) for src, dst in pairwise(stages))
 
 
+def _inverse_merge_products(tiles: int) -> tuple[int, int, int, int]:
+    """Count the -D⁻¹ C A⁻¹ products in each block-triangular merge level."""
+    flops = operands = accumulators = levels = 0
+    span = 1
+    while span < tiles:
+        for first in range(0, tiles - span, 2 * span):
+            left = span * _CUBE_TILE
+            right = min(span, tiles - first - span) * _CUBE_TILE
+            flops += 2 * right * left * (left + right)
+            operands += left**2 + right**2 + 2 * right * left
+            accumulators += 2 * right * left
+        levels += 1
+        span *= 2
+    return flops, operands, accumulators, levels
+
+
 @dataclass(frozen=True, slots=True)
 class _GdnWork:
     spec: RecurrentKernelSpec
     gdn: GdnParams
     cube_dtype: ComputePrecision
     resident_ports: frozenset[str]
+    stage_through_gm: bool
 
     @property
     def state_bytes(self) -> int:
@@ -158,19 +960,29 @@ class _GdnWork:
         publish: bool,
         *,
         count: int,
+        hw: ResolvedHardwareEnv,
         fixpipe_setup_ms: float,
         paired_sync_ms: float,
     ) -> WavePhaseSpec:
         g = self.gdn
         t, k, v = (align_up(dim, _CUBE_TILE) for dim in (rows, g.dk, g.dv))
         h = g.hv * count
-        # Prepare K K^T and WY (W, U), advance with W H and K^T ΔV,
-        # then compute Q H, Q K^T and A ΔV. Each product has its own FixPipe transfer.
+        # Gram matrix, block triangular inverse, then the W and U products.
+        gram = _cube(self.cube_dtype, 2 * h * t * t * k, 2 * h * t * k, h * t * t)
+        inverse_flops, inverse_operands, inverse_accumulators, merge_levels = (
+            _inverse_merge_products(t // _CUBE_TILE)
+        )
+        inverse = _cube(
+            self.cube_dtype,
+            h * inverse_flops,
+            h * inverse_operands,
+            h * inverse_accumulators,
+        ) if merge_levels else ResourceWorkTerms()
         prepare = _cube(
             self.cube_dtype,
-            2 * h * (t * t * k + t * t * (k + v)),
-            h * (2 * t * k + 2 * t * t + t * (k + v)),
-            h * (t * t + t * (k + v)),
+            2 * h * t * t * (k + v),
+            h * (2 * t * t + t * (k + v)),
+            h * t * (k + v),
         )
         state = _cube(
             self.cube_dtype,
@@ -185,8 +997,12 @@ class _GdnWork:
             h * (t * t + t * v * (1 + initial)),
         )
         pairs = rows * (rows - 1) // 2
-        # Strict triangular solve: row i eliminates i prior rows, with i(i−1)/2 FMAs.
-        solve = rows * (rows - 1) * (rows - 2) // 3
+        # Diagonal blocks solve locally. Off-diagonal blocks use the Cube merges.
+        blocks, tail = divmod(rows, _CUBE_TILE)
+        solve = sum(
+            count * width * (width - 1) * (width - 2) // _TRIANGULAR_SOLVE_DIVISOR
+            for count, width in ((blocks, _CUBE_TILE), (1, tail))
+        )
         gate = (rows - 1) + 3 * pairs + rows * (g.dk + g.dv)
         transition = rows * g.dv * (1 + initial) + (2 * g.dk * g.dv if publish else 0)
         epilogue = 3 * pairs + rows * g.dv * (1 + initial)
@@ -194,26 +1010,51 @@ class _GdnWork:
         writes = _bytes(g.hv * g.dv, self.spec.dtype) * rows
         writes += stored_chunk if g.save_intermediate_state and publish else 0
         writes += _bytes(rows * rows, self.spec.dtype) * g.hv if g.save_matrices else 0
-        stages = (
+        stages = [
             LeafStageSpec("load_chunk", _load(self.inputs(rows, grouped=True) * count)),
             LeafStageSpec(
                 "gate_scan", _vector(gate * h + self.conversion_ops(rows, grouped=True) * count)
             ),
-            LeafStageSpec("wy_products", prepare, latency_ms=fixpipe_setup_ms),
+            LeafStageSpec("gram_product", gram, latency_ms=fixpipe_setup_ms),
             LeafStageSpec(
                 "triangular_solve", _vector((solve + 2 * pairs) * h), latency_ms=paired_sync_ms
             ),
-            LeafStageSpec(
-                "state_products", state, latency_ms=fixpipe_setup_ms if state.total_aic_flops else 0
-            ),
+        ]
+        if merge_levels:
+            stages.append(LeafStageSpec(
+                "inverse_merges", inverse,
+                latency_ms=merge_levels * (2 * fixpipe_setup_ms + paired_sync_ms),
+            ))
+        stages.append(LeafStageSpec("wy_products", prepare, latency_ms=2 * fixpipe_setup_ms))
+        if self.stage_through_gm:
+            # The rolling kernel crosses GM between prepare, recurrence and output.
+            # W and U feed recurrence. The materialized value correction feeds output.
+            width = FP32_BYTES if self.cube_dtype == "hf32" else 2
+            wy_bytes = h * t * (k + v) * width
+            stages.extend((
+                LeafStageSpec("store_wy", _store(wy_bytes)),
+                LeafStageSpec("reload_wy", _load_cube(wy_bytes)),
+            ))
+        stages.extend((
+            LeafStageSpec("state_products", state, latency_ms=(initial + publish) * fixpipe_setup_ms),
             LeafStageSpec("state_update", _vector(transition * h)),
-            LeafStageSpec("output_products", output, latency_ms=fixpipe_setup_ms),
+        ))
+        if self.stage_through_gm:
+            correction_bytes = h * t * v * width
+            stages.extend((
+                LeafStageSpec("store_value_correction", _store(correction_bytes)),
+                LeafStageSpec("reload_value_correction", _load_cube(correction_bytes)),
+            ))
+        stages.extend((
+            LeafStageSpec("output_products", output, latency_ms=(2 + initial) * fixpipe_setup_ms),
             LeafStageSpec("output_epilogue", _vector(epilogue * h)),
             LeafStageSpec("store_chunk", _store(writes * count)),
-        )
+        ))
+        capped_stages = tuple(replace(stage, caps=recurrent_cube_caps(stage.work, hw, hw.microarch.value))
+                              for stage in stages)
         # A following chunk may load early, while its state product needs the prior update.
-        edges = (*_chain(stages), SyncEdge("state_update", "state_products", "loop_lag", 1))
-        return WavePhaseSpec("chunk", stages, edges)
+        edges = (*_chain(capped_stages), SyncEdge("state_update", "state_products", "loop_lag", 1))
+        return WavePhaseSpec("chunk", capped_stages, edges)
 
     def decode(
         self,
@@ -256,11 +1097,13 @@ class _GdnWork:
             LeafStageSpec("prepare_recurrence", _vector(vector)),
         ]
         if cube_flops:
+            work = _cube(self.cube_dtype, cube_flops, operands, accumulators)
             stages.append(
                 LeafStageSpec(
                     "wy_cube",
-                    _cube(self.cube_dtype, cube_flops, operands, accumulators),
-                    latency_ms=(hw.primitive_band("P03_fixpipe", "setup_ns") or 0) / 1e6,
+                    work,
+                    caps=recurrent_cube_caps(work, hw, hw.microarch.value),
+                    latency_ms=(hw.primitive_band("P03_fixpipe", "setup_ns").value_or(0)) / 1e6,
                 )
             )
             stages.append(LeafStageSpec("wy_epilogue", _vector(epilogue)))
@@ -274,7 +1117,7 @@ class _GdnWork:
 
 def _requests(spec: RecurrentKernelSpec, gdn: GdnParams) -> tuple[tuple[int, bool, bool], ...]:
     initial = spec.has_initial_state or (gdn.use_initial_state,) * len(spec.lengths)
-    slots = spec.cache_indices or (None,) * len(spec.lengths)
+    slots = tuple((index.value if index.present else None) for index in spec.cache_indices) or (None,) * len(spec.lengths)
     return tuple(
         (q, bool(seed), gdn.output_final_state)
         for q, seed, slot in zip(spec.lengths, initial, slots, strict=True)
@@ -282,15 +1125,95 @@ def _requests(spec: RecurrentKernelSpec, gdn: GdnParams) -> tuple[tuple[int, boo
     )
 
 
+def _native_decode(
+    calc: _GdnWork,
+    requests: tuple[tuple[int, bool, bool], ...],
+    hw: ResolvedHardwareEnv,
+    stream: StreamOverlapContract,
+) -> tuple[tuple[LeafStageSpec, ...], tuple[TileWaveSpec, ...]]:
+    """Keep the native request/head assignment and its single state-output queue."""
+    g = calc.gdn
+    lengths = tuple(q for q, _, _ in requests)
+    units = stream.aiv_core_partition or tuple(range(hw.microarch.value.aiv_count))
+    assignments = head_ownership(lengths, g.hv, min(len(units), len(requests) * g.hv))
+    queues = tuple(tuple(seq for seq, count in segments for _ in range(count)) for segments in assignments)
+    ak = align_up(g.dk, VECTOR_LANE_ALIGNMENT)
+    av = align_up(g.dv, VECTOR_LANE_ALIGNMENT)
+    step = state_value_step(ak)
+    load_flag = (hw.primitive_band("P12_intracore_flag", "flag_mte2_v_ns").value_or(0)) / 1e6
+    store_flag = (hw.primitive_band("P12_intracore_flag", "flag_v_mte3_ns").value_or(0)) / 1e6
+    dispatch = (hw.dispatch_envelope.value if hw.dispatch_envelope.present else None)
+    stages = ((LeafStageSpec("decode_issue", latency_ms=dispatch.aiv_first_issue_ms, keep_empty=True),)
+              if dispatch else ())
+
+    def place(
+        name: str, work: ResourceWorkTerms, owners: tuple[int, ...], pipe: PipeName, latency: float = 0.0,
+    ) -> LeafStageSpec:
+        return LeafStageSpec(name, work, placement=(PipePlacement(pipe, owners),), latency_ms=latency,
+                             keep_empty=True)
+
+    waves: list[TileWaveSpec] = []
+    for head_slots in zip_longest(*queues):
+        live = tuple((owner, requests[seq]) for owner, seq in zip(units[:len(queues)], head_slots, strict=True)
+                     if seq is not None)
+        owners = tuple(owner for owner, _ in live)
+        token_heads = sum(q for _, (q, _, _) in live)
+        # Q/K/V are loaded once, then reused by the remaining V tiles.
+        inputs = calc.inputs(token_heads, grouped=False) // g.hv
+        loads = place("load_head_inputs", _load(inputs), owners, "mte2_aiv", load_flag)
+        waves.append(TileWaveSpec(len(waves), (0,), (WavePhaseSpec("inputs", (loads,)),), slots_depth=1))
+        for start in range(0, g.dv, step):
+            width = min(step, g.dv - start)
+            state_bytes = _bytes(g.dk * width, calc.spec.state_dtype)
+            warm = tuple(owner for owner, (_, seed, _) in live if seed)
+            tile_stages = []
+            edges = []
+            if warm:
+                tile_stages.append(place("load_state_tile", _load(len(warm) * state_bytes), warm, "mte2_aiv", load_flag))
+            previous_output = "load_state_tile" if warm else None
+            previous_checkpoint = None
+            for token in range(max(q for _, (q, _, _) in live)):
+                active = tuple(owner for owner, (q, _, _) in live if q > token)
+                save = tuple(owner for owner, (q, _, publish) in live if q > token and publish)
+                update, checkpoint, query, output = (
+                    f"{token}.{name}" for name in ("update", "checkpoint", "query_dot", "output")
+                )
+                query_ops = 2 * ak * width
+                token_ops = token_vector_ops(ak, av, width)
+                if start:
+                    token_ops -= token_vector_ops(ak, av, 0)
+                tile_stages.append(place(update, _vector(len(active) * (token_ops - query_ops)), active, "aiv"))
+                if previous_output:
+                    edges.append(SyncEdge(previous_output, update))
+                if save:
+                    tile_stages.append(place(checkpoint, _store(len(save) * state_bytes), save, "mte3", store_flag))
+                    edges.append(SyncEdge(update, checkpoint))
+                    if previous_checkpoint:
+                        edges.append(SyncEdge(previous_checkpoint, checkpoint))
+                    previous_checkpoint = checkpoint
+                tile_stages.extend((
+                    place(query, _vector(len(active) * query_ops), active, "aiv"),
+                    place(output, _store(len(active) * _bytes(width, calc.spec.dtype)), active, "mte3", store_flag),
+                ))
+                edges.extend((SyncEdge(update, query), SyncEdge(query, output)))
+                if save:
+                    edges.append(SyncEdge(checkpoint, output))
+                previous_output = query
+            phase = WavePhaseSpec("state_tile", tuple(tile_stages), tuple(edges))
+            waves.append(TileWaveSpec(len(waves), (0,), (phase,), slots_depth=1))
+    return stages, tuple(waves)
+
+
 def _prefill(
-    calc: _GdnWork, requests, chunk: int, hw: ResolvedHardwareEnv, stream: StreamOverlapContract
-):
+    calc: _GdnWork, requests: tuple[tuple[int, bool, bool], ...], chunk: int,
+    hw: ResolvedHardwareEnv, stream: StreamOverlapContract,
+) -> tuple[tuple[LeafStageSpec, ...], tuple[TileWaveSpec, ...]]:
     initial = sum(calc.state_bytes for _, seed, _ in requests if seed)
     final = sum(calc.state_bytes for _, _, publish in requests if publish)
     profiles = Counter(requests)
-    waves = []
-    setup = (hw.primitive_band("P03_fixpipe", "setup_ns") or 0) / 1e6
-    sync = (hw.primitive_band("P13_crosscore_sync", "mode2_paired_ns") or 0) / 1e6
+    waves: list[TileWaveSpec] = []
+    setup = (hw.primitive_band("P03_fixpipe", "setup_ns").value_or(0)) / 1e6
+    sync = (hw.primitive_band("P13_crosscore_sync", "mode2_paired_ns").value_or(0)) / 1e6
     for (length, seed, publish), count in profiles.items():
         chunks = (length + chunk - 1) // chunk
         tail = length - (chunks - 1) * chunk
@@ -310,6 +1233,7 @@ def _prefill(
                     has_state,
                     write_state,
                     count=count,
+                    hw=hw,
                     fixpipe_setup_ms=setup,
                     paired_sync_ms=sync,
                 )
@@ -327,46 +1251,251 @@ def _prefill(
     return reads, tuple(waves)
 
 
+def _native_wy_prefill(
+    calc: _GdnWork, requests: tuple[tuple[int, bool, bool], ...],
+    hw: ResolvedHardwareEnv, stream: StreamOverlapContract,
+) -> tuple[tuple[LeafStageSpec, ...], tuple[TileWaveSpec, ...]]:
+    """Arch35 WY keeps each request/head on the same AIC and its two AIVs."""
+    arch = hw.microarch.value
+    vector_units = stream.aiv_core_partition or tuple(range(arch.aiv_count))
+    pairs = tuple(
+        (core, tuple(range(core * ARCH35_GDN_AIVS_PER_HEAD, (core + 1) * ARCH35_GDN_AIVS_PER_HEAD)))
+        for core in range(arch.aic_count)
+        if core in (stream.aic_core_partition or range(arch.aic_count))
+    )
+    pairs = tuple((core, lanes) for core, lanes in pairs if set(lanes) <= set(vector_units))
+    if not pairs:
+        raise ValueError("gdn_prefill_requires_paired_cube_vector_owners")
+    fix = (hw.primitive_band("P03_fixpipe", "setup_ns").value_or(0)) / 1e6
+    sync = (hw.primitive_band("P13_crosscore_sync", "mode2_paired_ns").value_or(0)) / 1e6
+    barrier = (hw.primitive_band("P13_crosscore_sync", "mode0_aiv_barrier_ns").value_or(0)) / 1e6
+    g = calc.gdn
+    phases: list[TileWaveSpec] = []
+    for start in range(0, len(requests) * g.hv, len(pairs)):
+        cohort = tuple(requests[task // g.hv] for task in range(start, min(start + len(pairs), len(requests) * g.hv)))
+        heads = len(cohort)
+        seed = sum(initial for _, initial, _ in cohort)
+        publish = sum(final for _, _, final in cohort)
+        representative = (pairs[0][0],)
+        if seed:
+            seeded_lanes = tuple(lane for (_, initial, _), (_, lanes) in
+                                 zip(cohort, pairs[:heads], strict=True) if initial for lane in lanes)
+            work = _load(seed * calc.state_bytes // g.hv)
+            stage = LeafStageSpec("load_initial_state", work, placement=(PipePlacement("mte2_aiv", seeded_lanes),))
+            phases.append(TileWaveSpec(len(phases), representative, (WavePhaseSpec("initial", (stage,)),),
+                                       slots_depth=1))
+
+        # Every chunk on a head is state-dependent. Compact runs with the same
+        # active heads and chunk widths, including a separate predicated tail.
+        ends = set()
+        for length, _, _ in cohort:
+            full, tail = divmod(length, GDN_CHUNK64_TOKENS)
+            if full:
+                ends.add(full)
+            if tail:
+                ends.add(full + 1)
+        previous = 0
+        for end in sorted(ends):
+            rows = tuple(min(GDN_CHUNK64_TOKENS, length - previous * GDN_CHUNK64_TOKENS) for length, _, _ in cohort)
+            phase = _native_wy_chunk(calc, rows, pairs[:heads], hw, fix, sync)
+            # Stage placements carry the aggregate cohort. A template per owner
+            # would replicate the already-aggregated work.
+            phases.append(TileWaveSpec(len(phases), representative, (replace(phase, repeat_count=end - previous),), wave_repeats=1))
+            previous = end
+        if publish:
+            final_lanes = tuple(lane for (_, _, final), (_, lanes) in
+                                zip(cohort, pairs[:heads], strict=True) if final for lane in lanes)
+            work = _store(publish * calc.state_bytes // g.hv)
+            stage = LeafStageSpec("store_final_state", work, placement=(PipePlacement("mte3", final_lanes),))
+            phases.append(TileWaveSpec(len(phases), representative, (WavePhaseSpec("final", (stage,)),),
+                                       slots_depth=1))
+    if not phases:
+        return (), ()
+    # The persistent mixed kernel enters and drains through SyncAll.
+    join = LeafStageSpec("prefill_barrier", latency_ms=barrier, keep_empty=True)
+    phases.append(TileWaveSpec(len(phases), (0,), (WavePhaseSpec("drain", (join,)),), slots_depth=1))
+    return (join,), tuple(phases)
+
+
+def _native_wy_chunk(
+    calc: _GdnWork, rows: tuple[int, ...], pairs: tuple[tuple[int, tuple[int, ...]], ...],
+    hw: ResolvedHardwareEnv, fix: float, sync: float,
+) -> WavePhaseSpec:
+    # ops-transformer/.../arch35/chunk_gated_delta_rule_arch35.h:28-47.
+    # Physical panels are fixed at C=64, D=128, including a masked tail.
+    g = calc.gdn
+    live = tuple((width, core, lanes) for width, (core, lanes) in zip(rows, pairs, strict=True) if width > 0)
+    heads = len(live)
+    aics = tuple(core for _, core, _ in live)
+    aivs = tuple(lane for _, _, lanes in live for lane in lanes)
+    t, d = GDN_CHUNK64_TOKENS, GDN_REF_HEAD_DIM
+    elem = _bytes(1, calc.spec.dtype)
+    token_heads = sum(width for width, _, _ in live)
+    # Cube loads Q/K independently of the AIV gate/normalization pass.
+    cube_read = 2 * token_heads * g.dk * elem
+    vector_read = token_heads * (
+        (2 * g.dk + g.dv) * elem + _bytes(1, g.beta_dtype) + ARCH35_GDN_AIVS_PER_HEAD * _bytes(1, g.gate_dtype)
+    )
+    gate = inverse = cast_r = update = 0
+    for width, _, _ in live:
+        gate_ops, inverse_ops, cast_ops, update_ops = arch35_gdn_vf_vector_ops(width, d, d)
+        gate += gate_ops
+        inverse += inverse_ops
+        cast_r += cast_ops
+        update += update_ops
+    load_setup = (hw.primitive_band("P02_load_data", "setup_ns").value_or(0)) / 1e6
+    alu_rate_band = hw.primitive_band("P07_vec_alu", "vec_alu_ops_per_s_per_aiv")
+    alu_rate = alu_rate_band.value if alu_rate_band.found else None
+    fix_rate_band = hw.primitive_band("P03_fixpipe", "fixpipe_out_bytes_per_s_per_aic")
+    fix_rate = fix_rate_band.value if fix_rate_band.found else None
+
+    def vector(name: str, ops: int, *, load: int = 0, pack: int = 0) -> LeafStageSpec:
+        work = replace(_vector(ops), mte2_aiv_bytes=load, mte3_bytes=pack, hbm_read_bytes=load)
+        terms: tuple[tuple[PipeName, int], ...] = (("aiv", ops), ("mte2_aiv", load), ("mte3", pack))
+        placement = tuple(PipePlacement(pipe, aivs) for pipe, amount in terms if amount)
+        caps = (PipeCapTerm("aiv", alu_rate * len(aivs) / 1000),) if alu_rate and ops else ()
+        return LeafStageSpec(name, work, placement=placement, caps=caps)
+
+    def cube(
+        name: str, flops: int, operands: int, result_bytes: int, *, reads: int = 0, writes: int = 0,
+    ) -> LeafStageSpec:
+        work = replace(_cube(calc.cube_dtype, heads * flops, heads * operands, 0),
+                       fixpipe_bytes=heads * result_bytes, mte2_aic_bytes=reads,
+                       hbm_read_bytes=reads, hbm_write_bytes=writes)
+        terms: tuple[tuple[PipeName, int], ...] = (
+            ("aic", flops), ("mte1", operands), ("fixpipe", result_bytes), ("mte2_aic", reads),
+        )
+        placement = tuple(PipePlacement(pipe, aics) for pipe, amount in terms if amount)
+        caps = (PipeCapTerm("fixpipe", fix_rate * heads / 1000),) if fix_rate and result_bytes else ()
+        return LeafStageSpec(name, work, latency_ms=fix, placement=placement, caps=caps)
+
+    def handoff(name: str) -> LeafStageSpec:
+        return LeafStageSpec(name, latency_ms=sync, keep_empty=True)
+
+    def load_setup_stage(name: str, transfers: int) -> LeafStageSpec:
+        return LeafStageSpec(name, latency_ms=transfers * load_setup, keep_empty=True)
+
+    half = t // ARCH35_GDN_AIVS_PER_HEAD
+    merge_flops = 2 * half**2 * half
+    # Credits with a producer/consumer dependency. The phase can overlap
+    # independent gate/score work and the previous chunk's state epilogue.
+    stages = (
+        load_setup_stage("score_load_setup", _CUBE_SCORE_LOADS),
+        cube("gram_and_qk", 4 * t * t * d, _CUBE_SCORE_OPERANDS * t * d, 2 * t * t * elem, reads=cube_read),
+        vector("gate_and_operands", gate, load=vector_read),
+        vector("pack_prefix_transforms", 0, pack=heads * _GDN_PREFIX_OPERANDS * t * d * elem),
+    )
+    transition = (
+        handoff("prefix_scores_ready"),
+        vector("mask_and_diagonal_inverse", inverse, pack=heads * 2 * t * t * elem),
+        handoff("inverse_inputs_ready"),
+        load_setup_stage("inverse_left_load_setup", 2),
+        cube("inverse_left_product", merge_flops, 2 * half**2, half**2 * elem),
+        load_setup_stage("inverse_right_load_setup", 2),
+        cube("inverse_right_product", merge_flops, 2 * half**2, half**2 * elem),
+        load_setup_stage("wy_load_setup", 2 * 2),
+        cube("wy_products", 4 * t * t * d, 2 * t * t + 2 * t * d, t * d * elem),
+        load_setup_stage("shared_state_load_setup", _CUBE_SCORE_OPERANDS),
+        cube("residual_and_output_state", 4 * t * d * d, d * d + 2 * t * d, t * d * FP32_BYTES),
+        handoff("residual_ub_ready"),
+        vector("pack_residual", cast_r, pack=heads * t * d * elem),
+        handoff("residual_l1_ready"),
+        load_setup_stage("state_delta_load_setup", 2),
+        cube("state_delta", 2 * t * d * d, 2 * t * d, d * d * _bytes(1, calc.spec.state_dtype)),
+    )
+    epilogue = (
+        load_setup_stage("output_load_setup", 2),
+        cube("output_product", 2 * t * t * d, t * t + t * d, t * d * elem, writes=token_heads * g.dv * elem),
+        handoff("state_delta_ready"),
+        vector("state_update", update, pack=heads * d * d * elem),
+        handoff("state_ready"),
+    )
+    edges = (
+        SyncEdge("score_load_setup", "gram_and_qk"),
+        SyncEdge("gram_and_qk", "prefix_scores_ready"),
+        SyncEdge("gate_and_operands", "pack_prefix_transforms"),
+        SyncEdge("pack_prefix_transforms", "mask_and_diagonal_inverse"),
+        *_chain(transition),
+        SyncEdge("state_delta", "state_delta_ready"),
+        SyncEdge("state_delta_ready", "state_update"),
+        SyncEdge("state_update", "state_ready"),
+        SyncEdge("state_delta", "output_load_setup"),
+        SyncEdge("output_load_setup", "output_product"),
+        SyncEdge("state_ready", "shared_state_load_setup", "loop_lag", 1),
+    )
+    return WavePhaseSpec("native_wy_chunk", (*stages, *transition, *epilogue), edges)
+
+
+_STANDALONE_GDN_IDS = frozenset({
+    "gdn_prepare", "chunk_scaled_dot_kkt_fwd_kernel", "recompute_w_u_fwd_kernel",
+    "merge_16x16_to_64x64_inverse_kernel", "chunk_gated_delta_rule_fwd_kernel_h_blockdim64",
+    "chunk_fwd_kernel_o", cann_symbols.TriangularSolve,
+})
+
+
+def standalone_recurrent_work(op: PhysicalKernelOp) -> ResourceWorkTerms:
+    """Use the graph's per-launch ledger for an already expanded recurrent kernel."""
+    work = op.declared_work
+    if work.mte2_aiv_bytes or work.mte2_aic_bytes:
+        return work
+    return replace(work, mte2_aiv_bytes=work.hbm_read_bytes)
+
+
 def _build(
-    op: PhysicalKernelOp, hw: ResolvedHardwareEnv, spec: RecurrentKernelSpec
+    op: PhysicalKernelOp, hw: ResolvedHardwareEnv, spec: RecurrentKernelSpec,
+    abi: ResolvedAbiCapability,
 ) -> LeafExecutionProgram:
-    gdn = spec.gdn
+    gdn = (spec.gdn.value if spec.gdn.present else None)
     if gdn is None:
         raise ValueError("gdn_kernel_requires_gdn_params")
     if min(gdn.hq, gdn.hk, gdn.hv, gdn.dk, gdn.dv) < 1 or any(q < 0 for q in spec.lengths):
         raise ValueError("gdn_kernel_invalid_geometry")
-    if op.hccl_group is not None:
+    if op.hccl_group.present:
         raise ValueError("gdn_collective_requires_separate_kernel")
-    if hw.microarch is None:
+    if not hw.microarch.present:
         raise ValueError("gdn_requires_resolved_microarchitecture")
-    stream = op.stream_overlap or StreamOverlapContract(op.stream_id, "compute_main")
-    abi = op.abi_binding
+    stream = op.stream_overlap.value_or(StreamOverlapContract(op.stream_id, "compute_main"))
     flags = abi.active_feature_flags
     calc = _GdnWork(
         spec,
         gdn,
         _matrix_dtype(spec, gdn, hw),
         frozenset(port.port_name for port in op.input_ports if port.onchip_ub_resident),
+        abi.aclnn_symbol == CHUNK_GDN_FWD_ABI and hw.soc_arch in {"A2", "A3"},
     )
     requests = _requests(spec, gdn)
-    waves = ()
+    waves: tuple[TileWaveSpec, ...] = ()
     workspace = op.workspace_bytes
-    pool = "none"
+    pool: Literal["none", "ssm_state"] = "none"
     persistent = 0
     if spec.variant in {"gdn_prefill_chunk64", "gdn_prefill_chunk32"}:
-        chunk = 32 if spec.variant == "gdn_prefill_chunk32" else 64
+        chunk = GDN_CHUNK32_TOKENS if spec.variant == "gdn_prefill_chunk32" else GDN_CHUNK64_TOKENS
         if (
             gdn.chunk_size != chunk
             or gdn.bt != chunk
-            or (chunk == 32 and (hw.soc_arch != "A5" or "gdn_chunk32_prefill" not in flags))
+            or abi.aclnn_symbol == RECURRENT_GDN_ABI
+            or (chunk == GDN_CHUNK32_TOKENS and (hw.soc_arch != "A5" or "gdn_chunk32_prefill" not in flags))
         ):
             raise ValueError("gdn_prefill_chunk_binding_mismatch")
-        stages, waves = _prefill(calc, requests, chunk, hw, stream)
+        native_wy = (hw.soc_arch == "A5" and chunk == GDN_CHUNK64_TOKENS and
+                     abi.implementation_id == "gdn_prefill_arch35" and
+                     (gdn.dk, gdn.dv) == (GDN_REF_HEAD_DIM, GDN_REF_HEAD_DIM) and
+                     spec.dtype in {"bf16", "bfloat16"} and not (gdn.save_matrices or gdn.save_intermediate_state))
+        stages, waves = (
+            _native_wy_prefill(calc, requests, hw, stream) if native_wy
+            else _prefill(calc, requests, chunk, hw, stream)
+        )
+        if calc.stage_through_gm:
+            spill_width = FP32_BYTES if calc.cube_dtype == "hf32" else 2
+            peak_spill_bytes = gdn.hv * chunk * (gdn.dk + 2 * gdn.dv) * spill_width
+            workspace = max(workspace, peak_spill_bytes)
     elif spec.variant in {"gdn_decode", "recover_ssm_verify"}:
-        recover = spec.recover_ssm if spec.variant == "recover_ssm_verify" else None
+        if abi.aclnn_symbol == CHUNK_GDN_FWD_ABI:
+            raise ValueError("gdn_recurrent_chunk_abi_mismatch")
+        recover = (spec.recover_ssm.value if spec.recover_ssm.present else None) if spec.variant == "recover_ssm_verify" else None
         wy = "wy_cube_speculative_verify" in flags
         if spec.variant == "recover_ssm_verify":
-            step: SpeculativeStepContract | None = spec.speculative
+            step: SpeculativeStepContract | None = (spec.speculative.value if spec.speculative.present else None)
             if (
                 recover is None
                 or step is None
@@ -385,21 +1514,49 @@ def _build(
             pool = "ssm_state"
         elif wy:
             raise ValueError("gdn_wy_requires_recover_ssm_verify")
-        stages = calc.decode(requests, recover, wy=wy, hw=hw) if requests else ()
+        native_decode = (
+            hw.soc_arch == "A5" and spec.variant == "gdn_decode"
+            and abi.aclnn_symbol in {RECURRENT_GDN_ABI, _GDN_DECODE_IMPL}
+            and spec.dtype in {"bf16", "bfloat16"}
+            and spec.state_dtype in {"fp32", "float32", "bf16", "bfloat16"}
+            and max(gdn.dk, gdn.dv) <= _NATIVE_DECODE_MAX_DIM
+            and max((q for q, _, _ in requests), default=0) <= _NATIVE_DECODE_MAX_ROWS
+        )
+        if requests and native_decode:
+            stages, waves = _native_decode(calc, requests, hw, stream)
+        else:
+            stages = calc.decode(requests, recover, wy=wy, hw=hw) if requests else ()
+        if requests and abi.aclnn_symbol in {RECURRENT_GDN_ABI, _GDN_DECODE_IMPL}:
+            index_reads = sum(
+                port.physical_bytes for port in op.input_ports
+                if port.port_name in {"actual_seq_lengths", "ssm_state_indices", "num_accepted_tokens"}
+                and not port.onchip_ub_resident
+            )
+            if index_reads:
+                stages = (LeafStageSpec("load_state_indices", _load(index_reads)), *stages)
     else:
         raise ValueError(f"gdn_kernel_variant_unsupported:{spec.variant}")
+    return _program(op, hw, abi, stream, stages, waves, workspace, persistent, pool)
+
+
+def _program(
+    op: PhysicalKernelOp, hw: ResolvedHardwareEnv, abi: ResolvedAbiCapability, stream: StreamOverlapContract,
+    stages: tuple[LeafStageSpec, ...], waves: tuple[TileWaveSpec, ...], workspace: int, persistent: int,
+    pool: Literal["none", "ssm_state"],
+) -> LeafExecutionProgram:
     stages = tuple(replace(stage, stream_id=stream.stream_id) for stage in stages)
     runs = ((stage, count) for wave in waves for stage, count in wave.stage_runs())
     total = _total((*((stage, 1) for stage in stages), *runs))
     cube_us = sum(
         flops / (hw.native_cube_peak_tflops(dtype) * 1e6) for dtype, flops in total.aic_flops
     )
-    compute_us = max(cube_us, total.vector_time_us(dict(hw.vector_peaks_tflops)))
-    r = total.hbm_read_bytes / (hw.microarch.hbm_read_gbps * 1000)
-    w = total.hbm_write_bytes / (hw.microarch.hbm_write_gbps * 1000)
-    alpha = hw.microarch.hbm_rw_alpha
+    compute_us = max(cube_us, total.vector_time_us(dict(hw.vector_peaks_tflops)),
+                     recurrent_pipe_time_us(total, hw.microarch.value))
+    r = total.hbm_read_bytes / (hw.microarch.value.hbm_read_gbps * 1000)
+    w = total.hbm_write_bytes / (hw.microarch.value.hbm_write_gbps * 1000)
+    alpha = hw.microarch.value.hbm_rw_alpha
     hbm_us = max(r + alpha * w, w + alpha * r)
-    capture = op.capture_eligibility or CaptureEligibility(True, op.capture_mode, "device_kernel")
+    capture = op.capture_eligibility.value_or(CaptureEligibility(True, op.capture_mode, "device_kernel"))
     lineage = CaptureAndCalibrationLineage(
         op.occurrence_key,
         op.source_logical_ids,
@@ -439,21 +1596,45 @@ def _build(
 @dataclass(frozen=True, slots=True)
 class LinearAttentionLeaf:
     def build_program(self, op: PhysicalKernelOp, hw: ResolvedHardwareEnv) -> LeafExecutionProgram:
+        abi = op.validate_executable_abi()
+        if (op.family != LINEAR_ATTENTION_DESCRIPTOR.family_name
+                or abi.implementation_id not in LINEAR_ATTENTION_DESCRIPTOR.owned_implementation_ids):
+            raise ValueError(f"leaf_descriptor_binding_mismatch:{op.occurrence_key}:{abi.implementation_id}")
+        if not abi.active_feature_flags <= LINEAR_ATTENTION_DESCRIPTOR.declared_feature_flags:
+            raise ValueError(f"leaf_feature_ownership_mismatch:{op.occurrence_key}")
+        if abi.implementation_id in _STATE_TRANSFER_ABIS:
+            if not hw.microarch.present or op.hccl_group.present:
+                raise ValueError("standalone_gdn_requires_local_microarchitecture")
+            if abi.aclnn_symbol != abi.implementation_id:
+                raise ValueError("standalone_gdn_abi_mismatch")
+            stream = op.stream_overlap.value_or(StreamOverlapContract(op.stream_id, "compute_main"))
+            # The caller resolves masks and cache indices for the indexed transfer.
+            work = standalone_recurrent_work(op)
+            stages = (LeafStageSpec("indexed_state_transfer", work),) if work != ResourceWorkTerms() else ()
+            return _program(op, hw, abi, stream, stages, (), op.workspace_bytes, 0, "none")
+        if abi.implementation_id in _STANDALONE_GDN_IDS:
+            if not hw.microarch.present or op.hccl_group.present:
+                raise ValueError("standalone_recurrent_requires_local_microarchitecture")
+            stream = op.stream_overlap.value_or(StreamOverlapContract(op.stream_id, "compute_main"))
+            work = standalone_recurrent_work(op)
+            stages = (LeafStageSpec("kernel", work),) if work != ResourceWorkTerms() else ()
+            return _program(op, hw, abi, stream, stages, (), op.workspace_bytes, 0, "none")
         if op.spec.kind != "recurrent":
             raise ValueError("gdn_kernel_requires_recurrent_spec")
-        return _build(op, hw, cast(RecurrentKernelSpec, op.spec))
+        return _build(op, hw, op.spec, abi)
 
 
 LINEAR_ATTENTION_DESCRIPTOR = LeafKernelDescriptor(
     family_name="linear_attention",
-    supported_spec_kinds=frozenset({"recurrent"}),
+    supported_spec_kinds=frozenset({"recurrent", "vector_norm"}),
     owned_implementation_ids=frozenset(
         {
             "gdn_prefill_arch35",
             "gdn_prefill_fla_chunk64_external_qk_kv",
-            "vllm_ascend_gdn_decode",
+            _GDN_DECODE_IMPL,
+            CHUNK_GDN_FWD_ABI,
         }
-    ),
+    ) | _STANDALONE_GDN_IDS | _STATE_TRANSFER_ABIS,
     kernel=LinearAttentionLeaf(),
     declared_feature_flags=frozenset(
         {
@@ -468,7 +1649,7 @@ LINEAR_ATTENTION_DESCRIPTOR = LeafKernelDescriptor(
     ),
     supports_periodic_waves=True,
     upstream_sources=(
-        "vllm_ascend/ops/gdn_checkpoint.py",
-        "vllm_ascend/models/qwen_gdn_recoverssm.py",
+        _CALLER_OPS_GDN_CHECKPOINT_PY.relative_path,
+        _CALLER_MODELS_QWEN_GDN_RECOVERSSM_PY.relative_path,
     ),
 )

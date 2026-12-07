@@ -41,7 +41,12 @@ from stat import S_ISREG
 from typing import Any
 
 from mindie_agent.core.outcome import Deadline
-from mindie_agent.core.process import CancellationToken, ProcessSpec, new_cancellation_token, run_owned
+from mindie_agent.core.process import (
+    CancellationToken,
+    ProcessSpec,
+    new_cancellation_token,
+    run_owned,
+)
 
 from ..sources.errors import ProfilerError, ProfilerUsageError
 from .cann_abi import build_cann_runtime_env, discover_cann9, resolve_msprof
@@ -303,7 +308,7 @@ def export_raw_trace_dirs(
                 (directory, "prof", (msprof, "--export=on", f"--output={directory}"))
                 for directory in found["prof"]
             )
-        workers = jobs if jobs is not None else max(1, min(len(targets), max_process_number))
+        workers = max(1, min(jobs, len(targets), 64)) if jobs is not None else max(1, min(len(targets), max_process_number, 64))
         coverage_by_dir.update(_export_targets(targets, timeout_s, env, workers))
 
     return {

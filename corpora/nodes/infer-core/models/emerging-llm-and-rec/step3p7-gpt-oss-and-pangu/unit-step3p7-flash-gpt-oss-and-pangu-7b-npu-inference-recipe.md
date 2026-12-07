@@ -23,7 +23,7 @@ provenance:
   source_locator: cann/cann-recipes-infer@3c9266727c2a25bd17d503ad37d189a134ff364b:models/step3p7_flash/README.md
   source_type: code
   supersedes: []
-revision: 1
+revision: 2
 schema: mindie-graded-unit/1
 summary: NPU optimization guide for Step-3.7-Flash (197B hybrid full/sliding attention
   + EP16 288-expert MoE + SwiGLU clamp), GPT-OSS (120B/20B MoE TP + static KV cache),
@@ -70,7 +70,7 @@ triggers:
 
 1. **`GPT_OSS` Attention & MoE TP (`gpt_oss_optimization.md`)**:
    - Merges `q_proj`, `k_proj`, `v_proj` into `qkv_proj` with `num_kv_heads_per_rank = max(num_kv_heads // tp_size, 1)`.
-   - Merges MoE `gate_proj` and `up_proj` into `gate_up_proj`, applies `npu_swiglu` (with custom clamp/alpha where specified by `GPT_OSS` gated activation), and pre-allocates static KV cache updated via `torch_npu.scatter_update`.
+   - Merges MoE `gate_proj` and `up_proj` into `gate_up_proj`, applies the `GPT_OSS` SwiGLU-OAI formulation (`clamp`, `alpha`, and `bias`, as in `vllm_ascend/ops/activation.py` or `clipped_swiglu`; plain `npu_swiglu` does not apply GPT-OSS clamp/alpha/bias), and pre-allocates static KV cache updated via `torch_npu.scatter_update_`.
 2. **`Pangu-7B` Dense Pipeline (`models/pangu_7b/README.md`)**:
    - Standardizes `npu_add_rms_norm`, `npu_rotary_mul`, `npu_fused_infer_attention_score`, and `npugraph_ex` static graph replay on single-card or multi-card Atlas A2/A3.
 

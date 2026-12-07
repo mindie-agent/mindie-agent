@@ -36,6 +36,7 @@ import shutil
 import tempfile
 import uuid
 from collections.abc import Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -55,6 +56,7 @@ from mindie_agent.knowledge.api import (
     PublishReceipt,
 )
 from mindie_agent.knowledge.distill import (
+    MAX_DISTILL_INPUT_BYTES,
     allows_publication,
     is_safe_git_branch,
     is_safe_target_repo,
@@ -67,6 +69,11 @@ from mindie_agent.knowledge.git_host import (
     build_git_host_adapter,
 )
 from mindie_agent.knowledge.index import DependencyGraphError, validate_and_compute_closures
+from mindie_agent.knowledge.maintenance import (
+    redact_evidence_hostnames,
+    resolve_linked_evidence,
+    structured_evidence_findings,
+)
 from mindie_agent.knowledge.model import UnitValidationError, parse_unit_bytes
 from mindie_agent.knowledge.snapshot import (
     merge_layer_units,
@@ -103,6 +110,7 @@ class FrozenBatch:
     staged_files: tuple[Path, ...]
     unit_ids: tuple[str, ...]
     total_bytes: int
+    unit_refs: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,6 +135,7 @@ def freeze_batch(
     store: KbStateStore,
     unit_ids: Sequence[str] | None = None,
     deadline: Deadline | None = None,
+    staging_root: Path | None = None,
 ) -> tuple[FrozenBatch | None, str | None, str]:
     """Freeze contribute-eligible local units into immutable outbox/<batch_id>/ (<120L).
 
@@ -145,7 +154,7 @@ def freeze_batch(
     if not local_units:
         return None, "nothing_to_publish", "No local units found to publish"
 
-    requested = list(unit_ids) if unit_ids else sorted(local_units.keys())
+    requested = sorted(local_units) if unit_ids is None else tuple(dict.fromkeys(unit_ids))
     selected: list[GradedUnit] = []
     blocked_local_only: list[str] = []
 
@@ -175,7 +184,8 @@ def freeze_batch(
         return None, "nothing_to_publish", "No contribute-eligible local units found"
 
     batch_id = _new_batch_id()
-    batch_dir = kb_root / "outbox" / batch_id
+    outbox = kb_root / "outbox" if staging_root is None else staging_root
+    batch_dir = outbox / batch_id
     files_root = batch_dir / "files"
     files_root.mkdir(parents=True, exist_ok=True)
 
@@ -191,6 +201,8 @@ def freeze_batch(
         )
         if read_res.truncated:
             return None, "unit_too_large", f"Unit exceeds 256 KiB limit: {unit.unit_id}"
+        if read_res.sha256 != unit.file_sha256:
+            return None, "unit_changed_during_freeze", f"Local unit changed during freeze: {unit.unit_id}"
         total_bytes += len(read_res.data)
         if total_bytes > MAX_BATCH_TOTAL_BYTES:
             return None, "batch_too_large", f"Batch exceeds {MAX_BATCH_TOTAL_BYTES} B limit"
@@ -207,7 +219,7 @@ def freeze_batch(
                 "revision": unit.revision,
                 "origin_tier": "contribute",
                 "size_bytes": len(read_res.data),
-                "sha256": read_res.sha256 or hashlib.sha256(read_res.data).hexdigest(),
+                "sha256": read_res.sha256,
             }
         )
 
@@ -232,6 +244,7 @@ def freeze_batch(
             staged_files=tuple(staged_paths),
             unit_ids=tuple(u.unit_id for u in sorted(selected, key=lambda item: item.unit_id)),
             total_bytes=total_bytes,
+            unit_refs=tuple(u.ref for u in sorted(selected, key=lambda item: item.unit_id)),
         ),
         None,
         "frozen",
@@ -246,7 +259,10 @@ def _verify_frozen_batch(
     deadline: Deadline,
 ) -> tuple[bool, str | None, str]:
     """Re-read frozen outbox files, verify SHA-256 + DAG + Fail-Closed Track-2 redaction."""
-    manifest = json.loads(batch.manifest_path.read_text(encoding="utf-8"))
+    manifest_bytes = batch.manifest_path.read_bytes()
+    if hashlib.sha256(manifest_bytes).hexdigest() != batch.manifest_sha256:
+        return False, "outbox_tampered", "Outbox manifest SHA-256 mismatch"
+    manifest = json.loads(manifest_bytes)
     files_root = batch.batch_dir / "files"
     staged_units: dict[str, GradedUnit] = {}
     verify_paths: list[Path] = []
@@ -284,8 +300,41 @@ def _verify_frozen_batch(
     except DependencyGraphError as exc:
         return False, "outbox_dag_invalid", f"Full-tree DAG verification failed: {exc}"
 
-    resolved_gl = resolve_gitleaks(gitleaks_bin)
-    redaction_results = redact_outbound(verify_paths, gitleaks_bin=resolved_gl, deadline=deadline)
+    evidence_digests: dict[Path, str] = {}
+    for unit in staged_units.values():
+        findings = []
+        redact_evidence_hostnames(
+            (unit.conditions, unit.provenance.ablation_receipt), on_finding=findings.append
+        )
+        if findings:
+            return False, "outbound_redaction_blocked", f"Unredacted hostname in {unit.unit_id}"
+        linked = []
+        for ref in unit.provenance.evidence_refs:
+            if not ref.startswith(("evidence/", "docs/evidence/")):
+                continue
+            evidence_path = (
+                resolve_linked_evidence(ref, unit.node_path, root=feeds_root) if feeds_root else None
+            )
+            if evidence_path is None:
+                return False, "missing_linked_evidence", f"Evidence for {unit.unit_id} is absent from the feed"
+            linked.append(evidence_path)
+            if evidence_path not in evidence_digests:
+                if structured_evidence_findings(evidence_path, root=feeds_root):
+                    return False, "outbound_redaction_blocked", f"Unredacted hostname in evidence for {unit.unit_id}"
+                evidence = safe_read_bounded(
+                    evidence_path, root=feeds_root, max_bytes=MAX_DISTILL_INPUT_BYTES, compute_sha256=True
+                )
+                if evidence.truncated:
+                    return False, "linked_evidence_too_large", f"Evidence exceeds size limit for {unit.unit_id}"
+                evidence_digests[evidence_path] = f"sha256:{evidence.sha256}"
+                verify_paths.append(evidence_path)
+        if (
+            unit.provenance.ablation_receipt is not None
+            and unit.provenance.source_digest not in {evidence_digests[path] for path in linked}
+        ):
+            return False, "linked_evidence_digest_mismatch", f"Evidence hash mismatch for {unit.unit_id}"
+
+    redaction_results = redact_outbound(verify_paths, gitleaks_bin=gitleaks_bin, deadline=deadline)
     for idx, r in enumerate(redaction_results):
         if r.blocked:
             return (
@@ -347,6 +396,7 @@ def run_publish(
     project_path: Path | str | None = None,
     adapter: GitHostAdapter | None = None,
     gitleaks_bin: Path | str | None = None,
+    dry_run: bool = False,
     author_name: str = "mindie-agent",
     author_email: str = "mindie-agent@users.noreply.example",
     deadline: Deadline | None = None,
@@ -401,31 +451,34 @@ def run_publish(
             message=f"Publication consent denied: {consent.reason}",
         )
 
-    # 3. Freeze contribute-only batch (<120L)
-    batch, err_code, err_msg = freeze_batch(
-        kb_root=resolved_kb, store=store, unit_ids=unit_ids, deadline=budget
-    )
-    if batch is None:
-        return PublishReceipt(
-            ok=False,
-            batch_id="",
-            state="rejected",
-            error_code=err_code,
-            message=err_msg,
+    staging = tempfile.TemporaryDirectory(prefix="mindie-kb-preview-") if dry_run else nullcontext()
+    with staging as scratch:
+        # 3. Freeze contribute-only batch (<120L)
+        batch, err_code, err_msg = freeze_batch(
+            kb_root=resolved_kb, store=store, unit_ids=unit_ids, deadline=budget,
+            staging_root=Path(scratch) if scratch is not None else None,
         )
+        if batch is None:
+            return PublishReceipt(
+                ok=False,
+                batch_id="",
+                state="rejected",
+                error_code=err_code,
+                message=err_msg,
+            )
 
-    # 4. Zero-model SHA-256 + DAG + Fail-Closed Track 2 dual-layer redaction
-    ok_ver, ver_code, ver_msg = _verify_frozen_batch(
-        batch, kb_root=resolved_kb, gitleaks_bin=gitleaks_bin, deadline=budget
-    )
-    if not ok_ver:
-        return PublishReceipt(
-            ok=False,
-            batch_id=batch.batch_id,
-            state="rejected",
-            error_code=ver_code,
-            message=ver_msg,
+        # 4. Zero-model SHA-256 + DAG + Fail-Closed Track 2 dual-layer redaction
+        ok_ver, ver_code, ver_msg = _verify_frozen_batch(
+            batch, kb_root=resolved_kb, gitleaks_bin=gitleaks_bin, deadline=budget
         )
+        if not ok_ver:
+            return PublishReceipt(
+                ok=False,
+                batch_id=batch.batch_id,
+                state="rejected",
+                error_code=ver_code,
+                message=ver_msg,
+            )
 
     branch_name = f"contrib/{batch.batch_id}"
     if branch_name in _FORBIDDEN_BASE_BRANCHES or branch_name == base_branch:
@@ -449,6 +502,15 @@ def run_publish(
         )
 
     host_adapter = adapter if adapter is not None else build_git_host_adapter(forge)
+
+    if dry_run:
+        return PublishReceipt(
+            ok=True,
+            batch_id="",
+            state="dry_run",
+            message="Validated eligible units and outbound redaction.",
+            planned_refs=batch.unit_refs,
+        )
 
     # 5. Prepare isolated worktree, commit LF-only files, persist pre-write intent, fast-forward push
     with tempfile.TemporaryDirectory(prefix="mindie-kb-pub-") as tmp_dir:

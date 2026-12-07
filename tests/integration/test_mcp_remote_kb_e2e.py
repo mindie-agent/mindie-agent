@@ -249,7 +249,7 @@ def _local_rpc_worker_pool(tmp_path: Path) -> Iterator[tuple[RpcConnectionPool, 
             process=proc,
         )
 
-    with tempfile.TemporaryDirectory(prefix="msr-mcp-", dir="/tmp") as run_dir:
+    with tempfile.TemporaryDirectory(prefix="msr-mcp-", dir=None if sys.platform == "win32" else "/tmp") as run_dir:
         sr_run = Path(run_dir)
         clear_caches()
         clear_target_resolvers()

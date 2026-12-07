@@ -337,7 +337,8 @@ def _create_venv_and_install(
     venv_dir_abs = Path(os.path.abspath(str(venv_dir)))
     wh_dir_abs = Path(os.path.abspath(str(wheelhouse_dir)))
     override_req = wh_dir_abs / "requirements.txt"
-    uv_bin = shutil.which("uv")
+    # Avoid unsigned `uv venv` Rust trampolines blocked by Windows 11 Smart App Control (WinError 4551).
+    uv_bin = None if sys.platform == "win32" else shutil.which("uv")
     if uv_bin is not None:
         uv_bin_abs = os.path.abspath(uv_bin)
         r_venv = subprocess.run(

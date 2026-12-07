@@ -22,15 +22,19 @@ _ResponseLatch single-response containment, fail-open <5ms mindie_interrupt, Exi
 - resources/* returns standard JSON-RPC -32601 (physically removed).
 - Always catches TimeoutError before OSError.
 [Timeouts & Locks] Single write lock, inflight map lock, <=630s watchdog, <=5s graceful EOF shutdown.
-[Side-Effect Policy] Local state limited to optional .inuse lease and deferred 24h maintenance.
+[Side-Effect Policy] Traced tool calls can write diagnostics. Control and read-only workflow requests
+do not trigger trace persistence or deferred maintenance.
 """
 
 from __future__ import annotations
 
+import base64
 import concurrent.futures
+import hashlib
 import heapq
 import importlib
 import json
+import math
 import os
 import re
 import stat
@@ -38,10 +42,11 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Callable, Mapping
-from contextlib import ExitStack, closing
+from collections import deque
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from contextvars import copy_context
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, BinaryIO, Literal, Protocol, TypeAlias
 
 from mindie_agent import __version__
@@ -54,6 +59,7 @@ from mindie_agent.core.api import (
     MindieCoreError,
     OpTraceCollector,
     OutcomeState,
+    OwnedProcess,
     PreconditionError,
     ProcessSpec,
     SpawnSpec,
@@ -61,10 +67,13 @@ from mindie_agent.core.api import (
     SubmissionState,
     generate_op_id,
     new_cancellation_token,
+    phase_timer,
+    readonly_snapshot_policy,
     record_degraded,
     resolve_data_home,
     run_owned,
     runtime_version_info,
+    set_trace_outcome,
     spawn_owned,
     sweep_trash,
     trace_operation,
@@ -78,10 +87,12 @@ from mindie_agent.core.cli_kit import (
     read_owned_spill,
     to_json_compatible,
 )
+from mindie_agent.core.dfx_progress import SIM_HEARTBEAT_SCHEMA
+from mindie_agent.core.io import atomic_write_bytes
 from mindie_agent.core.locks import acquire_generation_lease
 from mindie_agent.core.platform import resolve_effective_cache_home, resolve_reporter_db_path
+from mindie_agent.core.process import BoundedPipeCapture
 from mindie_agent.core.redact import redact_json_value, redact_text_local
-from mindie_agent.core.api import readonly_snapshot_policy
 from mindie_agent.core.sqlite import open_database
 from mindie_agent.mcp.adapters import get_adapter
 from mindie_agent.mcp.api import (
@@ -102,6 +113,7 @@ from mindie_agent.mcp.host_detect import (
 from mindie_agent.mcp.router import MCPRouter, expose_admin_enabled
 from mindie_agent.mcp.schemas import (
     FORBIDDEN_HOST_CONTROLS,
+    MAX_WATCHDOG_HARD_S,
     compute_watchdog_budget_s,
     lookup_repair_hint,
     validate_strict_bool,
@@ -125,6 +137,7 @@ class _DefaultWorkflowToolHandler(Protocol):
     def __call__(
         self, args: Mapping[str, Any], op_id: str, *,
         cancel_token: CancellationToken | None = None, deadline: Deadline | None = None,
+        progress: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]: ...
 
 
@@ -132,6 +145,8 @@ class _DefaultWorkflowToolHandler(Protocol):
 MAX_FRAME_BYTES: int = 32 * 1024 * 1024
 MAX_HEADER_LINE_BYTES: int = 8_192
 MAX_HEADER_LINES: int = 32
+_FRAME_DRAIN_CHUNK_BYTES = 64 * 1024
+_MAX_CONCURRENT_MUTATIONS = 4
 _WORKFLOW_OBSERVATION_MAX_BYTES: int = 32 * 1024
 _WORKFLOW_OBSERVATION_HINTS: Mapping[str, str] = {
     "list": "Reduce params.limit or run `mindie workflow list --json`.",
@@ -142,6 +157,32 @@ _WORKFLOW_ASYNC_STARTUP_WINDOW_S: float = 0.8
 _WORKFLOW_ASYNC_POLL_INTERVAL_S: float = 0.02
 _WORKFLOW_STARTUP_CAPTURE_BYTES: int = 16 * 1024
 _WORKFLOW_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_SIM_REPLY_MAX_BYTES = 8_192
+_SIM_CHUNK_MAX_BYTES = 4_096
+_SIM_MANIFEST_MAX_BYTES = 64 * 1024
+_SIM_STDOUT_MAX_BYTES = 16 * 1024 * 1024
+_SIM_HEARTBEAT_MAX_BYTES = 4_096
+_SIM_ARTIFACT_BLOCK_BYTES = 1024 * 1024
+_SIM_CHILD_POLL_S = 0.1
+_SIM_PIPE_DRAIN_S = 0.5
+_SIM_WATCHDOG_DEFAULT_S = 300.0
+_SIM_WATCHDOG_CLEANUP_GRACE_S = 10.0
+_SIM_MAX_BUDGET_S = MAX_WATCHDOG_HARD_S - 2 * _SIM_WATCHDOG_CLEANUP_GRACE_S
+_SIM_ARTIFACT_MANIFEST = "artifact_manifest.json"
+_SIM_ARTIFACT_SET_SCHEMA = "mindie-sim.artifact-set/1"
+_SIM_ARTIFACT_ID = re.compile(r"artifact://([A-Za-z0-9][A-Za-z0-9._-]{0,127})/([a-z][a-z0-9_]{0,63})")
+_SHA256_RE = re.compile(r"[0-9a-fA-F]{64}")
+_SIM_PARAM_NAME = re.compile(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)*")
+_SIM_HEARTBEAT_STAGE_RE = re.compile(r"[A-Za-z0-9._:-]{0,128}")
+_SIM_POSITIONALS: Mapping[str, tuple[str, ...]] = {
+    "solve": (), "report": (), "export": (), "reconcile": (),
+    "diff-trace": (), "structure": ("case",), "catalog": ("name",), "predict-step": ("case",),
+}
+_SIM_ADMISSION_FIELDS = (
+    "available_ram_gib", "total_ram_gib", "swap_used_gib", "swap_used_pct",
+    "safe_workers", "candidate_count", "estimated_local_eta_s",
+)
+_SIM_HEARTBEAT_NUMBERS = ("completed", "total", "elapsed_s", "eta_s", "active_workers", "rss_mb", "heartbeat_ts")
 _WORKFLOW_SHAPE_PAIR_RE = re.compile(r"^\s*(\d+)\s*[xX:]\s*(\d+)\s*$")
 _WORKFLOW_NAMES: frozenset[str] = frozenset(
     {"profile-capture", "calibrate-stack", "model-ceiling", "model-advisor"}
@@ -250,6 +291,7 @@ _WORKFLOW_RECONCILE_STATE_MAP: Mapping[str, str] = {
     "failed_terminal": "FAILED_TERMINAL",
 }
 _RESTART_NOTICE: str = "mindie-agent update ready; restart session to activate"
+_MAINT_UPDATE_CHECK_TIMEOUT_S: float = 5.0
 _DRY_RUN_NEXT_ACTION: str = (
     "Dry-run preview is ephemeral and not persisted; do not call status/inspect/reconcile/abort. "
     "Re-run mindie_workflow action='start' with dry_run=false (or omit dry_run) to execute and persist a campaign."
@@ -300,6 +342,11 @@ class _ResponseLatch:
     def deliver_claimed(self, msg: Mapping[str, Any]) -> None:
         """Deliver a response whose ownership was already claimed via try_claim()."""
         self._writer(msg)
+
+    def notify(self, writer: Callable[[Mapping[str, Any]], None], msg: Mapping[str, Any]) -> None:
+        with self._lock:
+            if not self._sent:
+                writer(msg)
 
     def expire_and_send(
         self,
@@ -415,23 +462,99 @@ class _DeadlineWatchdog:
                     record_degraded("MCP_WATCHDOG_CALLBACK_FAILED", f"{type(exc).__name__}: {exc}")
 
 
-class _LazyPool:
-    """ThreadPoolExecutor created lazily on first submit with soft concurrency cap & wedged tracking."""
+class _DaemonPoolState:
+    """Bounded daemon-thread worker pool that never registers a CPython atexit join hook."""
 
-    __slots__ = ("_active", "_cond", "_executor", "_max_workers", "_prefix", "_soft_cap", "_wedged")
+    __slots__ = ("_cond", "_idle", "_max_workers", "_prefix", "_queue", "_shutdown", "_threads")
+
+    def __init__(self, max_workers: int, prefix: str) -> None:
+        self._max_workers = max(1, max_workers)
+        self._prefix = prefix
+        self._cond = threading.Condition()
+        self._queue: deque[
+            tuple[concurrent.futures.Future[Any], Callable[..., Any], tuple[Any, ...], dict[str, Any]]
+        ] = deque()
+        self._threads: list[threading.Thread] = []
+        self._idle = 0
+        self._shutdown = False
+
+    def submit(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> concurrent.futures.Future[Any]:
+        fut: concurrent.futures.Future[Any] = concurrent.futures.Future()
+        with self._cond:
+            if self._shutdown:
+                raise RuntimeError("cannot schedule new futures after shutdown")
+            self._queue.append((fut, fn, args, kwargs))
+            if len(self._threads) < self._max_workers and self._idle < len(self._queue):
+                th = threading.Thread(
+                    target=self._worker_loop,
+                    name=f"{self._prefix}_{len(self._threads)}",
+                    daemon=True,
+                )
+                try:
+                    th.start()
+                except RuntimeError as exc:
+                    if not self._threads:
+                        self._queue.pop()
+                        raise
+                    record_degraded("MCP_POOL_WORKER_SPAWN_DEGRADED", f"{self._prefix}: {exc}")
+                else:
+                    self._threads.append(th)
+            self._cond.notify()
+        return fut
+
+    def _worker_loop(self) -> None:
+        while True:
+            with self._cond:
+                while not self._queue and not self._shutdown:
+                    self._idle += 1
+                    try:
+                        self._cond.wait()
+                    finally:
+                        self._idle -= 1
+                if not self._queue:
+                    return
+                fut, fn, args, kwargs = self._queue.popleft()
+            if not fut.set_running_or_notify_cancel():
+                continue
+            try:
+                res = fn(*args, **kwargs)
+            except BaseException as exc:
+                fut.set_exception(exc)
+            else:
+                fut.set_result(res)
+
+    def shutdown(self, *, wait: bool = True, cancel_futures: bool = True) -> None:
+        with self._cond:
+            self._shutdown = True
+            pending = list(self._queue) if cancel_futures else []
+            if cancel_futures:
+                self._queue.clear()
+            threads = list(self._threads)
+            self._cond.notify_all()
+        for fut, _fn, _args, _kwargs in pending:
+            fut.cancel()
+        if wait:
+            for th in threads:
+                th.join()
+
+
+class _LazyPool:
+    """Lazy daemon-thread pool with soft concurrency cap, wedged tracking, and non-blocking exit."""
+
+    __slots__ = ("_active", "_cond", "_max_workers", "_prefix", "_soft_cap", "_state", "_wedged")
 
     def __init__(self, max_workers: int, prefix: str, *, soft_cap: int | None = None) -> None:
         self._max_workers = max(1, max_workers)
         self._soft_cap = self._max_workers if soft_cap is None else max(1, min(soft_cap, self._max_workers))
         self._prefix = prefix
         self._cond = threading.Condition()
-        self._executor: concurrent.futures.ThreadPoolExecutor | None = None
+        self._state: _DaemonPoolState | None = None
         self._active = 0
         self._wedged = 0
 
     @property
     def initialized(self) -> bool:
-        return self._executor is not None
+        return self._state is not None
 
     @property
     def wedged_count(self) -> int:
@@ -467,25 +590,22 @@ class _LazyPool:
             self._cond.notify()
 
     def submit(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> concurrent.futures.Future[Any]:
-        ex = self._executor
-        if ex is None:
+        state = self._state
+        if state is None:
             with self._cond:
-                ex = self._executor
-                if ex is None:
-                    ex = concurrent.futures.ThreadPoolExecutor(
-                        max_workers=self._max_workers,
-                        thread_name_prefix=self._prefix,
-                    )
-                    self._executor = ex
-        return ex.submit(fn, *args, **kwargs)
+                state = self._state
+                if state is None:
+                    state = _DaemonPoolState(self._max_workers, self._prefix)
+                    self._state = state
+        return state.submit(fn, *args, **kwargs)
 
     def shutdown(self, *, wait: bool = True, cancel_futures: bool = True) -> None:
         with self._cond:
-            ex = self._executor
-            self._executor = None
+            state = self._state
+            self._state = None
             self._cond.notify_all()
-        if ex is not None:
-            ex.shutdown(wait=wait, cancel_futures=cancel_futures)
+        if state is not None:
+            state.shutdown(wait=wait, cancel_futures=cancel_futures)
 
 
 def _valid_request_id(req_id: Any) -> bool:
@@ -494,7 +614,7 @@ def _valid_request_id(req_id: Any) -> bool:
     if isinstance(req_id, bool):
         return False
     if isinstance(req_id, int):
-        return True
+        return req_id.bit_length() <= 64
     return isinstance(req_id, str) and len(req_id) <= 256
 
 
@@ -605,6 +725,264 @@ def _format_workflow_mcp_result(raw: Any) -> dict[str, Any]:
         "content": [{"type": "text", "text": json.dumps(raw, ensure_ascii=False, separators=(",", ":"), default=str)}],
         "isError": is_error,
     }
+
+
+def _serialize_message(msg: Mapping[str, Any]) -> bytes:
+    text = json.dumps(msg, ensure_ascii=False, separators=(",", ":"))
+    try:
+        return text.encode("utf-8")
+    except UnicodeEncodeError:
+        return json.dumps(msg, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+
+
+def _sim_output_dir(data_home: Path | None) -> Path:
+    return (data_home if data_home is not None else resolve_data_home()) / "sim"
+
+
+def _sim_error(code: str, message: str) -> dict[str, Any]:
+    return {"isError": True, "error_code": code, "message": message}
+
+
+def _is_link(info: os.stat_result) -> bool:
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
+def _artifact_stat(path: Path, *, directory: bool) -> os.stat_result:
+    info = path.lstat()
+    if _is_link(info) or not (stat.S_ISDIR if directory else stat.S_ISREG)(info.st_mode):
+        raise ValueError("Artifact path contains a link or an unexpected file type")
+    return info
+
+
+def _win32_artifact_path(stream: BinaryIO) -> Path:
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    final_path = ctypes.WinDLL("kernel32", use_last_error=True).GetFinalPathNameByHandleW
+    final_path.argtypes = (wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD)
+    final_path.restype = wintypes.DWORD
+    handle = msvcrt.get_osfhandle(stream.fileno())
+    size = final_path(handle, None, 0, 0)
+    if not size:
+        raise ctypes.WinError(ctypes.get_last_error())
+    buf = ctypes.create_unicode_buffer(size)
+    written = final_path(handle, buf, size, 0)
+    if not 0 < written < size:
+        raise OSError("Could not verify the opened artifact path")
+    return Path(buf.value)
+
+
+@contextmanager
+def _open_sim_artifact(data_home: Path, parts: tuple[str, ...]) -> Iterator[BinaryIO]:
+    """Open a regular file beneath data_home without following links below or at that root."""
+    with ExitStack() as stack:
+        if os.open in os.supports_dir_fd:
+            directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            parent = os.open(data_home, directory_flags)
+            stack.callback(os.close, parent)
+            for component in parts[:-1]:
+                parent = os.open(component, directory_flags, dir_fd=parent)
+                stack.callback(os.close, parent)
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            stream = stack.enter_context(open(parts[-1], "rb", opener=lambda name, _: os.open(name, flags, dir_fd=parent)))
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ValueError("Artifact is not a regular file")
+        else:
+            path = data_home.joinpath(*parts)
+            directories = tuple(data_home.joinpath(*parts[:i]) for i in range(len(parts)))
+            parents = tuple(_artifact_stat(p, directory=True) for p in directories)
+            before = _artifact_stat(path, directory=False)
+            if os.name == "nt":
+                # Resolve configured ancestors once, then compare against the opened handle's actual path.
+                absolute = str(data_home.resolve(strict=True).joinpath(*parts))
+                if absolute.startswith("\\\\?\\"):
+                    expected_path = Path(absolute)
+                elif absolute.startswith("\\\\"):
+                    expected_path = Path("\\\\?\\UNC\\" + absolute[2:])
+                else:
+                    expected_path = Path("\\\\?\\" + absolute)
+            stream = stack.enter_context(path.open("rb"))
+            if os.name == "nt" and _win32_artifact_path(stream) != expected_path:
+                raise ValueError("Artifact opened outside the expected path")
+            opened = os.fstat(stream.fileno())
+            if not os.path.samestat(before, opened) or not os.path.samestat(opened, _artifact_stat(path, directory=False)):
+                raise ValueError("Artifact changed while opening")
+            if any(not os.path.samestat(info, _artifact_stat(p, directory=True))
+                   for p, info in zip(directories, parents, strict=True)):
+                raise ValueError("Artifact parent changed while opening")
+        yield stream
+
+
+def _sim_digest(value: Any) -> bool:
+    return isinstance(value, str) and _SHA256_RE.fullmatch(value) is not None
+
+
+def _sim_artifact_parts(rel_path: Any) -> tuple[str, ...]:
+    parts = tuple(rel_path.split("/")) if isinstance(rel_path, str) else ()
+    if not parts or any(
+        not _WORKFLOW_SAFE_ID_RE.fullmatch(part) or part.endswith(".") or PureWindowsPath(part).is_reserved()
+        for part in parts
+    ):
+        raise ValueError("Invalid artifact relative path")
+    return parts
+
+
+def _sim_manifest_entry(
+    data_home: Path, generation: tuple[str, ...], run_id: str, role: str, artifact_id: str,
+) -> tuple[tuple[str, ...], str | None, int | None]:
+    manifest_path = (*generation, _SIM_ARTIFACT_MANIFEST)
+    if role == "artifact_manifest":
+        return manifest_path, None, None
+    with _open_sim_artifact(data_home, manifest_path) as manifest:
+        raw = manifest.read(_SIM_MANIFEST_MAX_BYTES + 1)
+    if len(raw) > _SIM_MANIFEST_MAX_BYTES:
+        raise ValueError("Artifact manifest is too large")
+    entries = json.loads(raw)
+    if not isinstance(entries, dict) or entries.get("run_id") != run_id:
+        raise ValueError("Invalid artifact manifest")
+    artifacts = entries.get("artifacts")
+    if not isinstance(artifacts, list):
+        raise ValueError("Invalid artifact manifest")
+    matches = [entry for entry in artifacts if isinstance(entry, dict) and entry.get("role") == role]
+    if not matches:
+        raise FileNotFoundError("Artifact role is not in the run manifest")
+    if len(matches) != 1:
+        raise ValueError("Duplicate artifact role in run manifest")
+    entry = matches[0]
+    digest, size = entry.get("sha256"), entry.get("bytes_written")
+    if entry.get("artifact_id") != artifact_id or not _sim_digest(digest) or type(size) is not int or size < 0:
+        raise ValueError("Invalid artifact descriptor")
+    return (*generation, *_sim_artifact_parts(entry.get("rel_path"))), digest.lower(), size
+
+
+def _read_sim_artifact(
+    params: Mapping[str, Any], out_dir: Path, *, deadline: Deadline, cancel_token: CancellationToken | None,
+) -> dict[str, Any]:
+    _validate_workflow_param_keys(
+        params, scope="sim read_artifact", allowed=frozenset({"artifact_id", "offset", "length", "expected_sha256"}),
+    )
+    uri = params.get("artifact_id")
+    match = _SIM_ARTIFACT_ID.fullmatch(uri) if isinstance(uri, str) else None
+    expected = params.get("expected_sha256")
+    offset = params.get("offset", 0)
+    length = params.get("length", _SIM_CHUNK_MAX_BYTES)
+    if match is None or ".." in match[1]:
+        return _sim_error("invalid_artifact_id", "Use an opaque artifact://<run_id>/<role> handle.")
+    if not _sim_digest(expected):
+        return _sim_error("invalid_argument", "expected_sha256 must be a 64-digit SHA-256 hex string.")
+    if type(offset) is not int or offset < 0 or type(length) is not int or not 0 < length <= _SIM_CHUNK_MAX_BYTES:
+        return _sim_error("invalid_artifact_range", f"Use a non-negative offset and length from 1 to {_SIM_CHUNK_MAX_BYTES}.")
+
+    run_id, role = match.groups()
+    try:
+        _sim_artifact_parts(run_id)
+        parts, manifest_digest, size = _sim_manifest_entry(
+            out_dir.parent, (out_dir.name, ".runs", run_id), run_id, role, uri,
+        )
+        with _open_sim_artifact(out_dir.parent, parts) as stream:
+            info = os.fstat(stream.fileno())
+            if offset > info.st_size:
+                return _sim_error("invalid_artifact_range", "offset is past the end of the artifact.")
+            chunk = bytearray()
+            digest = hashlib.sha256()
+            position = 0
+            while position < info.st_size:
+                if deadline.is_expired() or (cancel_token is not None and cancel_token.is_cancelled):
+                    raise TimeoutError("Artifact verification interrupted")
+                block = stream.read(min(_SIM_ARTIFACT_BLOCK_BYTES, info.st_size - position))
+                if not block:
+                    break
+                digest.update(block)
+                start = max(0, offset - position)
+                end = offset + length - position
+                if start < end:
+                    chunk.extend(block[start:end])
+                position += len(block)
+            actual = digest.hexdigest()
+            after = os.fstat(stream.fileno())
+            if (
+                actual != expected.lower() or (manifest_digest is not None and actual != manifest_digest)
+                or position != info.st_size or (size is not None and position != size)
+                or (after.st_size, after.st_mtime_ns, after.st_ctime_ns) != (info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+            ):
+                return _sim_error("artifact_digest_mismatch", "Artifact SHA-256 or size did not match.")
+    except TimeoutError:
+        raise
+    except FileNotFoundError:
+        return _sim_error("artifact_not_found", "Artifact is unavailable in the server's run store.")
+    except (OSError, ValueError, RecursionError):
+        return _sim_error("artifact_not_readable", "Artifact path or manifest failed validation.")
+
+    next_offset = offset + len(chunk)
+    return {
+        "artifact_id": uri, "encoding": "base64", "data": base64.b64encode(chunk).decode("ascii"),
+        "sha256": actual, "offset": offset, "length": len(chunk), "total_bytes": position,
+        "next_offset": next_offset, "eof": next_offset == position,
+    }
+
+
+def _spill_sim_result(out_dir: Path, data: bytes, *, schema: str) -> dict[str, Any]:
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
+    for directory in (out_dir.parent, out_dir, out_dir / ".runs"):
+        directory.mkdir(exist_ok=True)
+        _artifact_stat(directory, directory=True)
+    run_id = uuid.uuid4().hex
+    generation = out_dir / ".runs" / run_id
+    generation.mkdir(mode=0o700)
+    role = "report_json"
+    rel_path = "result.json"
+    descriptor = {
+        "artifact_id": f"artifact://{run_id}/{role}", "role": role, "rel_path": rel_path,
+        "bytes_written": len(data), "sha256": hashlib.sha256(data).hexdigest(),
+        "schema": schema, "lang": "neutral", "retention_class": "p8_ephemeral_spill",
+    }
+    atomic_write_bytes(generation / rel_path, data, mode=0o600)
+    manifest = {"schema": _SIM_ARTIFACT_SET_SCHEMA, "run_id": run_id, "artifacts": [descriptor]}
+    atomic_write_bytes(generation / _SIM_ARTIFACT_MANIFEST, _serialize_message(manifest), mode=0o600)
+    return {key: descriptor[key] for key in ("artifact_id", "role", "bytes_written", "sha256")}
+
+
+def _bounded_sim_message(
+    msg: Mapping[str, Any], out_dir: Path, *, allow_spill: bool, read_artifact: bool = False,
+) -> Mapping[str, Any]:
+    if "result" not in msg or len(_serialize_message(msg)) <= _SIM_REPLY_MAX_BYTES:
+        return msg
+    if read_artifact:
+        error = _sim_error("invalid_artifact_range", "Artifact reply exceeds the size limit. Reduce length and retry.")
+        return {**msg, "result": _format_workflow_mcp_result(error)}
+    result = msg["result"]
+    body = result["content"]
+    text = body[0].get("text") if len(body) == 1 else None
+    payload = decode_output_object(text) if isinstance(text, str) else None
+    inner = payload.get("payload") if payload is not None else None
+    summary_source = {**(inner if isinstance(inner, dict) else {}), **(payload or {})}
+    summary = {
+        key: value for key, value in summary_source.items()
+        if key in {
+            "schema", "subcommand", "status", "error_code", "decision", "exit_code", "op_id",
+            "name", "ok", "feasible", "domain_outcome",
+        }
+        and (type(value) is bool or (type(value) is int and value.bit_length() <= 64)
+             or (isinstance(value, str) and len(value) <= 128))
+    }
+    summary.update(isError=result.get("isError") is True, truncated=True)
+    if allow_spill:
+        try:
+            data = _serialize_message(payload if payload is not None else result)
+            summary["artifact"] = _spill_sim_result(out_dir, data, schema=str(summary.get("schema", "")))
+        except TimeoutError:
+            raise
+        except (OSError, ValueError) as exc:
+            record_degraded("MCP_SIM_SPILL_FAILED", type(exc).__name__)
+            summary["receipt_warning"] = "spill_write_failed"
+    bounded = {**msg, "result": _format_workflow_mcp_result(summary)}
+    if len(_serialize_message(bounded)) > _SIM_REPLY_MAX_BYTES:
+        minimal = {key: summary[key] for key in ("isError", "truncated", "artifact") if key in summary}
+        bounded["result"] = _format_workflow_mcp_result(minimal)
+    return bounded
 
 
 def _bound_mcp_result(
@@ -911,15 +1289,16 @@ def _drain_workflow_pipe(
                     buf.extend(chunk[:rem])
     except TimeoutError:
         raise
-    except (OSError, ValueError):
+    except (OSError, ValueError) as exc:
+        record_degraded("workflow_pipe_read_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
         return
     finally:
         try:
             stream.close()
         except TimeoutError:
             raise
-        except (OSError, ValueError):
-            return
+        except (OSError, ValueError) as exc:
+            record_degraded("workflow_pipe_close_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
 
 
 def _close_exited_proc(proc: Any) -> None:
@@ -1021,21 +1400,240 @@ def _compute_workflow_subprocess_env() -> tuple[tuple[str, str], ...]:
     return ()
 
 
+def _sim_number(value: Any) -> bool:
+    return type(value) is int or (type(value) is float and math.isfinite(value))
+
+
+def _sim_budget(params: Mapping[str, Any]) -> int | float | None:
+    budget = params.get("budget_s")
+    if "budget_s" in params and (not _sim_number(budget) or not 0 < budget <= _SIM_MAX_BUDGET_S):
+        raise AdapterInputError(
+            f"params.budget_s must be a positive finite number at most {_SIM_MAX_BUDGET_S:g} seconds",
+            error_code="invalid_argument",
+        )
+    return budget
+
+
+def _sim_cli_args(subcommand: str, params: dict[str, Any], *, stdout_only: bool) -> tuple[str, ...]:
+    _sim_budget(params)
+    if "allow_slow_local" in params and type(params["allow_slow_local"]) is not bool:
+        raise AdapterInputError("params.allow_slow_local must be a boolean", error_code="invalid_argument")
+    positionals: list[str] = []
+    for key in _SIM_POSITIONALS[subcommand]:
+        if key not in params:
+            continue
+        value = params.pop(key)
+        if not isinstance(value, str) or not value or value.startswith("-") or "\0" in value:
+            raise AdapterInputError(f"Invalid sim positional parameter params.{key}", error_code="invalid_argument")
+        positionals.append(value)
+    flags = ["--stdout-only"] if stdout_only and subcommand in {"solve", "report", "export"} else []
+    for key, value in params.items():
+        if (
+            not _SIM_PARAM_NAME.fullmatch(key)
+            or key in {"help", "h", "json", "schema", "output", "receipt", "o"}
+            or (subcommand == "predict-step" and key not in {
+                "phase", "tokens", "context", "sequences", "scope", "provider", "discover_installed",
+            })
+        ):
+            raise AdapterInputError("Invalid sim parameter name", error_code="invalid_argument")
+        flag = f"--{key.replace('_', '-')}"
+        if type(value) is bool:
+            if value:
+                flags.append(flag)
+        elif subcommand == "structure" and key == "replicas" and isinstance(value, list) and value and all(
+            type(replica) is int and replica >= 0 for replica in value
+        ):
+            flags.extend((flag, *(str(replica) for replica in value)))
+        elif _sim_number(value) or (isinstance(value, str) and "\0" not in value):
+            flags.append(f"{flag}={value}")
+        else:
+            raise AdapterInputError(f"Invalid sim parameter params.{key}", error_code="invalid_argument")
+    return subcommand, "--json", *positionals, *flags
+
+
+class _SimHeartbeatLines:
+    """Frame bounded stderr JSONL, discarding an oversized line through its newline."""
+
+    def __init__(self, notify: Callable[[dict[str, Any]], None]) -> None:
+        self._notify = notify
+        self._pending = bytearray()
+        self._discard = False
+
+    def __call__(self, chunk: bytes) -> None:
+        start = 0
+        while start < len(chunk):
+            newline = chunk.find(b"\n", start)
+            end = len(chunk) if newline < 0 else newline
+            if len(self._pending) + end - start > _SIM_HEARTBEAT_MAX_BYTES:
+                self._discard = True
+            if not self._discard:
+                self._pending.extend(chunk[start:end])
+            if newline < 0:
+                break
+            if not self._discard:
+                self._emit()
+            self._pending.clear()
+            self._discard = False
+            start = newline + 1
+
+    def _emit(self) -> None:
+        event = decode_output_object(self._pending.decode("utf-8", errors="replace"))
+        if event is None or event.get("schema") != SIM_HEARTBEAT_SCHEMA:
+            return
+        stage = event.get("stage")
+        if not isinstance(stage, str) or not _SIM_HEARTBEAT_STAGE_RE.fullmatch(stage):
+            return
+        heartbeat = {"schema": SIM_HEARTBEAT_SCHEMA, "stage": stage}
+        for key in _SIM_HEARTBEAT_NUMBERS:
+            value = event.get(key)
+            if _sim_number(value) and 0 <= value <= sys.float_info.max:
+                heartbeat[key] = value
+            elif value is None and key in {"eta_s", "rss_mb", "active_workers", "total"}:
+                heartbeat[key] = None
+            else:
+                return
+        value = event.get("c11_active")
+        if type(value) is bool or value is None:
+            heartbeat["c11_active"] = value
+        self._notify(heartbeat)
+
+
+def _sim_cli_receipt(stdout: bytes, stderr: bytes, exit_code: int, subcommand: str) -> dict[str, Any]:
+    raw = decode_output_object(stdout.decode("utf-8", errors="replace"))
+    if raw is None and exit_code != ExitCode.OK:
+        for line in stderr.decode("utf-8", errors="replace").splitlines():
+            diagnostic = decode_output_object(line)
+            if diagnostic is not None and any(key in diagnostic for key in ("error", "error_code")):
+                raw = diagnostic
+                break
+    if raw is None:
+        code = "INVALID_ARGUMENTS" if exit_code == ExitCode.USAGE_ERROR else "SIM_INVALID_OUTPUT"
+        return {**_sim_error(code, "The sim CLI did not return a JSON result."), "exit_code": exit_code}
+    payload = raw.get("payload")
+    document = payload if isinstance(payload, dict) else raw
+    admission = document.get("admission")
+    witness = admission if isinstance(admission, dict) else document
+    if (
+        raw.get("error_code") == "local_compute_insufficient"
+        or witness.get("status") == "local_compute_insufficient"
+        or witness.get("error_code") == "local_compute_insufficient"
+        or witness.get("decision") == "offload_recommended"
+    ):
+        receipt = {
+            **_sim_error("local_compute_insufficient", "Local compute is insufficient for this simulation."),
+            "ok": False, "status": "local_compute_insufficient", "decision": "offload_recommended",
+            "command": f"sim {subcommand}", "exit_code": exit_code,
+        }
+        receipt.update({
+            key: witness[key] for key in _SIM_ADMISSION_FIELDS
+            if _sim_number(witness.get(key)) and 0 <= witness[key] <= sys.float_info.max
+        })
+        if type(witness.get("c11_active")) is bool:
+            receipt["c11_active"] = witness["c11_active"]
+        if witness.get("pressure_level") in ("ok", "warning", "critical"):
+            receipt["pressure_level"] = witness["pressure_level"]
+        actions = witness.get("recommended_actions")
+        if isinstance(actions, list):
+            receipt["recommended_actions"] = [
+                redact_text_local(action[:256])[:256] for action in actions[:4] if isinstance(action, str)
+            ]
+        return receipt
+    is_error = (
+        exit_code != ExitCode.OK or raw.get("is_error") is True or document.get("ok") is False
+        or document.get("status") in ("failed", "infeasible", "partial_budget_exceeded")
+    )
+    result = redact_json_value(raw)
+    if not isinstance(result, dict):
+        return {
+            **_sim_error("SIM_INVALID_OUTPUT", "The redacted sim CLI result is not a JSON object."),
+            "exit_code": exit_code,
+        }
+    return {**result, "subcommand": subcommand, "isError": is_error, "exit_code": exit_code}
+
+
+def _run_sim_cli(
+    argv: tuple[str, ...], *, cancel_token: CancellationToken | None, deadline: Deadline,
+    progress: Callable[[dict[str, Any]], None] | None, data_home: Path | None,
+) -> dict[str, Any]:
+    def interrupted() -> bool:
+        return deadline.is_expired() or (cancel_token is not None and cancel_token.is_cancelled)
+
+    if interrupted():
+        raise TimeoutError("Sim workflow execution interrupted")
+    env = (*_compute_workflow_subprocess_env(), ("PYTHONIOENCODING", "utf-8"))
+    if data_home is not None:
+        env = (*env, ("MINDIE_DATA_HOME", str(data_home.absolute())))
+    spec = SpawnSpec((sys.executable, "-B", "-m", "mindie_agent", "sim", *argv), env_overrides=env, stdin_pipe=False)
+    stdout, stderr = BoundedPipeCapture(), BoundedPipeCapture()
+    with spawn_owned(spec) as proc:
+        out_thread = threading.Thread(
+            target=stdout.drain_stream, args=(proc.stdout, _SIM_STDOUT_MAX_BYTES), daemon=True,
+        )
+        err_thread = threading.Thread(
+            target=stderr.drain_stream, args=(proc.stderr, _WORKFLOW_STARTUP_CAPTURE_BYTES), daemon=True,
+            kwargs={"consume_chunk": _SimHeartbeatLines(progress) if progress is not None else None},
+        )
+        complete = False
+        try:
+            out_thread.start()
+            err_thread.start()
+            while not interrupted():
+                exit_code = proc.poll()
+                if exit_code is not None:
+                    break
+                time.sleep(min(_SIM_CHILD_POLL_S, deadline.remaining_s()))
+            else:
+                raise TimeoutError("Sim workflow execution interrupted")
+            for thread in (out_thread, err_thread):
+                thread.join(timeout=min(_SIM_PIPE_DRAIN_S, deadline.remaining_s()))
+            complete = not (out_thread.is_alive() or err_thread.is_alive())
+        finally:
+            if not complete:
+                proc.terminate_tree(grace_s=0.0)
+        if not complete or stdout.read_error is not None or stderr.read_error is not None:
+            return _sim_error("SIM_OUTPUT_INCOMPLETE", "Could not read the complete sim CLI output.")
+
+    output, truncated = stdout.finalize(None)
+    if truncated:
+        return _sim_error("SIM_OUTPUT_CAPTURE_LIMIT", "Sim CLI output exceeded the capture limit.")
+    diagnostic, _ = stderr.finalize(None)
+    return _sim_cli_receipt(output, diagnostic, exit_code, argv[0])
+
+
+def _handle_sim_workflow(
+    args: Mapping[str, Any], params: dict[str, Any], *, data_home: Path | None,
+    cancel_token: CancellationToken | None, deadline: Deadline | None,
+    progress: Callable[[dict[str, Any]], None] | None,
+) -> dict[str, Any]:
+    if args.get("action") != "start" or "campaign_id" in args:
+        return _sim_error("invalid_argument", "Use action='start' for sim calls without a campaign ID.")
+    subcommand = params.pop("subcommand", None)
+    if not isinstance(subcommand, str) or (subcommand not in _SIM_POSITIONALS and subcommand != "read_artifact"):
+        return _sim_error("invalid_argument", "Select a supported sim params.subcommand.")
+    deadline = deadline or Deadline.from_timeout(_SIM_WATCHDOG_DEFAULT_S)
+    out_dir = _sim_output_dir(data_home)
+    if subcommand == "read_artifact":
+        return _read_sim_artifact(params, out_dir, deadline=deadline, cancel_token=cancel_token)
+    stdout_only = params.pop("stdout_only", False)
+    if subcommand == "report" and not stdout_only:
+        params.setdefault("out_dir", str(out_dir.absolute()))
+    return _run_sim_cli(
+        _sim_cli_args(subcommand, params, stdout_only=stdout_only),
+        cancel_token=cancel_token, deadline=deadline, progress=progress,
+        data_home=out_dir.parent if data_home is not None else None,
+    )
+
+
 def build_default_workflow_handler(*, data_home: Path | None = None) -> _DefaultWorkflowToolHandler:
     """Construct lazy DI workflow handler for `--surface workflow` with zero static workflows imports."""
-    spawned_handles: list[Any] = []
+    spawned_handles: dict[OwnedProcess, Path] = {}
     handles_lock = threading.Lock()
 
     def _prune_handles() -> None:
-        exited: list[Any] = []
         with handles_lock:
-            alive = []
-            for proc in spawned_handles:
-                if proc.poll() is None:
-                    alive.append(proc)
-                else:
-                    exited.append(proc)
-            spawned_handles[:] = alive
+            exited = [proc for proc in spawned_handles if proc.poll() is not None]
+            for proc in exited:
+                del spawned_handles[proc]
         for proc in exited:
             _close_exited_proc(proc)
 
@@ -1269,13 +1867,22 @@ def build_default_workflow_handler(*, data_home: Path | None = None) -> _Default
         cdir: Path,
         kernel_mod: Any,
         op_id: str,
+        cancel_token: CancellationToken | None,
     ) -> dict[str, Any]:
         prior_probe_status, prior_summary = _probe_campaign_summary(kernel_mod, cdir)
-        spawn_argv = (sys.executable, "-B", "-m", "mindie_agent", "workflow", *cli_argv)
+        if cancel_token is not None and cancel_token.is_cancelled:
+            raise TimeoutError("Workflow startup cancelled")
+        executable = sys.executable
+        env = _compute_workflow_subprocess_env()
+        if sys.platform == "win32" and os.path.normcase(executable) != os.path.normcase(sys._base_executable):
+            # Bypass the venv redirector so the owned PID is the workflow worker.
+            env = (*env, ("__PYVENV_LAUNCHER__", executable))
+            executable = sys._base_executable
+        spawn_argv = (executable, "-B", "-m", "mindie_agent", "workflow", *cli_argv)
         proc = spawn_owned(
             SpawnSpec(
                 argv=spawn_argv,
-                env_overrides=_compute_workflow_subprocess_env(),
+                env_overrides=env,
                 stdin_pipe=False,
                 stdout_pipe=True,
                 stderr_pipe=True,
@@ -1314,7 +1921,7 @@ def build_default_workflow_handler(*, data_home: Path | None = None) -> _Default
         probe_status = prior_probe_status
         while True:
             rc = proc.poll()
-            if rc is not None:
+            if rc is not None or (cancel_token is not None and cancel_token.is_cancelled):
                 break
             probe_status, summary = _probe_campaign_summary(kernel_mod, cdir)
             fresh = summary is not None and summary != prior_summary and prior_probe_status != "probe_failed"
@@ -1328,8 +1935,12 @@ def build_default_workflow_handler(*, data_home: Path | None = None) -> _Default
             time.sleep(min(_WORKFLOW_ASYNC_POLL_INTERVAL_S, remaining))
 
         if rc is None:
+            if cancel_token is not None and cancel_token.is_cancelled:
+                proc.terminate_tree()
+                _close_exited_proc(proc)
+                raise TimeoutError("Workflow startup cancelled")
             with handles_lock:
-                spawned_handles.append(proc)
+                spawned_handles[proc] = cdir
             confirmed = fresh and summary.workflow_type.value == workflow and summary.state.value in ("RUNNING", "SUCCEEDED")
             if not confirmed:
                 if summary is not None:
@@ -1345,7 +1956,7 @@ def build_default_workflow_handler(*, data_home: Path | None = None) -> _Default
                     "probe_status": probe_status,
                     "mode": "async",
                     "pid": proc.pid,
-                    "handle": f"wf-pid-{proc.pid}",
+                    "handle": campaign_id,
                     "error_code": "WORKFLOW_START_UNCONFIRMED",
                     "message": "Workflow child is alive, but its controller state is unconfirmed. Check campaign status before retrying.",
                     "outcome": OutcomeState.UNKNOWN.value,
@@ -1363,7 +1974,7 @@ def build_default_workflow_handler(*, data_home: Path | None = None) -> _Default
                 "probe_status": probe_status,
                 "mode": "async",
                 "pid": proc.pid,
-                "handle": f"wf-pid-{proc.pid}",
+                "handle": campaign_id,
                 "outcome": OutcomeState.SUCCEEDED.value,
                 "effect_state": (
                     EffectState.COMPLETED.value if summary.state.value == "SUCCEEDED" else EffectState.UNKNOWN.value
@@ -1432,19 +2043,24 @@ def build_default_workflow_handler(*, data_home: Path | None = None) -> _Default
             "outcome": OutcomeState.SUCCEEDED.value,
             "effect_state": EffectState.COMPLETED.value,
             "pid": proc.pid,
-            "handle": f"wf-pid-{proc.pid}",
+            "handle": campaign_id,
             "op_id": op_id,
         }
 
     def _handle(
         args: Mapping[str, Any], op_id: str, *,
         cancel_token: CancellationToken | None = None, deadline: Deadline | None = None,
+        progress: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
-        _prune_handles()
         action = str(args.get("action") or "").strip().lower()
         workflow = str(args["workflow"]).strip() if args.get("workflow") is not None else None
         params_raw = args.get("params")
         params: dict[str, Any] = dict(params_raw) if isinstance(params_raw, Mapping) else {}
+        if workflow == "sim":
+            return _handle_sim_workflow(
+                args, params, data_home=data_home, cancel_token=cancel_token, deadline=deadline, progress=progress,
+            )
+        _prune_handles()
         raw_state_dir = params.get("state_dir")
         state_dir: Path | None = (
             Path(str(raw_state_dir))
@@ -1482,10 +2098,20 @@ def build_default_workflow_handler(*, data_home: Path | None = None) -> _Default
             cid = _validate_workflow_campaign_id(args.get("campaign_id"), required=True)
             assert cid is not None
             cdir = kernel_mod.resolve_campaigns_root(state_dir) / cid
-            summary = kernel_mod.status_campaign(cdir)
-            if summary is None:
-                raise api_mod.CampaignNotFoundError(cid, cdir)
-            return {"ok": True, "action": "status", "op_id": op_id, **summary.to_dict()}
+            with handles_lock:
+                starting = cdir in spawned_handles.values()
+            if starting:
+                probe_status, summary = _probe_campaign_summary(kernel_mod, cdir)
+                if summary is None:
+                    return {
+                        "ok": True, "action": "status", "op_id": op_id, "campaign_id": cid,
+                        "state": "START_UNCONFIRMED", "persisted": False, "probe_status": probe_status,
+                    }
+            else:
+                summary = kernel_mod.status_campaign(cdir)
+            if summary is not None:
+                return {"ok": True, "action": "status", "op_id": op_id, **summary.to_dict()}
+            raise api_mod.CampaignNotFoundError(cid, cdir)
 
         if action == "inspect":
             _validate_workflow_param_keys(params, scope="action='inspect'", allowed=_WORKFLOW_ACTION_ALLOWED_PARAMS["inspect"])
@@ -1702,6 +2328,7 @@ def build_default_workflow_handler(*, data_home: Path | None = None) -> _Default
                 cdir=cdir,
                 kernel_mod=kernel_mod,
                 op_id=op_id,
+                cancel_token=cancel_token,
             )
 
         if action == "resume":
@@ -1754,6 +2381,7 @@ def build_default_workflow_handler(*, data_home: Path | None = None) -> _Default
                 cdir=cdir,
                 kernel_mod=kernel_mod,
                 op_id=op_id,
+                cancel_token=cancel_token,
             )
 
         raise AdapterInputError(f"Unsupported mindie_workflow action: {action!r}", error_code="invalid_argument")
@@ -1823,9 +2451,11 @@ class MCPStdioServer:
         self._fallback_notified = False
 
         r_soft = read_soft_cap if read_soft_cap is not None else _clamped_env_int("MINDIE_MCP_READ_WORKERS", 8, 1, 16)
-        m_soft = mut_soft_cap if mut_soft_cap is not None else _clamped_env_int("MINDIE_MCP_MUT_WORKERS", 8, 1, 16)
+        m_soft = mut_soft_cap if mut_soft_cap is not None else _clamped_env_int(
+            "MINDIE_MCP_MUT_WORKERS", _MAX_CONCURRENT_MUTATIONS, 1, _MAX_CONCURRENT_MUTATIONS,
+        )
         self._read_pool = _LazyPool(max(10, r_soft + 2), "mcp-read", soft_cap=r_soft)
-        self._mut_pool = _LazyPool(max(10, m_soft + 2), "mcp-mut", soft_cap=m_soft)
+        self._mut_pool = _LazyPool(_MAX_CONCURRENT_MUTATIONS, "mcp-mut", soft_cap=m_soft)
         self._maint_pool = _LazyPool(1, "mcp-maint")
         self._watchdog = _DeadlineWatchdog()
 
@@ -1863,7 +2493,7 @@ class MCPStdioServer:
             bounded = bound_agent_text_output(error["message"], read_only=True)
             if bounded.truncated:
                 msg = {**msg, "error": {**error, "message": bounded.text}}
-        body = json.dumps(msg, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        body = _serialize_message(msg)
         frame = (
             f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body
             if framing == "content-length"
@@ -1891,9 +2521,16 @@ class MCPStdioServer:
 
     def _drain_line_remainder(self) -> None:
         while True:
-            chunk = self._in.readline(65_536)
+            chunk = self._in.readline(_FRAME_DRAIN_CHUNK_BYTES)
             if not chunk or chunk.endswith(b"\n"):
                 return
+
+    def _drain_body(self, remaining: int) -> None:
+        while remaining > 0:
+            chunk = self._in.read(min(remaining, _FRAME_DRAIN_CHUNK_BYTES))
+            if not chunk:
+                return
+            remaining -= len(chunk)
 
     def _error_framing(self, detected: FramingMode) -> FramingMode:
         return self._session_framing if self._session_framing is not None else detected
@@ -1938,8 +2575,11 @@ class MCPStdioServer:
                         if len(val_s) > 10 or not val_s.isdigit():
                             return ("error", self._error_framing(framing), "Invalid Content-Length")
                         content_length = int(val_s)
-                if content_length is None or content_length < 0 or content_length > MAX_FRAME_BYTES:
-                    return ("error", self._error_framing(framing), "Invalid or oversized Content-Length")
+                if content_length is None:
+                    return ("error", self._error_framing(framing), "Missing Content-Length")
+                if content_length > MAX_FRAME_BYTES:
+                    self._drain_body(content_length)
+                    return ("error", self._error_framing(framing), "Frame exceeds 32 MiB limit")
                 body_bytes = self._read_exact(content_length)
                 if body_bytes is None:
                     return ("truncated_eof", self._error_framing(framing), None)
@@ -2055,7 +2695,8 @@ class MCPStdioServer:
                 self._restart_required = True
         except TimeoutError:
             raise
-        except OSError:
+        except (OSError, MindieCoreError, UnicodeError) as exc:
+            record_degraded("MCP_MAINT_RUNTIME_STATE_UNAVAILABLE", redact_text_local(str(exc)))
             return
 
     def _check_release_channel(
@@ -2076,6 +2717,7 @@ class MCPStdioServer:
                 data_home=data_home,
                 cache_home=resolve_effective_cache_home(data_home, cache_home=cache_home),
                 now_epoch=now,
+                deadline=Deadline.from_timeout(_MAINT_UPDATE_CHECK_TIMEOUT_S, cleanup_grace_s=0.5),
             )
             if not result.ok:
                 trace.set_outcome(
@@ -2218,16 +2860,40 @@ class MCPStdioServer:
             return
 
         self._ensure_session()
-        self._maybe_schedule_update_check()
         op_id = generate_op_id()
-        lane = self._router.select_lane(tool_name, tool_args)
+        meta = self._router.tool_meta(tool_name)
+        sim = tool_name == "mindie_workflow" and tool_args.get("workflow") == "sim"
+        nested = tool_args.get("params")
+        sim_params = nested if sim and isinstance(nested, Mapping) else {}
+        sim_read = sim_params.get("subcommand") == "read_artifact"
+        stdout_only = sim_params.get("stdout_only", False) if not sim_read else False
+        if type(stdout_only) is not bool and meta is not None:
+            result = _format_workflow_mcp_result(_sim_error("invalid_argument", "params.stdout_only must be a boolean."))
+            self._write_message(_jsonrpc_result(req_id, result), framing)
+            return
+        lane = "read" if sim_read else self._router.select_lane(tool_name, tool_args)
         action = tool_args.get("action")
         continuation = (
             _WORKFLOW_OBSERVATION_HINTS.get(action)
             if tool_name == "mindie_workflow" and isinstance(action, str) else None
         )
+        skip_maintenance = (
+            sim_read or stdout_only is True
+            or tool_args.get("dry_run") is True
+            or (tool_name == "mindie_workflow" and isinstance(nested, Mapping) and nested.get("dry_run") is True)
+        )
+        if not skip_maintenance:
+            self._maybe_schedule_update_check()
+        trace_dispatch = meta is not None and not skip_maintenance and continuation is None
 
         def _write_tool_response(msg: Mapping[str, Any]) -> None:
+            if sim:
+                self._write_message(_bounded_sim_message(
+                    msg, _sim_output_dir(self._data_home),
+                    allow_spill=not sim_read and not stdout_only,
+                    read_artifact=sim_read,
+                ), framing)
+                return
             result = msg["result"]
             bounded = _bound_mcp_result(
                 result, op_id=op_id, read_only=continuation is not None,
@@ -2250,8 +2916,12 @@ class MCPStdioServer:
             _write_tool_response(_jsonrpc_result(req_id, err_res))
             return
 
-        turn_id = params.get("turn_id")
-        turn_str = str(turn_id) if isinstance(turn_id, str) and turn_id else None
+        raw_meta = params.get("_meta")
+        request_meta = raw_meta if isinstance(raw_meta, Mapping) else {}
+        turn_id = request_meta.get("turn_id")
+        if not isinstance(turn_id, str) or not turn_id.strip():
+            turn_id = params.get("turn_id")
+        turn_str = turn_id if isinstance(turn_id, str) and turn_id.strip() else None
         cancel_token = new_cancellation_token()
         with self._inflight_lock:
             if req_id in self._inflight:
@@ -2261,12 +2931,43 @@ class MCPStdioServer:
             self._inflight[req_id] = (cancel_token, turn_str)
 
         latch = _ResponseLatch(_write_tool_response, pool=pool)
-        meta = self._router.tool_meta(tool_name)
+        progress: Callable[[dict[str, Any]], None] | None = None
+        token = request_meta.get("progressToken")
+        if sim and not sim_read and token is not None and _valid_request_id(token):
+            last_progress = -1.0
+
+            def _notify_sim_progress(heartbeat: dict[str, Any]) -> None:
+                nonlocal last_progress
+                elapsed = heartbeat["elapsed_s"]
+                if elapsed <= last_progress or cancel_token.is_cancelled:
+                    return
+                last_progress = elapsed
+                count = str(heartbeat["completed"])
+                if heartbeat["total"] is not None:
+                    count += f"/{heartbeat['total']}"
+                message = f"{heartbeat['stage']} ({count})".lstrip()
+                latch.notify(lambda msg: self._write_message(msg, framing), {
+                    "jsonrpc": "2.0", "method": "notifications/progress",
+                    "params": {
+                        "progressToken": token, "progress": elapsed,
+                        "message": message,
+                        "_meta": {SIM_HEARTBEAT_SCHEMA: heartbeat},
+                    },
+                })
+
+            progress = _notify_sim_progress
+
         sess = self._session
         sess_fam = sess.family if sess is not None else None
         sess_dial = sess.dialect if sess is not None else None
         if self._watchdog_override_s is not None:
             soft_s, hard_s = self._watchdog_override_s
+        elif sim and not sim_read and meta is not None:
+            grace = _SIM_WATCHDOG_CLEANUP_GRACE_S
+            requested = sim_params.get("budget_s")
+            requested = requested if _sim_number(requested) and 0 < requested <= _SIM_MAX_BUDGET_S else 0.0
+            soft_s = min(max(_SIM_WATCHDOG_DEFAULT_S, requested + grace), MAX_WATCHDOG_HARD_S - grace)
+            hard_s = soft_s + grace
         elif meta is not None:
             soft_s, hard_s = compute_watchdog_budget_s(meta, tool_args, family=sess_fam, dialect=sess_dial)
         else:
@@ -2288,13 +2989,22 @@ class MCPStdioServer:
         # The response owner closes this scope. The worker's context shares
         # the collector while the original context owns the reset tokens.
         trace_context = copy_context()
-        trace_scope = trace_operation(tool_name, surface="mcp", op_id=op_id, host_family=sess_fam)
+        trace_scope = (
+            trace_operation(tool_name, surface="mcp", op_id=op_id, host_family=sess_fam)
+            if trace_dispatch else nullcontext()
+        )
         trace = trace_context.run(trace_scope.__enter__)
         worker_context = trace_context.copy()
 
         def _finish_trace(result: Mapping[str, Any], *, wedged: bool = False) -> None:
-            self._apply_result_to_trace(trace, result, wedged=wedged, read_only_lane=lane == "read")
-            trace_context.run(trace_scope.__exit__, None, None, None)
+            def finalize() -> None:
+                try:
+                    if trace is not None:
+                        self._apply_result_to_trace(trace, result, wedged=wedged, read_only_lane=lane == "read")
+                finally:
+                    trace_scope.__exit__(None, None, None)
+
+            trace_context.run(finalize)
 
         def _on_hard() -> None:
             adapter = self._router.adapter
@@ -2327,6 +3037,7 @@ class MCPStdioServer:
                 deadline,
                 _finish_trace,
                 _clear_inflight,
+                progress,
             )
             with self._inflight_lock:
                 self._futures.add(fut)
@@ -2357,7 +3068,7 @@ class MCPStdioServer:
         if wedged:
             out = OutcomeState.FAILED if read_only_lane else OutcomeState.UNKNOWN
             eff = EffectState.FAILED if read_only_lane else EffectState.UNKNOWN
-            trace.set_outcome(
+            set_trace_outcome(
                 out,
                 error_code="mcp_watchdog_timeout",
                 original_error="MCP tool call exceeded watchdog deadline",
@@ -2379,14 +3090,14 @@ class MCPStdioServer:
         effect = effects.get(raw_effect) if isinstance(raw_effect, str) else None
         if is_error:
             outcome = OutcomeState.UNKNOWN if body.get("outcome") == "unknown" else OutcomeState.FAILED
-            trace.set_outcome(
+            set_trace_outcome(
                 outcome,
                 error_code=str(body.get("error_code") or "mcp_tool_error"),
                 original_error=str(body.get("original_error") or body.get("message") or "MCP tool returned isError=true"),
                 effect_state=effect or (EffectState.UNKNOWN if outcome is OutcomeState.UNKNOWN else EffectState.FAILED),
             )
         else:
-            trace.set_outcome(OutcomeState.SUCCEEDED, effect_state=effect or EffectState.UNKNOWN)
+            set_trace_outcome(OutcomeState.SUCCEEDED, effect_state=effect or EffectState.UNKNOWN)
 
     def _execute_workflow_tool_call(
         self,
@@ -2396,6 +3107,7 @@ class MCPStdioServer:
         op_id: str,
         cancel_token: CancellationToken,
         deadline: Deadline,
+        progress: Callable[[dict[str, Any]], None] | None,
     ) -> dict[str, Any]:
         session = self._session
         assert session is not None
@@ -2429,7 +3141,9 @@ class MCPStdioServer:
                 ),
             )
         if self._workflow_handler is None:
-            raw = self._default_workflow_handler(tool_args, op_id, cancel_token=cancel_token, deadline=deadline)
+            raw = self._default_workflow_handler(
+                tool_args, op_id, cancel_token=cancel_token, deadline=deadline, progress=progress,
+            )
         else:
             raw = self._workflow_handler(tool_args, op_id)
         return _format_workflow_mcp_result(raw)
@@ -2445,19 +3159,29 @@ class MCPStdioServer:
         deadline: Deadline,
         finish_trace: Callable[[Mapping[str, Any]], None],
         clear_inflight: Callable[[], None],
+        progress: Callable[[dict[str, Any]], None] | None,
     ) -> None:
         try:
             try:
-                if (
-                    tool_name == "mindie_workflow"
-                    and self._session is not None
-                    and surface_includes_workflow(self._session.surface)
-                ):
-                    result = self._execute_workflow_tool_call(
-                        tool_name, tool_args, op_id=op_id, cancel_token=cancel_token, deadline=deadline,
-                    )
-                else:
-                    result = self._router.call_tool(tool_name, tool_args, cancel_token=cancel_token, op_id=op_id)
+                with phase_timer("dispatch"):
+                    if cancel_token.is_cancelled:
+                        raise KernelExecutionError(
+                            "MCP tool call cancelled before dispatch",
+                            error_code="cancelled",
+                            submission_state=SubmissionState.NOT_SENT,
+                            reportable=False,
+                        )
+                    if (
+                        tool_name == "mindie_workflow"
+                        and self._session is not None
+                        and surface_includes_workflow(self._session.surface)
+                    ):
+                        result = self._execute_workflow_tool_call(
+                            tool_name, tool_args, op_id=op_id, cancel_token=cancel_token, deadline=deadline,
+                            progress=progress,
+                        )
+                    else:
+                        result = self._router.call_tool(tool_name, tool_args, cancel_token=cancel_token, op_id=op_id)
             except Exception as exc:
                 adapter = self._router.adapter
                 assert adapter is not None

@@ -11,14 +11,20 @@
 
 """Analyzer regressions for capture integrity and canonical accounting."""
 
+import csv
+import errno
 import json
+import os
+import shutil
+import sys
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
-
 from mindie_agent.contracts.vocabulary import StructureTargetError, StructureTargets
+from mindie_agent.core.outcome import Deadline
+from mindie_agent.core.process import ProcessSpec, run_owned
 from mindie_agent.core.sqlite import open_database
 from mindie_agent.profiler.analyze import structure_subgraphs
 from mindie_agent.profiler.analyze.accounting import account_window
@@ -60,6 +66,43 @@ from mindie_agent.profiler.sources.events import (
 
 def _trace_source(path):
     return RankSource("rank_0", 0, str(path.parent), None, None, "trace", trace_path=str(path))
+
+
+def test_csv_auto_step_counts_shared_scan_once_and_flags_rank_fallback(tmp_path):
+    forward = [
+        ("hcom_receive_", "", ""), ("FusedInferAttentionScore", "", ""),
+        ("MatMulV2", "2,16;64,16", "2,64"), ("SwiGlu", "", ""),
+        ("MatMulV2", "2,32;16,32", "2,16"), ("MatMulV2", "2,16;128,16", "2,128"),
+    ]
+    paths = [tmp_path / f"kernel_details_rank{rank}.csv" for rank in range(2)]
+    for rank, (path, rows) in enumerate(zip(paths, (forward * 4, [("Add", "", ""), ("RmsNorm", "", "")]), strict=True)):
+        with path.open("w", newline="") as file:
+            writer = csv.writer(file)
+            writer.writerow(("Device_id", "Name", "Type", "Accelerator Core", "Start Time(us)",
+                             "Duration(us)", "Input Shapes", "Output Shapes"))
+            for index, (op, inputs, outputs) in enumerate(rows):
+                core = "COMMUNICATION" if op.startswith("hcom") else "AI_CORE"
+                writer.writerow((rank, op, op, core, 10 + 3 * index, 2, inputs, outputs))
+
+    report = analyze_profile(tmp_path, auto_step=True, source="csv")
+    assert report["step_count"] == 4
+    assert report["degraded"] is True
+    fallback, = report["degradation_reasons"]
+    assert (fallback["code"], fallback["scope"]) == ("auto_step_full_range_fallback", "rank_1")
+    scan, = [source for source in report["source_identity"]["sources"] if source["rank_id"] == "rank_0"]
+    reads = [row for row in report["source_identity"]["query_timings"]
+             if row["rank_id"] == "rank_0" and row["phase"] == "read"]
+    assert [(read["rows_read"], read["shared_scan"]) for read in reads] == [(24, True)] * 3
+    assert scan["read_errors"]["rows_read"] == 24
+    assert scan["read_errors"]["rows_selected"] == 18
+
+    control = analyze_profile(paths[1], full_range=True)
+    assert (control["step_count"], control["complete_forward_count"], control["unsliceable_reason"]) == (
+        0, 0, "no_complete_layer",
+    )
+    assert control["source_identity"]["sources"][0]["read_errors"]["query_errors"] == []
+    with pytest.raises(ProfilerUsageError, match="mutually exclusive"):
+        analyze_profile(paths[1], full_range=True, auto_step=True)
 
 
 @pytest.mark.parametrize("root_kind", ["array", "object"])
@@ -181,20 +224,55 @@ def test_scene_inference_requires_absence(tmp_path, contents):
     assert "framework" not in resolved
 
 
+_SETPRIV = shutil.which("setpriv")
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or (os.geteuid() == 0 and (sys.platform != "linux" or _SETPRIV is None)),
+    reason="root needs Linux setpriv to run the listing with ordinary file permissions",
+)
 @pytest.mark.parametrize("leaf", ["mindstudio_profiler_output", "ASCEND_PROFILER_OUTPUT"])
-def test_rank_discovery_surfaces_directory_listing_errors(tmp_path, monkeypatch, leaf):
+def test_rank_discovery_surfaces_directory_listing_errors(tmp_path, leaf):
     blocked = tmp_path / "rank_1" / leaf
     blocked.mkdir(parents=True)
-    iterdir = Path.iterdir
+    repo = Path(__file__).resolve().parents[2]
+    code = f"""
+import json
+import sys
+sys.path.insert(0, {str(repo)!r})
+from mindie_agent.profiler.analyze.segment import discover_rank_sources
+from mindie_agent.profiler.sources.events import ProfilerUsageError
 
-    def list_directory(path):
-        if path == blocked:
-            raise PermissionError("permission denied")
-        return iterdir(path)
+try:
+    discover_rank_sources({str(tmp_path)!r})
+except ProfilerUsageError as error:
+    print(json.dumps({{"message": str(error), "cause": type(error.__cause__).__name__}}))
+else:
+    raise AssertionError("discovery accepted an unreadable output directory")
+"""
+    argv = (sys.executable, "-I", "-c", code)
+    if os.geteuid() == 0:
+        argv = (_SETPRIV, "--bounding-set=-dac_override,-dac_read_search", *argv)
+    blocked.chmod(0o000)
+    try:
+        child = run_owned(ProcessSpec(argv, Deadline.from_timeout(10)))
+    finally:
+        blocked.chmod(0o700)
+    assert child.exit_code == 0, child.stderr
+    result = json.loads(child.stdout)
+    assert result["cause"] == "PermissionError"
+    assert str(blocked) in result["message"]
+    assert os.strerror(errno.EACCES) in result["message"]
 
-    monkeypatch.setattr(Path, "iterdir", list_directory)
-    with pytest.raises(ProfilerUsageError, match=rf"rank_1.*{leaf}.*permission denied"):
+
+def test_rank_discovery_surfaces_non_directory_mindstudio_output(tmp_path):
+    rank = tmp_path / "rank_1"
+    rank.mkdir()
+    (rank / "op_summary_0.csv").write_text("Name\nMatMul\n", encoding="utf-8")
+    (rank / "mindstudio_profiler_output").write_text("not a directory", encoding="utf-8")
+    with pytest.raises(ProfilerUsageError, match="rank_1.*mindstudio_profiler_output") as error:
         discover_rank_sources(tmp_path)
+    assert isinstance(error.value.__cause__, NotADirectoryError)
 
 
 def _observation(events, window):

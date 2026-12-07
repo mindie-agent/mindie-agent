@@ -60,7 +60,12 @@ from pathlib import Path
 from typing import Any
 
 from ...contracts.codec import CODEC, load_json
+from ...contracts.digest import parse_sha256sums, verify_digest
 from ...contracts.ir import ExecutionPlan, TimingProtocolSpec
+from ...contracts.matrix import SUBGRAPH_PLAN_SCHEMA, verify_bench_plan_wire
+from ...core.io import safe_read_bounded
+from ...core.outcome import ExitCode, PreconditionError
+from ..abi.hardware_presets import resolve_hardware_sku
 from ..capture.lease_receipt import (
     LEASE_USAGE_EXIT_CODE,
     LeaseReceiptError,
@@ -89,7 +94,6 @@ from .campaign_store import (
     stream_shards_sha256,
     synthesize_canonical_key_from_v1_case,
     verify_case_canonical_key,
-    verify_seal,
 )
 from .env_fingerprint import (
     CACHE_PARTITIONS,
@@ -104,7 +108,7 @@ from .env_fingerprint import (
     probe_env_fingerprint,
     validate_clock_band,
 )
-from .l0_presets import DAV_2201, build_l0_plan
+from .l0_presets import BASE_DTYPES, DAV_2201, build_l0_plan
 from .observations import (
     ObservationJournal,
     _emit_case_observations,
@@ -115,6 +119,8 @@ from .observations import (
 from .operators import BenchUnmodeledOperatorError, build_operator_enqueue
 from .operators_common import (
     bootstrap_vllm_ascend_custom_op_env,
+    matmul_flops,
+    require_declared_dtype,
     shape_of,
     validate_dtype_for_arch,
 )
@@ -166,8 +172,7 @@ from .timing import (
 )
 from .timing_ring import BLOCKER_UNIT_SIZES, make_blocker_unit_op, resolve_l2_bytes
 
-PLAN_V1_SCHEMA = "mindie-bench-subgraph-plan/1"
-SUBGRAPH_PLAN_SCHEMA = PLAN_V1_SCHEMA
+PLAN_V1_SCHEMA = SUBGRAPH_PLAN_SCHEMA
 SUBGRAPH_RUN_SCHEMA = "mindie-bench-subgraph-run/1"
 SUBGRAPH_NODE_SCHEMA = "mindie-bench-subgraph-node/1"
 SUBGRAPH_STAGES = ("s0_local", "s1_joint")
@@ -196,14 +201,10 @@ _LOOPBACK_HOSTS = frozenset({"", "127.0.0.1", "localhost", "::1"})
 
 
 def _verify_and_strip_plan(raw_plan: Mapping[str, Any]) -> dict[str, Any]:
-    schema = str(raw_plan.get("schema") or "")
-    if schema not in {PLAN_V2_SCHEMA, PLAN_V1_SCHEMA}:
-        raise ProfilerUsageError(
-            f"bench_plan_schema_invalid: expected {PLAN_V2_SCHEMA} or {PLAN_V1_SCHEMA}, got {schema!r}"
-        )
-    if schema == PLAN_V2_SCHEMA and raw_plan.get("plan_sha256") and not verify_seal(raw_plan, "plan_sha256"):
-        raise ProfilerUsageError("bench_plan_sha256_mismatch")
-    plan_sha = str(raw_plan.get("plan_sha256") or sha256_canonical(raw_plan))
+    try:
+        plan_sha = verify_bench_plan_wire(raw_plan)
+    except (TypeError, ValueError) as exc:
+        raise ProfilerUsageError(str(exc)) from exc
     clean = strip_caller_predictions(dict(raw_plan))
     clean["plan_sha256"] = plan_sha
     return clean
@@ -280,15 +281,54 @@ def _endpoint_host(endpoint: str) -> str:
     return raw.lower()
 
 
+def _plan_source(target: Path) -> tuple[Path, Path, str | None]:
+    directory = target.is_dir()
+    root = target if directory else target.parent
+    manifest = root / "SHA256SUMS"
+    if not directory:
+        try:
+            manifest.lstat()
+        except FileNotFoundError:
+            target = target.resolve()
+            return target, target.parent, None
+
+    sums = safe_read_bounded(manifest, root=root, max_bytes=_MAX_PLAN_BYTES)
+    if sums.truncated:
+        raise ProfilerUsageError("bench_plan_checksum_manifest_too_large: SHA256SUMS")
+    entries: dict[Path, str] = {}
+    for name, digest in parse_sha256sums(sums.data.decode("utf-8")).items():
+        member = Path(name)
+        if not member.parts or member.is_absolute() or ".." in member.parts or any(c in name for c in "\\:\x00"):
+            raise ProfilerUsageError(f"bench_plan_checksum_path_invalid: {name!r}")
+        if member in entries:
+            raise ProfilerUsageError(f"bench_plan_checksum_path_duplicate: {name!r}")
+        entries[member] = digest
+
+    if directory:
+        plans = [member for member in entries if member.suffix.lower() == ".json"]
+        if len(plans) != 1:
+            raise ProfilerUsageError(
+                "SHA256SUMS must list one JSON plan for directory input. Pass a plan file to select it."
+            )
+        target = root / plans[0]
+    member = target.relative_to(root)
+    if member not in entries:
+        raise ProfilerUsageError(f"bench_plan_checksum_missing: {member.as_posix()} is absent from SHA256SUMS")
+    return target, root, entries[member]
+
+
 def _load_raw_plan_json(path: str | Path) -> dict[str, Any]:
-    target = Path(path)
     try:
-        if target.stat().st_size > _MAX_PLAN_BYTES:
+        target, root, expected = _plan_source(Path(path))
+        plan = safe_read_bounded(target, root=root, max_bytes=_MAX_PLAN_BYTES)
+        if plan.truncated:
             raise ProfilerUsageError("bench_plan_too_large")
-        raw = load_json(target.read_bytes(), max_bytes=_MAX_PLAN_BYTES)
+        if expected is not None and not verify_digest(expected, hashlib.sha256(plan.data).hexdigest()):
+            raise ProfilerUsageError(f"bench_plan_checksum_mismatch: {target.name} differs from SHA256SUMS")
+        raw = load_json(plan.data, max_bytes=_MAX_PLAN_BYTES)
     except TimeoutError:
         raise
-    except (OSError, ValueError, UnicodeError) as exc:
+    except (OSError, ValueError, PreconditionError) as exc:
         raise ProfilerUsageError(f"bench_plan_invalid: {exc}") from exc
     if not isinstance(raw, Mapping):
         raise ProfilerUsageError("bench_plan_invalid: expected JSON object")
@@ -296,7 +336,7 @@ def _load_raw_plan_json(path: str | Path) -> dict[str, Any]:
 
 
 def load_campaign_plan(path: str | Path) -> dict[str, Any]:
-    """Load, verify ``plan_sha256``, and strip ``sim_reference`` / ``predicted_*``."""
+    """Verify the plan against any directory ``SHA256SUMS`` and its JSON seal."""
     return normalize_plan(_load_raw_plan_json(path))
 
 
@@ -365,6 +405,9 @@ def normalize_plan(raw_plan: Mapping[str, Any]) -> dict[str, Any]:
             case["residency"] = key["residency"]
             case["execution_modes"] = [key["capture_mode"]]
             case["edges"] = _normalize_wire_edges(case.get("edges"))
+            shape = key["canonical_shapes"]
+            if key["bench_builder"] == "matmul" and {"m", "k", "n"} <= shape.keys():
+                case["work_flops"] = matmul_flops(*(int(shape[axis]) for axis in ("m", "k", "n")))
             extra_comm: dict[str, Any] = {}
             if key.get("ordered_rank_placement") is not None:
                 extra_comm["group_ranks"] = list(key["ordered_rank_placement"])
@@ -435,15 +478,21 @@ def normalize_plan(raw_plan: Mapping[str, Any]) -> dict[str, Any]:
                     node["group_list"] = list(key["per_expert_token_counts"])
                 for ek, ev in extra_kv.items():
                     node.setdefault(ek, ev)
+                if key["bench_builder"] == "matmul" and "work_flops" in extra_kv:
+                    node["work_flops"] = extra_kv["work_flops"]
                 for ck, cv in extra_comm.items():
                     node.setdefault(ck, cv)
                 case["nodes"] = [node]
             normalized.append(case)
     else:
         plan_modes = list(clean.get("execution_modes") or ["eager"])
+        reverse_index = clean.get("reverse_index", {})
+        normalized_index = {}
         for idx, item in enumerate(raw_cases):
             if not isinstance(item, Mapping):
                 raise ProfilerUsageError("bench_plan_case_invalid")
+            if "canonical_key" in item:
+                raise ProfilerUsageError("bench_subgraph_v1_cannot_represent_v2_canonical_key")
             modes = list(item.get("execution_modes") or plan_modes)
             residency = str(item.get("residency") or "cold_hbm")
             for mode in modes:
@@ -456,6 +505,9 @@ def normalize_plan(raw_plan: Mapping[str, Any]) -> dict[str, Any]:
                 case["legacy_case_id"] = str(item.get("case_id") or f"v1-{idx}")
                 case["acquisition_uid"] = str(item.get("acquisition_uid") or f"acq-v1-{idx + 1:04d}-{mode}")
                 case["case_id"] = case_id
+                refs = reverse_index.get(item.get("case_id"), [])
+                if refs:
+                    normalized_index[case_id] = refs
                 case["edges"] = _normalize_wire_edges(case.get("edges"))
                 case["canonical_key_digest"] = digest
                 case["canonical_key"] = key
@@ -465,13 +517,13 @@ def normalize_plan(raw_plan: Mapping[str, Any]) -> dict[str, Any]:
                 case.setdefault("boundary", "device_kernel")
                 case.setdefault("split", "train")
                 normalized.append(case)
+        clean["reverse_index"] = normalized_index
 
     clean["sku"] = sku
     clean["soc_arch"] = soc_arch
     clean["cases"] = normalized
     clean.setdefault("cache_partition", "shared")
     clean.setdefault("stage", "s0_local")
-    clean.setdefault("world_size", 1)
     return clean
 
 
@@ -509,12 +561,15 @@ def _realized_node_ids(
         if len(tokens) == int(world_size):
             return tokens
     local_world = os.environ.get("LOCAL_WORLD_SIZE")
-    if local_world is not None:
+    if local_world and local_world.strip():
         try:
-            if int(local_world) >= int(world_size):
-                return [_local_node_token()] * max(1, int(world_size))
-        except ValueError:
-            pass
+            local_size = int(local_world)
+        except ValueError as exc:
+            raise ValueError(f"invalid_local_world_size_env:LOCAL_WORLD_SIZE={local_world!r}") from exc
+        if local_size < 1:
+            raise ValueError(f"invalid_local_world_size_env:LOCAL_WORLD_SIZE={local_world!r}")
+        if local_size >= int(world_size):
+            return [_local_node_token()] * max(1, int(world_size))
     return None
 
 
@@ -1110,6 +1165,7 @@ def _execute_measured_case(
     nominal_clock_mhz: float | None,
     baseline_clock_mhz: float | None,
     l2_bytes: int | None,
+    cann_version: str | None = None,
     deadline_monotonic: float | None = None,
     traced_intervals_provider: Callable[[Mapping[str, Any]], Sequence[Any] | None] | None = None,
     home: str | None = None,
@@ -1161,7 +1217,7 @@ def _execute_measured_case(
             reason=reason, run_id=run_id, home=home,
         )
         return blocked, [_outcome_row(blocked, env_id=env_id, plan_id=case.get("plan_id"), run_id=run_id, sku=case.get("sku"))], "blocked"
-    dtype = str(node.get("dtype") or case.get("dtype") or "bf16")
+    dtype = require_declared_dtype(node if "dtype" in node else case)
 
     flush_op = None
     if residency == "cold_hbm" and l2_bytes:
@@ -1435,6 +1491,13 @@ def _execute_measured_case(
         )
         if v is not None
     }
+    observation_case = {
+        **case, "hardware": key["sku"], "builder": key["bench_builder"],
+        "dtype": dtype, "shape": actual_shape,
+    }
+    if fabric_node is not None and "tier" in fabric_meta:
+        observation_case["implementation"] = key["upstream_abi"]
+        observation_case["layout"] = key["layouts"].get("input")
     raw_timing_rows = list(timing_rows(arm_timing))
     if req_timing_mode:
         filtered_rows = [item for item in raw_timing_rows if item[0] == req_timing_mode]
@@ -1495,7 +1558,7 @@ def _execute_measured_case(
             cache_status="measured",
             cold_coverage_verified=cold_verified,
             plan_id=case.get("plan_id") or campaign_id,
-            case={**case, "hardware": key.get("sku"), "builder": key.get("bench_builder"), "dtype": dtype, "shape": actual_shape},
+            case=observation_case,
             run_id=f"{run_id}.{capture_mode}.{mode_name}.t{trial_idx}",
             split=str(case.get("split") or "train"),
             boundary=str(case.get("boundary") or "device_kernel"),
@@ -1517,8 +1580,10 @@ def _execute_measured_case(
             collective_rendezvous=collective_rendezvous,
         )
         row["participating_ranks"] = part_ranks
+        row["timer_source"] = timer_source
         if fabric_node is not None:
             row.update(fabric_meta)
+            row["cann_version"] = cann_version
             row["group_ranks"] = list(part_ranks)
             row["group_size"] = len(part_ranks)
             if actual_payload is not None:
@@ -1527,7 +1592,6 @@ def _execute_measured_case(
             if case.get("hbm_bytes") is not None:
                 row["hbm_bytes"] = case["hbm_bytes"]
             row["latency_us"] = float(rep_us)
-            row["timer_source"] = timer_source
             if timer_source == "torch.npu.Event(enable_timing=True)" and qualified and mode_q:
                 row["device_completion_us"] = float(rep_us)
             if rank_lats:
@@ -2147,6 +2211,7 @@ def execute_campaign(
             nominal_clock_mhz=nominal_clock,
             baseline_clock_mhz=baseline_clock,
             l2_bytes=l2_bytes,
+            cann_version=clean_env.get("cann_version"),
             deadline_monotonic=deadline_monotonic if world_size == 1 else None,
             traced_intervals_provider=traced_intervals_provider,
             home=resolved_home,
@@ -2346,13 +2411,14 @@ def _emit(payload: Mapping[str, Any], output: str | None) -> None:
     sys.stdout.write(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
 
 
-def _run_plan_parser() -> argparse.ArgumentParser:
+def _run_plan_parser(*, require_path: bool = True) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="mindie-profiler bench run-plan",
         description="Execute a mindie-bench-plan/2 or /1 incrementally inside a version-fingerprinted campaign store.",
         allow_abbrev=False,
     )
-    parser.add_argument("--plan", required=True, help="input mindie-bench-plan/2 or /1 JSON")
+    if require_path:
+        parser.add_argument("--plan", required=True, help="sealed bench plan JSON or directory with one plan in SHA256SUMS")
     parser.add_argument("--campaign-dir", required=True, help="content-addressed campaign store directory")
     parser.add_argument("--stage", default=None, choices=("s0_local", "s1_joint", "auto"))
     parser.add_argument("--cache-partition", default=None, choices=CACHE_PARTITIONS)
@@ -2360,7 +2426,8 @@ def _run_plan_parser() -> argparse.ArgumentParser:
     parser.add_argument("--va-commit", default=None, help="explicit vllm-ascend revision override")
     parser.add_argument("--allowed-phy-ids", default=None)
     parser.add_argument("--l2-mib", type=float, default=None)
-    parser.add_argument("--world-size", type=int, default=1)
+    parser.add_argument("--world-size", type=int)
+    parser.add_argument("--execution-mode", action="append", choices=DEFAULT_EXECUTION_MODES)
     parser.add_argument("--nnodes", type=int, default=None)
     parser.add_argument("--node-rank", type=int, default=None)
     parser.add_argument("--master-addr", default=None)
@@ -2391,14 +2458,14 @@ def _prepare_campaign_lease(args: argparse.Namespace) -> dict[str, Any] | None:
             args.master_addr = lease_overlay["master_addr"]
         if getattr(args, "master_port", None) is None and lease_overlay["master_port"] is not None:
             args.master_port = lease_overlay["master_port"]
-    args.nnodes = 1 if getattr(args, "nnodes", None) is None else int(args.nnodes)
-    args.node_rank = 0 if getattr(args, "node_rank", None) is None else int(args.node_rank)
-    args.master_addr = "127.0.0.1" if not getattr(args, "master_addr", None) else str(args.master_addr)
-    args.master_port = (
-        _DEFAULT_MASTER_PORT
-        if getattr(args, "master_port", None) is None
-        else int(args.master_port)
-    )
+    values = vars(args)
+    for field, default in (("nnodes", 1), ("node_rank", 0), ("master_port", _DEFAULT_MASTER_PORT)):
+        if values.get(field) is None:
+            try:
+                values[field] = int(os.environ.get(field.upper(), str(default)))
+            except ValueError as exc:
+                raise ProfilerUsageError(f"bench_invalid_launcher_value: {field.upper()}") from exc
+    args.master_addr = values.get("master_addr") or os.environ.get("MASTER_ADDR", "127.0.0.1")
     return lease_overlay
 
 
@@ -2429,11 +2496,27 @@ def _dry_run_campaign(plan: Mapping[str, Any], lease_overlay: Mapping[str, Any] 
     summary = {
         "schema": CAMPAIGN_SCHEMA, "status": "dry_run", "plan_id": plan.get("plan_id"),
         "plan_sha256": plan.get("plan_sha256"), "sku": plan.get("sku"),
-        "case_count": len(plan["cases"]), "cases": [{field: case[field] for field in fields} for case in plan["cases"]],
+        "case_count": len(plan["cases"]),
+        "cases": [
+            {**{field: case[field] for field in fields},
+             **({"work_flops": case["work_flops"]}
+                if case["canonical_key"]["bench_builder"] == "matmul" and "work_flops" in case else {})}
+            for case in plan["cases"]
+        ],
     }
     if lease_overlay is not None:
         summary["lease"] = lease_receipt_metadata(lease_overlay)
     return portable_receipt(summary, home=os.environ.get("HOME"))
+
+
+def host_memory_copy_smoke(size: int) -> dict[str, Any]:
+    data = bytes(size)
+    target = bytearray(size)
+    start_ns = time.perf_counter_ns()
+    target[:] = data
+    return {"status": "cpu_smoke", "backend": "cpu",
+            "measured_operation": "host_memory_copy", "input_bytes": size,
+            "host_elapsed_ns": time.perf_counter_ns() - start_ns, "qualified": False}
 
 
 def _execute_cli_plan_in_env(
@@ -2442,20 +2525,62 @@ def _execute_cli_plan_in_env(
     *,
     lease_overlay: Mapping[str, Any] | None = None,
 ) -> int:
-    rank = int(os.environ.get("RANK", "0"))
-    world = int(os.environ.get("WORLD_SIZE", str(getattr(args, "world_size", 1) or 1)))
+    declared_rank = plan.get("rank")
+    declared_world = plan.get("world_size")
+    explicit_world = vars(args).get("world_size")
+    launcher_world = os.environ.get("WORLD_SIZE")
+    # A local preview can inspect a gang receipt before any launcher world is assigned.
+    local_lease_preview = (
+        args.dry_run and lease_overlay is not None and launcher_world is None
+        and explicit_world is None and declared_world in (None, 1)
+    )
+    try:
+        rank = int(os.environ.get("RANK", str(0 if declared_rank is None else declared_rank)))
+        world = int(launcher_world if launcher_world is not None else explicit_world or declared_world or 1)
+    except ValueError as exc:
+        raise ProfilerUsageError("bench_invalid_launcher_rank_or_world_size") from exc
+    if (not 0 <= rank < world <= MAX_WORLD
+            or explicit_world is not None and explicit_world != world
+            or declared_world is not None and declared_world != world
+            or declared_rank is not None and declared_rank != rank
+            or not 0 <= args.node_rank < args.nnodes <= MAX_WORLD
+            or (not local_lease_preview and world % args.nnodes)):
+        raise ProfilerUsageError("bench_rank_world_or_node_mismatch")
+    if not 1 <= args.master_port <= 65535:
+        raise ProfilerUsageError("bench_master_port_invalid")
+    if args.l2_mib is not None and (not math.isfinite(args.l2_mib) or args.l2_mib <= 0):
+        raise ProfilerUsageError("bench_l2_mib_invalid")
+    CampaignStore(args.campaign_dir)
+    if vars(args).get("observations") is not None:
+        raise ProfilerUsageError("--observations is unsupported for campaign plans")
     active_stage = str(plan.get("stage") or "s0_local") if args.stage in (None, "auto") else args.stage
+    if active_stage not in SUBGRAPH_STAGES:
+        raise ProfilerUsageError(f"bench_stage_invalid: {active_stage}")
+    plan_partition = str(plan.get("cache_partition") or "shared")
+    effective_partition = str(args.cache_partition or plan_partition)
+    if plan_partition not in CACHE_PARTITIONS or effective_partition not in CACHE_PARTITIONS:
+        raise ProfilerUsageError("bench_cache_partition_invalid")
+    if plan_partition == "heldout" and effective_partition != "heldout":
+        raise ProfilerUsageError("bench_heldout_partition_override_forbidden")
+    modes = vars(args).get("execution_mode")
+    if modes:
+        cases = [case for case in plan["cases"] if case["capture_mode"] in modes]
+        if not cases:
+            raise ProfilerUsageError("bench_no_cases_match_execution_mode")
+        reverse_index = plan.get("reverse_index", {})
+        plan = {**plan, "cases": cases,
+                "reverse_index": {case["case_id"]: reverse_index.get(case["case_id"], []) for case in cases}}
     bench_stage("compile_plan", item=str(plan.get("plan_id") or ""))
     gang = _compile_campaign(plan, active_stage, world)
-    plan_rank = plan.get("rank")
-    is_rank_pinned_owner = (
-        plan_rank is not None and not isinstance(plan_rank, bool) and int(plan_rank) == rank
-    )
-    is_emitter = world <= 1 or rank == 0 or is_rank_pinned_owner
+    is_emitter = rank == 0 or plan.get("rank") == rank
     if args.dry_run:
-        if is_emitter:
-            _emit(_dry_run_campaign(plan, lease_overlay), args.output)
+        _emit({**_dry_run_campaign(plan, lease_overlay), "rank": rank, "world_size": world},
+              args.output if is_emitter else None)
         return 0
+    if args.nnodes > 1 and args.master_addr.strip().lower() in _LOOPBACK_HOSTS:
+        raise ProfilerUsageError(
+            "bench_multinode_master_addr_required: inter-node run-plan requires a non-loopback --master-addr"
+        )
     bench_stage("preflight_device", item=f"rank={rank}")
     if not args.allow_cpu_smoke:
         bootstrap_vllm_ascend_custom_op_env(allow_cpu_smoke=False)
@@ -2466,20 +2591,18 @@ def _execute_cli_plan_in_env(
         raise
     except (ImportError, OSError, RuntimeError) as exc:
         _dfx_trace.record_degraded("torch_npu_unavailable", f"{type(exc).__name__}: {exc}")
+        if args.allow_cpu_smoke and world == 1 and lease_overlay is None:
+            _emit({
+                "schema": CAMPAIGN_SCHEMA, **host_memory_copy_smoke(4096),
+                "plan_id": plan.get("plan_id"), "case_count": len(plan["cases"]), "rank": rank,
+            }, args.output)
+            return ExitCode.OK
         if is_emitter:
-            _emit({"schema": CAMPAIGN_SCHEMA, "status": "torch_npu_unavailable", "reason": str(exc)[:_REASON_LIMIT]}, args.output)
+            _emit({"schema": CAMPAIGN_SCHEMA, "status": "torch_npu_unavailable",
+                   "reason": str(exc)[:_REASON_LIMIT], "rank": rank}, args.output)
         return _EXIT_UNAVAIL
     from .abi import device_properties
     from .timing import admit_context, close_context
-
-    if int(args.nnodes) > 1 and str(args.master_addr or "").strip().lower() in _LOOPBACK_HOSTS:
-        raise ProfilerUsageError(
-            "bench_multinode_master_addr_required: inter-node run-plan requires a non-loopback --master-addr"
-        )
-    plan_partition = str(plan.get("cache_partition") or "shared")
-    effective_partition = str(args.cache_partition or plan_partition)
-    if plan_partition == "heldout" and effective_partition != "heldout":
-        raise ProfilerUsageError("bench_heldout_partition_override_forbidden")
 
     l2_bytes = int(args.l2_mib * MIB) if args.l2_mib is not None else resolve_l2_bytes(None, sku=str(plan.get("sku") or ""), torch_npu=torch_npu)
     context = admit_context(
@@ -2487,7 +2610,7 @@ def _execute_cli_plan_in_env(
         torch_npu=torch_npu,
         allowed_phy_ids=resolve_allowed_phy_ids(args.allowed_phy_ids),
         l2_bytes=l2_bytes,
-        allocate=bool(l2_bytes is not None and not args.allow_cpu_smoke),
+        allocate=l2_bytes is not None and not args.allow_cpu_smoke,
         allow_cpu_smoke=bool(args.allow_cpu_smoke),
     )
     context.update({"rank": rank, "world_size": world, "l2_bytes": l2_bytes})
@@ -2560,6 +2683,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     return _run_bench_cli(_load_and_execute_cli_plan, None, args, lease_overlay=lease_overlay)
 
 
+def run_campaign_plan_cli(raw_plan: Mapping[str, Any], argv: Sequence[str]) -> int:
+    """Run a planner-supplied wire plan through the same command preflight."""
+    args = _run_plan_parser(require_path=False).parse_args(argv)
+    try:
+        lease_overlay = _prepare_campaign_lease(args)
+    except LeaseReceiptError as exc:
+        print(f"mindie-profiler bench run-plan: {exc}", file=sys.stderr)
+        return LEASE_USAGE_EXIT_CODE
+    return _execute_cli_plan(normalize_plan(raw_plan), args, lease_overlay=lease_overlay)
+
+
 def _load_and_execute_cli_plan(_plan, args, *, lease_overlay):
     bench_stage("compile_plan", item=args.plan)
     plan = load_campaign_plan(args.plan)
@@ -2585,9 +2719,12 @@ def _sku_alias_parser() -> argparse.ArgumentParser:
         description="Thin L0 preset CLI alias delegating 100% execution to campaign_runner.",
         allow_abbrev=False,
     )
-    parser.add_argument("--sku", default=DAV_2201)
+    sku_group = parser.add_mutually_exclusive_group()
+    sku_group.add_argument("positional_sku", nargs="?", metavar="sku")
+    sku_group.add_argument("--sku")
     parser.add_argument("--domain", type=int, action="append", default=None)
-    parser.add_argument("--dtype", action="append", default=None)
+    parser.set_defaults(dtype=BASE_DTYPES)
+    parser.add_argument("--dtype", action="append", dest="selected_dtypes")
     parser.add_argument("--campaign-dir", default=".mindie-bench-campaign")
     parser.add_argument("--cache-partition", default=None, choices=CACHE_PARTITIONS)
     parser.add_argument("--training-manifest", default=None)
@@ -2612,18 +2749,19 @@ def main_sku(argv: Sequence[str] | None = None) -> int:
     except LeaseReceiptError as exc:
         print(f"mindie-profiler bench sku: {exc}", file=sys.stderr)
         return LEASE_USAGE_EXIT_CODE
-    plan = build_l0_plan(sku=args.sku, domains=args.domain, dtypes=args.dtype)
-    if args.limit is not None:
-        if args.limit < 0:
-            raise ProfilerUsageError("bench_limit_invalid")
-        sliced = plan["cases"][: args.limit]
-        plan = seal_payload(
-            {**plan, "cases": sliced, "reverse_index": {c["case_id"]: [] for c in sliced}},
-            "plan_sha256",
-        )
+    if args.limit is not None and args.limit <= 0:
+        raise ProfilerUsageError("bench_limit_invalid")
+    sku_label = args.sku or args.positional_sku or DAV_2201
+    sku = sku_label if sku_label == DAV_2201 else resolve_hardware_sku(sku_label)
+    plan = build_l0_plan(sku=sku, domains=args.domain, dtypes=args.selected_dtypes or args.dtype)
+    world = int(os.environ.get("WORLD_SIZE", "1"))
+    cases = plan["cases"][: args.limit]
+    plan = seal_payload(
+        {**plan, "world_size": world, "cases": cases, "reverse_index": {c["case_id"]: [] for c in cases}},
+        "plan_sha256",
+    )
     normalized = normalize_plan(plan)
     args.stage = "s0_local"
-    args.world_size = 1
     return _execute_cli_plan(normalized, args, lease_overlay=lease_overlay)
 
 
@@ -2753,6 +2891,7 @@ def load_subgraph_plan(path: str | Path) -> dict[str, Any]:
         raise ProfilerUsageError(f"bench_subgraph_plan_invalid: {exc}") from exc
     if not isinstance(payload, Mapping):
         raise ProfilerUsageError("bench_subgraph_plan_invalid: expected an object")
+    _verify_and_strip_plan(payload)
     return validate_subgraph_plan(payload)
 
 
@@ -2792,27 +2931,24 @@ def run_subgraph_plan(
     runtime: Any = None,
     protocol: MeasurementProtocol | None = None,
     executor: OperatorExecutor | None = None,
-    observations: Any = None,
+    observations: ObservationJournal | str | Path | None = None,
     run_id: str | None = None,
 ) -> dict[str, Any]:
     """Execute every planned case of a v1 subgraph plan through the shared runtime."""
     stage = str(plan["stage"])
     cases = [_normalize_v1_residency(case) for case in plan["cases"]]
     records: list[dict[str, Any]] = []
-    journal = (
-        None
-        if observations is None
-        else observations
-        if hasattr(observations, "append")
-        else ObservationJournal(observations)
-    )
+    if observations is None or isinstance(observations, ObservationJournal):
+        journal = observations
+    else:
+        journal = ObservationJournal(observations)
     context = (getattr(executor, "context", None) or {}) if executor is not None else {}
     if isinstance(context, dict):
         _calibrate_context_blocker(context, auto_unit_op=True)
     context_rank = context.get("rank")
     identity = run_id or f"{plan.get('plan_id') or 'subgraph'}-{uuid.uuid4().hex[:_RUN_SUFFIX_CHARS]}"
     gang = getattr(runtime, "gang", None)
-    for index, (case,) in enumerate(bench_cases(zip(cases, strict=False), len(cases))):
+    for index, (case,) in enumerate(bench_cases(((case,) for case in cases), len(cases))):
         if stage == "s0_local" and (
             case.get("stage") == "s1_joint" or case.get("kind") == "fabric"
         ):
@@ -2917,7 +3053,7 @@ def _subgraph_parser() -> argparse.ArgumentParser:
         description="Replay exported S0 local chains or S1 joined subgraphs via campaign_runner.",
         allow_abbrev=False,
     )
-    parser.add_argument("--plan", required=True, help="exported subgraph plan JSON")
+    parser.add_argument("--plan", required=True, help="exported subgraph plan JSON or directory with one plan in SHA256SUMS")
     parser.add_argument("--stage", default=None, choices=SUBGRAPH_STAGES, help="override plan stage")
     parser.add_argument(
         "--execution-mode", action="append", default=None, choices=SUBGRAPH_EXECUTION_MODES
@@ -2994,20 +3130,16 @@ def main_subgraph(argv: Sequence[str] | None = None) -> int:
         return LEASE_USAGE_EXIT_CODE
     raw = _load_raw_plan_json(args.plan)
     is_v2 = str(raw.get("schema") or "") == PLAN_V2_SCHEMA
-    if is_v2:
+    if is_v2 or args.campaign_dir:
+        if not is_v2:
+            _verify_and_strip_plan(raw)
+            validate_subgraph_plan(raw)
         normalized = normalize_plan(raw)
         if args.stage:
             normalized["stage"] = args.stage
-        if args.execution_mode:
-            allowed_modes = set(args.execution_mode)
-            filtered = [c for c in normalized["cases"] if str(c.get("capture_mode") or "eager") in allowed_modes]
-            normalized = seal_payload(
-                {**normalized, "cases": filtered, "reverse_index": {c["case_id"]: normalized.get("reverse_index", {}).get(c["case_id"], []) for c in filtered}},
-                "plan_sha256",
-            )
         args.campaign_dir = args.campaign_dir or ".mindie-bench-campaign"
-        args.world_size = int(normalized.get("world_size") or 1)
         return _execute_cli_plan(normalized, args, lease_overlay=lease_overlay)
+    _verify_and_strip_plan(raw)
     plan = validate_subgraph_plan(raw)
     if args.stage:
         plan["stage"] = args.stage
@@ -3041,12 +3173,6 @@ def _run_v1_subgraph_in_env(
             args.output,
         )
         return _EXIT_ERR
-    if args.campaign_dir:
-        normalized = normalize_plan(plan)
-        if args.stage:
-            normalized["stage"] = args.stage
-        args.world_size = int(normalized.get("world_size") or 1)
-        return _execute_cli_plan_in_env(normalized, args, lease_overlay=lease_overlay)
     summary: dict[str, Any] = {
         "schema": SUBGRAPH_RUN_SCHEMA,
         "status": "dry_run",

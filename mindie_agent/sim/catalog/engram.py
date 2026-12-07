@@ -22,9 +22,9 @@
     topologies raise ``catalog_engram_heads_not_divisible``.
   * Requests and reverse responses conserve lookup counts.  Diagonal owner
     service is local, not a fabricated remote send.
-  * Device table gather reads packed rows (``mte2_bytes``) and writes BF16
-    responses (``mte3_bytes``); UVA host offload transfers packed rows over
-    H2D and writes BF16 responses on NPU without CPU dequantization.
+  * Device table gather reads packed rows (``mte2_bytes``) and writes activation-
+    precision responses (``mte3_bytes``); UVA host offload transfers packed rows
+    over H2D and writes responses on NPU without CPU dequantization.
   * Metadata/ID exchange (INT32 over EDP), EDP row exchange and TP gather are
     separate collectives with exact group axes.
 
@@ -36,16 +36,42 @@
 """
 from __future__ import annotations
 
-from dataclasses import replace
 import math
-from typing import Any, Sequence
+from collections.abc import Sequence
+from dataclasses import replace
+from types import MappingProxyType
 
-from mindie_agent.sim.catalog.ops import comm_op, compute_dtype_for, gemm_op, vector_op
-from mindie_agent.sim.schema.model_types import EngramSpec, QuantSpec
+from mindie_agent.sim.catalog.config import config_sequence, entry_value
+from mindie_agent.sim.catalog.ops import comm_op, gemm_op, vector_op, with_host_staging
+from mindie_agent.sim.catalog.projection_roles import parameter_node, tag_parameter_op
+from mindie_agent.sim.ir import op_enums
+from mindie_agent.sim.ir.bindings import DTypeCode
+from mindie_agent.sim.ir.domain_types import (
+    AxisName,
+    DTypeFlops,
+    OpFamilyId,
+    ParameterSelectorId,
+)
+from mindie_agent.sim.ir.op_contracts import OpPortContract, OpQuantContract, OpShardingContract
+from mindie_agent.sim.ir.op_execution_contracts import (
+    OpAttentionContract,
+    OpExecutionContract,
+    OpLoweringContract,
+    OpMemoryContract,
+    OpPointwiseContract,
+    OpTokenWorkContract,
+)
+from mindie_agent.sim.ir.provenance import OpaqueProvenance
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
-from mindie_agent.sim.schema.model import ModelSpec
+from mindie_agent.sim.schema.json_wire import JsonNull, is_wire_null, wire_integer
+from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
+from mindie_agent.sim.schema.model_types import EngramSpec, EngramTableSpec, QuantSpec
 from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.parallel import ParallelSpec
+from mindie_agent.sim.schema.physical_mechanisms import DEFAULT_CACHE_LINE_BYTES
+from mindie_agent.sim.schema.workload import RequestView
 
 #: Native V4.1 hash tensor dtype is INT32 (4 B/id, ``hash_state.py:99``).
 ENGRAM_HASH_ID_BYTES = 4
@@ -66,14 +92,14 @@ ENGRAM_TRANSFER_MODE_PINNED = "pinned_staging"
 ENGRAM_TRANSFER_MODE_UVA = "uva_gather"
 ENGRAM_PINNED_STAGING_RECIPE = "engram_cpu_decode_pinned_staging_h2d"
 ENGRAM_UVA_GATHER_RECIPE = "engram_uva_host_gather_h2d"
-_ENGRAM_TRANSFER_MODE_ALIASES = {
+_ENGRAM_TRANSFER_MODE_ALIASES = MappingProxyType({
     "pinned_staging": ENGRAM_TRANSFER_MODE_PINNED,
     "pinned": ENGRAM_TRANSFER_MODE_PINNED,
     "pinned_h2d": ENGRAM_TRANSFER_MODE_PINNED,
     "host_pinned": ENGRAM_TRANSFER_MODE_PINNED,
     "uva_gather": ENGRAM_TRANSFER_MODE_UVA,
     "uva": ENGRAM_TRANSFER_MODE_UVA,
-}
+})
 #: RMSNorm(hidden), RMSNorm(key), and channel-weighted dot reductions per branch.
 ENGRAM_GATE_REDUCTIONS = 3
 #: Elementwise ops per hidden element: h^2, k^2, qw*kw, h*(qw*kw), *k, gate*v, h+gate*v.
@@ -88,13 +114,37 @@ ENGRAM_CHANNEL_WEIGHT_TENSORS = 2
 MATMUL_FLOPS_PER_MAC = 2
 
 
-def _requests(views: Sequence[Any]) -> tuple[str, ...]:
+def _requests(views: Sequence[RequestView]) -> tuple[str, ...]:
     return tuple(view.request_id for view in views)
 
 
+def engram_table_parameter_id(table_id: int) -> str:
+    return parameter_node(f"engram_table_{table_id}", "engram_table", scope="engram").parameter_id
+
+
+def engram_lookup_traffic(
+    row_bytes: int, lookups: int | Sequence[int], *, no_dedup: bool,
+    cache_line_bytes: int = DEFAULT_CACHE_LINE_BYTES,
+) -> tuple[int, float]:
+    """Return charged row reads and cache-line bytes for random table lookups."""
+    if row_bytes < 1 or cache_line_bytes < 1:
+        raise ModelingError("engram_lookup_geometry_invalid")
+    if isinstance(lookups, int):
+        stride = math.gcd(row_bytes, cache_line_bytes)
+        offsets = range(0, cache_line_bytes, stride)
+        average = sum(math.ceil((offset + row_bytes) / cache_line_bytes) for offset in offsets) / len(offsets)
+        return lookups, lookups * average * cache_line_bytes
+    reads = lookups if no_dedup else tuple(dict.fromkeys(lookups, False))
+    lines = sum(
+        math.ceil((row_id * row_bytes % cache_line_bytes + row_bytes) / cache_line_bytes)
+        for row_id in reads
+    )
+    return len(reads), float(lines * cache_line_bytes)
+
+
 def _engram_shard_dims(
-    engram: EngramSpec, parallel: ParallelSpec, runtime: Any,
-    *, node_ranks: int | None = None,
+    engram: EngramSpec, parallel: ParallelSpec, runtime: Software,
+    *, node_ranks: Slot[int] = EMPTY_SLOT,
 ) -> tuple[int, int, int]:
     """Resolve ``(tp_size, edp_size, local_heads)`` and validate head divisibility.
 
@@ -106,26 +156,25 @@ def _engram_shard_dims(
     Otherwise ``edp`` spans the node-local DP x PCP shard group.
     """
     tp = max(1, int(parallel.tp))
-    dp_pcp = max(1, int(parallel.dp) * int(getattr(parallel, "pcp", 1) or 1))
-    meta = dict(getattr(runtime, "metadata", ()) or ())
-    cpu_offload = bool(getattr(runtime, "engram_cpu_offload", False))
-    v2_runner = meta.get("use_v2_model_runner", True) is not False
+    dp_pcp = max(1, int(parallel.dp) * int(parallel.pcp or 1))
+    cpu_offload = runtime.engram_cpu_offload
+    v2_runner = entry_value(runtime.metadata, "use_v2_model_runner").value_or(True) is not False
     if cpu_offload and dp_pcp > 1 and v2_runner:
         # Ascend MRV2 unconditionally forces shared host tables across DP/PCP
         # peers to eliminate per-step lookup collectives (ascend_config.py:826).
         dp_shared = True
     else:
-        dp_shared = bool(meta.get("engram_dp_shared_memory", False))
-    explicit_edp = meta.get("engram_dp_size")
+        dp_shared = bool(entry_value(runtime.metadata, "engram_dp_shared_memory").value_or(False))
+    explicit_edp = entry_value(runtime.metadata, "engram_dp_size")
     if dp_shared:
         edp = 1
-    elif explicit_edp is not None:
-        edp = max(1, int(explicit_edp))
+    elif explicit_edp.present:
+        edp = max(1, wire_integer(explicit_edp.value, "engram_dp_size"))
     else:
-        raw_node_ranks = node_ranks if node_ranks is not None else meta.get("ranks_per_node")
-        if raw_node_ranks is not None and int(raw_node_ranks) > 0:
-            replica = tp * max(1, int(getattr(parallel, "pp", 1) or 1))
-            rpn = int(raw_node_ranks)
+        raw_node_ranks = node_ranks.value if node_ranks.present else entry_value(runtime.metadata, "ranks_per_node").value_or(0)
+        rpn = wire_integer(raw_node_ranks, "ranks_per_node")
+        if rpn > 0:
+            replica = tp * max(1, int(parallel.pp or 1))
             edp = math.gcd(dp_pcp, rpn // replica) if rpn % replica == 0 else 1
         else:
             edp = dp_pcp
@@ -136,64 +185,42 @@ def _engram_shard_dims(
     return tp, edp, heads // num_shards
 
 
-def _edp_group_metadata(
-    edp: int, parallel: ParallelSpec,
-) -> tuple[tuple[str, Any], ...]:
-    """Resolve exact ``Topology.groups`` axis and width metadata for the EDP group."""
+def _edp_sharding(edp: int, parallel: ParallelSpec) -> OpShardingContract:
+    """Select the exact rank group for the effective Engram DP width."""
     if edp <= 1:
-        return (("group_axis", "local"),)
-    dp = max(1, int(parallel.dp))
-    pcp = max(1, int(getattr(parallel, "pcp", 1) or 1))
+        return OpShardingContract(group_axis=Slot.of(AxisName("local")))
+    dp = max(1, parallel.dp)
+    pcp = max(1, parallel.pcp)
     edp_pcp = math.gcd(edp, pcp)
     edp_dp = max(1, edp // edp_pcp)
     if edp_dp == 1 and edp_pcp > 1:
-        if edp_pcp == pcp:
-            return (("group_axis", "pcp"), ("comm_group_size", edp))
-        return (
-            ("group_axis", "dcp_pcp"),
-            ("dcp_pcp_factor", edp_pcp),
-            ("comm_group_size", edp),
-        )
-    if edp_pcp == 1 and edp_dp > 1:
-        if edp_dp == dp:
-            return (("group_axis", "dp"), ("comm_group_size", edp))
-        return (
-            ("group_axis", "dcp_dp"),
-            ("dcp_dp_width", edp_dp),
-            ("comm_group_size", edp),
-        )
-    return (
-        ("group_axis", "cp"),
-        ("dcp_tp_gather", 1),
-        ("dcp_pcp_factor", edp_pcp),
-        ("dcp_dp_width", edp_dp),
-        ("comm_group_size", edp),
-    )
+        axis = "pcp" if edp_pcp == pcp else "dcp_pcp"
+    elif edp_pcp == 1 and edp_dp > 1:
+        axis = "dp" if edp_dp == dp else "dcp_dp"
+    else:
+        axis = "cp"
+    return OpShardingContract(group_axis=Slot.of(AxisName(axis)), comm_group_size=Slot.of(edp),
+                              dp=Slot.of(edp_dp), pcp=Slot.of(edp_pcp))
 
 
-def _resolve_rotation_block_size(engram: EngramSpec, model: ModelSpec, runtime: Any) -> int:
+def _resolve_rotation_block_size(engram: EngramSpec, model: ModelSpec, runtime: Software) -> int:
     """Return declared QuaRot inverse-rotation block size (0 when unrotated)."""
-    meta = dict(getattr(runtime, "metadata", ()) or ())
-    if meta.get("engram_rotation_block_size") is not None:
-        return max(0, int(meta["engram_rotation_block_size"]))
+    rotation = entry_value(runtime.metadata, "engram_rotation_block_size")
+    if rotation.present and not is_wire_null(rotation.value):
+        return max(0, wire_integer(rotation.value, "engram_rotation_block_size"))
     src = dict(engram.source)
     if src.get("rotation_block_size") is not None:
         return max(0, int(src["rotation_block_size"]))
-    facts = dict(getattr(model, "catalog_facts", ()) or ())
+    facts = dict(model.catalog_facts or ())
     if facts.get("engram_rotation_block_size") is not None:
-        return max(0, int(facts["engram_rotation_block_size"]))
+        return max(0, wire_integer(facts["engram_rotation_block_size"], "engram_rotation_block_size"))
     return 0
 
 
-def _resolve_engram_transfer_mode(engram: EngramSpec, runtime: Any) -> str:
+def _resolve_engram_transfer_mode(engram: EngramSpec, runtime: Software) -> str:
     """Resolve explicit host-offload transfer mode (``pinned_staging`` vs ``uva_gather``)."""
-    meta = dict(getattr(runtime, "metadata", ()) or ())
-    raw = meta.get("engram_transfer_mode")
-    if raw is None:
-        src = dict(getattr(engram, "source", ()) or ())
-        raw = src.get("transfer_mode")
-    if raw is None:
-        return ENGRAM_TRANSFER_MODE_PINNED
+    declared = entry_value(runtime.metadata, "engram_transfer_mode")
+    raw = declared.value_or(entry_value(engram.source, "transfer_mode").value_or(ENGRAM_TRANSFER_MODE_PINNED))
     norm = str(raw).strip().lower()
     mode = _ENGRAM_TRANSFER_MODE_ALIASES.get(norm)
     if mode is None:
@@ -202,23 +229,22 @@ def _resolve_engram_transfer_mode(engram: EngramSpec, runtime: Any) -> str:
 
 
 def _lower_engram_table(
-    *, prefix: str, table: Any, engram: EngramSpec, plan: Any, stage: int,
+    *, prefix: str, table: EngramTableSpec, engram: EngramSpec, plan: LayerPlan, stage: int,
     deps: str, parallel: ParallelSpec, mode: str, padded_tokens: int,
-    requests: tuple[str, ...], runtime: Any, response_row_bytes: float,
-    node_ranks: int | None = None, edp_slot_tokens: int | None = None,
+    requests: tuple[str, ...], runtime: Software, response_dtype: str,
+    node_ranks: Slot[int] = EMPTY_SLOT, edp_slot_tokens: Slot[int] = EMPTY_SLOT,
 ) -> tuple[list[OpSpec], str]:
     """[Cohesive-Pipeline] Lower one Engram table's query, EDP ID gather, local gather, EDP alltoall and TP gather."""
     tp, edp, local_heads = _engram_shard_dims(engram, parallel, runtime, node_ranks=node_ranks)
     tokens = max(0, int(padded_tokens))
-    meta = dict(getattr(runtime, "metadata", ()) or ())
-    raw_slot = edp_slot_tokens if edp_slot_tokens is not None else meta.get("engram_edp_slot_tokens")
-    slot = max(tokens, int(raw_slot)) if (edp > 1 and raw_slot is not None) else tokens
+    raw_slot = edp_slot_tokens.value if edp_slot_tokens.present else entry_value(runtime.metadata, "engram_edp_slot_tokens").value_or(0)
+    slot = max(tokens, wire_integer(raw_slot, "engram_edp_slot_tokens")) if edp > 1 else tokens
     lookups = tokens * engram.lookups_per_token_per_table
     slot_lookups = slot * engram.lookups_per_token_per_table
     # Each rank embeds ``edp * slot`` gathered rows for its ``local_heads``
     # columns, conserving ``edp * slot * (heads // (tp * edp)) == slot * (heads // tp)``.
     local_lookups = (slot * edp) * local_heads
-    ngram_orders = max(1, int(engram.max_ngram) - 1)
+    response_row_bytes = float(engram.width) * dtype_bytes(response_dtype)
     num_query_rows = max(1, len(requests))
     req_search_steps = max(1, (max(2, num_query_rows + 1) - 1).bit_length())
     query_vec_ops = (
@@ -241,48 +267,48 @@ def _lower_engram_table(
     query = vector_op(
         op_id=f"{prefix}.engram_query_t{table.table_id}", deps=(deps,),
         stage=stage, layer=plan.index, requests=requests,
-        elements=lookups, ops_per_element=0.0, vector_ops_override=query_vec_ops,
-        dtype="int64", read_bytes_override=query_read_bytes,
-        write_bytes_override=query_write_bytes,
+        elements=lookups, ops_per_element=0.0, vector_ops_override=Slot.of(query_vec_ops),
+        dtype="int64", read_bytes_override=Slot.of(query_read_bytes),
+        write_bytes_override=Slot.of(query_write_bytes),
         family="engram_query", phase=mode, recipe="catalog_engram_query",
         semantic_family="engram_ngram_query_construction",
-        shape=(tokens, engram.lookups_per_token_per_table),
-        metadata=(("table_id", table.table_id), ("max_ngram", engram.max_ngram),
-                  ("heads", engram.heads), ("ngram_orders", ngram_orders),
-                  ("block_t", ENGRAM_HASH_BLOCK_T),
-                  ("launch_count", ENGRAM_HASH_KERNEL_COUNT),
-                  ("num_query_rows", num_query_rows),
-                  ("hash_int64_modulo", True),
-                  ("hash_output_bytes", ENGRAM_HASH_OUTPUT_BYTES),
-                  ("no_dedup", engram.no_dedup),
-                  ("lookups", lookups), ("local_lookups", local_lookups),
-                  ("lookup_id_bytes", ENGRAM_HASH_ID_BYTES)),
+        shape=Slot.of((tokens, engram.lookups_per_token_per_table)),
+        provenance=OpaqueProvenance.from_pairs((("max_ngram", str(engram.max_ngram)), ("no_dedup", str(engram.no_dedup)),)),
+        execution=OpExecutionContract(token_work=OpTokenWorkContract(table_id=Slot.of(table.table_id), lookups=Slot.of(lookups)), attention=OpAttentionContract(heads=Slot.of(engram.heads)), lowering=OpLoweringContract(launch_count=Slot.of(ENGRAM_HASH_KERNEL_COUNT))),
     )
     # ``gather_engram_hashes`` gathers INT32 hashes over the EDP group once
     # across all tables; each table bills its own [slot, heads] INT32 slice.
     id_exchange_bytes = (
         float(slot_lookups * ENGRAM_HASH_ID_BYTES * (edp - 1)) if edp > 1 else 0.0
     )
-    edp_axis_meta = _edp_group_metadata(edp, parallel)
+    edp_sharding = _edp_sharding(edp, parallel)
+    table_work = OpTokenWorkContract(table_id=Slot.of(table.table_id))
     id_exchange = comm_op(
         op_id=f"{prefix}.engram_ids_t{table.table_id}", deps=(query.op_id,),
         stage=stage, layer=plan.index, requests=requests,
         family="engram_ids", phase=mode, recipe="catalog_engram_node_exchange",
+        dtype="int32",
         link_bytes=id_exchange_bytes,
         shape=(slot * edp, engram.lookups_per_token_per_table),
-        metadata=(("table_id", table.table_id),
-                  ("diagonal_is_local", True),
-                  ("owner_scope", "engram_dp_group"),
-                  *edp_axis_meta,
-                  ("edp_size", edp),
-                  ("edp_slot_tokens", slot),
-                  ("tp_size", tp),
-                  ("request_count_conserved", slot_lookups)),
+        sharding=edp_sharding,
+        execution=OpExecutionContract(token_work=table_work),
     )
     table_ops: list[OpSpec] = [query, id_exchange]
-    cpu_offload = bool(getattr(runtime, "engram_cpu_offload", False))
+    cpu_offload = runtime.engram_cpu_offload
     transfer_mode = _resolve_engram_transfer_mode(engram, runtime) if cpu_offload else "device_hbm"
-    packed_bytes = float(local_lookups) * engram.row_bytes
+    table_ids = entry_value(runtime.metadata, "engram_lookup_ids").value_or(JsonNull.NULL)
+    raw_ids = table_ids.get(str(table.table_id), JsonNull.NULL) if isinstance(table_ids, dict) else JsonNull.NULL
+    ids = None if is_wire_null(raw_ids) else tuple(
+        wire_integer(row, "engram_lookup_ids") for row in config_sequence(raw_ids, "engram_lookup_ids")
+    )
+    if ids is not None and (len(ids) != local_lookups or any(not 0 <= row_id < table.rows for row_id in ids)):
+        raise ModelingError("engram_lookup_ids_do_not_match_local_geometry")
+    charged_lookups, read_bytes = engram_lookup_traffic(
+        int(engram.row_bytes), local_lookups if ids is None else ids, no_dedup=engram.no_dedup,
+        cache_line_bytes=wire_integer(entry_value(runtime.metadata, "engram_cache_line_bytes").value_or(DEFAULT_CACHE_LINE_BYTES),
+                                      "engram_cache_line_bytes"),
+    )
+    packed_bytes = local_lookups * engram.row_bytes
     output_bytes = float(local_lookups) * response_row_bytes
     gather_deps = (id_exchange.op_id,)
     if cpu_offload and packed_bytes > 0.0:
@@ -300,22 +326,17 @@ def _lower_engram_table(
             requests=requests, family="engram_rh2d", phase=mode,
             recipe=host_recipe,
             elements=0, ops_per_element=0.0, dtype="bf16",
-            shape=(local_lookups, engram.width),
-            read_bytes_override=0.0, write_bytes_override=0.0,
-            metadata=(
-                ("resource_work", {
-                    "host_memory": packed_bytes,
-                    "host_vector": float(local_lookups) if pinned_copy else 0.0,
-                    "h2d": packed_bytes,
-                }),
-                ("transfer_mode", transfer_mode),
-                ("pinned_copy_issued", pinned_copy),
-                ("origin_memory", "host"),
-                ("host_origin_required", True),
-                ("storage_mode", engram.storage_mode),
-                ("table_id", table.table_id),
-                ("local_lookups", local_lookups),
+            shape=Slot.of((local_lookups, engram.width)),
+            read_bytes_override=Slot.of(0.0), write_bytes_override=Slot.of(0.0),
+            execution=OpExecutionContract(
+                token_work=replace(table_work, charged_lookups=Slot.of(charged_lookups)),
+                memory=OpMemoryContract(storage_mode=Slot.of(op_enums.parse_storage_mode(engram.storage_mode))),
+
             ),
+        )
+        host = with_host_staging(
+            host, host_read_bytes=read_bytes, transfer_bytes=packed_bytes,
+            host_vector_ops=float(charged_lookups) if pinned_copy else 0.0,
         )
         table_ops.append(host)
         gather_deps = (host.op_id,)
@@ -332,99 +353,95 @@ def _lower_engram_table(
         dtype=device_dtype, family="engram_gather", phase=mode,
         recipe="catalog_engram_device_gather",
         semantic_family="engram_device_table_gather_dequant",
-        read_bytes_override=0.0 if cpu_offload else packed_bytes,
-        write_bytes_override=output_bytes,
-        shape=(local_lookups, engram.width),
-        metadata=(("table_id", table.table_id),
-                  ("storage_mode", engram.storage_mode),
-                  ("transfer_mode", transfer_mode),
-                  ("storage_row_bytes", engram.row_bytes),
-                  ("response_bytes_per_lookup", response_row_bytes),
-                  ("index_bytes_per_lookup", ENGRAM_HASH_ID_BYTES),
-                  ("storage_and_response_distinct", True),
-                  ("local_heads", local_heads),
-                  ("local_lookups", local_lookups),
-                  ("device_table_row_bytes", 0.0 if cpu_offload else engram.row_bytes)),
+        read_bytes_override=Slot.of(0.0 if cpu_offload else read_bytes),
+        write_bytes_override=Slot.of(output_bytes),
+        shape=Slot.of((local_lookups, engram.width)),
+        quant_contract=OpQuantContract(output_format=Slot.of(op_enums.parse_numeric_format(response_dtype))),
+        sharding=OpShardingContract(local_heads=Slot.of(local_heads)),
+        execution=OpExecutionContract(token_work=OpTokenWorkContract(table_id=Slot.of(table.table_id), charged_lookups=Slot.of(charged_lookups), parameter_id=Slot.of(ParameterSelectorId(engram_table_parameter_id(table.table_id)))), memory=OpMemoryContract(storage_mode=Slot.of(op_enums.parse_storage_mode(engram.storage_mode)), random_row_cache_line_bytes=Slot.of(read_bytes)), lowering=OpLoweringContract(linear_role=Slot.of(OpFamilyId('embedding')))),
     )
-    table_ops.append(gather)
-    broadcast_deps = (gather.op_id,)
+    table_ops.append(tag_parameter_op(gather, scope="engram"))
+    response_deps = (gather.op_id,)
     if edp > 1:
         edp_exchange = comm_op(
             op_id=f"{prefix}.engram_response_t{table.table_id}",
             deps=(gather.op_id,), stage=stage, layer=plan.index,
             requests=requests, family="alltoall", phase=mode,
             recipe="catalog_engram_dp_exchange",
+            dtype=response_dtype,
             link_bytes=float(output_bytes * (edp - 1) / edp),
             shape=(local_lookups, engram.width),
-            metadata=(("table_id", table.table_id),
-                      ("scope", "engram_dp_group"),
-                      *edp_axis_meta,
-                      ("edp_slot_tokens", slot),
-                      ("diagonal_is_local", True),
-                      ("response_count_conserved", local_lookups)),
+            sharding=edp_sharding,
+            execution=OpExecutionContract(token_work=table_work),
         )
         table_ops.append(edp_exchange)
-        broadcast_deps = (edp_exchange.op_id,)
-    broadcast = comm_op(
+        response_deps = (edp_exchange.op_id,)
+    # Each TP rank contributes its distinct head shard to the reconstruction.
+    # The EDP exchange uses uniform slots, including padding on short replicas.
+    gather_rows = local_lookups * tp
+    tp_gather = comm_op(
         op_id=f"{prefix}.engram_broadcast_t{table.table_id}",
-        deps=broadcast_deps, stage=stage, layer=plan.index,
-        requests=requests, family="engram_broadcast", phase=mode,
-        recipe="catalog_engram_tp_broadcast",
-        link_bytes=(
-            float(lookups * response_row_bytes * (tp - 1) / tp) if tp > 1 else 0.0
+        deps=response_deps, stage=stage, layer=plan.index,
+        requests=requests, family="allgather" if tp > 1 else "engram_broadcast", phase=mode,
+        recipe="catalog_engram_tp_gather" if tp > 1 else "catalog_engram_tp_broadcast",
+        dtype=response_dtype,
+        link_bytes=output_bytes * (tp - 1),
+        shape=(gather_rows, engram.width),
+        ports=OpPortContract(
+            input_shape=Slot.of((local_lookups, engram.width)),
+            output_shape=Slot.of((gather_rows, engram.width)),
         ),
-        shape=(lookups, engram.width),
-        metadata=(("table_id", table.table_id), ("scope", "tp_group"),
-                  ("group_axis", "tp" if tp > 1 else "local"),
-                  *((("comm_group_size", tp),) if tp > 1 else ()),
-                  ("response_count_conserved", lookups)),
+        sharding=OpShardingContract(
+            group_axis=Slot.of(AxisName("tp" if tp > 1 else "local")),
+            comm_group_size=Slot.of(tp) if tp > 1 else EMPTY_SLOT,
+        ),
+        execution=OpExecutionContract(token_work=table_work),
     )
-    table_ops.append(broadcast)
-    return table_ops, broadcast.op_id
+    table_ops.append(tp_gather)
+    return table_ops, tp_gather.op_id
 
 
 def lower_engram(
-    *, prefix: str, plan: Any, stage: int, deps: str, model: ModelSpec,
+    *, prefix: str, plan: LayerPlan, stage: int, deps: str, model: ModelSpec,
     parallel: ParallelSpec, quant: QuantSpec, mode: str, padded_tokens: int,
-    views: Sequence[Any], runtime: Any, node_ranks: int | None = None,
-    edp_slot_tokens: int | None = None,
+    views: Sequence[RequestView], runtime: Software, node_ranks: Slot[int] = EMPTY_SLOT,
+    edp_slot_tokens: Slot[int] = EMPTY_SLOT,
 ) -> tuple[list[OpSpec], str]:
-    engram = model.engram
-    if engram is None:
+    if not model.engram.present:
         raise ModelingError(f"catalog_engram_missing:layer{plan.index}")
+    engram = model.engram.value
     from mindie_agent.sim.catalog.qwen4_exp import is_qwen4_exp_ple, lower_ple
-    if is_qwen4_exp_ple(engram):
+    if is_qwen4_exp_ple(model.engram):
         return lower_ple(prefix=prefix, plan=plan, stage=stage, deps=deps, model=model,
                          parallel=parallel, quant=quant, mode=mode,
-                         padded_tokens=padded_tokens, views=views, runtime=runtime)
+                         padded_tokens=padded_tokens, views=views, runtime=Slot.of(runtime))
     engram.validate()
     ops: list[OpSpec] = []
     requests = _requests(views)
     tokens = max(0, int(padded_tokens))
     h = model.hidden_size
     hc_mult = plan.hc_mult or 1
-    elem_bytes = dtype_bytes(model.activation_dtype)
-    response_row_bytes = float(engram.width) * elem_bytes
     response_lists: list[str] = []
     for table in engram.tables:
         if table.layer_id != plan.index:
             continue
-        table_ops, broadcast_id = _lower_engram_table(
+        table_ops, response_id = _lower_engram_table(
             prefix=prefix, table=table, engram=engram, plan=plan, stage=stage,
             deps=deps, parallel=parallel, mode=mode, padded_tokens=tokens,
-            requests=requests, runtime=runtime, response_row_bytes=response_row_bytes,
+            requests=requests, runtime=runtime, response_dtype=model.activation_dtype,
             node_ranks=node_ranks, edp_slot_tokens=edp_slot_tokens,
         )
         ops.extend(table_ops)
-        response_lists.append(broadcast_id)
+        response_lists.append(response_id)
     if not response_lists:
         raise ModelingError(f"catalog_engram_table_not_at_layer:{plan.index}")
     join = comm_op(
         op_id=f"{prefix}.engram_response_join", deps=tuple(response_lists),
         stage=stage, layer=plan.index, requests=requests, family="barrier",
         phase=mode, recipe="catalog_engram_reverse_matrix_join",
+        dtype=model.activation_dtype,
         link_bytes=0.0, shape=(tokens, engram.columns_per_table * engram.width),
-        metadata=(("reverse_count_matrix", True), ("tables", len(response_lists))),
+        execution=OpExecutionContract(token_work=OpTokenWorkContract(tables=Slot.of(len(response_lists)))),
     )
     ops.append(join)
     # Native Engram gate: one WKV projection per table, optional FP32 QuaRot
@@ -440,13 +457,13 @@ def lower_engram(
             n=(hc_mult + 1) * h, k=engram.columns_per_table * engram.width,
             quant=quant, category="engram_gate", phase=mode, family="gemm",
             semantic_family="engram_gate_projection",
-            metadata=(("table_id", table.table_id),
-                      ("runtime_dtype", compute_dtype_for(quant, "engram_gate")[0]),
-                      ("source_dtype", quant.source_format_for("engram_gate"))),
+            quant_contract=OpQuantContract(source_dtype=Slot.of(DTypeCode(quant.source_format_for('engram_gate')))),
+            execution=OpExecutionContract(token_work=OpTokenWorkContract(table_id=Slot.of(table.table_id))),
         )
         ops.append(gate)
         gate_ids.append(gate.op_id)
     branch_rows = tokens * hc_mult
+    elem_bytes = dtype_bytes(model.activation_dtype)
     apply_deps: tuple[str, ...] = tuple(gate_ids) + (deps,)
     rot_block = _resolve_rotation_block_size(engram, model, runtime)
     if rot_block > 0 and branch_rows > 0:
@@ -466,12 +483,8 @@ def lower_engram(
             deps=(deps,), dtype="fp32", flops=rot_flops,
             hbm_bytes=rot_read + rot_write, mte2_bytes=rot_read, mte3_bytes=rot_write,
             recipe="catalog_engram_quarot_inverse",
-            matrix_flops=(("fp32", rot_flops),),
-            metadata=(
-                ("semantic_family", "engram_quarot_inverse_rotation"),
-                ("rotation_block_size", rot_block),
-                ("hc_mult", hc_mult),
-            ),
+            matrix_flops_typed=(DTypeFlops(DTypeCode.FP32, rot_flops),),
+            execution=OpExecutionContract(lowering=OpLoweringContract(semantic_family=Slot.of(OpFamilyId('engram_quarot_inverse_rotation'))), pointwise=OpPointwiseContract(hc_mult=Slot.of(hc_mult))),
         )
         ops.append(rotate)
         apply_deps = (*apply_deps, rotate.op_id)
@@ -493,18 +506,16 @@ def lower_engram(
         op_id=f"{prefix}.engram_apply", deps=apply_deps,
         stage=stage, layer=plan.index, requests=requests,
         elements=branch_rows * h,
-        ops_per_element=0.0, vector_ops_override=apply_vec_ops,
+        ops_per_element=0.0, vector_ops_override=Slot.of(apply_vec_ops),
         dtype=model.activation_dtype, family="engram_apply",
         phase=mode, recipe="catalog_engram_gate_apply",
         semantic_family="engram_hyper_connection_gate",
-        read_bytes_override=apply_read, write_bytes_override=apply_write,
-        shape=(tokens, hc_mult, h),
-        metadata=(("consumer_width", h), ("hc_mult", hc_mult),
-                  ("fused_residual_add", True),
-                  ("channel_weight_params", ENGRAM_CHANNEL_WEIGHT_TENSORS * hc_mult * h)),
+        read_bytes_override=Slot.of(apply_read), write_bytes_override=Slot.of(apply_write),
+        shape=Slot.of((tokens, hc_mult, h)),
+        execution=OpExecutionContract(pointwise=OpPointwiseContract(hc_mult=Slot.of(hc_mult))),
     )
     ops.append(apply)
     return ops, apply.op_id
 
 
-__all__ = ["lower_engram"]
+__all__ = ("lower_engram",)

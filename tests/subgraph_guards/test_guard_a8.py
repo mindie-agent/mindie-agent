@@ -21,6 +21,7 @@ import pytest
 from mindie_agent.sim.backends.abi_registry import default_abi_registry
 from mindie_agent.sim.catalog.weights import stage_weight_bytes, stage_weight_decomposition
 from mindie_agent.sim.compose import resolve_case_contracts
+from mindie_agent.sim.ir.op_semantics import RotaryPositionalSemantics
 from mindie_agent.sim.model_catalog import ARCHITECTURE_PRESET_CATALOG, CONFIG_DIR, build_model_spec
 from mindie_agent.sim.prediction.capacity import Memory
 from mindie_agent.sim.prediction.topology import Topology
@@ -55,7 +56,7 @@ def _ops(case, **geometry):
 
 
 def _matrix_weights(ops):
-    return sum(dict(op.metadata)["packed_weight_bytes"] for op in ops if op.family == "gemm")
+    return sum(op.quant.packed_weight_bytes.value for op in ops if op.family == "gemm")
 
 
 def _attention_flops(ops):
@@ -124,7 +125,7 @@ def test_a8_dual_single_stream_geometry_and_full_attention():
             assert Counter(op.op_id.split(".")[2] for op in scores) == {"dual": 20, "single": 40}, (sku, stack)
             for op in scores:
                 assert op.local_shape == (SEQ, SEQ, HEADS, DIM), op.op_id
-                assert dict(op.metadata)["noncausal"], op.op_id
+                assert op.execution.attention.noncausal.value, op.op_id
                 assert op.flops == 4 * 2 * SEQ**2 * HIDDEN, f"{sku} {op.op_id} lost full square or CFG batch"
             for layer in range(60):
                 block = [op for op in ops if op.layer == layer]
@@ -133,8 +134,10 @@ def test_a8_dual_single_stream_geometry_and_full_attention():
                 modules = [op.local_shape for op in block if op.op_id.endswith(".adaln_projection")]
                 assert modules == ([(2, 6 * HIDDEN, HIDDEN)] * 2 if dual else [(2, 3 * HIDDEN, HIDDEN)]), (sku, layer)
                 rope, = [op for op in block if op.family == "rotary"]
-                assert dict(rope.metadata)["rope_axes"] == (16, 56, 56), rope.op_id
-                assert dict(rope.metadata)["rotated_tokens"] == IMAGE, rope.op_id
+                semantics = rope.semantics.value
+                assert isinstance(semantics, RotaryPositionalSemantics)
+                assert semantics.section_dims == (16, 56, 56), rope.op_id
+                assert rope.execution.attention.rotated_tokens.value == IMAGE, rope.op_id
                 assert rope.vector_ops == 5 * 2 * 2 * SEQ * HIDDEN + 6 * 2 * IMAGE * HIDDEN, rope.op_id
                 for op in (op for op in block if op.family == "gemm"):
                     m, n, k = op.local_shape
@@ -189,7 +192,6 @@ def test_a8_ulysses_and_ring_conserve_rank_traffic():
             assert sum(op.family == "attention_merge" for op in ops) == 21 * (ring - 1), (sku, ring)
             topology = Topology(case.machine, case.runtime.parallel)
             for op in (op for op in links if op.layer == 0):
-                meta = dict(op.metadata)
                 flows = tuple(topology.messages(op, 0, op.link_bytes))
                 assert sum(flow.useful_bytes for flow, _ in flows) == (
                     op.link_bytes * ulysses * ring
@@ -198,18 +200,19 @@ def test_a8_ulysses_and_ring_conserve_rank_traffic():
                     planes = 3 if op.op_id.endswith("qkv") else 1
                     payload = planes * 2 * SEQ // (ulysses * ring) * HIDDEN * 2
                     assert op.link_bytes == payload // ulysses * (ulysses - 1), op.op_id
-                    assert meta["comm_payload_bytes"] == payload, op.op_id
-                    assert registry.is_shipping_available(meta["abi_id"], arch, dtype_tuple=("bf16",)), op.op_id
+                    protocol = op.execution.transport.value.collective.value.protocol.value
+                    assert protocol.payload_bytes == payload, op.op_id
+                    assert registry.is_shipping_available(op.execution.lowering.abi_id.value, arch, dtype_tuple=("bf16",)), op.op_id
                 else:
                     assert op.link_bytes == 2 * 2 * SEQ // (ulysses * ring) * HIDDEN * 2, op.op_id
                     assert all(rounds == 1 for _, rounds in flows), op.op_id
-                    groups = topology.groups("ring", 0, 0, metadata=meta)
+                    groups = topology.groups("ring", 0, 0, sharding=op.sharding)
                     expected_peers = {rank: group[(i + 1) % ring] for group in groups for i, rank in enumerate(group)}
                     assert {flow.source: flow.destination for flow, _ in flows} == expected_peers, op.op_id
             if ring > 1:
                 merge = next(op for op in ops if op.family == "attention_merge")
                 assert registry.is_shipping_available(
-                    dict(merge.metadata)["abi_id"], arch, dtype_tuple=("bf16", "fp32", "fp32") * 2,
+                    merge.execution.lowering.abi_id.value, arch, dtype_tuple=("bf16", "fp32", "fp32") * 2,
                 ), (sku, merge.op_id)
 
 
@@ -250,7 +253,7 @@ def test_a8_cfg_dp_and_tp_keep_independent_axes():
             "dit.cfg_gather", "allgather", IMAGE * 64 * 2,
         ), sku
         assert gather.hbm_bytes == 0, sku
-        assert registry.is_shipping_available(dict(gather.metadata)["abi_id"], arch, dtype_tuple=(gather.dtype,)), sku
+        assert registry.is_shipping_available(gather.execution.lowering.abi_id.value, arch, dtype_tuple=(gather.dtype,)), sku
         guide, = [op for op in graph[0] if op.op_id == "dit.cfg_guidance"]
         assert guide.deps == (gather.op_id,), sku
         assert all(not op.link_bytes for op in sim.target_graphs(base, **geometry)[0]), sku
@@ -270,16 +273,15 @@ def test_a8_cfg_dp_and_tp_keep_independent_axes():
             reductions = [op for op in ops if op.link_bytes]
             assert Counter(op.family for op in reductions) == {"allreduce": 81}, sku
             assert registry.is_shipping_available(
-                dict(reductions[0].metadata)["abi_id"], arch, dtype_tuple=("bf16",),
+                reductions[0].execution.lowering.abi_id.value, arch, dtype_tuple=("bf16",),
             ), sku
             for op in reductions:
-                meta = dict(op.metadata)
-                assert meta["group_ranks"] == (2 * replica, 2 * replica + 1), op.op_id
+                assert op.sharding.group_ranks == (2 * replica, 2 * replica + 1), op.op_id
                 assert op.link_bytes == op.local_shape[0] * HIDDEN * 2, op.op_id
 
 
 def _matmul_query(case, op, version):
-    abi = op.precision_abi
+    abi = op.precision_abi.value
     m, n, k = op.local_shape
     dtype = "fp8_e4m3fn" if abi.linear_method == "mx_fp8" else abi.input_dtype
     scale_a, scale_w = abi.act_scale_dtype or "none", abi.weight_scale_dtype or "none"
@@ -288,14 +290,14 @@ def _matmul_query(case, op, version):
         "w8a8": ("per_token_int8", "per_channel_int8", (), ()),
         "mx_fp8": ("mx_fp8", "mx_fp8", (abi.act_group_size,), abi.weight_block[-1:]),
     }[abi.linear_method]
-    return AbiQueryKey(
+    return AbiQueryKey.create(
         soc_arch=case.machine.arch_family, sku_id=case.machine.sku,
-        abi_id=dict(op.metadata)["abi_id"], graph_motif="denoiser_linear", model_scope="target",
+        abi_id=op.execution.lowering.abi_id.value, graph_motif="denoiser_linear", model_scope="target",
         draft_quant_mode="none", pr_track="shipping",
-        operands=(OperandPortSig("x1", dtype, "ND", False, (m, k), quant[0], quant[2], scale_a, ()),
-                  OperandPortSig("x2", dtype, abi.weight_layout if quant[1] != "dense" else "ND",
+        operands=(OperandPortSig.create("x1", dtype, "ND", False, (m, k), quant[0], quant[2], scale_a, ()),
+                  OperandPortSig.create("x2", dtype, abi.weight_layout if quant[1] != "dense" else "ND",
                                  False, (k, n), quant[1], quant[3], scale_w, ())),
-        outputs=(OperandPortSig("y", abi.output_dtype, "ND", False, (m, n), "dense", (), "none", ()),),
+        outputs=(OperandPortSig.create("y", abi.output_dtype, "ND", False, (m, n), "dense", (), "none", ()),),
         rank_placement="local", world_size=1, comm_group_id="none", comm_domain_width=1, comm_dtype="none",
         reduction_kind="none", activation_kind="none", activation_params=(), has_bias=False, has_active_mask=False,
         dispatch_quant_mode=0, shared_experts_per_rank=0, top_k=0, moe_expert_num=0, qk_rope_head_dim=0,
@@ -323,10 +325,9 @@ def test_a8_shipping_abi_and_precision_on_every_profile():
                 for op in ops:
                     if op.layer not in {0, 20}:
                         continue
-                    meta = dict(op.metadata)
-                    labels = f"{op.op_id} {op.recipe} {meta.get('abi_id', '')}".lower()
+                    labels = f"{op.op_id} {op.recipe} {op.execution.lowering.abi_id.value_or('')}".lower()
                     assert not any(s in labels for s in ("cuda", "cublas", "nccl", "triton", "aiv/ccu")), labels
-                    if "abi_id" not in meta:
+                    if not op.execution.lowering.abi_id.present:
                         continue
                     if op.family == "gemm":
                         query = _matmul_query(case, op, version)
@@ -343,7 +344,7 @@ def test_a8_shipping_abi_and_precision_on_every_profile():
                             ), op.op_id
                     else:
                         assert registry.is_shipping_available(
-                            meta["abi_id"], arch, dtype_tuple=(op.dtype,) * 3,
+                            op.execution.lowering.abi_id.value, arch, dtype_tuple=(op.dtype,) * 3,
                         ), (sku, quant, op.op_id)
 
 
@@ -372,7 +373,7 @@ def test_a8_teacache_sparse_and_denoise_step_cost():
         assert _attention_flops(sp[0]) * 2 == _attention_flops(dense[0]), sku
         score, = [op for op in sp[0] if op.family == "attention"]
         assert default_abi_registry().is_shipping_available(
-            dict(score.metadata)["abi_id"], base.machine.arch_family, dtype_tuple=("bf16",) * 3,
+            score.execution.lowering.abi_id.value, base.machine.arch_family, dtype_tuple=("bf16",) * 3,
         ), sku
         assert _matrix_weights(sp[0]) == _matrix_weights(dense[0]), sku
         cost = sim.graph_costs(cached_case, cached, compact=True, isolated=False)

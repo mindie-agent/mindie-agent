@@ -37,6 +37,7 @@ import math
 import posixpath
 import re
 import sqlite3
+import sys
 import tarfile
 import time
 from contextlib import closing, contextmanager
@@ -467,7 +468,7 @@ def build_inventory(manifest: Mapping[str, Any], output: str | Path, *, timeout_
                 # Opening/enumerating a source can fail before ingest_source.
                 # Invalidate its stale members as well as any partial import.
                 _invalidate_source_archive(connection, path, str(exc))
-            print(f"inventory {index}/{len(paths)} {path.name}: {found} CSV export(s)", flush=True)
+            print(f"inventory {index}/{len(paths)} {path.name}: {found} CSV export(s)", file=sys.stderr, flush=True)
         summary = summarize(connection, output)
     summary.update({"db": str(db.resolve()), "source_files": len(paths), "failures": failures,
                     "source_actions": source_actions,

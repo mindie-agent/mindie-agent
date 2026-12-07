@@ -1,0 +1,596 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
+# MindIE is licensed under Mulan PSL v2.
+# You can use this software according to the terms and conditions of the Mulan PSL v2.
+# You may obtain a copy of Mulan PSL v2 at:
+#          http://license.coscl.org.cn/MulanPSL2
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+# See the Mulan PSL v2 for more details.
+
+"""Closed labels carried by operator declarations."""
+
+from __future__ import annotations
+
+from typing import Literal, TypeVar, get_args
+
+from .bindings import ModelingError
+
+_Token = TypeVar("_Token", bound=str)
+
+
+def _parse(raw: str, tokens: tuple[_Token, ...], domain: str) -> _Token:
+    for token in tokens:
+        if raw == token:
+            return token
+    raise ModelingError(f"invalid_{domain}:{raw!r}")
+
+AbiRole = Literal["input", "output", "weight", "operand", "parameter", "cache", "state", "scale", "bias", "producer", "consumer", "launch", "compute", "q", "k", "v", "query", "key", "value", "scratch", "workspace"]
+ActivationFusionMode = Literal["declared_onchip_handoff", "unfused_situ_eager_chain", "unfused_clipped_swiglu_eager_chain", "fused_clipped_swiglu", "fused_swiglu"]
+ActivationKind = Literal["none", "gelu", "gelu_new", "gelu_tanh", "gelu_pytorch_tanh", "quick_gelu", "silu", "situ", "swiglu", "clipped_swiglu", "geglu", "relu", "relu2", "sigmoid", "tanh", "squared_relu", "silu_and_mul", "swish", "swish_glu", "identity", "swiglu_clamped", "swigluoai", "swiglustep"]
+AttentionKind = Literal["mha", "gqa", "mqa", "mla", "dsa", "gdn", "kda", "linear", "full", "sliding_window", "sparse", "indexed", "latent", "diffusion", "vision"]
+AttentionViewKind = Literal["dense_paged_latent", "mixed_quant_shared_kv", "situ", "paged_gqa", "dense_gqa", "latent_mla", "transpose_batchmatmul", "paged_mla", "indexed_attention", "sparse_mla", "prefill_mla", "dense_gqa_tensor_views", "paged_gqa_tensor_views", "indexed_latent", "input", "output", "query", "shared_kv"]
+CacheBasis = Literal["hadamard", "identity", "none", "quarot"]
+CacheKind = Literal["none", "gqa", "mla", "latent", "index_pool_tail", "indexer", "swa", "recurrent", "engram", "index_scale_store", "index_store", "cache"]
+CaptureProducerScope = Literal["", "target", "draft"]
+CachePayloadKind = Literal["block_scale", "row_scale", "payload", "offset", "scale", "key", "value", "payload_rows", "return_rows"]
+CachePolicy = Literal["normal", "persistent", "disable", "default", "none", "lru", "reuse", "isolated", "host", "device"]
+CapturedExecutionMode = Literal["NONE", "PIECEWISE", "FULL", "DECODE_ONLY_GRAPH_CAPTURE", "FULL_AND_PIECEWISE"]
+ClippedSwigluStage = Literal["clamp_gate_up", "clamp_gate", "clamp_up", "gate_sigmoid", "gate_mul", "gate_tanh", "activation", "multiply", "prod_mul", "output"]
+CommQuantMode = Literal["", "none", "off", "int8", "fp8", "fp8_e4m3", "mxfp8", "per_token_int8", "per_token", "dynamic_int8", "0", "1", "2", "3", "routed_expert"]
+CommStage = Literal["dispatch", "combine", "intra_dispatch", "inter_relay", "intra_relay", "intra_return", "inter_return", "intra", "inter", "gather", "scatter", "reduce", "fused_dispatch_ffn_combine", "mc2_gemm", "intra_gather", "intra_fanout"]
+CommitPolicy = Literal["commit", "commit_boundary", "commit_plan", "state_publish", "accepted_prefix", "accepted_only", "last_accepted", "inplace_per_query_checkpoint", "compact_record", "publish", "none"]
+ComputeFormatOrigin = Literal["catalog_default", "explicit", "source", "typed", "calibrated", "resolved_generic_fp8", "resolved_native_fp4"]
+Dequantization = Literal["none", "static", "dynamic", "deferred", "fused", "fixpipe", "row_scale", "row_column_scale", "groupwise_fused"]
+DraftMode = Literal["none", "mtp", "eagle", "eagle3", "ngram", "draft_model", "external", "same_model", "self", "separate", "draft", "inline"]
+ExecutionClass = Literal["aiv_only", "aic_only", "mixed", "mix", "aicpu", "vector", "cube"]
+ExecutionCore = Literal["CCU_SCHED", "aicore_simd", "aicore_simt", "aicore", "aic", "aicpu", "aiv", "mix", "mixed", "host", "simt", "vector", "cube"]
+ExecutionIsolation = Literal["isolated", "shared", "disjoint", "none", "process", "device", "stream"]
+ExpertSlotWeightKind = Literal["uniform", "probability", "router", "routed", "mask", "none", "one", "score", "down", "gate_up"]
+FaQuantMode = Literal["none", "mxfp8_qfa", "qfa", "qsa", "int8", "int8_c8", "fp8", "turboquant_v4", "turboquant_sfa"]
+FeatureStatus = Literal["capacity_exceeded", "granted", "unsupported", "disabled", "enabled", "unavailable", "not_applicable", "rejected"]
+FfnCategory = Literal["dense", "dense_mlp", "shared_expert", "routed_expert", "expert", "shared", "mlp", "ffn", "mla.o", "mla.q", "mla.q_a", "mla.q_b", "mla.kv_a", "mla.kv_b", "attn.o", "attn.qkv", "other"]
+FfnRole = Literal["activation", "down", "gate_up", "gate", "up", "shared", "routing"]
+FusionRole = Literal["attention", "causal_conv1d", "gated_rmsnorm", "gdn", "kda", "mla_prolog", "short_convolution", "inplace_partial_rotary_mul", "block_sparse_attention"]
+FusionPhase = Literal["prefill", "decode", "draft_prefill", "draft_decode", "mixed", "denoise", "denoise_step", "text_encode", "vae_decode", "vision_encode", "verify", "draft", "warmup"]
+FusionScope = Literal["prefill", "decode", "draft_prefill", "draft_decode", "mixed", "denoise", "denoise_step", "text_encode", "vae_decode", "vision_encode", "verify", "draft", "warmup", "attention", "ffn", "embedding", "head", "vision", "diffusion", "norm", "recurrent", "linear", "moe", "body", "residual", "model", "subgraph"]
+FusionTier = Literal["K0", "K1", "K2", "K3", "K4", "K3_dsl_pipeline", "K1_recipe", "K2_native", "K0_reference"]
+GatherPosition = Literal["before_sfa_consumes_index_topk", "before_attention", "after_attention", "before_projection", "after_projection", "unified"]
+GraphReplayScope = Literal["none", "full", "piecewise", "decode_only_graph_capture", "full_and_piecewise", "eager", "aclgraph_full", "aclgraph_piecewise"]
+IndexHeadReduction = Literal["complete_local", "partial", "allreduce"]
+IndexKind = Literal["none", "c4", "full", "shared", "msa_block_score", "qsa_lightning_indexer_v2", "region_csa_score", "lightning_indexer", "lightning_indexer_v2", "linear_weighted_query"]
+InvocationClass = Literal["aicpu", "group_test", "vector", "cube", "mix", "compute", "memory", "collective", "framework", "host"]
+KvCacheTag = Literal["QK_MXFP8_DYNAMIC_V_MXFP8_PER_CHANNEL", "qk_mxfp8_dynamic_v_mxfp8_per_channel", "QKFP8_DYNAMIC_VFP8_PER_CHANNEL", "qkfp8_dynamic_vfp8_per_channel"]
+KvCapacityOwner = Literal["per_active_aic_owner"]
+KvCondition = Literal["active_contexts_only", "always", "none"]
+KvKind = Literal["none", "kv", "gqa", "mla", "latent", "paged", "dense", "shared", "int8", "fp8", "bf16"]
+KvOwnerSource = Literal["declared", "explicit", "implicit", "self", "source", "default", "caller", "runtime", "layer", "local_store", "source_contract", "declared_fragment", "default_per_request", "source_local_store", "default_self"]
+KvSplitSource = Literal["declared_kv_splits", "explicit_dispatch", "source_host_dispatch"]
+KvStorage = Literal["paged_latent_kv", "paged", "dense", "packed", "latent", "none"]
+LayoutSource = Literal["declared", "source", "caller", "catalog", "runtime", "inferred", "default"]
+LinearQuantMethod = Literal["none", "unquantized", "fp8", "mxfp8", "mxfp4", "w8a8", "w8a8_dynamic", "w8a8_static", "w4a8", "w4a16", "int8", "int4", "compressed-tensors", "modelslim", "awq", "gptq", "pdmix", "dynamic", "AscendW8A8DynamicLinearMethod", "AscendW8A8LinearMethod", "dense", "w8a16", "w4a4_laos", "mx_fp8", "mx_fp4"]
+LoweringMode = Literal["aclgraph_piecewise", "aclgraph_full", "eager", "unchanged_view", "analytical", "native", "decomposed"]
+Materialization = Literal["concat", "pad", "view", "copy", "alias", "gather", "scatter", "reshape", "transpose", "materialized", "aligned_clone", "right_padding", "right_padding_then_shard_view", "cat_zeros"]
+MaterializationReason = Literal["caller_owned_output", "concatenate", "split_qkv_native_output", "pad", "alignment", "layout_conversion", "materialize", "clone", "token_slice", "group_list", "physical_padding", "fla_BSN_to_BNS"]
+MatrixMappingDomain = Literal[
+    "k", "m", "n", "mn", "aggregate_experts", "equal_expert_groups",
+    "integer_expert_groups", "single_group_dense_wrapper",
+]
+MatrixOutputContract = Literal["int32_cast_row_scale_column_scale_output_cast", "int32_quant_matmul_without_epilogue"]
+MemoryFabricKind = Literal["dense_paged_latent", "mixed_quant_shared_kv", "situ", "copy", "dma", "gather", "scatter", "read", "write", "prefetch", "offload"]
+MemoryPipe = Literal["mte1", "mte2", "mte3", "aic", "aiv", "sdma", "dma", "hbm", "l2"]
+MemoryResidency = Literal["cache", "hbm", "host", "local", "device", "l1", "l2", "ub", "l2_warm", "l2_cold", "host_uva", "host_pinned", "resident", "unresolved", "on_chip"]
+MemoryScope = Literal["host", "device", "local", "remote", "cohort", "node", "cross_node", "pcie", "cpu", "d2h", "h2d"]
+MetadataSchedule = Literal["pre_forward", "post_forward", "in_forward", "inline", "eager", "deferred", "none"]
+MlaBranch = Literal["arch22_bf16_noquant_mla", "arch35_paged_mla", "arch35_fp8_paged_mla", "arch35_mla", "arch35_fp8_mla", "arch35_fp8_shared_kv", "arch35_mixed_quant_sparse_flash_mla", "arch35_bf16_noquant_mla"]
+MlaMode = Literal["unabsorbed_prefill", "absorbed_prefill", "absorbed_decode", "unabsorbed_decode", "paged", "latent_mla"]
+ModelCoverage = Literal["full", "body", "partial", "none", "complete", "text_backbone", "full_checkpoint", "decomposed", "native"]
+ModelScope = Literal["target", "draft", "body", "vision", "projector", "diffusion", "head", "embedding", "full", "text_backbone", "full_checkpoint"]
+MoeCommMode = Literal["auto", "allgather", "alltoall", "alltoallv", "mc2", "dynamic", "ep_alltoall", "tp_join_reduce", "local_expert_reduce"]
+MoeExpectedPairing = Literal["paired", "unpaired", "dispatch_combine", "source", "forward", "transpose", "conditional_uniform_destination"]
+MoeRoutingBasis = Literal["probability_moments", "source_force_eplb_masked_integer_counts", "actual_zero", "explicit_token_routing_integer", "uniform_peer_payload", "local_expert_count_allgather", "group_mean", "rank_local", "source_integer_counts", "actual_counts", "expected_counts", "peer_assignment_matrix", "uniform", "source_force_eplb", "exact", "forced_balanced_integer_counts"]
+MoeTransportKind = Literal[
+    "arch22_mc2_v2", "arch22_v2_per_token_int8",
+    "arch35_fullmesh", "arch35_fullmesh_none", "arch35_fullmesh_mx", "arch35_fullmesh_mx32",
+    "arch35_fullmesh_per_token_int8", "arch35_mc2",
+    "mc2", "allgather", "alltoall", "alltoallv", "ep_alltoall",
+    "init_routing", "fused_dispatch_ffn_combine", "separate_quantized_payload",
+    "mc2_tp_slice", "alltoall_tp_slice",
+]
+MoeTransportRole = Literal["mc2", "alltoall"]
+EvgKind = Literal[
+    "acc_load", "aux_load", "row_broadcast", "col_broadcast", "exp", "relu",
+    "sqrt", "rsqrt_fast", "leaky_relu", "silu", "cast", "mul", "muls", "add", "aux_store",
+]
+MxMode = Literal["none", "a8w4_mx", "mxfp4", "mxfp8"]
+MxScaleAlgorithm = Literal["ceil", "floor"]
+NativeMatrixMode = Literal["k_axis", "m_axis", "n_axis", "mn", "grouped", "dense"]
+NativeTraversal = Literal["forward", "reverse", "chunked", "sequential", "token_major", "row_major", "tile_major", "persistent"]
+NgramSpeculator = Literal["NgramGPUSpeculator", "NgramHostSpeculator"]
+NormKind = Literal["layernorm", "rmsnorm", "gated_rmsnorm", "layer_norm", "rms_norm", "none", "0", "1", "2", "3"]
+Normalization = Literal["inverse_sqrt_width", "l1", "l2", "softmax", "none"]
+NumericFormat = Literal["none", "auto", "bf16", "fp16", "fp32", "float16", "float32", "bfloat16", "fp64", "hf32", "fp4", "fp8", "fp8_e4m3", "fp8_e5m2", "fp8_e8m0", "fp4_e2m1", "mxfp4", "mxfp8", "hifloat8", "hif8", "int4", "int8", "int16", "int32", "int64", "uint8", "uint64", "bool", "e8m0", "ue8m0", "nvfp4"]
+OperandLayoutKind = Literal["contiguous", "strided", "view", "semantic", "physical", "dense", "packed", "ND", "NZ"]
+PatchEmbedKind = Literal["conv2d", "conv3d", "linear"]
+PointwiseFormula = Literal["beta*tanh(gate/beta)*sigmoid(gate)*clipped_up", "dynamic_block32_e4m3_e8m0", "dynamic_per_row_symmetric_int8_fp32"]
+PrecisionResolutionReason = Literal["fp8_unavailable", "fp4_unavailable", "explicit_compute_identity", "generic_fp8_dequant", "native_fp4_mmad"]
+ProducerBasis = Literal["declared", "source", "caller", "catalog", "runtime", "inferred", "default", "producer", "consumer", "exact"]
+ProgramKind = Literal["dense_latent_attention_generic", "indexed_attention", "latent_attention", "paired_latent_attention", "matmul", "recurrent_vector", "attention", "vector", "collective", "memfabric", "embedding", "pointwise", "region"]
+ProjectionSchedule = Literal["quant_parallel_bfg_then_qkv_parallel_beta", "serial", "parallel", "fused"]
+QuantMode = Literal["none", "static", "dynamic", "dynamic_per_token", "static_per_tensor", "dynamic_mx32", "pd_mixed", "pdmix_prefill_dynamic", "pdmix_decode_static"]
+QuantScope = Literal["target", "draft", "none", "absorbed_dispatch_expert_input", "moe_dispatch_expert_input", "moe_received_expert_input", "moe_transport_expert_input"]
+RecurrentKind = Literal["gdn", "kda", "mamba", "ssm"]
+RecurrentOperation = Literal["verify_compact_record", "scatter_publish", "gather", "scatter", "prepare", "commit", "publish", "load", "store", "restore", "snapshot", "scan", "update", "decode", "gather_read"]
+RecurrentStateContract = Literal["commit", "commit_boundary", "commit_intent", "commit_plan", "compact_record", "conv_compact", "conv_history_slots_history_channels", "state_publish", "inplace_per_query_checkpoint"]
+RecurrentStateLayout = Literal["V,K", "K,V", "slots_history_channels", "history_slots_channels", "slots_channels_history"]
+ReductionKind = Literal["sum", "max", "min", "prod", "mean", "none", "avg", "l1", "l2", "softmax", "outer_axis_reduction", "last_axis_reduction", "row", "column", "scalar", "block"]
+RepoMode = Literal["0", "1"]
+RetainedKvLayout = Literal["source_s2_tile_adjacent_generations"]
+RmsNormSourceClass = Literal["gemma", "GemmaRMSNorm", "GemmaRMSNormXPU", "Gemma3RMSNorm", "rmsnorm", "RMSNorm", "LlamaRMSNorm", "DeepseekV3RMSNorm", "gated_rmsnorm", "gemma_rms_norm"]
+ScaleFormat = Literal["none", "bf16", "fp16", "fp32", "float32", "fp8_e8m0", "e8m0", "ue8m0", "int64", "uint64", "packed_int64_fp32", "packed_uint64_fp32"]
+ScaleGranularity = Literal["none", "per_tensor", "per_token", "per_row", "per_channel", "per_group", "per_block", "block32", "mx32", "group128"]
+ScalePack = Literal["none", "1", "2", "pack1", "pack2", "single", "pair", "paired"]
+ScoreFunction = Literal["softmax", "sigmoid", "sqrtsoftplus", "linear", "hash"]
+SelectionMode = Literal["score", "hash", "hash_table", "tid2eid", "topk", "grouped_topk", "top_k", "greedy", "softmax", "noaux_tc", "score_topk"]
+ShapeBasis = Literal["logical", "semantic", "local", "padded", "physical", "launch", "declared", "inferred", "source"]
+ShardStrategy = Literal["none", "row", "column", "replicated", "sharded", "partial", "tp", "ep", "sp", "gather", "reduce_scatter", "all_reduce"]
+SourceTrack = Literal["raw_eager", "shipping", "proposed", "target", "mainline", "experimental", "diagnostic"]
+SpeculativeMethod = Literal["none", "ngram", "ngram_gpu", "ngram_host", "eagle", "eagle3", "mtp", "draft_model", "external_draft", "suffix", "medusa", "lookahead", "mimo", "dflash", "dflash2", "dspark"]
+StorageMode = Literal["device_bf16", "device_int8", "host_bf16", "host_int8", "host_uva", "host_pinned", "host", "device", "dense", "packed", "sparse", "paged", "none"]
+StructureBlock = Literal["attention", "ffn", "embedding", "head", "vision", "diffusion", "norm", "recurrent", "linear", "moe", "body", "residual"]
+StructureKind = Literal["dense_paged_latent", "mixed_quant_shared_kv", "situ", "attn_res_prefix", "compressed_attention", "dsa", "gdn", "kda", "mhc", "mla", "moe", "norm_gate", "pooled_indexer", "qkv_preprocess"]
+StructureRole = Literal["body", "residual", "attn_res_prefix_point", "kda_recurrent", "gdn_recurrent", "mla_prolog", "situ_quant", "attention", "ffn", "norm", "query", "key", "value", "output", "embedding", "compressor", "gated_rmsnorm", "gdn_chunk", "grouped_gate_up_act", "grouped_gate_up_activation_quant", "grouped_gate_up_situ_quant", "hc_post", "hc_pre", "kda_chunk", "key_pool", "lightning_indexer", "pool_key_indexer", "qkv_norm_rope", "quant_lightning_indexer", "router_selection"]
+TensorLayout = Literal["ND", "NZ", "FRACTAL_NZ", "FRACTAL_ZN", "TND", "BNSD", "BSND", "NBSD", "PA_BSND", "PA_BBND", "PA_ND", "PA_NZ", "RowMajor", "ColumnMajor", "row_major", "column_major", "col_major", "contiguous", "paged", "expert_grouped", "packed_int8_bf16_rope_fp32_scale", "packed_k_plus_scale_suffix", "k_only", "NCHW", "NHWC", "NCDHW", "NDCWH", "NCDWH", "NDHWC", "BNSD_BSND", "NCL", "BSH", "SBH", "BHSD", "BSND_BNSD", "PACKED_LATENT", "TURBOQUANT_V4", "TURBOQUANT_SFA", "C8_MXFP", "N2TGD"]
+TileLangCubeEpilogue = Literal["fixpipe", "vector", "identity", "none", "l0c_to_ub"]
+TileLangDispatchMode = Literal["eager", "aclgraph_full", "aclgraph_piecewise", "captured", "host", "device", "none"]
+TileLangDmaPattern = Literal["rw11", "rw12", "rw21", "read", "write", "copy", "load_store", "none"]
+TileLangVectorMode = Literal["simd", "simt", "auto", "vector", "none"]
+TimingBoundary = Literal["device_kernel", "expanded_semantic_operator", "device_only", "framework", "host", "source_call"]
+TpOutputPlacement = Literal["replicated", "partial", "sharded", "partitioned", "local"]
+TransportBackend = Literal["c", "dsl_vec", "python", "tilelang", "triton", "cann", "aicore", "analytical", "dsl_cube", "catlass"]
+VectorLaunchOwnership = Literal["row_owned", "column_owned", "element_owned", "block_owned", "tile_owned"]
+VectorSubmode = Literal["broadcast_elementwise", "outer_axis_reduction", "last_axis_reduction", "elementwise", "reduction", "simd", "simt"]
+WeightOffsetFormat = Literal["none", "fp32", "int32", "int8"]
+WeightPackFormat = Literal["NONE", "INT4PACK", "INT8PACK", "MXFP4_E8M0", "MXFP8_E8M0", "NVFP4_G16"]
+WeightRepresentation = Literal["fp8_block1x32_fp8_e8m0", "int8_payload_without_matrix_scales"]
+
+
+def parse_abi_role(raw: str) -> AbiRole:
+    tokens: tuple[AbiRole, ...] = get_args(AbiRole)
+    return _parse(raw, tokens, "abi_role")
+
+def parse_activation_kind(raw: str) -> ActivationKind:
+    tokens: tuple[ActivationKind, ...] = get_args(ActivationKind)
+    return _parse(raw, tokens, "activation_kind")
+
+def parse_attention_kind(raw: str) -> AttentionKind:
+    tokens: tuple[AttentionKind, ...] = get_args(AttentionKind)
+    return _parse(raw, tokens, "attention_kind")
+
+def parse_attention_view_kind(raw: str) -> AttentionViewKind:
+    tokens: tuple[AttentionViewKind, ...] = get_args(AttentionViewKind)
+    return _parse(raw, tokens, "attention_view_kind")
+
+def parse_cache_basis(raw: str) -> CacheBasis:
+    tokens: tuple[CacheBasis, ...] = get_args(CacheBasis)
+    return _parse(raw, tokens, "cache_basis")
+
+def parse_cache_kind(raw: str) -> CacheKind:
+    tokens: tuple[CacheKind, ...] = get_args(CacheKind)
+    return _parse(raw, tokens, "cache_kind")
+
+def parse_cache_payload_kind(raw: str) -> CachePayloadKind:
+    tokens: tuple[CachePayloadKind, ...] = get_args(CachePayloadKind)
+    return _parse(raw, tokens, "cache_payload_kind")
+
+def parse_cache_policy(raw: str) -> CachePolicy:
+    tokens: tuple[CachePolicy, ...] = get_args(CachePolicy)
+    return _parse(raw, tokens, "cache_policy")
+
+def parse_captured_execution_mode(raw: str) -> CapturedExecutionMode:
+    tokens: tuple[CapturedExecutionMode, ...] = get_args(CapturedExecutionMode)
+    return _parse(raw, tokens, "captured_execution_mode")
+
+def parse_clipped_swiglu_stage(raw: str) -> ClippedSwigluStage:
+    tokens: tuple[ClippedSwigluStage, ...] = get_args(ClippedSwigluStage)
+    return _parse(raw, tokens, "clipped_swiglu_stage")
+
+def parse_comm_quant_mode(raw: str) -> CommQuantMode:
+    tokens: tuple[CommQuantMode, ...] = get_args(CommQuantMode)
+    return _parse(raw, tokens, "comm_quant_mode")
+
+def parse_comm_stage(raw: str) -> CommStage:
+    tokens: tuple[CommStage, ...] = get_args(CommStage)
+    return _parse(raw, tokens, "comm_stage")
+
+def parse_commit_policy(raw: str) -> CommitPolicy:
+    tokens: tuple[CommitPolicy, ...] = get_args(CommitPolicy)
+    return _parse(raw, tokens, "commit_policy")
+
+def parse_compute_format_origin(raw: str) -> ComputeFormatOrigin:
+    tokens: tuple[ComputeFormatOrigin, ...] = get_args(ComputeFormatOrigin)
+    return _parse(raw, tokens, "compute_format_origin")
+
+def parse_dequantization(raw: str) -> Dequantization:
+    tokens: tuple[Dequantization, ...] = get_args(Dequantization)
+    return _parse(raw, tokens, "dequantization")
+
+def parse_draft_mode(raw: str) -> DraftMode:
+    tokens: tuple[DraftMode, ...] = get_args(DraftMode)
+    return _parse(raw, tokens, "draft_mode")
+
+def parse_execution_class(raw: str) -> ExecutionClass:
+    tokens: tuple[ExecutionClass, ...] = get_args(ExecutionClass)
+    return _parse(raw, tokens, "execution_class")
+
+def parse_execution_core(raw: str) -> ExecutionCore:
+    tokens: tuple[ExecutionCore, ...] = get_args(ExecutionCore)
+    return _parse(raw, tokens, "execution_core")
+
+def parse_execution_isolation(raw: str) -> ExecutionIsolation:
+    tokens: tuple[ExecutionIsolation, ...] = get_args(ExecutionIsolation)
+    return _parse(raw, tokens, "execution_isolation")
+
+def parse_expert_slot_weight_kind(raw: str) -> ExpertSlotWeightKind:
+    tokens: tuple[ExpertSlotWeightKind, ...] = get_args(ExpertSlotWeightKind)
+    return _parse(raw, tokens, "expert_slot_weight_kind")
+
+def parse_fa_quant_mode(raw: str) -> FaQuantMode:
+    tokens: tuple[FaQuantMode, ...] = get_args(FaQuantMode)
+    return _parse(raw, tokens, "fa_quant_mode")
+
+def parse_feature_status(raw: str) -> FeatureStatus:
+    tokens: tuple[FeatureStatus, ...] = get_args(FeatureStatus)
+    return _parse(raw, tokens, "feature_status")
+
+def parse_ffn_category(raw: str) -> FfnCategory:
+    tokens: tuple[FfnCategory, ...] = get_args(FfnCategory)
+    return _parse(raw, tokens, "ffn_category")
+
+def parse_ffn_role(raw: str) -> FfnRole:
+    tokens: tuple[FfnRole, ...] = get_args(FfnRole)
+    return _parse(raw, tokens, "ffn_role")
+
+def parse_fusion_phase(raw: str) -> FusionPhase:
+    tokens: tuple[FusionPhase, ...] = get_args(FusionPhase)
+    return _parse(raw, tokens, "fusion_phase")
+
+def parse_fusion_scope(raw: str) -> FusionScope:
+    tokens: tuple[FusionScope, ...] = get_args(FusionScope)
+    return _parse(raw, tokens, "fusion_scope")
+
+def parse_fusion_tier(raw: str) -> FusionTier:
+    tokens: tuple[FusionTier, ...] = get_args(FusionTier)
+    return _parse(raw, tokens, "fusion_tier")
+
+def parse_gather_position(raw: str) -> GatherPosition:
+    tokens: tuple[GatherPosition, ...] = get_args(GatherPosition)
+    return _parse(raw, tokens, "gather_position")
+
+def parse_graph_replay_scope(raw: str) -> GraphReplayScope:
+    tokens: tuple[GraphReplayScope, ...] = get_args(GraphReplayScope)
+    return _parse(raw, tokens, "graph_replay_scope")
+
+def parse_index_head_reduction(raw: str) -> IndexHeadReduction:
+    tokens: tuple[IndexHeadReduction, ...] = get_args(IndexHeadReduction)
+    return _parse(raw, tokens, "index_head_reduction")
+
+def parse_index_kind(raw: str) -> IndexKind:
+    tokens: tuple[IndexKind, ...] = get_args(IndexKind)
+    return _parse(raw, tokens, "index_kind")
+
+def parse_invocation_class(raw: str) -> InvocationClass:
+    tokens: tuple[InvocationClass, ...] = get_args(InvocationClass)
+    return _parse(raw, tokens, "invocation_class")
+
+def parse_kv_capacity_owner(raw: str) -> KvCapacityOwner:
+    tokens: tuple[KvCapacityOwner, ...] = get_args(KvCapacityOwner)
+    return _parse(raw, tokens, "kv_capacity_owner")
+
+def parse_kv_condition(raw: str) -> KvCondition:
+    tokens: tuple[KvCondition, ...] = get_args(KvCondition)
+    return _parse(raw, tokens, "kv_condition")
+
+def parse_kv_kind(raw: str) -> KvKind:
+    tokens: tuple[KvKind, ...] = get_args(KvKind)
+    return _parse(raw, tokens, "kv_kind")
+
+def parse_kv_owner_source(raw: str) -> KvOwnerSource:
+    tokens: tuple[KvOwnerSource, ...] = get_args(KvOwnerSource)
+    return _parse(raw, tokens, "kv_owner_source")
+
+def parse_kv_split_source(raw: str) -> KvSplitSource:
+    tokens: tuple[KvSplitSource, ...] = get_args(KvSplitSource)
+    return _parse(raw, tokens, "kv_split_source")
+
+def parse_kv_storage(raw: str) -> KvStorage:
+    tokens: tuple[KvStorage, ...] = get_args(KvStorage)
+    return _parse(raw, tokens, "kv_storage")
+
+def parse_layout_source(raw: str) -> LayoutSource:
+    tokens: tuple[LayoutSource, ...] = get_args(LayoutSource)
+    return _parse(raw, tokens, "layout_source")
+
+def parse_linear_quant_method(raw: str) -> LinearQuantMethod:
+    tokens: tuple[LinearQuantMethod, ...] = get_args(LinearQuantMethod)
+    return _parse(raw, tokens, "linear_quant_method")
+
+def parse_lowering_mode(raw: str) -> LoweringMode:
+    tokens: tuple[LoweringMode, ...] = get_args(LoweringMode)
+    return _parse(raw, tokens, "lowering_mode")
+
+def parse_materialization(raw: str) -> Materialization:
+    tokens: tuple[Materialization, ...] = get_args(Materialization)
+    return _parse(raw, tokens, "materialization")
+
+def parse_materialization_reason(raw: str) -> MaterializationReason:
+    tokens: tuple[MaterializationReason, ...] = get_args(MaterializationReason)
+    return _parse(raw, tokens, "materialization_reason")
+
+def parse_matrix_mapping_domain(raw: str) -> MatrixMappingDomain:
+    tokens: tuple[MatrixMappingDomain, ...] = get_args(MatrixMappingDomain)
+    return _parse(raw, tokens, "matrix_mapping_domain")
+
+def parse_matrix_output_contract(raw: str) -> MatrixOutputContract:
+    tokens: tuple[MatrixOutputContract, ...] = get_args(MatrixOutputContract)
+    return _parse(raw, tokens, "matrix_output_contract")
+
+def parse_memory_fabric_kind(raw: str) -> MemoryFabricKind:
+    tokens: tuple[MemoryFabricKind, ...] = get_args(MemoryFabricKind)
+    return _parse(raw, tokens, "memory_fabric_kind")
+
+def parse_memory_pipe(raw: str) -> MemoryPipe:
+    tokens: tuple[MemoryPipe, ...] = get_args(MemoryPipe)
+    return _parse(raw, tokens, "memory_pipe")
+
+def parse_memory_residency(raw: str) -> MemoryResidency:
+    tokens: tuple[MemoryResidency, ...] = get_args(MemoryResidency)
+    return _parse(raw, tokens, "memory_residency")
+
+def parse_memory_scope(raw: str) -> MemoryScope:
+    tokens: tuple[MemoryScope, ...] = get_args(MemoryScope)
+    return _parse(raw, tokens, "memory_scope")
+
+def parse_metadata_schedule(raw: str) -> MetadataSchedule:
+    tokens: tuple[MetadataSchedule, ...] = get_args(MetadataSchedule)
+    return _parse(raw, tokens, "metadata_schedule")
+
+def parse_mla_branch(raw: str) -> MlaBranch:
+    tokens: tuple[MlaBranch, ...] = get_args(MlaBranch)
+    return _parse(raw, tokens, "mla_branch")
+
+def parse_mla_mode(raw: str) -> MlaMode:
+    tokens: tuple[MlaMode, ...] = get_args(MlaMode)
+    return _parse(raw, tokens, "mla_mode")
+
+def parse_model_coverage(raw: str) -> ModelCoverage:
+    tokens: tuple[ModelCoverage, ...] = get_args(ModelCoverage)
+    return _parse(raw, tokens, "model_coverage")
+
+def parse_model_scope(raw: str) -> ModelScope:
+    tokens: tuple[ModelScope, ...] = get_args(ModelScope)
+    return _parse(raw, tokens, "model_scope")
+
+def parse_moe_comm_mode(raw: str) -> MoeCommMode:
+    tokens: tuple[MoeCommMode, ...] = get_args(MoeCommMode)
+    return _parse(raw, tokens, "moe_comm_mode")
+
+def parse_moe_expected_pairing(raw: str) -> MoeExpectedPairing:
+    tokens: tuple[MoeExpectedPairing, ...] = get_args(MoeExpectedPairing)
+    return _parse(raw, tokens, "moe_expected_pairing")
+
+def parse_moe_routing_basis(raw: str) -> MoeRoutingBasis:
+    tokens: tuple[MoeRoutingBasis, ...] = get_args(MoeRoutingBasis)
+    return _parse(raw, tokens, "moe_routing_basis")
+
+def parse_moe_transport_kind(raw: str) -> MoeTransportKind:
+    tokens: tuple[MoeTransportKind, ...] = get_args(MoeTransportKind)
+    return _parse(raw, tokens, "moe_transport_kind")
+
+def parse_mx_mode(raw: str) -> MxMode:
+    tokens: tuple[MxMode, ...] = get_args(MxMode)
+    return _parse(raw, tokens, "mx_mode")
+
+def parse_mx_scale_algorithm(raw: str) -> MxScaleAlgorithm:
+    tokens: tuple[MxScaleAlgorithm, ...] = get_args(MxScaleAlgorithm)
+    return _parse(raw, tokens, "mx_scale_algorithm")
+
+def parse_native_matrix_mode(raw: str) -> NativeMatrixMode:
+    tokens: tuple[NativeMatrixMode, ...] = get_args(NativeMatrixMode)
+    return _parse(raw, tokens, "native_matrix_mode")
+
+def parse_native_traversal(raw: str) -> NativeTraversal:
+    tokens: tuple[NativeTraversal, ...] = get_args(NativeTraversal)
+    return _parse(raw, tokens, "native_traversal")
+
+def parse_ngram_speculator(raw: str) -> NgramSpeculator:
+    tokens: tuple[NgramSpeculator, ...] = get_args(NgramSpeculator)
+    return _parse(raw, tokens, "ngram_speculator")
+
+def parse_norm_kind(raw: str) -> NormKind:
+    tokens: tuple[NormKind, ...] = get_args(NormKind)
+    return _parse(raw, tokens, "norm_kind")
+
+def parse_normalization(raw: str) -> Normalization:
+    tokens: tuple[Normalization, ...] = get_args(Normalization)
+    return _parse(raw, tokens, "normalization")
+
+def parse_numeric_format(raw: str) -> NumericFormat:
+    tokens: tuple[NumericFormat, ...] = get_args(NumericFormat)
+    return _parse(raw, tokens, "numeric_format")
+
+def parse_operand_layout_kind(raw: str) -> OperandLayoutKind:
+    tokens: tuple[OperandLayoutKind, ...] = get_args(OperandLayoutKind)
+    return _parse(raw, tokens, "operand_layout_kind")
+
+def parse_patch_embed_kind(raw: str) -> PatchEmbedKind:
+    tokens: tuple[PatchEmbedKind, ...] = get_args(PatchEmbedKind)
+    return _parse(raw, tokens, "patch_embed_kind")
+
+def parse_pointwise_formula(raw: str) -> PointwiseFormula:
+    tokens: tuple[PointwiseFormula, ...] = get_args(PointwiseFormula)
+    return _parse(raw, tokens, "pointwise_formula")
+
+def parse_precision_resolution_reason(raw: str) -> PrecisionResolutionReason:
+    tokens: tuple[PrecisionResolutionReason, ...] = get_args(PrecisionResolutionReason)
+    return _parse(raw, tokens, "precision_resolution_reason")
+
+def parse_producer_basis(raw: str) -> ProducerBasis:
+    tokens: tuple[ProducerBasis, ...] = get_args(ProducerBasis)
+    return _parse(raw, tokens, "producer_basis")
+
+def parse_program_kind(raw: str) -> ProgramKind:
+    tokens: tuple[ProgramKind, ...] = get_args(ProgramKind)
+    return _parse(raw, tokens, "program_kind")
+
+def parse_projection_schedule(raw: str) -> ProjectionSchedule:
+    tokens: tuple[ProjectionSchedule, ...] = get_args(ProjectionSchedule)
+    return _parse(raw, tokens, "projection_schedule")
+
+def parse_quant_mode(raw: str) -> QuantMode:
+    tokens: tuple[QuantMode, ...] = get_args(QuantMode)
+    return _parse(raw, tokens, "quant_mode")
+
+def parse_quant_scope(raw: str) -> QuantScope:
+    tokens: tuple[QuantScope, ...] = get_args(QuantScope)
+    return _parse(raw, tokens, "quant_scope")
+
+def parse_recurrent_kind(raw: str) -> RecurrentKind:
+    tokens: tuple[RecurrentKind, ...] = get_args(RecurrentKind)
+    return _parse(raw, tokens, "recurrent_kind")
+
+def parse_recurrent_operation(raw: str) -> RecurrentOperation:
+    tokens: tuple[RecurrentOperation, ...] = get_args(RecurrentOperation)
+    return _parse(raw, tokens, "recurrent_operation")
+
+def parse_recurrent_state_contract(raw: str) -> RecurrentStateContract:
+    tokens: tuple[RecurrentStateContract, ...] = get_args(RecurrentStateContract)
+    return _parse(raw, tokens, "recurrent_state_contract")
+
+def parse_recurrent_state_layout(raw: str) -> RecurrentStateLayout:
+    tokens: tuple[RecurrentStateLayout, ...] = get_args(RecurrentStateLayout)
+    return _parse(raw, tokens, "recurrent_state_layout")
+
+def parse_reduction_kind(raw: str) -> ReductionKind:
+    tokens: tuple[ReductionKind, ...] = get_args(ReductionKind)
+    return _parse(raw, tokens, "reduction_kind")
+
+def parse_repo_mode(raw: str) -> RepoMode:
+    tokens: tuple[RepoMode, ...] = get_args(RepoMode)
+    return _parse(raw, tokens, "repo_mode")
+
+def parse_retained_kv_layout(raw: str) -> RetainedKvLayout:
+    tokens: tuple[RetainedKvLayout, ...] = get_args(RetainedKvLayout)
+    return _parse(raw, tokens, "retained_kv_layout")
+
+def parse_rms_norm_source_class(raw: str) -> RmsNormSourceClass:
+    tokens: tuple[RmsNormSourceClass, ...] = get_args(RmsNormSourceClass)
+    return _parse(raw, tokens, "rms_norm_source_class")
+
+def parse_scale_format(raw: str) -> ScaleFormat:
+    tokens: tuple[ScaleFormat, ...] = get_args(ScaleFormat)
+    return _parse(raw, tokens, "scale_format")
+
+def parse_scale_granularity(raw: str) -> ScaleGranularity:
+    tokens: tuple[ScaleGranularity, ...] = get_args(ScaleGranularity)
+    return _parse(raw, tokens, "scale_granularity")
+
+def parse_scale_pack(raw: str) -> ScalePack:
+    tokens: tuple[ScalePack, ...] = get_args(ScalePack)
+    return _parse(raw, tokens, "scale_pack")
+
+def parse_score_function(raw: str) -> ScoreFunction:
+    tokens: tuple[ScoreFunction, ...] = get_args(ScoreFunction)
+    return _parse(raw, tokens, "score_function")
+
+def parse_selection_mode(raw: str) -> SelectionMode:
+    tokens: tuple[SelectionMode, ...] = get_args(SelectionMode)
+    return _parse(raw, tokens, "selection_mode")
+
+def parse_shape_basis(raw: str) -> ShapeBasis:
+    tokens: tuple[ShapeBasis, ...] = get_args(ShapeBasis)
+    return _parse(raw, tokens, "shape_basis")
+
+def parse_shard_strategy(raw: str) -> ShardStrategy:
+    tokens: tuple[ShardStrategy, ...] = get_args(ShardStrategy)
+    return _parse(raw, tokens, "shard_strategy")
+
+def parse_source_track(raw: str) -> SourceTrack:
+    tokens: tuple[SourceTrack, ...] = get_args(SourceTrack)
+    return _parse(raw, tokens, "source_track")
+
+def parse_speculative_method(raw: str) -> SpeculativeMethod:
+    tokens: tuple[SpeculativeMethod, ...] = get_args(SpeculativeMethod)
+    return _parse(raw, tokens, "speculative_method")
+
+def parse_storage_mode(raw: str) -> StorageMode:
+    tokens: tuple[StorageMode, ...] = get_args(StorageMode)
+    return _parse(raw, tokens, "storage_mode")
+
+def parse_structure_block(raw: str) -> StructureBlock:
+    tokens: tuple[StructureBlock, ...] = get_args(StructureBlock)
+    return _parse(raw, tokens, "structure_block")
+
+def parse_structure_kind(raw: str) -> StructureKind:
+    tokens: tuple[StructureKind, ...] = get_args(StructureKind)
+    return _parse(raw, tokens, "structure_kind")
+
+def parse_structure_role(raw: str) -> StructureRole:
+    tokens: tuple[StructureRole, ...] = get_args(StructureRole)
+    return _parse(raw, tokens, "structure_role")
+
+def parse_tensor_layout(raw: str) -> TensorLayout:
+    tokens: tuple[TensorLayout, ...] = get_args(TensorLayout)
+    return _parse(raw, tokens, "tensor_layout")
+
+def parse_tile_lang_cube_epilogue(raw: str) -> TileLangCubeEpilogue:
+    tokens: tuple[TileLangCubeEpilogue, ...] = get_args(TileLangCubeEpilogue)
+    return _parse(raw, tokens, "tile_lang_cube_epilogue")
+
+def parse_tile_lang_dispatch_mode(raw: str) -> TileLangDispatchMode:
+    tokens: tuple[TileLangDispatchMode, ...] = get_args(TileLangDispatchMode)
+    return _parse(raw, tokens, "tile_lang_dispatch_mode")
+
+def parse_tile_lang_dma_pattern(raw: str) -> TileLangDmaPattern:
+    tokens: tuple[TileLangDmaPattern, ...] = get_args(TileLangDmaPattern)
+    return _parse(raw, tokens, "tile_lang_dma_pattern")
+
+def parse_tile_lang_vector_mode(raw: str) -> TileLangVectorMode:
+    tokens: tuple[TileLangVectorMode, ...] = get_args(TileLangVectorMode)
+    return _parse(raw, tokens, "tile_lang_vector_mode")
+
+def parse_timing_boundary(raw: str) -> TimingBoundary:
+    tokens: tuple[TimingBoundary, ...] = get_args(TimingBoundary)
+    return _parse(raw, tokens, "timing_boundary")
+
+def parse_tp_output_placement(raw: str) -> TpOutputPlacement:
+    tokens: tuple[TpOutputPlacement, ...] = get_args(TpOutputPlacement)
+    return _parse(raw, tokens, "tp_output_placement")
+
+def parse_transport_backend(raw: str) -> TransportBackend:
+    tokens: tuple[TransportBackend, ...] = get_args(TransportBackend)
+    return _parse(raw, tokens, "transport_backend")
+
+def parse_vector_launch_ownership(raw: str) -> VectorLaunchOwnership:
+    tokens: tuple[VectorLaunchOwnership, ...] = get_args(VectorLaunchOwnership)
+    return _parse(raw, tokens, "vector_launch_ownership")
+
+def parse_vector_submode(raw: str) -> VectorSubmode:
+    tokens: tuple[VectorSubmode, ...] = get_args(VectorSubmode)
+    return _parse(raw, tokens, "vector_submode")
+
+def parse_weight_offset_format(raw: str) -> WeightOffsetFormat:
+    tokens: tuple[WeightOffsetFormat, ...] = get_args(WeightOffsetFormat)
+    return _parse(raw, tokens, "weight_offset_format")
+
+def parse_weight_pack_format(raw: str) -> WeightPackFormat:
+    tokens: tuple[WeightPackFormat, ...] = get_args(WeightPackFormat)
+    return _parse(raw, tokens, "weight_pack_format")
+
+def parse_weight_representation(raw: str) -> WeightRepresentation:
+    tokens: tuple[WeightRepresentation, ...] = get_args(WeightRepresentation)
+    return _parse(raw, tokens, "weight_representation")
+
+def parse_fusion_role(raw: str) -> FusionRole:
+    tokens: tuple[FusionRole, ...] = get_args(FusionRole)
+    return _parse(raw, tokens, "fusion_role")

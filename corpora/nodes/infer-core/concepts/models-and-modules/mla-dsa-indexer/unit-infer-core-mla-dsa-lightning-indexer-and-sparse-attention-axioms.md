@@ -6,7 +6,6 @@ conditions:
   - Atlas_A2
   - Atlas_A3
   - Ascend_950
-  - Ascend_310P
 domain_path: infer-core/concepts/models-and-modules/mla-dsa-indexer
 evidence_strength: software_contract
 id: unit-infer-core-mla-dsa-lightning-indexer-and-sparse-attention-axioms
@@ -29,7 +28,7 @@ provenance:
   source_locator: cann/cannbot-knowledge@be5882ef29fa9943305085652d2025a038ba491c:knowledge/model/inference/concepts/modules/mla.md
   source_type: cannbot_concept_distillation
   supersedes: []
-revision: 1
+revision: 2
 schema: mindie-graded-unit/1
 tier: L1
 title: Architectural invariants of MLA, DeepSeek Sparse Attention (DSA), Lightning
@@ -72,7 +71,7 @@ Applies to inference and kernel orchestration for Multi-head Latent Attention (M
 2. **DSA Two-Stage Sparse Selection: `indexer_prolog` -> `lightning_indexer` -> `sparse_flash_attention` (`dsa.md`, `lightning_indexer.md`, `indexer_prolog.md`, `sparse_flash_attention.md`):**
    - In `DeepSeek-V3.2-Exp` and `GLM-5`, full-context attention complexity $O(L^2)$ is reduced to $O(L \cdot k_{\text{sel}})$ via a lightweight **Lightning Indexer (LI)**:
      1. `indexer_prolog` projects hidden states into low-dimensional indexer queries $q^{\text{idx}}$ and keys $k^{\text{idx}}$, applies RoPE (and optional Hadamard rotation for INT8 quantization), and scatters $k^{\text{idx}}$ into a dedicated indexer cache.
-     2. `lightning_indexer` (`npu_lightning_indexer` / `npu_quant_lightning_indexer` / `npu_lightning_indexer_pto`) computes weighted ReLU/dot-product relevance scores across candidate KV blocks and selects the top-$k$ block/token indices (`topk_indices`).
+     2. `lightning_indexer` (`torch_npu.npu_lightning_indexer` / `torch_npu.npu_quant_lightning_indexer`, plus experimental/custom PTO kernels where installed) computes weighted ReLU/dot-product relevance scores across candidate KV blocks and selects the top-$k$ block/token indices (`topk_indices`).
      3. `sparse_flash_attention` (`SFA`) or `GatherSelectionKvCache` + `FIA` attends strictly over the selected `topk_indices` from the MLA latent cache.
 
 3. **DeepSeek-V4 `Compressor` (`C4A`/`C128A`) and `SparseAttnSharedKV` (`SAS`) Invariants (`deepseek_v4.md`, `compressor.md`, `sparse_attn_sharedkv.md`):**

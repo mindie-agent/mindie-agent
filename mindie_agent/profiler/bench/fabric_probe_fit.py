@@ -43,8 +43,11 @@
 
 from __future__ import annotations
 
+import csv
 import json
 import math
+import re
+import statistics
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -124,21 +127,23 @@ def _published_profile(profile):
 
 def _weighted_fit(points: Sequence[tuple[float, float]],
                   weights: Sequence[float]) -> dict[str, Any]:
+    if len(points) != len(weights):
+        raise ValueError("fabric fit point and weight counts differ")
     xs = [point[0] for point in points]
     ys = [point[1] for point in points]
     sw = sum(weights)
-    mean_x = sum(w * x for w, x in zip(weights, xs, strict=False)) / sw
-    mean_y = sum(w * y for w, y in zip(weights, ys, strict=False)) / sw
-    sxx = sum(w * (x - mean_x) ** 2 for w, x in zip(weights, xs, strict=False))
-    sxy = sum(w * (x - mean_x) * (y - mean_y) for w, x, y in zip(weights, xs, ys, strict=False))
-    syy = sum(w * (y - mean_y) ** 2 for w, y in zip(weights, ys, strict=False))
+    mean_x = sum(w * x for w, x in zip(weights, xs, strict=True)) / sw
+    mean_y = sum(w * y for w, y in zip(weights, ys, strict=True)) / sw
+    sxx = sum(w * (x - mean_x) ** 2 for w, x in zip(weights, xs, strict=True))
+    sxy = sum(w * (x - mean_x) * (y - mean_y) for w, x, y in zip(weights, xs, ys, strict=True))
+    syy = sum(w * (y - mean_y) ** 2 for w, y in zip(weights, ys, strict=True))
     candidates = []
     if sxx > 0:
         slope = sxy / sxx
         alpha = mean_y - slope * mean_x
         candidates.append((alpha, slope))
-    sxx_raw = sum(w * x * x for w, x in zip(weights, xs, strict=False))
-    sxy_raw = sum(w * x * y for w, x, y in zip(weights, xs, ys, strict=False))
+    sxx_raw = sum(w * x * x for w, x in zip(weights, xs, strict=True))
+    sxy_raw = sum(w * x * y for w, x, y in zip(weights, xs, ys, strict=True))
     # Both nonnegative boundaries are projected and compared by SSE: the
     # origin-constrained slope is sum(wxy)/sum(wx^2), NOT the unconstrained
     # slope sxy/sxx.  For (1,1),(2,4) this is (0, 1.8), SSE 0.8.
@@ -150,7 +155,7 @@ def _weighted_fit(points: Sequence[tuple[float, float]],
         if alpha < 0 or slope < 0:
             continue
         sse = sum(w * (y - (alpha + slope * x)) ** 2
-                  for w, x, y in zip(weights, xs, ys, strict=False))
+                  for w, x, y in zip(weights, xs, ys, strict=True))
         if best is None or sse < best[0]:
             best = (sse, alpha, slope)
     sse, alpha, slope = best or (syy, 0.0, 0.0)
@@ -349,7 +354,7 @@ def _fit_points(points: Sequence[tuple[int, float]]) -> dict[str, Any]:
                                "se_beta_ns_per_byte": left_fit["se_beta_ns_per_byte"]}
     fit = weighted[0]
     monotone = all(means[right] >= means[left] - 1e-9
-                   for left, right in zip(sizes, sizes[1:], strict=False))
+                   for left, right in zip(sizes[:-1], sizes[1:], strict=True))
     holdout = _holdout_mape(xy)
     fit_quality = quality
     if len(sizes) < 2:
@@ -393,10 +398,11 @@ def _holdout_mape(points: Sequence[tuple[float, float]],
             fit = _weighted_fit(train, [1.0] * len(train))
         else:
             fit = fitted
-        teste = [point[1] for point in points if point[0] == size]
+        observations = [point[1] for point in points if point[0] == size]
+        actual = sum(observations) / len(observations)
         predicted = fit["alpha_us"] + fit["beta_ns_per_byte"] * size / 1000.0
-        if predicted > 0:
-            errors.append(abs(sum(teste) / len(teste) - predicted) / predicted * 100.0)
+        if actual > 0:
+            errors.append(100.0 * abs(actual - predicted) / actual)
     return round(sum(errors) / len(errors), 6) if errors else None
 
 def _percentile(values: Sequence[float], pct: float) -> float:
@@ -826,4 +832,135 @@ def _congestion(grouped: Mapping[tuple[Any, ...], list[dict[str, Any]]],
     return None, "isolated and loaded regime fits are both required", {}
 
 
-__all__ = ["OPS", "PROFILE_SCHEMA", "REGIMES", "fit_calibrated_fabric_profile", "parse_fabric_probe_samples"]
+__all__ = [
+    "OPS", "PROFILE_SCHEMA", "REGIMES", "fit_calibrated_fabric_profile",
+    "fit_p18_hccl_curves", "parse_fabric_probe_samples",
+]
+
+
+def _p18_number(value: Any) -> float | None:
+    if type(value) not in (int, float, str) or value in ("", "N/A", "NA", "n/a", "na"):
+        return None
+    try:
+        result = float(value)
+    except (ValueError, OverflowError) as exc:
+        raise ProfilerUsageError(f"invalid P18 numeric evidence: {value!r}") from exc
+    return result if math.isfinite(result) and result > 0 else None
+
+
+def _p18_aicpu_samples(
+    kernel_csv: Path, curves: Sequence[Mapping[str, Any]], ops: set[str],
+) -> tuple[list[float], dict[str, list[float]]]:
+    from bisect import bisect_right
+
+    pooled: list[float] = []
+    per_op: dict[str, list[float]] = {}
+    windows = sorted(
+        (row["wall_start_ns"], row["wall_end_ns"], str(row["op"]))
+        for row in curves if "op" in row and row.get("op") in ops
+        and type(row.get("wall_start_ns")) is int and type(row.get("wall_end_ns")) is int
+    )
+    starts = [item[0] for item in windows]
+    spellings = sorted(((op.replace("_", ""), op) for op in ops), key=lambda item: -len(item[0]))
+    with kernel_csv.open(encoding="utf-8-sig", newline="") as stream:
+        reader = csv.DictReader(stream)
+        fields = {name.strip().casefold(): name for name in (reader.fieldnames or ())}
+        name_col = next((fields[key] for key in ("name", "kernel name", "kernel_name", "type") if key in fields), None)
+        duration_col = next((fields[key] for key in ("duration(us)", "duration_us", "duration(ns)", "duration_ns")
+                             if key in fields), None)
+        timestamp_col = fields.get("start time(us)")
+        if name_col is None or duration_col is None:
+            return pooled, per_op
+        duration_scale = 0.001 if "ns" in duration_col.casefold() else 1.0
+        for row in reader:
+            name = row[name_col] or ""
+            normalized = re.sub(r"[^a-z0-9]", "", name.casefold())
+            if "aicpukernel" not in normalized:
+                continue
+            duration = _p18_number(row[duration_col])
+            if duration is None:
+                continue
+            duration *= duration_scale
+            op = next((label for token, label in spellings if token in normalized), None)
+            if op is None and timestamp_col is not None and (start := _p18_number(row[timestamp_col])) is not None:
+                start_ns = round(start * 1000)
+                index = bisect_right(starts, start_ns) - 1
+                if index >= 0 and start_ns + round(duration * 1000) <= windows[index][1]:
+                    op = windows[index][2]
+                elif windows:
+                    continue
+            if op is None and not windows and len(ops) == 1:
+                op = next(iter(ops))
+            if op is not None:
+                per_op.setdefault(op, []).append(duration)
+            if op is not None or "hccl" in normalized:
+                pooled.append(duration)
+    return pooled, per_op
+
+
+def fit_p18_hccl_curves(
+    curves: Sequence[Mapping[str, Any]], *, kernel_csv: Path | None = None,
+) -> dict[str, Any]:
+    """Fit nonnegative startup and inverse algorithmic bandwidth for each collective and world size."""
+    grouped: dict[tuple[str, int, str], dict[float, list[float]]] = {}
+    for curve in curves:
+        op = curve.get("op") if "op" in curve else curve.get("collective")
+        world = curve.get("world_size") if "world_size" in curve else curve.get("group_size")
+        if op not in OPS or (world is not None and (type(world) is not int or world < 2)):
+            continue
+        if curve.get("validated") is False or _terminal_evidence(curve) or curve.get("_control_record") is True:
+            continue
+        points = curve.get("points", (curve,))
+        if not isinstance(points, Sequence):
+            raise ProfilerUsageError("P18 curve points must be a sequence")
+        for point in points:
+            if not isinstance(point, Mapping):
+                raise ProfilerUsageError("P18 curve points must be objects")
+            size = _p18_number(point.get("bytes") if "bytes" in point else point.get("message_bytes"))
+            measurement = next(((field, value) for field in (
+                "latency_us", "p50_us", "median_us", "wall_us", "avg_us", "host_wall_per_iter_us",
+            ) if (value := _p18_number(point.get(field))) is not None), None)
+            if size is not None and measurement is not None:
+                field, latency = measurement
+                source = str(curve["timing_source"]) if "timing_source" in curve else field
+                key = str(op), int(world) if world is not None else 0, source
+                grouped.setdefault(key, {}).setdefault(size, []).append(latency)
+    ops = {op for op, _, _ in grouped}
+    pooled, per_op = _p18_aicpu_samples(kernel_csv, curves, ops) if kernel_csv is not None else ([], {})
+    fits = []
+    for (op, world, source), values in sorted(grouped.items()):
+        points_for_fit = [(size, statistics.median(samples)) for size, samples in sorted(values.items())]
+        coefficients = _weighted_fit(points_for_fit, [1.0] * len(points_for_fit)) if len(points_for_fit) >= 2 else None
+        alpha = coefficients["alpha_us"] if coefficients is not None else None
+        beta = coefficients["beta_ns_per_byte"] if coefficients is not None else None
+        span_bytes = (points_for_fit[-1][0] - points_for_fit[0][0]) if len(points_for_fit) >= 2 else 0.0
+        bw_span_us = (beta * span_bytes / 1000.0) if (beta is not None and beta > 0.0) else 0.0
+        latency_dominated = (
+            alpha is not None and beta is not None and beta > 0.0
+            and bw_span_us < max(10.0, 0.25 * alpha) and bw_span_us < 0.25 * alpha
+        )
+        algbw = (1.0 / beta) if (beta is not None and beta > 0.0 and not latency_dominated) else None
+        if coefficients is None:
+            quality = "insufficient_distinct_sizes"
+        elif beta is None or beta <= 0.0:
+            quality = "degenerate_zero_slope"
+        elif latency_dominated:
+            quality = "latency_dominated_small_range"
+        else:
+            quality = "affine"
+        aicpu = per_op.get(op)
+        fits.append({
+            "op": op, "world_size": world or None, "points": len(points_for_fit), "timing_source": source,
+            "alpha_us": alpha,
+            "beta_ns_per_byte": beta, "algbw_gbps": algbw,
+            "aicpu_launch_us": statistics.median(aicpu) if aicpu else None,
+            "aicpu_sample_count": len(aicpu) if aicpu else 0,
+            "fit_quality": quality,
+        })
+    valid_fits = sum(row["fit_quality"] == "affine" for row in fits)
+    return {
+        "schema": "mindie-hccl-p18-fit/1",
+        "status": "unmeasured" if not fits else "ok" if valid_fits == len(fits) else "partial",
+        "collectives": fits, "aicpu_launch_us": statistics.median(pooled) if pooled else None,
+        "aicpu_sample_count": len(pooled),
+    }

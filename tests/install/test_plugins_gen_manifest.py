@@ -359,7 +359,7 @@ console.log(JSON.stringify({{
     assert v2_srv["type"] == "local"
     assert isinstance(v2_srv["command"], list) and "--host" in v2_srv["command"] and "oc" in v2_srv["command"]
     assert v2_srv["enabled"] is True
-    assert v2_srv["timeout"] == 660_000
+    assert v2_srv["timeout"] == {"startup": 660_000, "catalog": 660_000, "execution": 660_000}
     assert "environment" in v2_srv and "args" not in v2_srv
     assert data["editorSets"]["mcp.servers.mindie-agent"] == v2_srv
     assert data["editorSets"]["skills.mindie-agent"] == "# MindIE Skill\n"
@@ -411,10 +411,9 @@ def test_generated_codex_skill_and_mcp_config_match_compiler_bytes() -> None:
 
 @pytest.mark.tier0
 def test_p1_13_mindie_optimize_skill_includes_required_lease_file_flag() -> None:
-    """P1-13: mindie-optimize SKILL.md passes --lease-file lease.json to profiler profile/capture examples."""
+    """P1-13: mindie-optimize SKILL.md passes --lease-file lease.json to profiler capture/pr-ab examples."""
     src_skill = (REPO_ROOT / "skills" / "mindie-optimize" / "SKILL.md").read_text(encoding="utf-8")
-    assert "mindie-agent profiler profile --lease-file lease.json" in src_skill
-    assert "mindie-agent profiler capture --lease-file lease.json" in src_skill
+    assert "mindie profiler capture --lease-file lease.json" in src_skill
     assert "sim screen" not in src_skill and "pr-ab-submit.json" not in src_skill
     assert '--lease-file lease.json --trial-cmd "<cmd>" --out /tmp/pr-ab-result.json' in src_skill
     assert "--pr-ab-file /tmp/pr-ab-result.json" in src_skill
@@ -423,3 +422,12 @@ def test_p1_13_mindie_optimize_skill_includes_required_lease_file_flag() -> None
         matches = list((GENERATED_ROOT / hid).rglob("mindie-optimize/SKILL.md"))
         assert len(matches) == 1, f"{hid} missing mindie-optimize/SKILL.md"
         assert matches[0].read_bytes() == src_skill.encode("utf-8")
+
+
+@pytest.mark.tier0
+def test_claude_manifests_use_native_owner_and_author_shapes() -> None:
+    bundle = plugins_gen.compile_host_plugin("cc")
+    marketplace = json.loads(bundle[".claude-plugin/marketplace.json"])
+    plugin = json.loads(bundle[".claude-plugin/plugin.json"])
+    assert marketplace["owner"] == plugin["author"] == {"name": "Ascend MindIE"}
+    assert "cache-keys" not in plugin

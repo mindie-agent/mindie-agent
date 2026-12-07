@@ -26,12 +26,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
-
+from mindie_agent.profiler.__main__ import main
 from mindie_agent.profiler.capture.collect import (
     ProfileController,
     ProfileWindowInjection,
     check_profile_window,
     load_receipt,
+    post_profile_action,
     profile_window_from_serve_args,
 )
 
@@ -48,7 +49,7 @@ class _Handler(BaseHTTPRequestHandler):
         })
         if self.server.delay:
             time.sleep(self.server.delay)
-        payload = b'{"status":"ok"}'
+        payload = self.server.payload
         try:
             self.send_response(self.server.status)
             self.send_header("Content-Type", "application/json")
@@ -75,6 +76,7 @@ def control_server():
     server = _LoopbackHTTPServer(("127.0.0.1", 0), _Handler)
     server.daemon_threads = True
     server.requests = []
+    server.payload = b'{"status":"ok"}'
     server.status = 200
     server.delay = 0.0
     thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
@@ -89,6 +91,64 @@ def control_server():
 
 def _endpoint(server: ThreadingHTTPServer) -> str:
     return f"http://127.0.0.1:{server.server_port}"
+
+
+@pytest.mark.parametrize("declaration", [{"ok": False}, {"success": False}, {"status": " FaIlEd "}, {"status": "ERROR"}])
+def test_http_200_failure_redacts_body_in_stdout_and_receipt(control_server, tmp_path, capsys, declaration):
+    control_server.payload = json.dumps({
+        **declaration,
+        "token": "audit-token",
+        "nested": [{"api_key": "a", "authorization": "Bearer audit-bearer"}],
+        "detail": "password=audit-password",
+    }).encode()
+    output = tmp_path / "http.json"
+    assert main(["capture", "http", "start", "--endpoint", _endpoint(control_server), "--output", str(output)]) == 1
+    receipts = [json.loads(capsys.readouterr().out), json.loads(output.read_text())]
+    for receipt in receipts:
+        assert receipt["status"] == "failed"
+        assert receipt["http_status"] == 200
+        assert receipt["request_dispatched"] is True
+        assert receipt["error_reason"] == "http_body_failure:start_profile response declared failure"
+        body = json.loads(receipt["body_excerpt"])
+        for key, value in declaration.items():
+            assert body[key] == value
+        assert body["token"] == "[REDACTED:SECRET]"
+        assert body["nested"] == [{"api_key": "[REDACTED:SECRET]", "authorization": "[REDACTED:SECRET]"}]
+        assert body["detail"] == "password=[REDACTED:SECRET]"
+    assert len(control_server.requests) == 1
+
+
+def test_post_profile_action_redacts_camel_case_credentials(control_server):
+    credentials = dict.fromkeys(
+        ("accessToken", "authToken", "refreshToken", "clientSecret", "apiSecret", "idToken", "sessionToken"),
+        "audit-secret",
+    )
+    control_server.payload = json.dumps({
+        "ok": True, "nested": [credentials], "detail": "accessToken=audit-detail",
+        "tokenizer": "vocab.json", "max_tokens": 32,
+    }).encode()
+    result = post_profile_action(_endpoint(control_server), "start_profile", execution_id="exec-1")
+    assert result["status"] == "ok"
+    assert "audit-" not in json.dumps(result)
+    assert json.loads(result["body"]) == {
+        "ok": True, "nested": [dict.fromkeys(credentials, "[REDACTED:SECRET]")],
+        "detail": "accessToken=[REDACTED:SECRET]", "tokenizer": "vocab.json", "max_tokens": 32,
+    }
+
+
+@pytest.mark.parametrize("declaration", [{"OK": False}, {"Success": False}, {"STATUS": " Error "}, {"status": "FAILED"}])
+def test_post_profile_action_rejects_bounded_failure_prefix(control_server, declaration):
+    control_server.payload = json.dumps({**declaration, "accessToken": "audit-secret" * 200}).encode()
+    result = post_profile_action(
+        _endpoint(control_server), "start_profile", execution_id="exec-1", max_response_bytes=128,
+    )
+    assert result["http_status"] == 200
+    assert result["status"] == "failed"
+    assert result["external_effect"] == "rejected"
+    assert result["error"]["code"] == "http_body_failure"
+    assert result["body_truncated"] is True
+    assert result["body"] == ""
+    assert "audit-secret" not in json.dumps(result)
 
 
 def _injection(server: ThreadingHTTPServer, **overrides: object) -> ProfileWindowInjection:

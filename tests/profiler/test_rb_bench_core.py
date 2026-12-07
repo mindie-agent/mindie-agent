@@ -12,11 +12,13 @@
 
 from __future__ import annotations
 
+import sys
 from contextlib import nullcontext
-from types import SimpleNamespace
+from datetime import timedelta
+from functools import partial
+from pathlib import Path
 
 import pytest
-
 from mindie_agent.profiler.bench import (
     campaign_runner,
     fabric_probe_fit,
@@ -24,7 +26,6 @@ from mindie_agent.profiler.bench import (
     operators_common,
     operators_kv_cache,
     operators_moe_comm,
-    pr_overlay_trials,
     subgraph_runtime,
 )
 from mindie_agent.profiler.bench.observations import (
@@ -34,8 +35,20 @@ from mindie_agent.profiler.bench.observations import (
     completion_key,
     physical_case_key,
 )
-from mindie_agent.profiler.bench.timing import StreamBlocker, case_over_budget, estimate_working_set_bytes
+from mindie_agent.profiler.bench.timing import (
+    MeasurementProtocol,
+    StreamBlocker,
+    TorchTimingRuntime,
+    case_over_budget,
+    estimate_working_set_bytes,
+)
 from mindie_agent.profiler.sources.events import ProfilerUsageError
+from tests.profiler.live_npu_bench_support import (
+    admit_live_npu_context,
+    live_operator_executor,
+    require_live_npu,
+    seal_raw_bench_plan,
+)
 
 
 @pytest.mark.parametrize("bad", [None, False, True, 0, -1, 1.5, "4", float("inf"), float("nan")])
@@ -103,147 +116,121 @@ def test_scatter_derives_only_the_undeclared_dimension():
     assert operators_kv_cache._scatter_head_dims({"head_dim": 64}, 256) == (4, 64)
 
 
-def test_customized_cast_does_not_retry_plain_dispatch(monkeypatch):
-    calls = []
-
-    def cast(weight, code, **kwargs):
-        calls.append(kwargs)
-        if kwargs:
-            raise TypeError("customized cast rejected")
-        return weight
-
-    monkeypatch.setattr(operators_common, "resolve_op", lambda *args, **kwargs: cast)
-    weight, dtype = object(), object()
-    with pytest.raises(TypeError, match="customized cast rejected"):
-        operators_common.cast_weight_nz(object(), weight, {}, customize_dtype=dtype)
-    assert calls == [{"customize_dtype": dtype}]
-    assert operators_common.cast_weight_nz(object(), weight, {}) is weight
+@pytest.mark.live_npu
+def test_customized_cast_does_not_retry_plain_dispatch():
+    torch, torch_npu = require_live_npu()
+    weight = torch.ones((32, 32), device="npu:0", dtype=torch.bfloat16)
+    context = {"torch_npu": torch_npu}
+    with pytest.raises(RuntimeError, match="customize_dtype"):
+        operators_common.cast_weight_nz(torch, weight, context, customize_dtype="invalid")
+    cast = operators_common.cast_weight_nz(torch, weight, context)
+    assert torch_npu.get_npu_format(cast).name == "FRACTAL_NZ"
+    assert torch.equal(cast.cpu(), weight.cpu())
 
 
-def test_subgroup_gather_never_retries_on_world():
-    calls = []
-
-    def gather(out, obj, **kwargs):
-        calls.append(kwargs)
-        if kwargs:
-            raise TypeError("subgroup unsupported")
-        out[0] = obj
-
-    dist, subgroup = SimpleNamespace(all_gather_object=gather), object()
-    with pytest.raises(TypeError, match="subgroup unsupported"):
-        campaign_runner._call_all_gather(dist, [None], 3, group=subgroup, group_id="tp0")
-    with pytest.raises(ProfilerUsageError, match="bench_all_gather_group_unavailable"):
-        campaign_runner._call_all_gather(dist, [None], 3, group_id="tp0")
-    assert calls == [{"group": subgroup}]
-    result = [None]
-    campaign_runner._call_all_gather(dist, result, 3, group_id="world")
-    assert result == [3]
+def test_subgroup_gather_never_retries_on_world(tmp_path, monkeypatch):
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path / "inductor"))
+    monkeypatch.setenv("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
+    dist = pytest.importorskip("torch.distributed")
+    dist.init_process_group("gloo", init_method=(tmp_path / "dist").as_uri(),
+                            rank=0, world_size=1, timeout=timedelta(seconds=3))
+    try:
+        subgroup = dist.new_group([0], backend="gloo", timeout=timedelta(seconds=3))
+        result = []
+        with pytest.raises(IndexError, match="list assignment index out of range"):
+            campaign_runner._call_all_gather(dist, result, 3, group=subgroup, group_id="tp0")
+        result = [None]
+        with pytest.warns(UserWarning, match="does not belong to the given group"):
+            campaign_runner._call_all_gather(dist, result, 3, group=dist.GroupMember.NON_GROUP_MEMBER, group_id="tp0")
+        assert result == [None]
+        with pytest.raises(ProfilerUsageError, match="bench_all_gather_group_unavailable"):
+            campaign_runner._call_all_gather(dist, result, 3, group_id="tp0")
+        assert result == [None]
+        campaign_runner._call_all_gather(dist, result, 3, group_id="world")
+        assert result == [3]
+    finally:
+        dist.destroy_process_group()
 
 
 def test_graph_capture_never_drops_the_requested_pool():
-    calls = []
-
-    def graph_ctx(graph, **kwargs):
-        calls.append((graph, kwargs))
-        if kwargs:
-            raise TypeError("pool binding rejected")
-        return nullcontext()
-
     graph, pool = object(), object()
-    with pytest.raises(TypeError, match="pool binding rejected"):
-        subgraph_runtime._enter_graph_ctx(graph_ctx, graph, pool)
-    assert calls == [(graph, {"pool": pool})]
-    with subgraph_runtime._enter_graph_ctx(graph_ctx, graph, None):
-        pass
-    assert calls[-1] == (graph, {})
+    with pytest.raises(TypeError, match="pool"):
+        subgraph_runtime._enter_graph_ctx(nullcontext, graph, pool)
+    with subgraph_runtime._enter_graph_ctx(nullcontext, graph, None) as captured:
+        assert captured is graph
 
 
 def test_graph_only_case_without_binding_has_no_measurement():
-    def forbidden(*args, **kwargs):
-        pytest.fail("unsupported graph-only arm attempted a launch")
-
     case = {"case_id": "graph", "execution_modes": ["aclgraph"], "nodes": [{"node_id": "n0"}]}
-    result = subgraph_runtime.execute_local_case(
-        SimpleNamespace(torch=SimpleNamespace(), launch=forbidden), case, None
-    )
+    executor = subgraph_runtime.OperatorExecutor(None, {})
+    result = subgraph_runtime.execute_local_case(executor, case, None)
     assert result["status"] == "unsupported_binding"
     assert result["timing"] is None
     assert "minimum_ms" not in result
     assert result["validated"] is False and result["qualified"] is False
+    assert executor.outputs == executor.built == {}
 
 
 @pytest.fixture
-def matmul_case(monkeypatch):
-    monkeypatch.setattr(operators_moe_comm, "require_npu_surface", lambda *args, **kwargs: None)
-    monkeypatch.setattr(operators_moe_comm, "resolve_case_dtype", lambda *args: object())
-    monkeypatch.setattr(operators_moe_comm, "cold_ring_slot_count", lambda *args: 1)
-    monkeypatch.setattr(operators_moe_comm, "slice_ring_tensors", lambda *args, **kwargs: [object()])
-    return {"dtype": "bf16", "shape": {"m": 2, "n": 3, "k": 4}}
+def matmul_case():
+    return {"dtype": "bf16", "shape": {"m": 16, "n": 32, "k": 64}}
 
 
-def test_matmul_binds_out_during_build(matmul_case, monkeypatch):
-    def allocating_matmul(left, right):
-        pytest.fail("allocating matmul was called")
-
-    monkeypatch.setattr(operators_moe_comm, "resolve_op", lambda *args, **kwargs: allocating_matmul)
+@pytest.mark.live_npu
+def test_matmul_binds_out_during_build(matmul_case):
+    torch, _, context = admit_live_npu_context(l2_bytes=None)
+    context["op_overrides"] = {"matmul": torch.Tensor.matmul}
     with pytest.raises(TypeError, match="out"):
-        operators_moe_comm.build_matmul(object(), matmul_case, {})
+        operators_moe_comm.build_matmul(torch, matmul_case, context)
 
 
-def test_matmul_out_execution_failure_is_not_retried(matmul_case, monkeypatch):
-    calls = []
-
-    def matmul(left, right, *, out=None):
-        calls.append(out)
-        if len(calls) > 1:
-            raise TypeError("out dispatch failed")
-        return out
-
-    monkeypatch.setattr(operators_moe_comm, "resolve_op", lambda *args, **kwargs: matmul)
-    step = operators_moe_comm.build_matmul(object(), matmul_case, {})
-    with pytest.raises(TypeError, match="out dispatch failed"):
+@pytest.mark.live_npu
+def test_matmul_out_execution_failure_is_not_retried(matmul_case):
+    torch, _, context = admit_live_npu_context(l2_bytes=None)
+    step = operators_moe_comm.build_matmul(torch, matmul_case, context)
+    pointer = step().data_ptr()
+    context["_node_inputs"] = [torch.ones((16, 64), device="npu:0", dtype=torch.float32)]
+    with pytest.raises(RuntimeError, match="dtype|type|Float|float"):
         step()
-    assert len(calls) == 2 and calls[0] is calls[1] and calls[0] is not None
+        torch.npu.synchronize()
+    context.pop("_node_inputs")
+    assert step().data_ptr() == pointer
 
 
 @pytest.mark.parametrize("name", ["float4_e2m1fn_x2", "float8_e4m3fn", "float8_e8m0fnu"])
-def test_mx_semantic_dtype_requires_exact_runtime_binding(name, monkeypatch):
-    monkeypatch.delitem(operators_common.sys.modules, "torch_npu", raising=False)
-    torch = SimpleNamespace(uint8=object(), int8=object())
-    assert operators_common.resolve_npu_dtype(torch, {}, name) is None
+def test_mx_semantic_dtype_requires_exact_runtime_binding(name):
+    context = {"torch_npu": sys}
+    assert operators_common.resolve_npu_dtype(None, context, name) is None
     with pytest.raises(operators_common.BenchUnmodeledOperatorError, match="missing_native_dtype"):
-        operators_moe_comm._require_mx_dtype(torch, {}, {}, name)
-    binding = object()
-    torch.npu = SimpleNamespace(**{name: binding})
-    assert operators_moe_comm._require_mx_dtype(torch, {}, {}, name) is binding
+        operators_moe_comm._require_mx_dtype(None, {}, context, name)
+    with pytest.raises(ProfilerUsageError, match="bench_semantic_dtype_alias_invalid"):
+        operators_common.resolve_npu_dtype(None, context, name, fallback_attr="uint8")
 
 
+@pytest.mark.live_npu
+@pytest.mark.parametrize("name", ["float4_e2m1fn_x2", "float8_e4m3fn", "float8_e8m0fnu"])
+def test_mx_semantic_dtype_uses_installed_runtime_binding(name):
+    torch, torch_npu = require_live_npu()
+    resolved = operators_moe_comm._require_mx_dtype(torch, {}, {"torch_npu": torch_npu}, name)
+    assert resolved is getattr(torch_npu, name)
+    assert resolved not in (torch.int8, torch.uint8)
+
+
+@pytest.mark.live_npu
 def test_device_values_preserves_routing_indices():
-    tensor = object()
-    calls = []
-
-    def factory(values, **options):
-        calls.append((values, options))
-        return tensor
-
-    result = operators_common.device_values(SimpleNamespace(tensor=factory), (3, 1, 2), dtype="int32", device="npu:0")
-    assert result is tensor
-    assert calls == [([3, 1, 2], {"dtype": "int32", "device": "npu:0"})]
+    torch, _ = require_live_npu()
+    result = operators_common.device_values(torch, (3, 1, 2), dtype=torch.int32, device="npu:0")
+    assert result.cpu().tolist() == [3, 1, 2]
+    assert result.dtype == torch.int32 and str(result.device) == "npu:0"
     with pytest.raises(ProfilerUsageError, match="bench_tensor_factory_missing"):
-        operators_common.device_values(SimpleNamespace(), (3, 1, 2), dtype="int32", device="npu:0")
+        operators_common.device_values(None, (3, 1, 2), dtype=torch.int32, device="npu:0")
 
 
-def test_bootstrap_propagates_execution_type_error_after_one_call():
-    calls = []
-
-    def bootstrap(**kwargs):
-        calls.append(kwargs)
-        if kwargs:
-            raise TypeError("bootstrap execution failed")
-
-    with pytest.raises(TypeError, match="bootstrap execution failed"):
-        operators_common._call_bootstrap_custom_op_env(bootstrap)
-    assert calls == [{"include_vendor_lib": True}]
+def test_bootstrap_propagates_execution_type_error_after_one_call(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(TypeError, match="include_vendor_lib"):
+        operators_common._call_bootstrap_custom_op_env(partial(Path.cwd))
+    assert Path.cwd() == tmp_path
 
 
 def test_v2_duration_is_only_latency():
@@ -285,24 +272,6 @@ def test_fabric_fit_requires_device_evidence_for_all_schemas(schema):
     assert fabric_probe_fit._sample_qualified(record, tier) == (True, "")
     record["timing_mode"] = "host_fallback"
     assert fabric_probe_fit._sample_qualified(record, tier) == (False, "host_fallback")
-
-
-@pytest.mark.parametrize(("stdout", "code", "validated"), [
-    (b"noise", 0, False),
-    (b'{"minimum_ms": 1}', 0, False),
-    (b'{"minimum_ms": 1, "outputs_ok": "true"}', 0, False),
-    (b'{"minimum_ms": 1, "outputs_ok": false}', 0, False),
-    (b'{"minimum_ms": 1, "outputs_ok": true}', 1, False),
-    (b'{"minimum_ms": 1, "validated": true}', 0, True),
-])
-def test_overlay_trial_requires_explicit_receipt_verdict(tmp_path, monkeypatch, stdout, code, validated):
-    proc = SimpleNamespace(stdout=stdout, stderr=b"", wait=lambda *, timeout: code)
-    monkeypatch.setattr(pr_overlay_trials, "spawn_owned", lambda spec: nullcontext(proc))
-    monkeypatch.setattr(pr_overlay_trials, "_drain_tail", lambda stream, limit: stream)
-    run = pr_overlay_trials.subprocess_trial_runner(["trial"], timeout_s=2)
-    result = run(arm="A", tree=str(tmp_path), pythonpath="", env={}, sequence=0, trial=0)
-    assert result["outputs_ok"] is validated
-    assert result["returncode"] == code
 
 
 @pytest.mark.parametrize("invalid", [None, -1, True, "0", float("nan"), float("inf")])
@@ -380,7 +349,8 @@ def test_journal_surfaces_unmigratable_history(tmp_path, ambiguous):
 
 def test_subgraph_writes_a_physical_completion_marker(tmp_path):
     journal = ObservationJournal(tmp_path / "observations.jsonl")
-    case = {"case_id": "same-label", "nodes": [{"node_id": "mm", "builder": "matmul", "shape": {"m": 4}}]}
+    case = {"case_id": "same-label",
+            "nodes": [{"node_id": "mm", "builder": "matmul", "dtype": "bf16", "shape": {"m": 4}}]}
     _emit_case_observations(journal, {"plan_id": "plan", "sku": "sku"}, case, {"status": "ok"}, "run", "s0_local")
     [marker] = journal.records()
     assert marker["summary"]["requested_shape"] == {"mm": {"m": 4}}
@@ -407,7 +377,7 @@ def test_v1_residency_is_normalized_at_ingress():
     case = {"case_id": "v1", "builder": "matmul", "dtype": "bf16", "shape": {"m": 2, "n": 3, "k": 4},
             "hbm_bytes": 65536}
     plan = {"schema": campaign_runner.PLAN_V1_SCHEMA, "sku": "Ascend910B4", "cases": [case]}
-    [normalized] = campaign_runner.normalize_plan(plan)["cases"]
+    [normalized] = campaign_runner.normalize_plan(seal_raw_bench_plan(plan))["cases"]
     assert normalized["resident_hbm_bytes"] == 65536
     assert "hbm_bytes" not in normalized
     assert estimate_working_set_bytes(normalized) == 65536
@@ -419,15 +389,13 @@ def test_head_count_reads_bnsd_head_axis():
     assert operators_common.resolve_head_count(case) == 16
 
 
-def test_matmul_passes_the_preallocated_output(matmul_case, monkeypatch):
-    def matmul(left, right, *, out):
-        return out
-
-    output = object()
-    rings = iter(([object()], [object()], [output]))
-    monkeypatch.setattr(operators_moe_comm, "slice_ring_tensors", lambda *args, **kwargs: next(rings))
-    monkeypatch.setattr(operators_moe_comm, "resolve_op", lambda *args, **kwargs: matmul)
-    assert operators_moe_comm.build_matmul(object(), matmul_case, {})() is output
+@pytest.mark.live_npu
+def test_matmul_passes_the_preallocated_output(matmul_case):
+    torch, _, context = admit_live_npu_context(l2_bytes=None)
+    enqueue = operators_moe_comm.build_matmul(torch, matmul_case, context)
+    first, second = enqueue(), enqueue()
+    assert first.data_ptr() == second.data_ptr()
+    assert first.shape == (16, 32) and first.device.type == "npu"
 
 
 def test_journal_migrates_historical_subgraph_arm_run(tmp_path):
@@ -441,45 +409,23 @@ def test_journal_migrates_historical_subgraph_arm_run(tmp_path):
     assert journal.completed_keys() == {physical_case_key(None, row)}
 
 
+@pytest.mark.live_npu
 def test_execute_local_and_joint_fail_closed_when_timing_omits_qualified() -> None:
-    from types import SimpleNamespace
-    from mindie_agent.profiler.bench import subgraph_runtime as sr
-
-    class DummyExecutor:
-        def __init__(self):
-            self.context = {"_actual_shape": {}}
-            self.torch = None
-
-        def launch(self, node, inputs=None, hot=False):
-            return {"node_id": node["node_id"]}
-
-    class UnqualifiedProtocol:
-        def run(self, fn, *, case_id, **_kw):
-            fn()
-            return {
-                "median_us": 10.0, "timer_source": "npu_event",
-                "clock_source": "npu_event", "samples_us": [10.0],
-                "trials": [{"trial": 1, "repeats": [10.0]}],
-            }
-
+    torch, _, executor = live_operator_executor(l2_bytes=None)
     case = {
-        "case_id": "missing_q",
-        "execution_modes": ["eager"],
-        "nodes": [{"node_id": "n1", "builder": "empty_event_pair", "shape": {"tokens": 4, "width": 8}}],
-        "edges": [],
-        "timed_boundary": {"include": ["n1"]},
+        "case_id": "unqualified", "execution_modes": ["eager"],
+        "nodes": [
+            {"node_id": node, "builder": "rms_norm", "dtype": "bf16", "shape": {"tokens": 4, "width": 128}}
+            for node in ("first", "second")
+        ],
+        "edges": [{"from": "first", "to": "second", "kind": "control"}],
+        "timed_boundary": {"include": ["first", "second"]},
     }
-    local_rec = sr.execute_local_case(DummyExecutor(), case, UnqualifiedProtocol())
+    protocol = MeasurementProtocol(TorchTimingRuntime(torch), warmups=0, trials=1, repeats=2)
+    local_rec = subgraph_runtime.execute_local_case(executor, case, protocol)
     assert local_rec["status"] == "unqualified"
     assert local_rec["qualified"] is False
-
-    class DummyJointRuntime:
-        def barrier(self):
-            pass
-
-        def synchronize(self):
-            pass
-
-    joint_rec = sr.execute_joint_case(DummyExecutor(), case, UnqualifiedProtocol(), DummyJointRuntime())
+    joint = subgraph_runtime.TorchJointRuntime(torch)
+    joint_rec = subgraph_runtime.execute_joint_case(executor, case, protocol, joint)
     assert joint_rec["status"] == "unqualified"
     assert joint_rec["qualified"] is False

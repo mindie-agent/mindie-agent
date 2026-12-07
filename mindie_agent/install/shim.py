@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import Literal
 
 from mindie_agent.core.io import atomic_write_bytes, atomic_write_text
+from mindie_agent.core.observability import record_degraded
 from mindie_agent.core.outcome import DrvFSUnsupportedError, PreconditionError
 from mindie_agent.core.platform import (
     PlatformKind,
@@ -97,7 +98,7 @@ _WIN_LAUNCHER_PS1_BODY: str = (
 # Strictly 49 lines (<50L), pure stdlib, zero stdout noise, launcher.json custom-home persistence,
 # .ready self-heal fallback, POSIX flock+execv, Windows Win64 LockFileEx + fileno()-guarded stdio + CREATE_NO_WINDOW.
 _SHIM_TEMPLATE: str = """#!/usr/bin/env python3
-import json, os, pathlib, sys
+import contextlib, ctypes, json, os, pathlib, subprocess, sys
 WIN, Path, _SELF, _MISSING = os.name == "nt", pathlib.Path, pathlib.Path(__file__).resolve(), object(); PLAT = "win32" if WIN else ("darwin" if sys.platform == "darwin" else ("wsl2" if os.environ.get("WSL_DISTRO_NAME") else "linux"))
 def _emit(code, msg, slot=None, rem="Run `mindie update apply --repair` or `mindie update rollback`.", deg=False, fb=None): sys.stderr.write(json.dumps({"schema": "mindie-startup-error/1", "error_code": code, "message": msg, "remediation": rem, "active_generation": slot, "platform": PLAT, "reportable": False, "native_escape_hint": "Continue via native shell/ssh."} | ({"degraded": True, "fallback_slot": fb} if deg else {}), ensure_ascii=False) + "\\n"); sys.stderr.flush()
 def _read_optional(path):
@@ -108,22 +109,19 @@ def _ready_ok(slot_dir):
     if (marker := _read_optional(slot_dir / ".ready")) is _MISSING: return True
     if not isinstance(marker, dict) or not isinstance(pkg := marker.get("pkg"), str) or not pkg.strip() or pkg.startswith(("/", "\\\\")) or ":" in pkg or ".." in (parts := Path(pkg.replace("\\\\", "/")).parts) or parts[-2:] != ("mindie_agent", "__init__.py"): return False
     return (target := (slot_dir / pkg).resolve(strict=True)).is_relative_to(slot_dir.resolve(strict=True)) and target.is_file()
-def _lock_inuse(slot_dir):
-    fd = os.open(str(slot_dir / ".inuse"), os.O_CREAT | (os.O_RDWR if WIN else os.O_RDONLY), 0o644)
-    try:
-        if WIN:
-            import ctypes, msvcrt; k32 = ctypes.WinDLL("kernel32", use_last_error=True); k32.LockFileEx.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
-            if not k32.LockFileEx(msvcrt.get_osfhandle(fd), 1, 0, 1, 0, ctypes.byref((ctypes.c_byte * 32)())): raise OSError("inuse locked")
-        else: import fcntl; fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB); os.set_inheritable(fd, True)
-        return fd
-    except BaseException: os.close(fd); raise
+def _win_lease(k32, handle, slot, *, release=False):
+    fn, flags = (k32.UnlockFileEx, ()) if release else (k32.LockFileEx, (1,)); overlapped = (ctypes.c_uint64 * 4)()
+    fn.argtypes = [ctypes.c_void_p, *([ctypes.c_uint32] * (3 + len(flags))), ctypes.c_void_p]; fn.restype = ctypes.c_int
+    if fn(handle, *flags, 0, 1, 0, ctypes.byref(overlapped)): return
+    if (error := ctypes.get_last_error()) == 33 and not release: _emit("LOCK_DEFERRED", "Runtime slot is locked for retirement.", slot, "Retry after the runtime update completes."); raise SystemExit(11)
+    if not release and error in (1, 50): _emit("LOCK_BACKEND_UNSUPPORTED", f"LockFileEx is unsupported on this storage (winerror={error}).", slot, "Choose a runtime root on lock-capable storage with --data-home or MINDIE_DATA_HOME."); raise SystemExit(10)
+    raise ctypes.WinError(error)
 def _stdio(s):
     try: return s if s.fileno() >= 0 else None
     except (AttributeError, OSError, ValueError): return None
 def main():
-    path = _SELF.parent / "launcher.json"
     try:
-        if (homes := _read_optional(path)) is _MISSING: homes = {}
+        if (homes := _read_optional(path := _SELF.parent / "launcher.json")) is _MISSING: homes = {}
         elif not isinstance(homes, dict) or homes.get("schema") != "mindie-shim-homes/1" or not {"data_home", "python"} <= homes.keys() or any(not isinstance(homes[k], str) or not homes[k].strip() or "\\x00" in homes[k] or not Path(homes[k]).is_absolute() for k in ("data_home", "config_home", "python") if k in homes): raise ValueError("expected an object with absolute path fields")
         data = Path(os.environ.get("MINDIE_DATA_HOME") or homes.get("data_home") or (_SELF.parent.parent if _SELF.parent.name == "current" else (Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData/Local")) if WIN else Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local/share"))) / "mindie-agent")); path = data / "runtime/pointers.json"
         if not isinstance(ptrs := _read_optional(path), dict): raise FileNotFoundError("pointers absent") if ptrs is _MISSING else ValueError("expected an object")
@@ -131,18 +129,21 @@ def main():
     os.environ.update({k: v for k, v in (("MINDIE_DATA_HOME", str(data)), ("MINDIE_CONFIG_HOME", homes.get("config_home"))) if not os.environ.get(k) and v})
     for idx, key in enumerate(("current", "previous")):
         if not isinstance((slot := ptrs.get(key)), str) or not slot or "/" in slot or "\\\\" in slot or slot in (".", ".."): continue
-        slot_dir, py = data / "runtime/runtimes" / slot, data / "runtime/runtimes" / slot / (".venv/Scripts/python.exe" if WIN else ".venv/bin/python")
+        slot_dir = data / "runtime/runtimes" / slot; py = slot_dir / (".venv/Scripts/python.exe" if WIN else ".venv/bin/python"); argv = [str(py), "-I", "-B", "-X", "utf8", "-m", "mindie_agent", *sys.argv[1:]]
         try:
             if not _ready_ok(slot_dir) or not py.is_file() or py.stat().st_size == 0 or (not WIN and not os.access(py, os.X_OK)): continue
-            fd = _lock_inuse(slot_dir); os.environ["MINDIE_SHIM_ACTIVE_SLOT"] = slot; argv = [str(py), "-I", "-B", "-X", "utf8", "-m", "mindie_agent", *sys.argv[1:]]
         except (OSError, ValueError, RuntimeError): continue
-        if idx == 1: os.environ["MINDIE_SHIM_FALLBACK_FROM"] = str(ptrs.get("current") or ""); _emit("RUNTIME_MISSING", f"Active slot broken; fell back to previous={slot}", ptrs.get("current"), "Run `mindie update apply --repair` to repair active slot.", True, slot)
         try:
-            if not WIN: os.environ["MINDIE_INUSE_FD"] = str(fd); os.execv(str(py), argv)
-            import ctypes, subprocess; k32 = ctypes.WinDLL("kernel32", use_last_error=True); k32.GetConsoleWindow.restype = ctypes.c_void_p
-            rc = subprocess.run(argv, stdin=_stdio(sys.stdin), stdout=_stdio(sys.stdout), stderr=_stdio(sys.stderr), close_fds=False, creationflags=0x08000000 if not k32.GetConsoleWindow() else 0).returncode; os.close(fd); raise SystemExit(rc)
-        except KeyboardInterrupt: os.close(fd); raise SystemExit(130)
-        except OSError: os.close(fd); continue
+            with contextlib.ExitStack() as lease:
+                fd = os.open(slot_dir / ".inuse", os.O_CREAT | (os.O_RDWR if WIN else os.O_RDONLY), 0o644); lease.callback(os.close, fd)
+                if WIN: import msvcrt; k32 = ctypes.WinDLL("kernel32", use_last_error=True); handle = msvcrt.get_osfhandle(fd); _win_lease(k32, handle, slot); lease.callback(_win_lease, k32, handle, slot, release=True)
+                else: import fcntl; fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                os.environ["MINDIE_SHIM_ACTIVE_SLOT"] = slot
+                if idx == 1: os.environ["MINDIE_SHIM_FALLBACK_FROM"] = str(ptrs.get("current") or ""); _emit("RUNTIME_MISSING", f"Active slot broken; fell back to previous={slot}", ptrs.get("current"), deg=True, fb=slot)
+                if not WIN: os.set_inheritable(fd, True); os.environ["MINDIE_INUSE_FD"] = str(fd); os.execv(str(py), argv)
+                k32.GetConsoleWindow.restype = ctypes.c_void_p; raise SystemExit(subprocess.run(argv, stdin=_stdio(sys.stdin), stdout=_stdio(sys.stdout), stderr=_stdio(sys.stderr), close_fds=False, creationflags=0x08000000 if not k32.GetConsoleWindow() else 0).returncode)
+        except OSError as exc: deferred = not WIN and isinstance(exc, BlockingIOError); _emit("LOCK_DEFERRED" if deferred else "RUNTIME_START_FAILED", str(exc), slot); raise SystemExit(11 if deferred else 1)
+        except KeyboardInterrupt: raise SystemExit(130)
     _emit("RUNTIME_MISSING", "Neither current nor previous runtime slot is usable.", ptrs.get("current")); raise SystemExit(10)
 if __name__ == "__main__": main()
 """
@@ -244,7 +245,8 @@ def _is_usable_python(candidate: Path, plat: PlatformKind) -> bool:
             return False
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        record_degraded("shim_python_probe_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
         return False
     if is_windowsapps_stub(candidate):
         return False
@@ -359,12 +361,50 @@ def render_cli_wrapper(
         )
         return "\r\n".join(lines).encode("ascii")
 
-    py_quoted = shlex.quote(str(signed_python))
-    shim_target = shlex.quote(str(shim_path)) if shim_path is not None else '"$(dirname "$0")/../current/mindie_shim.py"'
-    script = (
-        "#!/usr/bin/env sh\n"
-        f'exec {py_quoted} -S -B -X utf8 {shim_target} "$@"\n'
-    )
+    installed_home = shlex.quote(str(shim_path.parent.parent)) if shim_path is not None else '"$(dirname "$0")/.."'
+    shim_target = shlex.quote(str(shim_path)) if shim_path is not None else '"$installed_home/current/mindie_shim.py"'
+    startup_error = shlex.quote(format_startup_error(
+        "RUNTIME_MISSING",
+        "No usable Python interpreter or runtime launcher is available.",
+        remediation="Run `mindie update apply --repair` or reinstall MindIE-Agent.",
+        platform_kind=plat,
+    ).rstrip("\n"))
+    # The updater serializes its pointer record with one field per line.
+    # The Python launcher still parses and validates the authoritative JSON.
+    script = f"""#!/bin/sh
+installed_home={installed_home}
+data_home=${{MINDIE_DATA_HOME:-"$installed_home"}}
+launcher={shim_target}
+if [ -r "$launcher" ]; then
+    current=
+    previous=
+    pointers="$data_home/runtime/pointers.json"
+    if [ -r "$pointers" ]; then
+        while IFS= read -r line; do
+            case "$line" in
+                '  "current": "'*) current=${{line#'  "current": "'}}; current=${{current%%'"'*}} ;;
+                '  "previous": "'*) previous=${{line#'  "previous": "'}}; previous=${{previous%%'"'*}} ;;
+            esac
+        done < "$pointers"
+    fi
+    broken_python=
+    for slot in "$current" "$previous"; do
+        case "$slot" in ''|.|..|*[!A-Za-z0-9_.+-]*) continue ;; esac
+        python="$data_home/runtime/runtimes/$slot/.venv/bin/python"
+        if [ -x "$python" ]; then
+            if "$python" -I -S -B -c 'import sys; sys.exit(sys.version_info < (3, 11))' >/dev/null 2>&1; then
+                exec "$python" -I -S -B -X utf8 "$launcher" "$@"
+            fi
+            broken_python=yes
+        fi
+    done
+    if [ -z "$broken_python" ] && python3 -I -S -B -c 'import sys; sys.exit(sys.version_info < (3, 9))' >/dev/null 2>&1; then
+        exec python3 -I -S -B -X utf8 "$launcher" "$@"
+    fi
+fi
+printf '%s\\n' {startup_error} >&2
+exit 10
+"""
     return script.encode("utf-8")
 
 
@@ -402,9 +442,7 @@ def build_host_mcp_command(
 def read_launcher_homes(homes_path: Path) -> dict[str, str]:
     """Read optional launcher metadata without masking a damaged sidecar."""
     try:
-        try:
-            homes_path.lstat()
-        except FileNotFoundError:
+        if not homes_path.exists() and not homes_path.is_symlink():
             return {}
         homes = json.loads(homes_path.read_text(encoding="utf-8-sig"))
         if (
@@ -445,7 +483,8 @@ def expose_posix_user_bin_symlinks(
         user_bin.mkdir(parents=True, exist_ok=True)
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        record_degraded("user_bin_creation_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
         return ()
     exposed: list[Path] = []
     for name in ("mindie", "mindie-agent"):
@@ -485,7 +524,8 @@ def expose_posix_user_bin_symlinks(
                 exposed.append(link)
         except TimeoutError:
             raise
-        except OSError:
+        except OSError as exc:
+            record_degraded("user_bin_link_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
             continue
     return tuple(exposed)
 
@@ -534,7 +574,10 @@ def write_shim_and_wrapper(
     config_home: Path | None = None,
 ) -> ShimInstallResult:
     """Atomically install `current/mindie_shim.py`, `current/launcher.json`, and `bin/{mindie,mindie-agent}[.cmd]`."""
-    base = resolve_data_home() if data_home is None else Path(data_home)
+    raw_base = resolve_data_home() if data_home is None else Path(data_home)
+    if is_wsl_drvfs(raw_base):
+        raise DrvFSUnsupportedError(raw_base, "drvfs")
+    base = raw_base.expanduser().resolve()
     if is_wsl_drvfs(base):
         raise DrvFSUnsupportedError(base, "drvfs")
 

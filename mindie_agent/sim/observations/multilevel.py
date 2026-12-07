@@ -17,11 +17,65 @@
 [Side-Effect Policy] Read-only."""
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
-from typing import Any
+import hashlib
+import hmac
+import math
+import re
+import secrets
+import statistics
+from collections import Counter, OrderedDict
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
+from functools import partial
+from pathlib import Path, PurePosixPath
+from types import MappingProxyType
+from typing import (
+    TYPE_CHECKING,
+    Literal,
+    Protocol,
+    TypeAlias,
+    TypeGuard,
+    overload,
+    runtime_checkable,
+)
 
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.json_wire import JsonValue, PlainJsonValue
+
+from .captures import (
+    CAPTURE_URI_SCHEME,
+    JSON_CHUNK_BYTES,
+    L1_COMPOSITE_BOUNDARY_KINDS,
+    L3_BOUNDARY_KINDS,
+    CaptureVerificationReceipt,
+    _CaptureBoundary,
+    _extract_capture_meta,
+    _iter_json_events,
+    _JsonEvent,
+    _read_value,
+    _skip_value,
+    resolve_capture_file,
+    stream_jsonl,
+)
+from .captures import (
+    verify_capture_file_consistency as _verify_capture,
+)
+
+if TYPE_CHECKING:
+    from mindie_agent.sim.prediction.runtime.engine_types import _SubmissionValue
+    from mindie_agent.sim.prediction.runtime.state import _TaskTraceRecord, _TaskTraceValue
+
+_TraceFieldValue: TypeAlias = "_TaskTraceValue | Mapping[str, _SubmissionValue]"
+
+# Preserve the Python wire shape (including tuples and None) at manifest boundaries.
+_ManifestValue: TypeAlias = (
+    JsonValue | PlainJsonValue | Mapping[str, "_ManifestValue"] | Sequence["_ManifestValue"]
+)
+_ManifestRecord: TypeAlias = dict[str, _ManifestValue]
+_ManifestJsonRecord: TypeAlias = dict[str, PlainJsonValue]
+_CaptureScope: TypeAlias = tuple[()] | tuple[str, str, str, str, str, str]
+_ClockOperator: TypeAlias = Literal["elapsed_span", "busy_union"]
+
 
 DRILLDOWN_LEVELS = ("L1_in_L3", "L2_in_L3")
 
@@ -37,7 +91,7 @@ class _CancellationAudit:
         self.absolute_error_ns += abs(error_ns)
         self.signed_error_ns += error_ns
 
-    def to_dict(self) -> dict[str, int | float]:
+    def to_dict(self) -> _ManifestRecord:
         cancellation_ns = self.absolute_error_ns - abs(self.signed_error_ns)
         return {
             "component_count": self.component_count,
@@ -49,9 +103,9 @@ class _CancellationAudit:
 def score_vertical_drilldown(
     step_predicted_ns: int, step_measured_ns: int, components: Sequence[tuple[str, str, int, int]],
     exceeds_tolerance: Callable[[int, int], bool],
-) -> dict[str, Any]:
-    audits = {level: _CancellationAudit() for level in DRILLDOWN_LEVELS}
-    failed_components = []
+) -> _ManifestRecord:
+    audits: dict[str, _CancellationAudit] = {level: _CancellationAudit() for level in DRILLDOWN_LEVELS}
+    failed_components: list[_ManifestRecord] = []
     seen = set()
     duplicate = False
     for level, name, predicted_ns, measured_ns in components:
@@ -81,33 +135,7 @@ def score_vertical_drilldown(
     }
 
 
-import codecs
-from collections import OrderedDict
-from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass
-import hashlib
-import hmac
-import json
-from pathlib import Path, PurePosixPath
-import re
-import secrets
-from types import MappingProxyType
-from typing import Any, Literal, cast
-
-from mindie_agent.sim.schema.common import ModelingError
-from .captures import (
-    CAPTURE_URI_SCHEME,
-    _CAPTURE_META_KEYS,
-    _JSONL_SUFFIXES,
-    _JSON_SUFFIXES,
-    _capture_ranks,
-    _collect_event_names,
-    _extract_capture_meta as _extract_capture_meta_impl,
-    resolve_capture_file,
-    verify_capture_file_consistency as _verify_capture_file_consistency_impl,
-)
-
-STREAM_CHUNK_BYTES = 64 * 1024
+STREAM_CHUNK_BYTES = JSON_CHUNK_BYTES
 STREAM_WHOLE_READ_LIMIT_BYTES = 50 * 1024 * 1024
 SHA256_HEX_LENGTH = 64
 MS_TO_NS = 1_000_000
@@ -129,20 +157,9 @@ _PRIVATE_UNIX_PATH_RE = re.compile(
 _WINDOWS_DRIVE_RE = re.compile(r"(?:^|[\s\"'=:,])[A-Za-z]:\\")
 _IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 _CONTAINER_MARKERS = ("".join(("docker", ".io/")), "".join(("swr", ".cn-")), "".join(("@sha", "256:")))
-_JSON_TOKEN_RE = re.compile(
-    r'\s*(?:'
-    r'(?P<lbrace>\{)|(?P<rbrace>\})|(?P<lbracket>\[)|(?P<rbracket>\])|'
-    r'(?P<colon>:)|(?P<comma>,)|'
-    r'(?P<string>"(?:[^"\\]|\\.)*")|'
-    r'(?P<number>-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)|'
-    r'(?P<literal>true|false|null)'
-    r')',
-    re.DOTALL,
-)
 
 
-
-def _req_str(value: Any, reason: str) -> str:
+def _req_str(value: _ManifestValue, reason: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ModelingError(reason)
     return value.strip()
@@ -160,7 +177,7 @@ def normalize_lineage_token(value: str) -> str:
     return text
 
 
-def _req_sha256(value: Any, reason: str) -> str:
+def _req_sha256(value: _ManifestValue, reason: str) -> str:
     text = normalize_lineage_token(_req_str(value, reason))
     if len(text) != SHA256_HEX_LENGTH or not _SHA256_RE.fullmatch(text):
         raise ModelingError(f"{reason}:{text}")
@@ -185,8 +202,8 @@ def sanitize_capture_uri(uri: str) -> str:
     return cleaned
 
 
-def sanitize_source_ref(ref: Mapping[str, Any]) -> tuple[tuple[str, str], ...]:
-    if not isinstance(ref, Mapping) or frozenset(ref.keys()) != SOURCE_REF_KEYS:
+def sanitize_source_ref(ref: _ManifestValue) -> tuple[tuple[str, str], ...]:
+    if not _manifest_mapping(ref) or frozenset(ref.keys()) != SOURCE_REF_KEYS:
         raise ModelingError("source_ref_invalid")
     repo = validate_provenance_text(_req_str(ref["repository"], "source_ref_repository_empty"), field_name="source_ref.repository")
     rev = validate_provenance_text(_req_str(ref["revision"], "source_ref_revision_empty"), field_name="source_ref.revision")
@@ -199,151 +216,15 @@ def sanitize_source_ref(ref: Mapping[str, Any]) -> tuple[tuple[str, str], ...]:
     )
 
 
-def _iter_json_tokens(handle: Any, chunk_size: int = STREAM_CHUNK_BYTES) -> Iterator[tuple[str, Any]]:
-    decoder = codecs.getincrementaldecoder("utf-8")()
-    buf, pos, eof = "", 0, False
-    while True:
-        match = _JSON_TOKEN_RE.match(buf, pos)
-        if match is None:
-            if eof:
-                if buf[pos:].strip():
-                    raise ModelingError("json_stream_parse_error:trailing_data")
-                return
-            chunk = handle.read(chunk_size)
-            buf += decoder.decode(chunk) if chunk else decoder.decode(b"", final=True)
-            eof = not chunk
-            continue
-        if match.lastgroup == "number" and not eof:
-            end = match.end()
-            if end == len(buf) or buf[end] not in " \t\r\n,]}:":
-                chunk = handle.read(chunk_size)
-                buf += decoder.decode(chunk) if chunk else decoder.decode(b"", final=True)
-                eof = not chunk
-                continue
-        pos = match.end()
-        kind, text = match.lastgroup, match.group(match.lastgroup)
-        if kind == "string":
-            try:
-                yield ("string", json.loads(text))
-            except json.JSONDecodeError as exc:
-                raise ModelingError(f"json_stream_invalid_string:{exc.msg}") from exc
-        elif kind == "number":
-            yield ("number", float(text) if ("." in text or "e" in text or "E" in text) else int(text))
-        elif kind == "literal":
-            yield ("literal", {"true": True, "false": False, "null": None}[text])
-        else:
-            yield ("punct", text)
-        if pos >= STREAM_CHUNK_BYTES:
-            buf, pos = buf[pos:], 0
-
-
-def _parse_json_value(token: tuple[str, Any], tokens: Iterator[tuple[str, Any]]) -> Iterator[tuple[str, Any]]:
-    kind, val = token
-    if kind == "punct" and val == "{":
-        yield ("start_map", None)
-        nxt = next(tokens)
-        if nxt == ("punct", "}"):
-            yield ("end_map", None)
-            return
-        while True:
-            if nxt[0] != "string":
-                raise ModelingError("json_stream_key_not_string")
-            yield ("map_key", nxt[1])
-            if next(tokens) != ("punct", ":"):
-                raise ModelingError("json_stream_expected_colon")
-            yield from _parse_json_value(next(tokens), tokens)
-            sep = next(tokens)
-            if sep == ("punct", "}"):
-                yield ("end_map", None)
-                return
-            if sep != ("punct", ","):
-                raise ModelingError("json_stream_expected_comma_or_rbrace")
-            nxt = next(tokens)
-    elif kind == "punct" and val == "[":
-        yield ("start_array", None)
-        nxt = next(tokens)
-        if nxt == ("punct", "]"):
-            yield ("end_array", None)
-            return
-        while True:
-            yield from _parse_json_value(nxt, tokens)
-            sep = next(tokens)
-            if sep == ("punct", "]"):
-                yield ("end_array", None)
-                return
-            if sep != ("punct", ","):
-                raise ModelingError("json_stream_expected_comma_or_rbracket")
-            nxt = next(tokens)
-    elif kind in {"string", "number"}:
-        yield (kind, val)
-    elif kind == "literal":
-        yield ("boolean", val) if isinstance(val, bool) else ("null", None)
-    else:
-        raise ModelingError(f"json_stream_unexpected_token:{val!r}")
-
-
-def _iter_json_events(handle: Any, *, ijson_mod: Any = None) -> Iterator[tuple[str, Any]]:
-    if ijson_mod is not None:
-        yield from ijson_mod.basic_parse(handle, use_float=True)
-        return
-    tokens = _iter_json_tokens(handle, STREAM_CHUNK_BYTES)
-    try:
-        first = next(tokens)
-    except StopIteration as exc:
-        raise ModelingError("json_stream_empty") from exc
-    yield from _parse_json_value(first, tokens)
-
-
-def _skip_value(events: Iterator[tuple[str, Any]], first: tuple[str, Any] | None = None) -> None:
-    ev = (first or next(events))[0]
-    if ev not in {"start_map", "start_array"}:
-        return
-    depth = 1
-    while depth:
-        ev = next(events)[0]
-        depth += 1 if ev in {"start_map", "start_array"} else (-1 if ev in {"end_map", "end_array"} else 0)
-
-
-def _read_value(events: Iterator[tuple[str, Any]], first: tuple[str, Any] | None = None) -> Any:
-    ev, val = first or next(events)
-    if ev == "start_map":
-        out: dict[str, Any] = {}
-        while (nxt := next(events))[0] != "end_map":
-            out[str(nxt[1])] = _read_value(events)
-        return out
-    if ev == "start_array":
-        arr: list[Any] = []
-        while (nxt := next(events))[0] != "end_array":
-            arr.append(_read_value(events, nxt))
-        return arr
-    return val
-
-
-def stream_jsonl(path: str | Path) -> Iterator[dict[str, Any]]:
-    """Stream JSON-Lines records line by line without whole-file buffering."""
-    target = Path(path)
-    with target.open("r", encoding="utf-8") as handle:
-        for lineno, raw_line in enumerate(handle, start=1):
-            if not (stripped := raw_line.strip()):
-                continue
-            try:
-                obj = json.loads(stripped)
-            except json.JSONDecodeError as exc:
-                raise ModelingError(f"jsonl_parse_error:{target.name}:line={lineno}:{exc.msg}") from exc
-            if not isinstance(obj, dict):
-                raise ModelingError(f"jsonl_record_not_object:{target.name}:line={lineno}")
-            yield obj
-
-
 def scan_manifest_json_pass1(
-    path: Path, header_keys: frozenset[str], *, ijson_mod: Any = None,
-) -> tuple[dict[str, Any], int]:
+    path: Path, header_keys: frozenset[str],
+) -> tuple[_ManifestJsonRecord, int]:
     """Pass 1: stream all top-level manifest metadata without buffering ``cases``."""
-    header: dict[str, Any] = {}
+    header: _ManifestJsonRecord = {}
     saw_cases, case_count = False, 0
     try:
         with path.open("rb") as handle:
-            events = _iter_json_events(handle, ijson_mod=ijson_mod)
+            events: Iterator[_JsonEvent[float]] = _iter_json_events(handle)
             if next(events)[0] != "start_map":
                 raise ModelingError(f"manifest_schema_invalid:{path.name}")
             while (entry := next(events))[0] != "end_map":
@@ -358,7 +239,8 @@ def scan_manifest_json_pass1(
                         _skip_value(events, elem)
                         case_count += 1
                 elif key in header_keys:
-                    header[key] = _read_value(events)
+                    value: PlainJsonValue = _read_value(events)
+                    header[key] = value
                 else:
                     _skip_value(events)
     except StopIteration as exc:
@@ -368,11 +250,11 @@ def scan_manifest_json_pass1(
     return header, case_count
 
 
-def iter_manifest_json_cases(path: Path, *, ijson_mod: Any = None) -> Iterator[dict[str, Any]]:
+def iter_manifest_json_cases(path: Path) -> Iterator[_ManifestJsonRecord]:
     """Pass 2: stream ``cases`` objects one at a time without whole-file buffering."""
     try:
         with path.open("rb") as handle:
-            events = _iter_json_events(handle, ijson_mod=ijson_mod)
+            events: Iterator[_JsonEvent[float]] = _iter_json_events(handle)
             if next(events)[0] != "start_map":
                 raise ModelingError(f"manifest_schema_invalid:{path.name}")
             while (entry := next(events))[0] != "end_map":
@@ -384,37 +266,39 @@ def iter_manifest_json_cases(path: Path, *, ijson_mod: Any = None) -> Iterator[d
                 while (elem := next(events))[0] != "end_array":
                     if elem[0] != "start_map":
                         raise ModelingError(f"manifest_case_not_object:{path.name}")
-                    yield _read_value(events, elem)
-                return
+                    row = _read_value(events, elem)
+                    if not isinstance(row, dict):
+                        raise ModelingError(f"manifest_case_not_object:{path.name}")
+                    yield row
     except StopIteration as exc:
         raise ModelingError(f"manifest_json_truncated:{path.name}") from exc
 
 
 def _iter_json_object_array(
-    events: Iterator[tuple[str, Any]], path: Path,
-) -> Iterator[dict[str, Any]]:
+    events: Iterator[_JsonEvent[float]], path: Path,
+) -> Iterator[_ManifestJsonRecord]:
     try:
         while (elem := next(events))[0] != "end_array":
-            val = _read_value(events, elem)
-            if isinstance(val, Mapping):
-                yield dict(val)
+            val: PlainJsonValue = _read_value(events, elem)
+            if isinstance(val, dict):
+                yield val
     except StopIteration as exc:
         raise ModelingError(f"json_stream_truncated:{path.name}") from exc
 
 
 def iter_json_records_streaming(
-    path: Path, array_keys: Sequence[str], *, ijson_mod: Any = None,
-) -> Iterator[dict[str, Any]]:
+    path: Path, array_keys: Sequence[str],
+) -> Iterator[_ManifestJsonRecord]:
     """Stream object records from a JSON list, keyed array, or single object."""
     wanted = set(array_keys)
     try:
         with path.open("rb") as handle:
-            events = _iter_json_events(handle, ijson_mod=ijson_mod)
+            events: Iterator[_JsonEvent[float]] = _iter_json_events(handle)
             first = next(events)
             if first[0] == "start_array":
                 yield from _iter_json_object_array(events, path)
             elif first[0] == "start_map":
-                singleton: dict[str, Any] = {}
+                singleton: _ManifestJsonRecord = {}
                 found_array = False
                 while (entry := next(events))[0] != "end_map":
                     key, val_ev = str(entry[1]), next(events)
@@ -424,7 +308,8 @@ def iter_json_records_streaming(
                     elif found_array:
                         _skip_value(events, val_ev)
                     else:
-                        singleton[key] = _read_value(events, val_ev)
+                        value: PlainJsonValue = _read_value(events, val_ev)
+                        singleton[key] = value
                 if not found_array and singleton:
                     yield singleton
     except StopIteration as exc:
@@ -440,26 +325,10 @@ def digest_file_streaming(path: Path) -> str:
     return hasher.hexdigest().lower()
 
 
-def _extract_capture_meta(
-    path: Path, *, ijson_mod: Any = None,
-    target_events: frozenset[str] | None = None,
-    expected_clock_operator: str | None = None,
-) -> dict[str, Any]:
-    return _extract_capture_meta_impl(
-        path, ijson_mod=ijson_mod,
-        stream_jsonl_fn=stream_jsonl,
-        iter_json_events_fn=_iter_json_events,
-        read_value_fn=_read_value,
-        skip_value_fn=_skip_value,
-        target_events=target_events,
-        expected_clock_operator=expected_clock_operator,
-    )
-
-
-def verify_capture_file_consistency(case_id: str, boundary: Any, path: Path, *, ijson_mod: Any = None) -> None:
+def verify_capture_file_consistency(case_id: str, boundary: _CaptureBoundary, path: Path) -> None:
     """Fail closed when an on-disk capture file mismatches digest, rank, clock, or events."""
-    _verify_capture_file_consistency_impl(
-        case_id, boundary, path, ijson_mod=ijson_mod,
+    _verify_capture(
+        case_id, boundary, path,
         digest_fn=digest_file_streaming,
         stream_chunk_bytes=STREAM_CHUNK_BYTES,
         extract_meta_fn=_extract_capture_meta,
@@ -505,10 +374,10 @@ class EngineInterval:
     source_level: str = ""
     derived_from_step_division: bool = False
     wire_bytes: int | None = None
-    kernel_sequence: tuple[str, ...] = ()
+    kernel_sequence: Sequence[str] = ()
     arm_a_predicted_ns: int | None = None
     arm_b_predicted_ns: int | None = None
-    diagnostics: tuple[tuple[str, Any], ...] = ()
+    diagnostics: tuple[tuple[str, _ManifestValue], ...] = ()
     run_receipt: EngineRunReceipt | None = None
     clock_operator: str = "elapsed_span"
     elapsed_span_ns: int | None = None
@@ -533,31 +402,117 @@ def _sign_receipt(
     return hmac.new(_RECEIPT_HMAC_KEY, payload, "sha256").hexdigest()
 
 
+class _BoundaryView(Protocol):
+    @property
+    def boundary_kind(self) -> str: ...
+    @property
+    def start_event(self) -> str: ...
+    @property
+    def end_event(self) -> str: ...
+    @property
+    def device_ranks(self) -> Sequence[int]: ...
+    @property
+    def clock_operator(self) -> str: ...
+
+
+class _CaseView(Protocol):
+    @property
+    def case_id(self) -> str: ...
+    @property
+    def level(self) -> Level: ...
+    @property
+    def boundary(self) -> _BoundaryView: ...
+
+
+class _EventView(Protocol):
+    @property
+    def name(self) -> str: ...
+    @property
+    def sequence(self) -> int: ...
+    @property
+    def time(self) -> float | None: ...
+    @property
+    def started(self) -> float | None: ...
+
+
+class _PendingTaskView(Protocol):
+    @property
+    def demand(self) -> Mapping[str, float]: ...
+    @property
+    def event(self) -> _EventView: ...
+
+
+class _Trace(Iterable["_TaskTraceRecord"], Protocol):
+    def __len__(self) -> int: ...
+
+
+class _TraceView(Protocol):
+    @property
+    def trace(self) -> _Trace: ...
+
+
+class _EngineView(_TraceView, Protocol):
+    @property
+    def _trace_maxlen(self) -> int: ...
+    @property
+    def trace_dropped(self) -> int: ...
+    @property
+    def completed_count(self) -> int: ...
+    @property
+    def resources(self) -> Iterable[str]: ...
+    @property
+    def _tasks(self) -> Mapping[int, _PendingTaskView]: ...
+
+
+_EngineArm: TypeAlias = tuple[_EngineView, _EventView, _EventView]
+
+
 _EVENT_OWNER_MAX_ENTRIES = 2048
-_EVENT_OWNER_REGISTRY: OrderedDict[int, tuple[Any, str]] = OrderedDict()
+_EVENT_OWNER_REGISTRY: OrderedDict[int, tuple[_EventView, str]] = OrderedDict()
 
 
-def _trace_owns_event(engine: Any, event: Any) -> bool:
+def _trace_float(value: _TraceFieldValue) -> float:
+    if not isinstance(value, (int, float, str)):
+        raise TypeError(f"float() argument must be a string or a real number, not '{type(value).__name__}'")
+    return float(value)
+
+
+def _trace_demand(value: _TraceFieldValue) -> Mapping[str, float]:
+    # Engine demand entries are numeric resource quantities.
+    if _numeric_demand(value):
+        return value
+    raise TypeError("engine trace demand must contain numeric resource quantities")
+
+
+def _numeric_demand(value: _TraceFieldValue) -> TypeGuard[Mapping[str, float]]:
+    return isinstance(value, Mapping)
+
+
+def _trace_owns_event(engine: _TraceView, event: _EventView) -> bool:
     """Verify ``engine`` actually recorded a settled task/boundary matching ``event``."""
     ev_name = str(event.name)
-    ev_time = float(event.time)
-    ev_started = getattr(event, "started", None)
+    event_time = event.time
+    assert event_time is not None
+    ev_time = float(event_time)
+    ev_started = event.started
     for row in engine.trace:
         task_name = str(row.get("task", ""))
         end_ms = row.get("end_ms")
         start_ms = row.get("start_ms")
-        if task_name == ev_name and end_ms is not None and abs(float(end_ms) - ev_time) <= _CLOCK_EPS_MS:
-            if ev_started is None or start_ms is None or abs(float(start_ms) - float(ev_started)) <= _CLOCK_EPS_MS:
-                return True
+        if (task_name == ev_name and end_ms is not None
+                and abs(_trace_float(end_ms) - ev_time) <= _CLOCK_EPS_MS
+                and (ev_started is None or start_ms is None
+                     or abs(_trace_float(start_ms) - float(ev_started)) <= _CLOCK_EPS_MS)):
+            return True
         if (ev_name.endswith(":start") or ev_name == f"{task_name}:start") and start_ms is not None:
             base = ev_name[:-6] if ev_name.endswith(":start") else ev_name
-            if task_name == base and abs(float(start_ms) - ev_time) <= _CLOCK_EPS_MS:
+            if task_name == base and abs(_trace_float(start_ms) - ev_time) <= _CLOCK_EPS_MS:
                 return True
     return False
 
 
 def _validate_live_engine_events(
-    case: Any, engine: Any, start_event: Any, end_event: Any, clock_op: str,
+    case: _CaseView, engine: _EngineView, start_event: _EventView, end_event: _EventView, clock_op: str,
 ) -> tuple[str, int, int, int, int | None]:
     from mindie_agent.sim.prediction.runtime.engine import Engine, Event
 
@@ -567,14 +522,14 @@ def _validate_live_engine_events(
         raise ModelingError(f"engine_receipt_requires_event_handles:{case.case_id}")
     if not start_event.done or not end_event.done or start_event.time is None or end_event.time is None:
         raise ModelingError(f"engine_event_handles_unsettled:{case.case_id}")
-    seq_limit = int(getattr(engine, "_sequence", 0))
+    seq_limit = int(engine._sequence)
     if not (1 <= start_event.sequence <= seq_limit and 1 <= end_event.sequence <= seq_limit):
         raise ModelingError(f"engine_event_foreign_sequence:{case.case_id}")
     if start_event.name != case.boundary.start_event or end_event.name != case.boundary.end_event:
         raise ModelingError(f"engine_event_name_mismatch:{case.case_id}:{start_event.name}:{end_event.name}")
     if start_event.time < -_CLOCK_EPS_MS or end_event.time > engine.now + _CLOCK_EPS_MS or end_event.time < start_event.time:
         raise ModelingError(f"engine_event_clock_bounds_invalid:{case.case_id}")
-    uid = _req_str(getattr(engine, "uid", ""), f"engine_uid_missing:{case.case_id}")
+    uid = _req_str(engine.uid, f"engine_uid_missing:{case.case_id}")
     for ev in (start_event, end_event):
         if ev.runtime_uid != uid:
             raise ModelingError(f"engine_event_not_owned_by_engine:{case.case_id}:cross_engine_handle")
@@ -614,16 +569,22 @@ def _validate_live_engine_events(
     return uid, start_ns, end_ns, elapsed_span_ns, busy_ns
 
 
-def _validate_clock_operator(value: Any, case_id: str) -> Literal["elapsed_span", "busy_union"]:
-    if not isinstance(value, str) or value not in VALID_CLOCK_OPERATORS:
+def _is_clock_operator(value: _ManifestValue) -> TypeGuard[_ClockOperator]:
+    return isinstance(value, str) and value in VALID_CLOCK_OPERATORS
+
+
+def _validate_clock_operator(value: _ManifestValue, case_id: str) -> _ClockOperator:
+    if not _is_clock_operator(value):
         raise ModelingError(f"clock_operator_invalid:{case_id}")
-    return cast(Literal["elapsed_span", "busy_union"], value)
+    return value
 
 
-_HOST_RESOURCE_EXACT = frozenset({"host", "host_memory", "host_vector", "scheduler"})
-_HOST_RESOURCE_PREFIXES = ("host@", "host_memory@", "host_vector@", "scheduler@")
+_HOST_RESOURCE_EXACT = frozenset({
+    "framework_dispatch", "host", "host_dispatch", "host_memory", "host_vector", "scheduler",
+})
+_HOST_RESOURCE_PREFIXES = ("host@", "host_memory@", "host_vector@", "scheduler@", "framework_dispatch@", "host_dispatch@")
 _SHARED_FABRIC_TAGS = frozenset({"link", "port", "pair", "host_rc"})
-_RESOURCE_DIE_RE = re.compile(r"(?:@r\d+\.p\d+\.d|@d|@die|@rank|:die|:port)(\d+)(?::|$)")
+_RESOURCE_DIE_RE = re.compile(r"(?:(?:^|:)die:|@r\d+\.p\d+\.d|@d|@die|@rank|:die|:port)(\d+)(?::|$)")
 _RESOURCE_TAIL_DIE_RE = re.compile(r":d(\d+)(?::|$)")
 _RESOURCE_PAIR_RE = re.compile(r":(?:pair)?(\d+)-?>(\d+)(?::|$)")
 _RESOURCE_STAGE_RE = re.compile(r"@r(\d+):s(\d+)(?::|$)")
@@ -717,19 +678,19 @@ def _demand_ranks(
     return set(participating_set)
 
 
-def _boundary_time(row: Mapping[str, Any], event_name: str, *, use_start: bool = False) -> float | None:
+def _boundary_time(row: _TaskTraceRecord, event_name: str, *, use_start: bool = False) -> float | None:
     task_name = str(row.get("task", ""))
     if event_name.endswith(":start") and task_name == event_name.removesuffix(":start"):
         val = row.get("start_ms")
-        return None if val is None else float(val)
+        return None if val is None else _trace_float(val)
     if task_name == event_name:
-        val = row.get("start_ms") if use_start else row.get("end_ms")
-        return None if val is None else float(val)
+        val = row.get("start_ms" if use_start else "end_ms")
+        return None if val is None else _trace_float(val)
     return None
 
 
 def _rank_windows(
-    trace: Iterable[Mapping[str, Any]], start_ms: float, end_ms: float, participating: tuple[int, ...],
+    trace: Iterable[_TaskTraceRecord], start_ms: float, end_ms: float, participating: tuple[int, ...],
     start_event_name: str | None, end_event_name: str | None,
     resolve_tagged: Callable[[Mapping[str, float]], set[int]], *,
     start_is_marker: bool = False,
@@ -742,12 +703,12 @@ def _rank_windows(
     rank_min: dict[int, float] = {}
     rank_max: dict[int, float] = {}
     for row in trace:
-        demand = row.get("demand")
-        if not demand or not (ranks := resolve_tagged(demand)):
+        raw_demand = row.get("demand")
+        if not raw_demand or not (ranks := resolve_tagged(_trace_demand(raw_demand))):
             continue
         r_start, r_end = row.get("start_ms"), row.get("end_ms")
         if r_start is not None and r_end is not None:
-            fs, fe = float(r_start), float(r_end)
+            fs, fe = _trace_float(r_start), _trace_float(r_end)
             if fs >= start_ms - _CLOCK_EPS_MS and fe <= end_ms + _CLOCK_EPS_MS and fe >= fs:
                 for rank in ranks:
                     rank_min[rank] = fs if rank not in rank_min else min(rank_min[rank], fs)
@@ -789,7 +750,7 @@ def _union_spans_ns(spans: list[tuple[float, float]]) -> int:
 
 
 def _rank_clock_metrics_ns(
-    engine: Any, start_ms: float, end_ms: float,
+    engine: _EngineView, start_ms: float, end_ms: float,
     device_ranks: Sequence[int] | None = None, *,
     start_event_name: str | None = None, end_event_name: str | None = None,
     start_is_marker: bool = False,
@@ -797,7 +758,7 @@ def _rank_clock_metrics_ns(
     """Compute per-rank longest local elapsed span and busy union in nanoseconds."""
     if engine._trace_maxlen <= 0 or engine.trace_dropped or len(engine.trace) != engine.completed_count:
         return None, None
-    participating = tuple(dict.fromkeys(device_ranks)) if device_ranks is not None else (0,)
+    participating = tuple({rank: None for rank in device_ranks}) if device_ranks is not None else (0,)
     if not participating:
         return None, None
     participating_set = set(participating)
@@ -813,26 +774,30 @@ def _rank_clock_metrics_ns(
     )
     elapsed_ns = max(int(round(right * MS_TO_NS)) - int(round(left * MS_TO_NS)) for left, right in windows.values())
     for task in engine._tasks.values():
-        if task.start is not None and any(task.start < windows[rank][1] for rank in resolve(task.demand)):
+        if task.event.started is not None and any(task.event.started < windows[rank][1] for rank in resolve(task.demand)):
             return elapsed_ns, None
     spans_by_rank: dict[int, list[tuple[float, float]]] = {rank: [] for rank in participating}
     for row in engine.trace:
         if (demand := row.get("demand")) is None:
             return elapsed_ns, None
-        if not (targets := resolve(demand)):
+        if not (targets := resolve(_trace_demand(demand))):
             continue
         start, end = row.get("start_ms"), row.get("end_ms")
         if start is None or end is None:
             return elapsed_ns, None
         for rank in targets:
             left, right = windows[rank]
+            if not isinstance(start, (int, float)):
+                raise TypeError(f"'>' not supported between instances of '{type(start).__name__}' and '{type(left).__name__}'")
+            if not isinstance(end, (int, float)):
+                raise TypeError(f"'<' not supported between instances of '{type(end).__name__}' and '{type(right).__name__}'")
             if (clipped_s := max(left, start)) < (clipped_e := min(right, end)):
                 spans_by_rank[rank].append((clipped_s, clipped_e))
     return elapsed_ns, max(_union_spans_ns(spans) for spans in spans_by_rank.values())
 
 
 def _busy_union_ns(
-    engine: Any, start_ms: float, end_ms: float,
+    engine: _EngineView, start_ms: float, end_ms: float,
     device_ranks: Sequence[int] | None = None, *,
     start_event_name: str | None = None, end_event_name: str | None = None,
 ) -> int | None:
@@ -844,9 +809,9 @@ def _busy_union_ns(
 
 
 def bind_engine_interval(
-    case: Any, engine: Any, start_event: Any, end_event: Any, *,
-    wire_bytes: int | None = None, kernel_sequence: tuple[str, ...] = (),
-    diagnostics: tuple[tuple[str, Any], ...] = (),
+    case: _CaseView, engine: _EngineView, start_event: _EventView, end_event: _EventView, *,
+    wire_bytes: int | None = None, kernel_sequence: Sequence[str] = (),
+    diagnostics: tuple[tuple[str, _ManifestValue], ...] = (),
     source_level: str = "", derived_from_step_division: bool = False,
     clock_operator: str | None = None,
 ) -> EngineInterval:
@@ -875,8 +840,8 @@ def bind_engine_interval(
 
 
 def bind_engine_rung_interval(
-    case: Any, *, arm_a: tuple[Any, Any, Any], arm_b: tuple[Any, Any, Any],
-    diagnostics: tuple[tuple[str, Any], ...] = (),
+    case: _CaseView, *, arm_a: _EngineArm, arm_b: _EngineArm,
+    diagnostics: tuple[tuple[str, _ManifestValue], ...] = (),
 ) -> EngineInterval:
     """Bind a signed difference of two live Engine arms using the same clock operator."""
     if case.level != "L2" or case.boundary.boundary_kind != "paired_rung_delta":
@@ -909,7 +874,7 @@ def bind_engine_rung_interval(
     )
 
 
-def validate_engine_interval(case: Any, interval: EngineInterval, *, expected_level: Level) -> EngineInterval:
+def validate_engine_interval(case: _CaseView, interval: EngineInterval, *, expected_level: Level) -> EngineInterval:
     """Validate Engine interval case_id, boundary, signed live-Engine receipt, and duration."""
     clock_op = case.boundary.clock_operator
     if interval.clock_operator != clock_op:
@@ -966,25 +931,6 @@ def validate_engine_interval(case: Any, interval: EngineInterval, *, expected_le
     return interval
 
 
-from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import asdict, dataclass, field
-from functools import partial
-import math
-from pathlib import Path, PurePosixPath
-import statistics
-from types import MappingProxyType
-from typing import Any, Literal, Protocol, overload, runtime_checkable
-
-from mindie_agent.sim.observations.captures import L1_COMPOSITE_BOUNDARY_KINDS, L3_BOUNDARY_KINDS, CaptureVerificationReceipt
-from mindie_agent.sim.observations.captures import verify_capture_file_consistency as _verify_capture
-from mindie_agent.sim.schema.common import ModelingError
-
-try:
-    import ijson
-except ImportError:  # pragma: no cover - stdlib fallback when ijson is absent
-    ijson = None
-
 DEFAULT_THRESHOLD_PCT = 10.0
 DEFAULT_ATOL_NS = 2000
 TAIL_QUANTILE_P90 = 0.9
@@ -1039,7 +985,11 @@ class CohortKey:
     def as_id(self) -> str:
         return "|".join((self.level, self.cohort_name, self.sku, self.phase, self.mode, self.shape_regime, self.parallel_topology))
     def to_dict(self) -> dict[str, str]:
-        return asdict(self)
+        return {
+            "level": self.level, "cohort_name": self.cohort_name, "sku": self.sku,
+            "phase": self.phase, "mode": self.mode, "shape_regime": self.shape_regime,
+            "parallel_topology": self.parallel_topology,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -1060,7 +1010,7 @@ class GateCase:
     rung_arm_b_measured_ns: int | None = None
     block_capture_present: bool = True
     regime_dims: tuple[tuple[str, str], ...] = ()
-    payload: tuple[tuple[str, Any], ...] = ()
+    payload: tuple[tuple[str, _ManifestValue], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1084,24 +1034,33 @@ class Residual:
     clock_operator: str = "elapsed_span"
     elapsed_span_ns: int | None = None
     busy_union_ns: int | None = None
-    capture_scope: tuple[str, ...] = ()
+    capture_scope: _CaptureScope = ()
     capture_events: frozenset[str] = frozenset()
     capture_ranks: frozenset[int] = frozenset()
     expected_components: tuple[str, ...] = ()
     capture_verification: CaptureVerificationReceipt | None = None
     split: SplitName = "heldout"
-    def to_dict(self) -> dict[str, Any]:
-        out = asdict(self)
-        out["signed_error"] = None if math.isnan(self.signed_error) else self.signed_error
-        out["absolute_percentage_error"] = None if math.isnan(self.absolute_percentage_error) else self.absolute_percentage_error
-        out["regime_dims"] = dict(self.regime_dims)
-        out["capture_events"] = sorted(self.capture_events)
-        out["capture_ranks"] = sorted(self.capture_ranks)
-        if (verification := out["capture_verification"]) is not None:
-            verification["selected_kernels"] = sorted(verification["selected_kernels"])
-            if verification["window_kernels"] is not None:
-                verification["window_kernels"] = sorted(verification["window_kernels"])
-        return out
+    def to_dict(self) -> _ManifestRecord:
+        verification = self.capture_verification
+        return {
+            "case_id": self.case_id, "level": self.level, "cohort": self.cohort.to_dict(),
+            "acquisition_root": self.acquisition_root, "measured_ns": self.measured_ns,
+            "predicted_ns": self.predicted_ns, "engine_receipt": self.engine_receipt,
+            "signed_error": None if math.isnan(self.signed_error) else self.signed_error,
+            "absolute_percentage_error": None if math.isnan(self.absolute_percentage_error) else self.absolute_percentage_error,
+            "status": self.status, "excluded_reason": self.excluded_reason, "boundary_kind": self.boundary_kind,
+            "signed_delta_ns": self.signed_delta_ns, "arm_a_signed_error": self.arm_a_signed_error,
+            "arm_b_signed_error": self.arm_b_signed_error, "regime_dims": dict(self.regime_dims),
+            "clock_operator": self.clock_operator, "elapsed_span_ns": self.elapsed_span_ns,
+            "busy_union_ns": self.busy_union_ns, "capture_scope": self.capture_scope,
+            "capture_events": sorted(self.capture_events), "capture_ranks": sorted(self.capture_ranks),
+            "expected_components": self.expected_components,
+            "capture_verification": None if verification is None else {
+                "selected_kernels": sorted(verification.selected_kernels),
+                "window_kernels": None if verification.window_kernels is None else sorted(verification.window_kernels),
+            },
+            "split": self.split,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -1165,7 +1124,7 @@ class CohortSummary:
     atol_ns: float = DEFAULT_ATOL_NS
     pointwise_failed_count: int = 0
     complete_drilldowns: int = 0
-    drilldowns: tuple[tuple[str, dict[str, Any]], ...] = ()
+    drilldowns: tuple[tuple[str, _ManifestRecord], ...] = ()
     diagnostic_only: bool = False
     @property
     def passed(self) -> bool:
@@ -1212,20 +1171,21 @@ class _LazyManifestCases(Sequence[GateCase]):
 
     def __iter__(self) -> Iterator[GateCase]:
         if self._is_jsonl:
-            for row in stream_jsonl(self._path):
+            rows: Iterable[_ManifestJsonRecord] = stream_jsonl(self._path)
+            for row in rows:
                 if row.get("record_type", "case") not in {"manifest_header", "lineage_edge"}:
                     yield parse_gate_case(row, allow_invalid_durations=self._allow_invalid_durations)
             return
-        for row in iter_manifest_json_cases(self._path, ijson_mod=ijson):
+        for row in iter_manifest_json_cases(self._path):
             yield parse_gate_case(row, allow_invalid_durations=self._allow_invalid_durations)
 
     @overload
     def __getitem__(self, index: int) -> GateCase: ...
     @overload
-    def __getitem__(self, index: slice) -> tuple[GateCase, ...]: ...
+    def __getitem__(self, index: slice[int | None, int | None, int | None]) -> tuple[GateCase, ...]: ...
 
-    def __getitem__(self, index: int | slice) -> GateCase | tuple[GateCase, ...]:
-        if isinstance(index, slice):
+    def __getitem__(self, index: int | slice[int | None, int | None, int | None]) -> GateCase | tuple[GateCase, ...]:
+        if not isinstance(index, int):
             indices = range(*index.indices(self._count))
             wanted, collected, max_idx = set(indices), {}, max(indices, default=-1)
             for pos, item in enumerate(self):
@@ -1243,8 +1203,16 @@ class _LazyManifestCases(Sequence[GateCase]):
         raise IndexError(index)
 
 
-def _parse_ranks(raw: Any) -> tuple[int, ...]:
-    if isinstance(raw, (str, bytes)) or not isinstance(raw, Sequence) or not raw:
+def _manifest_mapping(value: _ManifestValue) -> TypeGuard[Mapping[str, _ManifestValue]]:
+    return isinstance(value, Mapping)
+
+
+def _manifest_sequence(value: _ManifestValue) -> TypeGuard[Sequence[_ManifestValue]]:
+    return isinstance(value, Sequence) and not isinstance(value, (str, bytes))
+
+
+def _parse_ranks(raw: _ManifestValue) -> tuple[int, ...]:
+    if not _manifest_sequence(raw) or not raw:
         raise ModelingError("device_ranks_must_be_nonempty_sequence")
     ranks = [item for item in raw if not isinstance(item, bool) and isinstance(item, int) and item >= 0]
     if len(ranks) != len(raw) or len(set(ranks)) != len(ranks):
@@ -1252,35 +1220,35 @@ def _parse_ranks(raw: Any) -> tuple[int, ...]:
     return tuple(ranks)
 
 
-def _parse_str_tuple(raw: Any, reason: str, *, normalize_digests: bool = False) -> tuple[str, ...]:
+def _parse_str_tuple(raw: _ManifestValue, reason: str, *, normalize_digests: bool = False) -> tuple[str, ...]:
     if raw is None:
         return ()
-    if isinstance(raw, (str, bytes)) or not isinstance(raw, Sequence):
+    if not _manifest_sequence(raw):
         raise ModelingError(reason)
     items = [validate_provenance_text(_req_str(x, reason), field_name=reason) for x in raw]
     return tuple(normalize_lineage_token(x) if normalize_digests else x for x in items)
 
 
-def _to_ns(value: Any, unit: str, reason: str) -> int:
+def _to_ns(value: _ManifestValue, unit: str, reason: str) -> int:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
         raise ModelingError(reason)
     return int(round(float(value) * TIME_UNIT_SCALE_NS[unit]))
 
 
-def _fstr(mapping: Mapping[str, Any], key: str, cid: str, *, check_prov: bool = False) -> str:
+def _fstr(mapping: Mapping[str, _ManifestValue], key: str, cid: str, *, check_prov: bool = False) -> str:
     val = _req_str(mapping.get(key), f"{key}_missing:{cid}")
     return validate_provenance_text(val, field_name=key) if check_prov else val
 
 
-def _parse_lineage_edges(raw: Any) -> tuple[tuple[str, str], ...]:
+def _parse_lineage_edges(raw: _ManifestValue) -> tuple[tuple[str, str], ...]:
     if not raw:
         return ()
-    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+    if not _manifest_sequence(raw):
         raise ModelingError("lineage_edges_invalid")
     edges = []
     for item in raw:
-        pair = (item.get("parent"), item.get("child")) if isinstance(item, Mapping) else (
-            (item[0], item[1]) if isinstance(item, Sequence) and not isinstance(item, (str, bytes)) and len(item) == 2 else None
+        pair = (item.get("parent"), item.get("child")) if _manifest_mapping(item) else (
+            (item[0], item[1]) if _manifest_sequence(item) and len(item) == 2 else None
         )
         if pair is None:
             raise ModelingError("lineage_edge_entry_invalid")
@@ -1291,21 +1259,26 @@ def _parse_lineage_edges(raw: Any) -> tuple[tuple[str, str], ...]:
     return tuple(edges)
 
 
-def parse_gate_case(raw: Mapping[str, Any], *, allow_invalid_durations: bool = False) -> GateCase:
+def _is_level(value: str) -> TypeGuard[Level]:
+    return value in VALID_LEVELS
+
+
+def parse_gate_case(raw: Mapping[str, _ManifestValue], *, allow_invalid_durations: bool = False) -> GateCase:
     """Validate and convert one raw manifest record into a ``GateCase``."""
     if not isinstance(raw, Mapping):
         raise ModelingError("gate_case_must_be_mapping")
     cid = validate_provenance_text(_req_str(raw.get("case_id"), "case_id_missing"), field_name="case_id")
     p_raw = raw.get("payload") or {}
     if not _CALLER_PREDICTION_KEYS.isdisjoint(raw) or (
-        isinstance(p_raw, Mapping) and not _CALLER_PREDICTION_KEYS.isdisjoint(p_raw)
+        _manifest_mapping(p_raw) and not _CALLER_PREDICTION_KEYS.isdisjoint(p_raw)
     ):
         raise ModelingError(f"caller_predicted_duration_forbidden:{cid}")
     level, split = _req_str(raw.get("level"), "level_missing"), _req_str(raw.get("split"), "split_missing")
     b_raw, c_raw = raw.get("boundary"), raw.get("cohort")
-    if level not in VALID_LEVELS or split not in VALID_SPLITS:
+    if not _is_level(level) or split not in VALID_SPLITS:
         raise ModelingError(f"case_level_or_split_invalid:{cid}:{level}:{split}")
-    if not isinstance(b_raw, Mapping) or not isinstance(c_raw, Mapping):
+    split_name: SplitName = "train" if split == "train" else "heldout"
+    if not _manifest_mapping(b_raw) or not _manifest_mapping(c_raw):
         raise ModelingError(f"boundary_or_cohort_missing:{cid}")
     unit = _fstr(b_raw, "unit", cid).lower()
     if unit not in TIME_UNIT_SCALE_NS:
@@ -1327,7 +1300,7 @@ def parse_gate_case(raw: Mapping[str, Any], *, allow_invalid_durations: bool = F
         clock_operator=_validate_clock_operator(b_raw.get("clock_operator", "elapsed_span"), cid),
     )
     cohort = CohortKey(
-        level=level, cohort_name=_fstr(c_raw, "cohort_name", cid), sku=_fstr(c_raw, "sku", cid),  # type: ignore[arg-type]
+        level=level, cohort_name=_fstr(c_raw, "cohort_name", cid), sku=_fstr(c_raw, "sku", cid),
         phase=_fstr(c_raw, "phase", cid), mode=_fstr(c_raw, "mode", cid),
         shape_regime=_fstr(c_raw, "shape_regime", cid), parallel_topology=_fstr(c_raw, "parallel_topology", cid),
     )
@@ -1345,10 +1318,10 @@ def parse_gate_case(raw: Mapping[str, Any], *, allow_invalid_durations: bool = F
         elif measured_ns is None or measured_ns <= 0:
             raise ModelingError(f"measured_duration_must_be_positive:{cid}")
     r_raw = raw.get("regime_dims") or {}
-    if not isinstance(r_raw, Mapping) or not isinstance(p_raw, Mapping):
+    if not _manifest_mapping(r_raw) or not _manifest_mapping(p_raw):
         raise ModelingError(f"case_metadata_invalid:{cid}")
     return GateCase(
-        case_id=cid, level=level, split=split, boundary=boundary,  # type: ignore[arg-type]
+        case_id=cid, level=cohort.level, split=split_name, boundary=boundary,
         input_digest=_fstr(raw, "input_digest", cid), stack_digest=_fstr(raw, "stack_digest", cid),
         implementation=_fstr(raw, "implementation", cid), cohort=cohort, measured_ns=measured_ns,
         debug_cross_level=bool(raw.get("debug_cross_level", False)),
@@ -1367,11 +1340,13 @@ def stream_manifest(
 ) -> Manifest:
     """Two-pass streaming loader for JSON/JSONL manifests without buffering cases."""
     del max_whole_read_bytes
-    target, extra_edges = Path(path), []
+    target = Path(path)
+    extra_edges: list[tuple[str, str]] = []
     is_jsonl = target.suffix.lower() in {".jsonl", ".ndjson"}
     if is_jsonl:
         header, case_count = {}, 0
-        for row in stream_jsonl(target):
+        rows: Iterable[_ManifestJsonRecord] = stream_jsonl(target)
+        for row in rows:
             rtype = row.get("record_type", "case")
             if rtype == "manifest_header":
                 header.update({k: v for k, v in row.items() if k in MANIFEST_HEADER_KEYS})
@@ -1380,7 +1355,7 @@ def stream_manifest(
             else:
                 case_count += 1
     else:
-        header, case_count = scan_manifest_json_pass1(target, MANIFEST_HEADER_KEYS, ijson_mod=ijson)
+        header, case_count = scan_manifest_json_pass1(target, MANIFEST_HEADER_KEYS)
     return Manifest(
         manifest_id=_req_str(header.get("manifest_id", target.stem), "manifest_id_invalid"),
         schema_version=_req_str(header.get("schema_version", "mindie-sim.multilevel-manifest/1"), "schema_version_invalid"),
@@ -1394,7 +1369,7 @@ def stream_manifest(
 
 def _verify_case_capture(case: GateCase, path: Path) -> CaptureVerificationReceipt | None:
     return _verify_capture(
-        case.case_id, case.boundary, path, measured_ns=case.measured_ns, ijson_mod=ijson,
+        case.case_id, case.boundary, path, measured_ns=case.measured_ns,
         digest_fn=digest_file_streaming, stream_chunk_bytes=STREAM_CHUNK_BYTES,
         extract_meta_fn=_extract_capture_meta,
         arm_a_measured_ns=case.rung_arm_a_measured_ns,
@@ -1458,7 +1433,10 @@ def validate_lineage(
     rep_to_acq: dict[str, list[str]] = {}
     for uid in acq_uids:
         rep_to_acq.setdefault(uf.find(uid), []).append(uid)
-    canonical_root = lambda tok: min(rep_to_acq[rep]) if (rep := uf.find(tok)) in rep_to_acq else rep
+
+    def canonical_root(token: str) -> str:
+        root = uf.find(token)
+        return min(rep_to_acq[root]) if root in rep_to_acq else root
 
     # Qualify local event IDs by (acquisition_root, session_scope) so distinct
     # captures reusing local IDs never erroneously merge.
@@ -1471,7 +1449,9 @@ def validate_lineage(
     for uid in acq_uids:
         rep_to_acq.setdefault(uf.find(uid), []).append(uid)
 
-    case_roots, comp_splits, comp_cases = {}, {}, {}
+    case_roots: dict[str, str] = {}
+    comp_splits: dict[str, str] = {}
+    comp_cases: dict[str, list[str]] = {}
     train_comps, heldout_comps, debug_only = set(), set(), set()
     heldout_levels_by_root: dict[str, set[str]] = {}
     heldout_roots_by_level: dict[str, set[str]] = {"L1": set(), "L2": set(), "L3": set()}
@@ -1550,15 +1530,23 @@ def _make_residual(
     arm_a_err: float | None = None, arm_b_err: float | None = None,
     capture_verification: CaptureVerificationReceipt | None = None,
 ) -> Residual:
-    scope, events, ranks, expected = (), frozenset(), frozenset(), ()
+    events: frozenset[str] = frozenset()
+    ranks: frozenset[int] = frozenset()
+    scope: _CaptureScope
     if case.level == "L3" or case.debug_cross_level:
         b = case.boundary
         scope = (case.split, b.raw_sha256.lower(), b.acquisition_uid, b.run_uid,
                  b.session_id or b.run_uid, b.clock_domain)
         events, ranks = frozenset(b.event_ids), frozenset(b.device_ranks)
+    else:
+        scope = ()
+    expected: tuple[str, ...]
     if case.level == "L3":
-        expected = _parse_str_tuple(dict(case.payload).get("component_case_ids"),
+        payload = dict(case.payload)
+        expected = _parse_str_tuple(payload.get("component_case_ids"),
                                     f"invalid_drilldown_component_ids:{case.case_id}")
+    else:
+        expected = ()
     return Residual(
         case.case_id, case.level, case.cohort, root, measured_ns,
         interval.predicted_ns if interval else 0, interval.engine_receipt if interval else "",
@@ -1596,19 +1584,21 @@ def evaluate(
         root = split_index.root_for(case.case_id)
         is_debug = case.debug_cross_level or case.case_id in split_index.debug_only_cases
         capture_verification = split_index.capture_receipts.get(case.case_id)
+        measured_ns = case.measured_ns
         if case.is_counterfactual and not case.has_matched_capture:
-            yield _make_residual(case, root, measured_ns=int(case.measured_ns or 0), status="counterfactual_excluded", excluded_reason="counterfactual_without_matched_capture")
+            yield _make_residual(case, root, measured_ns=int(measured_ns) if measured_ns is not None else 0, status="counterfactual_excluded", excluded_reason="counterfactual_without_matched_capture")
             continue
         is_rung = case.boundary.boundary_kind == "paired_rung_delta"
         arm_a, arm_b = case.rung_arm_a_measured_ns, case.rung_arm_b_measured_ns
-        if is_rung and (arm_a is None or arm_b is None or arm_a <= 0 or arm_b <= 0):
-            yield _make_residual(case, root, measured_ns=int(case.measured_ns or 0), status="invalid_evidence", excluded_reason="invalid_rung_arm_duration")
+        if is_rung:
+            if arm_a is None or arm_b is None or arm_a <= 0 or arm_b <= 0:
+                yield _make_residual(case, root, measured_ns=int(measured_ns) if measured_ns is not None else 0, status="invalid_evidence", excluded_reason="invalid_rung_arm_duration")
+                continue
+            if measured_ns is None:
+                measured_ns = arm_b - arm_a
+        elif measured_ns is None or measured_ns <= 0:
+            yield _make_residual(case, root, measured_ns=int(measured_ns) if measured_ns is not None else 0, status="invalid_evidence", excluded_reason="zero_or_missing_measured_duration")
             continue
-        if not is_rung and (case.measured_ns is None or case.measured_ns <= 0):
-            yield _make_residual(case, root, measured_ns=int(case.measured_ns or 0), status="invalid_evidence", excluded_reason="zero_or_missing_measured_duration")
-            continue
-        measured_ns = (case.measured_ns if case.measured_ns is not None else (arm_b - arm_a)) if is_rung else case.measured_ns  # type: ignore[operator]
-        assert measured_ns is not None
         interval = dispatch[case.level](case, runner)
         if interval.status == "missing_evidence":
             yield _make_residual(case, root, measured_ns=measured_ns, status="missing_evidence", excluded_reason=interval.missing_reason)
@@ -1661,7 +1651,7 @@ def exceeds_physical_tolerance(
 def evaluate_vertical_drilldown(
     step_predicted_ns: int, step_measured_ns: int, components: Sequence[tuple[str, str, int, int]], *,
     threshold_pct: float = DEFAULT_THRESHOLD_PCT, atol_ns: float = DEFAULT_ATOL_NS,
-) -> dict[str, Any]:
+) -> _ManifestRecord:
     """Score a step and its same-capture operator families and blocks."""
     exceeds = partial(exceeds_physical_tolerance, threshold_pct=threshold_pct, atol_ns=atol_ns)
     return score_vertical_drilldown(step_predicted_ns, step_measured_ns, components, exceeds)
@@ -1674,7 +1664,8 @@ def _step_census(step: Residual, candidates: Iterable[Residual]) -> tuple[str, l
     receipt = step.capture_verification
     if receipt is None or not (census := receipt.window_kernels):  # Includes clipped busy-union contributors.
         return "step_physical_census_unavailable", []
-    inner, verified, coverage = [], [], {level: set() for level in DRILLDOWN_LEVELS}
+    inner, verified = [], []
+    coverage: dict[str, set[tuple[int, int]]] = {level: set() for level in DRILLDOWN_LEVELS}
     outside_step = bundled_l1 = False
     for row in candidates:
         proof = row.capture_verification
@@ -1706,9 +1697,9 @@ def _step_census(step: Residual, candidates: Iterable[Residual]) -> tuple[str, l
 
 
 def _score_step_censuses(
-    steps: Iterable[Residual], inner: Mapping[tuple[str, ...], list[Residual]],
+    steps: Iterable[Residual], inner: Mapping[_CaptureScope, Sequence[Residual]],
     exceeds: Callable[[int, int], bool],
-) -> tuple[int, tuple[tuple[str, dict[str, Any]], ...]]:
+) -> tuple[int, tuple[tuple[str, _ManifestRecord], ...]]:
     reports, complete = [], 0
     for step in steps:
         reason, components = _step_census(step, inner.get(step.capture_scope, ()))
@@ -1743,7 +1734,7 @@ def summarize_cohorts(
     _validate_tolerance(threshold_pct, atol_ns)
     exceeds = partial(exceeds_physical_tolerance, threshold_pct=threshold_pct, atol_ns=atol_ns)
     buckets: dict[CohortKey, _CohortRows] = {}
-    inner: dict[tuple[str, ...], list[Residual]] = {}
+    inner: dict[_CaptureScope, list[Residual]] = {}
     for row in residuals:
         diagnostic = row.level in {"L1", "L2"} and bool(row.capture_scope)
         if diagnostic:
@@ -1773,7 +1764,7 @@ def summarize_cohorts(
     for key, bucket in buckets.items():
         complete, drilldowns = _score_step_censuses(bucket.steps, inner, exceeds)
         _, train_drilldowns = _score_step_censuses(bucket.train_steps, inner, exceeds)
-        failed = (("max_ape_pct",) if strict_pointwise and bucket.tails else ())
+        failed: tuple[str, ...] = ("max_ape_pct",) if strict_pointwise and bucket.tails else ()
         if any(report["failed_components"] for _, report in drilldowns):
             failed += ("vertical_drilldown",)
         apes = sorted(bucket.apes)
@@ -1803,7 +1794,7 @@ def gate_decision(
     evaluated_case_ids: Iterable[str | Residual] | None = None,
     calibrated_count: int | None = None,
     plan_only: bool = False,
-) -> dict[str, Any]:
+) -> _ManifestRecord:
     """Compute the release verdict from cohort results and optional planned coverage.
 
     Coverage comes from scored residuals recorded in summaries. The
@@ -1813,7 +1804,7 @@ def gate_decision(
     _validate_tolerance(threshold_pct, atol_ns)
     if any(atol_ns != v.atol_ns or threshold_pct != v.threshold_pct for v in summaries.values()):
         raise ModelingError("cohort_physical_tolerance_mismatch")
-    missing_planned_cases = []
+    missing_planned_cases: list[str] = []
     if expected_case_ids is not None:
         evaluated = {case_id for summary in summaries.values() for case_id in summary.evaluated_ok_case_ids}
         missing_planned_cases = sorted(set(expected_case_ids) - evaluated)

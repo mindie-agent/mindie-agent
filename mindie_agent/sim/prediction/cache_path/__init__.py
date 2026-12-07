@@ -84,6 +84,14 @@ from .contracts import (
     CacheAccessResult,
     CacheGeometry,
     CachePolicy,
+    CheckpointReplay,
+    LinearVerification,
+    ReplayCheckpoint,
+    SpeculativeSlot,
+    SpeculativeSlotRef,
+    SpeculativeTreeCommit,
+    SpeculativeTreeCommitResult,
+    SpeculativeTreeScope,
 )
 from .contracts import (
     CacheAccessJournal as CacheAccessJournal,
@@ -102,12 +110,14 @@ from .programs import (
     CacheTransfer,
     cache_work_stages,
 )
-from .residency import CacheState, CacheWriteback
+from .residency import CacheState, CacheWriteback, commit_speculative_tree
 
 __all__ = [
     "A5_LINE_BYTES", "A5_TRANSFER_BYTES", "AccessSummary",
     "CacheAccessGeometry", "CacheAccessProgram", "CacheAccessReservation",
     "CacheAccessResult", "CacheGeometry", "CachePolicy", "CacheStage",
     "CacheState", "CacheTransfer", "cache_work_stages",
-    "CacheWriteback", "TransactionSummary",
+    "CacheWriteback", "CheckpointReplay", "LinearVerification", "ReplayCheckpoint",
+    "SpeculativeSlot", "SpeculativeSlotRef", "SpeculativeTreeCommit", "SpeculativeTreeCommitResult",
+    "SpeculativeTreeScope", "TransactionSummary", "commit_speculative_tree",
 ]

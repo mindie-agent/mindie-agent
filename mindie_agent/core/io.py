@@ -25,21 +25,25 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import shutil
 import stat
 import tarfile
 import tempfile
+import threading
 import time
 import zipfile
 from collections.abc import Callable, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO
+from typing import BinaryIO, Protocol, TypeVar, cast
 
 from mindie_agent.core.outcome import Deadline, OutcomeState, PreconditionError
 from mindie_agent.core.platform import (
+    _notify_degraded,
     is_subpath,
     resolve_git,
     strip_extended_path_prefix,
@@ -53,6 +57,7 @@ __all__ = [
     "atomic_write_bytes",
     "atomic_write_text",
     "read_text_utf8",
+    "read_text_utf8_sig",
     "safe_read_bounded",
     "safe_extract_archive",
     "retire_to_trash",
@@ -74,6 +79,13 @@ _WIN_RESERVED_NAMES = frozenset(
 )
 _WIN_ILLEGAL_CHARS = frozenset(':*?"<>|')
 _HEX_CHARS = frozenset("0123456789abcdefABCDEF")
+_WIN_TRANSIENT_NTFS_ERRORS = frozenset({5, 32, 33})
+_WIN_ATOMIC_REPLACE_RETRY_S = 2.0
+_T = TypeVar("_T")
+
+
+class _WinErrorFields(Protocol):
+    winerror: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,17 +114,20 @@ def _fsync_disabled() -> bool:
     return os.environ.get("MINDIE_DISABLE_FSYNC", "").strip() == "1"
 
 
-def _best_effort_fsync_dir(directory: Path) -> None:
+def _best_effort_fsync_dir(directory: Path, *, fsync_fn: Callable[[int], None] | None = None) -> None:
     if os.name == "nt" or _fsync_disabled():
         return
-    flags = getattr(os, "O_RDONLY", 0) | getattr(os, "O_DIRECTORY", 0)
+    eff_fsync = os.fsync if fsync_fn is None else fsync_fn
+    directory_flag: int = getattr(os, "O_DIRECTORY", 0)
+    flags = os.O_RDONLY | directory_flag
     fd: int | None = None
     try:
         fd = os.open(str(directory), flags)
-        os.fsync(fd)
+        eff_fsync(fd)
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        _notify_degraded("directory_fsync_failed", f"{type(exc).__name__} (errno={exc.errno})")
         return
     finally:
         if fd is not None:
@@ -120,20 +135,89 @@ def _best_effort_fsync_dir(directory: Path) -> None:
                 os.close(fd)
             except TimeoutError:
                 raise
-            except OSError:
-                return
+            except OSError as exc:
+                _notify_degraded("directory_fd_close_failed", f"{type(exc).__name__} (errno={exc.errno})")
 
 
 def _io_path(path: Path | str) -> Path:
     return Path(to_win_extended_path(path))
 
 
-def atomic_write_bytes(path: Path | str, data: bytes, *, mode: int | None = None) -> None:
+def _is_win32_ntfs_platform() -> bool:
+    return os.name == "nt"
+
+
+def _is_transient_win32_ntfs_error(exc: OSError) -> bool:
+    """Return True for transient Win32 NTFS access/sharing conflicts (WinError 5/32/33 or CRT EACCES)."""
+    winerror = None
+    with suppress(AttributeError):
+        winerror = cast(_WinErrorFields, exc).winerror
+    if winerror in _WIN_TRANSIENT_NTFS_ERRORS:
+        return True
+    return (
+        isinstance(exc, PermissionError)
+        and winerror is None
+        and exc.errno == errno.EACCES
+    )
+
+
+def _retry_win32_ntfs(
+    op: Callable[[], _T],
+    *,
+    retry_budget_s: float | None = None,
+    deadline: Deadline | None = None,
+    timeout_message: str = "Atomic replace deadline expired",
+    win32_ntfs: bool | None = None,
+) -> _T:
+    """Execute op, retrying transient Win32 NTFS WinError 5/32/33 or CRT EACCES with bounded jittered backoff."""
+    is_ntfs = _is_win32_ntfs_platform() if win32_ntfs is None else win32_ntfs
+    if not is_ntfs:
+        if deadline is not None and deadline.is_expired():
+            raise TimeoutError(timeout_message)
+        return op()
+    eff_budget = _WIN_ATOMIC_REPLACE_RETRY_S if retry_budget_s is None else retry_budget_s
+    retry = Deadline.from_timeout(eff_budget, cleanup_grace_s=0.0) if eff_budget > 0.0 else None
+    delay = 0.005
+    attempt = 0
+    while True:
+        if deadline is not None and deadline.is_expired():
+            raise TimeoutError(timeout_message)
+        try:
+            return op()
+        except TimeoutError:
+            raise
+        except OSError as exc:
+            if not _is_transient_win32_ntfs_error(exc):
+                raise
+            remaining = retry.remaining_s() if retry is not None else 0.0
+            if deadline is not None:
+                remaining = min(remaining, deadline.remaining_s())
+            if remaining <= 0.0:
+                raise
+            jitter_ms = (
+                os.getpid() ^ threading.get_ident() ^ (time.monotonic_ns() >> 7) ^ (attempt * 13)
+            ) & 15
+            time.sleep(min(delay + jitter_ms * 0.001, remaining))
+            delay = min(delay * 2.0, 0.05)
+            attempt += 1
+
+
+def atomic_write_bytes(
+    path: Path | str,
+    data: bytes,
+    *,
+    mode: int | None = None,
+    fsync_fn: Callable[[int], None] | None = None,
+    replace_fn: Callable[[str, str], object] | None = None,
+    retry_budget_s: float | None = None,
+    win32_ntfs: bool | None = None,
+) -> None:
     """Atomically write bytes to path via same-volume temp file + os.replace()."""
     target = Path(path)
     io_parent = _io_path(target.parent)
     io_target = _io_path(target)
     io_parent.mkdir(parents=True, exist_ok=True)
+    eff_fsync = os.fsync if fsync_fn is None else fsync_fn
     tmp_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -147,12 +231,18 @@ def atomic_write_bytes(path: Path | str, data: bytes, *, mode: int | None = None
             handle.write(data)
             handle.flush()
             if not _fsync_disabled():
-                os.fsync(handle.fileno())
+                eff_fsync(handle.fileno())
         if mode is not None and os.name != "nt":
             os.chmod(tmp_path, mode)
-        os.replace(to_win_extended_path(tmp_path), str(io_target))
+        src_path = to_win_extended_path(tmp_path)
+        dst_path = str(io_target)
+        _retry_win32_ntfs(
+            lambda: os.replace(src_path, dst_path) if replace_fn is None else replace_fn(src_path, dst_path),
+            retry_budget_s=retry_budget_s,
+            win32_ntfs=win32_ntfs,
+        )
         tmp_path = None
-        _best_effort_fsync_dir(target.parent)
+        _best_effort_fsync_dir(target.parent, fsync_fn=fsync_fn)
     finally:
         if tmp_path is not None:
             try:
@@ -163,14 +253,50 @@ def atomic_write_bytes(path: Path | str, data: bytes, *, mode: int | None = None
                 tmp_path = None
 
 
-def atomic_write_text(path: Path | str, text: str, *, mode: int | None = None) -> None:
+def atomic_write_text(
+    path: Path | str,
+    text: str,
+    *,
+    mode: int | None = None,
+    replace_fn: Callable[[str, str], object] | None = None,
+    retry_budget_s: float | None = None,
+    win32_ntfs: bool | None = None,
+) -> None:
     """Atomically write UTF-8 text to path via same-volume temp file + os.replace()."""
-    atomic_write_bytes(path, text.encode("utf-8"), mode=mode)
+    atomic_write_bytes(
+        path,
+        text.encode("utf-8"),
+        mode=mode,
+        replace_fn=replace_fn,
+        retry_budget_s=retry_budget_s,
+        win32_ntfs=win32_ntfs,
+    )
 
 
-def read_text_utf8(path: Path | str) -> str:
-    """Read a UTF-8 text file cleanly."""
-    return _io_path(path).read_text(encoding="utf-8")
+def read_text_utf8(
+    path: Path | str,
+    *,
+    read_fn: Callable[[Path], str] | None = None,
+    retry_budget_s: float | None = None,
+    win32_ntfs: bool | None = None,
+) -> str:
+    """Read a UTF-8 text file cleanly, retrying transient Win32 NTFS replace-race errors."""
+    io_target = _io_path(path)
+    return _retry_win32_ntfs(
+        (lambda: io_target.read_text(encoding="utf-8")) if read_fn is None else (lambda: read_fn(io_target)),
+        retry_budget_s=retry_budget_s,
+        timeout_message="File read deadline expired",
+        win32_ntfs=win32_ntfs,
+    )
+
+
+def read_text_utf8_sig(path: Path | str) -> str:
+    """Read a UTF-8 (or UTF-8 with BOM) text file, retrying transient Win32 NTFS replace-race errors."""
+    io_target = _io_path(path)
+    return _retry_win32_ntfs(
+        lambda: io_target.read_text(encoding="utf-8-sig"),
+        timeout_message="File read deadline expired",
+    )
 
 
 def safe_read_bounded(
@@ -511,7 +637,8 @@ def sweep_trash(trash_dir: Path | str) -> int:
         entries = list(io_trash.iterdir())
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        _notify_degraded("trash_scan_failed", f"{type(exc).__name__} (errno={exc.errno})")
         return 0
 
     for entry in entries:
@@ -520,11 +647,12 @@ def sweep_trash(trash_dir: Path | str) -> int:
             if io_entry.is_dir() and not io_entry.is_symlink():
                 shutil.rmtree(str(io_entry))
             else:
-                io_entry.unlink()
+                io_entry.unlink(missing_ok=True)
             swept += 1
         except TimeoutError:
             raise
-        except OSError:
+        except OSError as exc:
+            _notify_degraded("trash_remove_failed", f"{type(exc).__name__} (errno={exc.errno})")
             continue
     return swept
 
@@ -707,12 +835,14 @@ def staged_atomic_publish(
             mode="w+b", dir=io_target.parent, prefix=f".{target.name}.", suffix=".tmp", delete=False,
         ) as output:
             staged = Path(output.name)
+            # NamedTemporaryFile delegates the binary stream API to its wrapped file.
+            stream = cast(BinaryIO, output)
             if callable(source):
-                source(output)
+                source(stream)
                 output.seek(0)
-                digest, size = copy_and_hash_stream(output, max_bytes=limit, deadline=deadline)
+                digest, size = copy_and_hash_stream(stream, max_bytes=limit, deadline=deadline)
             else:
-                digest, size = copy_and_hash_stream(source, output, max_bytes=limit, deadline=deadline)
+                digest, size = copy_and_hash_stream(source, stream, max_bytes=limit, deadline=deadline)
             if expected_size is not None and expected_size != size:
                 raise ValueError(f"Staged size mismatch: expected {expected_size}, got {size}")
             if expected_sha256 is not None and expected_sha256.lower() != digest:
@@ -722,22 +852,13 @@ def staged_atomic_publish(
                 os.fsync(output.fileno())
         if mode is not None and os.name != "nt":
             os.chmod(staged, mode)
-        retry = Deadline.from_timeout(1.0) if win32_backoff and os.name == "nt" else None
-        delay = 0.01
-        while True:
-            if deadline is not None and deadline.is_expired():
-                raise TimeoutError("Atomic publication deadline expired")
-            try:
-                os.replace(staged, io_target)
-                break
-            except PermissionError as exc:
-                remaining = retry.remaining_s() if retry is not None else 0.0
-                if remaining <= 0 or getattr(exc, "winerror", None) not in {5, 32, 33}:
-                    raise
-                if deadline is not None:
-                    remaining = min(remaining, deadline.remaining_s())
-                time.sleep(min(delay, remaining))
-                delay = min(delay * 2, 0.1)
+        staged_path = staged
+        _retry_win32_ntfs(
+            lambda: os.replace(staged_path, io_target),
+            retry_budget_s=1.0 if win32_backoff else 0.0,
+            deadline=deadline,
+            timeout_message="Atomic publication deadline expired",
+        )
         staged = None
         _best_effort_fsync_dir(target.parent)
         return digest, size

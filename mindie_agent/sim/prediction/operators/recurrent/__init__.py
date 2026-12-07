@@ -11,11 +11,11 @@
 """Recurrent state-program and linear-attention pipeline operators.
 
 [Role] Governed operator package owning ``recurrent`` device kernel recipes.
-[Invariants] Single-owner operator package; no hardware capability sniffing.
-[Timeouts & Locks] Pure namespace package; no I/O or locks.
+[Invariants] Single-owner operator package; consume sealed ABI and hardware bindings.
+[Timeouts & Locks] No I/O or locks.
 [Side-Effect Policy] Zero import side effects.
 """
 
-from .state_program import RECURRENT_DESCRIPTOR as RECURRENT_DESCRIPTOR
-
-__all__ = ["RECURRENT_DESCRIPTOR"]
+from .leaf import RECURRENT_DESCRIPTOR as RECURRENT_DESCRIPTOR
+from .leaf import PlacedRecurrentKernelSpec as PlacedRecurrentKernelSpec
+from .leaf import RecurrentStateTransfer as RecurrentStateTransfer

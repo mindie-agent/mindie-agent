@@ -16,7 +16,11 @@ import copy
 
 from mindie_agent.profiler import Window
 from mindie_agent.profiler.analyze.analyze import analyze_profile
-from mindie_agent.profiler.compare.compare import COMPARISON_SCHEMA, compare_profiles
+from mindie_agent.profiler.compare.compare import (
+    COMPARISON_SCHEMA,
+    SUMMARY_SCHEMA,
+    compare_profiles,
+)
 from tests.profiler.test_profiler_core import (
     RANK0_ID,
     STEP4,
@@ -40,17 +44,44 @@ FULL_SCENE = {
 }
 
 
-def _report(root, *, ranks=(RANK0_ID,), windows=(STEP4, STEP5), scene=FULL_SCENE):
+def _report(root, *, ranks=(RANK0_ID,), windows=(STEP4, STEP5), scene=FULL_SCENE, hash_sources=False):
     return analyze_profile(
         root,
         ranks=list(ranks) if ranks is not None else None,
         windows=list(windows),
         scene=dict(scene) if scene is not None else None,
+        hash_sources=hash_sources,
     )
 
 
 def _codes(result):
     return {item["code"] for item in result["limitations"]}
+
+
+def test_verified_tp_scope_compares_slowest_rank_span_per_replica():
+    def report(spans):
+        ranks = list(spans)
+        return {
+            "schema_version": SUMMARY_SCHEMA,
+            "scene": {**FULL_SCENE, "tp": len(ranks), "scene_source": "provided"},
+            "comparison_window_basis": "whole_capture",
+            "comparison_rank_scope": {
+                "complete_replicas": [0], "rank_ids_by_replica": {"0": ranks}, "participant_count": len(ranks),
+            },
+            "step_accounting": {"rank_scope": ranks},
+            "window_accounting": [
+                {"step": None, "rank_id": rank, "observed_event_span_ms": span} for rank, span in spans.items()
+            ],
+        }
+
+    baseline = report({"rank_0": 1120.0})
+    candidate = report({"rank_0": 1082.0, "rank_1": 1086.0})
+    comparison = compare_profiles(baseline, candidate, axes=["tp"], diff_mode="quick")
+    assert comparison["comparable"] is True
+    assert comparison["whole_capture"] == {
+        "basis": "max_rank_local_event_span",
+        "by_replica": {"0": {"observed_event_span_ms": {"baseline": 1120.0, "candidate": 1086.0, "delta": -34.0}}},
+    }
 
 
 def _reasons(result):
@@ -173,13 +204,16 @@ def test_missing_common_observation_is_reported_and_excluded(tmp_path):
     assert wall["delta"] == 0.0
 
 
-def test_partial_rank_scope_aligns_only_common_rank_ids(tmp_path):
+def test_strict_rejects_partial_rank_scope_that_quick_mode_can_compare(tmp_path):
     root = build_run(tmp_path)
     baseline = _report(root, ranks=None)
     candidate = _report(root, ranks=(RANK0_ID,))
 
-    result = compare_profiles(baseline, candidate)
+    strict = compare_profiles(baseline, candidate)
+    assert strict["comparable"] is False
+    assert "rank_scope_mismatch" in _reasons(strict)
 
+    result = compare_profiles(baseline, candidate, diff_mode="quick")
     assert result["comparable"] is True
     assert result["matching"]["rank_scope"]["status"] == "partial_overlap"
     assert result["matching"]["rank_scope"]["common"] == [RANK0_ID]
@@ -188,6 +222,23 @@ def test_partial_rank_scope_aligns_only_common_rank_ids(tmp_path):
     assert result["matching"]["slowest_rank"]["status"] == "changed"
     assert "rank_scope_partial_overlap" in _codes(result)
     assert result["step_accounting"]["status"] == "comparable"
+
+
+def test_strict_rejects_equal_width_window_shift_on_same_source_and_step(tmp_path):
+    root = build_run(tmp_path)
+    baseline = _report(root, windows=(STEP4,), hash_sources=True)
+    shifted = Window(STEP4.start_ns + 1_000, STEP4.end_ns + 1_000, step=STEP4.step)
+    candidate = _report(root, windows=(shifted,), hash_sources=True)
+    candidate["source_identity"]["db_files_sha256"][RANK0_ID] = None
+    candidate["source_identity"]["sources"][0]["sha256"] = None
+    result = compare_profiles(baseline, candidate)
+    assert result["comparable"] is False
+    issue = next(row for row in result["reasons"] if row["code"] == "explicit_window_bounds_mismatch")
+    assert issue["details"] == {
+        "step": STEP4.step, "rank_id": RANK0_ID,
+        "baseline": [STEP4.start_ns, STEP4.end_ns], "candidate": [shifted.start_ns, shifted.end_ns],
+    }
+    assert compare_profiles(baseline, candidate, diff_mode="quick")["comparable"] is True
 
 
 def test_unknown_clock_keeps_duration_distributions_comparable(tmp_path):

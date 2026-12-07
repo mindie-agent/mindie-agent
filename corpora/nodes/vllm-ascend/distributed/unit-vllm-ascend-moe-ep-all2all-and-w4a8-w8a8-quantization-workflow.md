@@ -29,7 +29,7 @@ provenance:
   source_locator: cann/cannbot-knowledge/knowledge/model/inference/optimizations/experience/rules/moe_ep_dispatch_path_by_stage.md
   source_type: cannbot_runbook_and_transcript_distillation
   supersedes: []
-revision: 1
+revision: 2
 schema: mindie-graded-unit/1
 tier: L3
 title: MoE EP communication-regime selection with All2All/MC2 and W8A8/W4A8 quantization workflow
@@ -40,7 +40,7 @@ triggers:
   - npu_grouped_matmul returns wrong rows or hits 507015 when one expert receives zero tokens
   - accuracy drops only after enabling W4A8 while the service still runs
   - activation quantization kernels are absent although a4w8 mode is configured
-  - one DP or EP rank exits early on an empty batch and peers time out with EI0006
+  - one DP or EP rank exits early on an empty batch and peers time out in the collective with EI0002 (or EI0006 during connection setup)
   keywords:
   - MoE
   - expert parallel

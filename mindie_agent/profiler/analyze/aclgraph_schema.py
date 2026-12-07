@@ -21,10 +21,12 @@ No filesystem, stream or device changes.
 """
 
 from __future__ import annotations
+
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from enum import Enum
-from typing import Any, Mapping
+from enum import StrEnum
+from typing import Any
 
 MIB = 1024**2
 _HCCL_TOKENS = ("allreduce", "allgather", "reducescatter", "alltoall", "hccl", "dispatch", "combine")
@@ -33,15 +35,16 @@ class ACLGraphModelError(ValueError):
     """Invalid graph-mode or stream declaration."""
 
 
-class GraphMode(str, Enum):
+class GraphMode(StrEnum):
     NONE = "none"
+    EAGER = "eager"
     PIECEWISE = "piecewise"
     FULL = "full"
     FULL_DECODE_ONLY = "full_decode_only"
     FULL_AND_PIECEWISE = "full_and_piecewise"
 
 
-class HcclExpansion(str, Enum):
+class HcclExpansion(StrEnum):
     AIV = "AIV"
     CCU_SCHED = "CCU_SCHED"
     AICPU = "AICPU"
@@ -117,7 +120,7 @@ class StreamInterval:
         return self.end_us - self.start_us
 
     @classmethod
-    def from_mapping(cls, payload: Mapping[str, Any]) -> "StreamInterval":
+    def from_mapping(cls, payload: Mapping[str, Any]) -> StreamInterval:
         known = {field.name for field in cls.__dataclass_fields__.values()}
         unknown = set(payload) - known
         if unknown:
@@ -185,7 +188,7 @@ class ParallelRegion:
         object.__setattr__(self, "dag", reconstruct_dag(self))
 
     @classmethod
-    def from_mapping(cls, payload: Mapping[str, Any]) -> "ParallelRegion":
+    def from_mapping(cls, payload: Mapping[str, Any]) -> ParallelRegion:
         if not isinstance(payload, Mapping):
             raise ACLGraphModelError("parallel region must be a mapping")
         known = {name for name, info in cls.__dataclass_fields__.items() if info.init}

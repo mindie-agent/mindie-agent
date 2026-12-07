@@ -41,6 +41,8 @@ from typing import Any
 
 from mindie_agent.core.io import copy_and_hash_stream
 
+from . import _dfx_trace
+
 _LOGGER = logging.getLogger(__name__)
 
 _TMP_SUFFIX = ".tmp"
@@ -51,9 +53,6 @@ _WIN_BIN = os.O_BINARY if _IS_WIN else 0
 _READ_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | _WIN_BIN
 def _link_nofollow(src: Any, dst: Any) -> None:
     os.link(src, dst) if _IS_WIN else os.link(src, dst, follow_symlinks=False)
-def _retention_read_hook(path: Path, expected_inode: tuple[int, int]) -> bool:
-    from mindie_agent.profiler.repro import repro_retention
-    return repro_retention.note_atomic_read(path, expected_inode)
 def read_regular_bytes(path: Any) -> bytes | None:
     try:
         target = Path(str(path))
@@ -63,7 +62,10 @@ def read_regular_bytes(path: Any) -> bytes | None:
         handle = os.open(target, _READ_FLAGS)
     except TimeoutError:
         raise
-    except OSError:
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        _dfx_trace.record_degraded("atomic_read_open_failed", str(exc))
         return None
     stream, expected_fd_inode = None, None
     def close(primary):
@@ -82,21 +84,22 @@ def read_regular_bytes(path: Any) -> bytes | None:
             stream = os.fdopen(handle, "rb", closefd=False)
             handle = _borrow_stream_fd(stream, handle, expected_fd_inode)
             data = stream.read()
-        return data if _retention_read_hook(target, expected_fd_inode) else None
+        return data
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        _dfx_trace.record_degraded("atomic_read_failed", str(exc))
         return None
 def inode_of(path: Any) -> tuple[int, int] | None:
     info = lstat_or_none(path)
     return (info.st_dev, info.st_ino) if info is not None and stat.S_ISREG(info.st_mode) else None
 def unlink_quiet(path: Any) -> None:
     try:
-        os.unlink(path)
+        Path(path).unlink(missing_ok=True)
     except TimeoutError:
         raise
-    except OSError:
-        return
+    except OSError as exc:
+        _dfx_trace.record_degraded("atomic_unlink_failed", str(exc))
 def _cleanup_call(action, primary=None):
     try:
         return action()
@@ -241,14 +244,20 @@ def stat_or_none(path: Any) -> os.stat_result | None:
         return os.stat(path)
     except TimeoutError:
         raise
-    except (OSError, ValueError):
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        _dfx_trace.record_degraded("atomic_stat_failed", str(exc))
         return None
 def lstat_or_none(path: Any) -> os.stat_result | None:
     try:
         return os.lstat(path)
     except TimeoutError:
         raise
-    except (OSError, ValueError):
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        _dfx_trace.record_degraded("atomic_lstat_failed", str(exc))
         return None
 def path_exists(path: Any) -> bool:
     return stat_or_none(path) is not None
@@ -273,21 +282,35 @@ def _resolved_loose(path: Path) -> Path | None:
         return path.resolve(strict=False)
     except TimeoutError:
         raise
-    except (OSError, RuntimeError):
+    except (OSError, RuntimeError) as exc:
+        _dfx_trace.record_degraded("atomic_path_resolution_failed", str(exc))
         return None
 def _forbidden_parent(parent: Path, forbidden: set[Path], allow_slot: Path | None) -> bool:
     if not forbidden:
         return False
     resolved = _resolved_loose(parent)
+    if resolved is None:
+        return True
     allowed = {allow_slot, _resolved_loose(allow_slot) if allow_slot is not None else None} - {None}
     if parent in allowed or (resolved is not None and resolved in allowed):
         return False
     return _inside(parent, forbidden) or (resolved is not None and _inside(resolved, forbidden))
+_DARWIN_SYSTEM_SYMLINKS = ("tmp", "var", "etc")
 def _anchor_for(parent: Path) -> tuple[Path, tuple[str, ...]] | None:
     root = Path(parent.anchor or os.sep)
     if (info := stat_or_none(root)) is None or not stat.S_ISDIR(info.st_mode):
         return None
     if not _IS_WIN:
+        if sys.platform == "darwin":
+            for name in _DARWIN_SYSTEM_SYMLINKS:
+                sys_root = Path(os.sep + name)
+                if (
+                    (sys_root == parent or sys_root in parent.parents)
+                    and os.path.realpath(sys_root) == os.sep + "private" + os.sep + name
+                    and (si := stat_or_none(sys_root)) is not None
+                    and stat.S_ISDIR(si.st_mode)
+                ):
+                    return sys_root, parent.relative_to(sys_root).parts
         temp = Path(os.sep + "tmp")
         if (temp == parent or temp in parent.parents) and (ti := stat_or_none(temp)) is not None and stat.S_ISDIR(ti.st_mode):
             return temp, parent.relative_to(temp).parts
@@ -298,6 +321,8 @@ def _walk_parent(parent: Path, forbidden: set[Path], allow_slot: Path | None, cr
     if anchor is None:
         return False
     current, parts = anchor
+    if _forbidden_parent(current, forbidden, allow_slot):
+        return False
     for part in parts:
         current = current / part
         if _forbidden_parent(current, forbidden, allow_slot):
@@ -312,11 +337,13 @@ def _walk_parent(parent: Path, forbidden: set[Path], allow_slot: Path | None, cr
                 info = os.lstat(current)
             except TimeoutError:
                 raise
-            except OSError:
+            except OSError as exc:
+                _dfx_trace.record_degraded("atomic_parent_create_failed", str(exc))
                 return False
         except TimeoutError:
             raise
-        except OSError:
+        except OSError as exc:
+            _dfx_trace.record_degraded("atomic_parent_stat_failed", str(exc))
             return False
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
             return False
@@ -330,13 +357,16 @@ def ensure_directory(path: Any, *, forbidden: Iterable[Any] = (), allow_slot: An
     return _walk_parent(_absolute(path), {_absolute(item) for item in forbidden},
                         _absolute(allow_slot) if allow_slot is not None else None, create=True)
 def _leaf_safe(target: Path, protected: set[tuple[int, int]]) -> bool:
+    existed = os.path.lexists(target)
     try:
+        # Confirm absence with lstat too, since lexists is false for unreadable paths.
         info = os.lstat(target)
     except FileNotFoundError:
-        return True
+        return not existed
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        _dfx_trace.record_degraded("atomic_leaf_stat_failed", str(exc))
         return False
     return stat.S_ISREG(info.st_mode) and (info.st_dev, info.st_ino) not in protected
 def _inspect_predictable_temps(parent: Path, leaf: str) -> bool:
@@ -345,8 +375,9 @@ def _inspect_predictable_temps(parent: Path, leaf: str) -> bool:
         candidates.extend(parent.glob("." + leaf + ".*" + _TMP_SUFFIX))
     except TimeoutError:
         raise
-    except OSError:
-        pass
+    except OSError as exc:
+        _dfx_trace.record_degraded("atomic_temp_inspection_failed", str(exc))
+        return False
     for candidate in candidates:
         info = lstat_or_none(candidate)
         if info is not None and stat.S_ISDIR(info.st_mode):
@@ -359,7 +390,8 @@ def _open_temporary(parent: Path, leaf: str) -> tuple[int, Path] | None:
         handle = os.open(temporary, flags, 0o600)
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        _dfx_trace.record_degraded("atomic_temp_open_failed", str(exc))
         return None
     return handle, temporary
 def _write_all(handle: int, data: bytes) -> bool:
@@ -388,88 +420,86 @@ def _verified_inode(path: Path, expected: tuple[int, int], digest: str) -> bool:
             return actual_digest == digest
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        _dfx_trace.record_degraded("atomic_inode_verification_failed", str(exc))
         return False
 def safe_write_bytes(target: Any, data: bytes, *, protected: Iterable[tuple[int, int]] = (),
                      forbidden: Iterable[Any] = (), allow_slot: Any = None, exclusive: bool = False,
                      installed_out: list[tuple[int, int]] | None = None, refresh_protected=None) -> bool:
     """Install and verify a fresh inode; report ownership only on success."""
     destination, parent = _absolute(target), _absolute(target).parent
-    from mindie_agent.profiler.repro import repro_retention
-    with repro_retention.atomic_write_guard(destination) as guard:
-        protected_set = {(int(dev), int(ino)) for dev, ino in protected}
-        forbidden_set = {_absolute(path) for path in forbidden}
-        allowance = _absolute(allow_slot) if allow_slot is not None else None
-        if (not guard[-1] or not _walk_parent(parent, forbidden_set, allowance) or _forbidden_parent(parent, forbidden_set, allowance)
-                or not _leaf_safe(destination, protected_set) or not _inspect_predictable_temps(parent, destination.name)):
-            return False
-        opened = _open_temporary(parent, destination.name)
-        if opened is None:
-            return False
-        handle, temporary = opened
-        installed_inode = temp_inode = publication = None
-        temp_present, verified = True, False
-        def close_writer(primary):
-            nonlocal temp_inode
-            if temp_inode is None:
-                temp_inode = _recover_fd_inode(handle)
-            _close_owned_fd(handle, active_exc=primary, expected=temp_inode)
-        def rollback(primary_exc):
-            if temp_present:
-                with _cleanup_scope(lambda exc: _unlink_owned_path(
-                        temporary, temp_inode, active_exc=primary_exc or exc, private=True)):
-                    if publication is not None:
-                        _unlink_owned_path(publication, temp_inode, active_exc=primary_exc, private=True)
-            if installed_inode is not None and not verified:
-                repro_retention.rollback_unleased(destination, lambda: _unlink_owned_path(destination, installed_inode, protected=protected_set, active_exc=primary_exc), primary_exc)
-        with _cleanup_scope(rollback):
-            try:
-                with _cleanup_scope(close_writer):
-                    temp_info = os.fstat(handle)
-                    temp_inode = (temp_info.st_dev, temp_info.st_ino)
-                    if not stat.S_ISREG(temp_info.st_mode):
-                        raise OSError("temporary is not a regular file")
-                    if temp_info.st_nlink == 1:  # O_CREAT|O_EXCL sole link: purge recycled ext4 inodes.
-                        with _OWNERSHIP_LOCK:
-                            _COMMITTED_INODES.discard(temp_inode)
-                        protected_set.discard(temp_inode)
-                    if not _write_all(handle, data):
-                        raise OSError("short write")
-                expected, digest = temp_inode, sha256_digest(data)
-                if not _verified_inode(temporary, expected, digest):
-                    return False
-                if refresh_protected is not None:
-                    protected_set.update(refresh_protected())
-                    protected_set.discard(expected)
-                if not _leaf_safe(destination, protected_set) or _forbidden_parent(parent, forbidden_set, allowance):
-                    return False
-                # Keep the leaf prefix/suffix used by retained temporary fault selectors.
-                publication = parent / f".{destination.name}.{os.urandom(16).hex()}.publish.tmp"
-                os.rename(temporary, publication)
-                if inode_of(publication) != expected:
-                    try:
-                        _link_nofollow(publication, temporary)
-                    except FileExistsError:
-                        return False  # Preserve both foreign occupants.
-                    os.unlink(publication)
-                    return False
-                installed_inode = expected
-                if exclusive:
-                    os.link(publication, destination)
-                    _unlink_owned_path(publication, expected, private=True)
-                else:
-                    os.replace(publication, destination)
-                temp_present = False
-                verified = _verified_inode(destination, expected, digest)
-                if not verified:
-                    return False
-            except TimeoutError:
-                raise
-            except OSError:
-                return False
-        guard[0] = True
-    if not all(guard):
+    protected_set = {(int(dev), int(ino)) for dev, ino in protected}
+    forbidden_set = {_absolute(path) for path in forbidden}
+    allowance = _absolute(allow_slot) if allow_slot is not None else None
+    if (not _walk_parent(parent, forbidden_set, allowance) or _forbidden_parent(parent, forbidden_set, allowance)
+            or not _leaf_safe(destination, protected_set) or not _inspect_predictable_temps(parent, destination.name)):
         return False
+    opened = _open_temporary(parent, destination.name)
+    if opened is None:
+        return False
+    handle, temporary = opened
+    installed_inode = temp_inode = publication = None
+    temp_present, verified = True, False
+    def close_writer(primary):
+        nonlocal temp_inode
+        if temp_inode is None:
+            temp_inode = _recover_fd_inode(handle)
+        _close_owned_fd(handle, active_exc=primary, expected=temp_inode)
+    def rollback(primary_exc):
+        if temp_present:
+            with _cleanup_scope(lambda exc: _unlink_owned_path(
+                    temporary, temp_inode, active_exc=primary_exc or exc, private=True)):
+                if publication is not None:
+                    _unlink_owned_path(publication, temp_inode, active_exc=primary_exc, private=True)
+        if installed_inode is not None and not verified:
+            _unlink_owned_path(destination, installed_inode, protected=protected_set, active_exc=primary_exc)
+    with _cleanup_scope(rollback):
+        try:
+            with _cleanup_scope(close_writer):
+                temp_info = os.fstat(handle)
+                temp_inode = (temp_info.st_dev, temp_info.st_ino)
+                if not stat.S_ISREG(temp_info.st_mode):
+                    raise OSError("temporary is not a regular file")
+                if temp_info.st_nlink == 1:  # O_CREAT|O_EXCL sole link: purge recycled ext4 inodes.
+                    with _OWNERSHIP_LOCK:
+                        _COMMITTED_INODES.discard(temp_inode)
+                    protected_set.discard(temp_inode)
+                if not _write_all(handle, data):
+                    raise OSError("short write")
+            expected, digest = temp_inode, sha256_digest(data)
+            if not _verified_inode(temporary, expected, digest):
+                return False
+            if refresh_protected is not None:
+                protected_set.update(refresh_protected())
+                protected_set.discard(expected)
+            if not _leaf_safe(destination, protected_set) or _forbidden_parent(parent, forbidden_set, allowance):
+                return False
+            # Keep the leaf prefix/suffix used by retained temporary fault selectors.
+            publication = parent / f".{destination.name}.{os.urandom(16).hex()}.publish.tmp"
+            os.rename(temporary, publication)
+            if inode_of(publication) != expected:
+                try:
+                    _link_nofollow(publication, temporary)
+                except FileExistsError as exc:
+                    _dfx_trace.record_degraded("atomic_temp_recovery_collision", str(exc))
+                    return False  # Preserve both foreign occupants.
+                os.unlink(publication)
+                return False
+            installed_inode = expected
+            if exclusive:
+                os.link(publication, destination)
+                _unlink_owned_path(publication, expected, private=True)
+            else:
+                os.replace(publication, destination)
+            temp_present = False
+            verified = _verified_inode(destination, expected, digest)
+            if not verified:
+                return False
+        except TimeoutError:
+            raise
+        except OSError as exc:
+            _dfx_trace.record_degraded("atomic_publication_failed", str(exc))
+            return False
     if installed_out is not None:
         installed_out.append(expected)
     return True

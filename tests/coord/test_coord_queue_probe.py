@@ -13,11 +13,11 @@
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import hashlib
 import io
 import json
 import os
+import shlex
 import sqlite3
 import stat
 import subprocess
@@ -73,6 +73,8 @@ from mindie_agent.coord.identity import (
     resolve_identity,
     resolve_owner,
 )
+from mindie_agent.coord.lease_index import LeaseIndexEntry
+from mindie_agent.coord.lease_manager import RemoteManagedJobBridge
 from mindie_agent.coord.machines import (
     MachinesRegistryError,
     expand_host_aliases,
@@ -89,18 +91,32 @@ from mindie_agent.coord.npu_smi_parser import (
     parse_proc_npu_section,
     summarize_hardware,
 )
-from mindie_agent.core.api import Deadline, ProcessSpec, register_diagnostic_sink, run_owned
+from mindie_agent.core.api import (
+    Deadline,
+    ProcessSpec,
+    SpawnSpec,
+    register_diagnostic_sink,
+    run_owned,
+    spawn_owned,
+)
+from mindie_agent.core.sqlite import SqlitePolicy, open_database
 from mindie_agent.remote.api import (
     ContainerMode as RemoteContainerMode,
 )
 from mindie_agent.remote.api import (
-    JobLifecycleState,
     LeaseAttachment,
-    RemoteJobState,
     SubreaperExitHook,
     SubreaperStartSpec,
-    TargetSpec,
 )
+from mindie_agent.remote.subreaper_daemon import (
+    check_listening_ports_from_proc,
+    get_boot_id,
+    read_proc_stat,
+)
+from tests.coord.test_coord_gang_container import write_queue_probe_commands
+
+if sys.platform != "win32":
+    import fcntl
 
 # ---------------------------------------------------------------------------
 # Realistic Golden Captures across all 4 Ascend Chip Families
@@ -344,7 +360,7 @@ def test_host_queue_status_uses_read_only_sqlite_uri(tmp_path: Path) -> None:
         status = hqr.handle_request({**request, "action": "status", "lease_id": "lease-readonly"})
         assert status["initialized"] is True
         assert status["coordination_epoch"] == acquired["coordination_epoch"]
-        assert status["leases"] == [acquired["lease"]]
+        assert status["leases"] == [{**acquired["lease"], "ttl_elapsed": False}]
         assert db_path.read_bytes() == before
         assert set(state_dir.iterdir()) == {db_path, state_dir / "scripts"}
 
@@ -362,6 +378,7 @@ def test_host_queue_status_uses_read_only_sqlite_uri(tmp_path: Path) -> None:
     }
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX sticky-bit permissions")
 def test_host_queue_non_sticky_and_protected_regular_self_check(tmp_path: Path) -> None:
     """Verify non-sticky dir creation (S_ISVTX==0) and sticky protected_regular fail-fast."""
     prot_file = tmp_path / "protected_regular"
@@ -578,7 +595,7 @@ def test_host_queue_shared_hbm_counts_existing_and_same_pass_grants(tmp_path: Pa
     assert third["lease"]["state"] == "queued"
 
 
-def test_host_queue_quiet_release_checks_hardware_and_accepts_missing(tmp_path: Path) -> None:
+def test_host_queue_quiet_release_checks_hardware_and_rejects_missing_fence_generation(tmp_path: Path) -> None:
     base = {"protocol_version": 2, "host_state_dir": str(tmp_path / "hq")}
     receipt = hqr.handle_request(
         {**base, "action": "submit-acquire", "lease_id": "busy", "requested_devices": [0]},
@@ -595,7 +612,7 @@ def test_host_queue_quiet_release_checks_hardware_and_accepts_missing(tmp_path: 
     absent = hqr.handle_request(
         {**request, "lease_id": "absent"}, now=1002.0, npu_smi_text=SAMPLE_A2_IDLE_4_CARDS, listening_ports=[]
     )
-    assert absent["ok"] and absent["lease"]["state"] == "released"
+    assert not absent["ok"] and absent["error_code"] == "lease_not_found"
 
 
 @pytest.mark.tier1
@@ -620,8 +637,8 @@ def test_active_and_orphaned_release_require_current_epoch_and_fence(tmp_path: P
     ):
         denied = hqr.handle_request({**release, **fields}, now=1001.0, **observed)
         assert denied["ok"] is False and denied["error_code"] == error
-        persisted = hqr.handle_request(status)
-        assert persisted["leases"] == [owner]
+        persisted = hqr.handle_request(status, now=1001.0)
+        assert persisted["leases"] == [{**owner, "ttl_elapsed": False}]
         assert [item["port"] for item in persisted["ports"]] == owner["service_ports"]
 
     queued = hqr.handle_request({
@@ -639,7 +656,7 @@ def test_active_and_orphaned_release_require_current_epoch_and_fence(tmp_path: P
     assert held["lease"]["state"] == "orphaned_busy"
     denied = hqr.handle_request({**release, "expected_epoch": epoch}, now=1005.0, **observed)
     assert denied["error_code"] == "fence_mismatch"
-    assert hqr.handle_request(status)["leases"] == [held["lease"]]
+    assert hqr.handle_request(status, now=1005.0)["leases"] == [{**held["lease"], "ttl_elapsed": False}]
     reclaimed = hqr.handle_request({
         **release, "action": "reclaim", "expected_epoch": epoch, "force": True,
     }, now=1006.0, **observed)
@@ -647,6 +664,7 @@ def test_active_and_orphaned_release_require_current_epoch_and_fence(tmp_path: P
     assert hqr.handle_request(status)["ports"] == []
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX flock anchor")
 def test_host_queue_orphaned_busy_port_reclaim_anchor_and_reclaim_force(tmp_path: Path) -> None:
     """Verify orphaned_busy port auto-reclaim, flock/proc anchor, and reclaim --force never killing PIDs."""
     sdir = tmp_path / "hq-orphan"
@@ -1014,6 +1032,7 @@ def test_bundled_host_queue_admission_uses_fleet_parser_fixture(tmp_path, sample
     ids=["hbm", "310p-memory"],
 )
 @pytest.mark.tier1
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell executable shim")
 def test_capacity_only_fallback_cannot_grant_npu(tmp_path, monkeypatch, sample, raw_pair, usage_prefix, total):
     npu_info = tmp_path / "npu-info"
     npu_info.write_text(sample.replace(raw_pair, "0 / 0", 1))
@@ -1075,6 +1094,7 @@ def test_capacity_only_fallback_cannot_grant_npu(tmp_path, monkeypatch, sample, 
     ],
     ids=["a2-idle", "a3-idle", "a5-bus", "a3-second-die"],
 )
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell probe script")
 def test_fleet_probe_calls_hbm_fallback_only_for_affected_card(npu_output, expected_cards) -> None:
     mock_commands = """
 timeout() {
@@ -1213,7 +1233,11 @@ def test_machines_atomic_deep_merge_corrupt_json_and_expansion(tmp_path: Path) -
     # Container binding update & removal.
     cleared = set_container_binding("a3-01", None, path=mpath)
     assert cleared.container is None
+    document = json.loads(mpath.read_text(encoding="utf-8"))
+    document["default_alias"] = "a3-05"
+    mpath.write_text(json.dumps(document), encoding="utf-8")
     assert remove_machine("a3-05", path=mpath) is True
+    assert json.loads(mpath.read_text(encoding="utf-8"))["default_alias"] is None
     assert remove_machine("a3-05", path=mpath) is False
 
     # Corrupt JSON reports honest MachinesRegistryError (never silently returns {}).
@@ -1266,7 +1290,8 @@ def test_fleet_probe_cache_deadline_and_capacity(tmp_path: Path) -> None:
         + SAMPLE_A3_DUAL_DIE_16
         + "===NPU_SMI_RC===0\n"
         + "===DOCKER_PS===\n"
-        + "0123456789abcdef0123456789abcdef|mindie-alice|vllm:v1|Up 2 hours\n"
+        + "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef|mindie-alice|vllm:v1|Up 2 hours\n"
+        + "===DOCKER_PS_RC===0\n"
         + "===PROC_NPU===\n"
         + "===SYS===\n192\n1.20 0.80 0.50 1/200 99\nMemTotal: 1048576000 kB\nMemAvailable: 524288000 kB\n"
         + "===DF===\n/dev/nvme0 ext4 2000G 500G 1500G 25% /data/weights\n"
@@ -1320,6 +1345,20 @@ def test_fleet_probe_cache_deadline_and_capacity(tmp_path: Path) -> None:
     assert snap_cached.from_cache is True
     assert snap_cached.cache_age_s == 20.0
     assert len(calls) == prev_calls
+    live_host = by_alias["a3-fast"]
+    cached_host = {h.alias: h for h in snap_cached.hosts}["a3-fast"]
+    assert (live_host.cpu_cores, live_host.memory_total_mb, live_host.memory_avail_mb) == (
+        192, 1024000, 512000,
+    )
+    assert cached_host == live_host
+
+    legacy_cache = json.loads(cache_path.read_text(encoding="utf-8"))
+    for key in ("cpu_cores", "memory_total_mb", "memory_avail_mb"):
+        del legacy_cache["entries"]["a3-fast"]["result"][key]
+    cache_path.write_text(json.dumps(legacy_cache), encoding="utf-8")
+    legacy_hit = probe_hosts([h1], runner=_runner, cache_path=cache_path, now_fn=lambda: 5020.0)
+    assert legacy_hit.from_cache is True
+    assert legacy_hit.hosts == (live_host,)
 
     # Capacity recommendation prefers contiguous power-of-2 dual-Die aligned blocks.
     recs = recommend_capacity(snap, count=4, chip_family="A3")
@@ -1365,13 +1404,17 @@ def test_failed_npu_inventory_persists_only_live_cpu_and_reachability(tmp_path: 
         "===CPU_MEM===\nCPU_CORES=64\nMEM_TOTAL_KB=67108864\nMEM_AVAIL_KB=0\n"
     )
 
+    cache_path = tmp_path / "probe.json"
     snapshot = probe_hosts(
         registry=load_machines(path=path), runner=lambda *_: (0, reply, ""), refresh=True,
-        cache_path=tmp_path / "probe.json",
+        cache_path=cache_path,
     )
     assert {result.alias for result in snapshot.hosts} == {"verified", "unprobed"}
     assert all(result.reachable and result.error_code == "npu_smi_failed" for result in snapshot.hosts)
     assert all(result.hardware is None and result.devices == () for result in snapshot.hosts)
+    cache_hit = probe_hosts(registry=load_machines(path=path), cache_path=cache_path)
+    assert cache_hit.from_cache is True
+    assert cache_hit.hosts == snapshot.hosts
     doc = json.loads(path.read_text())["machines"]
     verified = doc["verified"]["hardware"]
     assert (verified["npu_count"], verified["die_count"], verified["hbm_per_die_mb"]) == (4, 4, 65536)
@@ -1384,18 +1427,21 @@ def test_failed_npu_inventory_persists_only_live_cpu_and_reachability(tmp_path: 
         assert machine["probe_error_code"] == "npu_smi_failed"
 
 
-def test_host_queue_client_caching_subreaper_hooks_and_continuation(tmp_path: Path) -> None:
+def test_host_queue_client_caching_subreaper_hooks_and_continuation(
+    tmp_path: Path, loopback_ssh: Path,
+) -> None:
     """Verify SHA-256 caching, 1-RTT cold acquire, SubreaperExitHook, and ContinuationRoute."""
     sdir = tmp_path / "hq-client-state"
     prot = tmp_path / "prot"
     prot.write_text("0\n", encoding="utf-8")
     machine = MachineRecord(alias="a2-01", ssh_host="203.0.113.10", ssh_port=22, ssh_user="ascend")
+    write_queue_probe_commands(loopback_ssh, SAMPLE_A2_IDLE_4_CARDS)
+    listening = check_listening_ports_from_proc(list(range(SERVICE_PORT_MIN, SERVICE_PORT_MAX + 1)))
 
     transport = LocalHostQueueTransport(
         test_hooks={
-            "_test_now": 3000.0,
             "_test_npu_smi_text": SAMPLE_A2_IDLE_4_CARDS,
-            "_test_listening_ports": [],
+            "_test_listening_ports": list(listening),
             "_test_protected_regular_path": str(prot),
         },
         python_executable=sys.executable,
@@ -1459,39 +1505,55 @@ def test_host_queue_client_caching_subreaper_hooks_and_continuation(tmp_path: Pa
     with pytest.raises(ValueError, match="(?i)reserved environment variable"):
         validate_user_env({"REMOTE_DEV_JOB_TOKEN": "spoof"})
 
-    # submit_dispatched 4-step prepare -> acquire -> go seam.
-    class _FakeSubreaper:
-        def __init__(self) -> None:
-            self.prepared: list[str] = []
-            self.started: list[tuple[str, dict[str, str], LeaseAttachment, tuple[SubreaperExitHook, ...]]] = []
-
-        def prepare(self, target: TargetSpec, spec_in: SubreaperStartSpec) -> RemoteJobState:
-            self.prepared.append(spec_in.job_id)
-            return RemoteJobState(spec_in.job_id, target.host, JobLifecycleState.PREPARED)
-
-        def go(
-            self,
-            target: TargetSpec,
-            job_id: str,
-            env_inject: Any,
-            lease_att: LeaseAttachment,
-            exit_hooks: tuple[SubreaperExitHook, ...],
-        ) -> None:
-            del target
-            self.started.append((job_id, dict(env_inject), lease_att, exit_hooks))
-
-    fake_sr = _FakeSubreaper()
+    bridge = RemoteManagedJobBridge()
+    target = machine_to_target_spec(machine, cwd=str(tmp_path))
+    finish = tmp_path / "finish"
+    workload = (
+        "import os, sys, time\n"
+        "from pathlib import Path\n"
+        "deadline = time.monotonic() + 10\n"
+        "while not Path(sys.argv[1]).exists():\n"
+        "    if time.monotonic() >= deadline:\n"
+        "        sys.exit('Parent did not unblock the workload')\n"
+        "    time.sleep(0.02)\n"
+        "print(os.environ['ASCEND_RT_VISIBLE_DEVICES'])\n"
+        "print(os.environ['MINDIE_SERVICE_PORT'])\n"
+    )
     dispatched = client.submit_dispatched(
         LeaseRequest(host_alias="a2-01", owner="bob", requested_count=1, service_port_count=1),
-        command="python3 serve.py",
-        cwd="/workspace",
-        subreaper=fake_sr,
+        command=shlex.join((sys.executable, "-c", workload, str(finish))),
+        cwd=str(tmp_path),
+        subreaper=bridge,
         machine=machine,
     )
-    assert dispatched.job_id == fake_sr.prepared[0] == fake_sr.started[0][0]
-    assert dispatched.receipt.allowed_phy_ids == (2,)
-    assert fake_sr.started[0][1]["ASCEND_RT_VISIBLE_DEVICES"] == "2"
-    assert fake_sr.started[0][3][0].kind == "hostqueue_release"
+    try:
+        assert dispatched.receipt.allowed_phy_ids == (2,)
+        assert bridge.observe(target, dispatched.job_id).state == "running"
+        db = open_database(sdir / "queue.sqlite3", policy=SqlitePolicy(create=False, readonly=True))
+        with contextlib.closing(db):
+            pid, ticks, boot, lock_path = db.execute(
+                "SELECT anchor_host_pid, anchor_start_ticks, anchor_boot_id, anchor_lock_path "
+                "FROM leases WHERE lease_id = ?", (dispatched.receipt.lease_id,),
+            ).fetchone()
+        assert pid > 0 and ticks > 0 and boot and Path(lock_path).is_file()
+        anchored = client.anchor(
+            machine,
+            lease_id=dispatched.receipt.lease_id,
+            coordination_epoch=dispatched.receipt.coordination_epoch,
+            fence_token=dispatched.receipt.fence_token,
+            process_anchor=ProcessAnchor(pid, ticks, boot, lock_path),
+        )
+        assert anchored.state == "active"
+    finally:
+        finish.touch()
+        observed = bridge.wait_with_receipt(target, dispatched.job_id, timeout_s=10)
+    assert (observed.job_id, observed.state, observed.exit_code) == (dispatched.job_id, "completed", 0)
+    assert observed.stdout.splitlines() == ["2", str(dispatched.receipt.service_ports[0])]
+    assert observed.exit_hooks_receipt is not None
+    (release_hook,) = observed.exit_hooks_receipt["hooks"]
+    assert (release_hook["kind"], release_hook["status"]) == ("hostqueue_release", "ok"), release_hook
+    (released,) = client.status(machine, lease_id=dispatched.receipt.lease_id)["leases"]
+    assert released["state"] == "released"
 
     # Manual release with interval=0.0 succeeds immediately; reclaim without yes=True fails closed.
     rel = client.release(
@@ -1512,16 +1574,6 @@ def test_host_queue_client_caching_subreaper_hooks_and_continuation(tmp_path: Pa
             yes=False,
         )
     assert rec_err.value.error_code == "reclaim_confirmation_required"
-
-    # Anchor RPC roundtrip.
-    anc_r = client.anchor(
-        machine,
-        lease_id=dispatched.receipt.lease_id,
-        coordination_epoch=dispatched.receipt.coordination_epoch,
-        fence_token=dispatched.receipt.fence_token,
-        process_anchor=ProcessAnchor(host_pid=123, start_ticks=456, boot_id="boot-1"),
-    )
-    assert anc_r.state == "active"
 
     # ContinuationRoute invariants + observability sink + lazy hygiene.
     unc = project_continuation(
@@ -1598,3 +1650,122 @@ def test_active_wire_receipt_requires_observed_epoch_fence_and_allocation(tmp_pa
     (actual,) = client.status(machine)["leases"]
     assert actual["state"] == "active" and actual["allowed_phy_ids"] == [0] and actual["fence_token"] > 0
     assert not (tmp_path / "data" / "leases" / "leases_index.json").exists()
+
+
+@pytest.mark.tier0
+def test_host_queue_anchor_rejects_unverified_proc(tmp_path: Path) -> None:
+    anchor = {"host_pid": 42, "start_ticks": 10, "boot_id": "test-boot"}
+    proc_dir = tmp_path / "42"
+    proc_dir.mkdir()
+    stat_path = proc_dir / "stat"
+    stat_path.mkdir()
+    with pytest.raises(IsADirectoryError):
+        hqr.is_anchor_alive(anchor, proc_root=tmp_path, boot_id_override="test-boot")
+
+    stat_path.rmdir()
+    stat_path.write_text("42 (incomplete)", encoding="utf-8")
+    with pytest.raises(ValueError, match="Malformed process stat"):
+        hqr.is_anchor_alive(anchor, proc_root=tmp_path, boot_id_override="test-boot")
+
+
+@pytest.mark.tier1
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Requires Linux procfs")
+def test_host_queue_anchor_process_disappears() -> None:
+    with spawn_owned(SpawnSpec(argv=(sys.executable, "-c", "input()"))) as child:
+        identity = read_proc_stat(child.pid)
+        assert identity is not None
+        anchor = {"host_pid": child.pid, "start_ticks": identity[3], "boot_id": get_boot_id()}
+        assert hqr.is_anchor_alive(anchor)
+        assert child.stdin is not None
+        child.stdin.write(b"\n")
+        child.stdin.flush()
+        assert child.wait(timeout=5) == 0
+    assert not hqr.is_anchor_alive(anchor)
+
+
+@pytest.mark.tier1
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX flock and permission bits")
+def test_host_queue_anchor_permission_and_lock_fallback(tmp_path: Path) -> None:
+    proc_dir = tmp_path / "42"
+    proc_dir.mkdir()
+    fields = ["S"] + ["0"] * 18 + ["10"]
+    (proc_dir / "stat").write_text(f"42 (worker) {' '.join(fields)}\n", encoding="utf-8")
+    denied_proc_dir = tmp_path / "43"
+    denied_proc_dir.mkdir()
+    denied_stat = denied_proc_dir / "stat"
+    denied_stat.touch()
+    lock_path = tmp_path / "anchor.lock"
+    lock_path.touch()
+    tmp_path.chmod(0o755)
+    for directory in (proc_dir, denied_proc_dir):
+        directory.chmod(0o755)
+    (proc_dir / "stat").chmod(0o644)
+    for denied in (denied_stat, lock_path):
+        denied.chmod(0o000)
+
+    # Use a separate process so root farm workers can exercise real EACCES as well.
+    code = """
+import os
+from pathlib import Path
+
+from mindie_agent.coord.host_queue_remote import is_anchor_alive
+from mindie_agent.core.api import trace_operation
+
+if os.geteuid() == 0:
+    os.setgroups([])
+    os.setgid(65534)
+    os.setuid(65534)
+
+anchor = {"host_pid": 43, "start_ticks": 10, "boot_id": "test-boot"}
+for path in (Path("43/stat"), Path("anchor.lock")):
+    try:
+        with path.open("r+b"):
+            raise AssertionError(f"{path} must deny access to the observer")
+    except PermissionError:
+        pass
+assert is_anchor_alive(anchor, proc_root=".", boot_id_override="test-boot")
+
+anchor.update(host_pid=42, lock_path="anchor.lock")
+with trace_operation("test_anchor_lock_permission", surface="test") as trace:
+    assert is_anchor_alive(anchor, proc_root=".", boot_id_override="test-boot")
+    assert not is_anchor_alive({**anchor, "start_ticks": 11}, proc_root=".", boot_id_override="test-boot")
+assert trace.degraded_reasons == [("anchor_lock_permission_denied", "anchor.lock")] * 2
+"""
+    outcome = run_owned(ProcessSpec(
+        argv=(sys.executable, "-c", code),
+        cwd=tmp_path,
+        env_overrides=(("PYTHONPATH", str(Path(__file__).resolve().parents[2])),),
+        deadline=Deadline.from_timeout(5),
+    ))
+    assert outcome.exit_code == 0, outcome.stderr.decode()
+
+
+@pytest.mark.tier0
+def test_lease_index_validates_both_path_styles() -> None:
+    row = LeaseIndexEntry("lease-1", "queue-node", "epoch-1", 1, "/var/tmp/queue").to_dict()
+    for directory in ("/var/tmp/queue", r"C:\queue", "D:/queue"):
+        assert LeaseIndexEntry.from_dict({**row, "host_state_dir": directory}).host_state_dir == directory
+    for directory in ("queue", r"C:queue", r"\queue", "/var/../queue", r"C:\state/..\queue"):
+        with pytest.raises(ValueError, match="host_state_dir must be an absolute remote path"):
+            LeaseIndexEntry.from_dict({**row, "host_state_dir": directory})
+
+
+def test_queue_ttl_boundary_is_read_only_until_housekeeping(tmp_path: Path) -> None:
+    request = {"protocol_version": 2, "host_state_dir": str(tmp_path / "queue"), "lease_id": "fraction"}
+    observed = {"npu_smi_text": SAMPLE_A2_IDLE_4_CARDS, "listening_ports": []}
+    acquired = hqr.handle_request(
+        {**request, "action": "submit-acquire", "requested_devices": [0], "heartbeat_ttl_s": 0.25},
+        now=1000.125, **observed,
+    )
+    lease = acquired["lease"]
+    assert lease["expires_at"] == 1000.375
+    status = hqr.handle_request({**request, "action": "status"}, now=1000.375)
+    assert status["leases"] == [{**lease, "ttl_elapsed": True}]
+    expired = hqr.handle_request({
+        **request, "action": "heartbeat", "expected_epoch": acquired["coordination_epoch"],
+        "fence_token": lease["fence_token"], "heartbeat_ttl_s": 5,
+    }, now=1000.375, **observed)
+    assert expired["error_code"] == "lease_expired"
+    assert hqr.handle_request({**request, "action": "status"}, now=1000.375) == status
+    hqr.handle_request({**request, "action": "housekeep"}, now=1000.375, **observed)
+    assert hqr.handle_request({**request, "action": "status"}, now=1000.375)["leases"][0]["state"] == "expired"

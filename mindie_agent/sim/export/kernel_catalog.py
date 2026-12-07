@@ -30,15 +30,38 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
-from typing import Any
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import Protocol, SupportsIndex, SupportsInt, TypeAlias, TypeGuard, runtime_checkable
 
-from mindie_agent.sim.backends.abi_registry import default_abi_registry
+from mindie_agent.contracts.abi_registry.symbols import (
+    CANN_API_BACKEND,
+    CANN_ASCENDC_BACKEND_LABEL,
+    CANN_CALL_NAMESPACE,
+    CANN_ENTRY_PREFIX,
+)
+from mindie_agent.sim.catalog.implementation_evidence import operator_contract_wire
 from mindie_agent.sim.catalog.quant import projection_quant
+from mindie_agent.sim.hub.abi_resolver import resolve_abi_registry
+from mindie_agent.sim.ir.bindings import domain_id_text
+from mindie_agent.sim.ir.cache_abi import KvChannelQuantization
+from mindie_agent.sim.ir.feature_plan import CaptureSegmentKey
+from mindie_agent.sim.ir.leaf_linkage import TokenRouteWitness
+from mindie_agent.sim.ir.op_contracts import OpShardingContract
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, Slot
 from mindie_agent.sim.schema.abi import AbiQueryKey, AbiSupportVerdict, ProbedAbiEntry
 from mindie_agent.sim.schema.case import Case
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.operators import KernelBinding, OpSpec
+from mindie_agent.sim.schema.datapath import SourceRef
+from mindie_agent.sim.schema.hardware import Device
+from mindie_agent.sim.schema.json_codec import declared_field
+from mindie_agent.sim.schema.model_types import DraftSpec, LayerPlan
+from mindie_agent.sim.schema.operators import (
+    KernelBinding,
+    OpSpec,
+    TensorPrecisionABI,
+)
 from mindie_agent.sim.schema.parallel import local_kv_heads
 from mindie_agent.sim.schema.report import (
     ATTN_4D_RANK,
@@ -98,15 +121,167 @@ _CONTEXT_KV_PATTERN = re.compile(r"context_kv(\d+)(?:\.|$)")
 _MOE_EP_COMM_FAMILIES = frozenset({
     "dispatch", "combine", "mc2", "mc2_protocol", "mc2_transport",
 })
-_DTYPE_UPPER_MAP: dict[str, str] = {
+_DTYPE_UPPER_MAP: Mapping[str, str] = MappingProxyType({
     "bf16": "BF16", "bfloat16": "BF16", "fp16": "FP16", "float16": "FP16",
     "fp32": "FP32", "float32": "FP32", "fp8": "FP8", "fp8_e4m3": "FP8",
     "fp8_e5m2": "FP8", "mxfp4": "MXFP4", "mx_fp4": "MXFP4", "fp4": "MXFP4",
     "fp4_e2m1": "MXFP4", "mxfp8": "MXFP8", "mx_fp8": "MXFP8",
     "int8": "INT8", "int4": "INT4", "int32": "INT32", "int64": "INT64",
-}
+})
 _MXFP4_DTYPE_TOKENS = frozenset({"mxfp4", "mx_fp4", "mxfp4_e2m1", "fp4", "fp4_e2m1"})
 _SCOPE_ATOM_PREFIXES = ("attention.", "ffn.", "shared.", "final.")
+
+
+# Export callers can supply legacy attribute records with only some of these fields.
+@runtime_checkable
+class _HasRepository(Protocol):
+    @property
+    def repository(self) -> str | None: ...
+
+
+@runtime_checkable
+class _HasRelativePath(Protocol):
+    @property
+    def relative_path(self) -> str | None: ...
+
+
+@runtime_checkable
+class _HasPath(Protocol):
+    @property
+    def path(self) -> str | None: ...
+
+
+@runtime_checkable
+class _HasAclnnSymbol(Protocol):
+    @property
+    def aclnn_symbol(self) -> str | None: ...
+
+
+@runtime_checkable
+class _HasEntry(Protocol):
+    @property
+    def entry(self) -> str | None: ...
+
+
+@runtime_checkable
+class _HasSymbol(Protocol):
+    @property
+    def symbol(self) -> str | None: ...
+
+
+@runtime_checkable
+class _HasKernelId(Protocol):
+    @property
+    def kernel_id(self) -> str | None: ...
+
+
+@runtime_checkable
+class _HasNamespace(Protocol):
+    @property
+    def namespace(self) -> str | None: ...
+
+
+@runtime_checkable
+class _HasBackend(Protocol):
+    @property
+    def backend(self) -> str | None: ...
+
+
+@runtime_checkable
+class _HasSource(Protocol):
+    @property
+    def source(self) -> _ProjectionValue: ...
+
+
+@runtime_checkable
+class _HasReadiness(Protocol):
+    @property
+    def readiness(self) -> str | None: ...
+
+
+@runtime_checkable
+class _HasArchFamily(Protocol):
+    @property
+    def arch_family(self) -> str | None: ...
+
+
+@runtime_checkable
+class _HasDevices(Protocol):
+    @property
+    def devices(self) -> Sequence[Device] | None: ...
+
+
+@runtime_checkable
+class _HasDraft(Protocol):
+    @property
+    def draft(self) -> DraftSpec | None: ...
+
+
+@runtime_checkable
+class _HasHeads(Protocol):
+    @property
+    def heads(self) -> int | None: ...
+
+
+@runtime_checkable
+class _HasKvHeads(Protocol):
+    @property
+    def kv_heads(self) -> int | None: ...
+
+
+@runtime_checkable
+class _HasKvLoraRank(Protocol):
+    @property
+    def kv_lora_rank(self) -> int | None: ...
+
+
+@runtime_checkable
+class _HasValueHeadDim(Protocol):
+    @property
+    def v_head_dim(self) -> int | None: ...
+
+
+_SourceAttributes: TypeAlias = _HasRepository | _HasRelativePath | _HasPath
+_ProjectionValue: TypeAlias = (
+    "JsonNull | bool | int | float | str | KvChannelQuantization | TokenRouteWitness | AbiQueryKey | AbiSupportVerdict | CaptureSegmentKey | _SourceAttributes"
+    " | bytes | bytearray | memoryview | None | Iterable[_ProjectionValue] | Mapping[str, _ProjectionValue]"
+)
+_ProjectionRecord: TypeAlias = Mapping[str, _ProjectionValue]
+_NativeBinding: TypeAlias = (
+    _ProjectionRecord | _HasAclnnSymbol | _HasEntry | _HasSymbol | _HasKernelId
+    | _HasNamespace | _HasBackend | _HasSource | _HasReadiness
+)
+
+
+def _field(fields: _ProjectionRecord, key: str) -> _ProjectionValue:
+    """Read a declared field while preserving its wire value and absence."""
+    return fields.get(key)
+
+
+def _is_record(value: _ProjectionValue) -> TypeGuard[_ProjectionRecord]:
+    return isinstance(value, Mapping)
+
+
+def _is_sequence(value: _ProjectionValue) -> TypeGuard[Sequence[_ProjectionValue]]:
+    return isinstance(value, Sequence) and not isinstance(value, (str, bytes))
+
+
+def _is_array(value: _ProjectionValue) -> TypeGuard[Sequence[_ProjectionValue]]:
+    return isinstance(value, (list, tuple))
+
+
+def _is_iterable(value: _ProjectionValue) -> TypeGuard[Iterable[_ProjectionValue]]:
+    return isinstance(value, Iterable)
+
+
+def _record_field(value: _ProjectionValue, key: str) -> _ProjectionValue:
+    return _field(value, key) if _is_record(value) else None
+
+
+def _int_value(value: _ProjectionValue) -> int:
+    if isinstance(value, (str, bytes, bytearray, memoryview, float, SupportsInt, SupportsIndex)):
+        return int(value)
+    raise TypeError(f"int() argument must be a string, a bytes-like object or a real number, not '{type(value).__name__}'")
 
 
 def extract_layer_index(op_id: str, op_layer: int | None = None) -> int | None:
@@ -122,7 +297,7 @@ def extract_layer_index(op_id: str, op_layer: int | None = None) -> int | None:
 
 def strip_op_prefix(op_id: str) -> str:
     """Return layer-relative suffix (e.g. ``s0.l3.index_q`` -> ``index_q``)."""
-    text = str(op_id or "")
+    text = str(op_id) if op_id else ""
     text = re.sub(r"^draft\d+\.", "", text)
     text = re.sub(r"^context_kv\d+\.", "", text)
     text = re.sub(r"^s\d+\.l\d+\.", "", text)
@@ -139,7 +314,7 @@ def classify_submodule(
     layer_ffn: str = "",
 ) -> str:
     """Classify an operator into a domain-standard Ascend stage (ZERO ``Other``)."""
-    oid = str(op_id or "").lower()
+    oid = str(op_id).lower() if op_id else ""
     suffix = strip_op_prefix(op_id).lower()
     fam = str(family or "").strip().lower()
     rec = str(recipe or "").strip().lower()
@@ -389,17 +564,29 @@ def _is_std_attn_op(suffix: str, fam: str, rec: str, attn: str) -> bool:
     }
 
 
+_AUX_STREAM_INDEX = MappingProxyType({
+    name: index for index, name in enumerate(
+        ("gdn_proj_aux", "mhc_aux", "ep_alltoall_comm_stream", "offload"), start=3,
+    )
+})
+
+
 def classify_stream_index(stream_name: str, family: str, op_id: str) -> int:
     """Resolve physical Ascend stream bucket (0=Compute, 1=MSO Aux, 2=HCCL/Comm)."""
     lower = str(stream_name or "").strip().lower()
     fam = str(family or "").strip().lower()
-    if lower in {"shared_stream", "aux", "mso", "shared", "stream1", "1"}:
+    if lower in _AUX_STREAM_INDEX:
+        return _AUX_STREAM_INDEX[lower]
+    if lower in {"shared_stream", "aux", "mso", "shared", "stream1", "1"} or lower.startswith("shared."):
         return 1
     if lower in {"comm", "hccl", "csa", "stream2", "2", "cp_decode_comm_stream"} or fam in COLLECTIVE_FAMILIES:
         return 2
-    if "shared_expert" in op_id.lower() and lower not in {"main", ""}:
+    if lower not in {"main", ""} and (
+        "shared_expert" in op_id.lower() or strip_op_prefix(op_id).lower().startswith("shared.")
+    ):
         return 1
-    return 0
+    index = lower.removeprefix("stream")
+    return int(index) if index.isdecimal() else 0
 
 
 def classify_task_type(
@@ -424,14 +611,21 @@ def _format_dtype_upper(raw: str) -> str:
 
 
 def resolve_comm_domain_tag(
-    op_id: str, family: str, recipe: str, meta: Mapping[str, Any], case: Case,
+    op_id: str, family: str, recipe: str, meta: _ProjectionRecord | None, case: Case,
+    *, sharding: OpShardingContract | None = None,
 ) -> str:
     """Resolve the exact active collective communication domain tag."""
     suffix = strip_op_prefix(op_id).lower()
     fam = str(family or "").strip().lower()
     rec = str(recipe or "").strip().lower()
-    axis = str(meta.get("comm_axis") or meta.get("group_axis") or "").strip().lower()
-    explicit_group = int(meta.get("comm_group_size") or 0)
+    if sharding is not None:
+        axis = (domain_id_text(sharding.comm_axis) or domain_id_text(sharding.group_axis)).strip().lower()
+        explicit_group = int(sharding.comm_group_size.value_or(0))
+    elif meta is not None:
+        axis = str(_field(meta, "comm_axis") or _field(meta, "group_axis") or "").strip().lower()
+        explicit_group = _int_value(_field(meta, "comm_group_size") or 0)
+    else:
+        axis, explicit_group = "", 0
     p = case.runtime.parallel
     tp = explicit_group if (explicit_group > 0 and axis == "tp") else max(1, int(p.tp))
     ep = explicit_group if (explicit_group > 0 and axis == "ep") else max(1, int(p.ep))
@@ -468,22 +662,17 @@ def _atom_scope_prefix(suffix: str) -> str:
     return next((pfx for pfx in _SCOPE_ATOM_PREFIXES if suffix.startswith(pfx)), "")
 
 
-def _is_pure_glue_op(suf: str, fam: str, rec: str, meta: Mapping[str, Any] | None = None) -> bool:
-    if meta:
-        if meta.get("is_glue") or meta.get("view_only"):
-            return True
-        if (meta.get("comm_axis") or meta.get("group_axis")) and fam not in {
-            "all_gather_matmul", "matmul_reduce_scatter", "dispatch", "combine", "mc2",
-        } and suf not in {"dispatch", "unpack", "combine"}:
-            return True
-    return False
-
-
 def _canonicalize_single_atom(
-    raw_suffix: str, fam: str, rec: str, meta: Mapping[str, Any] | None = None,
+    raw_suffix: str, fam: str, rec: str, meta: _ProjectionRecord | None = None,
+    *, has_comm_axis: bool = False,
 ) -> tuple[str, ...]:
     suf = strip_op_prefix(raw_suffix).lower()
-    if not suf or _is_pure_glue_op(suf, fam, rec, meta):
+    if not suf or (meta and (_field(meta, "is_glue") or _field(meta, "view_only"))):
+        return ()
+    has_comm_axis = has_comm_axis or bool(meta and (_field(meta, "comm_axis") or _field(meta, "group_axis")))
+    if has_comm_axis and fam not in {
+        "all_gather_matmul", "matmul_reduce_scatter", "dispatch", "combine", "mc2",
+    } and suf not in {"dispatch", "unpack", "combine"}:
         return ()
     scope = _atom_scope_prefix(suf)
     if "mla_prolog" in suf or "mla_prolog" in rec:
@@ -536,64 +725,61 @@ def extract_semantic_atoms(
     family: str,
     recipe: str = "",
     absorbed_source_ops: Sequence[str] = (),
-    metadata: Mapping[str, Any] | None = None,
+    metadata: _ProjectionRecord | None = None,
+    *,
+    sharding: OpShardingContract | None = None,
 ) -> tuple[str, ...]:
     """Extract canonical unlowered semantic atoms."""
     fam = str(family or "").strip().lower()
     rec = str(recipe or "").strip().lower()
-    meta = dict(metadata) if isinstance(metadata, Mapping) else {}
+    meta = metadata if isinstance(metadata, Mapping) else None
     atoms: list[str] = []
-    for key in ("semantic_atoms", "absorbed_atoms"):
-        explicit = meta.get(key)
-        if isinstance(explicit, (list, tuple)):
-            for item in explicit:
-                tok = str(item or "").strip().lower()
-                if tok and tok not in atoms:
-                    atoms.append(tok)
+    if meta is not None:
+        for key in ("semantic_atoms", "absorbed_atoms"):
+            explicit = _field(meta, key)
+            if _is_array(explicit):
+                for item in explicit:
+                    tok = str(item or "").strip().lower()
+                    if tok and tok not in atoms:
+                        atoms.append(tok)
     if atoms:
         return tuple(atoms)
     for src in absorbed_source_ops or ():
         for atom in _canonicalize_single_atom(str(src), "", ""):
             if atom not in atoms:
                 atoms.append(atom)
-    if fam in {"all_gather_matmul", "matmul_reduce_scatter"}:
-        for atom in _canonicalize_single_atom(op_id, "gemm", rec, meta):
-            if atom not in atoms:
-                atoms.append(atom)
-        return tuple(atoms)
-    if not atoms:
-        for atom in _canonicalize_single_atom(op_id, fam, rec, meta):
+    collective_matmul = fam in {"all_gather_matmul", "matmul_reduce_scatter"}
+    if collective_matmul or not atoms:
+        has_comm_axis = sharding is not None and (sharding.comm_axis.present or sharding.group_axis.present)
+        for atom in _canonicalize_single_atom(
+            op_id, "gemm" if collective_matmul else fam, rec, meta, has_comm_axis=has_comm_axis,
+        ):
             if atom not in atoms:
                 atoms.append(atom)
     return tuple(atoms)
 
 
-def _resolve_expert_weight_format(
-    spec: OpSpec | None,
-    meta: Mapping[str, Any],
-    case: Case,
-    layer_plan: Any | None,
-    *,
-    allow_model_fallback: bool = True,
-) -> str:
-    """Resolve expert weight precision format from ABI, metadata, or layer quant."""
-    abi = getattr(spec, "precision_abi", None) if spec is not None else None
-    if abi is not None:
-        w_dt = str(getattr(abi, "weight_dtype", "") or "").strip().lower()
+def _declared_expert_weight_format(spec: OpSpec | None) -> str:
+    if spec is None:
+        return ""
+    precision = spec.precision_abi
+    if precision.present:
+        abi = precision.value
+        w_dt = str(abi.weight_dtype or "").strip().lower()
         if w_dt:
             return w_dt
-        lin_m = str(getattr(abi, "linear_method", "") or "").strip().lower()
+        lin_m = abi.linear_method.strip().lower()
         if lin_m in _MXFP4_DTYPE_TOKENS:
             return "mxfp4"
-    meta_w = str(meta.get("weight_format") or meta.get("weight_dtype") or "").strip().lower()
-    if meta_w:
-        return meta_w
-    if not allow_model_fallback:
-        return ""
-    model_quant = getattr(case.model, "quant", None)
-    if model_quant is not None:
+    return str(spec.quant.weight_format.text_or() or spec.quant.weight_dtype.text_or()).strip().lower()
+
+
+def _model_expert_weight_format(case: Case, layer_plan: LayerPlan | None) -> str:
+    quant = case.model.quant
+    if quant.present:
+        model_quant = quant.value
         pq = projection_quant(model_quant, layer_plan) if layer_plan is not None else model_quant
-        exp_w = str(getattr(pq, "expert_weight_format", "") or "").strip().lower()
+        exp_w = str(pq.expert_weight_format or "").strip().lower()
         if exp_w:
             return exp_w
     return ""
@@ -618,7 +804,7 @@ def resolve_operator_display_dtype(
     recipe: str,
     raw_dtype: str,
     case: Case,
-    layer_plan: Any | None = None,
+    layer_plan: LayerPlan | None = None,
     *,
     absorbed_source_ops: Sequence[str] = (),
     op_spec_by_key: Mapping[tuple[int, str], OpSpec] | None = None,
@@ -628,24 +814,15 @@ def resolve_operator_display_dtype(
     base_dt = str(raw_dtype or "").strip()
     if not base_dt:
         raise ModelingError(f"missing_operator_display_dtype:{op_id}")
-    meta = dict(spec.metadata) if (spec is not None and spec.metadata) else {}
-    direct_w = _resolve_expert_weight_format(
-        spec, meta, case, layer_plan, allow_model_fallback=False,
-    )
+    direct_w = _declared_expert_weight_format(spec)
     if direct_w in _MXFP4_DTYPE_TOKENS:
         return "mxfp4"
     if _is_expert_matrix_op(op_id, family, recipe):
-        if _resolve_expert_weight_format(spec, meta, case, layer_plan, allow_model_fallback=True) in _MXFP4_DTYPE_TOKENS:
+        if not direct_w and _model_expert_weight_format(case, layer_plan) in _MXFP4_DTYPE_TOKENS:
             return "mxfp4"
         rec_low = str(recipe or "").strip().lower()
-        if "megamoe" in rec_low or "dispatch_ffn_combine" in rec_low:
-            mega_geo = meta.get("megamoe_geometry") if isinstance(meta.get("megamoe_geometry"), Mapping) else {}
-            comp_dt = str(
-                meta.get("compute_dtype")
-                or mega_geo.get("compute_dtype")
-                or meta.get("compute_format")
-                or ""
-            ).strip().lower()
+        if spec is not None and ("megamoe" in rec_low or "dispatch_ffn_combine" in rec_low):
+            comp_dt = str(spec.quant.compute_dtype.text_or() or spec.quant.compute_format.text_or()).strip().lower()
             if comp_dt in {"fp8_e4m3", "fp8_e5m2", "int8", "fp8", "mxfp8"}:
                 return comp_dt
     if absorbed_source_ops and op_spec_by_key:
@@ -653,54 +830,53 @@ def resolve_operator_display_dtype(
             src_spec = op_spec_by_key.get((int(replica), str(src_id)))
             if src_spec is None:
                 continue
-            src_meta = dict(src_spec.metadata) if src_spec.metadata else {}
-            src_is_exp = _is_expert_matrix_op(src_spec.op_id, src_spec.family, src_spec.recipe)
-            src_w = _resolve_expert_weight_format(
-                src_spec, src_meta, case, layer_plan, allow_model_fallback=src_is_exp,
-            )
+            src_w = _declared_expert_weight_format(src_spec)
+            if not src_w and _is_expert_matrix_op(src_spec.op_id, src_spec.family, src_spec.recipe):
+                src_w = _model_expert_weight_format(case, layer_plan)
             if src_w in _MXFP4_DTYPE_TOKENS:
                 return "mxfp4"
     return base_dt
 
 
 def _resolve_local_kv_heads(
-    op_id: str, meta: Mapping[str, Any], case: Case, layer_plan: Any | None, local_q_heads: int,
+    op_id: str, meta: _ProjectionRecord, case: Case, layer_plan: LayerPlan | None, local_q_heads: int,
 ) -> int:
     """Resolve rank-local KV head count for 4D GQA/MHA/MQA attention contracts."""
-    explicit = int(meta.get("local_kv_heads") or 0)
+    explicit = _int_value(_field(meta, "local_kv_heads") or 0)
     if explicit > 0:
         return explicit
     for view_key in ("attention_tensor_view", "attention_view"):
-        attn_view = meta.get(view_key)
-        if isinstance(attn_view, Mapping):
-            view_kv = int(attn_view.get("local_kv_heads") or 0)
+        attn_view = _field(meta, view_key)
+        if _is_record(attn_view):
+            view_kv = _int_value(attn_view.get("local_kv_heads") or 0)
             if view_kv > 0:
                 return view_kv
     draft_spec = None
-    if layer_plan is None and op_id.lower().startswith("draft"):
-        aux = getattr(case.model, "auxiliary", None)
-        draft_spec = (
-            getattr(aux, "draft", None)
-            or getattr(aux, "mtp", None)
-            or getattr(aux, "dspark", None)
-        ) if aux is not None else None
+    auxiliary = case.model.auxiliary
+    if layer_plan is None and op_id.lower().startswith("draft") and auxiliary.present:
+        aux = auxiliary.value
+        draft_spec = aux.draft if isinstance(aux, _HasDraft) else None
+        if not draft_spec:
+            draft = aux.enabled_draft("draft")
+            if draft.present:
+                draft_spec = draft.value
     raw_kv = (
-        int(getattr(layer_plan, "num_kv_heads", 0) or 0)
+        int(layer_plan.num_kv_heads or 0)
         if layer_plan is not None
-        else int(getattr(draft_spec, "num_kv_heads", 0) or 0)
+        else int(draft_spec.num_kv_heads or 0) if draft_spec is not None else 0
     )
-    if raw_kv <= 0:
-        raw_kv = int(getattr(case.model, "kv_heads", 0) or 0)
+    if raw_kv <= 0 and isinstance(case.model, _HasKvHeads):
+        raw_kv = int(case.model.kv_heads or 0)
     if raw_kv <= 0:
         return max(1, int(local_q_heads))
     attn_tp = max(1, int(case.runtime.parallel.tp))
     raw_q = (
-        int(getattr(layer_plan, "num_heads", 0) or 0)
+        int(layer_plan.num_heads or 0)
         if layer_plan is not None
-        else int(getattr(draft_spec, "num_heads", 0) or 0)
+        else int(draft_spec.num_heads or 0) if draft_spec is not None else 0
     )
-    if raw_q <= 0:
-        raw_q = int(getattr(case.model, "heads", 0) or 0)
+    if raw_q <= 0 and isinstance(case.model, _HasHeads):
+        raw_q = int(case.model.heads or 0)
     if raw_q > 0 and local_q_heads > 0 and raw_q % local_q_heads == 0:
         attn_tp = max(1, raw_q // local_q_heads)
     if (raw_kv >= attn_tp and raw_kv % attn_tp == 0) or (raw_kv < attn_tp and attn_tp % raw_kv == 0):
@@ -709,32 +885,31 @@ def _resolve_local_kv_heads(
 
 
 def _resolve_local_bmm_heads(
-    meta: Mapping[str, Any],
+    meta: _ProjectionRecord,
     case: Case,
-    layer_plan: Any | None,
+    layer_plan: LayerPlan | None,
 ) -> int:
     """Resolve the rank-local head batch dimension for MLA ``q_absorb``/``v_expand`` BMM ops."""
-    ntv = meta.get("native_tensor_view")
-    if isinstance(ntv, Mapping):
-        batch = int(ntv.get("batch") or 0)
+    ntv = _field(meta, "native_tensor_view")
+    if _is_record(ntv):
+        batch = _int_value(ntv.get("batch") or 0)
         if batch > 0:
             return batch
         w_shape = ntv.get("weight_shape")
         if (
-            isinstance(w_shape, Sequence)
-            and not isinstance(w_shape, (str, bytes))
+            _is_sequence(w_shape)
             and len(w_shape) >= GEMM_SHAPE_RANK
         ):
-            b0 = int(w_shape[0] or 0)
+            b0 = _int_value(w_shape[0] or 0)
             if b0 > 0:
                 return b0
     for key in ("matrix_groups", "local_heads", "num_heads_local"):
-        val = int(meta.get(key) or 0)
+        val = _int_value(_field(meta, key) or 0)
         if val > 0:
             return val
     total_h = int(
-        (getattr(layer_plan, "num_heads", 0) if layer_plan is not None else 0)
-        or getattr(case.model, "heads", 0)
+        (layer_plan.num_heads if layer_plan is not None else 0)
+        or (case.model.heads if isinstance(case.model, _HasHeads) else 0)
         or 0
     )
     tp = max(1, int(case.runtime.parallel.tp))
@@ -743,72 +918,73 @@ def _resolve_local_bmm_heads(
 
 def _resolve_attention_output_head_dim(
     op_id: str,
-    meta: Mapping[str, Any],
+    meta: _ProjectionRecord,
     case: Case,
-    layer_plan: Any | None,
+    layer_plan: LayerPlan | None,
     default_dim: int,
 ) -> int:
     """Resolve the attention output head dimension (distinguishing MLA ``dv=kv_lora_rank`` from ``dqk``)."""
-    atv = meta.get("attention_tensor_view")
-    if isinstance(atv, Mapping):
+    atv = _field(meta, "attention_tensor_view")
+    if _is_record(atv):
         out_shape = atv.get("output_shape")
-        if isinstance(out_shape, Sequence) and not isinstance(out_shape, (str, bytes)) and out_shape:
-            dv_view = int(out_shape[-1] or 0)
+        if _is_sequence(out_shape) and out_shape:
+            dv_view = _int_value(out_shape[-1] or 0)
             if dv_view > 0:
                 return dv_view
-    low_op = str(op_id or "").lower()
-    attn_fam = str(meta.get("attention_family") or "").lower()
-    is_latent_mla = "latent" in low_op or "mla" in attn_fam or bool(meta.get("kv_lora_rank"))
+    low_op = str(op_id).lower() if op_id else ""
+    attn_fam = str(_field(meta, "attention_family") or "").lower()
+    is_latent_mla = "latent" in low_op or "mla" in attn_fam or bool(_field(meta, "kv_lora_rank"))
     if is_latent_mla:
-        kv_rank = int(
-            meta.get("kv_lora_rank")
-            or (getattr(layer_plan, "kv_lora_rank", 0) if layer_plan is not None else 0)
-            or getattr(case.model, "kv_lora_rank", 0)
+        kv_rank = _int_value(
+            _field(meta, "kv_lora_rank")
+            or (layer_plan.kv_lora_rank if layer_plan is not None else 0)
+            or (case.model.kv_lora_rank if isinstance(case.model, _HasKvLoraRank) else None)
             or 0
         )
         if kv_rank > 0:
             return kv_rank
-    v_hd = int(
-        meta.get("v_head_dim")
-        or (getattr(layer_plan, "v_head_dim", 0) if layer_plan is not None else 0)
-        or getattr(case.model, "v_head_dim", 0)
+    v_hd = _int_value(
+        _field(meta, "v_head_dim")
+        or (layer_plan.v_head_dim if layer_plan is not None else 0)
+        or (case.model.v_head_dim if isinstance(case.model, _HasValueHeadDim) else None)
         or 0
     )
     return v_hd if v_hd > 0 else int(default_dim)
 
 
-def _fmt_tensor_dims(shape: Any) -> str:
-    if isinstance(shape, Sequence) and not isinstance(shape, (str, bytes)) and shape:
-        return ",".join(str(int(d)) for d in shape)
+def _fmt_tensor_dims(shape: _ProjectionValue) -> str:
+    if _is_sequence(shape) and shape:
+        return ",".join(str(_int_value(d)) for d in shape)
     return ""
 
 
 def _format_tensor_contract(
     op_id: str, family: str, recipe: str, shape: Sequence[int],
-    dtype: str, meta: Mapping[str, Any], case: Case, layer_plan: Any | None,
+    dtype: str, meta: _ProjectionRecord, case: Case, layer_plan: LayerPlan | None,
 ) -> str:
     """Format a readable rank-local tensor contract."""
     suffix = strip_op_prefix(op_id).lower()
     fam = str(family or "").lower()
     rec = str(recipe or "").lower()
-    act_dt = _format_dtype_upper(str(meta.get("activation_format") or meta.get("input_format") or dtype or ""))
-    w_dt = _format_dtype_upper(str(meta.get("weight_format") or dtype or ""))
-    out_dt = _format_dtype_upper(str(meta.get("output_format") or dtype or ""))
+    act_dt = _format_dtype_upper(str(_field(meta, "activation_format") or _field(meta, "input_format") or dtype or ""))
+    w_dt = _format_dtype_upper(str(_field(meta, "weight_format") or dtype or ""))
+    out_dt = _format_dtype_upper(str(_field(meta, "output_format") or dtype or ""))
     dims = tuple(int(d) for d in shape)
     domain_tag = resolve_comm_domain_tag(op_id, fam, recipe, meta, case)
     if fam == "grouped_gemm" and len(dims) == GEMM_SHAPE_RANK:
         m_dim, n_dim, k_dim = dims
-        e_local = int(meta.get("matrix_weight_bank_groups") or meta.get("local_experts") or 0)
+        e_local = _int_value(_field(meta, "matrix_weight_bank_groups") or _field(meta, "local_experts") or 0)
         if e_local <= 0 and layer_plan is not None:
             ep = max(1, int(case.runtime.parallel.ep))
-            e_local = max(1, int(getattr(layer_plan, "num_experts", 0) or 0) // ep)
+            e_local = max(1, int(layer_plan.num_experts or 0) // ep)
         w_shape = f"[{e_local},{n_dim},{k_dim}]" if e_local > 0 else f"[{n_dim},{k_dim}]"
         return f"x:[{m_dim},{k_dim}] {act_dt} × W:{w_shape} {w_dt} -> y:[{m_dim},{n_dim}] {out_dt}"
     if "megamoe" in rec or "dispatch_ffn_combine" in rec:
-        exp_w = _resolve_expert_weight_format(None, meta, case, layer_plan)
+        exp_w = (str(_field(meta, "weight_format") or _field(meta, "weight_dtype") or "").strip().lower()
+                 or _model_expert_weight_format(case, layer_plan))
         w_label = _format_dtype_upper(exp_w or dtype or "")
         act_label = _format_dtype_upper(
-            str(meta.get("activation_format") or meta.get("input_format") or meta.get("compute_format") or dtype or "")
+            str(_field(meta, "activation_format") or _field(meta, "input_format") or _field(meta, "compute_format") or dtype or "")
         )
         tag = domain_tag or f"EP={max(1, int(case.runtime.parallel.ep))}"
         sh_txt = ",".join(str(d) for d in dims) if dims else "tokens"
@@ -819,12 +995,12 @@ def _format_tensor_contract(
             "qkv_projection", "output_projection", "router", "logits", "index_projection",
             "all_gather_matmul", "matmul_reduce_scatter",
         }
-        or meta.get("program_kind") == "matmul"
+        or _field(meta, "program_kind") == "matmul"
     ):
         m_dim, n_dim, k_dim = dims
         if suffix in {"q_absorb", "v_expand"}:
-            ntv = meta.get("native_tensor_view")
-            if isinstance(ntv, Mapping):
+            ntv = _field(meta, "native_tensor_view")
+            if _is_record(ntv):
                 in_sh = _fmt_tensor_dims(ntv.get("input_shape"))
                 w_sh = _fmt_tensor_dims(ntv.get("weight_shape"))
                 out_sh = _fmt_tensor_dims(ntv.get("output_shape"))
@@ -845,20 +1021,20 @@ def _format_tensor_contract(
         if len(dims) == ATTN_4D_RANK:
             q_tok, ctx, nh, hd = dims
             n_kv = _resolve_local_kv_heads(op_id, meta, case, layer_plan, nh)
-            v_hd = int(
-                meta.get("v_head_dim")
-                or (getattr(layer_plan, "v_head_dim", 0) if layer_plan is not None else 0)
-                or getattr(case.model, "v_head_dim", 0)
+            v_hd = _int_value(
+                _field(meta, "v_head_dim")
+                or (layer_plan.v_head_dim if layer_plan is not None else 0)
+                or (case.model.v_head_dim if isinstance(case.model, _HasValueHeadDim) else None)
                 or hd
             )
             return f"Q:[{q_tok},{nh},{hd}] {act_dt} × KV:[{ctx},{n_kv},{hd}] -> O:[{q_tok},{nh},{v_hd}] {out_dt}"
         if len(dims) == GEMM_SHAPE_RANK:
             q_tok, nh, dqk = dims
             dv = _resolve_attention_output_head_dim(op_id, meta, case, layer_plan, dqk)
-            topk = int(getattr(layer_plan, "index_topk", 0) or 0) if layer_plan is not None else 0
+            topk = int(layer_plan.index_topk or 0) if layer_plan is not None else 0
             kv_txt = f"SparseKV(topk={topk})" if topk > 0 else "PagedKV"
-            atv = meta.get("attention_tensor_view")
-            if isinstance(atv, Mapping):
+            atv = _field(meta, "attention_tensor_view")
+            if _is_record(atv):
                 q_sh = _fmt_tensor_dims(atv.get("query_shape"))
                 o_sh = _fmt_tensor_dims(atv.get("output_shape"))
                 if q_sh and o_sh:
@@ -869,12 +1045,12 @@ def _format_tensor_contract(
         if len(dims) >= MATRIX_2D_RANK:
             return f"comm:[{','.join(str(d) for d in dims)}] {act_dt} ({tag})"
         if len(dims) == 1:
-            rows = int(meta.get("graph_active_query_rows") or 0)
+            rows = _int_value(_field(meta, "graph_active_query_rows") or 0)
             if rows > 0 and dims[0] % rows == 0:
                 return f"comm:[{rows},{dims[0] // rows}] {act_dt} ({tag})"
             return f"comm:[{dims[0]}] {act_dt} ({tag})"
     if len(dims) == 1 and dims[0] > 0:
-        rows = int(meta.get("graph_active_query_rows") or 0)
+        rows = _int_value(_field(meta, "graph_active_query_rows") or 0)
         hidden = int(case.model.hidden_size or 0)
         if rows > 0 and dims[0] % rows == 0:
             return f"x:[{rows},{dims[0] // rows}] {act_dt} -> y:[{rows},{dims[0] // rows}] {out_dt}"
@@ -889,29 +1065,31 @@ def _format_tensor_contract(
 
 def _resolve_arch_family(case: Case) -> str:
     """Resolve canonical Ascend architecture family strictly from machine schema."""
-    fam = str(getattr(case.machine, "arch_family", "") or "").strip().upper()
+    fam = str(case.machine.arch_family or "").strip().upper()
     if fam in {"A5", "A3", "A2"}:
         return fam
-    devices = getattr(case.machine, "devices", ()) or getattr(case.machine, "dies", ()) or ()
-    for dev in devices:
-        dev_fam = str(getattr(dev, "arch_family", "") or "").strip().upper()
+    machine = case.machine
+    devices = machine.devices if isinstance(machine, _HasDevices) else None
+    for dev in devices or machine.dies:
+        dev_fam = str(dev.arch_family or "").strip().upper()
         if dev_fam in {"A5", "A3", "A2"}:
             return dev_fam
-        arch_fam = str(getattr(getattr(dev, "compute_arch", None), "arch_family", "") or "").strip().upper()
-        if arch_fam in {"A5", "A3", "A2"}:
-            return arch_fam
+        arch = dev.compute_arch
+        if isinstance(arch, _HasArchFamily):
+            arch_fam = str(arch.arch_family or "").strip().upper()
+            if arch_fam in {"A5", "A3", "A2"}:
+                return arch_fam
     raise ModelingError("missing_structured_arch_family")
 
 
 
 _RETIRED_DSL_TOKEN = "cann" + "bot"
-_CANONICAL_BACKEND_MAP: dict[str, str] = {
+_CANONICAL_BACKEND_MAP: Mapping[str, str] = MappingProxyType({
     "cann": BACKEND_CANN,
-    "aclnn": BACKEND_CANN,
-    "cann_aclnn": BACKEND_CANN,
-    "cann aclnn/ascendc": BACKEND_CANN,
+    CANN_CALL_NAMESPACE: BACKEND_CANN,
+    CANN_API_BACKEND: BACKEND_CANN,
+    CANN_ASCENDC_BACKEND_LABEL: BACKEND_CANN,
     "ascendc": BACKEND_ASCENDC,
-    "vllm_ascend_csrc": BACKEND_ASCENDC,
     "tilelang": BACKEND_TILELANG,
     "catlass": BACKEND_CATLASS,
     "triton": BACKEND_TRITON,
@@ -932,21 +1110,21 @@ _CANONICAL_BACKEND_MAP: dict[str, str] = {
     "custom_ops": BACKEND_ASCENDC,
     "view_reshape": BACKEND_CANN,
     "logical": BACKEND_CANN,
-}
-_SOURCE_REPO_BACKEND_MAP: dict[str, str] = {
+})
+_SOURCE_REPO_BACKEND_MAP: Mapping[str, str] = MappingProxyType({
     "ascend/tilelang-ascend": BACKEND_TILELANG,
     "ascend/catlass": BACKEND_CATLASS,
     "ascend/triton-ascend": BACKEND_TRITON,
-}
-_BIRTH_READINESS_MAP: dict[str, tuple[str, bool]] = {
+})
+_BIRTH_READINESS_MAP: Mapping[str, tuple[str, bool]] = MappingProxyType({
     "shipping": (KERNEL_STATUS_EXISTING, False),
     "proposed_pr": (KERNEL_STATUS_FRAMEWORK, False),
     "synthesized_target": (KERNEL_STATUS_NEW_OP, True),
     "tiler_extension": (KERNEL_STATUS_EXTEND_TILING, True),
-}
+})
 
 
-def _clean_native_symbol(raw: Any) -> str:
+def _clean_native_symbol(raw: _ProjectionValue) -> str:
     text = str(raw or "").strip()
     if not text or text in BANNED_IMPLEMENTATION_NAMES:
         return ""
@@ -955,11 +1133,13 @@ def _clean_native_symbol(raw: Any) -> str:
     return text
 
 
-def _map_canonical_backend(raw: Any, *, family: str = "") -> str:
+def _map_canonical_backend(raw: _ProjectionValue, *, family: str = "") -> str:
     tok = str(raw or "").strip().lower()
     if tok:
         if _RETIRED_DSL_TOKEN in tok:
             raise ModelingError(f"banned_legacy_dsl_backend:{raw!r}")
+        if tok.endswith("_csrc"):
+            return BACKEND_ASCENDC
         mapped = _CANONICAL_BACKEND_MAP.get(tok)
         if mapped:
             return mapped
@@ -968,28 +1148,39 @@ def _map_canonical_backend(raw: Any, *, family: str = "") -> str:
     return BACKEND_CANN
 
 
-def _format_source_entry(src: Any) -> str:
+def _format_source_entry(src: _ProjectionValue) -> str:
     if src is None:
         return ""
     if isinstance(src, str):
         return src.strip()
-    if isinstance(src, Mapping):
+    if _is_record(src):
         repo = str(src.get("repository") or "").strip()
         rel = str(src.get("relative_path") or src.get("path") or "").strip()
         sym = str(src.get("symbol") or "").strip()
         if repo and rel:
             return f"{repo}:{rel}" + (f"#{sym}" if sym else "")
         return rel or repo
-    repo = str(getattr(src, "repository", "") or "").strip()
-    rel = str(getattr(src, "relative_path", "") or getattr(src, "path", "") or "").strip()
+    repo = ""
+    relative_path = None
+    match src:
+        case _HasRepository(repository=repository):
+            repo = str(repository or "").strip()
+    match src:
+        case _HasRelativePath(relative_path=path):
+            relative_path = path
+    if not relative_path:
+        match src:
+            case _HasPath(path=path):
+                relative_path = path
+    rel = str(relative_path or "").strip()
     if repo and rel:
         return f"{repo}:{rel}"
     return rel or repo
 
 
 def _collect_source_ref(
-    resolved_sources: Sequence[Any],
-    *explicit_sources: Any,
+    resolved_sources: Sequence[_ProjectionValue],
+    *explicit_sources: _ProjectionValue,
 ) -> str:
     seen: list[str] = []
     for item in (*explicit_sources, *(resolved_sources or ())):
@@ -1003,57 +1194,77 @@ def _collect_source_ref(
     return joined
 
 
-def _extract_native_binding_fields(raw_binding: Any) -> tuple[str, str, str, str]:
+def _binding_items(value: _ProjectionValue) -> Iterable[_ProjectionValue]:
+    if not value:
+        return ()
+    if _is_iterable(value):
+        return value
+    raise TypeError(f"'{type(value).__name__}' object is not iterable")
+
+
+def _extract_native_binding_fields(raw_binding: _NativeBinding | None) -> tuple[str, str, str, str]:
     """Read ``(symbol, backend_token, source_ref, readiness)`` strictly from a structured native call."""
     if raw_binding is None:
         return "", "", "", ""
     if isinstance(raw_binding, Mapping):
-        api = raw_binding.get("api") if isinstance(raw_binding.get("api"), Mapping) else {}
+        api = raw_binding.get("api")
         sym = (
-            _clean_native_symbol(api.get("aclnn_symbol"))
-            or _clean_native_symbol(api.get("entry"))
+            _clean_native_symbol(_record_field(api, "aclnn_symbol"))
+            or _clean_native_symbol(_record_field(api, "entry"))
             or _clean_native_symbol(raw_binding.get("aclnn_symbol"))
             or _clean_native_symbol(raw_binding.get("entry"))
             or _clean_native_symbol(raw_binding.get("symbol"))
             or _clean_native_symbol(raw_binding.get("kernel_id"))
         )
         if not sym:
-            for item in raw_binding.get("kernels") or ():
-                if isinstance(item, Mapping):
+            for item in _binding_items(raw_binding.get("kernels")):
+                if _is_record(item):
                     sym = _clean_native_symbol(item.get("name") or item.get("symbol"))
                     if sym:
                         break
         if not sym:
-            for cand in api.get("candidates") or ():
+            for cand in _binding_items(_record_field(api, "candidates")):
                 sym = _clean_native_symbol(cand)
                 if sym:
                     break
-        backend = str(api.get("namespace") or raw_binding.get("backend") or "").strip()
+        backend = str(_record_field(api, "namespace") or raw_binding.get("backend") or "").strip()
         source = _format_source_entry(raw_binding.get("source"))
         readiness = str(raw_binding.get("readiness") or "").strip().lower()
         return sym, backend, source, readiness
-    sym = (
-        _clean_native_symbol(getattr(raw_binding, "aclnn_symbol", ""))
-        or _clean_native_symbol(getattr(raw_binding, "entry", ""))
-        or _clean_native_symbol(getattr(raw_binding, "symbol", ""))
-        or _clean_native_symbol(getattr(raw_binding, "kernel_id", ""))
-    )
-    backend = str(getattr(raw_binding, "namespace", "") or getattr(raw_binding, "backend", "") or "").strip()
-    source = _format_source_entry(getattr(raw_binding, "source", None))
-    readiness = str(getattr(raw_binding, "readiness", "") or "").strip().lower()
-    return sym, backend, source, readiness
+    symbol = ""
+    match raw_binding:
+        case _HasAclnnSymbol(aclnn_symbol=value) if (symbol := _clean_native_symbol(value)):
+            pass
+        case _HasEntry(entry=value) if (symbol := _clean_native_symbol(value)):
+            pass
+        case _HasSymbol(symbol=value) if (symbol := _clean_native_symbol(value)):
+            pass
+        case _HasKernelId(kernel_id=value):
+            symbol = _clean_native_symbol(value)
+    backend = source = readiness = ""
+    match raw_binding:
+        case _HasNamespace(namespace=namespace) if namespace:
+            backend = namespace.strip()
+        case _HasBackend(backend=backend_token):
+            backend = str(backend_token or "").strip()
+    match raw_binding:
+        case _HasSource(source=source_ref):
+            source = _format_source_entry(source_ref)
+    match raw_binding:
+        case _HasReadiness(readiness=raw_readiness):
+            readiness = str(raw_readiness or "").strip().lower()
+    return symbol, backend, source, readiness
 
 
 def _resolve_binding_origin(case: Case, op_id: str, family: str, recipe: str) -> str:
-    rt_meta = dict(case.runtime.metadata) if case.runtime.metadata else {}
-    raw_origins = rt_meta.get("recipe_binding_origins")
-    if isinstance(raw_origins, Mapping):
+    raw_origins = declared_field(case.runtime.metadata, "recipe_binding_origins").value_or(JsonNull.NULL)
+    if _is_record(raw_origins):
         origins = {str(k): str(v) for k, v in raw_origins.items()}
-    elif isinstance(raw_origins, (list, tuple)):
+    elif _is_array(raw_origins):
         origins = {
             str(pair[0]): str(pair[1])
             for pair in raw_origins
-            if isinstance(pair, (list, tuple)) and len(pair) == MATRIX_2D_RANK
+            if _is_array(pair) and len(pair) == MATRIX_2D_RANK
         }
     else:
         return ""
@@ -1068,17 +1279,17 @@ _DENSE_ABI_DTYPES = frozenset({"bf16", "fp16", "fp32"})
 _QUANT_ABI_DTYPES = frozenset({
     "int8", "int4", "fp8", "fp8_e4m3", "fp8_e5m2", "mxfp8", "mxfp4", "fp4", "fp4_e2m1",
 })
-_ABI_DTYPE_NORM_MAP: dict[str, str] = {
+_ABI_DTYPE_NORM_MAP: Mapping[str, str] = MappingProxyType({
     "bfloat16": "bf16", "float16": "fp16", "float32": "fp32",
     "fp8_e4m3fn": "fp8_e4m3", "float8_e4m3fn": "fp8_e4m3",
     "mx_fp8": "mxfp8", "mx_fp4": "mxfp4", "fp4": "mxfp4", "fp4_e2m1": "mxfp4",
     "e8m0": "fp8_e8m0",
-}
-_TRACK_NORM_MAP: dict[str, str] = {
+})
+_TRACK_NORM_MAP: Mapping[str, str] = MappingProxyType({
     "merged": "shipping", "current_merged": "shipping",
     "unmerged_pr": "proposed", "current_unmerged_pr": "proposed",
     "ideal": "target",
-}
+})
 _PROPOSED_READINESS_TOKENS = frozenset({"proposed_pr", "unmerged_pr"})
 _ABI_TUPLE_DTYPE_IDX = 1
 _ABI_TUPLE_QUANT_IDX = 3
@@ -1105,12 +1316,23 @@ def _norm_abi_dtype(raw: str) -> str:
     return _ABI_DTYPE_NORM_MAP.get(tok, tok)
 
 
-def _normalize_kernel_track(rt_meta: Mapping[str, Any]) -> str:
+def _track_field(value: _ProjectionValue, key: str) -> _ProjectionValue:
+    if not value:
+        return None
+    if _is_record(value):
+        return _field(value, key)
+    raise AttributeError(f"'{type(value).__name__}' object has no attribute 'get'")
+
+
+def _normalize_kernel_track(case: Case) -> str:
+    fields = case.runtime.metadata
+    spine = declared_field(fields, "single_spine").value_or("")
+    track = declared_field(fields, "feature_track").value_or("")
+    eager = declared_field(fields, "raw_eager").value_or(False)
+    policy = declared_field(fields, "execution_policy").value_or("")
     raw = str(
-        (rt_meta.get("single_spine") or {}).get("stack_track")
-        or rt_meta.get("feature_track")
-        or ("eager" if (rt_meta.get("raw_eager") or (rt_meta.get("execution_policy") or {}).get("raw_eager")) else "")
-        or "shipping"
+        _track_field(spine, "stack_track") or track
+        or ("eager" if eager or _track_field(policy, "raw_eager") else "shipping")
     ).strip().lower()
     return _TRACK_NORM_MAP.get(raw, raw)
 
@@ -1155,16 +1377,14 @@ def _abi_port_quant_matches(
     _, _dt, qmode, grp, scale = port
     if scale and scale != "none" and req_scale and scale != req_scale:
         return False
-    if grp and req_block:
-        if grp != req_block and not (len(grp) == 1 and grp[0] == req_block[-1]):
-            return False
+    if grp and req_block and grp != req_block and not (len(grp) == 1 and grp[0] == req_block[-1]):
+        return False
     port_is_mx = qmode in _ABI_MX_QMODES
     req_is_mx = ("mx" in req_mode) or (req_scale == "fp8_e8m0")
     if port_is_mx and req_mode and not req_is_mx:
         return False
-    if req_is_mx and qmode and qmode not in {"", "none", "dense"} and not port_is_mx and scale not in {"", "none", "fp8_e8m0"}:
-        return False
-    return True
+    return not (req_is_mx and qmode not in {"", "none", "dense"} and not port_is_mx
+                and scale not in {"", "none", "fp8_e8m0"})
 
 
 def _abi_spec_tuple_matches(
@@ -1176,7 +1396,7 @@ def _abi_spec_tuple_matches(
     req_mode: str = "",
     req_wt_scale: str = "",
     req_act_scale: str = "",
-    req_wt_block: tuple[int, ...] = (),
+    req_wt_block: Slot[tuple[int, ...]] = EMPTY_SLOT,
     req_act_group: int = 0,
 ) -> bool:
     ports, act_idx, wt_idx = _parse_abi_spec_ports(spec_tuple)
@@ -1189,11 +1409,13 @@ def _abi_spec_tuple_matches(
             return False
         if is_quant_req and act_p[2] == "dense" and wt_p[2] == "dense":
             return False
-        if not is_quant_req and req_act in _DENSE_ABI_DTYPES and req_wt in _DENSE_ABI_DTYPES:
-            if act_p[1] in _QUANT_ABI_DTYPES or wt_p[1] in _QUANT_ABI_DTYPES:
-                return False
+        if (not is_quant_req and req_act in _DENSE_ABI_DTYPES and req_wt in _DENSE_ABI_DTYPES
+                and (act_p[1] in _QUANT_ABI_DTYPES or wt_p[1] in _QUANT_ABI_DTYPES)):
+            return False
         if is_quant_req:
-            if not _abi_port_quant_matches(wt_p, req_mode=req_mode, req_scale=req_wt_scale, req_block=req_wt_block):
+            if not _abi_port_quant_matches(
+                wt_p, req_mode=req_mode, req_scale=req_wt_scale, req_block=req_wt_block.value_or(()),
+            ):
                 return False
             act_blk = (req_act_group,) if req_act_group > 0 else ()
             if not _abi_port_quant_matches(act_p, req_mode=req_mode, req_scale=req_act_scale, req_block=act_blk):
@@ -1204,20 +1426,17 @@ def _abi_spec_tuple_matches(
     return act_p[1] in {req_act, req_wt}
 
 
-def _entry_matches_op_precision(entry: ProbedAbiEntry, precision_abi: Any, dtype: str) -> bool:
+def _entry_matches_op_precision(entry: ProbedAbiEntry, precision_abi: TensorPrecisionABI | None, dtype: str) -> bool:
     if precision_abi is not None:
-        req_act = _norm_abi_dtype(
-            getattr(precision_abi, "input_dtype", "") or getattr(precision_abi, "act_dtype", "")
-        )
-        req_wt = _norm_abi_dtype(getattr(precision_abi, "weight_dtype", ""))
-        req_mode = str(
-            getattr(precision_abi, "linear_method", "") or getattr(precision_abi, "mode", "") or ""
-        ).strip().lower()
-        req_wt_scale = _norm_abi_dtype(getattr(precision_abi, "weight_scale_dtype", ""))
-        req_act_scale = _norm_abi_dtype(getattr(precision_abi, "act_scale_dtype", ""))
-        raw_blk = getattr(precision_abi, "weight_block", ()) or ()
-        req_wt_block = tuple(int(v) for v in raw_blk if int(v) > 0)
-        req_act_group = int(getattr(precision_abi, "act_group_size", 0) or 0)
+        req_act = _norm_abi_dtype(precision_abi.input_dtype)
+        req_wt = _norm_abi_dtype(precision_abi.weight_dtype)
+        req_mode = precision_abi.linear_method.strip().lower()
+        req_wt_scale = _norm_abi_dtype(precision_abi.weight_scale_dtype)
+        req_act_scale = _norm_abi_dtype(precision_abi.act_scale_dtype)
+        raw_blk = precision_abi.weight_block or ()
+        weight_block = tuple(int(v) for v in raw_blk if int(v) > 0)
+        req_wt_block = Slot.of(weight_block) if weight_block else EMPTY_SLOT
+        req_act_group = int(precision_abi.act_group_size or 0)
         is_quant_req = (
             req_mode not in {"", "dense", "bf16", "fp16", "fp32"}
             or req_act in _QUANT_ABI_DTYPES
@@ -1233,7 +1452,7 @@ def _entry_matches_op_precision(entry: ProbedAbiEntry, precision_abi: Any, dtype
             for st in entry.dtype_tuple
         ):
             return True
-        req_out = _norm_abi_dtype(getattr(precision_abi, "output_dtype", ""))
+        req_out = _norm_abi_dtype(precision_abi.output_dtype)
         if (
             entry.role == "collective"
             and entry.abi_id in _RAW_BYTE_COLLECTIVE_ABIS
@@ -1277,17 +1496,17 @@ def _lookup_probed_abi_entry_with_status(
     arch_family: str,
     track: str,
     *,
-    precision_abi: Any = None,
+    precision_abi: TensorPrecisionABI | None = None,
     dtype: str = "",
     birth_readiness: str = "",
-    source_ref: Any = None,
+    source_ref: _ProjectionValue = None,
 ) -> tuple[ProbedAbiEntry | None, bool]:
     if not symbol:
         return None, False
-    registry = default_abi_registry()
+    registry = resolve_abi_registry()
     candidates = list(registry.lookup(symbol, arch_family, available_only=False))
-    if not candidates and not symbol.startswith("aclnn"):
-        candidates = list(registry.lookup(f"aclnn{symbol}", arch_family, available_only=False))
+    if not candidates and not symbol.startswith(CANN_ENTRY_PREFIX):
+        candidates = list(registry.lookup(f"{CANN_ENTRY_PREFIX}{symbol}", arch_family, available_only=False))
     if not candidates:
         snap = registry.get_snapshot(arch_family)
         candidates = [
@@ -1317,12 +1536,12 @@ def _lookup_probed_abi_entry_with_status(
         return pool[0]
 
     if birth_readiness in _PROPOSED_READINESS_TOKENS:
-        unmerged = [e for e in candidates if e.vllm_ascend_track == "unmerged_pr"]
+        unmerged = [e for e in candidates if e.required_mechanism_id]
         avail = [e for e in unmerged if e.available_on_device]
         return (_pick(avail) or _pick(unmerged)), False
 
     allow_unmerged = track in {"proposed", "target"}
-    merged_avail = [e for e in candidates if e.available_on_device and e.vllm_ascend_track == "merged"]
+    merged_avail = [e for e in candidates if e.available_on_device and not e.required_mechanism_id]
     hit = _pick(merged_avail)
     if hit is not None:
         return hit, False
@@ -1334,6 +1553,23 @@ def _lookup_probed_abi_entry_with_status(
     return _pick(candidates), False
 
 
+@dataclass(frozen=True, slots=True)
+class KernelIdentity:
+    symbol: str
+    backend: str
+    source_ref: str
+    available_on_device: bool
+    shipping: bool
+
+    @classmethod
+    def from_entry(cls, entry: ProbedAbiEntry) -> KernelIdentity:
+        return cls(
+            _clean_native_symbol(entry.symbol_or_kernel), _map_canonical_backend(entry.backend_kind),
+            _format_source_entry(entry.source_ref), entry.available_on_device,
+            entry.available_on_device and not entry.required_mechanism_id,
+        )
+
+
 def _project_from_abi_verdict(
     verdict: AbiSupportVerdict,
     *,
@@ -1341,8 +1577,8 @@ def _project_from_abi_verdict(
     tensor_contract: str,
     canonical_op_key: str,
     binding_origin: str,
-    resolved_sources: Sequence[Any],
-    extra_sources: Sequence[Any],
+    resolved_sources: Sequence[_ProjectionValue],
+    extra_sources: Sequence[_ProjectionValue],
 ) -> AscendKernelDescriptor:
     admitted = verdict.status in {"admitted_shipping", "admitted_proposed_pr"}
     is_shipping = verdict.status == "admitted_shipping" and verdict.available_on_device
@@ -1355,7 +1591,7 @@ def _project_from_abi_verdict(
         status, needs_new, new_spec = f"{KERNEL_STATUS_NEW_OP} ({reason})", True, reason
     kernel = _clean_native_symbol(verdict.symbol_or_kernel) if admitted else ""
     backend = _map_canonical_backend(verdict.backend_kind)
-    src = _collect_source_ref(resolved_sources, verdict.vllm_ascend_ref, verdict.source_ref, *extra_sources)
+    src = _collect_source_ref(resolved_sources, *verdict.source_ref.entries, *extra_sources)
     return AscendKernelDescriptor(
         logical_role=logical_role,
         ascend_kernel=kernel,
@@ -1374,27 +1610,28 @@ def _project_from_abi_verdict(
 
 def _extract_birth_binding_fields(
     spec: OpSpec | None, kernel_binding: KernelBinding | None = None,
-) -> tuple[bool, str, str, str, str, str, Any]:
+) -> tuple[bool, str, str, str, str, str, SourceRef | None]:
     """Return ``(has_birth, sym, backend, readiness, source_str, role, source_ref)`` from evaluated ``KernelBinding``."""
-    kb = (
-        kernel_binding if isinstance(kernel_binding, KernelBinding)
-        else (getattr(spec, "kernel_binding", None) if spec is not None else None)
+    binding_slot = spec.kernel_binding if spec is not None else EMPTY_SLOT
+    kb = kernel_binding if isinstance(kernel_binding, KernelBinding) else (
+        binding_slot.value if binding_slot.present else None
     )
     if not isinstance(kb, KernelBinding):
         return False, "", "", "", "", "", None
-    backend = str(kb.backend or "").strip()
+    backend = kb.backend.strip()
     sym = "" if backend.lower() == "logical" else _clean_native_symbol(kb.kernel_id)
-    if backend.lower() in {"", "custom-ops", "custom_ops"} and kb.source_ref is not None:
-        repo_key = str(getattr(kb.source_ref, "repository", "") or "").strip().lower()
+    if backend.lower() in {"", "custom-ops", "custom_ops"} and kb.source_ref.present:
+        repo_key = str(kb.source_ref.value.repository or "").strip().lower()
         backend = _SOURCE_REPO_BACKEND_MAP.get(repo_key, backend)
+    source = kb.source_ref.value if kb.source_ref.present else None
     return (
         True,
         sym,
         backend,
-        str(kb.readiness or "").strip().lower(),
-        _format_source_entry(kb.source_ref),
+        kb.readiness.strip().lower(),
+        _format_source_entry(source),
         str(kb.submodule or "").strip(),
-        kb.source_ref,
+        source,
     )
 
 
@@ -1406,8 +1643,8 @@ def _resolve_abi_readiness_state(
     arch_family: str,
     eff_readiness: str,
     is_target_fused: bool,
-    meta: Mapping[str, Any],
-    subgraph_info: Mapping[str, Any] | None,
+    meta: _ProjectionRecord,
+    subgraph_info: _ProjectionRecord | None,
     preserve_declared_symbol: bool = False,
     abi_precision_rejected: bool = False,
 ) -> tuple[str, str, str, bool, str, bool, str, str]:
@@ -1421,24 +1658,22 @@ def _resolve_abi_readiness_state(
     kernel = declared_sym
 
     if abi_entry is not None:
+        identity = KernelIdentity.from_entry(abi_entry)
         abi_entry_id = abi_entry.entry_id
-        abi_source = abi_entry.vllm_ascend_ref or _format_source_entry(abi_entry.source_ref)
-        if abi_entry.available_on_device:
+        abi_source = identity.source_ref
+        if identity.available_on_device:
             kernel = (
                 declared_sym
                 if (preserve_declared_symbol and declared_sym)
-                else (_clean_native_symbol(abi_entry.symbol_or_kernel) or declared_sym)
+                else (identity.symbol or declared_sym)
             )
-            backend_raw = abi_entry.backend_kind
-            is_shipping_abi = (
-                abi_entry.vllm_ascend_track == "merged"
-                and eff_readiness not in _PROPOSED_READINESS_TOKENS
-            )
+            backend_raw = identity.backend
+            is_shipping_abi = identity.shipping and eff_readiness not in _PROPOSED_READINESS_TOKENS
             if not is_shipping_abi:
                 status = KERNEL_STATUS_FRAMEWORK
         else:
             kernel = ""
-            backend_raw = abi_entry.backend_kind
+            backend_raw = identity.backend
             needs_new = True
             new_spec = abi_entry.probe_domain_note or f"unavailable_on_{arch_family}:{abi_entry.abi_id}"
             status = f"{KERNEL_STATUS_NEW_OP} ({new_spec})"
@@ -1451,14 +1686,14 @@ def _resolve_abi_readiness_state(
         status, needs_new = _BIRTH_READINESS_MAP[eff_readiness]
         is_shipping_abi = (status == KERNEL_STATUS_EXISTING and not needs_new)
 
-    is_abi_ext = bool(meta.get("abi_variant_extension"))
+    is_abi_ext = bool(_field(meta, "abi_variant_extension"))
     if is_target_fused or is_abi_ext:
         is_shipping_abi = False
         needs_new = True
         status = KERNEL_STATUS_NEW_OP if is_target_fused else f"{KERNEL_STATUS_NEW_OP} (abi_variant_extension)"
         new_spec = new_spec or str(
-            meta.get("fusion_reason")
-            or meta.get("fused_kernel_name")
+            _field(meta, "fusion_reason")
+            or _field(meta, "fused_kernel_name")
             or ("abi_variant_extension" if is_abi_ext else "")
         ).strip()
 
@@ -1485,22 +1720,21 @@ def resolve_ascend_kernel_identity(
     shape: Sequence[int],
     dtype: str,
     case: Case,
-    layer_plan: Any | None,
-    resolved_sources: Sequence[Any],
-    struct_node: Mapping[str, Any] | None = None,
-    subgraph_info: Mapping[str, Any] | None = None,
+    layer_plan: LayerPlan | None,
+    resolved_sources: Sequence[_ProjectionValue],
+    struct_node: _ProjectionRecord | None = None,
+    subgraph_info: _ProjectionRecord | None = None,
     *,
-    native_binding: Mapping[str, Any] | Any | None = None,
+    native_binding: _NativeBinding | None = None,
     kernel_binding: KernelBinding | None = None,
 ) -> AscendKernelDescriptor:
     """Pure read-only single-source projection from evaluated ``KernelBinding`` and ``AbiSupportVerdict``."""
     arch_family = _resolve_arch_family(case)
-    meta = dict(spec.metadata) if (spec is not None and spec.metadata) else {}
+    meta = operator_contract_wire(spec)
     fam = str(family or "").strip()
     rec = str(recipe or "").strip()
     suffix = strip_op_prefix(op_id)
-    rt_meta = dict(case.runtime.metadata) if case.runtime.metadata else {}
-    track = _normalize_kernel_track(rt_meta)
+    track = _normalize_kernel_track(case)
     binding_origin = _resolve_binding_origin(case, op_id, fam, rec)
     contract_txt = _format_tensor_contract(op_id, fam, rec, shape, dtype, meta, case, layer_plan)
     canon_key = f"{fam or 'op'}:{rec or suffix}"
@@ -1512,9 +1746,11 @@ def resolve_ascend_kernel_identity(
     st_role = str(struct_node.get("submodule") or "").strip() if isinstance(struct_node, Mapping) else ""
     role = birth_role or st_role or (f"{fam}:{rec}" if rec else (fam or suffix))
 
-    verdict = meta.get("abi_verdict")
-    if not isinstance(verdict, AbiSupportVerdict) and isinstance(meta.get("abi_query"), AbiQueryKey):
-        verdict = default_abi_registry().verify(meta["abi_query"])
+    verdict = _field(meta, "abi_verdict")
+    if not isinstance(verdict, AbiSupportVerdict):
+        query = _field(meta, "abi_query")
+        if isinstance(query, AbiQueryKey):
+            verdict = resolve_abi_registry().verify(query)
     if isinstance(verdict, AbiSupportVerdict):
         return _project_from_abi_verdict(
             verdict,
@@ -1542,16 +1778,17 @@ def resolve_ascend_kernel_identity(
             binding_origin=binding_origin,
         )
 
-    is_target_fused = bool(meta.get("target_rewrite_fused"))
-    fused_sym = _clean_native_symbol(meta.get("fused_kernel_name")) if is_target_fused else ""
+    is_target_fused = bool(_field(meta, "target_rewrite_fused"))
+    fused_sym = _clean_native_symbol(_field(meta, "fused_kernel_name")) if is_target_fused else ""
     declared_sym = fused_sym or birth_sym or nb_sym
     eff_readiness = birth_readiness or nb_readiness
+    precision = spec.precision_abi if spec is not None else EMPTY_SLOT
     abi_entry, abi_precision_rejected = (
         (None, False)
         if (is_target_fused or (has_birth and birth_readiness in {"synthesized_target", "tiler_extension"}))
         else _lookup_probed_abi_entry_with_status(
             declared_sym, arch_family, track,
-            precision_abi=getattr(spec, "precision_abi", None) if spec is not None else None,
+            precision_abi=precision.value if precision.present else None,
             dtype=dtype,
             birth_readiness=eff_readiness,
             source_ref=birth_src_ref,

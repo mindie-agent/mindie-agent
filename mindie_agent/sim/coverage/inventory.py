@@ -18,11 +18,22 @@
 from __future__ import annotations
 
 import csv
-import json
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from hashlib import sha256
 from pathlib import Path
+from typing import Literal, TypeAlias, overload
+
+from mindie_agent.sim.schema.json_wire import JsonNull, PlainJsonValue, parse_json, plain_json_value
+
+_ReportValue: TypeAlias = (
+    None | JsonNull | bool | int | float | str | Sequence["_ReportValue"] | Mapping[str, "_ReportValue"] | dict[str | None, int]
+)
+_ReportMapping: TypeAlias = Mapping[str, _ReportValue] | dict[str | None, int]
+_Report: TypeAlias = dict[str, _ReportValue]
+_ReportInput: TypeAlias = str | Path | Mapping[str, _ReportValue]
+_SourceIdentity: TypeAlias = dict[str, str | int]
+_CsvRow: TypeAlias = dict[str, str | None]
 
 MAX_METADATA_BYTES = 16 * 1024 * 1024
 MAX_IDENTITY_FILE_BYTES = 64 * 1024 * 1024
@@ -31,7 +42,7 @@ _LEDGER_SUMMARY_DIMENSIONS = 5
 INVENTORY_SCHEMA = "mindie-sim.inventory-coverage/1"
 
 
-def source_identity(value):
+def source_identity(value: str | Path) -> _SourceIdentity:
     """Hash one bounded real input; the report keeps its concrete identity."""
     path = Path(value)
     size = path.stat().st_size
@@ -44,19 +55,34 @@ def source_identity(value):
     return {"path": str(path.resolve()), "sha256": digest.hexdigest(), "size_bytes": size}
 
 
-def _read_object(value, name, max_bytes=None):
+def _read_object(
+    value: _ReportInput, name: str, max_bytes: int | None = None,
+) -> tuple[Mapping[str, _ReportValue], _SourceIdentity | None]:
     limit = MAX_METADATA_BYTES if max_bytes is None else max_bytes
     source = source_identity(value) if isinstance(value, (str, Path)) else None
+    report: Mapping[str, _ReportValue] | PlainJsonValue | Path = value
     if source is not None:
-        if source["size_bytes"] > limit:
+        if int(source["size_bytes"]) > limit:
             raise ValueError(f"{name}_exceeds_16_mib")
-        value = json.loads(Path(source["path"]).read_text(encoding="utf-8"))
-    if not isinstance(value, Mapping):
+        report = plain_json_value(parse_json(Path(str(source["path"])).read_text(encoding="utf-8")))
+    if not isinstance(report, Mapping):
         raise ValueError(f"{name}_requires_object")
-    return value, source
+    return report, source
 
 
-def _int_field(container, key, *, required=False):
+@overload
+def _int_field(container: Mapping[str, _ReportValue], key: str, *, required: Literal[True]) -> int: ...
+
+
+@overload
+def _int_field(
+    container: Mapping[str, _ReportValue], key: str, *, required: Literal[False] = False,
+) -> int | None: ...
+
+
+def _int_field(
+    container: Mapping[str, _ReportValue], key: str, *, required: bool = False,
+) -> int | None:
     value = container.get(key)
     if value is None and not required:
         return None
@@ -65,16 +91,19 @@ def _int_field(container, key, *, required=False):
     return value
 
 
-def _ledger_identity(value, expected_rows):
+def _ledger_identity(value: str | Path, expected_rows: int) -> _Report:
     source = source_identity(value)
-    if source["size_bytes"] > MAX_IDENTITY_FILE_BYTES:
+    if int(source["size_bytes"]) > MAX_IDENTITY_FILE_BYTES:
         raise ValueError("inventory_ledger_exceeds_64_mib")
     digest = sha256()
     rows = 0
     tiers, scopes, roles, suites, phases = (
-        Counter() for _ in range(_LEDGER_SUMMARY_DIMENSIONS))
-    group_counts, capture_counts, declared_sizes = Counter(), Counter(), {}
-    a5_group_counts, a5_capture_counts = Counter(), Counter()
+        Counter[str | None]() for _ in range(_LEDGER_SUMMARY_DIMENSIONS))
+    group_counts: Counter[str] = Counter()
+    capture_counts: Counter[str] = Counter()
+    declared_sizes: dict[str, int] = {}
+    a5_group_counts: Counter[str] = Counter()
+    a5_capture_counts: Counter[str] = Counter()
     a5_rows = 0
     with Path(value).open(newline="", encoding="utf-8") as stream:
         reader = csv.DictReader(stream)
@@ -92,7 +121,8 @@ def _ledger_identity(value, expected_rows):
         scope_key = "in_a5_scope" if "in_a5_scope" in fields else None
         digest_fields = ["audit_id", "hardware_tier", "suite", "phase", "capture_id",
                          group_key, size_key, role_key]
-        for row in reader:
+        csv_rows: Iterator[_CsvRow] = reader
+        for row in csv_rows:
             rows += 1
             if rows > MAX_INVENTORY_ROWS:
                 raise ValueError("inventory_ledger_exceeds_100000_rows")
@@ -123,8 +153,8 @@ def _ledger_identity(value, expected_rows):
                         "inventory_ledger_duplicate_group_size_not_integer") from None
                 if declared_sizes.setdefault(group, declared) != declared:
                     raise ValueError("inventory_ledger_duplicate_group_size_conflict")
-            capture_id = row.get("capture_id", "")
-            if capture_id:
+            capture_id = row.get("capture_id")
+            if isinstance(capture_id, str) and capture_id:
                 capture_counts[capture_id] += 1
                 if in_a5:
                     a5_capture_counts[capture_id] += 1
@@ -149,11 +179,11 @@ def _ledger_identity(value, expected_rows):
             "records_per_capture_histogram": {
                 str(size): count for size, count in sorted(a5_histogram.items())},
         },
-        "in_a5_scope_counts": dict(sorted(scopes.items())),
-        "hardware_tier_counts": dict(sorted(tiers.items())),
-        "suite_counts": dict(sorted(suites.items())),
-        "phase_counts": dict(sorted(phases.items())),
-        "duplicate_role_counts": dict(sorted(roles.items())),
+        "in_a5_scope_counts": _sorted_csv_counts(scopes),
+        "hardware_tier_counts": _sorted_csv_counts(tiers),
+        "suite_counts": _sorted_csv_counts(suites),
+        "phase_counts": _sorted_csv_counts(phases),
+        "duplicate_role_counts": _sorted_csv_counts(roles),
         "duplicate_groups": len(group_counts),
         "multi_record_duplicate_groups": sum(
             1 for count in group_counts.values() if count > 1),
@@ -169,17 +199,17 @@ def _ledger_identity(value, expected_rows):
     }
 
 
-def _a5_record_recovery(value, expected_rows):
+def _a5_record_recovery(value: str | Path, expected_rows: int) -> _Report:
     source = source_identity(value)
-    if source["size_bytes"] > MAX_IDENTITY_FILE_BYTES:
+    if int(source["size_bytes"]) > MAX_IDENTITY_FILE_BYTES:
         raise ValueError("inventory_records_exceed_64_mib")
     flag_keys = (
         "full_per_call_10pct_validated", "per_step_runtime_state_restored",
         "exact_per_step_values_restored", "context_explicitly_unobserved",
         "source_binding_ambiguous")
-    flags = {key: Counter() for key in flag_keys}
-    present = set()
-    configuration, evidence = Counter(), Counter()
+    flags = {key: Counter[str]() for key in flag_keys}
+    configuration: Counter[str | None] = Counter()
+    evidence: Counter[str | None] = Counter()
     native_records = native_cohorts = 0
     total_rows = rows = 0
     with Path(value).open(newline="", encoding="utf-8") as stream:
@@ -192,7 +222,8 @@ def _a5_record_recovery(value, expected_rows):
             present.add("configuration_recovery_status")
         evidence_key = ("current_evidence_kind" if "current_evidence_kind" in fields
                         else "record_grain" if "record_grain" in fields else None)
-        for row in reader:
+        csv_rows: Iterator[_CsvRow] = reader
+        for row in csv_rows:
             total_rows += 1
             if total_rows > MAX_INVENTORY_ROWS:
                 raise ValueError("inventory_records_exceed_100000_rows")
@@ -202,14 +233,15 @@ def _a5_record_recovery(value, expected_rows):
             for key in present & set(flag_keys):
                 raw = str(row.get(key, "")).strip().lower()
                 if raw in {"true", "1", "yes"}:
-                    value = "true"
+                    flag_value = "true"
                 elif raw in {"false", "0", "no"}:
-                    value = "false"
+                    flag_value = "false"
                 else:
                     raise ValueError(f"inventory_records_non_boolean_field:{key}")
-                flags[key][value] += 1
+                flags[key][flag_value] += 1
             if "configuration_recovery_status" in present:
-                configuration[row.get("configuration_recovery_status", "")] += 1
+                status = row.get("configuration_recovery_status")
+                configuration[status if "configuration_recovery_status" in row else ""] += 1
             if evidence_key:
                 evidence[row.get(evidence_key, "")] += 1
             try:
@@ -222,7 +254,7 @@ def _a5_record_recovery(value, expected_rows):
             native_cohorts += count
     if rows != expected_rows:
         raise ValueError("inventory_records_a5_row_count_mismatch")
-    flag_counts = {}
+    flag_counts: dict[str, dict[str, int]] = {}
     for key in flag_keys:
         if key in present:
             flag_counts[key] = dict(sorted(flags[key].items()))
@@ -236,67 +268,74 @@ def _a5_record_recovery(value, expected_rows):
         "flags": flag_counts,
         "native_evidence_records": native_records,
         "native_compared_cohorts_total": native_cohorts,
-        "configuration_recovery_status_counts": dict(sorted(configuration.items())),
-        "evidence_kind_counts": dict(sorted(evidence.items())),
+        "configuration_recovery_status_counts": _sorted_csv_counts(configuration),
+        "evidence_kind_counts": _sorted_csv_counts(evidence),
         "historical_tier_note": (
             "This ledger does not supply a current 10% per-call verdict; "
             "a historical absolute_15us flag is not consumed here."),
     }
 
 
-def _csv_records(value, name, required):
+def _csv_records(
+    value: str | Path, name: str, required: Iterable[str],
+) -> tuple[list[_CsvRow], _SourceIdentity]:
     source = source_identity(value)
-    if source["size_bytes"] > MAX_IDENTITY_FILE_BYTES:
+    if int(source["size_bytes"]) > MAX_IDENTITY_FILE_BYTES:
         raise ValueError(f"{name}_exceeds_64_mib")
-    rows = []
+    rows: list[_CsvRow] = []
     with Path(value).open(newline="", encoding="utf-8-sig") as stream:
         reader = csv.DictReader(stream)
         if not set(required) <= set(reader.fieldnames or ()):
             raise ValueError(f"{name}_missing_required_columns")
-        for row in reader:
+        csv_rows: Iterator[_CsvRow] = reader
+        for row in csv_rows:
             rows.append(row)
             if len(rows) > MAX_INVENTORY_ROWS:
                 raise ValueError(f"{name}_exceeds_100000_rows")
     return rows, source
 
 
-def inventory_coverage(summary, captures=None, *, ledger=None, records=None,
-                       captures_manifest=None):
+def inventory_coverage(
+    summary: _ReportInput, captures: _ReportInput | None = None, *,
+    ledger: str | Path | None = None, records: str | Path | None = None,
+    captures_manifest: _ReportInput | None = None,
+) -> _Report:
     """Carry the 7337-record ledger identity, duplicate and capture relations.
 
     Accepts both the r1 summary shape and T03 r2 ``t03/full-recovery/2``.
     Capture counts come from the supplied manifest/summary version, never a
     compiled-in 4173.
     """
-    summary, summary_source = _read_object(summary, "inventory_summary")
-    total = _int_field(summary, "ledger_total_records")
+    summary_doc, summary_source = _read_object(summary, "inventory_summary")
+    total = _int_field(summary_doc, "ledger_total_records")
     if total is None:
-        total = _int_field(summary, "records_total", required=True)
-    a5_records = _int_field(summary, "a5_records")
-    legacy_captures = _int_field(summary, "a5_unique_event_captures")
-    legacy_duplicate_extra = _int_field(summary, "a5_duplicate_extra_records")
-    legacy_duplicate_groups = _int_field(summary, "a5_duplicate_groups")
+        total = _int_field(summary_doc, "records_total", required=True)
+    a5_records = _int_field(summary_doc, "a5_records")
+    legacy_captures = _int_field(summary_doc, "a5_unique_event_captures")
+    legacy_duplicate_extra = _int_field(summary_doc, "a5_duplicate_extra_records")
+    legacy_duplicate_groups = _int_field(summary_doc, "a5_duplicate_groups")
     if a5_records is not None and a5_records > total:
         raise ValueError("inventory_a5_records_exceed_ledger_total")
     if a5_records is not None and legacy_captures is not None \
             and legacy_duplicate_extra is not None \
             and legacy_captures + legacy_duplicate_extra != a5_records:
         raise ValueError("inventory_a5_capture_duplicate_counts_do_not_reconcile")
-    identity_counts = summary.get("a5_independent_capture_counts") or {}
+    identity_counts = summary_doc.get("a5_independent_capture_counts") or {}
     if not isinstance(identity_counts, Mapping):
         raise ValueError("inventory_a5_independent_capture_counts_requires_object")
-    native_summary = summary.get("native") if isinstance(summary.get("native"), Mapping) else {}
-    native_case_count = _int_field(summary, "a5_native_case_count")
+    native = summary_doc.get("native")
+    native_summary = native if isinstance(native, Mapping) else {}
+    native_case_count: _ReportValue = _int_field(summary_doc, "a5_native_case_count")
     if native_case_count is None:
         native_case_count = native_summary.get("archive_cases")
-    native_cohort_records = _int_field(summary, "a5_native_cohort_records")
+    native_cohort_records: _ReportValue = _int_field(summary_doc, "a5_native_cohort_records")
     if native_cohort_records is None:
         native_cohort_records = native_summary.get("validation_rows")
 
     capture_report = capture_source = None
     if captures is not None:
         capture_report, capture_source = _read_object(captures, "captures_summary")
-    captures_total = _int_field(summary, "captures_total")
+    captures_total = _int_field(summary_doc, "captures_total")
     if capture_report is not None and _int_field(capture_report, "capture_count") is not None:
         captures_total = _int_field(capture_report, "capture_count")
     capture_count_source = ("captures_summary" if capture_report is not None
@@ -320,13 +359,20 @@ def inventory_coverage(summary, captures=None, *, ledger=None, records=None,
         captures_total = manifest_count
         capture_count_source = "captures_manifest"
 
-    result = {
+    sources: _Report = {"inventory_summary": summary_source}
+    unrecovered: _Report = {
+        **{f"{gap}_records": _int_field(summary_doc, f"a5_records_{gap}") for gap in (
+            "runtime_state_not_restored", "context_unobserved", "source_binding_ambiguous",
+        )},
+        "historical_absolute_15us_is_not_this_round": True,
+    }
+    result: _Report = {
         "schema": INVENTORY_SCHEMA,
-        "source_schema": summary.get("schema"),
+        "source_schema": summary_doc.get("schema"),
         "ledger": {
             "total_records": total,
             "records_are_not_independent_captures": True,
-            "tier_counts": summary.get("tier_counts"),
+            "tier_counts": summary_doc.get("tier_counts"),
             "a5_scope_records": a5_records,
             "outside_a5_scope_records": total - a5_records if a5_records is not None else None,
             "captures_total": captures_total,
@@ -336,24 +382,19 @@ def inventory_coverage(summary, captures=None, *, ledger=None, records=None,
             "legacy_a5_duplicate_extra_records": legacy_duplicate_extra,
             "legacy_a5_duplicate_groups": legacy_duplicate_groups,
             "a5_duplicate_identity_check": identity_counts.get("identity_check"),
-            **{key: _int_field(summary, key) for key in (
+            **{key: _int_field(summary_doc, key) for key in (
                 "source_set_duplicate_groups", "source_set_duplicate_extra_records",
                 "source_relations_total", "multi_source_records", "derived_records",
             )},
             "a5_native_case_count": native_case_count,
             "a5_native_cohort_records": native_cohort_records,
-            **{key: _int_field(summary, key) for key in (
+            **{key: _int_field(summary_doc, key) for key in (
                 "a5_records_with_native_evidence", "a5_records_context_unobserved",
                 "a5_records_runtime_state_not_restored", "a5_records_source_binding_ambiguous",
             )},
         },
-        "unrecovered": {
-            **{f"{gap}_records": _int_field(summary, f"a5_records_{gap}") for gap in (
-                "runtime_state_not_restored", "context_unobserved", "source_binding_ambiguous",
-            )},
-            "historical_absolute_15us_is_not_this_round": True,
-        },
-        "sources": {"inventory_summary": summary_source},
+        "unrecovered": unrecovered,
+        "sources": sources,
         "identity_ledger": None,
         "a5_record_recovery": None,
         "capture_recovery": None,
@@ -376,15 +417,15 @@ def inventory_coverage(summary, captures=None, *, ledger=None, records=None,
                 "comparable_calls_lower_bound", "comparable_calls_upper_bound", "captures_step_values",
             )},
         }
-        result["sources"]["captures_summary"] = capture_source
+        sources["captures_summary"] = capture_source
     if manifest_report is not None:
         result["capture_manifest"] = {
             "capture_count": captures_total,
             "bucket_count": _int_field(manifest_report, "bucket_count"),
             "total_lines": _int_field(manifest_report, "total_lines"),
-            "shard_count": len(manifest_report.get("shard_files") or ()),
+            "shard_count": _field_length(manifest_report.get("shard_files")),
         }
-        result["sources"]["captures_manifest"] = manifest_source
+        sources["captures_manifest"] = manifest_source
     if ledger is not None:
         if a5_records is None:
             raise ValueError("inventory_ledger_requires_a5_record_count")
@@ -397,26 +438,48 @@ def inventory_coverage(summary, captures=None, *, ledger=None, records=None,
         if legacy_duplicate_groups is not None \
                 and ledger_report["a5_duplicate_groups"] != legacy_duplicate_groups:
             raise ValueError("inventory_ledger_a5_duplicate_groups_mismatch")
-        if legacy_captures is not None \
-                and ledger_report["a5_captures"]["distinct"] != legacy_captures:
+        a5_captures = ledger_report["a5_captures"]
+        assert isinstance(a5_captures, Mapping)
+        if legacy_captures is not None and a5_captures["distinct"] != legacy_captures:
             raise ValueError("inventory_ledger_a5_captures_mismatch")
         result["identity_ledger"] = ledger_report
-        result["sources"]["identity_ledger"] = ledger_report["source"]
+        sources["identity_ledger"] = ledger_report["source"]
     if records is not None:
         if a5_records is None:
             raise ValueError("inventory_records_requires_a5_record_count")
         recovery = _a5_record_recovery(records, a5_records)
         result["a5_record_recovery"] = recovery
-        result["sources"]["a5_records"] = recovery["source"]
+        sources["a5_records"] = recovery["source"]
         flags = recovery["flags"]
+        assert isinstance(flags, Mapping)
         for key, flag, value in (
             ("runtime_state_not_restored_records", "per_step_runtime_state_restored", "false"),
             ("context_unobserved_records", "context_explicitly_unobserved", "true"),
             ("source_binding_ambiguous_records", "source_binding_ambiguous", "true"),
             ("full_per_call_10pct_validated_true_records", "full_per_call_10pct_validated", "true"),
         ):
-            if "not_declared" not in flags[flag]:
-                result["unrecovered"][key] = flags[flag].get(value, 0)
+            counts = flags[flag]
+            assert isinstance(counts, Mapping)
+            if "not_declared" not in counts:
+                unrecovered[key] = counts.get(value, 0)
             else:
-                result["unrecovered"].setdefault(key, None)
+                unrecovered.setdefault(key, None)
     return result
+
+
+def _field_length(value: _ReportValue) -> int:
+    if not value:
+        return 0
+    if not isinstance(value, (Mapping, Sequence)):
+        raise TypeError(f"object of type '{type(value).__name__}' has no len()")
+    return len(value)
+
+
+def _sorted_csv_counts(counts: Counter[str | None]) -> dict[str | None, int]:
+    if None not in counts:
+        return {key: counts[key] for key in sorted(key for key in counts if key is not None)}
+    if len(counts) == 1:
+        return {None: counts[None]}
+    first = next(iter(counts))
+    left, right = ("str", "NoneType") if first is None else ("NoneType", "str")
+    raise TypeError(f"'<' not supported between instances of '{left}' and '{right}'")

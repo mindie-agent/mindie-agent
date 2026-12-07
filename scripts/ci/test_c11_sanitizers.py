@@ -35,7 +35,8 @@ HARNESS = ROOT / "tests/sim/runtime/native/accel_sanitizer_harness.c"
 STRESS = ROOT / "tests/sim/test_c11_memory_safety_concurrency.py"
 UBSAN = "print_stacktrace=1:halt_on_error=1"
 FLAGS = (
-    "-std=c11", "-O1", "-g", "-fno-fast-math", "-ffp-contract=off", "-fno-strict-aliasing",
+    "-std=c11", "-O1", "-g", "-fno-fast-math", "-ffp-contract=off",
+    "-fno-associative-math", "-fexcess-precision=standard",
     "-fsanitize=address,undefined", "-fsanitize=float-cast-overflow", "-fno-sanitize-recover=all",
     "-fno-omit-frame-pointer", "-Wall", "-Wextra", "-Werror",
 )
@@ -161,7 +162,7 @@ def _exercise(cc: str, directory: Path, summary: dict, *, standalone_only: bool)
         cached = _seed_cache(directory, library, cc)
         summary["python_asan_ubsan"], summary["pytest_seconds"] = _test(
             [sys.executable, "-m", "pytest", "-q", "-s", "-p", "no:cacheprovider", str(STRESS)],
-            {"LD_PRELOAD": runtime, "ASAN_OPTIONS": "detect_leaks=0:halt_on_error=1",
+            {"LD_PRELOAD": runtime, "ASAN_OPTIONS": "detect_leaks=0:halt_on_error=1:quarantine_size_mb=32",
              "UBSAN_OPTIONS": UBSAN, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
              "PYTHONDONTWRITEBYTECODE": "1", "MINDIE_SIM_ACCEL_EPOCH": "1",
              "MINDIE_C11_SANITIZER_LIBRARY": str(cached), "MINDIE_C11_SANITIZER_CC": cc},
@@ -223,7 +224,8 @@ The audit found no source-confirmed C buffer overrun, invalid free,
 persistent C leak, or shape-driven arithmetic UB on the scoped workloads.
 ASan/UBSan plus deterministic stress exercise concurrent behavior and cannot
 establish race freedom. LSan covers allocations reached by the standalone
-harness. CPython uses ASan and UBSan with exit leak detection disabled.
+harness. CPython uses ASan and UBSan with exit leak detection disabled and a
+32 MiB quarantine so the retained-Engine RSS assertion measures ownership.
 
 `accel_build.py` hashes all shipped C sources, compiler identity, platform, and
 build flags, then publishes an immutable generation and manifest. `accel_loader.py`

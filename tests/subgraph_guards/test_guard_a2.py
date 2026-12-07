@@ -16,7 +16,7 @@ import pytest
 from mindie_agent import sim
 from mindie_agent.sim.backends.abi_registry import default_abi_registry
 from mindie_agent.sim.catalog.checkpoint_reader import lookup_curated_checkpoint
-from mindie_agent.sim.prediction.call_builders import build_aclnn_call
+from mindie_agent.sim.prediction.call_builders import build_native_call
 from mindie_agent.sim.prediction.network.peaks import _resolve_speculative_tokens
 from mindie_agent.sim.primitives import load_tilelang_calibration
 
@@ -51,19 +51,19 @@ def _op(ops, suffix, layer=0):
 
 
 def _ledger(op):
-    return dict(op.metadata)["routing_realization"]
+    return op.execution.moe.assignment_ledger.value
 
 
 def _assert_balanced(op, *, tokens, experts, top_k, ep):
     ledger = _ledger(op)
-    assert ledger["basis"] == "forced_balanced_integer_counts"
-    assert ledger["global_tokens"] == tokens
+    assert ledger.basis == "forced_balanced_integer_counts"
+    assert ledger.global_tokens == tokens
     per_expert, remainder = divmod(tokens * top_k, experts)
     assert remainder == 0 and per_expert > 0
-    assert ledger["global_expert_rows"] == (per_expert,) * experts
-    assert ledger["local_expert_rows"] == (per_expert,) * (experts // ep)
-    assert ledger["rank_assignment_rows"] == (tokens * top_k // ep,) * ep
-    assert ledger["matrix_groups"] == experts // ep
+    assert ledger.global_expert_rows == (per_expert,) * experts
+    assert ledger.local_expert_rows == (per_expert,) * (experts // ep)
+    assert ledger.rank_assignment_rows == (tokens * top_k // ep,) * ep
+    assert ledger.matrix_groups == experts // ep
     assert op.local_shape[0] == tokens * top_k // ep
 
 
@@ -80,20 +80,19 @@ def test_qwen_parallel_groups_and_balanced_weight_reads():
             assert _op(ops, ".qkv").local_shape == (batch, 5120 // tp, 2048)
             reductions = [op for op in ops if op.family == "allreduce" and op.layer == 0]
             assert len(reductions) == int(tp > 1)
-            if reductions:
-                meta = dict(reductions[0].metadata)
-                assert (meta["comm_axis"], meta["comm_group_size"]) == ("tp", tp)
+            assert [
+                (op.sharding.comm_axis.value.value, op.sharding.comm_group_size.value)
+                for op in reductions
+            ] == [("tp", tp)] * int(tp > 1)
             for suffix in (".dispatch", ".combine"):
                 op = _op(ops, suffix)
-                meta = dict(op.metadata)
                 assert op.family == "alltoall"
-                assert (meta["comm_axis"], meta["comm_group_size"]) == ("ep", ep)
+                assert (op.sharding.comm_axis.value.value, op.sharding.comm_group_size.value) == ("ep", ep)
             expert = _op(ops, ".expert_up")
             _assert_balanced(expert, tokens=global_batch, experts=128, top_k=8, ep=ep)
-            meta = dict(expert.metadata)
             bank = (128 // ep) * 1536 * 2048
-            assert meta["weight_payload_bytes"] == bank
-            assert meta["routed_weight_read_bytes"] == bank + (128 // ep) * 1536 * 2
+            assert expert.quant.weight_payload_bytes.value == bank
+            assert expert.execution.moe.routed_weight_read_bytes.value == bank + (128 // ep) * 1536 * 2
 
 
 def test_ep8_mc2_and_deepep_lower_distinct_transport():
@@ -103,13 +102,13 @@ def test_ep8_mc2_and_deepep_lower_distinct_transport():
         ops = _decode(mc2, sequences=batch)[0]
         dispatch = _op(ops, ".dispatch")
         assert dispatch.family == "mc2_protocol"
-        assert dict(dispatch.metadata)["native_kind"] == "MoeDistributeDispatchV3"
-        assert dict(dispatch.metadata)["group_axis"] == "ep"
-        assert dict(dispatch.metadata)["mc2_phase"]["ep"] == 8
+        assert dispatch.execution.lowering.native_kind.value.value == "MoeDistributeDispatchV3"
+        assert dispatch.sharding.group_axis.value.value == "ep"
+        assert dispatch.execution.transport.value.mc2_phase.value.ep.value == 8
         combine = _op(ops, ".unpack")
         assert combine.family == "mc2_protocol"
-        assert dict(combine.metadata)["native_kind"] == "MoeDistributeCombineV3"
-        assert dict(combine.metadata)["mc2_phase"]["ep"] == 8
+        assert combine.execution.lowering.native_kind.value.value == "MoeDistributeCombineV3"
+        assert combine.execution.transport.value.mc2_phase.value.ep.value == 8
         _assert_balanced(_op(ops, ".expert_up"), tokens=128, experts=128, top_k=8, ep=8)
 
         deepep = _case(dp=dp, tp=tp)
@@ -118,9 +117,9 @@ def test_ep8_mc2_and_deepep_lower_distinct_transport():
         }
         ops = _decode(deepep, sequences=batch)[0]
         _assert_balanced(_op(ops, ".expert_up"), tokens=128, experts=128, top_k=8, ep=8)
-        transport = [dict(op.metadata) for op in ops if "eplb_peak_to_avg" in dict(op.metadata)]
-        assert transport and {meta["eplb_peak_to_avg"] for meta in transport} == {1.0}
-        assert any(meta["deepep_mode"] for meta in transport)
+        transport = [op.execution.moe for op in ops if op.execution.moe.eplb_peak_to_avg.present]
+        assert transport and {moe.eplb_peak_to_avg.value for moe in transport} == {1.0}
+        assert any(moe.moe_transport_kind.value_or("") == "deepep" for moe in transport)
         assert not any(op.family == "mc2_protocol" for op in ops)
 
 
@@ -132,13 +131,13 @@ def test_source_force_eplb_masks_sp_padding_and_preserves_peer_counts():
     })
     ops = _decode(raw, sequences=17)[0]
     ledger = _ledger(_op(ops, ".expert_up"))
-    assert ledger["basis"] == "source_force_eplb_masked_integer_counts"
-    assert ledger["expert_placement"] == "contiguous_ep"
-    assert ledger["allocated_global_tokens"] == 20
-    assert ledger["valid_tokens_per_rank"] == (5, 5, 5, 2)
-    assert ledger["rank_assignment_rows"] == (34,) * 4
-    assert sum(ledger["global_expert_rows"]) == 17 * 8
-    assert tuple(map(sum, ledger["peer_assignment_rows"])) == (40, 40, 40, 16)
+    assert ledger.basis == "source_force_eplb_masked_integer_counts"
+    assert ledger.expert_placement == "contiguous_ep"
+    assert ledger.allocated_global_tokens.value == 20
+    assert ledger.valid_tokens_per_rank == (5, 5, 5, 2)
+    assert ledger.rank_assignment_rows == (34,) * 4
+    assert sum(ledger.global_expert_rows) == 17 * 8
+    assert tuple(map(sum, ledger.peer_assignment_rows)) == (40, 40, 40, 16)
     assert {"allgather", "reduce_scatter"}.issubset({op.family for op in ops})
 
     uniform = _ledger(_op(_decode(raw, sequences=64)[0], ".expert_up"))
@@ -188,7 +187,7 @@ def test_curated_checkpoint_geometry_and_quantization():
         assert len(model.layer_plans) == 94
         assert model.num_experts == 128 and model.top_k == 8
         assert all(layer.num_shared_experts == 0 for layer in model.layer_plans)
-        assert _op(_decode(case)[0], ".qkv").precision_abi.weight_dtype == "int8"
+        assert _op(_decode(case)[0], ".qkv").precision_abi.value.weight_dtype == "int8"
         assert model.kv_dtype == "int8"
 
 
@@ -200,7 +199,7 @@ def test_hardware_quant_capability_and_shipping_abi():
         raw = _case(QWEN, sku, quant="bf16")
         ops = _decode(raw)[0]
         projection = _op(ops, ".qkv")
-        assert projection.precision_abi.weight_dtype == "bf16"
+        assert projection.precision_abi.value.weight_dtype == "bf16"
         assert registry.is_shipping_available("aclnnFusedInferAttentionScore", arch)
         assert registry.is_shipping_available("aclnnGroupedMatmul", arch)
         assert registry.is_shipping_available("HcclAlltoAll", arch)
@@ -215,8 +214,8 @@ def test_hardware_quant_capability_and_shipping_abi():
                     raise AssertionError(f"{sku} accepted {quant}")
 
     dynamic = _op(_decode(_case(QWEN, DT, quant="w8a8_dynamic"))[0], ".qkv")
-    assert dynamic.precision_abi.weight_dtype == "int8"
-    assert dynamic.precision_abi.act_scale_dtype == "fp32"
+    assert dynamic.precision_abi.value.weight_dtype == "int8"
+    assert dynamic.precision_abi.value.act_scale_dtype == "fp32"
     overlay = load_tilelang_calibration("npu_arch_3510")
     assert overlay.arch_preset == "npu_arch_3510"
     assert 0 < overlay.cube_attainment("bf16") <= 1
@@ -233,19 +232,18 @@ def test_gemma_parallel_ffn_and_mxfp4_scale_planes():
     ops = _decode(raw, layer_limit=6)[0]
     global_qkv = _op(ops, ".qkv", 5)
     assert global_qkv.local_shape == (16, 3072, 2816)
-    assert dict(global_qkv.metadata)["k_eq_v_runtime_cloned_v"]
+    assert global_qkv.execution.attention.k_eq_v_runtime_cloned_v.value
     assert _op(ops, ".shared.gate_up").local_shape == (16, 1056, 2816)
     assert _op(ops, ".shared.swiglu").family == "geglu"
     assert _op(ops, ".expert_act").family == "geglu"
     expert = _op(ops, ".expert_up")
     _assert_balanced(expert, tokens=16, experts=128, top_k=8, ep=4)
-    abi = expert.precision_abi
+    abi = expert.precision_abi.value
     assert (abi.input_dtype, abi.weight_dtype, abi.compute_dtype) == ("fp4_e2m1", "mxfp4", "mxfp4")
     assert abi.weight_layout == "fp4_group32_packed"
     assert abi.weight_block == (1, 32) and abi.act_group_size == 32
     assert abi.weight_scale_dtype == abi.act_scale_dtype == "fp8_e8m0"
-    meta = dict(expert.metadata)
-    assert meta["packed_weight_bytes"] - meta["weight_payload_bytes"] == 32 * 1408 * (2816 // 32)
+    assert expert.quant.packed_weight_bytes.value - expert.quant.weight_payload_bytes.value == 32 * 1408 * (2816 // 32)
 
 
 def test_longcat_router_conserves_identity_and_learned_assignments():
@@ -258,11 +256,11 @@ def test_longcat_router_conserves_identity_and_learned_assignments():
     ops = _decode(raw, sequences=16, layer_limit=2)[0]
     expert = _op(ops, ".expert_up")
     ledger = _ledger(expert)
-    assert ledger["basis"] == "forced_balanced_integer_counts"
-    assert ledger["global_expert_rows"] == (2,) * 256
-    assert ledger["shortcut_expert_rows"] == (2,) * 128
-    assert ledger["rank_assignment_rows"] == (64,) * 8
-    assert sum(ledger["rank_assignment_rows"]) + sum(ledger["shortcut_expert_rows"]) == 64 * 12
+    assert ledger.basis == "forced_balanced_integer_counts"
+    assert ledger.global_expert_rows == (2,) * 256
+    assert ledger.shortcut_expert_rows == (2,) * 128
+    assert ledger.rank_assignment_rows == (64,) * 8
+    assert sum(ledger.rank_assignment_rows) + sum(ledger.shortcut_expert_rows) == 64 * 12
     assert expert.local_shape == (64, 2048, 3072)
     assert expert.flops == 2 * 64 * 2048 * 3072
 
@@ -293,9 +291,9 @@ def test_bailing_hybrid_dense_prefix_shared_expert_and_kda_verify_ceiling():
         graphs = _decode(case, tokens=q, layer_limit=4)
         ops = graphs[0]
         scan = _op(ops, ".recurrent_scan0")
-        assert dict(scan.metadata)["native_kind"] == "RecurrentKda"
+        assert scan.execution.lowering.native_kind.value.value == "RecurrentKda"
         assert scan.local_shape == (16 * q, 8, 128, 128)
-        assert tuple(dict(scan.metadata)["kda_recurrent_params"]["lengths"]) == (q,) * 16
+        assert scan.execution.attention.sequence_tokens == (q,) * 16
         assert default_abi_registry().is_shipping_available("RecurrentKda", "a5")
         assert _op(ops, ".latent_down", 1).local_shape == (16 * q, 1024, 4096)
         assert _op(ops, ".latent_up", 1).local_shape == (16 * q, 4096, 1024)
@@ -318,7 +316,7 @@ def test_speculation_separates_verify_kv_from_commit_and_replays_aclgraph():
                    for views in graphs.request_views.values() for view in views)
         assert _op(graphs[0], ".qkv").local_shape[0] == 4 * q
         store = _op(graphs[0], ".cache")
-        assert dict(store.metadata)["cache_kind"] == "gqa"
+        assert store.execution.attention.cache_kind.value == "gqa"
         assert store.local_shape[0] == 4 * q
         assert store.mte3_bytes == 4 * q * 2 * 4 * 128 * 2
         _assert_balanced(_op(graphs[0], ".expert_up"), tokens=16 * q, experts=128, top_k=8, ep=4)
@@ -359,18 +357,18 @@ def test_wave1_grouped_matmul_weight_traffic_tracks_active_experts():
     peak_bytes_per_second = case.machine.dies[0].hbm_read_bytes_per_s
     assert peak_bytes_per_second == 4e12
     for dtype, (balanced_measured, skewed_measured) in observations.items():
-        calls = [build_aclnn_call({
+        calls = [build_native_call({
             "api": "aclnnGroupedMatmulV5", "m": 512, "k": 5120, "n": 2304,
             "dtype": dtype, "output_dtype": "bf16", "expert_rows": rows,
         }) for rows in ((8,) * 64, (128,) * 4 + (0,) * 60)]
         balanced, skewed = (call.ops[0] for call in calls)
         assert balanced.flops == skewed.flops == 2 * 512 * 5120 * 2304
         for op, peak_to_average in ((balanced, 1.0), (skewed, 16.0)):
-            rows = dict(op.metadata)["aclnn_group_list"]
+            rows = op.execution.matrix.value.grouped.value.group_list
             assert max(rows) / (sum(rows) / len(rows)) == peak_to_average
         payload = 5120 * 2304 * (2 if dtype == "bf16" else 1)
-        balanced_bytes = dict(balanced.metadata)["packed_weight_bytes"]
-        skewed_bytes = dict(skewed.metadata)["packed_weight_bytes"]
+        balanced_bytes = balanced.quant.packed_weight_bytes.value
+        skewed_bytes = skewed.quant.packed_weight_bytes.value
         assert balanced_bytes >= 64 * payload
         assert skewed_bytes >= 4 * payload
         assert balanced_bytes == 16 * skewed_bytes

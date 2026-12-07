@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 from pathlib import Path as _ArchivePath
 
@@ -122,38 +123,17 @@ def test_inventory_lists_tables_native_windows_and_capture_span(tmp_path):
     assert db["capture_span"]["end_ns"] == 90_000
 
 
-def test_inventory_sqlite_query_error_is_db_query_failed_not_empty_windows(tmp_path, monkeypatch):
+def test_inventory_sqlite_query_error_is_db_query_failed_not_empty_windows(tmp_path):
     db_path = build_correlate_db(tmp_path / "rank_0" / "ASCEND_PROFILER_OUTPUT" / "ascend_pytorch_profiler_0.db")
-    from mindie_agent.profiler.analyze import inventory as inventory_mod
-
-    original_open = inventory_mod.open_readonly
-
-    class _FailingQueryConnection:
-        def __init__(self, real):
-            self._real = real
-
-        def execute(self, sql, *args, **kwargs):
-            text = sql if isinstance(sql, str) else str(sql)
-            if any(token in text for token in ("FROM STRING_IDS", "FROM PYTORCH_API", "FROM MSTX_EVENTS")):
-                raise sqlite3.DatabaseError("disk I/O error")
-            return self._real.execute(sql, *args, **kwargs)
-
-        def set_progress_handler(self, *args, **kwargs):
-            return self._real.set_progress_handler(*args, **kwargs)
-
-        def close(self):
-            return self._real.close()
-
-    def open_readonly(path, **kwargs):
-        return _FailingQueryConnection(original_open(path, **kwargs))
-
-    monkeypatch.setattr(inventory_mod, "open_readonly", open_readonly)
+    # Schema discovery still works. The native-window SELECT cannot decode this TEXT value.
+    with closing(sqlite3.connect(db_path)) as con, con:
+        con.execute("UPDATE MSTX_EVENTS SET name = CAST(X'FF' AS TEXT) WHERE id = 20")
     result = inventory_profile(db_path.parent.parent)
     db = result["ranks"][0]["files"][0]
     codes = [item["code"] for item in db["limitations"]]
     assert "db_query_failed" in codes
     assert "native_windows_unavailable" not in codes
-    assert any("disk I/O error" in str(item.get("detail", "")) for item in db["limitations"])
+    assert any("Could not decode to UTF-8" in str(item.get("detail", "")) for item in db["limitations"])
     assert db["native_step_windows"] == []
     assert db["mstx_windows"] == []
 
@@ -176,7 +156,7 @@ def test_inventory_true_empty_windows_still_reports_native_windows_unavailable(t
     assert db["mstx_windows"] == []
 
 
-def test_correlate_builds_host_stack_dispatch_gap_and_unmatched_ratio(tmp_path):
+def test_correlate_leaves_duplicate_task_ids_unmatched_across_windows(tmp_path):
     db_path = build_correlate_db(tmp_path / "rank_0" / "ASCEND_PROFILER_OUTPUT" / "ascend_pytorch_profiler_0.db")
     result = correlate_profile(
         db_path.parent.parent,
@@ -184,23 +164,28 @@ def test_correlate_builds_host_stack_dispatch_gap_and_unmatched_ratio(tmp_path):
         kernel_name="FlashAttention",
         min_gap_ms=0.01,
     )
-    assert result["host"]["matched_task_count"] == 2
-    assert result["host"]["unmatched_task_count"] == 0
-    call = result["correlated_calls"][0]
-    assert [item["name"] for item in call["host_stack"]] == ["model.forward", "layer.mla"]
-    assert call["cann_api"]["name"] == "aclrtLaunchKernel"
-    assert call["dispatch"]["host_dispatch_gap_ms"] == 0.0005
-    assert call["association_basis"]["cann"] == "connection_ids"
-    assert call["association_basis"]["pytorch"] == "same_global_tid_containment"
-    assert call["association_unique"] == {"cann": True, "pytorch": True}
+    assert result["host"]["matched_task_count"] == 0
+    assert result["host"]["unmatched_task_count"] == 2
+    for call in result["correlated_calls"]:
+        assert call["host_stack"] == []
+        assert call["cann_api"] is None
+        assert call["dispatch"]["host_dispatch_gap_ms"] is None
+        assert call["association_unique"] == {"cann": False, "pytorch": False}
+        assert call["ambiguous_global_task_id"] is True
     assert result["aclgraph"]["ambiguous_global_task_ids"] == [1]
-    assert all(call["ambiguous_global_task_id"] for call in result["correlated_calls"])
+    assert result["host"]["dispatch_gap_ms_p50"] is None
+    assert "unavailable_clock_relation" in {row["code"] for row in result["limitations"]}
     assert len(result["device_gaps"]) == 2
 
+    narrow = correlate_profile(db_path.parent.parent, window=Window(0, 18_000), kernel_name="FlashAttention")
+    call, = narrow["correlated_calls"]
+    assert call["device_task"]["global_task_id_occurrences"] == 2
+    assert call["cann_api"] is None
+
     all_tasks = correlate_profile(db_path.parent.parent, window=Window(0, 60_000))
-    assert all_tasks["host"]["matched_task_count"] == 2
-    assert all_tasks["host"]["unmatched_task_count"] == 2
-    assert all_tasks["host"]["unmatched_ratio"] == 0.5
+    assert all_tasks["host"]["matched_task_count"] == 0
+    assert all_tasks["host"]["unmatched_task_count"] == 4
+    assert all_tasks["host"]["unmatched_ratio"] == 1.0
     assert any(gap["device_uncovered_ms"] == 0.012 for gap in all_tasks["device_gaps"])
 
 
@@ -309,6 +294,9 @@ def test_sqlite_connections_bind_only_proven_host_occurrence(tmp_path, mode):
     assert event["node_ids"] == ["rank:0/s0.l0.norm1"]
     assert report["windows"][0]["bound_busy_union_ns"] == 1_000
     assert report["windows"][0]["layers"][0]["busy_union_ns"] == 1_000
+
+    assert call["dispatch"]["host_dispatch_gap_ms"] is None
+    assert call["dispatch"]["clock_relation"] == "unavailable_clock_relation"
 
 
 @pytest.mark.parametrize("mode, edge", [

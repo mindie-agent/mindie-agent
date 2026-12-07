@@ -47,11 +47,16 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, replace
-from typing import Any
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING
 
+from mindie_agent.sim.schema.json_codec import declared_field
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, Slot
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.parallel import ParallelSpec
+from mindie_agent.sim.schema.json_wire import is_wire_null, wire_integer
+from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
+from mindie_agent.sim.schema.model_types import DraftSpec
+from mindie_agent.sim.schema.parallel import ParallelSpec, local_kv_heads
 
 from .cache_components import (
     _packed_mla_row_bytes as _packed_mla_row_bytes,
@@ -92,6 +97,9 @@ from .cache_sizes import (
     gbsa_cache_layout as gbsa_cache_layout,
 )
 
+if TYPE_CHECKING:
+    from mindie_agent.sim.schema.case import Software
+
 #: Declared packed C8 implementation row: one FP32 scale per 128 payload bytes
 #: (512 INT8 latent bytes + four FP32 scales + zero/64 BF16 rotary lanes).
 C8_SCALE_GROUP = 128
@@ -125,6 +133,10 @@ DS_V41_FOLDED_ROW_BYTES = 544
 DEFAULT_PLE_CONV_KERNEL = 4
 
 #: Exact rational byte widths ``(numerator, denominator)`` for non-MX dtypes.
+def _layer_index(plan: LayerPlan) -> int:
+    return plan.index
+
+
 def _lcm_all(values: Iterable[int]) -> int:
     """Exact integer least common multiple across positive values."""
     acc = 1
@@ -135,15 +147,15 @@ def _lcm_all(values: Iterable[int]) -> int:
     return acc
 
 
-def target_mla_page_bytes(model: Any, block_size: int, *,
-                          packed_head_bytes: int | None = None) -> int:
+def target_mla_page_bytes(model: ModelSpec, block_size: int, *,
+                          packed_head_bytes: Slot[int] = EMPTY_SLOT) -> int:
     """One target MLA page; a dense draft never changes its pitch."""
     block = int(block_size)
     if block <= 0:
         raise ModelingError(f"cache_pool_block_size_invalid:{block}")
-    if packed_head_bytes is not None:
-        return block * int(packed_head_bytes)
-    plans = [plan for plan in getattr(model, "layer_plans", ())
+    if packed_head_bytes.present:
+        return block * packed_head_bytes.value
+    plans = [plan for plan in model.layer_plans
              if plan.attention == "mla" and plan.cache_row_elements]
     if not plans:
         return 0
@@ -151,22 +163,21 @@ def target_mla_page_bytes(model: Any, block_size: int, *,
     return block * int(row)
 
 
-def _state_page_bytes(model: Any, parallel: Any, block_size: int,
-                      runtime: Any = None) -> int:
+def _state_page_bytes(model: ModelSpec, parallel: ParallelSpec, block_size: int,
+                      runtime: Slot[Software] = EMPTY_SLOT) -> int:
     """Per-rank integer single-slot recurrent+conv pitch via canonical ``speculative_state_plan``."""
     from mindie_agent.sim.catalog.speculative_state import speculative_state_plan
 
     del block_size
     max_page = 0
-    for plan in getattr(model, "layer_plans", ()):
-        if getattr(plan, "attention", "") not in LINEAR_ATTENTION_KINDS:
+    for plan in model.layer_plans:
+        if plan.attention not in LINEAR_ATTENTION_KINDS:
             continue
         sp = speculative_state_plan(
-            model, plan, parallel,
+            Slot.of(model), plan, parallel,
             query_tokens=1,
             recover_ssm=True,
             capacity_padded=True,
-            state_contract=getattr(plan, "state_contract", None),
             runtime=runtime,
         )
         page = int(sp.recurrent_bytes + sp.conv_bytes)
@@ -175,23 +186,30 @@ def _state_page_bytes(model: Any, parallel: Any, block_size: int,
     return max_page
 
 
-def _draft_page_bytes(model: Any, parallel: Any, block_size: int,
-                      draft_kind: str | None) -> int:
+def _pool_draft(model: ModelSpec, kind: str) -> Slot[DraftSpec]:
+    if not kind or not model.auxiliary.present or kind.strip().lower() in {"none", "ngram", "ngram_gpu"}:
+        return EMPTY_SLOT
+    from .draft import optional_draft_spec
+    return Slot.of(optional_draft_spec(model, kind))
+
+
+def _draft_page_bytes(model: ModelSpec, parallel: ParallelSpec, block_size: int,
+                      draft_kind: str) -> int:
     block = int(block_size)
     if block <= 0:
         raise ModelingError(f"cache_pool_block_size_invalid:{block}")
-    draft = _resolve_draft_spec(model, draft_kind)
-    if draft is None:
+    draft = _pool_draft(model, draft_kind)
+    if not draft.present:
         return 0
-    tp = max(1, int(getattr(parallel, "tp", 1) or 1))
-    return block * _draft_row_bytes_int(model, draft, tp=tp)
+    tp = max(1, int(parallel.tp or 1))
+    return block * _draft_row_bytes_int(model, draft.value, tp=tp)
 
 
 def separate_pool_page_pitches(
-    model: Any, parallel: Any, *, block_size: int,
-    draft_kind: str | None = None, dcp: int = 1,
-    target_packed_head_bytes: int | None = None, runtime: Any = None,
-) -> dict[str, Any]:
+    model: ModelSpec, parallel: ParallelSpec, *, block_size: int,
+    draft_kind: str = "", dcp: int = 1,
+    target_packed_head_bytes: Slot[int] = EMPTY_SLOT, runtime: Slot[Software] = EMPTY_SLOT,
+) -> JsonObject:
     """Keep target MLA, recurrent-state and dense-draft pools on independent pitches."""
     target = target_mla_page_bytes(
         model, block_size, packed_head_bytes=target_packed_head_bytes)
@@ -217,22 +235,22 @@ def separate_pool_page_pitches(
 
 
 def request_pool_page_pitches(
-    model: Any, parallel: Any, *, block_size: int,
-    draft_kind: str | None = None, dcp: int = 1,
-    runtime: Any = None,
-) -> dict[str, Any] | None:
+    model: ModelSpec, parallel: ParallelSpec, *, block_size: int,
+    draft_kind: str = "", dcp: int = 1,
+    runtime: Slot[Software] = EMPTY_SLOT,
+) -> Slot[JsonObject]:
     """Coexistence report for a target MLA pool, linear state and draft."""
-    plans = tuple(getattr(model, "layer_plans", ()))
+    plans = tuple(model.layer_plans)
     has_target = any(plan.attention == "mla" and plan.cache_row_elements
                      for plan in plans)
     has_linear = any(plan.attention in LINEAR_ATTENTION_KINDS
                      for plan in plans)
     if not (has_target and has_linear):
-        return None
-    return separate_pool_page_pitches(
+        return EMPTY_SLOT
+    return Slot.of(separate_pool_page_pitches(
         model, parallel, block_size=block_size, draft_kind=draft_kind,
         dcp=dcp, runtime=runtime,
-    )
+    ))
 
 
 # ---------------------------------------------------------------------------
@@ -256,20 +274,21 @@ class PoolAllocatorContract:
     small_slot_counts: tuple[int, ...] = ()
     mamba_group_counts: tuple[int, ...] = ()
     mamba_blocks_per_group: int = 0
-    draft_page_bytes_by_stage: tuple[int, ...] = ()
+    # A regime with no stage allocation publishes an empty stage vector.
+    draft_page_bytes_by_stage: tuple[int, ...] = field(default_factory=tuple)
     cohosted_mtp_layers: int = 0
     alias_backing_pitches_by_stage: tuple[tuple[int, ...], ...] = ()
-    swa_only_page_bytes_by_stage: tuple[int, ...] = ()
-    swa_group_counts_by_stage: tuple[int, ...] = ()
+    swa_only_page_bytes_by_stage: tuple[int, ...] = field(default_factory=tuple)
+    swa_group_counts_by_stage: tuple[int, ...] = field(default_factory=tuple)
     swa_max_window: int = 0
-    has_compressor_rings_by_stage: tuple[bool, ...] = ()
-    has_draft_swa_by_stage: tuple[bool, ...] = ()
+    has_compressor_rings_by_stage: tuple[bool, ...] = field(default_factory=tuple)
+    has_draft_swa_by_stage: tuple[bool, ...] = field(default_factory=tuple)
     draft_swa_cap: int = 0
     raw_ring_page_bytes: int = 0
     compressed_index_page_bytes: int = 0
     raw_ring_blocks_per_req: int = 0
-    ple_group_counts_by_stage: tuple[int, ...] = ()
-    private_ple_page_bytes_by_stage: tuple[int, ...] = ()
+    ple_group_counts_by_stage: tuple[int, ...] = field(default_factory=tuple)
+    private_ple_page_bytes_by_stage: tuple[int, ...] = field(default_factory=tuple)
     kpool_ratio: int = 1
     subsumed_layers: tuple[int, ...] = ()
     subsumed_components: tuple[str, ...] = ()
@@ -299,10 +318,10 @@ class HybridPoolReceipt:
     subsumed_logical_bytes_by_stage: tuple[int, ...]
     stride_reserve_by_stage: tuple[int, ...]
     outside_replay_bytes_by_stage: tuple[int, ...]
-    slab_bytes_by_stage: tuple[int, ...] = ()
-    private_bytes_by_stage: tuple[int, ...] = ()
-    swa_only_bytes_by_stage: tuple[int, ...] = ()
-    pool_unit_bytes_by_stage: tuple[int, ...] = ()
+    slab_bytes_by_stage: tuple[int, ...] = field(default_factory=tuple)
+    private_bytes_by_stage: tuple[int, ...] = field(default_factory=tuple)
+    swa_only_bytes_by_stage: tuple[int, ...] = field(default_factory=tuple)
+    pool_unit_bytes_by_stage: tuple[int, ...] = field(default_factory=tuple)
     qsa_blocks_per_request: int = 0
     raw_blocks_per_request: int = 0
     mamba_blocks_per_request: int = 0
@@ -310,13 +329,12 @@ class HybridPoolReceipt:
     per_request_ple_page_bytes: int = 0
 
 
-def _detect_pool_regime(model: Any) -> str:
+def _detect_pool_regime(model: ModelSpec) -> str:
     """Classify a model into one mutually-exclusive structural pool regime."""
     from mindie_agent.sim.catalog.qwen4_components import is_ple_engram
 
-    plans = tuple(getattr(model, "layer_plans", ()))
-    meta = dict(getattr(model, "metadata", ()) or ())
-    if meta.get("cache_allocator") == "paired_sfa":
+    plans = tuple(model.layer_plans)
+    if declared_field(model.metadata, "cache_allocator").value_or("") == "paired_sfa":
         return REGIME_UNIFORM_INDEPENDENT
     has_mla_kpool = any(
         p.attention == "mla" and int(p.index_kpool or 1) > 1 and bool(p.owns_index_k)
@@ -328,8 +346,8 @@ def _detect_pool_regime(model: Any) -> str:
     )
     has_linear = any(p.attention in LINEAR_ATTENTION_KINDS for p in plans)
     has_window_compressed = any(
-        str(getattr(p, "cache_kind", "")) == "window_compressed"
-        and str(getattr(p, "mla_variant", "")) == "latent_mqa"
+        str(p.cache_kind) == "window_compressed"
+        and str(p.mla_variant) == "latent_mqa"
         for p in plans
     )
     active_count = sum(bool(flag) for flag in (has_mla_kpool, has_gqa_kpool, has_window_compressed))
@@ -338,7 +356,7 @@ def _detect_pool_regime(model: Any) -> str:
     if has_mla_kpool:
         return REGIME_DUAL_PITCH_KPOOL_MAMBA
     if has_gqa_kpool and has_linear:
-        if not is_ple_engram(getattr(model, "engram", None)):
+        if not model.engram.present or not is_ple_engram(model.engram.value):
             raise ModelingError("ambiguous_or_incomplete_pool_contract:shared_slab_missing_ple")
         return REGIME_SHARED_SLAB_PRIVATE_AUX
     if has_window_compressed:
@@ -346,23 +364,25 @@ def _detect_pool_regime(model: Any) -> str:
     return REGIME_UNIFORM_INDEPENDENT
 
 
-def _mamba_allowance_blocks(runtime: Any, proposals: int) -> int:
+def _mamba_allowance_blocks(runtime: Slot[Software], proposals: int) -> int:
     """Blocks reserved per recurrent state group (``none`` vs ``align`` mode)."""
     from mindie_agent.sim.catalog.speculative_state import runtime_recover_ssm
 
-    rt_meta = dict(getattr(runtime, "metadata", ()) or ()) if runtime is not None else {}
-    mode = str(rt_meta.get("mamba_cache_mode") or "none").strip().lower()
+    fields = runtime.value.metadata if runtime.present else ()
+    raw_mode = declared_field(fields, "mamba_cache_mode").value_or("none")
+    mode = str(raw_mode if raw_mode and not is_wire_null(raw_mode) else "none").strip().lower()
     if mode not in {"none", "align"}:
         raise ModelingError(f"hybrid_pool_mamba_cache_mode_invalid:{mode}")
-    recover = runtime_recover_ssm(runtime)
+    recover = runtime.present and runtime_recover_ssm(runtime.value)
     n_b = 0 if recover else max(0, int(proposals))
-    extra = int(rt_meta.get("num_prefill_checkpoint_blocks", 0) or 0)
+    extra = wire_integer(declared_field(fields, "num_prefill_checkpoint_blocks").value_or(0) or 0,
+                         "hybrid_pool_prefill_blocks_invalid")
     if extra < 0:
         raise ModelingError(f"hybrid_pool_negative_prefill_blocks:{extra}")
     return (2 + n_b + extra) if mode == "align" else (1 + n_b)
 
 
-def _consecutive_linear_run_groups(plans: Sequence[Any]) -> list[list[int]]:
+def _consecutive_linear_run_groups(plans: Sequence[LayerPlan]) -> list[list[int]]:
     """Group linear-attention layers by maximum consecutive run length (exact upstream rule)."""
     linear_ids = sorted(int(p.index) for p in plans if p.attention in LINEAR_ATTENTION_KINDS)
     if not linear_ids:
@@ -370,30 +390,30 @@ def _consecutive_linear_run_groups(plans: Sequence[Any]) -> list[list[int]]:
     linear_set = set(linear_ids)
     max_run = 0
     run = 0
-    prev_idx: int | None = None
+    previous: Slot[int] = EMPTY_SLOT
     for idx in sorted(int(p.index) for p in plans):
-        is_consec = prev_idx is not None and idx == prev_idx + 1
+        is_consec = previous.present and idx == previous.value + 1
         if idx in linear_set:
             run = (run + 1) if is_consec else 1
             if run > max_run:
                 max_run = run
         else:
             run = 0
-        prev_idx = idx
+        previous = Slot.of(idx)
     if max_run <= 0:
         return []
     return [linear_ids[offset::max_run] for offset in range(max_run)]
 
 
 def _resolve_kpool_mamba_contract(
-    model: Any,
+    model: ModelSpec,
     parallel: ParallelSpec,
     *,
     raw_block: int,
     stage_map: tuple[int, ...],
     proposals: int,
     draft_kind: str,
-    runtime: Any,
+    runtime: Slot[Software],
     phase: str,
 ) -> PoolAllocatorContract:
     """Resolve Regime 1: ``dual_pitch_paired_kpool_mamba`` (patch_mamba_config + dual pitch)."""
@@ -404,10 +424,10 @@ def _resolve_kpool_mamba_contract(
         speculative_state_plan,
     )
 
-    dcp = max(1, int(getattr(parallel, "cp", 1) or 1))
+    dcp = max(1, int(parallel.cp or 1))
     if dcp > 1:
         raise ModelingError("kpool_indexer_requires_dcp_1")
-    pp = max(1, int(getattr(parallel, "pp", 1) or 1))
+    pp = max(1, int(parallel.pp or 1))
     plans = tuple(model.layer_plans)
     mla_plans = [p for p in plans if p.attention == "mla"]
     linear_plans = [p for p in plans if p.attention in LINEAR_ATTENTION_KINDS]
@@ -417,17 +437,16 @@ def _resolve_kpool_mamba_contract(
     kpool = next(iter(kpool_ratios))
     if raw_block % kpool != 0:
         raise ModelingError(f"kpool_block_size_not_divisible:{raw_block}%{kpool}")
-    if runtime_recover_ssm(runtime) and (pp > 1 or dcp > 1):
+    if runtime.present and runtime_recover_ssm(runtime.value) and (pp > 1 or dcp > 1):
         raise ModelingError("recover_ssm_requires_pp_1_dcp_1")
 
     p_kda = 0
     for lp in linear_plans:
         sp = speculative_state_plan(
-            model, lp, parallel,
+            Slot.of(model), lp, parallel,
             query_tokens=1 + max(0, proposals),
             recover_ssm=True,
             capacity_padded=True,
-            state_contract=getattr(lp, "state_contract", None),
             runtime=runtime,
         )
         p_kda = max(p_kda, int(sp.recurrent_bytes + sp.conv_bytes))
@@ -449,7 +468,7 @@ def _resolve_kpool_mamba_contract(
     for lp in mla_plans:
         if not lp.owns_index_k:
             continue
-        p_b, s_b, pad_b = index_row_parts(model, lp.index_dim, plan=lp, phase=phase)
+        p_b, s_b, pad_b = index_row_parts(model, lp.index_dim, plan=Slot.of(lp), phase=phase or "")
         r_idx = int(p_b + s_b + pad_b)
         p_idx_max = max(p_idx_max, b_storage * r_idx)
         r_tail = TAIL_BUFFER_SIDES * int(lp.index_dim) * FP32_BYTES
@@ -462,21 +481,21 @@ def _resolve_kpool_mamba_contract(
     p_s = _align_up(p_s_raw, _lcm_all(scale_align_terms)) if has_idx_scale else p_s_raw
 
     global_mamba_groups = _consecutive_linear_run_groups(plans)
-    draft = _resolve_draft_spec(model, draft_kind)
+    draft = _pool_draft(model, draft_kind)
     cohosted_mtp = 0
     foreign_draft_page = 0
     subsumed_draft = False
-    if draft is not None:
+    if draft.present:
         if (
-            str(getattr(draft, "kind", "")) == "mtp"
-            and str(getattr(draft, "attention_kind", "")) == "mla"
-            and not independent_draft(draft)
+            str(draft.value.kind) == "mtp"
+            and str(draft.value.attention_kind) == "mla"
+            and not independent_draft(draft.value)
         ):
-            cohosted_mtp = max(1, int(draft.layers))
+            cohosted_mtp = max(1, int(draft.value.layers))
             subsumed_draft = True
         else:
-            tp = max(1, int(getattr(parallel, "tp", 1) or 1))
-            foreign_draft_page = b_eff * _draft_row_bytes_int(model, draft, tp=tp) * max(1, int(draft.layers))
+            tp = max(1, int(parallel.tp or 1))
+            foreign_draft_page = b_eff * _draft_row_bytes_int(model, draft.value, tp=tp) * max(1, int(draft.value.layers))
             subsumed_draft = True
 
     s_m_by_stage: list[int] = []
@@ -524,17 +543,17 @@ def _resolve_kpool_mamba_contract(
 
 
 def _resolve_shared_slab_contract(
-    model: Any,
+    model: ModelSpec,
     parallel: ParallelSpec,
     *,
     raw_block: int,
     stage_map: tuple[int, ...],
     proposals: int,
-    runtime: Any,
+    runtime: Slot[Software],
     phase: str,
 ) -> PoolAllocatorContract:
     """Resolve Regime 2: ``shared_slab_private_aux`` (QSA slab + GDN + private PLE)."""
-    from mindie_agent.sim.catalog.cache_components import _gqa_layer_row_bytes, local_kv_heads
+    from mindie_agent.sim.catalog.cache_components import _gqa_layer_row_bytes
     from mindie_agent.sim.catalog.cache_index import index_row_bytes
     from mindie_agent.sim.catalog.speculative_state import speculative_state_plan
 
@@ -543,26 +562,26 @@ def _resolve_shared_slab_contract(
     plans = tuple(model.layer_plans)
     qsa_plans = [p for p in plans if p.attention == "gqa" and p.indexer]
     gdn_plans = [p for p in plans if p.attention in LINEAR_ATTENTION_KINDS]
-    engram = getattr(model, "engram", None)
-    if not qsa_plans or not gdn_plans or engram is None:
+    if not qsa_plans or not gdn_plans or not model.engram.present:
         raise ModelingError("ambiguous_or_incomplete_pool_contract:shared_slab_incomplete")
+    engram = model.engram.value
 
     kpool = max(1, int(qsa_plans[0].index_kpool or 1))
     if any(max(1, int(p.index_kpool or 1)) != kpool for p in qsa_plans):
         raise ModelingError("ambiguous_or_incomplete_pool_contract:qsa_kpool_mismatch")
 
-    int8_fa3 = gbsa_cache_layout(runtime) == "int8_fa3"
-    act_dtype = str(getattr(model, "activation_dtype", "") or "").strip()
+    int8_fa3 = runtime.present and gbsa_cache_layout(runtime.value) == "int8_fa3"
+    act_dtype = str(model.activation_dtype or "").strip()
     if not act_dtype:
         raise ModelingError("cache_dtype_missing")
     act_bytes = exact_element_bytes(1, act_dtype)
     kv_dtype = str(
-        getattr(getattr(model, "quant", None), "kv_dtype", "")
-        or getattr(model, "kv_dtype", "")
+        (model.quant.value.kv_dtype if model.quant.present else "")
+        or model.kv_dtype
         or act_dtype
     ).strip()
     idx_dtype = str(
-        getattr(getattr(model, "quant", None), "index_dtype", "")
+        (model.quant.value.index_dtype if model.quant.present else "")
         or act_dtype
     ).strip()
     kv_elem_bytes = 1 if int8_fa3 else exact_element_bytes(1, kv_dtype)
@@ -576,11 +595,10 @@ def _resolve_shared_slab_contract(
         # Upstream qwen4_exp/cache_config.py:237 uses ONE single physical SSM matrix (q=1)
         # in state_stride, with conv history widened by configured proposals (zero replay_bytes!).
         sp = speculative_state_plan(
-            model, lp, parallel,
+            Slot.of(model), lp, parallel,
             query_tokens=1 + max(0, proposals),
             recover_ssm=True,
             capacity_padded=True,
-            state_contract=getattr(lp, "state_contract", None),
             runtime=runtime,
         )
         state_bytes_by_layer[lp.index] = int(sp.recurrent_bytes + sp.conv_bytes)
@@ -596,7 +614,7 @@ def _resolve_shared_slab_contract(
         row_b = int(_gqa_layer_row_bytes(model, lp, tp, int8_fa3=int8_fa3, phase=phase, runtime=runtime))
         kv_token_bytes_list.append(row_b)
         d_k = int(lp.head_dim)
-        d_v = int(getattr(lp, "v_head_dim", 0) or d_k)
+        d_v = int(lp.v_head_dim or d_k)
         subpage_terms.append(KV_PAIR_SIDES * QSA_SUBPAGE_KERNEL_BLOCK * loc_kv * d_k * kv_elem_bytes)
         subpage_terms.append(KV_PAIR_SIDES * QSA_SUBPAGE_KERNEL_BLOCK * loc_kv * d_v * kv_elem_bytes)
 
@@ -615,12 +633,12 @@ def _resolve_shared_slab_contract(
     for lp in qsa_plans:
         idx_row = (
             int(lp.index_dim) + FP32_BYTES
-            if int8_fa3 else int(index_row_bytes(model, lp.index_dim, plan=lp, phase=phase))
+            if int8_fa3 else int(index_row_bytes(model, lp.index_dim, plan=Slot.of(lp), phase=phase or ""))
         )
         comp_pages.append((b_eff // kpool) * idx_row)
     comp_max = max(comp_pages)
 
-    conv_k = int(dict(engram.source).get("ple_conv_kernel_size", DEFAULT_PLE_CONV_KERNEL))
+    conv_k = int(declared_field(engram.source, "ple_conv_kernel_size").value_or(str(DEFAULT_PLE_CONV_KERNEL)))
     conv_state_len = (conv_k - 1) * int(engram.max_ngram) + max(0, proposals)
     hc_mult = max((int(p.hc_mult) for p in plans), default=1) or 1
     ple_page_per_table = int(conv_state_len * hc_mult * int(model.hidden_size) * act_bytes)
@@ -679,14 +697,14 @@ def _resolve_shared_slab_contract(
 
 
 def _resolve_aliased_window_contract(
-    model: Any,
+    model: ModelSpec,
     parallel: ParallelSpec,
     *,
     raw_block: int,
     stage_map: tuple[int, ...],
     proposals: int,
     draft_kind: str,
-    runtime: Any,
+    runtime: Slot[Software],
     phase: str,
 ) -> PoolAllocatorContract:
     """Resolve Regime 3: ``aliased_window_compressed`` (4 physical backings + A3 INT8 ban)."""
@@ -695,22 +713,22 @@ def _resolve_aliased_window_contract(
     from mindie_agent.sim.catalog.draft_spec import effective_draft_context_cap
 
     kv_dt = str(
-        getattr(getattr(model, "quant", None), "kv_dtype", "")
-        or getattr(model, "kv_dtype", "")
+        (model.quant.value.kv_dtype if model.quant.present else "")
+        or model.kv_dtype
     ).strip().lower()
     if kv_dt in INT8_PACKED_KV_DTYPES:
         raise ModelingError("aliased_window_compressed_rejects_int8_kv")
 
-    pp = max(1, int(getattr(parallel, "pp", 1) or 1))
-    tp = max(1, int(getattr(parallel, "tp", 1) or 1))
+    pp = max(1, int(parallel.pp or 1))
+    tp = max(1, int(parallel.tp or 1))
     plans = tuple(model.layer_plans)
-    draft = _resolve_draft_spec(model, draft_kind)
-    draft_active = draft is not None
-    draft_layers = int(draft.layers) if draft_active else 0
+    draft = _pool_draft(model, draft_kind)
+    draft_active = draft.present
+    draft_layers = int(draft.value.layers) if draft_active else 0
     draft_swa_page = (
-        raw_block * _draft_row_bytes_int(model, draft, tp=tp) if draft_active else 0
+        raw_block * _draft_row_bytes_int(model, draft.value, tp=tp) if draft_active else 0
     )
-    draft_cap = effective_draft_context_cap(draft, runtime) if draft_active else 0
+    draft_cap = effective_draft_context_cap(draft.value, runtime.value.metadata if runtime.present else ()) if draft_active else 0
     max_window = max((int(p.window or 0) for p in plans), default=0)
 
     pitches_by_stage: list[tuple[int, ...]] = []
@@ -723,14 +741,14 @@ def _resolve_aliased_window_contract(
 
     for st in range(pp):
         st_plans = [p for p in plans if stage_map[p.index] == st]
-        full_owners = sorted((p for p in st_plans if p.owns_long_kv), key=lambda p: int(p.index))
-        swa_plans = sorted((p for p in st_plans if int(p.window or 0) > 0), key=lambda p: int(p.index))
+        full_owners = sorted((p for p in st_plans if p.owns_long_kv), key=_layer_index)
+        swa_plans = sorted((p for p in st_plans if int(p.window or 0) > 0), key=_layer_index)
         comp_rings = [p for p in full_owners if int(p.compressor_state_rows or 0) > 0]
         st_draft_count = draft_layers if st == pp - 1 else 0
         if not full_owners:
             swa_total = sum(
                 raw_block * int(packed_region_row_bytes(
-                    model, "window", p.cache_row_elements, plan=p, phase=phase,
+                    model, "window", p.cache_row_elements, plan=Slot.of(p), phase=phase,
                 ))
                 for p in swa_plans
             ) + st_draft_count * draft_swa_page
@@ -748,7 +766,7 @@ def _resolve_aliased_window_contract(
             ratio = max(1, int(owner.compress_ratio or 1))
             long_rows = max(1, _ceil_div(raw_block, ratio))
             long_row_bytes = int(packed_region_row_bytes(
-                model, "compressed_kv", owner.cache_row_elements, plan=owner, phase=phase,
+                model, "compressed_kv", owner.cache_row_elements, plan=Slot.of(owner), phase=phase,
             ))
             long_bytes = long_rows * long_row_bytes
             idx_bytes = 0
@@ -756,7 +774,7 @@ def _resolve_aliased_window_contract(
             if owner.owns_index_k:
                 idx_ratio = max(1, int(owner.compress_ratio or 1), int(owner.index_kpool or 1))
                 idx_rows = max(1, _ceil_div(raw_block, idx_ratio))
-                idx_bytes = idx_rows * int(index_row_bytes(model, owner.index_dim, plan=owner, phase=phase))
+                idx_bytes = idx_rows * int(index_row_bytes(model, owner.index_dim, plan=Slot.of(owner), phase=phase or ""))
                 is_packed_folded = (
                     is_fp8_packed
                     or long_row_bytes < int(owner.cache_row_elements) * BF16_BYTES
@@ -765,7 +783,7 @@ def _resolve_aliased_window_contract(
                     folded_bytes = _ceil_div(raw_block, DS_V41_FOLDED_GROUP_TOKENS) * DS_V41_FOLDED_ROW_BYTES
             alias_pages: list[int] = [
                 raw_block * int(packed_region_row_bytes(
-                    model, "window", sp.cache_row_elements, plan=sp, phase=phase,
+                    model, "window", sp.cache_row_elements, plan=Slot.of(sp), phase=phase,
                 ))
                 for sp in swa_plans[slot_idx::num_backings]
             ]
@@ -820,13 +838,13 @@ def _resolve_aliased_window_contract(
 
 
 def resolve_pool_allocator_contract(
-    model: Any,
+    model: ModelSpec,
     parallel: ParallelSpec,
     *,
-    block_size: int | None = None,
-    runtime: Any = None,
-    draft_kind: str | None = None,
-    query_tokens: int | None = None,
+    block_size: Slot[int] = EMPTY_SLOT,
+    runtime: Slot[Software] = EMPTY_SLOT,
+    draft_kind: Slot[str] = EMPTY_SLOT,
+    query_tokens: Slot[int] = EMPTY_SLOT,
     phase: str = "decode",
 ) -> PoolAllocatorContract:
     """Resolve one validated, mutually-exclusive ``PoolAllocatorContract`` for ``model``."""
@@ -835,14 +853,14 @@ def resolve_pool_allocator_contract(
     from mindie_agent.sim.catalog.speculative_state import resolve_speculative_proposals
 
     raw_block = int(
-        block_size if block_size is not None else (
-            getattr(runtime, "kv_block_size", 0) or DEFAULT_CACHE_BLOCK_SIZE
+        block_size.value if block_size.present else (
+            (runtime.value.kv_block_size if runtime.present else DEFAULT_CACHE_BLOCK_SIZE) or DEFAULT_CACHE_BLOCK_SIZE
         )
     )
     if raw_block <= 0:
         raise ModelingError(f"cache_pool_block_size_invalid:{raw_block}")
     regime = _detect_pool_regime(model)
-    pp = max(1, int(getattr(parallel, "pp", 1) or 1))
+    pp = max(1, int(parallel.pp or 1))
     if regime == REGIME_UNIFORM_INDEPENDENT:
         return PoolAllocatorContract(
             pool_regime=REGIME_UNIFORM_INDEPENDENT,
@@ -855,16 +873,18 @@ def resolve_pool_allocator_contract(
             private_bytes_per_block=0,
             local_slot_counts=(0,) * pp,
         )
-    stage_map = layer_stage_map(model, parallel, runtime)
+    stage_map = layer_stage_map(
+        model, parallel, runtime.value.pp_layer_partition.value_or(()) if runtime.present else (),
+    )
     if str(phase or "decode").strip().lower() == "prefill":
         proposals = 0
-    elif query_tokens is not None:
-        proposals = max(0, int(query_tokens) - 1)
+    elif query_tokens.present:
+        proposals = max(0, query_tokens.value - 1)
     else:
-        proposals = resolve_speculative_proposals(runtime, phase=phase)
+        proposals = resolve_speculative_proposals(runtime.value, phase=phase) if runtime.present else 0
     eff_draft = (
-        str(draft_kind).strip().lower()
-        if draft_kind is not None
+        draft_kind.value.strip().lower()
+        if draft_kind.present
         else _active_draft_kind(model, runtime)
     )
     if regime == REGIME_DUAL_PITCH_KPOOL_MAMBA:
@@ -884,14 +904,14 @@ def resolve_pool_allocator_contract(
 
 
 def _subsumed_and_outside_by_stage(
-    model: Any,
+    model: ModelSpec,
     parallel: ParallelSpec,
     contract: PoolAllocatorContract,
     *,
     sequence_tokens: int,
     num_requests: int,
-    runtime: Any,
-    query_tokens: int | None,
+    runtime: Slot[Software],
+    query_tokens: Slot[int],
     draft_kind: str,
     phase: str,
 ) -> tuple[tuple[int, ...], tuple[int, ...]]:
@@ -900,16 +920,19 @@ def _subsumed_and_outside_by_stage(
     from mindie_agent.sim.catalog.cache_draft import draft_cache_components
     from mindie_agent.sim.catalog.context_parallel import owned_positions
 
-    pp = max(1, int(getattr(parallel, "pp", 1) or 1))
+    pp = max(1, int(parallel.pp or 1))
     subsumed = [0] * pp
     outside_replay = [0] * pp
     if sequence_tokens <= 0 or num_requests <= 0:
         return tuple(subsumed), tuple(outside_replay)
-    stage_map = layer_stage_map(model, parallel, runtime)
+    stage_map = layer_stage_map(
+        model, parallel, runtime.value.pp_layer_partition.value_or(()) if runtime.present else (),
+    )
     sub_layers = set(contract.subsumed_layers)
     sub_comps = set(contract.subsumed_components)
     shard_qsa = contract.pool_regime == REGIME_SHARED_SLAB_PRIVATE_AUX and contract.context_shards > 1
-    qsa_parallel = replace(parallel, cp=1, dcp=1, pcp=1, cp_plan="none") if shard_qsa else parallel
+    qsa_parallel = ParallelSpec.from_mapping({**parallel.to_dict(), "cp": 1, "dcp": 1, "pcp": 1, "cp_plan": "none",
+                                                       "prefill_cp_plan": "none", "decode_cp_plan": "none"}) if shard_qsa else parallel
     qsa_rows = owned_positions(
         0, sequence_tokens - 1, contract.context_shards, contract.normalized_block_size, 0,
     ) if shard_qsa else sequence_tokens
@@ -920,7 +943,7 @@ def _subsumed_and_outside_by_stage(
             model, lp, qsa_parallel if qsa else parallel, qsa_rows if qsa else sequence_tokens,
             capacity_padded=True,
             interleave=contract.normalized_block_size,
-            block_size=contract.normalized_block_size,
+            block_size=Slot.of(contract.normalized_block_size),
             runtime=runtime,
             query_tokens=query_tokens,
             phase=phase,
@@ -934,7 +957,8 @@ def _subsumed_and_outside_by_stage(
     if contract.subsumed_draft_kv and draft_kind:
         d_comps = draft_cache_components(
             model, parallel, draft_kind=draft_kind, sequence_tokens=sequence_tokens,
-            runtime=runtime, capacity_padded=True, query_tokens=query_tokens, phase=phase,
+            runtime=runtime, capacity_padded=True,
+            query_tokens=query_tokens, phase=phase,
         )
         subsumed[-1] += int(math.ceil(float(d_comps.get("draft_kv", 0.0)))) * num_requests
     return tuple(subsumed), tuple(outside_replay)
@@ -950,7 +974,7 @@ def _eval_kpool_mamba_receipt(
     outside_replay: tuple[int, ...],
 ) -> HybridPoolReceipt:
     pp = len(contract.local_slot_counts)
-    dcp = max(1, int(getattr(parallel, "cp", 1) or 1))
+    dcp = max(1, int(parallel.cp or 1))
     n_full = _ceil_div(seq, contract.normalized_block_size * dcp)
     n_tail = 1
     g_mamba_max = max(contract.mamba_group_counts, default=0)
@@ -1091,15 +1115,15 @@ def _eval_aliased_window_receipt(
 
 
 def evaluate_hybrid_pool_receipt(
-    model: Any,
+    model: ModelSpec,
     parallel: ParallelSpec,
     sequence_tokens: int,
     *,
     num_requests: int = 1,
-    block_size: int | None = None,
-    runtime: Any = None,
-    draft_kind: str | None = None,
-    query_tokens: int | None = None,
+    block_size: Slot[int] = EMPTY_SLOT,
+    runtime: Slot[Software] = EMPTY_SLOT,
+    draft_kind: Slot[str] = EMPTY_SLOT,
+    query_tokens: Slot[int] = EMPTY_SLOT,
     phase: str = "decode",
 ) -> HybridPoolReceipt:
     """Evaluate exact integer per-stage physical bytes for a hybrid block pool."""
@@ -1107,15 +1131,15 @@ def evaluate_hybrid_pool_receipt(
 
     seq = max(0, int(sequence_tokens))
     reqs = max(0, int(num_requests))
-    pp = max(1, int(getattr(parallel, "pp", 1) or 1))
+    pp = max(1, int(parallel.pp or 1))
     eff_draft = (
-        str(draft_kind).strip().lower()
-        if draft_kind is not None
+        draft_kind.value.strip().lower()
+        if draft_kind.present
         else _active_draft_kind(model, runtime)
     )
     contract = resolve_pool_allocator_contract(
         model, parallel, block_size=block_size, runtime=runtime,
-        draft_kind=eff_draft, query_tokens=query_tokens, phase=phase,
+        draft_kind=Slot.of(eff_draft or ""), query_tokens=query_tokens, phase=phase,
     )
     if contract.pool_regime == REGIME_UNIFORM_INDEPENDENT or seq <= 0 or reqs <= 0:
         zeros = (0,) * pp

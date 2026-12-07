@@ -9,18 +9,12 @@
 # See the Mulan PSL v2 for more details.
 
 import json
-import urllib.parse
 from pathlib import Path
 from pathlib import Path as _ArchivePath
 
-import pytest
 import pytest as _archive_pytest
-
 from mindie_agent.profiler.capture.thermal_guard import (
     TELEMETRY_REVIEW_SCHEMA,
-    TelemetryClient,
-    TelemetryFetchError,
-    fetch_telemetry_window,
     review_telemetry_window,
 )
 
@@ -221,116 +215,6 @@ def test_non_mapping_window_returns_no_data():
     assert result["conclusive"] is False
 
 
-class _FakeResponse:
-    def __init__(self, body, status=200):
-        self.body = body if isinstance(body, bytes) else body.encode("utf-8")
-        self.status = status
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc, tb):
-        return False
-
-    def read(self, size):
-        return self.body[:size]
-
-
-def test_client_issues_one_bounded_read_only_get():
-    calls = []
-    payload = _window()
-
-    def opener(request, timeout):
-        calls.append((request, timeout))
-        return _FakeResponse(json.dumps(payload))
-
-    result = fetch_telemetry_window(
-        "http://127.0.0.1:8899/base",
-        "a3-165",
-        [1, 0, 1],
-        1_000,
-        2_000,
-        timeout=2.5,
-        opener=opener,
-    )
-
-    assert result == payload
-    assert len(calls) == 1
-    request, timeout = calls[0]
-    assert timeout == 2.5
-    assert request.get_method() == "GET"
-    parsed = urllib.parse.urlsplit(request.full_url)
-    assert parsed.path == "/base/api/agent/telemetry-window"
-    query = urllib.parse.parse_qs(parsed.query)
-    assert query["host"] == ["a3-165"]
-    assert query["devices"] == ["0,1"]
-    assert query["start_ts"] == ["1000"]
-    assert query["end_ts"] == ["2000"]
-
-
-def test_client_does_not_retry():
-    calls = []
-
-    def opener(request, timeout):
-        calls.append(request)
-        raise OSError("connection refused")
-
-    client = TelemetryClient("http://127.0.0.1:8899", timeout=1.0, opener=opener)
-    with pytest.raises(TelemetryFetchError):
-        client.fetch_window("a3-165", [0], 1_000, 2_000)
-    assert len(calls) == 1
-
-
-def test_client_rejects_unbounded_timeout():
-    with pytest.raises(ValueError):
-        TelemetryClient("http://127.0.0.1:8899", timeout=31.0)
-    with pytest.raises(ValueError):
-        TelemetryClient("http://127.0.0.1:8899", timeout=0)
-
-
-def test_client_bounds_response_size():
-    client = TelemetryClient(
-        "http://127.0.0.1:8899",
-        timeout=1.0,
-        max_response_bytes=8,
-        opener=lambda request, timeout: _FakeResponse(b"{" + b"x" * 20 + b"}"),
-    )
-    with pytest.raises(TelemetryFetchError):
-        client.fetch_window("a3-165", [0], 1_000, 2_000)
-
-
-def test_client_rejects_http_error_and_invalid_json():
-    failing = TelemetryClient(
-        "http://127.0.0.1:8899",
-        timeout=1.0,
-        opener=lambda request, timeout: _FakeResponse(b"{}", status=503),
-    )
-    with pytest.raises(TelemetryFetchError):
-        failing.fetch_window("a3-165", [0], 1_000, 2_000)
-
-    invalid = TelemetryClient(
-        "http://127.0.0.1:8899",
-        timeout=1.0,
-        opener=lambda request, timeout: _FakeResponse(b"not json"),
-    )
-    with pytest.raises(TelemetryFetchError):
-        invalid.fetch_window("a3-165", [0], 1_000, 2_000)
-
-
-def test_fetch_and_review_uses_explicit_window_identity():
-    payload = _window()
-
-    def opener(request, timeout):
-        return _FakeResponse(json.dumps(payload))
-
-    client = TelemetryClient("http://127.0.0.1:8899", timeout=1.0, opener=opener)
-    result = client.fetch_and_review("a3-165", [0], 1_000, 2_000)
-
-    assert result["status"] == "no_throttling_observed"
-    assert result["window"]["host"] == "a3-165"
-    assert result["window"]["devices"] == [0]
-
-
 def test_invalid_throttle_type_is_inconclusive():
     result = _review(_window(throttling_detected="false"))
 
@@ -344,11 +228,6 @@ def test_invalid_measurement_limitations_field_is_inconclusive():
 
     assert result["status"] == "inconclusive"
     assert "measurement_limitations_invalid" in _codes(result)
-
-
-def test_client_rejects_base_url_query():
-    with pytest.raises(ValueError):
-        TelemetryClient("http://127.0.0.1:8899/base?token=secret", timeout=1.0)
 
 
 def test_missing_power_signal_blocks_negative_verdict():

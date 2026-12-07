@@ -21,21 +21,27 @@
 """
 from __future__ import annotations
 
+import json
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
-from hashlib import sha256
-import json
 from pathlib import Path
 from typing import Any
 
-from .accounting import merge_intervals
 from mindie_agent.profiler.sources.events import ProfilerUsageError
+
+from .accounting import merge_intervals
 from .structure_cohorts import CohortAccumulator
 from .structure_native_calls import (
-    NativeCallGlobalTracker, NativeCallWindowTracker, OperatorCorrespondenceAccumulator,
-    _seal_digest, _snapshot_structure_carrier, conflicted_comm_raw_identities,
-    resolve_implementation_correspondence, verify_and_snapshot_structure, verify_graph_id,
+    NativeCallGlobalTracker,
+    NativeCallWindowTracker,
+    OperatorCorrespondenceAccumulator,
+    _snapshot_structure_carrier,
+    conflicted_comm_raw_identities,
+    resolve_implementation_correspondence,
+    verify_and_snapshot_structure,
+    verify_graph_id,
 )
+from .structure_native_calls import _seal_digest as _seal_digest
 from .structure_subgraphs import StructureTargetError, StructureTargets
 
 SCHEMA = "mindie-profile-structure-mapping/1"
@@ -48,7 +54,7 @@ def _read_raw_mapping(value, schema):
         if path.stat().st_size > MAX_METADATA_BYTES:
             raise ProfilerUsageError(f"{path}: structure metadata exceeds 32 MiB")
         try:
-            with path.open(encoding="utf-8") as stream:
+            with path.open(encoding="utf-8-sig") as stream:
                 value = json.load(stream)
         except (ValueError, UnicodeError) as exc:
             raise ProfilerUsageError(f"{path}: invalid structure metadata: {exc}") from exc
@@ -357,8 +363,8 @@ class StructureMapper:
         return scopes, evidence
 
     def _match(self, event, observation, source_key):
-        from mindie_agent.profiler.sources.normalized import row_from_event
         from mindie_agent.contracts.signatures import observed_contract
+        from mindie_agent.profiler.sources.normalized import row_from_event
 
         row = row_from_event(event, source=observation.source.path)
         contract = observed_contract(row)
@@ -441,8 +447,8 @@ class StructureMapper:
                                else "repeated_tensor_contract"),
                     "detail": "Tensor matches need independent evidence of the module occurrence."}
         if contract is None:
-            from mindie_agent.profiler.sources.normalized import row_from_event
             from mindie_agent.contracts.signatures import observed_contract_diagnostic
+            from mindie_agent.profiler.sources.normalized import row_from_event
 
             return observed_contract_diagnostic(row_from_event(event))
         key = (_freeze(contract), observation.rank_id)
@@ -644,16 +650,19 @@ class StructureMapper:
                 scopes = self.target_index.enclosing_scopes(ids, fields)
                 for scope in scopes:
                     record = target.setdefault(scope, {
-                        **dict(zip(fields, scope)), "event_count": 0,
+                        **dict(zip(fields, scope, strict=True)), "event_count": 0,
                         "_intervals": [], "activity_sum_ns": 0,
                     })
                     record["event_count"] += 1
                     record["_intervals"].append(interval)
                     record["activity_sum_ns"] += interval[1] - interval[0]
             if len(self.sample) < self.mapping_limit:
-                from mindie_agent.profiler.sources.normalized import row_from_event
+                from mindie_agent.contracts.signatures import (
+                    NATIVE_BODY_TYPES,
+                    observed_contract_scope,
+                )
                 from mindie_agent.profiler.abi.native_tensor_abi import native_tensor_contract
-                from mindie_agent.contracts.signatures import NATIVE_BODY_TYPES, observed_contract_scope
+                from mindie_agent.profiler.sources.normalized import row_from_event
 
                 normalized = row_from_event(event)
                 retain_native = (event.op_type in NATIVE_BODY_TYPES

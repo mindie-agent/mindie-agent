@@ -33,27 +33,38 @@
 from __future__ import annotations
 
 import csv
+import math
 import os
 import re
 import sqlite3
 import stat
 import time
+from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from decimal import DecimalException
-from itertools import islice, pairwise
-from statistics import median
 from pathlib import Path
-from typing import Any, Callable, Iterable, Sequence
+from typing import Any, TypeVar
 
-from mindie_agent.profiler.sources.events import ProfilerError, ProfilerQueryError, ProfilerSchemaError, ProfilerUsageError, Window
+from mindie_agent.core.trace_structure import LayerTiming, StepMarker, detect_structure
+from mindie_agent.profiler.sources.events import (
+    ProfilerError,
+    ProfilerQueryError,
+    ProfilerSchemaError,
+    ProfilerUsageError,
+    QueryStats,
+    StructureScan,
+    Window,
+    structure_event,
+)
 from mindie_agent.profiler.sources.sources_csv import CsvSource, probe_csv
-from mindie_agent.profiler.sources.sources_db_schema import _timing_span
-from mindie_agent.profiler.sources.sql import open_readonly
-from .inventory import _native_windows, inventory_profile
-from .segment import RankSource, chrome_event, chrome_step_windows, iter_chrome_rows
-from .scene_detector import STEADY, SteadyStateConfig, StepSample, detect_steady_window
 from mindie_agent.profiler.sources.sources_trace_stream import _ns_from_us
+from mindie_agent.profiler.sources.sql import open_readonly
+
+from .classify import classify_ordered, model_block
+from .inventory import _native_windows, inventory_profile
+from .scene_detector import STEADY, SteadyStateConfig, StepSample, detect_steady_window
+from .segment import RankSource, chrome_step_windows
 
 MAX_AUTO_STEPS = 8
 STEADY_TOLERANCE = 0.10
@@ -61,6 +72,14 @@ _AUTO_PROBE_TIMEOUT_S = 1.0
 _STEP_COLUMNS = ("Step ID", "Step", "step_id", "step")
 _STEP_START_COLUMNS = ("Step Start Time(us)", "Start Time(us)", "start_us")
 _STAGE_COLUMNS = ("Stage(us)", "Stage", "Stage Time(us)")
+_CANN_SUMMARY_METRICS = (
+    "Computing", "Communication(Not Overlapped)", "Overlapped", "Communication",
+    "Free", "Stage", "Bubble", "Communication(Not Overlapped and Exclude Receive)", "Preparing",
+)
+_NATIVE_MARKER_LIMIT = 20_000
+
+
+_MAX_EXPLICIT_ANALYZE_JOBS = 64
 
 
 def _resolve_jobs(jobs: int | None, count: int) -> int:
@@ -68,239 +87,21 @@ def _resolve_jobs(jobs: int | None, count: int) -> int:
         return 1 if count <= 1 else max(1, min(count, os.cpu_count() or 4, 8))
     if isinstance(jobs, bool) or not isinstance(jobs, int) or jobs < 1:
         raise ProfilerUsageError("jobs must be a positive integer")
-    return jobs
+    return max(1, min(jobs, max(1, count), _MAX_EXPLICIT_ANALYZE_JOBS))
 
 
 class NoAutoStepWindows(ProfilerUsageError):
     """The source is readable but provides no common defensible step windows."""
 
 
-def _cadence_windows(spans):
-    ordered = sorted(spans)
-    if len(ordered) < 9:
-        return []
-    cursor = ordered[0][1]
-    gaps = []
-    for index, (start, end) in enumerate(ordered[1:], 1):
-        if start > cursor:
-            gaps.append((index, start - cursor))
-        cursor = max(cursor, end)
-    typical = median(right - left for left, right in ordered)
-    if gaps:
-        typical = max(typical, median(gap for _, gap in gaps))
-    def _segment(threshold_ns: float, *, trimmed: bool) -> list[dict[str, Any]]:
-        cuts = [index for index, gap in gaps if gap >= threshold_ns]
-        bounds = [0, *cuts, len(ordered)]
-        counts = [right - left for left, right in pairwise(bounds)]
-        if len(counts) < 3 or min(counts) < 2:
-            return []
-        if not trimmed and max(counts) > 1.25 * min(counts):
-            return []
-        if trimmed:
-            sorted_c = sorted(counts)
-            mid_c = sorted_c[len(sorted_c) // 6 : max(len(sorted_c) // 6 + 2, 5 * len(sorted_c) // 6)]
-            if min(mid_c) < 2 or max(mid_c) > 1.35 * min(mid_c):
-                return []
-        spans_by_step = [(ordered[left][0], max(end for _, end in ordered[left:right]))
-                         for left, right in pairwise(bounds)]
-        period = [second[0] - first[0] for first, second in pairwise(spans_by_step)]
-        if not trimmed and max(period) > 1.25 * min(period):
-            return []
-        if trimmed:
-            sorted_p = sorted(period)
-            mid_p = sorted_p[len(sorted_p) // 6 : max(len(sorted_p) // 6 + 2, 5 * len(sorted_p) // 6)]
-            if min(mid_p) <= 0 or max(mid_p) > 1.45 * min(mid_p):
-                return []
-        return [{"source_table": "kernel_cadence_sync_gap", "step": index, "start_ns": start,
-                 "end_ns": end, "duration_ms": (end - start) / 1_000_000}
-                for index, (start, end) in enumerate(spans_by_step)]
-
-    for threshold, trimmed in (
-        (typical * 6, False),
-        (max(typical * 3, 25_000), True),
-        (max(typical * 25, 250_000), True),
-        (max(typical * 100, 1_500_000), True),
-        (max(typical * 300, 8_000_000), True),
-    ):
-        found = _segment(threshold, trimmed=trimmed)
-        if found:
-            return found
-    return []
-
-
-
-_MISSING_OP_TOKENS = frozenset({"", "n/a", "na", "none", "null", "unknown", "-"})
-
-
-def _op_token(op_type: str | None, name: str | None) -> str:
-    op_text = (op_type or "").strip()
-    if op_text.lower() in _MISSING_OP_TOKENS:
-        op_text = ""
-    raw = (op_text or (name or "").strip()).lower()
-    if not raw:
-        return ""
-    for prefix in ("aclnnop", "aclnn"):
-        if raw.startswith(prefix):
-            raw = raw[len(prefix):]
-    return raw.split("_", 1)[0][:32]
-
-
-def _op_period_windows(samples: Sequence[tuple[int, int, str]]) -> list[dict[str, Any]]:
-    """Detect repeating step boundaries from ordered operator periodicity when gaps overlap."""
-    ordered = sorted(samples, key=lambda item: (item[0], item[1]))
-    n = len(ordered)
-    if n < 32:
-        return []
-    tokens = [item[2] for item in ordered]
-    from collections import Counter
-
-    positions: dict[str, list[int]] = {}
-    for idx, tok in enumerate(tokens):
-        if tok:
-            positions.setdefault(tok, []).append(idx)
-
-    max_freq = max(4, n // 8)
-    anchor_cands = [pos for pos in positions.values() if 5 <= len(pos) <= max_freq]
-    anchor_cands.sort(key=len)
-
-    best_windows: list[dict[str, Any]] = []
-    best_score: tuple[bool, int, int] = (False, 0, 0)
-    seen_strides: set[int] = set()
-
-    for pos in anchor_cands[:16]:
-        raw_deltas = [pos[i] - pos[i - 1] for i in range(1, len(pos)) if pos[i] - pos[i - 1] >= 8]
-        if len(raw_deltas) < 4:
-            continue
-        stride = int(median(raw_deltas))
-        if stride < 8 or stride > n // 4 or stride in seen_strides:
-            continue
-        seen_strides.add(stride)
-
-        chain = [pos[0]]
-        for idx in pos[1:]:
-            gap_ops = idx - chain[-1]
-            if 0.80 * stride <= gap_ops <= 1.25 * stride:
-                chain.append(idx)
-            elif gap_ops > 1.25 * stride:
-                if len(chain) >= 5:
-                    break
-                chain = [idx]
-        if len(chain) < 5:
-            continue
-        bounds = [(chain[i], chain[i + 1]) for i in range(len(chain) - 1)]
-        if chain[0] >= int(0.85 * stride):
-            bounds.insert(0, (max(0, chain[0] - stride), chain[0]))
-        if n - chain[-1] >= int(0.85 * stride):
-            bounds.append((chain[-1], min(n, chain[-1] + stride)))
-
-        ref_left, ref_right = bounds[len(bounds) // 2]
-        ref_counts = Counter(tokens[ref_left:ref_right])
-        ref_total = max(1, ref_right - ref_left)
-        kept: list[tuple[int, int]] = []
-        for left, right in bounds:
-            cur_counts = Counter(tokens[left:right])
-            overlap = sum(min(ref_counts[k], cur_counts[k]) for k in ref_counts)
-            if overlap >= 0.80 * ref_total:
-                kept.append((left, right))
-        if len(kept) < 4:
-            continue
-        durs = sorted(
-            max(0, max(item[1] for item in ordered[left:right]) - ordered[left][0])
-            for left, right in kept
-        )
-        mid_d = durs[len(durs) // 6 : max(len(durs) // 6 + 2, 5 * len(durs) // 6)]
-        if not mid_d or min(mid_d) <= 0 or max(mid_d) > 1.50 * min(mid_d):
-            continue
-        coverage = sum(right - left for left, right in kept)
-        if coverage < 0.35 * n:
-            continue
-        # Prefer the coarsest (outer step) period once coverage explains >=75% of the stream.
-        score = (coverage >= 0.75 * n, stride, coverage)
-        if score > best_score:
-            best_score = score
-            best_windows = [
-                {
-                    "source_table": "kernel_cadence_op_period",
-                    "step": idx,
-                    "start_ns": ordered[left][0],
-                    "end_ns": max(item[1] for item in ordered[left:right]),
-                    "duration_ms": (
-                        max(item[1] for item in ordered[left:right]) - ordered[left][0]
-                    ) / 1_000_000,
-                }
-                for idx, (left, right) in enumerate(kept)
-            ]
-    return best_windows
-
-
-def _db_op_period_windows(
-    con: sqlite3.Connection, tables: set[str], cap: int,
-) -> list[dict[str, Any]]:
-    if "TASK" not in tables or "COMPUTE_TASK_INFO" not in tables:
-        return []
-    task_cols = {str(row[1]) for row in con.execute("PRAGMA table_info(TASK)")}
-    compute_cols = {str(row[1]) for row in con.execute("PRAGMA table_info(COMPUTE_TASK_INFO)")}
-    if not {"startNs", "endNs", "globalTaskId"} <= task_cols or "globalTaskId" not in compute_cols:
-        return []
-    has_strings = "STRING_IDS" in tables
-    joins = ["LEFT JOIN COMPUTE_TASK_INFO AS c ON c.globalTaskId = t.globalTaskId"]
-    if has_strings and "opType" in compute_cols:
-        joins.append("LEFT JOIN STRING_IDS AS so ON typeof(c.opType) = 'integer' AND so.id = c.opType")
-        op_expr = "COALESCE(so.value, CAST(c.opType AS TEXT), '')"
-    elif "opType" in compute_cols:
-        op_expr = "COALESCE(CAST(c.opType AS TEXT), '')"
-    else:
-        op_expr = "''"
-    if has_strings and "name" in compute_cols:
-        joins.append("LEFT JOIN STRING_IDS AS sn ON typeof(c.name) = 'integer' AND sn.id = c.name")
-        name_expr = "COALESCE(sn.value, CAST(c.name AS TEXT), '')"
-    elif "name" in compute_cols:
-        name_expr = "COALESCE(CAST(c.name AS TEXT), '')"
-    else:
-        name_expr = "''"
-    sql = (
-        f"SELECT t.startNs, t.endNs, {op_expr}, {name_expr} "
-        f"FROM TASK AS t {' '.join(joins)} ORDER BY t.startNs LIMIT ?"
-    )
-    samples: list[tuple[int, int, str]] = []
-    for start_raw, end_raw, op_type, name in con.execute(sql, (cap,)):
-        span = _timing_span(start_raw, end_raw)
-        if span is not None:
-            samples.append((span[0], span[1], _op_token(str(op_type or ""), str(name or ""))))
-    return _op_period_windows(samples)
-
-
-def _native_windows_for_source(source: RankSource, *, timeout_s: float) -> tuple[list[dict[str, Any]], str]:
-    deadline = time.perf_counter() + timeout_s
-    cap = 32_768
-
-    def _csv_cadence_windows() -> tuple[list[dict[str, Any]], str]:
-        csv_path = getattr(source, "csv_path", None)
-        if csv_path:
-            csv_source = CsvSource(probe_csv(csv_path), rank_id=source.rank_id, rank_index=source.rank_index)
-            with closing(csv_source.iter_events(timeout_s=timeout_s)) as events:
-                raw_events = list(islice(events, cap))
-            wins = _cadence_windows((event.start_ns, event.end_ns) for event in raw_events)
-            if wins:
-                return wins, "kernel_cadence_sync_gap"
-            op_wins = _op_period_windows([
-                (event.start_ns, event.end_ns, _op_token(event.op_type, event.name))
-                for event in raw_events
-            ])
-            if op_wins:
-                return op_wins, "kernel_cadence_op_period"
-        return [], "step_trace_time.csv"
-
+def _native_windows_for_source(
+    source: RankSource, *, timeout_s: float,
+) -> tuple[list[dict[str, Any]], str]:
     if source.kind == "db" and source.db_path:
         with closing(open_readonly(source.db_path, timeout_s=timeout_s, allow_pragma=True)) as con:
             try:
                 tables = {row[0] for row in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-                windows, _ = _native_windows(con, tables)
-                if not windows and "TASK" in tables:
-                    spans = con.execute("SELECT startNs, endNs FROM TASK ORDER BY startNs LIMIT ?", (cap,))
-                    windows = _cadence_windows(span for row in spans if (span := _timing_span(*row)))
-                if not windows and "TASK" in tables:
-                    windows = _db_op_period_windows(con, tables, cap)
+                windows, _ = _native_windows(con, tables, limit=_NATIVE_MARKER_LIMIT)
             except ProfilerSchemaError as exc:
                 raise ProfilerSchemaError(f"{source.db_path}: {exc}") from exc
             except sqlite3.Error as exc:
@@ -311,35 +112,50 @@ def _native_windows_for_source(source: RankSource, *, timeout_s: float) -> tuple
             return windows, "+".join(tables_used) or "STEP_TIME"
         return [], "STEP_TIME"
     if source.kind == "trace":
-        windows = list(chrome_step_windows(source.trace_path, timeout_s=timeout_s, max_rows=5_000_000))
-        if windows:
-            return windows, "ProfilerStep#"
-        remaining = deadline - time.perf_counter()
-        if remaining <= 0:
-            raise ProfilerQueryError("auto-step Chrome trace probe exceeded its query budget")
-        rows = iter_chrome_rows(source.trace_path, timeout_s=remaining, max_rows=5_000_000)
-        with closing(rows):
-            events = (chrome_event(source, index, row) for index, row in rows)
-            raw_events = list(islice((event for event in events if event is not None), cap))
-        wins = _cadence_windows((event.start_ns, event.end_ns) for event in raw_events)
-        if wins:
-            return wins, "kernel_cadence_sync_gap"
-        op_wins = _op_period_windows([
-            (event.start_ns, event.end_ns, _op_token(event.op_type, event.name))
-            for event in raw_events
-        ])
-        if op_wins:
-            return op_wins, "kernel_cadence_op_period"
-        return [], "kernel_cadence_sync_gap"
-    if source.kind != "csv":
-        return [], "unavailable"
+        with closing(chrome_step_windows(source.trace_path, timeout_s=timeout_s, max_rows=5_000_000)) as steps:
+            windows = []
+            for step in steps:
+                if len(windows) == _NATIVE_MARKER_LIMIT:
+                    raise ProfilerQueryError("Chrome step marker row budget exceeded")
+                windows.append(step)
+        return windows, "ProfilerStep#"
+    if source.kind == "csv":
+        rows, _ = _csv_step_markers(source, timeout_s=timeout_s)
+        return rows, "step_trace_time.csv"
+    return [], "unavailable"
+
+
+def _cann_summary_row(row: dict, path: Path, line: int) -> dict[str, Any]:
+    if None in row or any(value is None for value in row.values()):
+        raise ProfilerSchemaError(f"{path}: row {line}: invalid CANN step summary row")
+    metrics = {}
+    for column in _CANN_SUMMARY_METRICS:
+        raw = row.get(column, "").strip()
+        if not raw:
+            continue
+        try:
+            number = float(raw)
+        except ValueError as exc:
+            raise ProfilerSchemaError(f"{path}: row {line}: invalid {column} metric") from exc
+        if not math.isfinite(number):
+            raise ProfilerSchemaError(f"{path}: row {line}: non-finite {column} metric")
+        metrics[column] = number
+    return {"device_id": row["Device_id"].strip() or None, "step_label": row["Step"].strip() or None,
+            "metrics_us": metrics}
+
+
+def _csv_step_markers(source: RankSource, *, timeout_s: float) -> tuple[list[dict], list[dict]]:
+    deadline = time.perf_counter() + timeout_s
     rank_dir = Path(source.rank_dir)
-    path = rank_dir / "step_trace_time.csv"
+    csv_dir = Path(source.csv_path).parent if source.csv_path else rank_dir
+    path = csv_dir / "step_trace_time.csv"
     try:
         try:
             path.lstat()
         except FileNotFoundError:
-            candidates = sorted(rank_dir.glob("step_trace_time*.csv"))
+            candidates = sorted(csv_dir.glob("step_trace_time*.csv"))
+            if not candidates and csv_dir != rank_dir:
+                candidates = sorted(rank_dir.glob("step_trace_time*.csv"))
             if not candidates:
                 candidates = sorted((rank_dir / "mindstudio_profiler_output").glob("step_trace_time*.csv"))
             path = candidates[-1] if candidates else None
@@ -350,21 +166,31 @@ def _native_windows_for_source(source: RankSource, *, timeout_s: float) -> tuple
     except OSError as exc:
         raise ProfilerSchemaError(f"{path}: row 1: cannot inspect step marker: {exc}") from exc
     if path is None:
-        return _csv_cadence_windows()
+        return [], []
     rows: list[dict[str, Any]] = []
+    summaries: list[dict[str, Any]] = []
     reader = None
     try:
         with path.open(encoding="utf-8-sig", newline="") as handle:
             reader = csv.DictReader(handle, strict=True)
             header = reader.fieldnames or []
             columns = (_STEP_COLUMNS, _STEP_START_COLUMNS, _STAGE_COLUMNS)
-            if len(header) != len(set(header)) or any(not set(group).intersection(header) for group in columns):
+            summary_only = (
+                {"Device_id", "Step", "Computing", "Stage"} <= set(header)
+                and not set(_STEP_START_COLUMNS).intersection(header)
+            )
+            if len(header) != len(set(header)) or (
+                not summary_only and any(not set(group).intersection(header) for group in columns)
+            ):
                 raise ProfilerSchemaError(f"{path}: row 1: invalid step marker header")
             for index, row in enumerate(reader):
                 if index % 1024 == 0 and time.perf_counter() >= deadline:
                     raise ProfilerQueryError("step_trace_time.csv probe exceeded its query budget")
-                if index >= 20_000:
+                if index >= _NATIVE_MARKER_LIMIT:
                     raise ProfilerQueryError(f"{path}: step marker row budget 20000 exceeded")
+                if summary_only:
+                    summaries.append(_cann_summary_row(row, path, reader.line_num))
+                    continue
                 step_text = next((row[name].strip() for name in _STEP_COLUMNS
                                   if isinstance(row.get(name), str) and row[name].strip()), None)
                 stage = next((row[name].strip() for name in _STAGE_COLUMNS
@@ -393,9 +219,9 @@ def _native_windows_for_source(source: RankSource, *, timeout_s: float) -> tuple
         raise
     except (OSError, UnicodeError, csv.Error) as exc:
         raise ProfilerSchemaError(f"{path}: row {max(1, reader.line_num) if reader else 1}: {exc}") from exc
-    if not rows:
+    if not rows and not summaries:
         raise ProfilerSchemaError(f"{path}: row 1: step marker file contains no data rows")
-    return rows, "step_trace_time.csv"
+    return rows, summaries
 
 
 def _steps_by_id(windows: Iterable[dict[str, Any]]) -> dict[int, dict[str, Any]]:
@@ -447,46 +273,127 @@ def select_steps(
     return ordered[:1], "native_step_auto_single", [], limitations
 
 
+
+def _probe_csv_structure(
+    source: RankSource, markers: Sequence[StepMarker], *, timeout_s: float, max_rows: int,
+) -> StructureScan:
+    schema = probe_csv(source.csv_path)
+    scan = CsvSource(schema, rank_id=source.rank_id, rank_index=source.rank_index)
+    stats = QueryStats(source.rank_id, "structure_probe", budget=max_rows)
+    timings: list[LayerTiming] = []
+    # Structure projection uses timing, operator identity and tensor geometry.
+    with closing(scan.iter_events(
+        max_rows=max_rows, timeout_s=timeout_s, stats=stats, _retain_evidence=lambda: False,
+    )) as events:
+        rows = (
+            structure_event(event, index, block="FFN" if event.in_ffn_pattern else model_block(event.block))
+            for index, event in enumerate(classify_ordered(events))
+        )
+        structure = detect_structure(rows, markers, layer_timings=timings)
+    return StructureScan(structure, tuple(timings))
+
+
 def resolve_auto_step_windows(
     root: str | Path, sources: Sequence[RankSource], *,
     max_steps: int = MAX_AUTO_STEPS, timeout_s: float = 5.0,
+    csv_timeout_s: float | None = None,
+    max_rows: int = 1_000_000, capture_structure: dict[str, StructureScan] | None = None,
+    jobs: int | None = None,
 ) -> tuple[dict[str, list[Window]], dict[str, Any]]:
-    """Resolve one local-clock window list per rank for common native step IDs."""
+    """Resolve local-clock windows from native steps or complete primary forwards."""
     if not sources:
         raise ProfilerUsageError("auto-step requires at least one discovered rank source")
     per_rank: dict[str, dict[int, dict[str, Any]]] = {}
     table_by_rank: dict[str, str] = {}
-    deadline = time.perf_counter() + max(0.1, float(timeout_s)) * max(1, len(sources))
-    for source in sources:
-        if time.perf_counter() > deadline:
-            raise ProfilerUsageError("auto-step native marker discovery exceeded the query budget")
-        windows, table = _native_windows_for_source(
-            source, timeout_s=max(0.1, float(timeout_s)))
-        per_rank[source.rank_id] = _steps_by_id(windows)
-        table_by_rank[source.rank_id] = table
+    summaries_by_rank: dict[str, list[dict]] = {}
+    forward_windows: dict[str, list[Window]] = {}
+    capture_steps: set[int] = set()
+    csv_budget = timeout_s if csv_timeout_s is None else csv_timeout_s
+    resolved_jobs = _resolve_jobs(jobs, len(sources))
+    wave_budget = max(csv_budget if source.kind == "csv" else timeout_s for source in sources)
+    deadline = time.perf_counter() + math.ceil(len(sources) / resolved_jobs) * wave_budget
+    collect_structure = capture_structure is not None
+
+    def _probe_source(source: RankSource) -> tuple[
+        str, list[dict[str, Any]], str, list[dict], StructureScan | None, list[Window] | None,
+    ]:
+        rank_deadline = deadline
+        if source.kind != "csv":
+            rank_deadline = min(deadline, time.perf_counter() + timeout_s)
+
+        def remaining() -> float:
+            left = rank_deadline - time.perf_counter()
+            if left <= 0:
+                raise ProfilerQueryError("auto-step native marker discovery exceeded the query budget")
+            return left
+
+        summaries: list[dict] = []
+        scan = None
+        forward_win = None
+        if source.kind == "csv":
+            windows, summaries = _csv_step_markers(source, timeout_s=min(csv_budget, remaining()))
+            table = "step_trace_time.csv"
+            if source.csv_path and (not windows or collect_structure):
+                scan = _probe_csv_structure(source, _step_markers(windows), max_rows=max_rows, timeout_s=remaining())
+                result = scan.structure
+                if not windows and result.complete_forward_count:
+                    primary = result.components[0]
+                    measured = [
+                        forward for forward in result.forwards
+                        if forward.complete and forward.component == primary.component
+                        and forward.layer_count == primary.layer_count
+                    ]
+                    if len(measured) > 1:
+                        measured = measured[1:]
+                    forward_win = [
+                        Window(item.start_ns, item.end_ns, label=f"forward={index}", source="measured_forward")
+                        for index, item in enumerate(measured[:max_steps], 1)
+                    ]
+                elif not windows and summaries:
+                    forward_win = []
+        else:
+            windows, table = _native_windows_for_source(source, timeout_s=remaining())
+        remaining()
+        return source.rank_id, windows, table, summaries, scan, forward_win
+
+    for rank_id, windows, table, summaries, scan, forward_win in parallel_map(sources, _probe_source, jobs=jobs):
+        if summaries:
+            summaries_by_rank[rank_id] = summaries
+        if capture_structure is not None and scan is not None:
+            capture_structure[rank_id] = scan
+        if forward_win is not None:
+            forward_windows[rank_id] = forward_win
+        per_rank[rank_id] = _steps_by_id(windows)
+        capture_steps.update(per_rank[rank_id])
+        table_by_rank[rank_id] = table
     common = set.intersection(*(set(items) for items in per_rank.values())) if per_rank else set()
-    cadence_tables = {table for table in table_by_rank.values() if table.startswith("kernel_cadence")}
-    if cadence_tables and (len(cadence_tables) != 1 or len(set(table_by_rank.values())) != 1):
-        common = set()
+    if not common and forward_windows:
+        full_or_forward_windows: dict[str, list[Window]] = {}
+        for source in sources:
+            local = forward_windows.get(source.rank_id, [])
+            full_or_forward_windows[source.rank_id] = local or [
+                Window(-(2**63), 2**63 - 1, label="full_range", source="full_range")
+            ]
+        return full_or_forward_windows, {
+            "mode": "auto_step", "selection_basis": (
+                "measured_forward" if any(forward_windows.values()) else "full_range"
+            ),
+            "step_summaries": summaries_by_rank, "native_step_count": len(capture_steps) or None,
+            "rank_count": len(sources), "window_scope": "per_rank_local_clock",
+            "clock_alignment_declared": False,
+            "missing_forward_ranks": [rank for rank, local in full_or_forward_windows.items()
+                                      if local[0].source == "full_range"],
+        }
     if not common:
         missing = ", ".join(
             f"{rank}={sorted(items)}" for rank, items in sorted(per_rank.items()))
         raise NoAutoStepWindows(
-            "auto-step found no common native STEP_TIME/ProfilerStep# or kernel-cadence step IDs across "
+            "auto-step found no common native STEP_TIME/ProfilerStep# step IDs or measured forward windows across "
             f"selected ranks ({missing}). Pass --step-window STEP=START:END with local "
             "timestamps, or --full-range for the whole capture.")
     representative = per_rank[sources[0].rank_id]
     chosen, basis, warmup, limitations = select_steps(
         {step: representative[step] for step in common}, max_steps=max_steps)
-    coverage_gap = {
-        rank: sorted(common - set(items)) for rank, items in per_rank.items()
-        if common - set(items)
-    }
-    if coverage_gap:
-        raise ProfilerUsageError(
-            "auto-step rank coverage is incomplete for the selected steps: "
-            + ", ".join(f"{rank}=missing{steps}" for rank, steps in sorted(coverage_gap.items()))
-            + "; pass explicit per-rank --step-window bounds instead.")
     windows_by_rank: dict[str, list[Window]] = {}
     for source in sources:
         rank_windows: list[Window] = []
@@ -507,14 +414,6 @@ def resolve_auto_step_windows(
                 ordered_tables[0] if len(ordered_tables) == 1 else "+".join(ordered_tables)
             )
         windows_by_rank[source.rank_id] = rank_windows
-    if cadence_tables:
-        basis = next(iter(cadence_tables))
-        msg = (
-            "Step bounds and ordinal IDs were inferred from recurring operator-sequence periodicity."
-            if basis == "kernel_cadence_op_period"
-            else "Step bounds and ordinal IDs were inferred from recurring device-kernel gaps."
-        )
-        limitations.append({"code": "inferred_step_windows", "severity": "medium", "message": msg})
     provenance = {
         "mode": "auto_step",
         "selection_basis": basis,
@@ -522,13 +421,34 @@ def resolve_auto_step_windows(
         "source_tables": dict(sorted(table_by_rank.items())),
         "selected_steps": list(chosen),
         "warmup_excluded_steps": list(warmup),
-        "native_step_count": len(common),
+        "native_step_count": len(capture_steps) or None,
+        "step_summaries": summaries_by_rank,
         "rank_count": len(sources),
         "window_scope": "per_rank_local_clock",
         "clock_alignment_declared": False,
         "limitations": limitations,
     }
     return windows_by_rank, provenance
+
+
+def read_capture_markers(
+    sources: Sequence[RankSource], *, timeout_s: float,
+) -> tuple[dict[str, tuple[StepMarker, ...]], dict[str, list[dict]]]:
+    markers = {}
+    summaries_by_rank = {}
+    for source in sources:
+        if source.kind == "csv":
+            windows, summaries = _csv_step_markers(source, timeout_s=timeout_s)
+            if summaries:
+                summaries_by_rank[source.rank_id] = summaries
+        else:
+            windows, _ = _native_windows_for_source(source, timeout_s=timeout_s)
+        markers[source.rank_id] = _step_markers(windows)
+    return markers, summaries_by_rank
+
+
+def _step_markers(windows: Iterable[dict[str, Any]]) -> tuple[StepMarker, ...]:
+    return tuple(StepMarker(step, row["start_ns"], row["end_ns"]) for step, row in _steps_by_id(windows).items())
 
 
 def _discovered_steps(root: Path, ranks: Sequence[str] | None, timeout_s: float) -> tuple[list[int], dict[int, dict[str, Any]], str]:
@@ -539,6 +459,10 @@ def _discovered_steps(root: Path, ranks: Sequence[str] | None, timeout_s: float)
         rank_rows = [row for row in rank_rows if str(row.get("rank_id")) in wanted] or rank_rows
     merged: dict[int, dict[str, Any]] = {}
     for row in rank_rows:
+        for db in (*row.get("dbs", ()), *row.get("files", ())):
+            for limitation in db.get("limitations") or ():
+                if limitation.get("code") in {"db_open_failed", "db_query_failed"}:
+                    raise ProfilerSchemaError(str(limitation.get("detail") or "corrupt sqlite database"))
         for step, item in _steps_by_id(row.get("native_step_windows") or ()).items():
             merged.setdefault(step, item)
     return sorted(merged), merged, str(inventory.get("root") or root)
@@ -598,7 +522,13 @@ def collect_rank_observations_parallel(
     )
 
 
-def parallel_map(items: Sequence[Any], worker: Callable[[Any], Any], *, jobs: int | None = None) -> list[Any]:
+_Item = TypeVar("_Item")
+_Result = TypeVar("_Result")
+
+
+def parallel_map(
+    items: Sequence[_Item], worker: Callable[[_Item], _Result], *, jobs: int | None = None,
+) -> list[_Result]:
     """Run ``worker`` over items with deterministic ordering and bounded threads."""
     resolved = _resolve_jobs(jobs, len(items))
     if resolved <= 1 or len(items) <= 1:

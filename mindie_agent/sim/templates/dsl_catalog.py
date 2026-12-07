@@ -17,17 +17,27 @@
 """
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from enum import Enum
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
+from enum import Enum, StrEnum
+from itertools import chain
+from types import MappingProxyType
+from typing import Literal, TypedDict, TypeVar, Unpack
 
+from mindie_agent.contracts.abi_registry import symbols as cann_symbols
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, LookupResult, Slot
+from mindie_agent.sim.prediction.runtime.l2_residency import AdmissionMemoryView
 from mindie_agent.sim.prediction.runtime.tile_solver import (
+    AlgorithmKind,
     LiveBufferSpec,
     TileCandidate,
     TileInfeasibleError,
     TileShape,
+    TileSolution,
 )
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.datapath import DatapathCapabilitySpec
+from mindie_agent.sim.schema.json_wire import JsonTree
 from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.scenario import ResolvedLayerGeometry
 from mindie_agent.sim.schema.stack import CacheStateABI, RuntimeQuantPlan
@@ -78,11 +88,11 @@ DSL_SOURCE_REFS = (
     ),
     TemplateSourceRef(
         DSL_REPOSITORY, DSL_REVISION, "attention/recurrent_kda/op_host/op_api/aclnn_recurrent_kda.cpp",
-        "7a1b6b43921ed6f7b4c0c760ad2a865aac739ec90a2d820be18b7830de5077c7", "aclnnRecurrentKdaGetWorkspaceSize", (503, 590),
+        "7a1b6b43921ed6f7b4c0c760ad2a865aac739ec90a2d820be18b7830de5077c7", cann_symbols.RecurrentKdaGetWorkspaceSize, (503, 590),
     ),
     TemplateSourceRef(
         DSL_REPOSITORY, DSL_REVISION, "attention/mla_prolog_v3/examples/arch35/test_aclnn_mla_prolog_v4_weight_nz_fqkvq.cpp",
-        "eacd138b302594199e390ea59a9c7a7898233d113ddfae9d009b10e66059f71a", "aclnnMlaPrologV4WeightNz", (380, 440),
+        "eacd138b302594199e390ea59a9c7a7898233d113ddfae9d009b10e66059f71a", cann_symbols.MlaPrologV4WeightNz, (380, 440),
     ),
     TemplateSourceRef(
         "cann/cannbot-dsl", "5e7ace8cdcc16a5b062ba69d8fdf93d4f1d62223",
@@ -95,7 +105,7 @@ DSL_SOURCE_REFS = (
     ),
     TemplateSourceRef(
         DSL_REPOSITORY, DSL_REVISION, "attention/mixed_quant_sparse_flash_mla/op_api/aclnn_mixed_quant_sparse_flash_mla.cpp",
-        "25299f4b4f35b01f007962d49eb3821fd7c184fd2a2564f78c7261f88261725a", "aclnnMixedQuantSparseFlashMlaGetWorkspaceSize", (43, 85),
+        "25299f4b4f35b01f007962d49eb3821fd7c184fd2a2564f78c7261f88261725a", cann_symbols.MixedQuantSparseFlashMlaGetWorkspaceSize, (43, 85),
     ),
 )
 FLASH_KDA = "dsl.flash_kda"
@@ -143,7 +153,7 @@ ROUTE_COST_SCALE = 64
 PARTS_PER_MILLION = 1_000_000
 _ROUTE_PARAMS_STRIDE = 16
 _ROUTE_SCHEMA = 13
-_ROUTE_SCHEMAS = {6, 7}
+_ROUTE_SCHEMAS = frozenset({6, 7})
 _INT64_MAX = (1 << 63) - 1
 _MAX_SCALED_QUANTITY = _INT64_MAX // ROUTE_COST_SCALE
 _ARCH35_BASE_ROUTE_PARAMETERS = (
@@ -158,10 +168,10 @@ _ARCH35_HIGH_BW_ROUTE_PARAMETERS = (
     20317858430, 1160598799, 1018161115, 1015361233, 14389959, 933231823, 115749683, 11499084207,
     4373896639, 413928806, 41555011, 0, 0, 7, 0, 0,
 )
-_FLASH_ROUTE_PROFILES: Mapping[str, tuple[int, ...]] = {
+_FLASH_ROUTE_PROFILES: Mapping[str, tuple[int, ...]] = MappingProxyType({
     "arch35_high_bw": _ARCH35_HIGH_BW_ROUTE_PARAMETERS,
     "arch35_base": _ARCH35_BASE_ROUTE_PARAMETERS,
-}
+})
 _HIGH_BW_HBM_THRESHOLD_BPS = 2_500_000_000_000.0
 _ARCH35_BASE_SKU_TAGS = frozenset({"ascend950pr", "ascend950pr_9579", "ascend950pr_958b", "arch35_base"})
 _ARCH35_HIGH_BW_SKU_TAGS = frozenset({
@@ -250,12 +260,14 @@ MQSMLA_FD_SLOT_BYTES = (MQSMLA_HEADS * MQSMLA_HEAD_DIM + 2 * MQSMLA_HEADS) * FP3
 MQSMLA_FD_BYTES_PER_CORE = 2 * MQSMLA_FD_SLOT_BYTES
 
 
-class QkvQuantMode(str, Enum):
+class QkvQuantMode(StrEnum):
     A16C16 = "A16C16"
     FP8 = "FP8"
     FP8_TENSOR = "FP8_TENSOR"
     HiF8 = "HiF8"
     PA_BSND = "PA_BSND"
+
+    __str__ = Enum.__str__
 
 
 @dataclass(frozen=True, slots=True)
@@ -266,11 +278,11 @@ class FlashKdaProblem:
     requested_template: str = "auto"
     route_coefficients: tuple[int, ...] = ()
     workspace_slots: int = KDA_DEFAULT_WORKSPACE_SLOTS
-    max_chunk_group: int | None = None
+    max_chunk_group: Slot[int] = EMPTY_SLOT
     layout_kind: int = 0
     has_cu: bool = False
     calibration_enabled: bool = True
-    metadata_word_capacity: int | None = None
+    metadata_word_capacity: Slot[int] = EMPTY_SLOT
     metadata_ms: float = 0
     eager_d2h_bytes: int = 0
     eager_d2h_ms: float = 0
@@ -296,26 +308,26 @@ class MegaRecurrentKdaProblem:
         "input_projection", "causal_conv", "recurrent_kda", "output_gate", "output_projection",
     )
     state_indices: tuple[int, ...] = ()
-    replay_capacity: int | None = None
-    u_stride0: int | None = None
-    k_stride0: int | None = None
-    decay_stride0: int | None = None
-    checkpoint_stride0: int | None = None
-    conv_state_stride0: int | None = None
-    conv_accepted: tuple[int, ...] = ()
+    replay_capacity: Slot[int] = EMPTY_SLOT
+    u_stride0: Slot[int] = EMPTY_SLOT
+    k_stride0: Slot[int] = EMPTY_SLOT
+    decay_stride0: Slot[int] = EMPTY_SLOT
+    checkpoint_stride0: Slot[int] = EMPTY_SLOT
+    conv_state_stride0: Slot[int] = EMPTY_SLOT
+    conv_accepted: tuple[int, ...] = field(default_factory=tuple)
 
 
 @dataclass(frozen=True, slots=True)
 class CommitRecurrentKdaProblem:
     accepted: tuple[int, ...]
     heads: int = 1
-    row_partitions: int | None = None
+    row_partitions: Slot[int] = EMPTY_SLOT
     state_indices: tuple[int, ...] = ()
-    replay_capacity: int | None = None
-    u_stride0: int | None = None
-    k_stride0: int | None = None
-    decay_stride0: int | None = None
-    checkpoint_stride0: int | None = None
+    replay_capacity: Slot[int] = EMPTY_SLOT
+    u_stride0: Slot[int] = EMPTY_SLOT
+    k_stride0: Slot[int] = EMPTY_SLOT
+    decay_stride0: Slot[int] = EMPTY_SLOT
+    checkpoint_stride0: Slot[int] = EMPTY_SLOT
 
 
 @dataclass(frozen=True, slots=True)
@@ -332,14 +344,16 @@ class MlaPrologProblem:
     return_qr: bool = True
     cache_layout: str = "PA_BSND"
     cache_page_size: int = MLA_CACHE_PAGE_SIZE
-    cache_index: tuple[int, ...] | None = None
+    cache_index: Slot[tuple[int, ...]] = EMPTY_SLOT
 
     @property
     def quant_mode(self) -> QkvQuantMode:
         mode = self.mode
-        if type(mode) is int and 0 <= mode < len(_MLA_QUANT_MODES):
-            return _MLA_QUANT_MODES[mode]
-        return QkvQuantMode.A16C16 if mode == QkvQuantMode.PA_BSND else QkvQuantMode(mode)
+        if isinstance(mode, int):
+            if type(mode) is int and 0 <= mode < len(_MLA_QUANT_MODES):
+                return _MLA_QUANT_MODES[mode]
+            raise ValueError(f"{mode!r} is not a valid QkvQuantMode")
+        return QkvQuantMode.A16C16 if mode == QkvQuantMode.PA_BSND else mode
 
     @property
     def cache_row_bytes(self) -> int:
@@ -350,7 +364,7 @@ class MlaPrologProblem:
 
 
 _MLA_QUANT_MODES = (QkvQuantMode.A16C16, QkvQuantMode.FP8, QkvQuantMode.FP8_TENSOR, QkvQuantMode.HiF8)
-MLA_QUANTIZED_QUERY = {QkvQuantMode.FP8_TENSOR, QkvQuantMode.HiF8}
+MLA_QUANTIZED_QUERY = frozenset({QkvQuantMode.FP8_TENSOR, QkvQuantMode.HiF8})
 
 
 @dataclass(frozen=True, slots=True)
@@ -371,15 +385,11 @@ class QsliProblem:
     block_table: tuple[int, ...] | tuple[tuple[int, ...], ...] = ()
     pa_block_size: int = QSLI_CANDIDATE_BLOCK_SIZE
 
-    def block_ids(self, query):
-        if self.candidate_block_indices and isinstance(self.candidate_block_indices[0], (tuple, list)):
-            return self.candidate_block_indices[query]
-        return self.candidate_block_indices
+    def block_ids(self, query: int) -> tuple[int, ...]:
+        return _table_row(self.candidate_block_indices, query)
 
-    def page_table(self, query):
-        if self.block_table and isinstance(self.block_table[0], (tuple, list)):
-            return self.block_table[query]
-        return self.block_table
+    def page_table(self, query: int) -> tuple[int, ...]:
+        return _table_row(self.block_table, query)
 
 
 @dataclass(frozen=True, slots=True)
@@ -394,37 +404,284 @@ class MixedQuantSparseMlaProblem:
     metadata_ms: float = 0
     part_lengths: tuple[int, ...] = ()
     topk_indices: tuple[int, ...] | tuple[tuple[int, ...], ...] = ()
-    page_table: tuple[int, ...] = ()
-    block_table: tuple[int, ...] = ()
+    page_table: tuple[int, ...] = field(default_factory=tuple)
+    block_table: tuple[int, ...] = field(default_factory=tuple)
     page_size: int = MQSMLA_KV_TILE
     has_sink: bool = True
     sink_size: int = 0
-    ori_block_table: tuple[int, ...] = ()
-    cmp_block_table: tuple[int, ...] = ()
+    ori_block_table: tuple[int, ...] = field(default_factory=tuple)
+    cmp_block_table: tuple[int, ...] = field(default_factory=tuple)
 
     @property
-    def block_tables(self):
+    def block_tables(self) -> tuple[tuple[int, ...], tuple[int, ...]]:
         return self.ori_block_table or self.page_table or self.block_table, self.cmp_block_table
 
-    def sparse_rows(self, query):
-        if self.topk_indices and isinstance(self.topk_indices[0], (tuple, list)):
-            return self.topk_indices[query]
-        return self.topk_indices
+    def sparse_rows(self, query: int) -> tuple[int, ...]:
+        return _table_row(self.topk_indices, query)
+
+
+def _table_row(table: Sequence[int | Sequence[int]], query: int) -> tuple[int, ...]:
+    row = table[query] if table and isinstance(table[0], (tuple, list)) else table
+    if isinstance(row, int):
+        raise ModelingError("dsl_query_table_row_invalid")
+    entries = tuple(item for item in row if isinstance(item, int))
+    if len(entries) != len(row):
+        raise ModelingError("dsl_query_table_entry_invalid")
+    return entries
 
 
 _DSL_PROBLEMS = dict(zip(DSL_KERNEL_IDS, (
     FlashKdaProblem, MegaRecurrentKdaProblem, CommitRecurrentKdaProblem, MlaPrologProblem,
     AttnResProblem, QsliProblem, MixedQuantSparseMlaProblem,
-)))
+), strict=True))
 
 
-def dsl_problem(kernel_id, problem):
+DslProblem = (
+    FlashKdaProblem | MegaRecurrentKdaProblem | CommitRecurrentKdaProblem | MlaPrologProblem
+    | AttnResProblem | QsliProblem | MixedQuantSparseMlaProblem
+)
+
+_DSL_REFERENCE_PROBES: Mapping[str, DslProblem] = MappingProxyType({
+    FLASH_KDA: FlashKdaProblem((KDA_CHUNK,)),
+    MEGA_KDA: MegaRecurrentKdaProblem(
+        batch=1, tp=MEGA_TP_DEGREES[0], sequence=MEGA_SEQUENCE_LENGTHS[0],
+        num_heads=MEGA_MODEL_HEADS, hidden_size=MEGA_HIDDEN_SIZE,
+    ),
+    COMMIT_KDA: CommitRecurrentKdaProblem((1,)),
+    MLA_PROLOG: MlaPrologProblem(tokens=1, dim=MLA_DIM_MIN),
+    ATTN_RES: AttnResProblem(tokens=1, hidden_size=ATTN_RES_HIDDEN_SIZE),
+    QSLI: QsliProblem(query_rows=1, candidates=QSLI_TILE_N, topk=1),
+    MQSMLA: MixedQuantSparseMlaProblem(n_ori=MQSMLA_KV_TILE, n_cmp=MQSMLA_KV_TILE),
+})
+
+
+def reference_probe_problem(kernel_id: str) -> DslProblem:
+    """Return the representative problem for a registered DSL reference."""
+    if kernel_id not in _DSL_REFERENCE_PROBES:
+        raise ModelingError(f"template_probe_problem_unavailable:{kernel_id}")
+    return _DSL_REFERENCE_PROBES[kernel_id]
+
+
+_Scalar = TypeVar("_Scalar", int, str, bool)
+
+
+def _dsl_scalar(value: JsonTree, expected: type[_Scalar]) -> _Scalar:
+    if type(value) is expected and isinstance(value, expected):
+        return value
+    raise ModelingError(f"dsl_scalar_declaration_invalid:{expected.__name__}:{value!r}")
+
+
+def _dsl_number(value: JsonTree) -> float:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return value
+    raise ModelingError(f"dsl_numeric_declaration_invalid:{value!r}")
+
+
+def _dsl_row(value: JsonTree, element: type[_Scalar]) -> tuple[_Scalar, ...]:
+    if not isinstance(value, (list, tuple)):
+        raise ModelingError(f"dsl_row_declaration_invalid:{value!r}")
+    return tuple(_dsl_scalar(item, element) for item in value)
+
+
+def _dsl_table(value: JsonTree) -> tuple[int, ...] | tuple[tuple[int, ...], ...]:
+    if not isinstance(value, (list, tuple)):
+        raise ModelingError(f"dsl_table_declaration_invalid:{value!r}")
+    if value and isinstance(value[0], (tuple, list)):
+        return tuple(_dsl_row(row, int) for row in value)
+    return _dsl_row(value, int)
+
+
+def _dsl_int_override(value: JsonTree) -> Slot[int]:
+    if value is None or value is JsonNull.NULL:
+        return EMPTY_SLOT
+    return Slot.of(_dsl_scalar(value, int))
+
+
+def _dsl_cache_index(value: JsonTree) -> Slot[tuple[int, ...]]:
+    if value is None or value is JsonNull.NULL:
+        return EMPTY_SLOT
+    return Slot.of(_dsl_row(value, int))
+
+
+def _dsl_quant_mode(value: JsonTree) -> QkvQuantMode | int:
+    if type(value) is int:
+        return value
+    if isinstance(value, str):
+        return QkvQuantMode(value)
+    raise ModelingError(f"dsl_quant_mode_invalid:{value!r}")
+
+
+def _decode_dsl_problem(name: str, fields: Mapping[str, JsonTree]) -> DslProblem:
+    if name == FLASH_KDA:
+        unknown = set(fields).difference({
+            "lengths", "value_heads", "query_heads", "requested_template",
+            "route_coefficients", "workspace_slots", "max_chunk_group", "layout_kind",
+            "has_cu", "calibration_enabled", "metadata_word_capacity", "metadata_ms",
+            "eager_d2h_bytes", "eager_d2h_ms", "save_matrices", "save_kernel_caches",
+            "save_chunk_states", "device_name", "has_initial_state", "return_final_state",
+            "enable_grad",
+        })
+        if unknown:
+            raise ModelingError(f"dsl_problem_fields_unknown:{name}:{','.join(sorted(unknown))}")
+        return FlashKdaProblem(
+            lengths=_dsl_row(fields["lengths"], int),
+            value_heads=_dsl_scalar(fields.get("value_heads", 1), int),
+            query_heads=_dsl_scalar(fields.get("query_heads", 1), int),
+            requested_template=_dsl_scalar(fields.get("requested_template", 'auto'), str),
+            route_coefficients=_dsl_row(fields["route_coefficients"], int) if "route_coefficients" in fields else (),
+            workspace_slots=_dsl_scalar(fields.get("workspace_slots", KDA_DEFAULT_WORKSPACE_SLOTS), int),
+            max_chunk_group=_dsl_int_override(fields.get("max_chunk_group", JsonNull.NULL)),
+            layout_kind=_dsl_scalar(fields.get("layout_kind", 0), int),
+            has_cu=_dsl_scalar(fields.get("has_cu", False), bool),
+            calibration_enabled=_dsl_scalar(fields.get("calibration_enabled", True), bool),
+            metadata_word_capacity=_dsl_int_override(fields.get("metadata_word_capacity", JsonNull.NULL)),
+            metadata_ms=_dsl_number(fields.get("metadata_ms", 0)),
+            eager_d2h_bytes=_dsl_scalar(fields.get("eager_d2h_bytes", 0), int),
+            eager_d2h_ms=_dsl_number(fields.get("eager_d2h_ms", 0)),
+            save_matrices=_dsl_scalar(fields.get("save_matrices", False), bool),
+            save_kernel_caches=_dsl_scalar(fields.get("save_kernel_caches", False), bool),
+            save_chunk_states=_dsl_scalar(fields.get("save_chunk_states", False), bool),
+            device_name=_dsl_scalar(fields.get("device_name", ''), str),
+            has_initial_state=_dsl_scalar(fields.get("has_initial_state", False), bool),
+            return_final_state=_dsl_scalar(fields.get("return_final_state", True), bool),
+            enable_grad=_dsl_scalar(fields.get("enable_grad", False), bool),
+        )
+    if name == MEGA_KDA:
+        unknown = set(fields).difference({
+            "batch", "tp", "sequence", "num_heads",
+            "hidden_size", "unfused_launches", "state_indices", "replay_capacity",
+            "u_stride0", "k_stride0", "decay_stride0", "checkpoint_stride0",
+            "conv_state_stride0", "conv_accepted",
+        })
+        if unknown:
+            raise ModelingError(f"dsl_problem_fields_unknown:{name}:{','.join(sorted(unknown))}")
+        return MegaRecurrentKdaProblem(
+            batch=_dsl_scalar(fields["batch"], int),
+            tp=_dsl_scalar(fields["tp"], int),
+            sequence=_dsl_scalar(fields["sequence"], int),
+            num_heads=_dsl_scalar(fields["num_heads"], int),
+            hidden_size=_dsl_scalar(fields["hidden_size"], int),
+            unfused_launches=_dsl_row(fields["unfused_launches"], str) if "unfused_launches" in fields else ('input_projection', 'causal_conv', 'recurrent_kda', 'output_gate', 'output_projection'),
+            state_indices=_dsl_row(fields["state_indices"], int) if "state_indices" in fields else (),
+            replay_capacity=_dsl_int_override(fields.get("replay_capacity", JsonNull.NULL)),
+            u_stride0=_dsl_int_override(fields.get("u_stride0", JsonNull.NULL)),
+            k_stride0=_dsl_int_override(fields.get("k_stride0", JsonNull.NULL)),
+            decay_stride0=_dsl_int_override(fields.get("decay_stride0", JsonNull.NULL)),
+            checkpoint_stride0=_dsl_int_override(fields.get("checkpoint_stride0", JsonNull.NULL)),
+            conv_state_stride0=_dsl_int_override(fields.get("conv_state_stride0", JsonNull.NULL)),
+            conv_accepted=_dsl_row(fields["conv_accepted"], int) if "conv_accepted" in fields else (),
+        )
+    if name == COMMIT_KDA:
+        unknown = set(fields).difference({
+            "accepted", "heads", "row_partitions", "state_indices",
+            "replay_capacity", "u_stride0", "k_stride0", "decay_stride0",
+            "checkpoint_stride0",
+        })
+        if unknown:
+            raise ModelingError(f"dsl_problem_fields_unknown:{name}:{','.join(sorted(unknown))}")
+        return CommitRecurrentKdaProblem(
+            accepted=_dsl_row(fields["accepted"], int),
+            heads=_dsl_scalar(fields.get("heads", 1), int),
+            row_partitions=_dsl_int_override(fields.get("row_partitions", JsonNull.NULL)),
+            state_indices=_dsl_row(fields["state_indices"], int) if "state_indices" in fields else (),
+            replay_capacity=_dsl_int_override(fields.get("replay_capacity", JsonNull.NULL)),
+            u_stride0=_dsl_int_override(fields.get("u_stride0", JsonNull.NULL)),
+            k_stride0=_dsl_int_override(fields.get("k_stride0", JsonNull.NULL)),
+            decay_stride0=_dsl_int_override(fields.get("decay_stride0", JsonNull.NULL)),
+            checkpoint_stride0=_dsl_int_override(fields.get("checkpoint_stride0", JsonNull.NULL)),
+        )
+    if name == MLA_PROLOG:
+        unknown = set(fields).difference({
+            "tokens", "dim", "q_lora", "kvr",
+            "heads", "q_nope", "rope", "mode",
+            "weight_format", "return_qr", "cache_layout", "cache_page_size",
+            "cache_index",
+        })
+        if unknown:
+            raise ModelingError(f"dsl_problem_fields_unknown:{name}:{','.join(sorted(unknown))}")
+        return MlaPrologProblem(
+            tokens=_dsl_scalar(fields["tokens"], int),
+            dim=_dsl_scalar(fields["dim"], int),
+            q_lora=_dsl_scalar(fields.get("q_lora", MLA_NZ_PARTIAL_Q_LORA), int),
+            kvr=_dsl_scalar(fields.get("kvr", MLA_DEFAULT_KVR), int),
+            heads=_dsl_scalar(fields.get("heads", MLA_DEFAULT_HEADS), int),
+            q_nope=_dsl_scalar(fields.get("q_nope", MLA_DEFAULT_NOPE), int),
+            rope=_dsl_scalar(fields.get("rope", MLA_DEFAULT_ROPE), int),
+            mode=_dsl_quant_mode(fields.get("mode", QkvQuantMode.A16C16)),
+            weight_format=_dsl_scalar(fields.get("weight_format", 'nz'), str),
+            return_qr=_dsl_scalar(fields.get("return_qr", True), bool),
+            cache_layout=_dsl_scalar(fields.get("cache_layout", 'PA_BSND'), str),
+            cache_page_size=_dsl_scalar(fields.get("cache_page_size", MLA_CACHE_PAGE_SIZE), int),
+            cache_index=_dsl_cache_index(fields.get("cache_index", JsonNull.NULL)),
+        )
+    if name == ATTN_RES:
+        unknown = set(fields).difference({
+            "tokens", "hidden_size", "dtype",
+        })
+        if unknown:
+            raise ModelingError(f"dsl_problem_fields_unknown:{name}:{','.join(sorted(unknown))}")
+        tokens = _dsl_scalar(fields["tokens"], int)
+        hidden_size = _dsl_scalar(fields["hidden_size"], int)
+        if "dtype" in fields:
+            return AttnResProblem(tokens, hidden_size, dtype=_dsl_scalar(fields["dtype"], str))
+        return AttnResProblem(tokens, hidden_size)
+    if name == QSLI:
+        unknown = set(fields).difference({
+            "query_rows", "candidates", "topk", "split_parts",
+            "metadata_ms", "candidate_block_indices", "block_table", "pa_block_size",
+        })
+        if unknown:
+            raise ModelingError(f"dsl_problem_fields_unknown:{name}:{','.join(sorted(unknown))}")
+        return QsliProblem(
+            query_rows=_dsl_scalar(fields["query_rows"], int),
+            candidates=_dsl_scalar(fields["candidates"], int),
+            topk=_dsl_scalar(fields["topk"], int),
+            split_parts=_dsl_scalar(fields.get("split_parts", 1), int),
+            metadata_ms=_dsl_number(fields.get("metadata_ms", 0)),
+            candidate_block_indices=_dsl_table(fields["candidate_block_indices"]) if "candidate_block_indices" in fields else (),
+            block_table=_dsl_table(fields["block_table"]) if "block_table" in fields else (),
+            pa_block_size=_dsl_scalar(fields.get("pa_block_size", QSLI_CANDIDATE_BLOCK_SIZE), int),
+        )
+    if name == MQSMLA:
+        unknown = set(fields).difference({
+            "n_ori", "n_cmp", "queries", "heads",
+            "kv_heads", "head_dim", "split_parts", "metadata_ms",
+            "part_lengths", "topk_indices", "page_table", "block_table",
+            "page_size", "has_sink", "sink_size", "ori_block_table",
+            "cmp_block_table",
+        })
+        if unknown:
+            raise ModelingError(f"dsl_problem_fields_unknown:{name}:{','.join(sorted(unknown))}")
+        return MixedQuantSparseMlaProblem(
+            n_ori=_dsl_scalar(fields["n_ori"], int),
+            n_cmp=_dsl_scalar(fields["n_cmp"], int),
+            queries=_dsl_scalar(fields.get("queries", 1), int),
+            heads=_dsl_scalar(fields.get("heads", MQSMLA_HEADS), int),
+            kv_heads=_dsl_scalar(fields.get("kv_heads", MQSMLA_KV_HEADS), int),
+            head_dim=_dsl_scalar(fields.get("head_dim", MQSMLA_HEAD_DIM), int),
+            split_parts=_dsl_scalar(fields.get("split_parts", 1), int),
+            metadata_ms=_dsl_number(fields.get("metadata_ms", 0)),
+            part_lengths=_dsl_row(fields["part_lengths"], int) if "part_lengths" in fields else (),
+            topk_indices=_dsl_table(fields["topk_indices"]) if "topk_indices" in fields else (),
+            page_table=_dsl_row(fields["page_table"], int) if "page_table" in fields else (),
+            block_table=_dsl_row(fields["block_table"], int) if "block_table" in fields else (),
+            page_size=_dsl_scalar(fields.get("page_size", MQSMLA_KV_TILE), int),
+            has_sink=_dsl_scalar(fields.get("has_sink", True), bool),
+            sink_size=_dsl_scalar(fields.get("sink_size", 0), int),
+            ori_block_table=_dsl_row(fields["ori_block_table"], int) if "ori_block_table" in fields else (),
+            cmp_block_table=_dsl_row(fields["cmp_block_table"], int) if "cmp_block_table" in fields else (),
+        )
+    raise ModelingError(f"dsl_kernel_unknown:{name}")
+
+
+def dsl_problem(
+    kernel_id: str, problem: DslProblem | Mapping[str, JsonTree],
+) -> tuple[str, DslProblem]:
     name = next((key for key in DSL_KERNEL_IDS if kernel_id == key or kernel_id.startswith(key + ".")), None)
     if name is None:
         raise ModelingError(f"dsl_kernel_unknown:{kernel_id}")
-    cls = _DSL_PROBLEMS[name]
-    normalized = cls(**problem) if isinstance(problem, Mapping) else problem
-    if not isinstance(normalized, cls):
+    normalized = _decode_dsl_problem(name, problem) if isinstance(problem, Mapping) else problem
+    if not isinstance(normalized, _DSL_PROBLEMS[name]):
         raise ModelingError(f"dsl_problem_type_mismatch:{kernel_id}")
     return name, normalized
 
@@ -461,25 +718,26 @@ def _explicit_step_views(
     step_request: StepRequest,
     *,
     replica: int = 0,
-    request_views: Sequence[RequestView] | None = None,
-) -> tuple[RequestView, ...] | None:
-    """Return active explicit ``RequestView`` objects, ``()`` for explicit-empty, or ``None`` if omitted."""
-    if request_views is not None:
-        return tuple(v for v in request_views if not v.padding and int(v.logical_q_len) > 0)
-    raw_reqs = step_request.requests
-    if not raw_reqs:
-        return None
-    if isinstance(raw_reqs, Mapping):
-        selected = raw_reqs.get(int(replica), ())
-        return tuple(v for v in selected if not v.padding and int(v.logical_q_len) > 0)
-    return tuple(v for v in raw_reqs if not v.padding and int(v.logical_q_len) > 0)
+    request_views: Slot[Sequence[RequestView]] = EMPTY_SLOT,
+) -> Slot[tuple[RequestView, ...]]:
+    """Resolve explicit views, preserving an explicit empty assignment."""
+    if request_views.present:
+        assigned = request_views.value
+    elif step_request.requests_by_replica:
+        by_replica = dict(step_request.requests_by_replica)
+        assigned = by_replica.get(replica, ())
+    elif step_request.requests:
+        assigned = step_request.requests
+    else:
+        return EMPTY_SLOT
+    return Slot.of(tuple(view for view in assigned if not view.padding and view.logical_q_len > 0))
 
 
 def resolve_step_request_views(
     step_request: StepRequest,
     *,
     replica: int = 0,
-    request_views: Sequence[RequestView] | None = None,
+    request_views: Slot[Sequence[RequestView]] = EMPTY_SLOT,
 ) -> tuple[RequestView, ...]:
     """Resolve rank-local active ``RequestView`` objects for ``replica``.
 
@@ -488,21 +746,19 @@ def resolve_step_request_views(
     tokens and ``step_request.context`` prior context tokens.
     """
     explicit = _explicit_step_views(step_request, replica=replica, request_views=request_views)
-    if explicit is not None:
-        return explicit
+    if explicit.present:
+        return explicit.value
     raw_seqs = step_request.sequences
-    if isinstance(raw_seqs, (tuple, list)):
-        seq_count = max(0, int(raw_seqs[int(replica)])) if 0 <= int(replica) < len(raw_seqs) else 0
-    elif isinstance(raw_seqs, int) and not isinstance(raw_seqs, bool):
-        seq_count = max(0, int(raw_seqs))
+    if isinstance(raw_seqs, tuple):
+        seq_count = max(0, raw_seqs[replica]) if 0 <= replica < len(raw_seqs) else 0
     else:
-        seq_count = 1
+        seq_count = max(0, raw_seqs)
     q_tok = max(0, int(step_request.tokens))
     ctx_tok = max(0, int(step_request.context))
     if seq_count <= 0 or q_tok <= 0:
         return ()
     return tuple(
-        RequestView(
+        RequestView.create(
             request_id=f"r{int(replica)}:s{idx}",
             q_len=q_tok,
             context=ctx_tok,
@@ -517,7 +773,7 @@ def _step_sequence_lengths(
     step_request: StepRequest,
     region_ops: Sequence[OpSpec],
     *,
-    request_views: Sequence[RequestView] | None = None,
+    request_views: Slot[Sequence[RequestView]] = EMPTY_SLOT,
     replica: int = 0,
 ) -> tuple[int, ...]:
     """Resolve active per-sequence query lengths strictly from rank-local ``RequestView``s."""
@@ -529,7 +785,7 @@ def _step_sequence_lengths(
 def _step_visible_kv_length(
     step_request: StepRequest,
     *,
-    request_views: Sequence[RequestView] | None = None,
+    request_views: Slot[Sequence[RequestView]] = EMPTY_SLOT,
     replica: int = 0,
 ) -> int:
     """Resolve visible KV length per query strictly from active ``RequestView.kv_len``."""
@@ -543,34 +799,33 @@ def _find_region_cache_abi(
     *,
     slot_kinds: frozenset[str],
     plan_bucket: Sequence[CacheStateABI],
-) -> CacheStateABI | None:
+) -> LookupResult[CacheStateABI]:
     """Resolve the authoritative ``CacheStateABI`` via ``region.state_slots`` or ``RuntimeQuantPlan``."""
     for slot in region.state_slots:
         if slot.kind in slot_kinds:
-            abi = quant_plan.cache_abi_for(slot.cache_producer_key)
-            if abi is not None:
-                return abi
+            found = quant_plan.cache_abi_for(slot.cache_producer_key)
+            if found.found:
+                return found
     for abi in plan_bucket:
         if abi.scope == region.scope and abi.native_layer == region.layer:
-            return abi
-    return None
+            return LookupResult.hit(abi)
+    return LookupResult.miss()
 
 
 def _resolve_mla_prolog_quant_mode(
-    kv_abi: CacheStateABI | None,
+    kv_abi: LookupResult[CacheStateABI],
     region_ops: Sequence[OpSpec],
 ) -> QkvQuantMode:
     """Derive ``QkvQuantMode`` strictly from ``CacheStateABI`` planes and ``OpSpec.precision_abi``."""
     cache_dtype = ""
-    if kv_abi is not None:
-        payload_plane = next((p for p in kv_abi.planes if p.plane_kind == "payload"), None)
-        first_plane = payload_plane or (kv_abi.planes[0] if kv_abi.planes else None)
-        if first_plane is not None:
-            cache_dtype = first_plane.dtype.strip().lower()
+    if kv_abi.found and kv_abi.value.planes:
+        planes = kv_abi.value.planes
+        payload_plane = next((p for p in planes if p.plane_kind == "payload"), planes[0])
+        cache_dtype = payload_plane.dtype.strip().lower()
     query_dtype = ""
     for op in region_ops:
-        if op.precision_abi is not None and op.precision_abi.input_dtype:
-            query_dtype = op.precision_abi.input_dtype.strip().lower()
+        if op.precision_abi.present and op.precision_abi.value.input_dtype:
+            query_dtype = op.precision_abi.value.input_dtype.strip().lower()
             break
         if op.dtype:
             query_dtype = op.dtype.strip().lower()
@@ -591,13 +846,13 @@ def build_mla_prolog_problem_from_region(
     step_request: StepRequest,
     ops_by_id: Mapping[str, OpSpec],
     *,
-    request_views: Sequence[RequestView] | None = None,
+    request_views: Slot[Sequence[RequestView]] = EMPTY_SLOT,
     replica: int = 0,
-) -> MlaPrologProblem | None:
+) -> LookupResult[MlaPrologProblem]:
     """Build ``MlaPrologProblem`` strictly from typed region, layer geometry, quant plan, and step."""
     region_ops = _validate_region_builder_inputs(region, layer_geometry, quant_plan, step_request, ops_by_id)
     if not region_ops or region.kind != "latent_attention":
-        return None
+        return LookupResult.miss()
     tokens = sum(_step_sequence_lengths(step_request, region_ops, request_views=request_views, replica=replica))
     dim = layer_geometry.hidden_size
     q_lora = layer_geometry.q_lora_rank
@@ -613,17 +868,16 @@ def build_mla_prolog_problem_from_region(
         or not (1 <= heads <= MLA_MAX_HEADS)
         or (q_nope, rope) not in MLA_NOPE_ROPE_PAIRS
     ):
-        return None
+        return LookupResult.miss()
     kv_abi = _find_region_cache_abi(
         region, quant_plan, slot_kinds=_MLA_STATE_SLOT_KINDS, plan_bucket=quant_plan.kv_cache_abi,
     )
-    raw_page = kv_abi.kv_block_size if kv_abi is not None else 0
-    page_size = (
-        raw_page
-        if (MLA_PAGE_SIZE_MIN <= raw_page <= MLA_PAGE_SIZE_MAX and raw_page % MLA_PAGE_SIZE_ALIGN == 0)
-        else MLA_CACHE_PAGE_SIZE
-    )
-    return MlaPrologProblem(
+    page_size = MLA_CACHE_PAGE_SIZE
+    if kv_abi.found:
+        raw_page = kv_abi.value.kv_block_size
+        if MLA_PAGE_SIZE_MIN <= raw_page <= MLA_PAGE_SIZE_MAX and raw_page % MLA_PAGE_SIZE_ALIGN == 0:
+            page_size = raw_page
+    return LookupResult.hit(MlaPrologProblem(
         tokens=tokens,
         dim=dim,
         q_lora=q_lora,
@@ -636,7 +890,7 @@ def build_mla_prolog_problem_from_region(
         return_qr=rope > 0,
         cache_layout="PA_BSND",
         cache_page_size=page_size,
-    )
+    ))
 
 
 def build_qsli_problem_from_region(
@@ -646,36 +900,36 @@ def build_qsli_problem_from_region(
     step_request: StepRequest,
     ops_by_id: Mapping[str, OpSpec],
     *,
-    request_views: Sequence[RequestView] | None = None,
+    request_views: Slot[Sequence[RequestView]] = EMPTY_SLOT,
     replica: int = 0,
-) -> QsliProblem | None:
+) -> LookupResult[QsliProblem]:
     """Build ``QsliProblem`` strictly from typed region, layer geometry, quant plan, and step."""
     region_ops = _validate_region_builder_inputs(region, layer_geometry, quant_plan, step_request, ops_by_id)
     if not region_ops or region.kind not in _ATTENTION_REGION_KINDS:
-        return None
+        return LookupResult.miss()
     topk = layer_geometry.index_topk
     if layer_geometry.index_n_heads < 1 or not (1 <= topk <= QSLI_MAX_TOPK):
-        return None
+        return LookupResult.miss()
     query_rows = sum(_step_sequence_lengths(step_request, region_ops, request_views=request_views, replica=replica))
     candidates = _step_visible_kv_length(step_request, request_views=request_views, replica=replica)
     if query_rows < 1 or candidates < 1:
-        return None
+        return LookupResult.miss()
     idx_abi = _find_region_cache_abi(
         region, quant_plan, slot_kinds=_INDEX_STATE_SLOT_KINDS, plan_bucket=quant_plan.index_cache_abi,
     )
-    raw_blk = (idx_abi.kernel_block_size or idx_abi.kv_block_size) if idx_abi is not None else QSLI_CANDIDATE_BLOCK_SIZE
+    raw_blk = (idx_abi.value.kernel_block_size or idx_abi.value.kv_block_size) if idx_abi.found else QSLI_CANDIDATE_BLOCK_SIZE
     pa_blk = (
         max(QSLI_CANDIDATE_BLOCK_SIZE, ceil_div(raw_blk, QSLI_CANDIDATE_BLOCK_SIZE) * QSLI_CANDIDATE_BLOCK_SIZE)
         if raw_blk > 0
         else QSLI_CANDIDATE_BLOCK_SIZE
     )
-    return QsliProblem(
+    return LookupResult.hit(QsliProblem(
         query_rows=query_rows,
         candidates=candidates,
         topk=topk,
         split_parts=1,
         pa_block_size=pa_blk,
-    )
+    ))
 
 
 def build_mqsmla_problem_from_region(
@@ -685,36 +939,36 @@ def build_mqsmla_problem_from_region(
     step_request: StepRequest,
     ops_by_id: Mapping[str, OpSpec],
     *,
-    request_views: Sequence[RequestView] | None = None,
+    request_views: Slot[Sequence[RequestView]] = EMPTY_SLOT,
     replica: int = 0,
-) -> MixedQuantSparseMlaProblem | None:
+) -> LookupResult[MixedQuantSparseMlaProblem]:
     """Build ``MixedQuantSparseMlaProblem`` strictly from typed region, geometry, quant plan, and step."""
     region_ops = _validate_region_builder_inputs(region, layer_geometry, quant_plan, step_request, ops_by_id)
     if not region_ops or region.kind != "latent_attention":
-        return None
+        return LookupResult.miss()
     heads = layer_geometry.local_q_heads
     head_dim = layer_geometry.kv_lora_rank
     if not (1 <= heads <= MQSMLA_HEADS) or head_dim != MQSMLA_HEAD_DIM:
-        return None
+        return LookupResult.miss()
     queries = sum(_step_sequence_lengths(step_request, region_ops, request_views=request_views, replica=replica))
     visible_kv = _step_visible_kv_length(step_request, request_views=request_views, replica=replica)
     if queries < 1 or visible_kv < 1:
-        return None
+        return LookupResult.miss()
     kv_abi = _find_region_cache_abi(
         region, quant_plan, slot_kinds=_MLA_STATE_SLOT_KINDS, plan_bucket=quant_plan.kv_cache_abi,
     )
     topk = layer_geometry.index_topk
     if topk > 0:
         n_ori = min(topk, visible_kv)
-        comp_ratio = kv_abi.compression_ratio if kv_abi is not None else 1
+        comp_ratio = kv_abi.value.compression_ratio if kv_abi.found else 1
         n_cmp = (visible_kv - n_ori) // comp_ratio if (comp_ratio > 1 and visible_kv > n_ori) else 0
     else:
         n_ori = visible_kv
         n_cmp = 0
     if n_ori <= 0 and n_cmp <= 0:
-        return None
-    page_size = kv_abi.kv_block_size if (kv_abi is not None and kv_abi.kv_block_size > 0) else MQSMLA_KV_TILE
-    return MixedQuantSparseMlaProblem(
+        return LookupResult.miss()
+    page_size = kv_abi.value.kv_block_size if (kv_abi.found and kv_abi.value.kv_block_size > 0) else MQSMLA_KV_TILE
+    return LookupResult.hit(MixedQuantSparseMlaProblem(
         n_ori=n_ori,
         n_cmp=n_cmp,
         queries=queries,
@@ -723,7 +977,7 @@ def build_mqsmla_problem_from_region(
         head_dim=head_dim,
         split_parts=1,
         page_size=page_size,
-    )
+    ))
 
 
 def build_flash_kda_problem_from_region(
@@ -733,36 +987,36 @@ def build_flash_kda_problem_from_region(
     step_request: StepRequest,
     ops_by_id: Mapping[str, OpSpec],
     *,
-    request_views: Sequence[RequestView] | None = None,
+    request_views: Slot[Sequence[RequestView]] = EMPTY_SLOT,
     replica: int = 0,
-) -> FlashKdaProblem | None:
+) -> LookupResult[FlashKdaProblem]:
     """Build ``FlashKdaProblem`` strictly from typed region, layer geometry, quant plan, and step."""
     region_ops = _validate_region_builder_inputs(region, layer_geometry, quant_plan, step_request, ops_by_id)
     if not region_ops or region.kind != "linear_attention":
-        return None
+        return LookupResult.miss()
     if (
         layer_geometry.linear_key_head_dim != KDA_HEAD_DIM
         or layer_geometry.linear_value_head_dim != KDA_HEAD_DIM
         or layer_geometry.linear_num_value_heads < 1
         or layer_geometry.linear_num_key_heads < 1
     ):
-        return None
+        return LookupResult.miss()
     local_vh = max(1, layer_geometry.linear_num_value_heads // layer_geometry.tp)
     local_kh = max(1, layer_geometry.linear_num_key_heads // layer_geometry.tp)
     if not (1 <= local_vh <= KDA_MAX_VALUE_HEADS) or local_vh % local_kh != 0:
-        return None
+        return LookupResult.miss()
     lengths = _step_sequence_lengths(step_request, region_ops, request_views=request_views, replica=replica)
     if not lengths:
-        return None
+        return LookupResult.miss()
     rec_abi = _find_region_cache_abi(
         region, quant_plan, slot_kinds=_LINEAR_STATE_SLOT_KINDS, plan_bucket=quant_plan.recurrent_state_abi,
     )
-    return FlashKdaProblem(
+    return LookupResult.hit(FlashKdaProblem(
         lengths=lengths,
         value_heads=local_vh,
         query_heads=local_kh,
-        has_initial_state=step_request.context > 0 or rec_abi is not None,
-    )
+        has_initial_state=step_request.context > 0 or rec_abi.found,
+    ))
 
 
 def build_mega_recurrent_kda_problem_from_region(
@@ -772,13 +1026,13 @@ def build_mega_recurrent_kda_problem_from_region(
     step_request: StepRequest,
     ops_by_id: Mapping[str, OpSpec],
     *,
-    request_views: Sequence[RequestView] | None = None,
+    request_views: Slot[Sequence[RequestView]] = EMPTY_SLOT,
     replica: int = 0,
-) -> MegaRecurrentKdaProblem | None:
+) -> LookupResult[MegaRecurrentKdaProblem]:
     """Build ``MegaRecurrentKdaProblem`` strictly from typed region, geometry, quant plan, and step."""
     region_ops = _validate_region_builder_inputs(region, layer_geometry, quant_plan, step_request, ops_by_id)
     if not region_ops or region.kind != "linear_attention":
-        return None
+        return LookupResult.miss()
     if (
         layer_geometry.linear_key_head_dim != KDA_HEAD_DIM
         or layer_geometry.linear_value_head_dim != KDA_HEAD_DIM
@@ -786,33 +1040,33 @@ def build_mega_recurrent_kda_problem_from_region(
         or layer_geometry.linear_num_value_heads != MEGA_MODEL_HEADS
         or layer_geometry.hidden_size != MEGA_HIDDEN_SIZE
     ):
-        return None
+        return LookupResult.miss()
     lengths = _step_sequence_lengths(step_request, region_ops, request_views=request_views, replica=replica)
     if not lengths or len(set(lengths)) != 1:
-        return None
+        return LookupResult.miss()
     seq_len = lengths[0]
     if seq_len not in MEGA_SEQUENCE_LENGTHS:
-        return None
+        return LookupResult.miss()
     batch_per_tp = max(1, len(lengths) // layer_geometry.tp)
     if not (1 <= batch_per_tp <= MEGA_MODEL_BATCH_LIMIT):
-        return None
+        return LookupResult.miss()
     slot_depth = max((int(s.rollback_depth) for s in region.state_slots if s.kind == "recover_ssm_ring"), default=0)
     rec_abi = _find_region_cache_abi(
         region, quant_plan, slot_kinds=_LINEAR_STATE_SLOT_KINDS, plan_bucket=quant_plan.recurrent_state_abi,
     )
-    abi_depth = int(rec_abi.rollback_slots) if rec_abi is not None else 0
+    abi_depth = int(rec_abi.value.rollback_slots) if rec_abi.found else 0
     depth = max(slot_depth, abi_depth)
     if depth > 0 and depth < seq_len:
-        return None
-    replay_cap = depth if depth > 0 else None
-    return MegaRecurrentKdaProblem(
+        return LookupResult.miss()
+    replay_cap = Slot.of(depth) if depth > 0 else EMPTY_SLOT
+    return LookupResult.hit(MegaRecurrentKdaProblem(
         batch=batch_per_tp,
         tp=layer_geometry.tp,
         sequence=seq_len,
         num_heads=layer_geometry.linear_num_value_heads,
         hidden_size=layer_geometry.hidden_size,
         replay_capacity=replay_cap,
-    )
+    ))
 
 
 def build_commit_recurrent_kda_problem_from_region(
@@ -822,48 +1076,53 @@ def build_commit_recurrent_kda_problem_from_region(
     step_request: StepRequest,
     ops_by_id: Mapping[str, OpSpec],
     *,
-    request_views: Sequence[RequestView] | None = None,
+    request_views: Slot[Sequence[RequestView]] = EMPTY_SLOT,
     replica: int = 0,
-) -> CommitRecurrentKdaProblem | None:
+) -> LookupResult[CommitRecurrentKdaProblem]:
     """Build ``CommitRecurrentKdaProblem`` strictly from typed region, geometry, quant plan, and step."""
     region_ops = _validate_region_builder_inputs(region, layer_geometry, quant_plan, step_request, ops_by_id)
     if not region_ops or region.kind not in _COMMIT_KDA_REGION_KINDS:
-        return None
+        return LookupResult.miss()
     if (
         layer_geometry.linear_key_head_dim != KDA_HEAD_DIM
         or layer_geometry.linear_value_head_dim != KDA_HEAD_DIM
         or layer_geometry.linear_num_value_heads < 1
     ):
-        return None
+        return LookupResult.miss()
     slot_depth = max((int(s.rollback_depth) for s in region.state_slots if s.kind == "recover_ssm_ring"), default=0)
     rec_abi = _find_region_cache_abi(
         region, quant_plan, slot_kinds=_LINEAR_STATE_SLOT_KINDS, plan_bucket=quant_plan.recurrent_state_abi,
     )
-    abi_depth = int(rec_abi.rollback_slots) if rec_abi is not None else 0
+    abi_depth = int(rec_abi.value.rollback_slots) if rec_abi.found else 0
     rollback_depth = max(slot_depth, abi_depth)
     if rollback_depth < 1:
-        return None
-    views = resolve_step_request_views(step_request, replica=replica, request_views=request_views)
+        return LookupResult.miss()
+    views = tuple(
+        view for view in resolve_step_request_views(step_request, replica=replica, request_views=request_views)
+        if view.phase == "decode" and view.logical_q_len > 1
+    )
     if not views:
-        return None
+        return LookupResult.miss()
     if any(int(view.logical_q_len) > rollback_depth for view in views):
-        return None
+        return LookupResult.miss()
     accepted = tuple(commit_tokens_for_view(view) for view in views)
     if any(count > rollback_depth for count in accepted):
-        return None
+        return LookupResult.miss()
     local_vh = max(1, layer_geometry.linear_num_value_heads // layer_geometry.tp)
-    return CommitRecurrentKdaProblem(
+    return LookupResult.hit(CommitRecurrentKdaProblem(
         accepted=accepted,
         heads=local_vh,
-        replay_capacity=rollback_depth,
-    )
+        replay_capacity=Slot.of(rollback_depth),
+    ))
 
 
-def flash_kda_lane_tasks(p, spec, *, datapath=None):
+def flash_kda_lane_tasks(
+    p: FlashKdaProblem, spec: DslKernelSpec, *, datapath: Slot[DatapathCapabilitySpec] = EMPTY_SLOT,
+) -> Iterator[tuple[tuple[int, int, int, int, int], ...]]:
     chunks = tuple(ceil_div(length, KDA_CHUNK) for length in p.lengths)
     if spec.template_variant == "persistent":
         loads = [0] * spec.aic_budget
-        for batch in sorted(range(len(chunks)), key=lambda i: (-chunks[i], i)):
+        for _, batch in sorted((-count, index) for index, count in enumerate(chunks)):
             for head in range(p.value_heads):
                 owner = min(range(len(loads)), key=loads.__getitem__)
                 loads[owner] += chunks[batch]
@@ -872,7 +1131,7 @@ def flash_kda_lane_tasks(p, spec, *, datapath=None):
     _, group = flash_kda_schedule(p, spec.aic_budget, datapath=datapath)
     consumed = [0] * len(chunks)
     for first, batch_counts in flash_kda_rounds(chunks, p.value_heads, p.workspace_slots, group):
-        tasks = []
+        tasks: list[tuple[int, int, int, int, int]] = []
         for batch, count in enumerate(batch_counts, first):
             for head in range(p.value_heads):
                 owner = (batch * p.value_heads + head) % spec.aic_budget
@@ -882,27 +1141,33 @@ def flash_kda_lane_tasks(p, spec, *, datapath=None):
         yield tuple(tasks)
 
 
-def flash_kda_schedule(problem: FlashKdaProblem, core_count: int, *, datapath=None) -> tuple[str, int]:
+def flash_kda_schedule(
+    problem: FlashKdaProblem, core_count: int, *, datapath: Slot[DatapathCapabilitySpec] = EMPTY_SLOT,
+) -> tuple[Literal["persistent", "staged"], int]:
     p = problem
     return resolve_flash_kda_route(
         p.lengths, p.value_heads, core_count, requested_template=p.requested_template,
         device_name=p.device_name, route_coefficients=p.route_coefficients, layout_kind=p.layout_kind,
         workspace_slots=p.workspace_slots, max_chunk_group=p.max_chunk_group, metadata_word_capacity=p.metadata_word_capacity,
-        has_cu=p.has_cu, calibration_enabled=p.calibration_enabled, enable_grad=p.enable_grad, query_heads=p.query_heads,
+        has_cu=p.has_cu, calibration_enabled=p.calibration_enabled, enable_grad=p.enable_grad, query_heads=Slot.of(p.query_heads),
         datapath=datapath,
     )
 
 
-def _select_flash_route_parameters(*, datapath=None, route_profile: str | None = None, device_name: str = "") -> tuple[int, ...]:
-    if route_profile is not None:
-        if route_profile not in _FLASH_ROUTE_PROFILES:
-            raise ModelingError(f"flash_kda_route_profile_unknown:{route_profile}")
-        return _FLASH_ROUTE_PROFILES[route_profile]
-    if datapath is not None:
-        if datapath.arch_id not in DIRECT_MATRIX_ARCH_IDS:
+def _select_flash_route_parameters(
+    *, datapath: Slot[DatapathCapabilitySpec], route_profile: Slot[str], device_name: str,
+) -> tuple[int, ...]:
+    if route_profile.present:
+        name = route_profile.value
+        if name not in _FLASH_ROUTE_PROFILES:
+            raise ModelingError(f"flash_kda_route_profile_unknown:{name}")
+        return _FLASH_ROUTE_PROFILES[name]
+    if datapath.present:
+        supply = datapath.value
+        if supply.arch_id not in DIRECT_MATRIX_ARCH_IDS:
             raise unmodeled(FLASH_KDA, "flash_kda_requires_arch35")
-        hbm_r = float(getattr(datapath, "hbm_read_bytes_per_s", 0.0) or 0.0)
-        if 0.0 < hbm_r < _HIGH_BW_HBM_THRESHOLD_BPS:
+        hbm_read = supply.hbm_read_bytes_per_s
+        if hbm_read.present and 0.0 < hbm_read.value < _HIGH_BW_HBM_THRESHOLD_BPS:
             return _ARCH35_BASE_ROUTE_PARAMETERS
         return _ARCH35_HIGH_BW_ROUTE_PARAMETERS
     if device_name:
@@ -918,11 +1183,11 @@ def _select_flash_route_parameters(*, datapath=None, route_profile: str | None =
 def resolve_flash_kda_route(
     lengths: Sequence[int], value_heads: int, core_count: int, *,
     requested_template: str = "auto", device_name: str = "", route_coefficients: Sequence[int] = (),
-    layout_kind: int = 0, workspace_slots: int = KDA_DEFAULT_WORKSPACE_SLOTS, max_chunk_group: int | None = None,
-    metadata_word_capacity: int | None = None, has_cu: bool = False, calibration_enabled: bool = True,
-    enable_grad: bool = False, query_heads: int | None = None,
-    datapath=None, route_profile: str | None = None,
-) -> tuple[str, int]:
+    layout_kind: int = 0, workspace_slots: int = KDA_DEFAULT_WORKSPACE_SLOTS, max_chunk_group: Slot[int] = EMPTY_SLOT,
+    metadata_word_capacity: Slot[int] = EMPTY_SLOT, has_cu: bool = False, calibration_enabled: bool = True,
+    enable_grad: bool = False, query_heads: Slot[int] = EMPTY_SLOT,
+    datapath: Slot[DatapathCapabilitySpec] = EMPTY_SLOT, route_profile: Slot[str] = EMPTY_SLOT,
+) -> tuple[Literal["persistent", "staged"], int]:
     """Replay the pinned launcher and host route comparison in integer units."""
     if (
         not lengths or min(lengths) < 1 or not 1 <= value_heads <= KDA_MAX_VALUE_HEADS
@@ -930,34 +1195,37 @@ def resolve_flash_kda_route(
         or workspace_slots < value_heads
     ):
         raise ModelingError("flash_kda_workspace_or_layout_invalid")
-    if query_heads is None:
-        query_heads = value_heads
-    if query_heads < 1 or query_heads > value_heads or value_heads % query_heads != 0:
+    q_heads = query_heads.value_or(value_heads)
+    if q_heads < 1 or q_heads > value_heads or value_heads % q_heads != 0:
         raise ModelingError("flash_kda_workspace_or_layout_invalid")
-    if max_chunk_group is None:
+    if max_chunk_group.present:
+        group_limit = max_chunk_group.value
+    else:
         short_training = (
             enable_grad and layout_kind == 0 and not has_cu and len(lengths) == 1
-            and query_heads == value_heads == core_count == KDA_AIC_CORE_LIMIT
+            and q_heads == value_heads == core_count == KDA_AIC_CORE_LIMIT
             and lengths[0] >= KDA_SHORT_TRAIN_MIN_LENGTH and lengths[0] % KDA_CHUNK == 0
         )
-        max_chunk_group = KDA_SHORT_TRAIN_GROUP if short_training else KDA_MAX_CHUNK_GROUP
-    if not 1 <= max_chunk_group <= KDA_MAX_CHUNK_GROUP:
+        group_limit = KDA_SHORT_TRAIN_GROUP if short_training else KDA_MAX_CHUNK_GROUP
+    if not 1 <= group_limit <= KDA_MAX_CHUNK_GROUP:
         raise ModelingError("flash_kda_workspace_or_layout_invalid")
-    if requested_template in {"persistent", "staged"}:
-        return requested_template, max_chunk_group
+    if requested_template == "persistent":
+        return "persistent", group_limit
+    if requested_template == "staged":
+        return "staged", group_limit
     if requested_template != "auto":
         raise ModelingError("flash_kda_requested_template_invalid")
     if not calibration_enabled:
-        return "staged", max_chunk_group
+        return "staged", group_limit
     chunks = tuple(ceil_div(length, KDA_CHUNK) for length in lengths)
     if (
         layout_kind == 1 and core_count == KDA_AIC_CORE_LIMIT
-        and len(chunks) == 1 and KDA_AIC_CORE_LIMIT < value_heads
+        and len(chunks) == 1 and value_heads > KDA_AIC_CORE_LIMIT
         and chunks[0] in KDA_CALIBRATED_CHUNK_RANGE
     ):
-        max_chunk_group = min(max_chunk_group, KDA_CALIBRATED_GROUP_LIMIT)
+        group_limit = min(group_limit, KDA_CALIBRATED_GROUP_LIMIT)
     if has_cu and len(chunks) > 1 and max(chunks) <= 2:
-        return "persistent", max_chunk_group
+        return "persistent", group_limit
     params = tuple(route_coefficients) if route_coefficients else _select_flash_route_parameters(
         datapath=datapath, route_profile=route_profile, device_name=device_name,
     )
@@ -969,13 +1237,16 @@ def resolve_flash_kda_route(
     else:
         raise ModelingError("flash_kda_route_coefficients_invalid")
     route = _flash_route(
-        lengths, chunks, value_heads, query_heads, core_count, workspace_slots,
-        max_chunk_group, metadata_word_capacity, selected_coeffs,
+        lengths, chunks, value_heads, q_heads, core_count, workspace_slots,
+        group_limit, metadata_word_capacity, selected_coeffs,
     )
-    return route, max_chunk_group
+    return route, group_limit
 
 
-def _flash_route(lengths, chunks, heads, q_heads, cores, slots, max_group, metadata_capacity, coefficients):
+def _flash_route(
+    lengths: Sequence[int], chunks: tuple[int, ...], heads: int, q_heads: int, cores: int, slots: int,
+    max_group: int, metadata_capacity: Slot[int], coefficients: tuple[int, ...],
+) -> Literal["persistent", "staged"]:
     if len(coefficients) != _ROUTE_PARAMS_STRIDE:
         raise ModelingError("flash_kda_route_coefficients_invalid")
     (s0, s_parallel, s_peak, s_round, s_query, s_compute, s_mem, p0, p_peak, p_heads,
@@ -985,7 +1256,7 @@ def _flash_route(lengths, chunks, heads, q_heads, cores, slots, max_group, metad
     cyc, lpt, core_rows = [0] * cores, [0] * cores, [0] * cores
     head_count = heads * len(chunks)
     min_metadata = KDA_HEADER_WORDS + KDA_AIC_CORE_LIMIT + KDA_CHUNK_TASK_WORDS * head_count + len(chunks)
-    if metadata_capacity is not None and min_metadata > metadata_capacity:
+    if metadata_capacity.present and min_metadata > metadata_capacity.value:
         return "staged"
     query_rows, total_rows = q_heads * sum(lengths), heads * sum(lengths)
     parallel = ceil_div(heads * sum(chunks), cores)
@@ -994,7 +1265,7 @@ def _flash_route(lengths, chunks, heads, q_heads, cores, slots, max_group, metad
     for batch, count in enumerate(chunks):
         for head in range(heads):
             cyc[(batch * heads + head) % cores] += count
-    for batch in sorted(range(len(chunks)), key=lambda index: (-chunks[index], index)):
+    for _, batch in sorted((-count, index) for index, count in enumerate(chunks)):
         for _ in range(heads):
             owner = min(range(cores), key=lpt.__getitem__)
             lpt[owner] += chunks[batch]
@@ -1022,23 +1293,49 @@ def _flash_route(lengths, chunks, heads, q_heads, cores, slots, max_group, metad
     return "persistent" if persistent < staged - required_gain else "staged"
 
 
-def select_flash_kda_template(lengths, core_count, requested_template="auto", cost_coefficients=(), **limits):
-    return flash_kda_schedule(FlashKdaProblem(tuple(lengths), requested_template=requested_template,
-                                              route_coefficients=tuple(cost_coefficients), **limits), core_count)[0]
+class _FlashKdaLimits(TypedDict, total=False):
+    value_heads: int
+    query_heads: int
+    workspace_slots: int
+    max_chunk_group: Slot[int]
+    layout_kind: int
+    has_cu: bool
+    calibration_enabled: bool
+    metadata_word_capacity: Slot[int]
+    metadata_ms: float
+    eager_d2h_bytes: int
+    eager_d2h_ms: float
+    save_matrices: bool
+    save_kernel_caches: bool
+    save_chunk_states: bool
+    device_name: str
+    has_initial_state: bool
+    return_final_state: bool
+    enable_grad: bool
 
 
-def commit_aic_quota(available):
+def select_flash_kda_template(
+    lengths: Sequence[int], core_count: int, requested_template: str = "auto",
+    cost_coefficients: Sequence[int] = (), **limits: Unpack[_FlashKdaLimits],
+) -> Literal["persistent", "staged"]:
+    problem = FlashKdaProblem(
+        tuple(lengths), requested_template=requested_template, route_coefficients=tuple(cost_coefficients), **limits,
+    )
+    return flash_kda_schedule(problem, core_count)[0]
+
+
+def commit_aic_quota(available: int) -> int:
     choices = tuple(quota for quota in COMMIT_CORE_QUOTAS if quota <= available)
     if not choices:
         raise ModelingError("commit_kda_minimum_aic_quota_unavailable")
     return choices[-1]
 
 
-def _aligned(value, boundary):
+def _aligned(value: int, boundary: int) -> int:
     return ceil_div(value, boundary) * boundary
 
 
-def mla_workspaces(p, aic):
+def mla_workspaces(p: MlaPrologProblem, aic: int) -> tuple[dict[str, int], int, int, bool]:
     """Replay launcher scratch shapes, alignment and alias groups."""
     mode = p.quant_mode
     profile = next((size for size, lo, hi in MLA_TOKEN_PROFILES if lo <= p.tokens <= hi), 0)
@@ -1084,7 +1381,7 @@ def mla_workspaces(p, aic):
     return specs, sum(_aligned(size, MLA_SCRATCH_ALIGNMENT) for size in groups), scratch_rows, recompute
 
 
-def mla_projection_widths(p: MlaPrologProblem, aic: int, rows: int | None = None) -> tuple[int, int, int, bool, bool, int]:
+def mla_projection_widths(p: MlaPrologProblem, aic: int, rows: Slot[int] = EMPTY_SLOT) -> tuple[int, int, int, bool, bool, int]:
     """Resolve native MLA prolog projection tile widths and WKB grouping by format and token profile."""
     mode = p.quant_mode
     nz_active = p.weight_format == "nz"
@@ -1125,12 +1422,14 @@ def mla_projection_widths(p: MlaPrologProblem, aic: int, rows: int | None = None
     elif qb_grouped:
         wqb_w = (MLA_QB_GROUP_BM16_HEADS if bm == MLA_QB_GROUP_MAX_BM else MLA_QB_GROUP_HEADS) * head_dim
     else:
-        candidates = MLA_QB_WIDE_WIDTHS + MLA_QB_NZ_WIDTHS if (bf16_cache and p.heads >= MLA_WKB_STREAM_MIN_HEADS) else MLA_QB_NZ_WIDTHS
+        candidates = chain(MLA_QB_WIDE_WIDTHS, MLA_QB_NZ_WIDTHS) if (
+            bf16_cache and p.heads >= MLA_WKB_STREAM_MIN_HEADS
+        ) else iter(MLA_QB_NZ_WIDTHS)
         wqb_w = next((w for w in candidates if qp % w == 0), MLA_COLUMN_TILE)
         if bf16_cache and 0 < profile <= MLA_SMALL_PARTIAL_MAX_ROWS and wqb_w > MLA_K_TILE and qp % MLA_K_TILE == 0 and qp // wqb_w < aic:
             wqb_w = MLA_K_TILE
     allow_grouped = nz_active and mode != QkvQuantMode.FP8_TENSOR
-    m_tiles = ceil_div(p.tokens if rows is None else rows, bm)
+    m_tiles = ceil_div(rows.value_or(p.tokens), bm)
     if MLA_SMALL_PARTIAL_MAX_ROWS < bm <= MLA_GLOBAL_FRONT_MAX_ROWS and allow_grouped:
         wkb_grouped = p.heads >= MLA_WKB_STREAM_MIN_HEADS
     elif bm <= MLA_SMALL_PARTIAL_MAX_ROWS and allow_grouped:
@@ -1140,17 +1439,25 @@ def mla_projection_widths(p: MlaPrologProblem, aic: int, rows: int | None = None
     return wqa_w, wkva_w, wqb_w, qb_grouped, wkb_grouped, bm
 
 
-def _buf(name, pool, size, slots=1, *, start=0, end=1, scale=0):
+def _buf(name: str, pool: str, size: int, slots: int = 1, *, start: int = 0, end: int = 1, scale: int = 0) -> LiveBufferSpec:
     return LiveBufferSpec(name, pool, size, start, end, owner_kind="aiv" if pool == "ub" else "aic",
                           scale_bytes=scale, slots=slots)
 
 
-def _flash(p, aic, aiv, datapath, variant):
-    route, _ = flash_kda_schedule(p, aic, datapath=datapath)
-    route = variant or route
+_DslDescription = tuple[
+    str, tuple[int, int, int], tuple[LiveBufferSpec, ...], int,
+    tuple[tuple[str, str, str], ...], tuple[tuple[str, str], ...], int,
+]
+
+
+def _flash(
+    p: FlashKdaProblem, aic: int, datapath: DatapathCapabilitySpec, variant: Slot[str],
+) -> _DslDescription:
+    automatic, _ = flash_kda_schedule(p, aic, datapath=Slot.of(datapath))
+    route = variant.value_or(automatic) or automatic
     if route not in {"persistent", "staged"}:
         raise ModelingError("flash_kda_variant_invalid")
-    sizes = (
+    sizes: tuple[LiveBufferSpec, ...] = (
         _buf("wy_inverse", "l1", KDA_CHUNK**2 * BF16_BYTES, KDA_INVERSE_BUFFERS),
         _buf("q_l0", "l0a", KDA_CHUNK * KDA_HEAD_DIM * BF16_BYTES, 2),
         _buf("k_l0", "l0b", KDA_CHUNK * KDA_HEAD_DIM * BF16_BYTES, 2),
@@ -1159,7 +1466,7 @@ def _flash(p, aic, aiv, datapath, variant):
     )
     workspace = p.workspace_slots * KDA_HEAD_DIM * (KDA_CHUNK * BF16_BYTES + FP32_BYTES)
     workspace += aic * 2 * 2 * KDA_CHUNK * FP32_BYTES
-    policy_names = []
+    policy_names: list[str] = []
     if p.save_matrices:
         policy_names.extend(("Akk", "Aqk"))
     if p.save_kernel_caches:
@@ -1179,7 +1486,7 @@ def _flash(p, aic, aiv, datapath, variant):
             sum(ceil_div(n, KDA_CHUNK) for n in p.lengths) * p.value_heads)
 
 
-def _mega(p, aic, aiv, datapath, variant):
+def _mega(p: MegaRecurrentKdaProblem, aic: int, aiv: int) -> _DslDescription:
     if (
         p.tp not in MEGA_TP_DEGREES or p.sequence not in MEGA_SEQUENCE_LENGTHS
         or not 1 <= p.batch <= MEGA_MODEL_BATCH_LIMIT
@@ -1204,21 +1511,21 @@ def _mega(p, aic, aiv, datapath, variant):
             sum(workspace.values()), (), (), rows * heads)
 
 
-def mega_workspace_sizes(p):
+def mega_workspace_sizes(p: MegaRecurrentKdaProblem) -> dict[str, int]:
     if p.num_heads < 1 or p.num_heads % p.tp != 0:
         raise ModelingError("mega_kda_geometry_invalid")
     heads = p.num_heads // p.tp
     rows = p.batch * p.tp * p.sequence
     head_bytes = rows * heads * KDA_HEAD_DIM * BF16_BYTES
     return {
-        **dict.fromkeys(("Q", "K", "V", "decay", "output_gate"), head_bytes),
+        **{name: head_bytes for name in ("Q", "K", "V", "decay", "output_gate")},
         "beta": rows * _aligned(heads, KDA_BETA_TILE) * BF16_BYTES,
         "fa": rows * KDA_HEAD_DIM * BF16_BYTES,
         "norm": KDA_HEAD_DIM**2 * FP32_BYTES,
     }
 
 
-def _commit(p, aic, aiv, datapath, variant):
+def _commit(p: CommitRecurrentKdaProblem, aic: int, aiv: int) -> _DslDescription:
     if p.heads < 1 or (p.accepted and min(p.accepted) < 0):
         raise ModelingError("commit_kda_problem_invalid")
     _validate_kda_slots(p, len(p.accepted), max(p.accepted, default=0))
@@ -1247,14 +1554,15 @@ def mega_conv_stride_elems(p: MegaRecurrentKdaProblem) -> int:
     max_hist_off = max((max(a - 1, 0) for a in p.conv_accepted), default=0)
     min_rows = max(KDA_CONV_HISTORY_KEEP + p.sequence, max_hist_off + KDA_CONV_TAPS - 1)
     min_stride = min_rows * conv_width
-    if p.conv_state_stride0 is not None:
-        if type(p.conv_state_stride0) is not int or p.conv_state_stride0 < min_stride:
+    if p.conv_state_stride0.present:
+        stride = p.conv_state_stride0.value
+        if type(stride) is not int or stride < min_stride:
             raise ModelingError("recurrent_kda_pool_stride_invalid")
-        return p.conv_state_stride0
+        return stride
     return min_stride
 
 
-def _validate_kda_slots(p, batch, required):
+def _validate_kda_slots(p: MegaRecurrentKdaProblem | CommitRecurrentKdaProblem, batch: int, required: int) -> None:
     slots = p.state_indices
     capacity = replay_pool_capacity(p.replay_capacity, required)
     if type(capacity) is not int or capacity < max(1, required) or (slots and (
@@ -1269,22 +1577,24 @@ def _validate_kda_slots(p, batch, required):
     replay_pool_strides(p, heads, capacity)
 
 
-def replay_pool_strides(p, heads, capacity):
+def replay_pool_strides(
+    p: MegaRecurrentKdaProblem | CommitRecurrentKdaProblem, heads: int, capacity: int,
+) -> tuple[int, ...]:
     dense = heads * capacity * KDA_HEAD_DIM
     checkpoint = heads * KDA_HEAD_DIM**2
     strides = (p.u_stride0, p.k_stride0, p.decay_stride0, p.checkpoint_stride0)
     widths = (dense, dense, dense, checkpoint)
-    if any(stride is not None and (type(stride) is not int or stride < width)
+    if any(stride.present and (type(stride.value) is not int or stride.value < width)
            for stride, width in zip(strides, widths, strict=True)):
         raise ModelingError("recurrent_kda_pool_stride_invalid")
-    return tuple(width if stride is None else stride for stride, width in zip(strides, widths, strict=True))
+    return tuple(stride.value_or(width) for stride, width in zip(strides, widths, strict=True))
 
 
-def replay_pool_capacity(requested, required):
-    return max(KDA_REPLAY_CAPACITY, required) if requested is None else requested
+def replay_pool_capacity(requested: Slot[int], required: int) -> int:
+    return requested.value_or(max(KDA_REPLAY_CAPACITY, required))
 
 
-def _mla(p, aic, aiv, datapath, variant):
+def _mla(p: MlaPrologProblem, aic: int, aiv: int) -> _DslDescription:
     if (
         p.tokens < 0
         or not (MLA_DIM_MIN <= p.dim <= MLA_DIM_MAX and p.dim % MLA_DIM_ALIGN == 0)
@@ -1298,9 +1608,8 @@ def _mla(p, aic, aiv, datapath, variant):
         or p.cache_layout not in {"PA_BSND", "PA_NZ"}
     ):
         raise ModelingError("mla_prolog_problem_invalid")
-    if p.cache_index is not None and (
-        not isinstance(p.cache_index, (tuple, list)) or len(p.cache_index) != p.tokens
-        or any(type(i) is not int for i in p.cache_index)
+    if p.cache_index.present and (
+        len(p.cache_index.value) != p.tokens or any(type(i) is not int for i in p.cache_index.value)
     ):
         raise ModelingError("mla_prolog_cache_index_invalid")
     mode = p.quant_mode
@@ -1325,7 +1634,7 @@ def _mla(p, aic, aiv, datapath, variant):
     return variant_name, tile, buffers, workspace, (), (), p.tokens
 
 
-def _attn_res(p, aic, aiv, datapath, variant):
+def _attn_res(p: AttnResProblem, aiv: int, datapath: DatapathCapabilitySpec) -> _DslDescription:
     if p.hidden_size != ATTN_RES_HIDDEN_SIZE or dtype_name(p.dtype) != "bf16":
         raise ModelingError("attn_res_requires_fixed_bf16_width")
     if p.tokens < 0:
@@ -1340,7 +1649,7 @@ def _attn_res(p, aic, aiv, datapath, variant):
     return "inplace", (rows, p.hidden_size, 1), buffers, 0, (), (), p.tokens
 
 
-def qsli_workspace_sizes(p, aic):
+def qsli_workspace_sizes(p: QsliProblem, aic: int) -> dict[str, int]:
     staging = QSLI_MAX_CUBE_WORKERS * QSLI_STAGING_DEPTH * QSLI_TILE_N
     return {
         "staging_key": staging * QSLI_PACKED_D, "staging_scale": staging * QSLI_SCALE_ROW_BYTES,
@@ -1354,9 +1663,9 @@ def qsli_workspace_sizes(p, aic):
 QSLI_MATRIX_DTYPE = "mxfp4"
 
 
-def _qsli(p, aic, aiv, datapath, variant):
-    arch = datapath.compute_arch.declared
-    if arch is None or not arch.supports_native("matrix", QSLI_MATRIX_DTYPE, "fp32"):
+def _qsli(p: QsliProblem, aic: int, datapath: DatapathCapabilitySpec) -> _DslDescription:
+    arch = datapath.compute_arch.declared.value if datapath.compute_arch.declared.present else None
+    if arch is None or not arch.supports_native("matrix", QSLI_MATRIX_DTYPE, Slot.of("fp32")):
         raise unmodeled(QSLI, "qsli_requires_native_mxfp4")
     num_tiles = max(1, ceil_div(p.candidates, QSLI_TILE_N))
     if (not 1 <= p.topk <= QSLI_MAX_TOPK or p.candidates < 0 or p.query_rows < 1
@@ -1446,7 +1755,7 @@ def mqsmla_tile_partitions(p: MixedQuantSparseMlaProblem) -> tuple[tuple[tuple[s
     )
 
 
-def _mqsmla(p, aic, aiv, datapath, variant):
+def _mqsmla(p: MixedQuantSparseMlaProblem, aic: int, aiv: int) -> _DslDescription:
     if (not 1 <= p.heads <= MQSMLA_HEADS
             or (p.kv_heads, p.head_dim) != (MQSMLA_KV_HEADS, MQSMLA_HEAD_DIM)):
         raise ModelingError("mqsmla_fixed_head_geometry_required")
@@ -1497,20 +1806,42 @@ def _mqsmla(p, aic, aiv, datapath, variant):
             aic * MQSMLA_FD_BYTES_PER_CORE, (("scores", "l0c", "ub"), ("p", "ub", "l1")), (), p.queries)
 
 
-_DESCRIBE = dict(zip(DSL_KERNEL_IDS, (_flash, _mega, _commit, _mla, _attn_res, _qsli, _mqsmla)))
-_VECTOR_ONLY = {ATTN_RES, COMMIT_KDA}
+def _describe_problem(
+    p: DslProblem, aic: int, aiv: int, datapath: DatapathCapabilitySpec, variant: Slot[str],
+) -> _DslDescription:
+    match p:
+        case FlashKdaProblem():
+            return _flash(p, aic, datapath, variant)
+        case MegaRecurrentKdaProblem():
+            return _mega(p, aic, aiv)
+        case CommitRecurrentKdaProblem():
+            return _commit(p, aic, aiv)
+        case MlaPrologProblem():
+            return _mla(p, aic, aiv)
+        case AttnResProblem():
+            return _attn_res(p, aiv, datapath)
+        case QsliProblem():
+            return _qsli(p, aic, datapath)
+        case MixedQuantSparseMlaProblem():
+            return _mqsmla(p, aic, aiv)
+
+_VECTOR_ONLY = frozenset({ATTN_RES, COMMIT_KDA})
 _ZERO_AIC_DSL_KERNELS = frozenset({ATTN_RES})
-_ALGORITHMS = {FLASH_KDA: "chunk_recurrence", MEGA_KDA: "chunk_recurrence",
-               COMMIT_KDA: "chunk_recurrence", MQSMLA: "online_reduce"}
+_ALGORITHMS: Mapping[str, AlgorithmKind] = MappingProxyType({FLASH_KDA: "chunk_recurrence", MEGA_KDA: "chunk_recurrence",
+               COMMIT_KDA: "chunk_recurrence", MQSMLA: "online_reduce"})
 
 
-def describe_dsl_kernel(kernel_id, problem, datapath, *, aic_budget=None, aiv_budget=None,
-                        memory_view=None, die=0, variant=None):
+def describe_dsl_kernel(
+    kernel_id: str, problem: DslProblem | Mapping[str, JsonTree], datapath: DatapathCapabilitySpec, *,
+    aic_budget: Slot[int] = EMPTY_SLOT, aiv_budget: Slot[int] = EMPTY_SLOT,
+    memory_view: Slot[AdmissionMemoryView] = EMPTY_SLOT, die: int = 0,
+    variant: Slot[str] = EMPTY_SLOT,
+) -> tuple[DslKernelSpec, TileSolution]:
     name, p = dsl_problem(kernel_id, problem)
     if datapath.arch_id not in DIRECT_MATRIX_ARCH_IDS:
         raise unmodeled(name, "dsl_requires_arch35")
-    aic = datapath.aic_count if aic_budget is None else aic_budget
-    aiv = datapath.aiv_count if aiv_budget is None else aiv_budget
+    aic = aic_budget.value_or(datapath.aic_count)
+    aiv = aiv_budget.value_or(datapath.aiv_count)
     min_aic = 0 if name in _ZERO_AIC_DSL_KERNELS else 1
     if not (min_aic <= aic <= datapath.aic_count and 1 <= aiv <= datapath.aiv_count):
         raise ModelingError("dsl_core_budget_invalid")
@@ -1519,15 +1850,15 @@ def describe_dsl_kernel(kernel_id, problem, datapath, *, aic_budget=None, aiv_bu
         aiv = min(aiv, 2 * aic)
     if kernel_id != name:
         supplied = kernel_id.removeprefix(name + ".")
-        if variant is not None and supplied != variant:
+        if variant.present and supplied != variant.value:
             raise ModelingError("dsl_kernel_variant_conflict")
-        variant = supplied
-    selected, dims, buffers, workspace, routes, cache, items = _DESCRIBE[name](p, aic, aiv, datapath, variant)
-    if variant is not None and selected != variant:
-        raise ModelingError(f"dsl_kernel_variant_invalid:{name}:{variant}")
+        variant = Slot.of(supplied)
+    selected, dims, buffers, workspace, routes, cache, items = _describe_problem(p, aic, aiv, datapath, variant)
+    if variant.present and selected != variant.value:
+        raise ModelingError(f"dsl_kernel_variant_invalid:{name}:{variant.value}")
     for _, src, dst in routes:
         pairs = tuple((c, v) for c, aivs in datapath.aic_aiv_pairs if c < aic for v in aivs if v < aiv)
-        active = min(aic, max(1, items * p.split_parts if name in {QSLI, MQSMLA} else items))
+        active = min(aic, max(1, items * p.split_parts if isinstance(p, (QsliProblem, MixedQuantSparseMlaProblem)) else items))
         if not set(range(active)) <= {c for c, _ in pairs}:
             raise unmodeled(name, "dsl_cross_core_pairing_unavailable")
         if name in {QSLI, FLASH_KDA, MQSMLA} and any(sum(c == core for c, _ in pairs) < 2 for core in range(active)):
@@ -1536,8 +1867,8 @@ def describe_dsl_kernel(kernel_id, problem, datapath, *, aic_budget=None, aiv_bu
             )
         for cube, vector in pairs:
             datapath.route(src, dst, "fp32" if src == "l0c" else "bf16",
-                           (cube, vector) if src == "l0c" else (vector, cube))
-    owner = "aiv" if name in _VECTOR_ONLY else "aic"
+                           Slot.of((cube, vector) if src == "l0c" else (vector, cube)))
+    owner: Literal["aic", "aiv"] = "aiv" if name in _VECTOR_ONLY else "aic"
     algo = _ALGORITHMS.get(name, "resident_1pass")
     solution = solve_template_tile(datapath, name, TileCandidate(
         algo, TileShape(*dims), max((b.slots for b in buffers), default=1), (aic, aiv), items,
@@ -1547,19 +1878,34 @@ def describe_dsl_kernel(kernel_id, problem, datapath, *, aic_budget=None, aiv_bu
     spec = DslKernelSpec(
         name + "." + selected, "vector_only" if owner == "aiv" else "mix_cube_vector", algo, selected,
         dims, tuple((b.name, b.pool, b.slots) for b in buffers), routes, cache, workspace,
-        name in {FLASH_KDA, QSLI, MQSMLA}, name == FLASH_KDA and bool(p.eager_d2h_bytes or p.eager_d2h_ms),
+        name in {FLASH_KDA, QSLI, MQSMLA}, isinstance(p, FlashKdaProblem) and bool(p.eager_d2h_bytes or p.eager_d2h_ms),
         False, aic, aiv, peaks.get("ub", 0), peaks.get("l1", 0), peaks.get("l0c", 0), _DSL_SOURCES[name],
     )
     return spec, solution
 
 
-def enumerate_dsl_specs(kernel_id, problem, datapath, *, all_variants=False, **options):
+class _DslOptions(TypedDict, total=False):
+    aic_budget: Slot[int]
+    aiv_budget: Slot[int]
+    memory_view: Slot[AdmissionMemoryView]
+    die: int
+    variant: Slot[str]
+
+
+def enumerate_dsl_specs(
+    kernel_id: str, problem: DslProblem | Mapping[str, JsonTree], datapath: DatapathCapabilitySpec, *, all_variants: bool = False,
+    **options: Unpack[_DslOptions],
+) -> tuple[DslKernelSpec, ...]:
     name, p = dsl_problem(kernel_id, problem)
     if all_variants and kernel_id == name == FLASH_KDA:
-        feasible = []
+        feasible: list[DslKernelSpec] = []
+        if "variant" in options:
+            raise ModelingError("dsl_kernel_variant_conflict")
         for variant in ("persistent", "staged"):
             try:
-                feasible.append(describe_dsl_kernel(kernel_id, p, datapath, variant=variant, **options)[0])
+                selected = options.copy()
+                selected["variant"] = Slot.of(variant)
+                feasible.append(describe_dsl_kernel(kernel_id, p, datapath, **selected)[0])
             except TileInfeasibleError:
                 continue
         return tuple(feasible)

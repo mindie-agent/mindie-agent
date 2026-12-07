@@ -35,7 +35,11 @@ from mindie_agent.workflows.api import (
 from mindie_agent.workflows.calibrate_stack import discover_calibration_bundle
 from mindie_agent.workflows.kernel import CampaignKernel, validate_workflow_model_target
 from mindie_agent.workflows.model_advisor import AdvisorUsageError, run_model_advisor
-from mindie_agent.workflows.model_ceiling import CeilingUsageError, run_model_ceiling
+from mindie_agent.workflows.model_ceiling import (
+    CeilingUsageError,
+    run_model_ceiling,
+    validate_calibration_overlay,
+)
 
 TINY_CONFIG: dict[str, Any] = {
     "model_type": "llama",
@@ -164,7 +168,7 @@ def _isolate_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
             "bogus_catalog_model_xyz_999",
             "--sku",
             "Ascend910B4-1",
-            "--analytical-preview",
+            "--solve-mode", "modeling",
             "--dry-run",
             "--json",
         ],
@@ -231,18 +235,18 @@ def test_rt_p2_011_python_api_and_allowed_model_targets(tmp_path: Path) -> None:
     unver_t = validate_workflow_model_target("bogus_catalog_model_xyz_999", allow_unverified_model=True)
     assert unver_t.source_kind == "unverified_identifier"
 
-    # CLI acceptance across model-ceiling (--analytical-preview) and model-advisor (--analytical-only).
+    # CLI acceptance across model-ceiling (--solve-mode modeling) and model-advisor (--analytical-only).
     for argv in (
-        ["model-ceiling", "--model", str(ckpt_dir), "--sku", "Ascend910B4-1", "--analytical-preview", "--dry-run", "--json"],
-        ["model-ceiling", "--model", "asc-01:/models/qwen3", "--sku", "Ascend910B4-1", "--analytical-preview", "--dry-run", "--json"],
-        ["model-ceiling", "--model", "deepseek-r1", "--sku", "Ascend910B4-1", "--analytical-preview", "--dry-run", "--json"],
+        ["model-ceiling", "--model", str(ckpt_dir), "--sku", "Ascend910B4-1", "--solve-mode", "modeling", "--dry-run", "--json"],
+        ["model-ceiling", "--model", "asc-01:/models/qwen3", "--sku", "Ascend910B4-1", "--solve-mode", "modeling", "--dry-run", "--json"],
+        ["model-ceiling", "--model", "deepseek-r1", "--sku", "Ascend910B4-1", "--solve-mode", "modeling", "--dry-run", "--json"],
         [
             "model-ceiling",
             "--model",
             "bogus_catalog_model_xyz_999",
             "--sku",
             "Ascend910B4-1",
-            "--analytical-preview",
+            "--solve-mode", "modeling",
             "--allow-unverified-model",
             "--dry-run",
             "--json",
@@ -345,9 +349,9 @@ def test_rt_p2_012_autodiscovery_and_override_in_both_workflows(
     adv_sum = run_model_advisor(
         model=ckpt_dir,
         sku="Ascend910B4-1",
-        num_cards=8,
-        max_model_len=1024,
-        max_num_seqs=16,
+        num_cards=1,
+        max_model_len=128,
+        max_num_seqs=1,
         use_sim=False,
         out_dir=adv_out,
         options=WorkflowRunOptions(state_dir=tmp_path / f"adv_state_{layout}"),
@@ -360,7 +364,7 @@ def test_rt_p2_012_autodiscovery_and_override_in_both_workflows(
     assert adv_cal["auto_discovered"] is True
     assert Path(adv_cal["bundle_path"]).resolve() == auto_path.resolve()
 
-    # 2. model-ceiling (--analytical-preview CLI) auto-discovers and emits applied=True + auto_discovered=True.
+    # The modeling dry-run validates the cell without publishing a report.
     rc, preview_doc, err = _run_wf_cli(
         [
             "model-ceiling",
@@ -368,29 +372,26 @@ def test_rt_p2_012_autodiscovery_and_override_in_both_workflows(
             str(ckpt_dir),
             "--sku",
             "Ascend910B4-1",
-            "--analytical-preview",
+            "--solve-mode", "modeling",
             "--dry-run",
             "--json",
         ]
     )
     assert rc == 0, err
-    prev_cal = preview_doc["payload"]["calibration_overlay"]
-    assert prev_cal["admitted"] is True
-    assert prev_cal["applied"] is False
-    assert prev_cal["auto_discovered"] is True
-    assert Path(prev_cal["bundle_path"]).resolve() == auto_path.resolve()
+    assert preview_doc["payload"]["ephemeral_dry_run"] is True
 
     # 3. model-ceiling (full run_model_ceiling) auto-discovers and emits applied=True + auto_discovered=True.
     ceil_out = tmp_path / f"ceil_out_{layout}"
     ceil_sum = run_model_ceiling(
         model=ckpt_dir,
         sku="Ascend910B4-1",
-        num_devices=2,
-        contexts="256:32",
-        mode="analytical",
+        num_devices=1,
+        contexts="32:8",
+        solve_mode="modeling",
         deployment_mode="colocated",
         out_dir=ceil_out,
         options=WorkflowRunOptions(state_dir=tmp_path / f"ceil_state_{layout}"),
+        solve_kwargs={"max_sequences_per_dp": 1, "jobs": 1},
     )
     assert ceil_sum.state is CampaignState.SUCCEEDED
     ceil_rep = json.loads((ceil_out / "ceiling_report.v1.json").read_text(encoding="utf-8"))
@@ -409,7 +410,7 @@ def test_rt_p2_012_autodiscovery_and_override_in_both_workflows(
             str(ckpt_dir),
             "--sku",
             "Ascend910B4-1",
-            "--analytical-preview",
+            "--solve-mode", "modeling",
             "--calibration-bundle",
             str(explicit_path),
             "--dry-run",
@@ -417,9 +418,8 @@ def test_rt_p2_012_autodiscovery_and_override_in_both_workflows(
         ]
     )
     assert rc_exp == 0, err_exp
-    exp_cal = exp_doc["payload"]["calibration_overlay"]
-    assert exp_cal["admitted"] is True
-    assert exp_cal["applied"] is False
+    assert exp_doc["payload"]["ephemeral_dry_run"] is True
+    exp_cal = validate_calibration_overlay(explicit_path, skus=("Ascend910B4-1",))["Ascend910B4-1"]
     assert exp_cal["auto_discovered"] is False
     assert Path(exp_cal["bundle_path"]).resolve() == explicit_path.resolve()
 
@@ -427,9 +427,9 @@ def test_rt_p2_012_autodiscovery_and_override_in_both_workflows(
     run_model_advisor(
         model=ckpt_dir,
         sku="Ascend910B4-1",
-        num_cards=8,
-        max_model_len=1024,
-        max_num_seqs=16,
+        num_cards=1,
+        max_model_len=128,
+        max_num_seqs=1,
         use_sim=False,
         calibration_bundle=explicit_path,
         out_dir=adv_exp_out,
@@ -493,7 +493,7 @@ def test_rt_p2_015_ephemeral_dry_run_honesty_across_kernel_and_workflows(
     assert ceil_dry.ephemeral_dry_run is True and ceil_dry.resume_command == ""
     assert not state_dir.exists()
 
-    # 3. model-ceiling --analytical-preview --dry-run CLI payload.
+    # 3. model-ceiling --solve-mode modeling --dry-run CLI payload.
     rc, prev_doc, err = _run_wf_cli(
         [
             "model-ceiling",
@@ -501,7 +501,7 @@ def test_rt_p2_015_ephemeral_dry_run_honesty_across_kernel_and_workflows(
             str(ckpt_dir),
             "--sku",
             "Ascend910B4-1",
-            "--analytical-preview",
+            "--solve-mode", "modeling",
             "--dry-run",
             "--json",
         ]
@@ -536,8 +536,8 @@ def test_rt_p2_015_ephemeral_dry_run_honesty_across_kernel_and_workflows(
         ["model-advisor", "--model", "deepseek-r1", "--skus", "Ascend910B4-1", "--dry-run", "--json"],
         ["calibrate-stack", "--profile", "quick", "--sku", "Ascend910B4-1", "--dry-run", "--json"],
         ["calibrate-stack", "--profile", "quick", "--skus", "Ascend910B4-1", "--dry-run", "--json"],
-        ["model-ceiling", "--model", "deepseek-r1", "--sku", "Ascend910B4-1", "--analytical-preview", "--dry-run", "--json"],
-        ["model-ceiling", "--model", "deepseek-r1", "--skus", "Ascend910B4-1,Ascend910_9392", "--analytical-preview", "--dry-run", "--json"],
+        ["model-ceiling", "--model", "deepseek-r1", "--sku", "Ascend910B4-1", "--solve-mode", "modeling", "--dry-run", "--json"],
+        ["model-ceiling", "--model", "deepseek-r1", "--skus", "Ascend910B4-1,Ascend910_9392", "--solve-mode", "modeling", "--dry-run", "--json"],
     ],
 )
 def test_rt_p2_023_sku_and_skus_aliases_accepted_cleanly(argv: list[str]) -> None:

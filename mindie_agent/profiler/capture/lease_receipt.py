@@ -39,17 +39,29 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import json
 import os
 import re
 from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, cast
 
+from mindie_agent.contracts.ascend_identity import detect_chip_family
+from mindie_agent.contracts.ascend_smi import (
+    SmiInfo,
+    parse_npu_smi_info,
+    parse_npu_smi_mapping,
+)
+from mindie_agent.contracts.errors import CodecError
 from mindie_agent.core.ascend_env import parse_visible_devices
-from mindie_agent.core.io import safe_read_bounded
-from mindie_agent.core.outcome import PreconditionError
+from mindie_agent.core.io import atomic_write_text, safe_read_bounded
+from mindie_agent.core.outcome import Deadline, PreconditionError
+from mindie_agent.core.process import ProcessSpec, run_owned
 from mindie_agent.profiler.bench.profiles import profile_section
+from mindie_agent.profiler.sources._host_exec import which_native
 from mindie_agent.profiler.sources.events import ProfilerUsageError
 
 LEASE_RECEIPT_SCHEMA = "mindie-lease-receipt/1"
@@ -95,6 +107,10 @@ def _require_strict_int(value: Any, field_name: str) -> int:
             f"lease_receipt_invalid: {field_name} must be an integer, got {_bounded(value)!r}"
         )
     return value
+
+
+def _container_name(value: Any) -> str | None:
+    return (value.strip() or None) if isinstance(value, str) else None
 
 
 def _validate_coordination_epoch(value: Any) -> int | str:
@@ -310,12 +326,20 @@ def parse_lease_receipt(raw: Mapping[str, Any]) -> dict[str, Any]:
 
     host_raw = raw.get("host_alias") or raw.get("host")
     host = str(host_raw).strip() if isinstance(host_raw, str) and host_raw.strip() else None
-    container_raw = raw.get("container")
-    container = (
-        str(container_raw).strip()
-        if isinstance(container_raw, str) and container_raw.strip()
-        else None
-    )
+    container = _container_name(raw.get("container"))
+    if gang["nnodes"] > 1:
+        nodes = raw.get("nodes")
+        if not isinstance(nodes, list) or len(nodes) != gang["nnodes"]:
+            raise LeaseReceiptError("lease_receipt_invalid: Gang nodes must match declared nnodes")
+        nodes_by_rank = {}
+        for node in nodes:
+            if not isinstance(node, Mapping) or type(node.get("node_rank")) is not int:
+                raise LeaseReceiptError("lease_receipt_invalid: Gang nodes must be objects with integer node_rank")
+            nodes_by_rank[node["node_rank"]] = node
+        if set(nodes_by_rank) != set(range(gang["nnodes"])):
+            raise LeaseReceiptError("lease_receipt_invalid: Gang node ranks must cover 0 through nnodes - 1 exactly once")
+        if container != _container_name(nodes_by_rank[0].get("container")):
+            raise LeaseReceiptError("lease_receipt_conflict: top-level container disagrees with rank-0 container")
 
     env: dict[str, str] = {
         "ASCEND_RT_VISIBLE_DEVICES": visible_str,
@@ -338,6 +362,11 @@ def parse_lease_receipt(raw: Mapping[str, Any]) -> dict[str, Any]:
     overlay: dict[str, Any] = {
         "schema_version": LEASE_RECEIPT_SCHEMA,
         "lease_id": lease_id,
+        "owner": raw.get("owner"),
+        "state": raw.get("state"),
+        "expires_at": raw.get("expires_at"),
+        "resources_released": raw.get("resources_released"),
+        "receipt_unconfirmed": raw.get("receipt_unconfirmed"),
         "fence_token": fence_token,
         "coordination_epoch": coordination_epoch,
         "allowed_phy_ids": list(allowed_phy_ids),
@@ -369,7 +398,7 @@ def load_lease_json(text: str) -> dict[str, Any]:
     if not isinstance(text, str) or not text.strip():
         raise LeaseReceiptError("lease_receipt_invalid: --lease-json must be non-empty JSON")
     try:
-        payload = json.loads(text)
+        payload = json.loads(text.lstrip("\ufeff"))
     except ValueError as exc:
         raise LeaseReceiptError(f"lease_receipt_invalid: malformed --lease-json: {exc}") from exc
     if not isinstance(payload, Mapping):
@@ -387,7 +416,7 @@ def load_lease_file(path: str | os.PathLike[str]) -> dict[str, Any]:
             raise LeaseReceiptError(
                 f"lease_receipt_invalid: {target} exceeds {_MAX_LEASE_FILE_BYTES} bytes"
             )
-        raw_text = result.data.decode("utf-8")
+        raw_text = result.data.decode("utf-8-sig")
     except TimeoutError:
         raise
     except (OSError, UnicodeError, PreconditionError) as exc:
@@ -689,6 +718,276 @@ def effective_allowed_phy_ids(
     return None
 
 
+def validate_capture_mask(
+    env: Mapping[str, str] | None, workers: int, *, planning: bool = False,
+) -> tuple[int, ...]:
+    field = "ASCEND_RT_VISIBLE_DEVICES"
+    explicit = (env or {}).get(field)
+    inherited = None if planning else os.environ.get(field)
+    inherited_ids = parse_phy_id_list(inherited, field_name=field) if inherited else ()
+    if explicit is not None:
+        ids = parse_phy_id_list(explicit, field_name=field)
+        if inherited is not None and not set(ids) <= set(inherited_ids):
+            raise ProfilerUsageError("capture die selection exceeds the inherited device mask")
+    elif inherited is not None:
+        ids = inherited_ids
+    else:
+        return ()
+    if len(ids) < workers:
+        raise ProfilerUsageError("capture worker count exceeds the selected physical dies")
+    return ids
+
+
+def validate_capture_lease(
+    lease: Mapping[str, object] | None, env: Mapping[str, str] | None, workers: int,
+    *, planning: bool = False,
+) -> tuple[int, ...]:
+    if lease is None or lease["state"] != "active" or lease["resources_released"] is not False:
+        raise ProfilerUsageError("live capture requires an active physical die lease")
+    owner = lease["owner"]
+    expected_owner = os.environ.get("MINDIE_LEASE_OWNER")
+    if not isinstance(owner, str) or not owner.strip() or (expected_owner and owner != expected_owner):
+        raise ProfilerUsageError("capture lease owner is missing or does not match the configured owner")
+    if lease["receipt_unconfirmed"]:
+        raise ProfilerUsageError("capture lease receipt is unconfirmed")
+    try:
+        expires = datetime.fromisoformat(str(lease["expires_at"]))
+    except ValueError as exc:
+        raise ProfilerUsageError("capture lease expiration is missing or invalid") from exc
+    if expires.tzinfo is None or expires <= datetime.now(UTC):
+        raise ProfilerUsageError("capture lease has expired or has no time zone")
+    ids = validate_capture_mask(env, workers, planning=planning)
+    if ids != tuple(cast(list[int], lease["allowed_phy_ids"])):
+        raise ProfilerUsageError("capture device mask differs from the physical die lease")
+    return ids
+
+
+NPU_SMI_RELEASE_RECEIPT_SCHEMA = "mindie-npu-smi-release-receipt/1"
+_SMI_DRIVER = re.compile(r"\bVersion:\s*([^\s|]+)", re.IGNORECASE)
+_SMI_IDLE = re.compile(r"no running processes found in npu (\d+)(?:\s*(?:\.\.|-)\s*(\d+))?", re.I)
+_HEALTHY = frozenset({"ok", "healthy"})
+
+
+@dataclass(frozen=True, slots=True)
+class DieOccupancyCheck:
+    phy_id: int
+    npu_id: int
+    chip_id: int
+    health: str
+    idle: bool
+    aicore_util_pct: int | None
+    hbm_used_mb: int | None
+    hbm_total_mb: int | None
+    blocking_pids: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class NpuSmiReleaseReceipt:
+    schema_version: str
+    phase: Literal["precheck", "release"]
+    timestamp_utc: str
+    target_phy_ids: tuple[int, ...]
+    all_idle: bool
+    healthy: bool
+    residual_pids: tuple[int, ...]
+    dies: tuple[DieOccupancyCheck, ...]
+    raw_npu_smi_sha256: str
+    raw_npu_smi_path: str | None = None
+    driver_version: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _resolve_npu_smi_binary() -> Path | None:
+    executable = which_native("npu-smi")
+    if executable is not None:
+        return Path(executable)
+    system_smi = Path("/usr/local/sbin/npu-smi")
+    return system_smi if system_smi.is_file() and os.access(system_smi, os.X_OK) else None
+
+
+def _needs_physical_map(info: SmiInfo) -> bool:
+    return any(
+        not row.has_explicit_phy_id and detect_chip_family(row.soc_name) != "A5"
+        for row in info.devices
+    )
+
+
+def _smi_driver_version(raw_info: str) -> str | None:
+    for line in raw_info.splitlines():
+        if "npu-smi" in line.casefold() and (match := _SMI_DRIVER.search(line)):
+            return match[1]
+    return None
+
+
+def evaluate_die_occupancy(
+    raw_info: str, ids: Sequence[int], *, raw_mapping: str | None = None,
+    required_hbm_mib: int = 0, allowed_pids: frozenset[int] = frozenset(),
+    require_zero_util: bool = True,
+) -> tuple[tuple[DieOccupancyCheck, ...], str | None]:
+    """Evaluate only physical identities and occupancy attested by npu-smi."""
+    targets = parse_phy_id_list(tuple(ids), field_name="target_phy_ids")
+    if required_hbm_mib < 0:
+        raise ProfilerUsageError("required_hbm_mib must be non-negative")
+    info = parse_npu_smi_info(raw_info)
+    mapping = {
+        (row.npu_id, row.chip_id): row.phy_id for row in info.devices if row.has_explicit_phy_id
+    }
+    if raw_mapping is not None:
+        for entry in parse_npu_smi_mapping(raw_mapping):
+            pair = (entry.npu_id, entry.chip_id)
+            if pair in mapping and mapping[pair] != entry.phy_id:
+                raise ProfilerUsageError(f"contradictory physical die mapping for {pair}")
+            mapping[pair] = entry.phy_id
+    else:
+        for row in info.devices:
+            if (not row.has_explicit_phy_id and row.chip_id == 0
+                    and sum(other.npu_id == row.npu_id for other in info.devices) == 1
+                    and detect_chip_family(row.soc_name) == "A5"):
+                mapping[row.npu_id, row.chip_id] = row.npu_id
+
+    idle_cards: set[int] = set()
+    for match in _SMI_IDLE.finditer(raw_info):
+        start = int(match[1])
+        end = int(match[2]) if match[2] is not None else start
+        idle_cards.update(row.npu_id for row in info.devices if start <= row.npu_id <= end)
+    observed_cards = idle_cards | {row.npu_id for row in info.processes}
+    chip_scoped = any(
+        "chip" in line.casefold() and "process name" in line.casefold()
+        for line in raw_info.splitlines()
+    )
+
+    checks = []
+    for phy_id in targets:
+        devices = [row for row in info.devices if mapping.get((row.npu_id, row.chip_id)) == phy_id]
+        if len(devices) != 1:
+            checks.append(DieOccupancyCheck(phy_id, -1, -1, "unknown", False, None, None, None))
+            continue
+        row = devices[0]
+        blocking = tuple(sorted({
+            process.pid for process in info.processes
+            if process.npu_id == row.npu_id
+            and (process.phy_id == phy_id or (
+                process.phy_id is None and (not chip_scoped or process.chip_id == row.chip_id)
+            ))
+            and process.pid not in allowed_pids and process.container_pid not in allowed_pids
+        }))
+        used, total = row.hbm_used_mb, row.hbm_total_mb
+        hbm_ok = required_hbm_mib == 0 or (
+            used is not None and total is not None and total - used >= required_hbm_mib
+        )
+        idle = (row.npu_id in observed_cards and not blocking and hbm_ok
+                and row.health.casefold() in _HEALTHY
+                and (not require_zero_util or bool(allowed_pids) or row.aicore_util_pct == 0))
+        checks.append(DieOccupancyCheck(
+            phy_id, row.npu_id, row.chip_id, row.health, idle,
+            row.aicore_util_pct, used, total, blocking,
+        ))
+    return tuple(checks), _smi_driver_version(raw_info)
+
+
+def _smi_occupancy_receipt(
+    ids: Sequence[int], deadline: Deadline, *, phase: Literal["precheck", "release"],
+    raw_path: str | Path | None, required_hbm_mib: int, allowed_pids: frozenset[int],
+    legacy_admission: bool = False,
+) -> NpuSmiReleaseReceipt:
+    targets = parse_phy_id_list(tuple(ids), field_name="target_phy_ids")
+    executable = _resolve_npu_smi_binary()
+    if executable is None:
+        raise ProfilerUsageError("npu-smi is required for capture die admission")
+
+    def read(*flags: str) -> bytes:
+        remaining = min(30.0, deadline.remaining_s())
+        if remaining <= 0:
+            raise ProfilerUsageError("capture budget exhausted before observing physical dies")
+        result = run_owned(ProcessSpec(
+            argv=(str(executable), "info", *flags),
+            deadline=Deadline.from_timeout(remaining, cleanup_grace_s=0.0),
+            max_capture_bytes=128 * 1024,
+        ))
+        if result.timed_out or result.exit_code != 0 or result.stdout_truncated:
+            raise ProfilerUsageError(f"npu-smi could not observe physical dies ({flags!r})")
+        return result.stdout
+
+    raw = read().decode("utf-8", errors="replace")
+    if raw_path is not None:
+        atomic_write_text(raw_path, raw)
+    try:
+        info = parse_npu_smi_info(raw)
+        needs_map = (any(not row.has_explicit_phy_id for row in info.devices)
+                     if legacy_admission else _needs_physical_map(info))
+        mapping = read("-m").decode("utf-8", errors="replace") if needs_map else None
+        dies, version = evaluate_die_occupancy(
+            raw, targets, raw_mapping=mapping, required_hbm_mib=required_hbm_mib,
+            allowed_pids=allowed_pids,
+        )
+    except CodecError as exc:
+        raise ProfilerUsageError(f"invalid npu-smi evidence: {exc}") from exc
+    return NpuSmiReleaseReceipt(
+        NPU_SMI_RELEASE_RECEIPT_SCHEMA, phase, datetime.now(UTC).isoformat(),
+        targets, all(die.idle for die in dies), all(die.health.casefold() in _HEALTHY for die in dies),
+        tuple(sorted({pid for die in dies for pid in die.blocking_pids})), dies,
+        hashlib.sha256(raw.encode("utf-8")).hexdigest(),
+        Path(raw_path).name if raw_path is not None else None, version,
+    )
+
+
+def verify_idle_dies(
+    ids: Sequence[int], deadline: Deadline, *, required_hbm_mib: int = 0,
+    allowed_pids: frozenset[int] = frozenset(), precheck_output: str | Path | None = None,
+    receipt_output: str | Path | None = None,
+) -> NpuSmiReleaseReceipt:
+    receipt = _smi_occupancy_receipt(
+        ids, deadline, phase="precheck", raw_path=precheck_output,
+        required_hbm_mib=required_hbm_mib, allowed_pids=allowed_pids,
+    )
+    if receipt_output is not None:
+        atomic_write_text(receipt_output, json.dumps(receipt.to_dict(), indent=2, sort_keys=True) + "\n")
+    if not receipt.all_idle or not receipt.healthy:
+        failures = [die for die in receipt.dies if not die.idle]
+        raise ProfilerUsageError(f"npu-smi precheck rejected physical dies: {failures!r}")
+    return receipt
+
+
+def emit_release_receipt(
+    ids: Sequence[int], deadline: Deadline, *, output_path: str | Path,
+    raw_output_path: str | Path | None = None, allowed_pids: frozenset[int] = frozenset(),
+) -> NpuSmiReleaseReceipt:
+    receipt = _smi_occupancy_receipt(
+        ids, deadline, phase="release", raw_path=raw_output_path,
+        required_hbm_mib=0, allowed_pids=allowed_pids,
+    )
+    atomic_write_text(output_path, json.dumps(receipt.to_dict(), indent=2, sort_keys=True) + "\n")
+    if not receipt.all_idle or receipt.residual_pids:
+        raise ProfilerUsageError(f"npu-smi release rejected: {receipt.dies!r}")
+    return receipt
+
+
+def observe_capture_dies(
+    ids: tuple[int, ...], deadline: Deadline, *, required_hbm_mib: int = 0,
+    allowed_pids: frozenset[int] = frozenset(),
+) -> None:
+    receipt = _smi_occupancy_receipt(
+        ids, deadline, phase="precheck", raw_path=None,
+        required_hbm_mib=required_hbm_mib, allowed_pids=allowed_pids, legacy_admission=True,
+    )
+    for die in receipt.dies:
+        if die.npu_id < 0:
+            raise ProfilerUsageError(f"physical die {die.phy_id} does not map to exactly one device")
+        if die.health.casefold() not in _HEALTHY:
+            raise ProfilerUsageError(f"physical die {die.phy_id} health is {die.health!r}")
+        if die.blocking_pids:
+            raise ProfilerUsageError(f"physical die {die.phy_id} is occupied")
+        if not allowed_pids and die.aicore_util_pct != 0:
+            raise ProfilerUsageError(f"physical die {die.phy_id} is active or has no utilization evidence")
+        if (die.hbm_total_mb is None or die.hbm_used_mb is None
+                or die.hbm_total_mb - die.hbm_used_mb < required_hbm_mib):
+            raise ProfilerUsageError(f"physical die {die.phy_id} has insufficient or unverified free HBM")
+        if not die.idle:
+            raise ProfilerUsageError(f"physical die {die.phy_id} has no occupancy evidence")
+
+
 def lease_receipt_metadata(overlay: Mapping[str, Any] | None) -> dict[str, Any] | None:
     """Return compact portable lease provenance (free of host IPs or local paths)."""
     if not overlay:
@@ -708,6 +1007,13 @@ def lease_receipt_metadata(overlay: Mapping[str, Any] | None) -> dict[str, Any] 
 
 
 __all__ = [
+    "DieOccupancyCheck",
+    "NpuSmiReleaseReceipt",
+    "NPU_SMI_RELEASE_RECEIPT_SCHEMA",
+    "emit_release_receipt",
+    "evaluate_die_occupancy",
+    "observe_capture_dies",
+    "verify_idle_dies",
     "LEASE_RECEIPT_SCHEMA",
     "LEASE_USAGE_EXIT_CODE",
     "LeaseReceiptError",

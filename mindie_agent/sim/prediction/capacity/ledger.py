@@ -25,14 +25,14 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Hashable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Literal, Protocol, TypedDict
 
 from mindie_agent.sim.catalog.cache_pages import Allocation
-from mindie_agent.sim.catalog.cache_pools import exact_element_bytes
+from mindie_agent.sim.catalog.cache_pools import HybridPoolReceipt, exact_element_bytes
+from mindie_agent.sim.catalog.config import entry_value
 from mindie_agent.sim.ir import (
-    CacheStateABI,
     DieResidentMemoryLedger,
     LeafExecutionProgram,
     LogicalModelGraph,
@@ -47,6 +47,14 @@ from mindie_agent.sim.ir import (
     TransientWorkspacePeak,
     WeightResidencyBreakdown,
 )
+from mindie_agent.sim.ir.bindings import HBM, HOST_DRAM, SSD_NVME, CacheDtypeBinding, StoragePoolId
+from mindie_agent.sim.ir.feature_plan import SpeculativeExecutionPolicy
+from mindie_agent.sim.ir.leaf_linkage import StatePlaneKind
+from mindie_agent.sim.ir.memory_ledger import BufferProvenance, LeafCapacityError
+from mindie_agent.sim.ir.physical_plan import ReplayRequestView
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonValue, Slot
+from mindie_agent.sim.schema.case import Case, Software
+from mindie_agent.sim.schema.hardware import Device
 from mindie_agent.sim.schema.memory import (
     CacheLedgerProjection,
     DieResidentReceipt,
@@ -55,6 +63,8 @@ from mindie_agent.sim.schema.memory import (
 )
 from mindie_agent.sim.schema.scenario import (
     VISION_ACCOUNTING_SCOPES,
+    SpaceTimeDirection,
+    SpaceTimeMechanism,
     SpaceTimeTradeoffSpec,
 )
 from mindie_agent.sim.schema.stack import PreparedWeightSpec
@@ -65,21 +75,101 @@ from ..runtime.contracts import (
     AllocationKey,
     BackingKey,
     CapacityDomainState,
+    Event,
     GrantResult,
+    LocalBoundaryToken,
     OccurrenceKey,
     PoolKey,
+    ReaderKey,
+    ReleaseResult,
 )
-from ..runtime.leaf_lowering import LeafCapacityError
 from ..runtime.ledger import Ledger
+from ..runtime.state import RuntimeState
+from .cache import _CacheStageParts, _PageStageParts
 from .contracts import (
+    _GenerationInput,
     _half_open_ranges,
     _hashable_generation,
+    _HoldBindingValue,
+    _HoldSnapshot,
     _LedgerBoundary,
     _PhysicalRef,
     _union_bytes,
 )
+from .reporting import _MemoryReportingMixin
+from .requests import _Admission, _Boundary, _MemoryRequestsMixin
+from .residency import (
+    MEMFABRIC_ALIGNMENT_BYTES,
+    ScheduledBounceBufferLease,
+    StoragePoolResidency,
+    _aligned_bytes,
+    _bounce_pool_peaks,
+    _CohortHolds,
+    _CohortOwners,
+    _GrantBacking,
+    _GrantBackingKey,
+    _GrantEvent,
+    _GrantRecord,
+    _HbmUsage,
+    _HolderKey,
+    _HolderRefs,
+    _HoldEvent,
+    _HostUsage,
+    _lease_pool,
+    _PlacedStageWeights,
+    _RangesInput,
+    _RankRows,
+    _SharedRecord,
+    _storage_pool_id,
+    _storage_pool_specs,
+    _StoragePoolLocation,
+    _wire_int,
+)
 
 _MIB = 1024 * 1024
+_DieEvents = list[list[list[set[str]]]]
+_SortedDieEvents = list[list[list[tuple[str, ...]]]]
+_DieByteCounts = list[list[list[int]]]
+_ByteRanges = tuple[tuple[float, float], ...]
+_BackingRef = tuple[str, str, Hashable, str]
+_HbmBackingKey = tuple[int, int, int, str, str, str, Hashable]
+_HostBackingKey = tuple[int, int, int, str, str, Hashable]
+_TimedHbmGrant = tuple[int, int, _BackingRef, float, bool, str]
+_RequestViewInput = RequestView | ReplayRequestView | Mapping[str, JsonValue]
+class _ClassifiedBacking(TypedDict):
+    ranges: list[tuple[float, float]]
+    kinds: set[str]
+
+
+class _PhysicalUsage(TypedDict):
+    replica: int
+    hbm_bytes_per_stage_rank: list[list[float]]
+    host_bytes: float
+    rank_capacity_bytes_per_stage_rank: list[list[float]]
+    budget_version: int
+
+
+class _ProjectedStage(TypedDict):
+    kv_alloc: int
+    kv_valid: int
+    idx_alloc: int
+    idx_valid: int
+    rec: int
+    draft: int
+    page_group_reserve: int
+    proj_staging: int
+    proj_ssd: int
+    components_batch: dict[str, int]
+    components_per_req: dict[str, float]
+
+
+class _DieBackings(TypedDict):
+    unbacked_live: float
+    unbacked_ret: float
+    unbacked_events: set[str]
+    all_ranges: dict[_BackingRef, list[tuple[float, float]]]
+    ret_ranges: dict[_BackingRef, list[tuple[float, float]]]
+    events: dict[_BackingRef, set[str]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,47 +186,95 @@ class ScheduledLeafMemory:
 def transient_workspace_peak(
     hardware: ResolvedHardwareEnv, intervals: Sequence[ScheduledLeafMemory],
 ) -> TransientWorkspacePeak:
-    """Sweep half-open lifetimes and validate each declared on-chip peak."""
-    micro = hardware.microarch
-    limits = {} if micro is None else {
+    """Sweep per-die, half-open SRAM and HBM allocation lifetimes."""
+    pools = ("hbm", "l1", "l0a", "l0b", "l0c", "ub")
+    micro = (hardware.microarch.value if hardware.microarch.present else None)
+    limits: dict[str, int] = {} if micro is None else {
         "l1": micro.l1_bytes, "l0a": micro.l0a_bytes, "l0b": micro.l0b_bytes,
         "l0c": micro.l0c_bytes, "ub": micro.ub_bytes,
     }
-    maxima = dict.fromkeys(("l1", "l0a", "l0b", "l0c", "ub"), 0)
     endpoints = []
     for index, interval in enumerate(intervals):
+        if interval.start_us == interval.end_us:
+            continue
         leaf = interval.leaf
-        op_id = leaf.occurrence_key[3]
         delta = leaf.memory_delta
-        for pool, size in (
-            ("l1", delta.l1_peak_bytes), ("l0a", delta.l0a_peak_bytes),
-            ("l0b", delta.l0b_peak_bytes), ("l0c", delta.l0c_peak_bytes), ("ub", delta.ub_peak_bytes),
-        ):
-            if pool in limits and size > limits[pool]:
-                raise LeafCapacityError(op_id, pool, size, limits[pool], None)
-            maxima[pool] = max(maxima[pool], size)
-        if delta.workspace_peak_bytes and interval.start_us < interval.end_us:
-            endpoints.append((interval.start_us, 1, index, op_id, delta.workspace_peak_bytes))
-            endpoints.append((interval.end_us, 0, index, op_id, delta.workspace_peak_bytes))
+        sizes = (
+            delta.workspace_peak_bytes, delta.l1_peak_bytes, delta.l0a_peak_bytes,
+            delta.l0b_peak_bytes, delta.l0c_peak_bytes, delta.ub_peak_bytes,
+        )
+        if any(type(size) is not int or size < 0 for size in sizes):
+            raise LeafCapacityError(f"leaf_capacity_invalid_bytes:{leaf.occurrence_key[3]}")
+        endpoints.append((interval.start_us, True, index, leaf.occurrence_key[3], sizes))
+        endpoints.append((interval.end_us, False, index, leaf.occurrence_key[3], sizes))
 
-    current = peak = 0
-    peak_index = -1
+    current = dict.fromkeys(pools, 0)
+    maxima = dict.fromkeys(pools, 0)
     endpoints.sort()
-    for index, (_, starts, _, _, size) in enumerate(endpoints):
-        current += size if starts else -size
-        if current > peak:
-            peak = current
-            peak_index = index
-    active = {}
-    for _, starts, index, op_id, _ in endpoints[:peak_index + 1]:
-        if starts:
-            active[index] = op_id
-        else:
-            del active[index]
+    hbm_peak_index = -1
+    for event_index, (_, starts, _, op_id, sizes) in enumerate(endpoints):
+        if starts and current["hbm"] + sizes[0] > maxima["hbm"]:
+            hbm_peak_index = event_index
+        for pool, size in zip(pools, sizes, strict=True):
+            current[pool] += size if starts else -size
+            maxima[pool] = max(maxima[pool], current[pool])
+            if pool in limits and current[pool] > limits[pool]:
+                raise LeafCapacityError(f"leaf_capacity_exceeded:{op_id}:{pool}:{current[pool]}>{limits[pool]}")
+    active_hbm: dict[int, str] = {}
+    for _, starts, index, op_id, sizes in endpoints[:hbm_peak_index + 1]:
+        if sizes[0]:
+            if starts:
+                active_hbm[index] = op_id
+            else:
+                del active_hbm[index]
     return TransientWorkspacePeak(
-        peak, tuple(sorted(set(active.values()))), maxima["l1"], maxima["l0a"],
+        maxima["hbm"], tuple(sorted(set(active_hbm.values()))), maxima["l1"], maxima["l0a"],
         maxima["l0b"], maxima["l0c"], maxima["ub"],
     )
+
+
+def _scheduled_fragmentation(
+    hardware: ResolvedHardwareEnv, scheduled: Sequence[ScheduledLeafMemory], workspace: TransientWorkspacePeak,
+) -> int:
+    if not hardware.runtime_env.present:
+        return 0
+    conf = hardware.runtime_env.value.allocator_conf
+    if conf.expandable_segments and not conf.max_split_size_mb.present:
+        return 0
+    sizes = [entry.leaf.memory_delta.workspace_peak_bytes for entry in scheduled
+             if entry.start_us < entry.end_us and entry.leaf.memory_delta.workspace_peak_bytes > 0]
+    return min(workspace.peak_hbm_bytes, max(sizes) - min(sizes)) if sizes else 0
+
+
+def settle_resident_memory(
+    baseline: ResidentMemoryLedger, hardware: ResolvedHardwareEnv,
+    scheduled_by_die: Mapping[int, Sequence[ScheduledLeafMemory]],
+) -> ResidentMemoryLedger:
+    """Add scheduled transient allocations to the sealed per-die baseline."""
+    dies = []
+    peaks: dict[int, TransientWorkspacePeak] = {}
+    for die in baseline.dies:
+        scheduled = scheduled_by_die.get(die.die_id, ())
+        key = id(scheduled)
+        if key not in peaks:
+            peaks[key] = transient_workspace_peak(hardware, scheduled)
+        workspace = peaks[key]
+        buffers = die.persistent_buffers
+        fragmentation = buffers.allocator_fragmentation_bytes or _scheduled_fragmentation(hardware, scheduled, workspace)
+        used = die.total_used_bytes + workspace.peak_hbm_bytes + fragmentation - buffers.allocator_fragmentation_bytes
+        dies.append(replace(
+            die, transient_workspace=replace(
+                workspace, peak_hbm_bytes=workspace.peak_hbm_bytes + die.transient_workspace.peak_hbm_bytes,
+            ), persistent_buffers=replace(buffers, allocator_fragmentation_bytes=fragmentation),
+            total_used_bytes=used, headroom_bytes=die.usable_hbm_budget_bytes - used,
+            fits_hbm=max(used, die.load_peak_bytes) <= die.usable_hbm_budget_bytes,
+        ))
+    def headroom(index: int) -> int:
+        die = dies[index]
+        return die.usable_hbm_budget_bytes - max(die.total_used_bytes, die.load_peak_bytes)
+
+    bottleneck = min(range(len(dies)), key=headroom)
+    return replace(baseline, dies=tuple(dies), bottleneck_die_index=bottleneck, fits_hbm=all(die.fits_hbm for die in dies))
 
 
 def project_memory_capacity(ledger: ResidentMemoryLedger) -> MemoryCapacityReceipt:
@@ -157,7 +295,7 @@ def project_memory_capacity(ledger: ResidentMemoryLedger) -> MemoryCapacityRecei
         engram_host_dram_bytes=die.weights.engram_weight_host_bytes,
         offload_host_dram_bytes=state.total_host_dram_bytes,
         offload_ssd_bytes=state.total_ssd_bytes,
-        ledger=ledger,
+        ledger=Slot.of(ledger),
         comm_buffer_bytes=die.persistent_buffers.hccl_comm_buffer_bytes,
         allocator_fragmentation_bytes=die.persistent_buffers.allocator_fragmentation_bytes,
         load_peak_hbm_bytes=die.load_peak_bytes,
@@ -168,26 +306,26 @@ def _grant_applies_to_die(
     grant: ResidentGrantEntry, replica: int, stage: int, rank: int, die_id: int,
 ) -> bool:
     return (
-        (grant.replica is None or grant.replica == replica)
-        and (grant.stage is None or grant.stage == stage)
-        and (grant.rank is None or grant.rank == rank)
-        and (grant.die_id is None or grant.die_id == die_id)
+        grant.replica.value_or(replica) == replica
+        and grant.stage.value_or(stage) == stage
+        and grant.rank.value_or(rank) == rank
+        and grant.die_id.value_or(die_id) == die_id
     )
 
 
 def _timed_hbm_interval_peak(
-    timed_hbm: Sequence[tuple[int, int, tuple, float, bool, str]],
-    all_ranges: Mapping[tuple, list],
-    ret_ranges: Mapping[tuple, list],
+    timed_hbm: Sequence[_TimedHbmGrant],
+    all_ranges: Mapping[_BackingRef, Sequence[tuple[float, float]]],
+    ret_ranges: Mapping[_BackingRef, Sequence[tuple[float, float]]],
 ) -> tuple[float, float, set[str]]:
     """Compute exact simultaneous HBM peak bytes across windowed extra grants."""
-    pts = sorted({t for acq, rel, *_ in timed_hbm for t in (acq, rel)})
+    pts = sorted({t for entry in timed_hbm for t in (entry[0], entry[1])})
     peak_live = 0.0
     peak_ret = 0.0
     evs: set[str] = set()
-    for t0, t1 in zip(pts, pts[1:]):
-        step_live: dict[tuple, float] = {}
-        step_ret: dict[tuple, float] = {}
+    for t0, t1 in zip(pts[:-1], pts[1:], strict=True):
+        step_live: dict[_BackingRef, float] = {}
+        step_ret: dict[_BackingRef, float] = {}
         for acq, rel, bkey, raw_b, is_recl, ev in timed_hbm:
             if acq <= t0 and rel >= t1:
                 step_live[bkey] = max(step_live.get(bkey, 0.0), raw_b)
@@ -206,19 +344,17 @@ def _timed_hbm_interval_peak(
     return peak_live, peak_ret, evs
 
 
-def _exact_int_bound(value: Any, name: str) -> int:
+def _exact_int_bound(value: float, name: str) -> int:
     """Validate an exact integer byte bound without float floor/ceil smearing."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if type(value) not in (int, float):
         raise ValueError(f"{name}_invalid")
-    if isinstance(value, float):
-        if not math.isfinite(value) or not value.is_integer():
-            raise ValueError(f"{name}_must_be_integer")
-        return int(value)
+    if isinstance(value, float) and (not math.isfinite(value) or not value.is_integer()):
+        raise ValueError(f"{name}_must_be_integer")
     return int(value)
 
 
 def _exact_half_open_int_ranges(
-    raw_ranges: Any, amount: Any,
+    raw_ranges: _ByteRanges | None, amount: float,
 ) -> tuple[tuple[int, int], ...]:
     """Build exact integer half-open ``[lo, hi)`` byte ranges directly."""
     if raw_ranges:
@@ -264,11 +400,11 @@ def prepared_weight_bytes(spec: PreparedWeightSpec) -> int:
 
 
 def recover_ssm_snapshot_ring_breakdown(
-    case: Any,
+    case: Case,
     batch_per_dp: int,
     k_proposals: int,
     *,
-    runtime: Any = None,
+    runtime: Software | None = None,
 ) -> RecoverSsmRingBreakdown:
     """Exact per-die HBM cost of keeping ``K`` SSM snapshot ring slots per request."""
     from mindie_agent.sim.catalog.cache import layer_stage_map
@@ -283,7 +419,7 @@ def recover_ssm_snapshot_ring_breakdown(
     model = case.model
     parallel = rt.parallel
     pp = max(1, int(parallel.pp))
-    stage_map = layer_stage_map(model, parallel, rt)
+    stage_map = layer_stage_map(model, parallel, rt.pp_layer_partition.value_or(()))
     stage_extra = [0] * pp
     stage_base = [0] * pp
     stage_replay = [0] * pp
@@ -298,14 +434,14 @@ def recover_ssm_snapshot_ring_breakdown(
         if batch == 0:
             continue
         ckpt = speculative_state_plan(
-            model, plan, parallel, query_tokens=verify_width,
+            Slot.of(model), plan, parallel, query_tokens=verify_width,
             recover_ssm=False, capacity_padded=True,
-            state_contract=getattr(plan, "state_contract", None), runtime=rt,
+            runtime=Slot.of(rt),
         )
         replay = speculative_state_plan(
-            model, plan, parallel, query_tokens=verify_width,
+            Slot.of(model), plan, parallel, query_tokens=verify_width,
             recover_ssm=True, capacity_padded=True,
-            state_contract=getattr(plan, "state_contract", None), runtime=rt,
+            runtime=Slot.of(rt),
         )
         base_b = int(round(replay.recurrent_bytes))
         extra_b = max(0, int(round(ckpt.recurrent_bytes)) - base_b)
@@ -331,12 +467,12 @@ def recover_ssm_snapshot_ring_breakdown(
 
 
 def estimate_recover_ssm_snapshot_ring_bytes(
-    case: Any,
+    case: Case,
     batch_per_dp: int,
     k_proposals: int,
     *,
     net_over_replay: bool = False,
-    runtime: Any = None,
+    runtime: Software | None = None,
 ) -> int:
     """Exact bottleneck-die HBM bytes required for ``RecoverSSM`` snapshot ring."""
     bd = recover_ssm_snapshot_ring_breakdown(
@@ -386,7 +522,150 @@ def _deduplicate_grant_entries(
     return tuple(resolved_entries), sum(billed_peaks.values())
 
 
-class _MemoryLedgerMixin:
+class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
+    ledger_domain: CapacityDomainState | None
+    runtime_state: Slot[RuntimeState]
+
+    def _placed_stage_weights(
+        self, ep_rank: int | None, *, include_vision: bool, rank: int = 0,
+    ) -> tuple[_PlacedStageWeights, ...]: ...
+
+    def _weights_on_die(
+        self, replica: int, stage: int, rank: int, *, include_vision: bool,
+    ) -> _PlacedStageWeights: ...
+
+    def _recurrent_snapshot_bytes(self, replica: int, stage: int, rank: int) -> int: ...
+
+    def _init_storage_pools(self) -> None:
+        configured = _storage_pool_specs(self.case, self.policy)
+        self._storage_pool_config = configured
+        self._storage_alignment: dict[StoragePoolId, int] = {pool: 1 for pool in self.policy.storage_pools}
+        self._storage_alignment.update((pool, spec.alignment_bytes) for pool, spec in configured.items())
+        if all(self._memfabric_host_rows):
+            self._storage_alignment[HOST_DRAM] = max(
+                self._storage_alignment.get(HOST_DRAM, 1), MEMFABRIC_ALIGNMENT_BYTES,
+            )
+        self._pool_capacity: dict[_StoragePoolLocation, float] = {}
+        for replica, stages in enumerate(self.rank_capacity):
+            for pool in self.policy.storage_pools:
+                spec = configured.get(pool)
+                if pool == HBM:
+                    for stage, ranks in enumerate(stages):
+                        for rank, capacity in enumerate(ranks):
+                            self._pool_capacity[_StoragePoolLocation(pool, replica, stage, rank)] = (
+                                min(capacity, spec.capacity_bytes) if spec is not None else capacity
+                            )
+                else:
+                    fallback = self.host_dram_capacity[replica] if pool == HOST_DRAM else (
+                        math.inf if pool == SSD_NVME else 0
+                    )
+                    capacity = spec.capacity_bytes if spec is not None else fallback
+                    self._pool_capacity[_StoragePoolLocation(pool, replica)] = capacity
+                    if pool == HOST_DRAM:
+                        self.host_dram_capacity[replica] = capacity
+        for location, capacity in self._pool_capacity.items():
+            if location.pool == HBM:
+                self.rank_capacity[location.replica][location.stage][location.rank] = capacity
+        policy_bytes: dict[_StoragePoolLocation, int] = {}
+        for lease in self.policy.bounce_buffer_leases:
+            pool = _lease_pool(lease)
+            size = lease.slot_count * _aligned_bytes(lease.slot_bytes, self._storage_alignment[pool])
+            for location in self._pool_capacity:
+                if location.pool == pool:
+                    policy_bytes[location] = policy_bytes.get(location, 0) + size
+        self._policy_bounce_bytes = policy_bytes
+        self._scheduled_bounce: tuple[ScheduledBounceBufferLease, ...] = ()
+        self._bounce_peaks: dict[_StoragePoolLocation, int] = {}
+        if policy_bytes:
+            if not self._bounce_fits(policy_bytes):
+                raise ValueError("memory_bounce_pool_capacity_exceeded")
+            self._bounce_peaks = policy_bytes
+        if self._bounce_peaks:
+            self._sync_usage()
+
+    def _bounce_fits(self, peaks: Mapping[_StoragePoolLocation, int]) -> bool:
+        hbm, host = self._state_usage(include_bounce=False)
+        other = self._additional_pool_usage()
+        for location, peak in peaks.items():
+            rep = location.replica
+            if location.pool == HBM:
+                occupied = hbm[rep][location.stage][location.rank]
+            elif location.pool == HOST_DRAM:
+                occupied = host[rep]
+            else:
+                occupied = other.get(location, 0.0)
+            if occupied + peak > self._pool_capacity[location]:
+                return False
+        return True
+
+    def reserve_bounce_buffer_leases(self, leases: Sequence[ScheduledBounceBufferLease]) -> bool:
+        """Admit all scheduled leases atomically over their complete lifetimes."""
+        if not leases:
+            return True
+        parallel = self.case.runtime.parallel
+        for row in leases:
+            pool = _lease_pool(row.lease)
+            if not 0 <= row.replica < parallel.dp or pool not in self.policy.storage_pools:
+                raise ValueError("memory_bounce_pool_location_invalid")
+            if pool == HBM:
+                if not 0 <= row.stage < parallel.pp or not 0 <= row.rank < self.width:
+                    raise ValueError("memory_bounce_pool_location_invalid")
+            elif row.stage != 0 or row.rank != 0:
+                raise ValueError("memory_bounce_shared_pool_requires_replica_scope")
+        candidate = (*self._scheduled_bounce, *leases)
+        peaks = _bounce_pool_peaks(candidate, self._policy_bounce_bytes, self._storage_alignment)
+        if not self._bounce_fits(peaks):
+            return False
+        self._scheduled_bounce = candidate
+        self._bounce_peaks = peaks
+        self._sync_usage()
+        self.budget_version += 1
+        return True
+
+    def _additional_pool_usage(
+        self, extra_holders: Sequence[_HolderRefs] = (),
+    ) -> dict[_StoragePoolLocation, float]:
+        """Union the live backing ranges in each replica-wide non-HBM pool."""
+        holders = dict(self._refs)
+        holders.update(extra_holders)
+        backing_ranges: dict[
+            tuple[_StoragePoolLocation, int, int, str, str, Hashable],
+            list[tuple[float, float]],
+        ] = {}
+        for holder, refs in holders.items():
+            for ref in refs:
+                if ref.tier in {"", "hbm", "host"}:
+                    continue
+                location = _StoragePoolLocation(_storage_pool_id(ref.tier), holder[0])
+                if location not in self._pool_capacity:
+                    continue
+                key = location, ref.rank, ref.stage, ref.storage, ref.physical_key, ref.generation
+                backing_ranges.setdefault(key, []).extend(ref.ranges)
+        totals: dict[_StoragePoolLocation, float] = {}
+        for key, ranges in backing_ranges.items():
+            location = key[0]
+            totals[location] = totals.get(location, 0.0) + _union_bytes(ranges)
+        return totals
+
+    def storage_pool_residency(self) -> tuple[StoragePoolResidency, ...]:
+        """Return persistent occupancy and the simultaneous aligned lease peak."""
+        hbm, host = self._state_usage(include_bounce=False)
+        other = self._additional_pool_usage()
+        rows: list[StoragePoolResidency] = []
+        for location, capacity in self._pool_capacity.items():
+            pool, rep, stage, rank = location.pool, location.replica, location.stage, location.rank
+            if pool == HBM:
+                resident = hbm[rep][stage][rank]
+            elif pool == HOST_DRAM:
+                resident = host[rep]
+            else:
+                resident = other.get(location, 0.0)
+            rows.append(StoragePoolResidency(
+                pool, rep, stage, rank, capacity, self._storage_alignment[pool],
+                resident, self._bounce_peaks.get(location, 0),
+            ))
+        return tuple(rows)
+
     # ------------------------------------------------------------------
     # Canonical RuntimeState capacity domain
     # ------------------------------------------------------------------
@@ -405,7 +684,7 @@ class _MemoryLedgerMixin:
         return PoolKey(physical_domain=domain_id, rank=int(rank), tier=tier,
                        name=f"stage{int(stage)}", unit=int(replica))
 
-    def _ledger_generation(self, value) -> int:
+    def _ledger_generation(self, value: _GenerationInput) -> int:
         if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
             return int(value)
         key = _hashable_generation(value)
@@ -413,10 +692,10 @@ class _MemoryLedgerMixin:
             self._ledger_generations[key] = len(self._ledger_generations)
         return self._ledger_generations[key]
 
-    def _ledger_occurrence(self, replica: int, stage: int, rank: int):
+    def _ledger_occurrence(self, replica: int, stage: int, rank: int) -> OccurrenceKey:
         self._ledger_serial += 1
         return OccurrenceKey(
-            runtime_uid=str(getattr(self.runtime_state, "uid", "memory")),
+            runtime_uid=str(self.runtime_state.value.uid if self.runtime_state.present else "memory"),
             launch=self._ledger_serial, ordinal=self._ledger_serial,
             replica=int(replica), rank=int(rank), stage=int(stage))
 
@@ -431,7 +710,7 @@ class _MemoryLedgerMixin:
         pp = max(1, int(self.case.runtime.parallel.pp))
         return (int(replica) * pp + int(stage)) * self.width + int(rank)
 
-    def _typed_spec_bindings(self, replica: int, spec: dict):
+    def _typed_spec_bindings(self, replica: int, spec: _GrantRecord) -> tuple[AllocationBinding, ...]:
         """Construct typed ``AllocationBinding`` records with exact integer half-open ranges."""
         if self.ledger_domain is None:
             return ()
@@ -442,13 +721,9 @@ class _MemoryLedgerMixin:
         amount = float(spec.get("bytes", 0.0))
         generation = self._ledger_generation(spec.get("generation"))
         occurrence = self._ledger_occurrence(replica, stage, rank)
-        tier = str(spec.get("tier", "hbm")).lower()
-        backing_id = str(
-            spec.get("alias_of")
-            or spec.get("physical_backing_id")
-            or spec.get("physical_key")
-            or spec.get("name", "")
-        )
+        pool = _storage_pool_id(spec["tier"])
+        tier = "host" if pool == HOST_DRAM else pool.value
+        backing_id = spec["physical_key"]
         backing_rank = self._backing_physical_rank(replica, stage, account_rank, tier)
         backing = BackingKey(
             physical_domain=self.ledger_domain.domain_id,
@@ -482,7 +757,7 @@ class _MemoryLedgerMixin:
             key=key,
             pool=primary_pool,
             amount=amount,
-            backing=backing,
+            backing=Slot.of(backing) if backing is not None else EMPTY_SLOT,
             byte_ranges=ranges,
             owner=str(spec.get("owner") or ""),
             storage=str(spec.get("storage") or ""),
@@ -510,13 +785,13 @@ class _MemoryLedgerMixin:
                     unit=int(replica),
                 ),
                 amount=host,
-                backing=BackingKey(
+                backing=Slot.of(BackingKey(
                     physical_domain=self.ledger_domain.domain_id,
                     rank=self._backing_physical_rank(replica, stage, -1, "host"),
                     tier="host",
                     storage_id=backing_id + "#host",
                     generation=generation,
-                ),
+                )),
                 byte_ranges=((0, host_int),),
                 owner=str(spec.get("owner") or ""),
                 storage=str(spec.get("storage") or ""),
@@ -524,7 +799,7 @@ class _MemoryLedgerMixin:
             ))
         return tuple(result)
 
-    def bind_runtime(self, state, *, domain_id: str = "memory") -> CapacityDomainState:
+    def bind_runtime(self, state: RuntimeState, *, domain_id: str = "memory") -> CapacityDomainState:
         """Adopt a detached ledger domain into the one runtime root.
 
         Capacities are the same per-rank envelopes used by ``grant_batch``;
@@ -532,7 +807,7 @@ class _MemoryLedgerMixin:
         than encoded as a fake finite number.  Binding a second, different
         runtime to the same live domain raises ``memory_runtime_conflict``.
         """
-        if self.ledger_domain is not None and self.runtime_state is not state:
+        if self.ledger_domain is not None and (not self.runtime_state.present or self.runtime_state.value is not state):
             raise ValueError("memory_runtime_conflict")
         p = self.case.runtime.parallel
         capacities: dict[PoolKey, float] = {}
@@ -550,7 +825,7 @@ class _MemoryLedgerMixin:
         domain = Ledger.ensure_domain(
             state, domain_id, capacities=capacities, adopt=False)
         state.claim_capacity_domain(domain)
-        self.runtime_state = state
+        self.runtime_state = Slot.of(state)
         self.ledger_domain = domain
         self._sync_domain_occupancy()
         return domain
@@ -558,14 +833,9 @@ class _MemoryLedgerMixin:
     def _sync_domain_occupancy(self) -> None:
         """Mirror non-domain occupancy (KV, staging, selected, prepared weights) into ``ledger_domain``."""
         domain = self.ledger_domain
-        if domain is None or self.runtime_state is None:
+        if domain is None or not self.runtime_state.present:
             return
-        shadow_map: dict[PoolKey, tuple[AllocationKey, float]] = getattr(
-            self, "_domain_shadow_grants", None,
-        )
-        if shadow_map is None:
-            shadow_map = {}
-            self._domain_shadow_grants = shadow_map
+        shadow_map: dict[PoolKey, tuple[AllocationKey, float]] = self._domain_shadow_grants
         hbm_full, host_full = self._state_usage()
         for pool, cap in list(domain.capacities.items()):
             parsed = self._parse_ledger_pool(pool)
@@ -591,7 +861,7 @@ class _MemoryLedgerMixin:
                 continue
             if prev_live and prev_key is not None:
                 Ledger.release(
-                    self.runtime_state, prev_key, after=self._ledger_boundary(),
+                    self.runtime_state.value, prev_key, after=self._ledger_boundary(),
                 )
             shadow_map.pop(pool, None)
             if missing <= 1e-9:
@@ -612,14 +882,13 @@ class _MemoryLedgerMixin:
                 key=s_key,
                 pool=pool,
                 amount=acq_amt,
-                backing=None,
                 byte_ranges=(),
                 owner="memory:occupancy",
                 storage="occupancy",
                 access="readwrite",
             )
             res = Ledger.try_acquire(
-                self.runtime_state, (binding,), holder=occ, at=self._ledger_boundary(),
+                self.runtime_state.value, (binding,), holder=occ, at=self._ledger_boundary(),
             )
             if res.granted:
                 shadow_map[pool] = (s_key, acq_amt)
@@ -644,7 +913,7 @@ class _MemoryLedgerMixin:
         self, replica: int, name: str, *, tier: str = "hbm",
         rank: int | None = None, stage: int = 0, scope_kind: str = "invocation",
         scope_ordinal: int = 0, generation: int = 0,
-        backing_key: str | None = None, ranges=None, amount: float | None = None,
+        backing_key: str | None = None, ranges: _ByteRanges | None = None, amount: float | None = None,
         acquire: bool = True, parent: AllocationKey | None = None,
         access: str = "readwrite", storage: str = "", owner: str = "",
         occurrence: OccurrenceKey | None = None,
@@ -655,16 +924,14 @@ class _MemoryLedgerMixin:
         p = self.case.runtime.parallel
         if not 0 <= replica < p.dp:
             raise ValueError("memory_grant_index_out_of_range")
-        record = self.grant_records.get((replica, str(name)), {})
+        record = self._grant_records.get((replica, str(name)))
         if rank is None:
-            rank = record.get("rank")
-            if rank is None:
-                rank = 0
-        if stage == 0:
-            stage = int(record.get("stage", stage))
+            rank = (record["rank"] if record is not None else None) or 0
+        if stage == 0 and record is not None:
+            stage = record["stage"]
         if not 0 <= stage < p.pp:
             raise ValueError("memory_stage_out_of_range")
-        value = float(record.get("bytes", 0.0) if amount is None else amount)
+        value = float((record["bytes"] if record is not None else 0.0) if amount is None else amount)
         domain_id = self.ledger_domain.domain_id
         tier_norm = str(tier or "hbm").lower()
         if tier_norm == "host":
@@ -675,7 +942,7 @@ class _MemoryLedgerMixin:
         else:
             pool = self.ledger_pool(replica, stage, rank, tier=tier_norm, domain=domain_id)
         occurrence = occurrence or OccurrenceKey(
-            runtime_uid=str(getattr(self.runtime_state, "uid", "memory")),
+            runtime_uid=str(self.runtime_state.value.uid if self.runtime_state.present else "memory"),
             launch=0, ordinal=scope_ordinal, replica=replica, rank=rank,
             stage=stage)
         key = AllocationKey(
@@ -689,13 +956,16 @@ class _MemoryLedgerMixin:
                 rank=self._backing_physical_rank(replica, stage, int(rank), tier_norm),
                 tier=tier_norm,
                 storage_id=str(backing_key), generation=int(generation))
-        raw = ranges if ranges is not None else record.get("ranges")
-        byte_ranges = _half_open_ranges(raw, value)
+        if ranges is not None:
+            byte_ranges = _exact_half_open_int_ranges(ranges, value)
+        else:
+            raw = record["ranges"] if record is not None else None
+            byte_ranges = _exact_half_open_int_ranges(_half_open_ranges(raw, value), value)
         return AllocationBinding(
-            key=key, pool=pool, amount=value, backing=backing,
-            byte_ranges=byte_ranges, reservation_parent=parent,
-            owner=str(owner or record.get("owner", "")),
-            storage=str(storage or record.get("storage", "")),
+            key=key, pool=pool, amount=value, backing=Slot.of(backing) if backing is not None else EMPTY_SLOT,
+            byte_ranges=byte_ranges, reservation_parent=Slot.of(parent) if parent is not None else EMPTY_SLOT,
+            owner=str(owner or (record["owner"] if record is not None else "")),
+            storage=str(storage or (record["storage"] if record is not None else "")),
             access=access, acquire=acquire)
 
     def _parse_ledger_pool(self, pool: PoolKey) -> tuple[str, int, int, int] | None:
@@ -718,23 +988,23 @@ class _MemoryLedgerMixin:
                 return ("hbm", rep, stage, rank)
         return None
 
-    def _mirrored_typed_keys(self) -> tuple[set, set]:
+    def _mirrored_typed_keys(self) -> tuple[set[AllocationKey], set[ReaderKey]]:
         mirrored_allocs = {
             alloc for keys in self._typed_grants.values() for alloc in keys
         }
-        shadow_map = getattr(self, "_domain_shadow_grants", None)
+        shadow_map = self._domain_shadow_grants
         if shadow_map:
             for s_key, _amt in shadow_map.values():
                 mirrored_allocs.add(s_key)
         mirrored_readers = {
             rk
-            for readers in self.grant_readers.values()
+            for readers in self._grant_readers.values()
             for snap in readers.values()
             for rk in snap.get("readers", ())
         }
         return mirrored_allocs, mirrored_readers
 
-    def _typed_preflight_blocked(self, items: tuple) -> list[PoolKey]:
+    def _typed_preflight_blocked(self, items: tuple[AllocationBinding, ...]) -> list[PoolKey]:
         """Check unified physical HBM/host budget for incoming typed bindings."""
         extra_holders = []
         unbacked_hbm: list[tuple[int, int, int, float, PoolKey]] = []
@@ -743,14 +1013,14 @@ class _MemoryLedgerMixin:
         for idx, item in enumerate(items):
             if not isinstance(item, AllocationBinding) or not item.acquire:
                 continue
-            if item.reservation_parent is not None:
+            if item.reservation_parent.present:
                 continue
             parsed = self._parse_ledger_pool(item.pool)
             if parsed is None:
                 continue
             tier_kind, rep, st, rk = parsed
             pool_for_loc[(tier_kind, rep, st, rk)] = item.pool
-            if item.backing is None:
+            if not item.backing.present:
                 if tier_kind == "host":
                     unbacked_host.append((rep, float(item.amount), item.pool))
                 else:
@@ -764,8 +1034,8 @@ class _MemoryLedgerMixin:
                 stage=st,
                 storage=str(item.storage or ""),
                 tier=tier_kind,
-                physical_key=str(item.backing.storage_id),
-                generation=_hashable_generation(item.backing.generation),
+                physical_key=str(item.backing.value.storage_id),
+                generation=_hashable_generation(item.backing.value.generation),
                 ranges=ref_ranges if tier_kind == "hbm" else (),
                 host_ranges=ref_ranges if tier_kind == "host" else (),
             )
@@ -789,7 +1059,7 @@ class _MemoryLedgerMixin:
                     blocked.append(pool)
         return blocked
 
-    def grant_typed(self, bindings, *, holder, at):
+    def grant_typed(self, bindings: Iterable[AllocationBinding], *, holder: str | OccurrenceKey, at: _Boundary) -> GrantResult:
         """Atomic typed grant against the adopted RuntimeState domain."""
         if self.ledger_domain is None:
             raise ValueError("memory_ledger_not_bound")
@@ -800,31 +1070,31 @@ class _MemoryLedgerMixin:
                 granted=False, allocations=(), blocked_pools=tuple(blocked),
             )
         result = Ledger.try_acquire(
-            self.runtime_state, items, holder=holder, at=at,
+            self.runtime_state.value, items, holder=holder, at=at,
         )
         if result.granted and result.allocations:
             self._sync_usage()
             self.budget_version += 1
         return result
 
-    def retain_reader_typed(self, allocation: AllocationKey, *, reader,
-                            ranges=(), expected_generation=None):
+    def retain_reader_typed(self, allocation: AllocationKey, *, reader: _Boundary,
+                            ranges: Iterable[tuple[int, int]] = (), expected_generation: int | None = None) -> ReaderKey:
         if self.ledger_domain is None:
             raise ValueError("memory_ledger_not_bound")
         lease = Ledger.retain_reader(
-            self.runtime_state, allocation, reader=reader, ranges=ranges,
-            expected_generation=expected_generation)
+            self.runtime_state.value, allocation, reader=reader, ranges=ranges,
+            expected_generation=allocation.generation if expected_generation is None else expected_generation)
         self._sync_usage()
         self.budget_version += 1
         return lease
 
-    def release_typed(self, allocation: AllocationKey, *, after,
-                      expected_generation=None):
+    def release_typed(self, allocation: AllocationKey, *, after: _Boundary,
+                      expected_generation: int | None = None) -> ReleaseResult:
         if self.ledger_domain is None:
             raise ValueError("memory_ledger_not_bound")
         result = Ledger.release(
-            self.runtime_state, allocation, after=after,
-            expected_generation=expected_generation)
+            self.runtime_state.value, allocation, after=after,
+            expected_generation=allocation.generation if expected_generation is None else expected_generation)
         if result.released or result.deferred:
             self._sync_usage()
             self.budget_version += 1
@@ -838,7 +1108,7 @@ class _MemoryLedgerMixin:
     # ------------------------------------------------------------------
     # Unified physical reference ledger
     # ------------------------------------------------------------------
-    def _account_rank(self, rank) -> int:
+    def _account_rank(self, rank: int | None) -> int:
         """Validate physical rank; never coerce invalid ranks silently to 0."""
         if rank is None:
             return 0
@@ -849,12 +1119,13 @@ class _MemoryLedgerMixin:
         return int(rank)
 
     def _make_ref(
-        self, replica: int, *, rank, stage, storage, tier, physical_key,
-        generation, size, ranges=None, host_bytes=0.0, host_ranges=None,
+        self, replica: int, *, rank: int | None, stage: int, storage: str | None, tier: str | StoragePoolId, physical_key: str | None,
+        generation: _GenerationInput, size: float, ranges: _RangesInput | None = None, host_bytes: float = 0.0, host_ranges: _RangesInput | None = None,
     ) -> _PhysicalRef:
         if not 0 <= int(stage) < self.case.runtime.parallel.pp:
             raise ValueError("memory_physical_stage_out_of_range")
-        tier = str(tier or "hbm").lower()
+        pool = _storage_pool_id(tier or HBM)
+        tier = "host" if pool == HOST_DRAM else pool.value
         ranges = _half_open_ranges(ranges, size)
         host = _half_open_ranges(host_ranges, host_bytes) if host_ranges is not None else (
             ((0.0, float(host_bytes)),) if float(host_bytes) > 0.0 else ())
@@ -869,7 +1140,7 @@ class _MemoryLedgerMixin:
             ranges=tuple(ranges), host_ranges=tuple(host),
         )
 
-    def _set_ref(self, holder: tuple[int, str, str],
+    def _set_ref(self, holder: _HolderKey,
                  refs: tuple[_PhysicalRef, ...]) -> None:
         if refs:
             self._refs[holder] = tuple(refs)
@@ -886,62 +1157,47 @@ class _MemoryLedgerMixin:
             if not item.live:
                 continue
             source = item
-            if item.pool:
-                # A suballocation is inside its declared pool reservation.
-                # Both are holders on the same backing; the reservation's
-                # bytes already cover the suballocation's range.
-                pool = by_name.get(item.pool)
+            if item.pool.present:
+                # Pool suballocations share the reservation's backing.
+                pool = by_name.get(item.pool.value)
                 if pool is not None:
                     source = pool
-                key = str(getattr(source, "physical_key", None) or item.pool)
-            elif item.alias_of:
+                key = source.physical_key.value_or(item.pool.value)
+            elif item.alias_of.present:
                 seen = set()
                 current = item
-                while current.alias_of:
+                while current.alias_of.present:
                     if current.name in seen:
                         break
                     seen.add(current.name)
-                    target = by_name.get(current.alias_of)
+                    target = by_name.get(current.alias_of.value)
                     if target is None:
                         break
                     current = target
                 source = current
-                key = str(getattr(source, "physical_key", None)
-                          or getattr(item, "physical_key", None)
-                          or item.alias_of)
+                key = source.physical_key.value_or(item.physical_key.value_or(item.alias_of.value))
             else:
-                key = str(getattr(item, "physical_key", None) or item.name)
-            ranges = getattr(item, "ranges", None)
-            if ranges is None:
-                ranges = getattr(source, "ranges", None)
+                key = item.physical_key.value_or(item.name)
+            ranges = item.ranges if item.ranges.present else source.ranges
             refs[item.name] = self._make_ref(
-                replica, rank=getattr(source, "rank", None),
-                stage=stage,
-                storage=getattr(source, "storage", None),
-                tier=getattr(source, "tier", "hbm"),
-                physical_key=key,
-                generation=getattr(source, "generation", None),
-                size=item.bytes, ranges=ranges,
+                replica, rank=(source.rank.value if source.rank.present else None), stage=stage,
+                storage=(source.storage.value if source.storage.present else None), tier=source.tier,
+                physical_key=key, generation=(source.generation.value if source.generation.present else None),
+                size=item.bytes, ranges=(ranges.value if ranges.present else None),
             )
         return refs
 
-    def _grant_ref(self, spec: dict) -> _PhysicalRef:
-        backing_key = (
-            spec.get("alias_of")
-            or spec.get("physical_backing_id")
-            or spec.get("physical_key")
-            or spec["name"]
-        )
+    def _grant_ref(self, spec: _GrantRecord) -> _PhysicalRef:
         return self._make_ref(
             spec["replica"], rank=spec.get("rank"), stage=spec["stage"],
             storage=spec.get("storage"), tier=spec.get("tier", "hbm"),
-            physical_key=backing_key,
+            physical_key=spec["physical_key"],
             generation=spec.get("generation"), size=spec["bytes"],
             ranges=spec.get("_ranges"),
             host_bytes=spec.get("host_bytes", 0.0),
         )
 
-    def _shared_ref(self, replica: int, physical: str, record: dict):
+    def _shared_ref(self, replica: int, physical: str, record: _SharedRecord) -> tuple[_PhysicalRef, ...]:
         refs = []
         for stage, amount in enumerate(record["stages"]):
             if amount <= 0.0:
@@ -957,8 +1213,8 @@ class _MemoryLedgerMixin:
     def _is_cross_dp_dcp_cohort_active(self) -> bool:
         p = self.case.runtime.parallel
         return (
-            bool(getattr(p, "cp_spans_dp", False))
-            and int(getattr(p, "dcp_dp_width", 1) or 1) > 1
+            bool(p.cp_spans_dp)
+            and int(p.dcp_dp_width or 1) > 1
             and self.rank_token_owners is None
         )
 
@@ -1001,20 +1257,8 @@ class _MemoryLedgerMixin:
         self._accumulate_owner_map(result, self.staging_owner_ranks, self._cohort_staging_ranks)
         return result
 
-    def _cohort_logical_maps(self) -> tuple[dict, dict, dict]:
-        log_res = getattr(self, "_cohort_logical_owner_ranks", None)
-        if log_res is None:
-            log_res = {}
-            self._cohort_logical_owner_ranks = log_res
-        log_stg = getattr(self, "_cohort_logical_staging_ranks", None)
-        if log_stg is None:
-            log_stg = {}
-            self._cohort_logical_staging_ranks = log_stg
-        holds = getattr(self, "_cohort_hold_snapshots", None)
-        if holds is None:
-            holds = {}
-            self._cohort_hold_snapshots = holds
-        return log_res, log_stg, holds
+    def _cohort_logical_maps(self) -> tuple[_CohortOwners, _CohortOwners, _CohortHolds]:
+        return self._cohort_logical_owner_ranks, self._cohort_logical_staging_ranks, self._cohort_hold_snapshots
 
     def _union_cohort_maps(
         self,
@@ -1037,7 +1281,7 @@ class _MemoryLedgerMixin:
                             dst[st][rk] = fv
         return {rep: tuple(tuple(row) for row in rows) for rep, rows in merged.items()}
 
-    def _freed_total_bytes(self, before_hbm, before_host, after_hbm, after_host) -> float:
+    def _freed_total_bytes(self, before_hbm: _HbmUsage, before_host: _HostUsage, after_hbm: _HbmUsage, after_host: _HostUsage) -> float:
         """Sum positive per-die HBM and per-replica host byte reductions across all replicas."""
         p = self.case.runtime.parallel
         freed = 0.0
@@ -1052,7 +1296,7 @@ class _MemoryLedgerMixin:
         self, replica: int, request: str, tokens: int,
         *, query_tokens: int | None = None, proposal_tokens: int | None = None,
         phase: str = "decode",
-    ) -> dict:
+    ) -> _Admission:
         if not self._is_cross_dp_dcp_cohort_active():
             return super()._resident_admission(
                 replica, request, tokens,
@@ -1065,7 +1309,7 @@ class _MemoryLedgerMixin:
         )
         p = self.case.runtime.parallel
         if p.pp > 1:
-            dp_width = max(1, int(getattr(p, "dcp_dp_width", 1) or 1))
+            dp_width = max(1, int(p.dcp_dp_width or 1))
             cohort_start = (int(replica) // dp_width) * dp_width
             cohort_end = min(int(p.dp), cohort_start + dp_width)
             res_map: dict[int, tuple[tuple[float, ...], ...]] = {}
@@ -1214,8 +1458,8 @@ class _MemoryLedgerMixin:
 
     def hold_for_async_consumer(
         self, replica: int, request: str, consumer: str, *,
-        storage: str | None = None, ranges=None, generation: int | None = None,
-        event=None, grant: str | None = None, rank: int | None = None,
+        storage: str | None = None, ranges: _RangesInput | None = None, generation: int | None = None,
+        event: _HoldEvent | None = None, grant: str | None = None, rank: int | None = None,
     ) -> bool:
         key = (replica, request)
         log_res, log_stg, cohort_holds = self._cohort_logical_maps()
@@ -1273,7 +1517,7 @@ class _MemoryLedgerMixin:
 
     def release_async_consumer(
         self, replica: int, request: str, consumer: str, *,
-        generation: int | None = None, event=None, rank: int | None = None,
+        generation: int | None = None, event: _HoldEvent | None = None, rank: int | None = None,
     ) -> bool:
         key = (replica, request)
         before_hbm, before_host = self._state_usage()
@@ -1316,8 +1560,8 @@ class _MemoryLedgerMixin:
 
     def _add_typed_domain_usage(
         self,
-        backing_ranges: dict[tuple, list],
-        host_ranges: dict[tuple, list],
+        backing_ranges: dict[_HbmBackingKey, list[tuple[float, float]]],
+        host_ranges: dict[_HostBackingKey, list[tuple[float, float]]],
         hbm: list[list[list[float]]],
         host: list[float],
         *,
@@ -1331,13 +1575,13 @@ class _MemoryLedgerMixin:
         for grant in self.ledger_domain.grants.values():
             if grant.released or grant.key in mirrored_allocs:
                 continue
-            if skip_reclaimable and (grant.deferred or grant.last_use is not None):
+            if skip_reclaimable and (grant.deferred or grant.last_use.present):
                 continue
             parsed = self._parse_ledger_pool(grant.pool)
             if parsed is None:
                 continue
             tier_kind, rep, st, rk = parsed
-            if grant.backing is None:
+            if not grant.backing.present:
                 if grant.acquire:
                     if tier_kind == "host":
                         host[rep] += float(grant.amount)
@@ -1345,17 +1589,17 @@ class _MemoryLedgerMixin:
                         hbm[rep][st][rk] += float(grant.amount)
                 continue
             storage_str = str(grant.storage or "")
-            backing_storage.setdefault(grant.backing, storage_str)
+            backing_storage.setdefault(grant.backing.value, storage_str)
             if grant.acquire and grant.ranges:
                 pairs = [(float(lo), float(hi)) for lo, hi in grant.ranges]
-                gen = _hashable_generation(grant.backing.generation)
+                gen = _hashable_generation(grant.backing.value.generation)
                 if tier_kind == "host":
                     host_ranges.setdefault(
-                        (rep, 0, st, storage_str, str(grant.backing.storage_id), gen), []
+                        (rep, 0, st, storage_str, str(grant.backing.value.storage_id), gen), []
                     ).extend(pairs)
                 else:
                     backing_ranges.setdefault(
-                        (rep, rk, st, storage_str, tier_kind, str(grant.backing.storage_id), gen), []
+                        (rep, rk, st, storage_str, tier_kind, str(grant.backing.value.storage_id), gen), []
                     ).extend(pairs)
         for backing_rec in self.ledger_domain.backings.values():
             parsed = self._parse_ledger_pool(backing_rec.pool)
@@ -1379,13 +1623,13 @@ class _MemoryLedgerMixin:
                         (rep, rk, st, storage_str, tier_kind, str(backing_rec.key.storage_id), gen), []
                     ).extend(pairs)
 
-    def _candidate_only_usage(self, extra_holders):
+    def _candidate_only_usage(self, extra_holders: Sequence[_HolderRefs]) -> tuple[_HbmUsage, _HostUsage]:
         """Evaluate HBM/host usage of ONLY ``extra_holders`` (all live holders released)."""
         p = self.case.runtime.parallel
         hbm = [[[0.0] * self.width for _ in range(p.pp)] for _ in range(p.dp)]
         host = [0.0] * p.dp
-        backing_ranges: dict[tuple, list] = {}
-        host_ranges: dict[tuple, list] = {}
+        backing_ranges: dict[_HbmBackingKey, list[tuple[float, float]]] = {}
+        host_ranges: dict[_HostBackingKey, list[tuple[float, float]]] = {}
         for holder, refs in extra_holders:
             replica = holder[0]
             for ref in refs:
@@ -1408,9 +1652,10 @@ class _MemoryLedgerMixin:
             hbm[replica][stage][rank] += _union_bytes(ranges)
         for (replica, _rank, _stage, _storage, _key, _generation), ranges in host_ranges.items():
             host[replica] += _union_bytes(ranges)
+        self._add_bounce_usage(hbm, host)
         return hbm, host
 
-    def _freed_replica_hbm(self, replica: int, before_hbm, after_hbm) -> float:
+    def _freed_replica_hbm(self, replica: int, before_hbm: _HbmUsage, after_hbm: _HbmUsage) -> float:
         """Sum positive per-(stage, rank) physical HBM byte reductions on ``replica``."""
         p = self.case.runtime.parallel
         freed = 0.0
@@ -1420,10 +1665,10 @@ class _MemoryLedgerMixin:
         return freed
 
     def _state_usage(
-        self, *, extra_holders=(), drop_holders=(), exclude_request=None,
-        request_usage=None, staging_usage=None, host_request=None,
-        include_typed_domain: bool = True,
-    ):
+        self, *, extra_holders: Iterable[_HolderRefs] = (), drop_holders: Iterable[_HolderKey] = (), exclude_request: tuple[int, str] | None = None,
+        request_usage: _HbmUsage | None = None, staging_usage: _HbmUsage | None = None, host_request: _HostUsage | None = None,
+        include_typed_domain: bool = True, include_bounce: bool = True,
+    ) -> tuple[_HbmUsage, _HostUsage]:
         """Candidate HBM/host usage without mutating any ledger state."""
         p = self.case.runtime.parallel
         hbm = [
@@ -1435,8 +1680,8 @@ class _MemoryLedgerMixin:
             holders.pop(holder, None)
         for holder, refs in extra_holders:
             holders[holder] = tuple(refs)
-        backing_ranges: dict[tuple, list] = {}
-        host_ranges: dict[tuple, list] = {}
+        backing_ranges: dict[_HbmBackingKey, list[tuple[float, float]]] = {}
+        host_ranges: dict[_HostBackingKey, list[tuple[float, float]]] = {}
         for holder, refs in holders.items():
             replica = holder[0]
             for ref in refs:
@@ -1480,19 +1725,41 @@ class _MemoryLedgerMixin:
                 for stage, row in enumerate(stages):
                     for rank, value in enumerate(row):
                         hbm[replica][stage][rank] += float(value)
+        host_payload = [0.0] * p.dp
         for (replica, request), value in self.host_dram_owners.items():
             if (replica, request) == exclude_request:
                 continue
-            host[replica] += float(value)
+            host_payload[replica] += float(value)
         if host_request is not None:
             for replica, value in enumerate(host_request):
-                host[replica] += float(value)
+                host_payload[replica] += float(value)
+        for replica, payload in enumerate(host_payload):
+            host[replica] += self._memfabric_host_backing_bytes(payload)
         for (replica, _rank, _stage, _storage, _key, _generation), ranges in \
                 host_ranges.items():
             host[replica] += _union_bytes(ranges)
+        if include_bounce:
+            self._add_bounce_usage(hbm, host)
         return hbm, host
 
-    def _usage_budget_ok(self, hbm, host) -> bool:
+    def _add_bounce_usage(self, hbm: list[list[list[float]]], host: list[float]) -> None:
+        for location, peak in self._bounce_peaks.items():
+            if location.pool == HBM:
+                hbm[location.replica][location.stage][location.rank] += peak
+            elif location.pool == HOST_DRAM:
+                host[location.replica] += peak
+
+    def _additional_pool_shortfalls(
+        self, extra_holders: Sequence[_HolderRefs],
+    ) -> dict[_StoragePoolLocation, float]:
+        usage = self._additional_pool_usage(extra_holders)
+        return {
+            location: amount + self._bounce_peaks.get(location, 0) - self._pool_capacity[location]
+            for location, amount in usage.items()
+            if amount + self._bounce_peaks.get(location, 0) > self._pool_capacity[location]
+        }
+
+    def _usage_budget_ok(self, hbm: _HbmUsage, host: _HostUsage) -> bool:
         for replica in range(self.case.runtime.parallel.dp):
             for stage, row in enumerate(hbm[replica]):
                 capacities = self.rank_capacity[replica][stage]
@@ -1505,7 +1772,7 @@ class _MemoryLedgerMixin:
                 return False
         return True
 
-    def _ref_category_usage(self):
+    def _ref_category_usage(self) -> tuple[_HbmUsage, _HbmUsage, _HbmUsage, _HbmUsage]:
         p = self.case.runtime.parallel
         selected = [
             [[0.0] * self.width for _ in range(p.pp)] for _ in range(p.dp)
@@ -1519,7 +1786,7 @@ class _MemoryLedgerMixin:
         readers = [
             [[0.0] * self.width for _ in range(p.pp)] for _ in range(p.dp)
         ]
-        backings: dict[tuple, dict] = {}
+        backings: dict[_HbmBackingKey, _ClassifiedBacking] = {}
         for holder, refs in self._refs.items():
             kind = holder[1]
             if kind == "grant_reader":
@@ -1550,16 +1817,16 @@ class _MemoryLedgerMixin:
                 if parsed is None or parsed[0] != "hbm":
                     continue
                 _tk, rep, st, rk = parsed
-                if grant.backing is None:
+                if not grant.backing.present:
                     if grant.acquire:
                         granted[rep][st][rk] += float(grant.amount)
                     continue
                 storage_str = str(grant.storage or "")
-                backing_storage.setdefault(grant.backing, storage_str)
+                backing_storage.setdefault(grant.backing.value, storage_str)
                 if grant.acquire and grant.ranges:
                     key = (rep, rk, st, storage_str, "hbm",
-                           str(grant.backing.storage_id),
-                           _hashable_generation(grant.backing.generation))
+                           str(grant.backing.value.storage_id),
+                           _hashable_generation(grant.backing.value.generation))
                     entry = backings.setdefault(key, {"ranges": [], "kinds": set()})
                     entry["ranges"].extend((float(lo), float(hi)) for lo, hi in grant.ranges)
                     entry["kinds"].add("grant")
@@ -1626,7 +1893,7 @@ class _MemoryLedgerMixin:
                 # True simultaneous per-die peak: NEVER sum resident and staging
                 # maxima that occurred on different physical ranks.
                 simultaneous_req_stage = max(
-                    (float(r) + float(s) for r, s in zip(stage_req, stage_stg)),
+                    (float(r) + float(s) for r, s in zip(stage_req, stage_stg, strict=True)),
                     default=0.0,
                 )
                 self.peak_combined[replica][stage] = max(
@@ -1646,11 +1913,11 @@ class _MemoryLedgerMixin:
         self._sync_domain_occupancy()
 
     def _rebuild_grant_backings(self) -> None:
-        backings: dict[tuple, dict] = {}
-        for (replica, name), record in self.grant_records.items():
-            binding = self.grant_bindings.get((replica, name), {})
-            key = (replica, binding.get("storage"), binding.get("tier"),
-                   binding.get("physical_key"), binding.get("rank"))
+        backings: dict[_GrantBackingKey, _GrantBacking] = {}
+        for (replica, name), _record in self._grant_records.items():
+            binding = self._grant_bindings[(replica, name)]
+            key = (replica, binding["storage"], binding["tier"],
+                   binding["physical_key"], binding["rank"])
             row = backings.setdefault(key, {
                 "stages": [0.0] * self.case.runtime.parallel.pp,
                 "host": 0.0, "names": [],
@@ -1677,7 +1944,7 @@ class _MemoryLedgerMixin:
         _hbm, host = self._state_usage()
         return float(host[replica])
 
-    def physical_usage(self, replica: int) -> dict:
+    def physical_usage(self, replica: int) -> _PhysicalUsage:
         """Explain committed per-rank usage from the same candidate ledger."""
         hbm, host = self._state_usage()
         return {
@@ -1781,21 +2048,20 @@ class _MemoryLedgerMixin:
         self.budget_version += 1
 
     @staticmethod
-    def _describe_release_event(event: Any) -> str:
+    def _describe_release_event(event: _GrantEvent | _HoldBindingValue) -> str:
         if event is None:
             return ""
         if isinstance(event, str):
             return event.strip()
-        seq = getattr(event, "sequence", None)
-        if seq is not None:
-            return f"event:{seq}"
-        return repr(event)
+        if not isinstance(event, (Event, LocalBoundaryToken)):
+            return repr(event)
+        return f"event:{event.sequence}"
 
-    def _collect_reclaimable_holders_and_events(self):
+    def _collect_reclaimable_holders_and_events(self) -> tuple[set[_HolderKey], _DieEvents]:
         """Identify live holders backed by explicit release events/boundaries."""
         p = self.case.runtime.parallel
-        drop_holders: set = set()
-        events_by_die = [
+        drop_holders: set[_HolderKey] = set()
+        events_by_die: _DieEvents = [
             [[set() for _ in range(self.width)] for _ in range(p.pp)]
             for _ in range(p.dp)
         ]
@@ -1804,27 +2070,27 @@ class _MemoryLedgerMixin:
             if label and 0 <= rep < p.dp and 0 <= st < p.pp and 0 <= rk < self.width:
                 events_by_die[rep][st][rk].add(label)
 
-        for (rep, name), binding in self.grant_bindings.items():
+        for (rep, name), binding in self._grant_bindings.items():
             ev_desc = self._describe_release_event(binding.get("event"))
             if not ev_desc:
                 continue
-            holder = (rep, "grant", name)
+            holder: _HolderKey = (rep, "grant", name)
             drop_holders.add(holder)
             for ref in self._refs.get(holder, ()):
                 if ref.tier in {"hbm", ""} and ref.ranges:
                     _add_ev(rep, ref.stage, ref.rank, f"grant:{name}:{ev_desc}")
-        for (rep, grant), readers in self.grant_readers.items():
+        for (rep, grant_name), readers in self._grant_readers.items():
             for consumer, snap in readers.items():
                 ev_desc = self._describe_release_event(snap.get("event"))
                 if not ev_desc:
                     continue
-                holder = self._grant_reader_holder(rep, grant, consumer)
+                holder = self._grant_reader_holder(rep, grant_name, consumer)
                 drop_holders.add(holder)
                 for ref in self._refs.get(holder, ()):
                     if ref.tier in {"hbm", ""} and ref.ranges:
-                        _add_ev(rep, ref.stage, ref.rank, f"grant_reader:{grant}:{consumer}:{ev_desc}")
-        for (rep, st, name), binding in self.effect_bindings.items():
-            ev_desc = self._describe_release_event(binding.get("event"))
+                        _add_ev(rep, ref.stage, ref.rank, f"grant_reader:{grant_name}:{consumer}:{ev_desc}")
+        for (rep, st, name), effect in self.effect_bindings.items():
+            ev_desc = self._describe_release_event(effect.get("event"))
             if not ev_desc:
                 continue
             holder = (rep, "selected", st, name)
@@ -1837,22 +2103,22 @@ class _MemoryLedgerMixin:
             for grant in self.ledger_domain.grants.values():
                 if grant.released or grant.key in mirrored_allocs:
                     continue
-                if not (grant.deferred or grant.last_use is not None):
+                if not (grant.deferred or grant.last_use.present):
                     continue
                 parsed = self._parse_ledger_pool(grant.pool)
                 if parsed is None or parsed[0] != "hbm":
                     continue
                 _tk, rep, st, rk = parsed
                 ev_label = (
-                    f"typed_grant:{grant.key.symbol}:{grant.last_use}"
-                    if grant.last_use is not None else f"typed_grant:{grant.key.symbol}:deferred"
+                    f"typed_grant:{grant.key.symbol}:{grant.last_use.value}"
+                    if grant.last_use.present else f"typed_grant:{grant.key.symbol}:deferred"
                 )
                 _add_ev(rep, st, rk, ev_label)
         return drop_holders, events_by_die
 
     @staticmethod
     def _record_nonzero_rank_events(
-        events_by_die, replica: int, rows, labels: Sequence[str],
+        events_by_die: _DieEvents, replica: int, rows: Sequence[Sequence[float]], labels: Sequence[str],
     ) -> None:
         for st, row in enumerate(rows):
             for rk, val in enumerate(row):
@@ -1860,26 +2126,26 @@ class _MemoryLedgerMixin:
                     events_by_die[replica][st][rk].update(labels)
 
     @staticmethod
-    def _add_rank_rows(target, replica: int, rows) -> None:
+    def _add_rank_rows(target: _HbmUsage, replica: int, rows: Sequence[Sequence[float]]) -> None:
         for st, row in enumerate(rows):
             for rk, val in enumerate(row):
                 target[replica][st][rk] += float(val)
 
-    def _split_request_async_holds(self, key: tuple[int, str]):
+    def _split_request_async_holds(self, key: tuple[int, str]) -> tuple[list[tuple[str, _HoldSnapshot]], tuple[str, ...]]:
         """Split ``async_consumer_holds[key]`` into unbounded vs explicit event-bound holds."""
         _rep, req = key
         holds = self.async_consumer_holds.get(key, {})
-        unbounded: list[tuple[str, Any]] = []
+        unbounded: list[tuple[str, _HoldSnapshot]] = []
         event_labels: list[str] = []
         for cons, snap in sorted(holds.items()):
-            ev_desc = self._describe_release_event(dict(snap.binding).get("event"))
+            ev_desc = self._describe_release_event(entry_value(snap.binding, "event").value_or(""))
             if ev_desc:
                 event_labels.append(f"async_consumer:{req}:{cons}:{ev_desc}")
             else:
                 unbounded.append((cons, snap))
         return unbounded, tuple(event_labels)
 
-    def _max_rank_rows(self, rows_list) -> list[list[float]]:
+    def _max_rank_rows(self, rows_list: Sequence[Sequence[Sequence[float]]]) -> list[list[float]]:
         p = self.case.runtime.parallel
         out = [[0.0] * self.width for _ in range(p.pp)]
         for rows in rows_list:
@@ -1891,17 +2157,17 @@ class _MemoryLedgerMixin:
         return out
 
     def _record_reclaim_diff_events(
-        self, events_by_die, replica: int, phys_rows, ret_rows, labels: Sequence[str],
+        self, events_by_die: _DieEvents, replica: int, phys_rows: Sequence[Sequence[float]], ret_rows: Sequence[Sequence[float]], labels: Sequence[str],
     ) -> None:
         if not labels:
             return
-        for st, (p_row, r_row) in enumerate(zip(phys_rows, ret_rows)):
-            for rk, (pv, rv) in enumerate(zip(p_row, r_row)):
+        for st, (p_row, r_row) in enumerate(zip(phys_rows, ret_rows, strict=True)):
+            for rk, (pv, rv) in enumerate(zip(p_row, r_row, strict=True)):
                 if float(pv) > float(rv) + 1e-9:
                     events_by_die[replica][st][rk].update(labels)
 
     def _fold_single_request_retention(
-        self, key: tuple[int, str], phys_rows, retained_hbm, events_by_die,
+        self, key: tuple[int, str], phys_rows: _RankRows, retained_hbm: _HbmUsage, events_by_die: _DieEvents,
     ) -> None:
         """Retain logical + eventless hold ranges for one request and collect bound events."""
         rep, req = key
@@ -1941,8 +2207,8 @@ class _MemoryLedgerMixin:
                 self._add_rank_rows(retained_hbm, peer_rep, r_rows)
                 self._add_rank_rows(retained_hbm, peer_rep, s_rows)
                 p_stg = stg_cohort.get(peer_rep, zeros) if stg_cohort is not None else zeros
-                phys_sum = [[float(a) + float(b) for a, b in zip(pr, ps)] for pr, ps in zip(peer_rows, p_stg)]
-                ret_sum = [[float(a) + float(b) for a, b in zip(rr, rs)] for rr, rs in zip(r_rows, s_rows)]
+                phys_sum = [[float(a) + float(b) for a, b in zip(pr, ps, strict=True)] for pr, ps in zip(peer_rows, p_stg, strict=True)]
+                ret_sum = [[float(a) + float(b) for a, b in zip(rr, rs, strict=True)] for rr, rs in zip(r_rows, s_rows, strict=True)]
                 self._record_reclaim_diff_events(events_by_die, peer_rep, phys_sum, ret_sum, labels)
             return
         base_r = zeros if retired else self.logical_owner_ranks.get(key, phys_rows)
@@ -1954,28 +2220,28 @@ class _MemoryLedgerMixin:
         ret_s = self._max_rank_rows((base_s, *unb_s))
         self._add_rank_rows(retained_hbm, rep, ret_r)
         self._add_rank_rows(retained_hbm, rep, ret_s)
-        phys_sum = [[float(a) + float(b) for a, b in zip(pr, ps)] for pr, ps in zip(phys_rows, stg_rows)]
-        ret_sum = [[float(a) + float(b) for a, b in zip(rr, rs)] for rr, rs in zip(ret_r, ret_s)]
+        phys_sum = [[float(a) + float(b) for a, b in zip(pr, ps, strict=True)] for pr, ps in zip(phys_rows, stg_rows, strict=True)]
+        ret_sum = [[float(a) + float(b) for a, b in zip(rr, rs, strict=True)] for rr, rs in zip(ret_r, ret_s, strict=True)]
         self._record_reclaim_diff_events(events_by_die, rep, phys_sum, ret_sum, labels)
 
-    def _fold_request_reclaimable_retention(self, retained_hbm, events_by_die) -> None:
+    def _fold_request_reclaimable_retention(self, retained_hbm: _HbmUsage, events_by_die: _DieEvents) -> None:
         """Retain non-reclaimable request demand and record explicit release events."""
         for key, phys_rows in self.owner_ranks.items():
             self._fold_single_request_retention(key, phys_rows, retained_hbm, events_by_die)
 
     @staticmethod
-    def _norm_receipt_gen(value) -> Any:
+    def _norm_receipt_gen(value: _GenerationInput) -> Hashable:
         if value is None:
             return 0
         if isinstance(value, int) and not isinstance(value, bool):
             return int(value)
         return _hashable_generation(value)
 
-    def _collect_non_request_backings(self):
+    def _collect_non_request_backings(self) -> list[list[list[_DieBackings]]]:
         """Per-die live & retained non-request HBM backing maps and explicit release events."""
         p = self.case.runtime.parallel
         drop_holders, _holder_events = self._collect_reclaimable_holders_and_events()
-        per_die = [
+        per_die: list[list[list[_DieBackings]]] = [
             [
                 [
                     {
@@ -1992,20 +2258,20 @@ class _MemoryLedgerMixin:
             ]
             for _ in range(p.dp)
         ]
-        holder_ev_label: dict[Any, str] = {}
-        for (rep, name), binding in self.grant_bindings.items():
+        holder_ev_label: dict[_HolderKey, str] = {}
+        for (rep, name), binding in self._grant_bindings.items():
             ev_desc = self._describe_release_event(binding.get("event"))
             if ev_desc:
                 holder_ev_label[(rep, "grant", name)] = f"grant:{name}:{ev_desc}"
-        for (rep, grant), readers in self.grant_readers.items():
+        for (rep, grant_name), readers in self._grant_readers.items():
             for consumer, snap in readers.items():
                 ev_desc = self._describe_release_event(snap.get("event"))
                 if ev_desc:
-                    holder_ev_label[self._grant_reader_holder(rep, grant, consumer)] = (
-                        f"grant_reader:{grant}:{consumer}:{ev_desc}"
+                    holder_ev_label[self._grant_reader_holder(rep, grant_name, consumer)] = (
+                        f"grant_reader:{grant_name}:{consumer}:{ev_desc}"
                     )
-        for (rep, st, name), binding in self.effect_bindings.items():
-            ev_desc = self._describe_release_event(binding.get("event"))
+        for (rep, st, name), effect in self.effect_bindings.items():
+            ev_desc = self._describe_release_event(effect.get("event"))
             if ev_desc:
                 holder_ev_label[(rep, "selected", st, name)] = f"selected:{name}:{ev_desc}"
 
@@ -2029,15 +2295,15 @@ class _MemoryLedgerMixin:
                 elif ev_lbl:
                     slot["events"].setdefault(bkey, set()).add(ev_lbl)
 
-        if self.ledger_domain is not None:
-            self._fold_typed_domain_non_request_backings(per_die)
+        if (domain := self.ledger_domain) is not None:
+            self._fold_typed_domain_non_request_backings(domain, per_die)
         return per_die
 
-    def _fold_typed_domain_non_request_backings(self, per_die) -> None:
+    def _fold_typed_domain_non_request_backings(self, domain: CapacityDomainState, per_die: list[list[list[_DieBackings]]]) -> None:
         """Fold non-mirrored ``ledger_domain`` grants and reader pins into ``per_die``."""
         mirrored_allocs, mirrored_readers = self._mirrored_typed_keys()
         backing_storage: dict[BackingKey, str] = {}
-        for grant in self.ledger_domain.grants.values():
+        for grant in domain.grants.values():
             if grant.released or grant.key in mirrored_allocs:
                 continue
             parsed = self._parse_ledger_pool(grant.pool)
@@ -2045,12 +2311,12 @@ class _MemoryLedgerMixin:
                 continue
             _tk, rep, st, rk = parsed
             slot = per_die[rep][st][rk]
-            is_recl = bool(grant.deferred or grant.last_use is not None)
+            is_recl = bool(grant.deferred or grant.last_use.present)
             ev_lbl = (
-                f"typed_grant:{grant.key.symbol}:{grant.last_use}"
-                if grant.last_use is not None else f"typed_grant:{grant.key.symbol}:deferred"
+                f"typed_grant:{grant.key.symbol}:{grant.last_use.value}"
+                if grant.last_use.present else f"typed_grant:{grant.key.symbol}:deferred"
             )
-            if grant.backing is None:
+            if not grant.backing.present:
                 if grant.acquire:
                     slot["unbacked_live"] += float(grant.amount)
                     if not is_recl:
@@ -2059,16 +2325,16 @@ class _MemoryLedgerMixin:
                         slot["unbacked_events"].add(ev_lbl)
                 continue
             storage_str = str(grant.storage or "")
-            backing_storage.setdefault(grant.backing, storage_str)
+            backing_storage.setdefault(grant.backing.value, storage_str)
             if grant.acquire and grant.ranges:
                 pairs = [(float(lo), float(hi)) for lo, hi in grant.ranges]
-                bkey = (storage_str, str(grant.backing.storage_id), self._norm_receipt_gen(grant.backing.generation), "hbm")
+                bkey = (storage_str, str(grant.backing.value.storage_id), self._norm_receipt_gen(grant.backing.value.generation), "hbm")
                 slot["all_ranges"].setdefault(bkey, []).extend(pairs)
                 if not is_recl:
                     slot["ret_ranges"].setdefault(bkey, []).extend(pairs)
                 else:
                     slot["events"].setdefault(bkey, set()).add(ev_lbl)
-        for backing_rec in self.ledger_domain.backings.values():
+        for backing_rec in domain.backings.values():
             parsed = self._parse_ledger_pool(backing_rec.pool)
             if parsed is None or parsed[0] != "hbm":
                 continue
@@ -2083,13 +2349,13 @@ class _MemoryLedgerMixin:
                 slot["all_ranges"].setdefault(bkey, []).extend(pairs)
                 slot["events"].setdefault(bkey, set()).add(f"typed_reader:{reader_key}")
 
-    def _request_reclaimable_usage_and_events(self):
+    def _request_reclaimable_usage_and_events(self) -> tuple[_DieByteCounts, _SortedDieEvents]:
         """Per-die request-only ``(reclaimable_bytes, sorted_events)`` from active/retired requests."""
         p = self.case.runtime.parallel
         req_live = self._request_usage_ranks()
         stg_live = self._staging_usage_ranks()
         retained_req = [[[0.0] * self.width for _ in range(p.pp)] for _ in range(p.dp)]
-        events_by_die = [
+        events_by_die: _DieEvents = [
             [[set() for _ in range(self.width)] for _ in range(p.pp)]
             for _ in range(p.dp)
         ]
@@ -2119,13 +2385,13 @@ class _MemoryLedgerMixin:
         ]
         return reclaimable, sorted_events
 
-    def _reclaimable_usage_and_events(self):
+    def _reclaimable_usage_and_events(self) -> tuple[_DieByteCounts, _SortedDieEvents]:
         """Per-die ``(reclaimable_hbm_bytes, sorted_release_events)`` via exact backing union."""
         p = self.case.runtime.parallel
         req_recl, req_events = self._request_reclaimable_usage_and_events()
         non_req = self._collect_non_request_backings()
         reclaimable = [[[0] * self.width for _ in range(p.pp)] for _ in range(p.dp)]
-        sorted_events = [[[() for _ in range(self.width)] for _ in range(p.pp)] for _ in range(p.dp)]
+        sorted_events: _SortedDieEvents = [[[() for _ in range(self.width)] for _ in range(p.pp)] for _ in range(p.dp)]
         for rep in range(p.dp):
             for st in range(p.pp):
                 for rk in range(self.width):
@@ -2195,151 +2461,15 @@ class _MemoryLedgerMixin:
         return min(headrooms, default=0)
 
     def _resolve_vision_delta_by_stage(self, vision_accounting: str) -> tuple[list[int], list[int]]:
-        """Return ``(vision_bytes_by_stage, weight_delta_by_stage)`` for vision scope."""
-        from mindie_agent.sim.catalog.draft_weights import require_model_quant
-        from mindie_agent.sim.catalog.weight_terms import term_bytes
-        from mindie_agent.sim.catalog.weights import vision_weight_terms
-
-        p = self.case.runtime.parallel
-        pp = max(1, int(p.pp))
+        """Return the representative placed vision bytes and the requested scope delta."""
         if vision_accounting not in VISION_ACCOUNTING_SCOPES:
             raise ValueError(f"vision_accounting_invalid:{vision_accounting!r}")
-        model = self.case.model
-        quant = require_model_quant(model)
-        vision_all = int(round(sum(
-            term_bytes(term, quant, p, self.case.machine.ranks_per_node)
-            for term in vision_weight_terms(
-                model, include_vision=True, parallel=p, runtime=self.case.runtime,
-            )
-        )))
-        currently_included = (self.vision_accounting == "full_checkpoint") and (vision_all > 0)
-        want_included = (vision_accounting == "full_checkpoint") and (vision_all > 0)
-        vision_stage = [0] * pp
-        delta_stage = [0] * pp
-        if want_included:
-            vision_stage[0] = vision_all
-        if want_included and not currently_included:
-            delta_stage[0] = vision_all
-        elif currently_included and not want_included:
-            delta_stage[0] = -vision_all
-        return vision_stage, delta_stage
-
-    def _stage_checkpoint_vs_prepared_split(
-        self,
-        stage: int,
-        *,
-        ep_rank: int | None = None,
-        weight_bytes: float | None = None,
-        all_stage_terms: Sequence[Sequence[Any]] | None = None,
-    ) -> tuple[int, int]:
-        """Split resident stage weights into source checkpoint vs runtime-only prepared bytes."""
-        from mindie_agent.sim.catalog.draft_weights import require_model_quant
-        from mindie_agent.sim.catalog.weight_terms import term_bytes
-        from mindie_agent.sim.catalog.weights import _expand_resident_terms, stage_weight_terms
-
-        model = self.case.model
-        p = self.case.runtime.parallel
-        quant = require_model_quant(model)
-        if all_stage_terms is None:
-            include_vision = self.vision_accounting == "full_checkpoint"
-            all_stage_terms = stage_weight_terms(
-                model, p,
-                include_draft=bool(self.draft_kind),
-                draft_kind=self.draft_kind or None,
-                include_engram_tables=not self.case.runtime.engram_cpu_offload,
-                include_vision=include_vision,
-                layer_partition=self.layers,
-                slot_plans=self.slot_plans,
-                ep_rank=ep_rank,
-                runtime=self.case.runtime,
-            )
-        shared_dp = bool(getattr(self, "enable_shared_expert_dp", False))
-        pcp_o_proj = bool(getattr(self, "enable_pcp_o_proj_weight_sharding", False))
-        dcp_q_rep = bool(getattr(self, "dcp_q_replicate", False))
-        off_ratio = float(getattr(self, "offload", {}).get("expert_ddr_ratio", 0.0) or 0.0)
-        runtime_only = 0.0
-        for term in all_stage_terms[stage]:
-            if term.source_owned:
-                continue
-            expanded = _expand_resident_terms(
-                term, p, shared_dp,
-                pcp_o_proj_weight_sharding=pcp_o_proj,
-                dcp_q_replicate=dcp_q_rep,
-                model=model,
-            )
-            for t_sub, placed in expanded:
-                tb = term_bytes(t_sub, quant, placed, self.case.machine.ranks_per_node)
-                if off_ratio > 0.0 and t_sub.category == "routed_expert":
-                    tb *= 1.0 - off_ratio
-                runtime_only += tb
-        total_w = max(0, int(round(self.weights[stage] if weight_bytes is None else weight_bytes)))
-        prep_b = min(total_w, max(0, int(round(runtime_only))))
-        ckpt_b = max(0, total_w - prep_b)
-        return ckpt_b, prep_b
-
-    def _resolve_die_weight_splits(
-        self,
-        vision_stage: Sequence[int],
-        vision_delta: Sequence[int],
-    ) -> dict[tuple[int, int, int], tuple[int, int]]:
-        """Resolve per-die ``(ckpt_b, term_prep_b)`` from per-die ``rank_weights`` and EP rank."""
-        from mindie_agent.sim.catalog.weights import stage_weight_terms
-        from mindie_agent.sim.schema.common import ModelingError
-
-        p = self.case.runtime.parallel
-        weights_by_ep = tuple(getattr(self, "weights_by_ep_rank", ()) or ())
-        multi_ep = len(weights_by_ep) > 1
-        placement = None
-        if multi_ep:
-            try:
-                placement = self.case.machine.validate_placement(p)
-            except ModelingError:
-                placement = None
-        default_ep = 0 if self.slot_plans is not None else None
-        include_vision = self.vision_accounting == "full_checkpoint"
-        rank_weights = getattr(self, "rank_weights", None)
-        terms_by_ep: dict[int | None, list[list[Any]]] = {}
-        split_cache: dict[tuple[int, int | None, int], tuple[int, int]] = {}
-        per_die: dict[tuple[int, int, int], tuple[int, int]] = {}
-        for replica in range(p.dp):
-            for stage in range(p.pp):
-                for rank in range(self.width):
-                    ep_id = (
-                        self._ep_rank_for_die(replica, stage, rank, placement)
-                        if multi_ep else default_ep
-                    )
-                    die_w = (
-                        float(rank_weights[replica][stage][rank])
-                        if (rank_weights is not None and replica < len(rank_weights)
-                            and stage < len(rank_weights[replica])
-                            and rank < len(rank_weights[replica][stage]))
-                        else float(self.weights[stage])
-                    )
-                    die_w_int = max(0, int(round(die_w)))
-                    skey = (stage, ep_id, die_w_int)
-                    split = split_cache.get(skey)
-                    if split is None:
-                        all_terms = terms_by_ep.get(ep_id)
-                        if all_terms is None:
-                            all_terms = stage_weight_terms(
-                                self.case.model, p,
-                                include_draft=bool(self.draft_kind),
-                                draft_kind=self.draft_kind or None,
-                                include_engram_tables=not self.case.runtime.engram_cpu_offload,
-                                include_vision=include_vision,
-                                layer_partition=self.layers,
-                                slot_plans=self.slot_plans,
-                                ep_rank=ep_id,
-                                runtime=self.case.runtime,
-                            )
-                            terms_by_ep[ep_id] = all_terms
-                        ck, tp_b = self._stage_checkpoint_vs_prepared_split(
-                            stage, ep_rank=ep_id, weight_bytes=die_w, all_stage_terms=all_terms,
-                        )
-                        split = (max(0, ck + vision_delta[stage] - vision_stage[stage]), tp_b)
-                        split_cache[skey] = split
-                    per_die[(replica, stage, rank)] = split
-        return per_die
+        included = self.vision_accounting == "full_checkpoint"
+        wanted = vision_accounting == "full_checkpoint"
+        vision = [sum(weight.hbm_bytes for weight in stage.allocations if weight.is_vision)
+                  for stage in self._placed_stage_weights(None, include_vision=True)]
+        return ([value if wanted else 0 for value in vision],
+                [value * (int(wanted) - int(included)) for value in vision])
 
     def _unified_pool_stride_reserve_by_stage(
         self,
@@ -2366,7 +2496,7 @@ class _MemoryLedgerMixin:
         rank: int | None = None,
         phase: str = "decode",
         include_dp_cohort_extra: bool = True,
-    ) -> tuple[list[dict[str, Any]], Any]:
+    ) -> tuple[list[_ProjectedStage], HybridPoolReceipt | None]:
         """Exact per-stage integer cache pools and component breakdowns for one physical rank."""
         from .cache import _COMPONENT_POOL_MAP
 
@@ -2429,7 +2559,7 @@ class _MemoryLedgerMixin:
                     alloc_seq, padded=True, rank=int(rank), query_tokens=q_tok, phase=phase,
                 )
             )
-        c8_static_stages = tuple(getattr(self, "c8_static_channel_scale_by_stage", (0,) * p.pp))
+        c8_static_stages = tuple(self.c8_static_channel_scale_by_stage)
         hbm_ratio = float(self.kvc_hbm_ratio)
         if hbm_ratio < 1.0:
             layer_max = (
@@ -2444,7 +2574,7 @@ class _MemoryLedgerMixin:
         else:
             proj_staging_stages = (0,) * p.pp
 
-        per_stage: list[dict[str, Any]] = []
+        per_stage: list[_ProjectedStage] = []
         for stage in range(p.pp):
             entry = self._assemble_stage_die_cache_pool(
                 stage=stage,
@@ -2469,8 +2599,12 @@ class _MemoryLedgerMixin:
         if abi is not None and abi.kvpp_layer_owner_rank and rank is not None:
             adjustments = self._kvpp_cache_adjustments(seq, alloc_seq, rank, q_tok, phase, eff_block, abi)
             for entry, delta in zip(per_stage, adjustments, strict=True):
-                for key, amount in zip(("kv_alloc", "idx_alloc", "kv_valid", "idx_valid"), delta, strict=True):
+                keys: tuple[Literal["kv_alloc", "idx_alloc", "kv_valid", "idx_valid"], ...] = (
+                    "kv_alloc", "idx_alloc", "kv_valid", "idx_valid",
+                )
+                for key, amount in zip(keys, delta, strict=True):
                     entry[key] += round(amount * b_int * hbm_ratio)
+                entry["proj_ssd"] += round((delta[0] + delta[1]) * b_int * self.offload["kvc_ssd_ratio"])
         return per_stage, hybrid_b
 
     def _assemble_stage_die_cache_pool(
@@ -2478,21 +2612,21 @@ class _MemoryLedgerMixin:
         *,
         stage: int,
         b_int: int,
-        alloc_stage: dict[str, Any],
-        valid_stage: dict[str, Any],
-        group_part: dict[str, Any] | None,
+        alloc_stage: _CacheStageParts,
+        valid_stage: _CacheStageParts,
+        group_part: _PageStageParts | None,
         group_payload_b: float,
         group_meta_b: float,
         cohort_alloc: dict[str, float],
         cohort_valid: dict[str, float],
-        hybrid_b: Any,
-        hybrid_1: Any,
+        hybrid_b: HybridPoolReceipt | None,
+        hybrid_1: HybridPoolReceipt | None,
         rank_base_per_req_b: float,
         c8_static_b: int,
         hbm_ratio: float,
         proj_staging_b: int,
         pool_map: dict[str, str],
-    ) -> dict[str, Any]:
+    ) -> _ProjectedStage:
         """Conserve exact integer per-stage cache pools and component breakdowns."""
         alloc_pools = {
             "target_kv_bytes": 0.0, "indexer_k_bytes": 0.0,
@@ -2519,9 +2653,9 @@ class _MemoryLedgerMixin:
         group_reserve_per_req = 0.0
         if group_part is not None:
             known_group = 0.0
-            for name, detail in group_part["components"].items():
-                part_alloc = float(detail["alloc_payload"]) + float(detail["alloc_scale"])
-                part_valid = float(detail["valid_payload"]) + float(detail["valid_scale"])
+            for name, page in group_part["components"].items():
+                part_alloc = float(page["alloc_payload"]) + float(page["alloc_scale"])
+                part_valid = float(page["valid_payload"]) + float(page["valid_scale"])
                 if part_alloc > 0.0:
                     comp_per_req[name] = comp_per_req.get(name, 0.0) + part_alloc
                 key = pool_map.get(name)
@@ -2555,6 +2689,8 @@ class _MemoryLedgerMixin:
         valid_pools["target_kv_bytes"] += float(cohort_valid.get("kv", 0.0))
         valid_pools["indexer_k_bytes"] += float(cohort_valid.get("index", 0.0))
 
+        unscaled_draft_kv = comp_per_req.get("draft_kv", 0.0)
+        unscaled_draft_state = comp_per_req.get("draft_state", 0.0)
         for name, val in list(comp_per_req.items()):
             scaled = val * hbm_ratio
             comp_per_req[name] = scaled
@@ -2580,10 +2716,14 @@ class _MemoryLedgerMixin:
                 expected_non_c8 += comp_batch.get("draft_kv", 0)
             expected_non_c8 += comp_batch.get("draft_state", 0)
             expected_total = expected_non_c8 + c8_static_b
+            gross = outside_subsumed + b_int * (
+                (0.0 if sub_draft_kv else unscaled_draft_kv) + unscaled_draft_state
+            )
             page_reserve_total = stride_res_b
         else:
             page_reserve_total = int(round(b_int * group_reserve_per_req * hbm_ratio))
-            expected_total = int(round(b_int * rank_base_per_req_b * hbm_ratio)) + c8_static_b
+            gross = b_int * rank_base_per_req_b
+            expected_total = round(gross * hbm_ratio) + c8_static_b
 
         if c8_static_b > 0:
             comp_batch["c8_static_channel_scale"] = c8_static_b
@@ -2614,6 +2754,7 @@ class _MemoryLedgerMixin:
             "draft": drf_a,
             "page_group_reserve": page_reserve_total,
             "proj_staging": int(proj_staging_b),
+            "proj_ssd": round(gross * self.offload["kvc_ssd_ratio"]),
             "components_batch": {k: v for k, v in comp_batch.items() if v > 0},
             "components_per_req": {
                 k: v for k, v in comp_per_req.items() if v > 0.0 or k == "c8_static_channel_scale"
@@ -2647,7 +2788,7 @@ class _MemoryLedgerMixin:
 
     def _extract_ragged_request_specs(
         self,
-        views: Sequence[Any],
+        views: Sequence[_RequestViewInput],
         *,
         default_phase: str,
     ) -> tuple[tuple[int, int, int, str, int], ...]:
@@ -2655,30 +2796,25 @@ class _MemoryLedgerMixin:
         specs: list[tuple[int, int, int, str, int]] = []
         norm_default = str(default_phase or "decode").strip().lower()
         for view in views:
-            if isinstance(view, Mapping):
+            if isinstance(view, (RequestView, ReplayRequestView)):
+                if view.padding:
+                    continue
+                v_phase = (view.phase or norm_default).strip().lower()
+                global_q, local_q, prop = view.global_q_len, view.q_len, view.draft_proposal_tokens
+                ctx, raw_kv = view.context, view.kv_len
+                p_tok, p_key, p_gen = view.prefix_tokens, view.prefix_cache_key, view.prefix_identity.generation
+            else:
                 if bool(view.get("padding", False)):
                     continue
                 v_phase = str(view.get("phase", norm_default) or norm_default).strip().lower()
-                global_q = int(view.get("global_q_len") or 0)
-                local_q = int(view.get("q_len") or 0)
-                prop = int(view.get("draft_proposal_tokens") or 0)
-                ctx = int(view.get("context") or 0)
-                raw_kv = int(view.get("kv_len") or 0)
-                p_tok = int(view.get("prefix_tokens") or 0)
+                global_q = _wire_int(view.get("global_q_len"))
+                local_q = _wire_int(view.get("q_len"))
+                prop = _wire_int(view.get("draft_proposal_tokens"))
+                ctx = _wire_int(view.get("context"))
+                raw_kv = _wire_int(view.get("kv_len"))
+                p_tok = _wire_int(view.get("prefix_tokens"))
                 p_key = str(view.get("prefix_cache_key") or "")
-                p_gen = int(view.get("prefix_generation") or view.get("generation") or 0)
-            else:
-                if bool(getattr(view, "padding", False)):
-                    continue
-                v_phase = str(getattr(view, "phase", norm_default) or norm_default).strip().lower()
-                global_q = int(getattr(view, "global_q_len", 0) or 0)
-                local_q = int(getattr(view, "q_len", 0) or 0)
-                prop = int(getattr(view, "draft_proposal_tokens", 0) or 0)
-                ctx = int(getattr(view, "context", 0) or 0)
-                raw_kv = int(getattr(view, "kv_len", 0) or 0)
-                p_tok = int(getattr(view, "prefix_tokens", 0) or 0)
-                p_key = str(getattr(view, "prefix_cache_key", "") or "")
-                p_gen = int(getattr(view, "prefix_generation", None) or getattr(view, "generation", 0) or 0)
+                p_gen = _wire_int(view.get("prefix_generation") or view.get("generation"))
             if v_phase == "decode":
                 q_v = max(1, global_q) if global_q > 0 else max(1, (local_q or 1) + max(0, prop))
                 seq_v = max(0, max(raw_kv, ctx + q_v))
@@ -2691,7 +2827,7 @@ class _MemoryLedgerMixin:
 
     def _ragged_shared_prefix_dedup(
         self,
-        acc: list[dict[str, Any]],
+        acc: list[_ProjectedStage],
         specs: Sequence[tuple[int, int, int, str, int]],
         *,
         rank: int | None,
@@ -2701,7 +2837,7 @@ class _MemoryLedgerMixin:
     ) -> None:
         """Deduplicate ONLY live, window-resident, shareable physical prefix pages (never draft)."""
         if (
-            getattr(self.case.runtime, "prefix_cache_mode", "private") != "shared"
+            self.case.runtime.prefix_cache_mode != "shared"
             or len(specs) <= 1
             or not self.case.model.layer_plans
         ):
@@ -2722,12 +2858,12 @@ class _MemoryLedgerMixin:
         from .cache import _COMPONENT_POOL_MAP, _DCP_KV_SHARDED_COMPONENTS
 
         model, p = self.case.model, self.case.runtime.parallel
-        block = max(1, int(getattr(self.case.runtime, "kv_block_size", 0) or DEFAULT_CACHE_BLOCK_SIZE))
-        interleave = cp_interleave(self.case.runtime)
-        sharded_idx = dcp_indexer_sharded(model, self.case.runtime)
+        block = max(1, int(self.case.runtime.kv_block_size or DEFAULT_CACHE_BLOCK_SIZE))
+        interleave = cp_interleave(Slot.of(self.case.runtime))
+        sharded_idx = dcp_indexer_sharded(model, Slot.of(self.case.runtime))
         hbm_ratio = float(self.kvc_hbm_ratio)
-        shared_spans: dict[tuple, list[tuple[int, int, float]]] = {}
-        gross_shared: dict[tuple, float] = {}
+        shared_spans: dict[tuple[int, str, str, int, int, str], list[tuple[int, int, float]]] = {}
+        gross_shared: dict[tuple[int, str, str, int, int, str], float] = {}
         for seq_v, q_v, p_tok, p_key, p_gen in specs:
             if seq_v <= 0 or p_tok <= 0:
                 continue
@@ -2739,8 +2875,9 @@ class _MemoryLedgerMixin:
                 ranges = cache_component_ranges(
                     model, layer, p, sequence_tokens=int(seq_v),
                     prefix_tokens=int(p_tok), interleave=interleave,
-                    block_size=block, rank=rank, capacity_padded=False,
-                    runtime=self.case.runtime, query_tokens=int(q_v),
+                    block_size=Slot.of(block), rank=Slot.of(rank) if rank is not None else EMPTY_SLOT,
+                    capacity_padded=False,
+                    runtime=Slot.of(self.case.runtime), query_tokens=Slot.of(int(q_v)),
                     generation=int(p_gen), phase=phase,
                 )
                 st = self.layer_stage[int(layer.index)]
@@ -2755,13 +2892,16 @@ class _MemoryLedgerMixin:
                         continue
                     dp_mult = float(layer_dp) if (include_dp_cohort_extra and not peer_dcp_only and is_dcp_comp and layer_dp > 1) else 1.0
                     span_len = max(1, item.end_token - item.start_token)
-                    rate = (float(item.valid_bytes) * dp_mult * hbm_ratio) / float(span_len)
+                    rate = (float(item.valid_bytes) * dp_mult) / float(span_len)
                     pool_kind = "idx" if _COMPONENT_POOL_MAP.get(item.component) == "indexer_k_bytes" else "kv"
                     grp = (int(item.layer), item.component, ckey, int(p_gen), st, pool_kind)
                     shared_spans.setdefault(grp, []).append((int(item.start_token), int(item.end_token), rate))
-                    gross_shared[grp] = gross_shared.get(grp, 0.0) + float(item.valid_bytes) * dp_mult * hbm_ratio
+                    gross_shared[grp] = gross_shared.get(grp, 0.0) + float(item.valid_bytes) * dp_mult
         for (_lyr, comp, _ckey, _gen, st, pool_kind), spans in shared_spans.items():
-            saved = int(round(max(0.0, gross_shared[(_lyr, comp, _ckey, _gen, st, pool_kind)] - _union_elementary_spans(spans))))
+            gross_saved = max(0.0, gross_shared[(_lyr, comp, _ckey, _gen, st, pool_kind)] - _union_elementary_spans(spans))
+            ssd_saved = round(gross_saved * self.offload["kvc_ssd_ratio"])
+            acc[st]["proj_ssd"] = max(0, acc[st]["proj_ssd"] - ssd_saved)
+            saved = round(gross_saved * hbm_ratio)
             if saved <= 0:
                 continue
             if pool_kind == "idx":
@@ -2773,19 +2913,20 @@ class _MemoryLedgerMixin:
             if comp in acc[st]["components_batch"]:
                 acc[st]["components_batch"][comp] = max(0, acc[st]["components_batch"][comp] - saved)
 
-    def _empty_projected_stage_acc(self) -> list[dict[str, Any]]:
+    def _empty_projected_stage_acc(self) -> list[_ProjectedStage]:
         return [
             {
                 "kv_alloc": 0, "kv_valid": 0, "idx_alloc": 0, "idx_valid": 0,
-                "rec": 0, "draft": 0, "page_group_reserve": 0, "proj_staging": 0,
+                "rec": 0, "draft": 0, "page_group_reserve": 0, "proj_staging": 0, "proj_ssd": 0,
                 "components_batch": {}, "components_per_req": {},
             }
             for _ in range(self.case.runtime.parallel.pp)
         ]
 
-    def _merge_stage_acc(self, dst: list[dict[str, Any]], src: list[dict[str, Any]]) -> None:
+    def _merge_stage_acc(self, dst: list[_ProjectedStage], src: list[_ProjectedStage]) -> None:
         for st in range(self.case.runtime.parallel.pp):
-            for key in ("kv_alloc", "kv_valid", "idx_alloc", "idx_valid", "rec", "draft", "page_group_reserve", "proj_staging"):
+            for key in ("kv_alloc", "kv_valid", "idx_alloc", "idx_valid", "rec", "draft", "page_group_reserve",
+                        "proj_staging", "proj_ssd"):
                 dst[st][key] += int(src[st][key])
             for comp_name, val in src[st].get("components_batch", {}).items():
                 dst[st]["components_batch"][comp_name] = dst[st]["components_batch"].get(comp_name, 0) + int(val)
@@ -2798,10 +2939,10 @@ class _MemoryLedgerMixin:
         phase: str,
         include_dp_cohort_extra: bool = True,
         include_c8: bool = True,
-    ) -> list[dict[str, Any]]:
+    ) -> list[_ProjectedStage]:
         """Sum exact integer cache pools over ragged logical KV lengths (charging C8 once)."""
         p = self.case.runtime.parallel
-        c8_stages = tuple(getattr(self, "c8_static_channel_scale_by_stage", (0,) * p.pp))
+        c8_stages = tuple(self.c8_static_channel_scale_by_stage)
         buckets: dict[tuple[int, int], int] = {}
         for seq_v, q_v, _p_tok, _p_key, _p_gen in specs:
             if seq_v <= 0:
@@ -2824,6 +2965,7 @@ class _MemoryLedgerMixin:
                 acc[st]["draft"] += int(entry["draft"])
                 acc[st]["page_group_reserve"] += int(entry["page_group_reserve"])
                 acc[st]["proj_staging"] += int(entry["proj_staging"])
+                acc[st]["proj_ssd"] += int(entry["proj_ssd"])
                 for comp_name, val in entry.get("components_batch", {}).items():
                     if comp_name == "c8_static_channel_scale":
                         continue
@@ -2849,7 +2991,7 @@ class _MemoryLedgerMixin:
         *,
         rank: int,
         phase: str,
-    ) -> list[dict[str, Any]]:
+    ) -> list[_ProjectedStage]:
         """Per-stage DCP-sharded bytes placed on a peer die for one source replica's specs."""
         p = self.case.runtime.parallel
         hbm_ratio = float(self.kvc_hbm_ratio)
@@ -2882,6 +3024,7 @@ class _MemoryLedgerMixin:
                 acc[st]["idx_alloc"] += idx_a
                 acc[st]["idx_valid"] += idx_v
                 acc[st]["draft"] += drf_a
+                acc[st]["proj_ssd"] += round(count * self.offload["kvc_ssd_ratio"] * sum(a_parts[st].values()))
                 if hbm_ratio < 1.0:
                     acc[st]["proj_staging"] += int(round(float(layer_max[st]) * (1.0 - hbm_ratio) * count))
                 if kv_a > 0:
@@ -2909,11 +3052,11 @@ class _MemoryLedgerMixin:
         dp_width: int,
         phase: str,
         include_c8: bool = True,
-    ) -> dict[tuple[int, int], list[dict[str, Any]]]:
+    ) -> dict[tuple[int, int], list[_ProjectedStage]]:
         """Scatter each source replica's requests onto its true destination cohort dies."""
         p = self.case.runtime.parallel
-        c8_stages = tuple(getattr(self, "c8_static_channel_scale_by_stage", (0,) * p.pp))
-        resolved: dict[tuple[int, int], list[dict[str, Any]]] = {}
+        c8_stages = tuple(self.c8_static_channel_scale_by_stage)
+        resolved: dict[tuple[int, int], list[_ProjectedStage]] = {}
         for src_rep, specs in per_rep_specs.items():
             if not specs:
                 continue
@@ -2947,23 +3090,23 @@ class _MemoryLedgerMixin:
 
     def _merge_die_non_request_and_extra_grants(
         self,
-        die_backings: Mapping[str, Any],
+        die_backings: _DieBackings,
         dedup_grants: Sequence[ResidentGrantEntry],
         base_gids: set[str],
     ) -> tuple[int, int, set[str]]:
         """Unify live non-request ledger backings with ``extra_grants`` by physical identity."""
-        all_ranges: dict[tuple, list] = {k: list(v) for k, v in die_backings["all_ranges"].items()}
-        ret_ranges: dict[tuple, list] = {k: list(v) for k, v in die_backings["ret_ranges"].items()}
-        events_map: dict[tuple, set[str]] = {k: set(v) for k, v in die_backings["events"].items()}
+        all_ranges: dict[_BackingRef, list[tuple[float, float]]] = {k: list(v) for k, v in die_backings["all_ranges"].items()}
+        ret_ranges: dict[_BackingRef, list[tuple[float, float]]] = {k: list(v) for k, v in die_backings["ret_ranges"].items()}
+        events_map: dict[_BackingRef, set[str]] = {k: set(v) for k, v in die_backings["events"].items()}
         fixed_backings = {
             (str(g.physical_backing_id), int(g.generation), str(g.tier or "hbm").lower() or "hbm")
             for g in dedup_grants
             if g.grant_id in base_gids or g.grant_id.startswith("prepared:")
         }
-        key_by_bgt: dict[tuple[str, Any, str], tuple] = {}
+        key_by_bgt: dict[tuple[str, Hashable, str], _BackingRef] = {}
         for bkey in all_ranges:
             key_by_bgt.setdefault((bkey[1], bkey[2], bkey[3]), bkey)
-        timed_hbm: list[tuple[int, int, tuple, float, bool, str]] = []
+        timed_hbm: list[_TimedHbmGrant] = []
         for g in dedup_grants:
             if g.grant_id in base_gids or g.grant_id.startswith("prepared:"):
                 continue
@@ -2979,8 +3122,8 @@ class _MemoryLedgerMixin:
             bkey = key_by_bgt.get(bgt, ("", bgt[0], bgt[1], bgt[2]))
             key_by_bgt.setdefault(bgt, bkey)
             ev = str(g.release_event).strip()
-            if g.acquire_ns is not None and g.release_ns is not None and g.release_ns > g.acquire_ns:
-                timed_hbm.append((int(g.acquire_ns), int(g.release_ns), bkey, raw_b, bool(g.reclaimable and ev), ev))
+            if g.acquire_ns.present and g.release_ns.present and g.release_ns.value > g.acquire_ns.value:
+                timed_hbm.append((g.acquire_ns.value, g.release_ns.value, bkey, raw_b, bool(g.reclaimable and ev), ev))
                 continue
             all_ranges.setdefault(bkey, []).append((0.0, raw_b))
             if g.reclaimable and ev:
@@ -3013,10 +3156,9 @@ class _MemoryLedgerMixin:
         dp_width: int,
         spans_dp: bool,
         rank_divergent: bool,
-    ) -> dict[tuple[int, int], list[dict[str, Any]]]:
+    ) -> dict[tuple[int, int], list[_ProjectedStage]]:
         """Evaluate live request specs grouped by ``phase -> replica`` onto physical dies."""
-        p = self.case.runtime.parallel
-        out: dict[tuple[int, int], list[dict[str, Any]]] = {}
+        out: dict[tuple[int, int], list[_ProjectedStage]] = {}
         for req_phase, rep_specs in phase_map.items():
             frozen = {rep: tuple(vals) for rep, vals in rep_specs.items() if vals}
             if not frozen:
@@ -3059,13 +3201,13 @@ class _MemoryLedgerMixin:
         default_phase: str,
         dp_width: int,
         spans_dp: bool,
-    ) -> dict[tuple[int, int], list[dict[str, Any]]]:
+    ) -> dict[tuple[int, int], list[_ProjectedStage]]:
         """Decompose live admitted requests (including held readers) into per-die cache pools."""
         p = self.case.runtime.parallel
         keys = set(self.owners) | set(self.owner_ranks) | set(self._cohort_owner_ranks)
         if not keys:
             return {}
-        rank_divergent = self.rank_token_owners is not None or int(getattr(p, "cp", 1) or 1) > 1
+        rank_divergent = self.rank_token_owners is not None or int(p.cp or 1) > 1
         alloc_by_phase: dict[str, dict[int, list[tuple[int, int, int, str, int]]]] = {}
         valid_by_phase: dict[str, dict[int, list[tuple[int, int, int, str, int]]]] = {}
         untracked = [[[0.0] * self.width for _ in range(p.pp)] for _ in range(p.dp)]
@@ -3135,7 +3277,7 @@ class _MemoryLedgerMixin:
         replica: int,
         stage: int,
         rank: int,
-        die_obj: Any,
+        die_obj: Device,
         ckpt_b: int,
         vision_b: int,
         term_prep_b: int,
@@ -3143,19 +3285,20 @@ class _MemoryLedgerMixin:
         prep_load_b: int,
         stage_prep_grants: Sequence[ResidentGrantEntry],
         extra_grants: Sequence[ResidentGrantEntry],
-        projected: dict[str, int] | None,
-        live_pool: dict[str, Any] | None = None,
+        projected: _ProjectedStage | None,
+        live_pool: _ProjectedStage | None = None,
         dyn_live_b: int,
         dyn_peak_b: int,
         req_b: int,
         stg_b: int,
         host_b: int,
-        die_backings: Mapping[str, Any],
+        die_backings: _DieBackings,
         req_reclaimable_b: int = 0,
         req_reclaim_events: Sequence[str] = (),
     ) -> DieResidentReceipt:
+        """[Cohesive-Pipeline] Reconcile cache, grants, and peaks into one die receipt."""
         usable = int(math.floor(die_obj.hbm_bytes * self.case.runtime.gpu_memory_utilization))
-        rank_ws = getattr(self, "rank_workspace", None)
+        rank_ws = self.rank_workspace
         die_ws = (
             rank_ws[replica][stage][rank]
             if (rank_ws is not None and replica < len(rank_ws)
@@ -3164,9 +3307,10 @@ class _MemoryLedgerMixin:
         )
         ws_b = int(round(die_ws + self.temporary_dequant[stage]))
         res_b = int(round(self.policy.reserved))
-        c8_stages = tuple(getattr(self, "c8_static_channel_scale_by_stage", ()))
+        c8_stages = tuple(self.c8_static_channel_scale_by_stage)
         c8_static_b = int(c8_stages[stage]) if stage < len(c8_stages) else 0
-        dyn_grant_only = max(0, dyn_live_b - req_b - stg_b)
+        bounce_bytes = self._bounce_peaks.get(_StoragePoolLocation(HBM, replica, stage, rank), 0)
+        dyn_grant_only = max(0, dyn_live_b - req_b - stg_b - bounce_bytes)
         if projected is not None:
             kv_a = projected["kv_alloc"]
             kv_v = projected["kv_valid"]
@@ -3232,6 +3376,13 @@ class _MemoryLedgerMixin:
             self._merge_die_non_request_and_extra_grants(die_backings, dedup_grants, base_gids)
         )
         extra_delta = max(0, combined_grant_live - dyn_grant_only)
+        if bounce_bytes:
+            bounce_key = f"bounce_buffer:hbm:{replica}:{stage}:{rank}"
+            dedup_grants += (ResidentGrantEntry(
+                bounce_key, "bounce_buffer", bounce_key, allocated_bytes=bounce_bytes,
+                billed_once_bytes=bounce_bytes,
+            ),)
+            combined_grant_live += bounce_bytes
         prep_total = term_prep_b + prep_persist_b
         fixed_total = ckpt_b + vision_b + prep_total + ws_b + res_b
         if projected is not None:
@@ -3258,7 +3409,7 @@ class _MemoryLedgerMixin:
             replica=replica,
             stage=stage,
             rank=rank,
-            die_id=int(getattr(die_obj, "rank", rank)),
+            die_id=int(die_obj.rank),
             usable_hbm_bytes=usable,
             checkpoint_weight_bytes=ckpt_b,
             prepared_weight_bytes=prep_total,
@@ -3291,17 +3442,17 @@ class _MemoryLedgerMixin:
         sequence_tokens: int | None,
         batch_per_dp: int | Sequence[int],
         query_tokens: int | None,
-        request_views: Sequence[Any] | None,
-        request_views_by_replica: Mapping[int, Sequence[Any]] | Sequence[Sequence[Any]] | None,
+        request_views: Sequence[_RequestViewInput] | None,
+        request_views_by_replica: Mapping[int, Sequence[_RequestViewInput]] | Sequence[Sequence[_RequestViewInput]] | None,
         sequence_lengths: Sequence[int] | None,
         query_lengths: Sequence[int] | None,
         dp_width: int,
         spans_dp: bool,
-    ) -> dict[tuple[int, int], list[dict[str, Any]]]:
+    ) -> dict[tuple[int, int], list[_ProjectedStage]]:
         """Resolve projected per-stage cache pools keyed by ``(replica, rank_slot)``."""
         p = self.case.runtime.parallel
         rank_divergent = (
-            self.rank_token_owners is not None or int(getattr(p, "cp", 1) or 1) > 1
+            self.rank_token_owners is not None or int(p.cp or 1) > 1
             or bool(self.cache_state_abi is not None and self.cache_state_abi.kvpp_layer_owner_rank)
         )
         per_rep_specs: dict[int, tuple[tuple[int, int, int, str, int], ...]] = {}
@@ -3330,7 +3481,7 @@ class _MemoryLedgerMixin:
             else:
                 default_q = 1 if str(phase or "decode").strip().lower() == "prefill" else self._effective_cache_query_tokens(query_tokens)
                 q_list = [default_q] * len(seq_list)
-            specs = tuple((max(0, s), max(1, q), 0, "", 0) for s, q in zip(seq_list, q_list) if s > 0)
+            specs = tuple((max(0, s), max(1, q), 0, "", 0) for s, q in zip(seq_list, q_list, strict=True) if s > 0)
             if specs:
                 for rep in range(p.dp):
                     per_rep_specs[rep] = specs
@@ -3340,26 +3491,27 @@ class _MemoryLedgerMixin:
                 return self._scatter_dp_cohort_projected(
                     per_rep_specs, dp_width=dp_width, phase=str(phase),
                 )
-            resolved: dict[tuple[int, int], list[dict[str, Any]]] = {}
-            cache_by_key: dict[tuple, list[dict[str, Any]]] = {}
+            resolved: dict[tuple[int, int], list[_ProjectedStage]] = {}
+            ragged_cache: dict[tuple[tuple[tuple[int, int, int, str, int], ...], int | None], list[_ProjectedStage]] = {}
             for rep, specs in per_rep_specs.items():
+                ckey: tuple[tuple[tuple[int, int, int, str, int], ...], int | None]
                 if rank_divergent:
                     for local_rk in range(self.width):
                         phys_rk = ((rep % dp_width) * p.pp) * self.width + local_rk if spans_dp else local_rk
-                        ckey = ("ragged", specs, phys_rk)
-                        if ckey not in cache_by_key:
-                            cache_by_key[ckey] = self._projected_ragged_die_cache_pools(
+                        ckey = (specs, phys_rk)
+                        if ckey not in ragged_cache:
+                            ragged_cache[ckey] = self._projected_ragged_die_cache_pools(
                                 specs, rank=phys_rk, phase=str(phase),
                             )
-                        resolved[(rep, local_rk)] = cache_by_key[ckey]
+                        resolved[(rep, local_rk)] = ragged_cache[ckey]
                 else:
-                    ckey = ("ragged", specs, None)
-                    if ckey not in cache_by_key:
-                        cache_by_key[ckey] = self._projected_ragged_die_cache_pools(
+                    ckey = (specs, None)
+                    if ckey not in ragged_cache:
+                        ragged_cache[ckey] = self._projected_ragged_die_cache_pools(
                             specs, rank=None, phase=str(phase),
                         )
                     for local_rk in range(self.width):
-                        resolved[(rep, local_rk)] = cache_by_key[ckey]
+                        resolved[(rep, local_rk)] = ragged_cache[ckey]
             return resolved
 
         if sequence_tokens is None:
@@ -3384,27 +3536,28 @@ class _MemoryLedgerMixin:
                 asym_specs, dp_width=dp_width, phase=str(phase),
             )
         resolved = {}
-        cache_by_key = {}
+        cache_by_key: dict[tuple[int, int, int | None, int | None], list[_ProjectedStage]] = {}
         for rep, b_int in enumerate(batches):
+            uniform_key: tuple[int, int, int | None, int | None]
             if b_int <= 0:
                 continue
             if rank_divergent:
                 for local_rk in range(self.width):
                     phys_rk = ((rep % dp_width) * p.pp) * self.width + local_rk if spans_dp else local_rk
-                    ckey = ("uniform", seq_int, b_int, query_tokens, phys_rk)
-                    if ckey not in cache_by_key:
-                        cache_by_key[ckey] = self._projected_die_cache_pools(
+                    uniform_key = (seq_int, b_int, query_tokens, phys_rk)
+                    if uniform_key not in cache_by_key:
+                        cache_by_key[uniform_key] = self._projected_die_cache_pools(
                             seq_int, b_int, query_tokens, rank=phys_rk, phase=str(phase),
                         )[0]
-                    resolved[(rep, local_rk)] = cache_by_key[ckey]
+                    resolved[(rep, local_rk)] = cache_by_key[uniform_key]
             else:
-                ckey = ("uniform", seq_int, b_int, query_tokens, None)
-                if ckey not in cache_by_key:
-                    cache_by_key[ckey] = self._projected_die_cache_pools(
+                uniform_key = (seq_int, b_int, query_tokens, None)
+                if uniform_key not in cache_by_key:
+                    cache_by_key[uniform_key] = self._projected_die_cache_pools(
                         seq_int, b_int, query_tokens, rank=None, phase=str(phase),
                     )[0]
                 for local_rk in range(self.width):
-                    resolved[(rep, local_rk)] = cache_by_key[ckey]
+                    resolved[(rep, local_rk)] = cache_by_key[uniform_key]
         return resolved
 
     def _projected_host_by_replica(
@@ -3414,13 +3567,13 @@ class _MemoryLedgerMixin:
         sequence_tokens: int | None,
         batch_per_dp: int | Sequence[int],
         query_tokens: int | None,
-        request_views: Sequence[Any] | None,
-        request_views_by_replica: Mapping[int, Sequence[Any]] | Sequence[Sequence[Any]] | None,
+        request_views: Sequence[_RequestViewInput] | None,
+        request_views_by_replica: Mapping[int, Sequence[_RequestViewInput]] | Sequence[Sequence[_RequestViewInput]] | None,
         sequence_lengths: Sequence[int] | None,
         query_lengths: Sequence[int] | None,
     ) -> dict[int, float]:
         """Projected host-DRAM cache bytes per replica when offload tiers are active."""
-        if not self.sparse_offload and float(self.offload.get("kvc_ddr_ratio", 0.0) or 0.0) <= 0.0:
+        if not self.sparse_offload and self.offload["kvc_ddr_ratio"] <= 0.0:
             return {}
         p = self.case.runtime.parallel
         host_map: dict[int, float] = {}
@@ -3457,7 +3610,7 @@ class _MemoryLedgerMixin:
             )
             val = float(sum(
                 self.host_dram_cache_bytes(s, padded=True, query_tokens=q, phase=str(phase))
-                for s, q in zip(seq_list, q_list) if s > 0
+                for s, q in zip(seq_list, q_list, strict=True) if s > 0
             ))
             return {rep: val for rep in range(p.dp)} if val > 0.0 else {}
         if sequence_tokens is None or int(sequence_tokens) <= 0:
@@ -3477,14 +3630,14 @@ class _MemoryLedgerMixin:
 
     def _ngram_history_bytes(self, method: str | None = None) -> int:
         runtime = self.case.runtime
-        metadata = dict(runtime.metadata)
-        raw_method = metadata.get("spec_method") or metadata.get("draft_mode") or method
-        if raw_method == "ngram_gpu" or (raw_method == "ngram" and metadata.get("model_runner_v2") is not False):
+        fields = runtime.metadata
+        raw_method = entry_value(fields, "spec_method").value_or("") or entry_value(fields, "draft_mode").value_or("") or method
+        if raw_method == "ngram_gpu" or (raw_method == "ngram" and entry_value(fields, "model_runner_v2").value_or(True) is not False):
             return 4 * runtime.max_num_seqs * runtime.max_model_len
         return 0
 
     def _plan_hccl_grants(self, graph: LogicalModelGraph, plan: PhysicalKernelPlan) -> tuple[ResidentGrantEntry, ...]:
-        env = plan.hardware_env.runtime_env
+        env = (plan.hardware_env.runtime_env.value if plan.hardware_env.runtime_env.present else None)
         if env is None or graph.parallel.world_size == 1 or self._has_communication_override():
             return ()
         parallel = graph.parallel
@@ -3492,25 +3645,24 @@ class _MemoryLedgerMixin:
             (group.group_id.partition(":")[0], rank)
             for _, kernels in plan.kernels_by_rank
             for kernel in kernels
-            if (group := kernel.hccl_group) is not None and len(group.ranks) > 1
+            if (group := (kernel.hccl_group.value if kernel.hccl_group.present else None)) is not None and len(group.ranks) > 1
             for rank in group.ranks
         }
         axes = (
             ("tp", parallel.tp), ("ep", parallel.ep), ("dp", parallel.dp),
             ("pp", parallel.pp), ("pcp", parallel.pcp), ("dcp", parallel.dcp),
         )
-        grants = []
+        grants: list[ResidentGrantEntry] = []
         for axis, width in axes:
             if width <= 1:
                 continue
-            ranks = (None,)
-            if axis == "dp" or (axis == "dcp" and parallel.dcp == parallel.tp and parallel.pcp == 1):
-                ranks = tuple(sorted(rank for key, rank in groups if key == axis))
+            ranked_grants = axis == "dp" or (axis == "dcp" and parallel.dcp == parallel.tp and parallel.pcp == 1)
+            ranks = tuple(sorted(rank for key, rank in groups if key == axis)) if ranked_grants else (None,)
             backing = f"hccl_comm_buffer:{axis}"
             grants.extend(
                 ResidentGrantEntry(
                     backing, "hccl_comm_buffer", backing, allocated_bytes=2 * env.effective_buffsize_bytes(axis),
-                    die_id=rank,
+                    die_id=EMPTY_SLOT if rank is None else Slot.of(rank),
                 )
                 for rank in ranks
             )
@@ -3527,16 +3679,49 @@ class _MemoryLedgerMixin:
         *,
         scheduled_by_die: Mapping[int, Sequence[ScheduledLeafMemory]] | None = None,
         observed_graph_pool_bytes: Mapping[int, int] | None = None,
+        speculative_policy: SpeculativeExecutionPolicy | None = None,
+        resident_base_bytes: int | None = None,
+        verify_node_hbm_bytes: int | None = None,
     ) -> ResidentMemoryLedger:
-        """Build the typed capacity ledger from the same per-die backing accounting."""
-        query = max((sum(view.logical_q_len + view.draft_proposal_tokens for view in views)
-                     for views in requests_by_replica.values()), default=0)
+        """Bill the step, optionally using a measured pre-verify baseline and per-node cost."""
+        speculative = speculative_policy or self.speculative_policy
+        if (resident_base_bytes is None) != (verify_node_hbm_bytes is None):
+            raise ValueError("mtp_verify_requires_resident_base_and_node_bytes")
+        verify_bytes = 0
+        verify_width = 0
+        if graph.phase in {"decode", "mixed"}:
+            if speculative is not None and speculative.method == "mtp":
+                verify_width = speculative.verify_query_tokens
+            elif graph.speculative.method == "mtp":
+                verify_width = graph.speculative.verify_width
+        if resident_base_bytes is not None:
+            if (type(resident_base_bytes) is not int or resident_base_bytes < 0
+                    or type(verify_node_hbm_bytes) is not int or verify_node_hbm_bytes < 0 or verify_width <= 1):
+                raise ValueError("invalid_mtp_verify_hbm_geometry")
+            verify_bytes = (verify_width - 1) * verify_node_hbm_bytes
+        views_by_replica = requests_by_replica
+        if resident_base_bytes is None and speculative is not None and speculative.verify_tree_non_root_nodes and verify_width:
+            views_by_replica = {
+                replica: tuple(
+                    replace(view, global_q_len=max(view.global_q_len, verify_width))
+                    if view.phase == "decode" and not view.padding and view.draft_verify else view
+                    for view in views
+                )
+                for replica, views in requests_by_replica.items()
+            }
+        query = max((sum(max(view.global_q_len, view.logical_q_len + view.draft_proposal_tokens)
+                         for view in views if not view.padding)
+                     for views in views_by_replica.values()), default=0)
+        _RECEIPT_OWNED_PERSISTENT_ROLES = frozenset({
+            "model_weight", "embedding_weight", "norm_gamma", "kv_cache", "step_input",
+        })
         persistent_grants = tuple(
             ResidentGrantEntry(
                 buffer.buffer_id, buffer.role, buffer.buffer_id,
-                allocated_bytes=buffer.layout.physical_bytes, die_id=buffer.rank,
+                allocated_bytes=buffer.layout.physical_bytes, die_id=Slot.of(buffer.rank),
             )
             for buffer in plan.persistent_buffers
+            if buffer.role not in _RECEIPT_OWNED_PERSISTENT_ROLES
         )
         history = self._ngram_history_bytes(graph.speculative.method)
         if history:
@@ -3544,87 +3729,121 @@ class _MemoryLedgerMixin:
                 "ngram_history", "ngram_history", "ngram_history", allocated_bytes=history,
             ),)
         receipt = self.resident_memory_receipt(
-            sequence_tokens=graph.context_tokens + graph.prompt_tokens, batch_per_dp=graph.batch_size,
-            query_tokens=query, phase=graph.phase, request_views_by_replica=requests_by_replica,
+            sequence_tokens=graph.context_tokens + graph.prompt_tokens,
+            batch_per_dp=graph.batch_size,
+            query_tokens=max(query, verify_width) if resident_base_bytes is None else query,
+            phase=graph.phase, request_views_by_replica=views_by_replica,
             extra_grants=(*persistent_grants, *self._plan_hccl_grants(graph, plan)),
         )
-        cache = graph.checkpoint_quant.cache_state_abi
-        engram_mode = {"host_pinned": "pinned_staging", "host_uva": "uva_gather"}.get(
-            cache.engram_residency, "device_hbm",
+        captured = (
+            plan.feature_plan.value.capture.capture_mode != "NONE" if plan.feature_plan.present
+            else self.case.runtime.graph_capture_mode in {"full", "piecewise"}
         )
+        return self.ledger_from_receipt(
+            receipt, cache=graph.checkpoint_quant.cache_state_abi, hardware=plan.hardware_env,
+            persistent_grants=persistent_grants, scheduled_by_die=scheduled_by_die,
+            captured=captured, observed_graph_pool_bytes=observed_graph_pool_bytes,
+            resident_base_bytes=resident_base_bytes, verify_bytes=verify_bytes,
+        )
+
+    def ledger_from_receipt(
+        self, receipt: ResidentMemoryReceipt, *, cache: CacheDtypeBinding | None = None,
+        hardware: ResolvedHardwareEnv | None = None, persistent_grants: Sequence[ResidentGrantEntry] = (),
+        scheduled_by_die: Mapping[int, Sequence[ScheduledLeafMemory]] | None = None,
+        captured: bool = False, observed_graph_pool_bytes: Mapping[int, int] | None = None,
+        resident_base_bytes: int | None = None, verify_bytes: int = 0,
+    ) -> ResidentMemoryLedger:
+        """Convert physical per-die backing receipts to the common capacity ledger."""
+        cache = cache or self.cache_state_abi
+        engram_mode: Literal["device_hbm", "uva_gather", "pinned_staging"]
+        if cache is not None and cache.engram_residency == "host_pinned":
+            engram_mode = "pinned_staging"
+        elif (cache is not None and cache.engram_residency == "host_uva") or self.case.runtime.engram_cpu_offload:
+            engram_mode = "uva_gather"
+        else:
+            engram_mode = "device_hbm"
         policy = OffloadPolicySpec(
             kvc_hbm_ratio=self.kvc_hbm_ratio, kvc_ddr_ratio=self.offload["kvc_ddr_ratio"],
             kvc_ssd_ratio=self.offload["kvc_ssd_ratio"], expert_hbm_ratio=1 - self.offload["expert_ddr_ratio"],
             expert_ddr_ratio=self.offload["expert_ddr_ratio"], engram_cpu_offload=engram_mode != "device_hbm",
             engram_transfer_mode=engram_mode,
         )
-        captured = (
-            plan.feature_plan.capture.capture_mode != "NONE" if plan.feature_plan is not None
-            else self.case.runtime.graph_capture_mode in {"full", "piecewise"}
-        )
         explicit_pool = "graph_pool_bytes" in self.case.runtime.memory or bool(self.policy.graph_pool_bytes)
+        workspace_peaks: dict[int, tuple[Sequence[ScheduledLeafMemory], TransientWorkspacePeak]] = {}
         dies = tuple(
             self._resident_die_ledger(
-                row, cache, plan.hardware_env, persistent_grants, policy,
+                row, cache, hardware, persistent_grants, receipt.vision_accounting,
                 None if scheduled_by_die is None else scheduled_by_die.get(row.die_id, ()),
                 captured, explicit_pool,
                 None if observed_graph_pool_bytes is None else observed_graph_pool_bytes.get(row.die_id),
+                observed_graph_pool_bytes is not None,
+                resident_base_bytes, verify_bytes,
+                workspace_peaks,
             )
             for row in receipt.dies
         )
-        index = min(range(len(dies)), key=lambda i: dies[i].usable_hbm_budget_bytes - max(
-            dies[i].total_used_bytes, dies[i].load_peak_bytes))
-        warnings = (
-            ("aclgraph_pool_unresolved",)
-            if any(d.persistent_buffers.aclgraph_pool_provenance == "unresolved" for d in dies) else ()
-        )
-        return ResidentMemoryLedger(dies, policy, index, all(d.fits_hbm for d in dies), warnings)
+        def headroom(index: int) -> int:
+            die = dies[index]
+            return die.usable_hbm_budget_bytes - max(die.total_used_bytes, die.load_peak_bytes)
+
+        index = min(range(len(dies)), key=headroom)
+        return ResidentMemoryLedger(dies, policy, index, all(d.fits_hbm for d in dies))
 
     def _resident_die_ledger(
-        self, row: DieResidentReceipt, cache: CacheStateABI, hw: ResolvedHardwareEnv,
-        persistent_grants: Sequence[ResidentGrantEntry], policy: OffloadPolicySpec,
+        self, row: DieResidentReceipt, cache: CacheDtypeBinding | None, hw: ResolvedHardwareEnv | None,
+        persistent_grants: Sequence[ResidentGrantEntry], vision_scope: str,
         scheduled: Sequence[ScheduledLeafMemory] | None, captured: bool,
-        explicit_pool: bool, observed_pool: int | None,
+        explicit_pool: bool, observed_pool: int | None, observed_profile_supplied: bool, resident_base_bytes: int | None, verify_bytes: int,
+        workspace_peaks: dict[int, tuple[Sequence[ScheduledLeafMemory], TransientWorkspacePeak]],
     ) -> DieResidentMemoryLedger:
         persistent_ids = {grant.grant_id for grant in persistent_grants}
         roles: dict[str, int] = {}
         domains = []
+        known = {
+            "gdn_prefill_checkpoint_workspace", "hccl_comm_buffer", "aclgraph_pool", "ngram_history",
+            "megamoe_symbuf", "c8_static_channel_scale", "allocator_fragmentation", "recurrent_snapshot",
+        }
         for grant in row.grants:
             category = grant.category
             if category == "hccl_comm_buffer":
                 domains.append(grant.physical_backing_id.partition(":")[2])
-            if category in {"hccl_comm_buffer", "c8_static_channel_scale", "ngram_history"} or grant.grant_id in persistent_ids:
+            if category in known or grant.grant_id in persistent_ids:
                 roles[category] = roles.get(category, 0) + grant.billed_once_bytes
 
+        provenance: BufferProvenance
         configured_pool = int(round(self.policy.graph_pool_bytes))
         if explicit_pool:
             capture_pool, provenance = configured_pool, "explicit_override"
-        elif not captured:
-            capture_pool, provenance = 0, "disabled"
         elif observed_pool is not None:
+            if type(observed_pool) is not int or observed_pool < 0:
+                raise LeafCapacityError(f"aclgraph_pool_invalid:die{row.die_id}")
             capture_pool, provenance = observed_pool, "observed_profile"
         elif "aclgraph_pool" in roles:
             capture_pool, provenance = roles["aclgraph_pool"], "observed_profile"
-        else:
+        elif captured and observed_profile_supplied:
+            raise LeafCapacityError(f"aclgraph_pool_unresolved:die{row.die_id}")
+        elif captured:
             capture_pool, provenance = 0, "unresolved"
+        else:
+            capture_pool, provenance = 0, "disabled"
 
-        env = hw.runtime_env
-        workspace = (TransientWorkspacePeak(row.workspace_bytes) if scheduled is None
-                     else transient_workspace_peak(hw, scheduled))
+        env = (hw.runtime_env.value if hw.runtime_env.present else None) if hw is not None else None
+        if scheduled is None:
+            workspace = TransientWorkspacePeak(row.workspace_bytes)
+        elif hw is None:
+            raise LeafCapacityError("leaf_capacity_hardware_required")
+        elif type(scheduled) is not tuple:
+            workspace = transient_workspace_peak(hw, scheduled)
+        else:
+            identity = id(scheduled)
+            if identity not in workspace_peaks:
+                workspace_peaks[identity] = scheduled, transient_workspace_peak(hw, scheduled)
+            workspace = workspace_peaks[identity][1]
         fragmentation = roles.get("allocator_fragmentation", 0)
-        if scheduled is not None and env is not None and not fragmentation:
-            conf = env.allocator_conf
-            sizes = [entry.leaf.memory_delta.workspace_peak_bytes for entry in scheduled
-                     if entry.start_us < entry.end_us and entry.leaf.memory_delta.workspace_peak_bytes > 0]
-            if sizes and (not conf.expandable_segments or conf.max_split_size_mb is not None):
-                # At most one peak live set can be stranded by differently sized requests.
-                fragmentation = min(workspace.peak_hbm_bytes, max(sizes) - min(sizes))
+        if scheduled is not None and hw is not None and not fragmentation:
+            fragmentation = _scheduled_fragmentation(hw, scheduled, workspace)
         explicit_comm = int(round(self.policy.communication_buffer_bytes))
         static_scales = roles.get("c8_static_channel_scale", 0)
-        known = {
-            "gdn_prefill_checkpoint_workspace", "hccl_comm_buffer", "aclgraph_pool", "ngram_history",
-            "megamoe_symbuf", "c8_static_channel_scale", "allocator_fragmentation",
-        }
         persistent = PersistentBufferBudget(
             gdn_prefill_checkpoint_workspace_bytes=roles.get("gdn_prefill_checkpoint_workspace", 0),
             hccl_comm_buffer_bytes=roles.get("hccl_comm_buffer", 0) + explicit_comm,
@@ -3639,34 +3858,69 @@ class _MemoryLedgerMixin:
             + sum(amount for role, amount in roles.items() if role not in known),
             allocator_fragmentation_bytes=fragmentation,
         )
-        engram_host = round(self.engram_host_dram_bytes[row.stage])
+        placement = self._weights_on_die(row.replica, row.stage, row.rank, include_vision=vision_scope == "full_checkpoint")
+        engram_host = sum(w.host_bytes for w in placement.allocations if w.term.category in {"engram_table", "ple_table"})
+        engram_hbm = sum(w.hbm_bytes for w in placement.allocations if w.term.category in {"engram_table", "ple_table"})
+        expert_host = sum(w.host_bytes for w in placement.allocations) - engram_host
+        scales = sum(w.hbm_bytes - w.hbm_payload_bytes for w in placement.allocations
+                     if w.term.source_owned and not w.is_vision and w.term.category not in {"engram_table", "ple_table"})
         weights = WeightResidencyBreakdown(
-            row.checkpoint_weight_bytes, 0, 0, row.prepared_weight_bytes, 0, row.vision_weight_bytes,
-            0, engram_host, load_peak_extra_bytes=row.prepared_load_peak_bytes,
+            row.checkpoint_weight_bytes - engram_hbm - scales, 0, scales,
+            row.prepared_weight_bytes, 0, row.vision_weight_bytes, engram_hbm, engram_host,
+            expert_weight_host_bytes=expert_host, load_peak_extra_bytes=row.prepared_load_peak_bytes,
         )
-        kv_plane = "mla_latent" if any(layer.attention == "mla" for layer in self.case.model.layer_plans) else "gqa_kv"
+        model = self.case.model
+        kv_plane: StatePlaneKind = "mla_latent" if any(layer.attention == "mla" for layer in model.layer_plans) else "gqa_kv"
+        layer_owners = cache.kvpp_layer_owner_rank if cache is not None else ()
+        owned_layer_count = sum(
+            stage == row.stage and owner == row.rank
+            for stage, owner in zip(self.layer_stage, layer_owners, strict=True)
+        ) if layer_owners else 0
+        kv_dtype = model.kv_dtype
+        if cache is not None:
+            kv_dtype = cache.main_kv_dtype
+        elif model.quant.present and model.quant.value.kv_dtype:
+            kv_dtype = model.quant.value.kv_dtype
+        idx_dtype = (cache.index_cache_dtype.value if cache.index_cache_dtype.present else None) if cache is not None else None
+        snapshot_bytes = roles.get("recurrent_snapshot", 0)
+        ssd_backings: dict[tuple[str, int], int] = {}
+        for grant in row.grants:
+            if grant.tier == "ssd" and grant.lifetime != "load_peak_only":
+                key = grant.physical_backing_id, grant.generation
+                ssd_backings[key] = max(ssd_backings.get(key, 0), grant.allocated_bytes, grant.runtime_bytes)
         state = MultiPlaneStateBudget((
             StatePlaneResidency(
-                kv_plane, cache.main_kv_dtype, row.kv_cache_allocated_bytes - static_scales,
-                row.kv_cache_valid_bytes - static_scales, max(0, row.host_dram_bytes - engram_host),
-                hbm_staging_bytes=row.staging_bytes, page_block_tokens=cache.kv_block_size_tokens,
-                owned_layer_count=sum(
-                    stage == row.stage and owner == row.rank
-                    for stage, owner in zip(self.layer_stage, cache.kvpp_layer_owner_rank, strict=False)
-                ),
+                kv_plane, kv_dtype, row.kv_cache_allocated_bytes - static_scales,
+                row.kv_cache_valid_bytes - static_scales, max(0, row.host_dram_bytes - engram_host - expert_host),
+                ssd_bytes=sum(ssd_backings.values()), hbm_staging_bytes=row.staging_bytes,
+                page_block_tokens=cache.kv_block_size_tokens if cache is not None else self.case.runtime.kv_block_size,
+                owned_layer_count=owned_layer_count,
             ),
-            StatePlaneResidency("index_k", cache.index_cache_dtype or cache.main_kv_dtype,
+            StatePlaneResidency("index_k", idx_dtype or kv_dtype,
                                 row.index_cache_allocated_bytes, row.index_cache_valid_bytes),
-            StatePlaneResidency("ssm_state", cache.mamba_ssm_state_dtype, row.recurrent_state_bytes, row.recurrent_state_bytes),
+            # The reserved checkpoint pool is the unoccupied part of the recurrent allocation.
+            StatePlaneResidency("ssm_state", cache.mamba_ssm_state_dtype if cache is not None else "fp32",
+                                row.recurrent_state_bytes + snapshot_bytes, row.recurrent_state_bytes),
         ), row.draft_cache_bytes)
-        previous_persistent = row.reserve_bytes + sum(roles.values())
+        previous_persistent = row.reserve_bytes + sum(roles.values()) - snapshot_bytes
         previous_workspace = row.simultaneous_peak_hbm_bytes - weights.resident_hbm_total_bytes - state.total_hbm_bytes - previous_persistent
         workspace = replace(workspace, peak_hbm_bytes=workspace.peak_hbm_bytes + previous_workspace - row.workspace_bytes)
         total = weights.resident_hbm_total_bytes + state.total_hbm_bytes + persistent.total_bytes + workspace.peak_hbm_bytes
+        if resident_base_bytes is not None:
+            baseline_delta = resident_base_bytes - (total - snapshot_bytes)
+            if baseline_delta < 0:
+                raise LeafCapacityError(f"mtp_resident_base_below_known_residency:die{row.die_id}")
+            persistent = replace(persistent, runtime_overhead_bytes=persistent.runtime_overhead_bytes + baseline_delta)
+            kv = state.planes[0]
+            state = replace(state, planes=(replace(kv, allocated_hbm_bytes=kv.allocated_hbm_bytes + verify_bytes),
+                                           *state.planes[1:]))
+            total += baseline_delta + verify_bytes
         load = row.load_peak_hbm_bytes
-        budget = min(int(hw.installed_hbm_bytes * hw.usable_hbm_ratio), row.usable_hbm_bytes)
+        installed = (hw.installed_hbm_bytes if hw is not None else
+                     self._stage_dies(row.replica, row.stage)[row.rank].hbm_bytes)
+        budget = min(int(installed * hw.usable_hbm_ratio), row.usable_hbm_bytes) if hw is not None else row.usable_hbm_bytes
         return DieResidentMemoryLedger(
-            row.replica, row.stage, row.rank, row.die_id, hw.installed_hbm_bytes, budget,
+            row.replica, row.stage, row.rank, row.die_id, installed, budget,
             weights, state, persistent, workspace, total, load, budget - total, max(total, load) <= budget,
         )
 
@@ -3679,8 +3933,8 @@ class _MemoryLedgerMixin:
         sequence_tokens: int | None = None,
         batch_per_dp: int | Sequence[int] = 0,
         query_tokens: int | None = None,
-        request_views: Sequence[Any] | None = None,
-        request_views_by_replica: Mapping[int, Sequence[Any]] | Sequence[Sequence[Any]] | None = None,
+        request_views: Sequence[_RequestViewInput] | None = None,
+        request_views_by_replica: Mapping[int, Sequence[_RequestViewInput]] | Sequence[Sequence[_RequestViewInput]] | None = None,
         sequence_lengths: Sequence[int] | None = None,
         query_lengths: Sequence[int] | None = None,
         vision_accounting: str | None = None,
@@ -3688,7 +3942,7 @@ class _MemoryLedgerMixin:
         extra_grants: Sequence[ResidentGrantEntry] = (),
         allocation_context_digest: str = "",
     ) -> ResidentMemoryReceipt:
-        """Build the single authoritative per-die ``ResidentMemoryReceipt``."""
+        """[Cohesive-Pipeline] Settle projected and live allocations into the per-die receipt."""
         p = self.case.runtime.parallel
         if self._has_communication_override():
             extra_grants = tuple(grant for grant in extra_grants if grant.category != "hccl_comm_buffer")
@@ -3698,7 +3952,8 @@ class _MemoryLedgerMixin:
                 "ngram_history", "ngram_history", "ngram_history", allocated_bytes=history,
             ))
         vis_scope = vision_accounting or self.vision_accounting
-        vision_stage, vision_delta = self._resolve_vision_delta_by_stage(vis_scope)
+        if vis_scope not in VISION_ACCOUNTING_SCOPES:
+            raise ValueError(f"vision_accounting_invalid:{vis_scope!r}")
         combined_prepared = list(self._prepared_weights.values())
         known_ids = set(self._prepared_weights)
         for spec in prepared_weights:
@@ -3711,9 +3966,8 @@ class _MemoryLedgerMixin:
         staging_ranks = self._staging_usage_ranks()
         req_recl_ranks, req_recl_events = self._request_reclaimable_usage_and_events()
         non_req_backings = self._collect_non_request_backings()
-        die_weight_splits = self._resolve_die_weight_splits(vision_stage, vision_delta)
-        dp_width = max(1, int(getattr(p, "dcp_dp_width", 1) or 1))
-        spans_dp = bool(getattr(p, "cp_spans_dp", False)) and dp_width > 1 and self.rank_token_owners is None
+        dp_width = max(1, int(p.dcp_dp_width or 1))
+        spans_dp = bool(p.cp_spans_dp) and dp_width > 1 and self.rank_token_owners is None
         projected_map = self._resolve_receipt_projected_by_replica(
             phase=str(phase),
             sequence_tokens=sequence_tokens,
@@ -3742,14 +3996,34 @@ class _MemoryLedgerMixin:
             )
             if len(projected_map) < p.dp * self.width else {}
         )
+        shared_grants: dict[int, list[ResidentGrantEntry]] = {}
+        for row in self.storage_pool_residency():
+            if row.pool == HBM:
+                continue
+            grants = shared_grants.setdefault(row.replica, [])
+            tier = "ssd" if row.pool == SSD_NVME else row.pool.value
+            if row.bounce_peak_bytes:
+                key = f"bounce_buffer:{row.pool.value}:{row.replica}"
+                grants.append(ResidentGrantEntry(
+                    key, "bounce_buffer", key, tier=tier, allocated_bytes=row.bounce_peak_bytes,
+                    billed_once_bytes=row.bounce_peak_bytes,
+                ))
+            if row.pool != HOST_DRAM and row.resident_bytes:
+                key = f"storage_pool:{row.pool.value}:{row.replica}"
+                size = round(row.resident_bytes)
+                grants.append(ResidentGrantEntry(
+                    key, "storage_pool", key, tier=tier, allocated_bytes=size,
+                    billed_once_bytes=size,
+                ))
         dies: list[DieResidentReceipt] = []
         for replica in range(p.dp):
             for stage in range(p.pp):
                 stage_dies = self._stage_dies(replica, stage)
                 host_req = (
-                    proj_host_map[replica] if replica in proj_host_map else host_live[replica]
+                    self._memfabric_host_backing_bytes(proj_host_map[replica])
+                    + self._bounce_peaks.get(_StoragePoolLocation(HOST_DRAM, replica), 0)
+                    if replica in proj_host_map else host_live[replica]
                 )
-                host_b = int(round(host_req + self.engram_host_dram_bytes[stage]))
                 for rank in range(self.width):
                     proj_stages = projected_map.get((replica, rank))
                     projected = proj_stages[stage] if proj_stages is not None else None
@@ -3761,29 +4035,44 @@ class _MemoryLedgerMixin:
                         int(round(self.peak_rank[replica][stage][rank])),
                         int(round(self._domain_peak_hbm(replica, stage, rank))),
                     )
-                    die_ckpt_b, die_term_prep_b = die_weight_splits[(replica, stage, rank)]
+                    weights = self._weights_on_die(replica, stage, rank, include_vision=vis_scope == "full_checkpoint")
+                    vision = sum(w.hbm_bytes for w in weights.allocations if w.is_vision)
+                    runtime_prepared = sum(w.hbm_bytes for w in weights.allocations if not w.term.source_owned and not w.is_vision)
                     die_obj = stage_dies[rank]
-                    die_id = int(getattr(die_obj, "rank", rank))
+                    die_id = int(die_obj.rank)
+                    snapshot_bytes = self._recurrent_snapshot_bytes(replica, stage, rank)
+                    cache_pool = projected if projected is not None else live_pool
+                    ssd_bytes = cache_pool["proj_ssd"] if cache_pool is not None else 0
                     die_extra = tuple(
                         g for g in extra_grants if _grant_applies_to_die(g, replica, stage, rank, die_id)
                     )
+                    if stage == 0 and rank == 0:
+                        die_extra += tuple(shared_grants.get(replica, ()))
+                    if snapshot_bytes:
+                        snapshot_id = f"recurrent_snapshot:die{die_id}"
+                        die_extra += (ResidentGrantEntry(snapshot_id, "recurrent_snapshot", snapshot_id,
+                                                         allocated_bytes=snapshot_bytes),)
+                    if ssd_bytes:
+                        ssd_id = f"kv_cache_ssd:die{die_id}"
+                        die_extra += (ResidentGrantEntry(ssd_id, "kv_cache_ssd", ssd_id, tier="ssd",
+                                                         allocated_bytes=ssd_bytes),)
                     dies.append(self._build_die_receipt(
                         replica=replica, stage=stage, rank=rank, die_obj=die_obj,
-                        ckpt_b=die_ckpt_b, vision_b=vision_stage[stage],
-                        term_prep_b=die_term_prep_b,
+                        ckpt_b=weights.hbm_bytes - vision - runtime_prepared, vision_b=vision,
+                        term_prep_b=runtime_prepared,
                         prep_persist_b=prep_persist[stage], prep_load_b=prep_load[stage],
                         stage_prep_grants=prep_grants[stage], extra_grants=die_extra,
                         projected=projected, live_pool=live_pool,
                         dyn_live_b=dyn_live_b, dyn_peak_b=dyn_peak_b,
                         req_b=int(round(request_ranks[replica][stage][rank])),
                         stg_b=int(round(staging_ranks[replica][stage][rank])),
-                        host_b=host_b,
+                        host_b=round(host_req) + sum(w.host_bytes for w in weights.allocations),
                         die_backings=non_req_backings[replica][stage][rank],
                         req_reclaimable_b=req_recl_ranks[replica][stage][rank],
                         req_reclaim_events=req_recl_events[replica][stage][rank],
                     ))
         return ResidentMemoryReceipt(
-            scenario=scenario or str(getattr(self.case.model, "name", "")),
+            scenario=scenario or str(self.case.model.name),
             phase=str(phase),
             occurrence=str(occurrence),
             vision_accounting=vis_scope,
@@ -3825,18 +4114,18 @@ class _MemoryLedgerMixin:
                 _bump("conv_state", st, "Causal Conv1D State")
                 _bump("replay_records", st, "RecoverSSM Replay Records")
                 _bump("state_transient", st, "RecoverSSM Transient")
-        engram = getattr(model, "engram", None)
-        if engram is not None and getattr(engram, "layer_ids", ()):
-            for lid in engram.layer_ids:
-                if 0 <= int(lid) < len(self.layer_stage):
-                    _bump("ple_conv_state", self.layer_stage[int(lid)], "PLE Conv1D State")
-        if self.draft_kind and model.auxiliary is not None:
+        engram = (model.engram.value if model.engram.present else None)
+        if engram is not None:
+            for table in engram.tables:
+                if 0 <= table.layer_id < len(self.layer_stage):
+                    _bump("ple_conv_state", self.layer_stage[table.layer_id], "PLE Conv1D State")
+        if self.draft_kind and model.auxiliary.present:
             from mindie_agent.sim.catalog.draft import optional_draft_spec
             draft = optional_draft_spec(model, self.draft_kind)
             for _ in range(max(1, int(draft.layers))):
                 _bump("draft_kv", pp - 1, f"Draft KV ({draft.attention_kind.upper()})")
                 _bump("draft_state", pp - 1, "Draft Recurrent State")
-        c8_stages = tuple(getattr(self, "c8_static_channel_scale_by_stage", (0,) * pp))
+        c8_stages = tuple(self.c8_static_channel_scale_by_stage)
         for st, val in enumerate(c8_stages):
             if val > 0:
                 gqa_cnt = counts.get("gqa_kv", [0] * pp)[st]
@@ -3879,31 +4168,32 @@ class _MemoryLedgerMixin:
             prepared_weights=prepared_weights,
             extra_grants=extra_grants,
         )
-        rank_divergent = self.rank_token_owners is not None or int(getattr(p, "cp", 1) or 1) > 1
-        dp_width = max(1, int(getattr(p, "dcp_dp_width", 1) or 1))
-        spans_dp = bool(getattr(p, "cp_spans_dp", False)) and dp_width > 1 and self.rank_token_owners is None
+        rank_divergent = self.rank_token_owners is not None or int(p.cp or 1) > 1
+        dp_width = max(1, int(p.dcp_dp_width or 1))
+        spans_dp = bool(p.cp_spans_dp) and dp_width > 1 and self.rank_token_owners is None
         bottleneck_ranks: list[int] = []
         stage_comp_batch: list[dict[str, int]] = []
         stage_comp_per_req: list[dict[str, float]] = []
-        hybrid_receipt: Any = None
-        cached_uniform: list[dict[str, Any]] | None = None
+        hybrid_receipt: HybridPoolReceipt | None = None
+        cached_uniform: list[_ProjectedStage] | None = None
+
+        def pressure(die: DieResidentReceipt) -> tuple[int, int]:
+            return die.simultaneous_peak_hbm_bytes, die.simultaneous_live_hbm_bytes
+
         for st in range(p.pp):
             st_dies = [d for d in receipt.dies if d.stage == st]
             if st_dies:
-                best_die = max(
-                    st_dies,
-                    key=lambda d: (d.simultaneous_peak_hbm_bytes, d.simultaneous_live_hbm_bytes),
-                )
+                best_die = max(st_dies, key=pressure)
                 best_rk = int(best_die.rank)
                 phys_rk = (
                     ((int(best_die.replica) % dp_width) * p.pp) * self.width + best_rk
                     if spans_dp else best_rk
                 )
             else:
-                best_rk = max(
-                    range(self.width),
-                    key=lambda rk: receipt.die_receipt(0, st, rk).simultaneous_live_hbm_bytes,
-                )
+                def rank_live(rank: int, stage: int = st) -> int:
+                    return receipt.die_receipt(0, stage, rank).simultaneous_live_hbm_bytes
+
+                best_rk = max(range(self.width), key=rank_live)
                 phys_rk = best_rk
             bottleneck_ranks.append(best_rk)
             if seq <= 0 or b_int <= 0:
@@ -3928,7 +4218,7 @@ class _MemoryLedgerMixin:
             stage_comp_per_req.append(dict(entry["components_per_req"]))
 
         layer_counts, kinds = self._component_layer_counts_and_kinds()
-        raw_block = max(1, int(getattr(self.case.runtime, "kv_block_size", 0) or DEFAULT_CACHE_BLOCK_SIZE))
+        raw_block = max(1, int(self.case.runtime.kv_block_size or DEFAULT_CACHE_BLOCK_SIZE))
         norm_block = (
             int(hybrid_receipt.contract.normalized_block_size)
             if hybrid_receipt is not None else raw_block
@@ -3942,13 +4232,13 @@ class _MemoryLedgerMixin:
             cache_kind_by_component=kinds,
             fixed_per_die_components=frozenset({"c8_static_channel_scale"}),
             normalized_block_size=norm_block,
-            hybrid_pool_receipt=hybrid_receipt,
+            uses_hybrid_pool=hybrid_receipt is not None,
         )
 
     def evaluate_space_time_tradeoff(
         self,
         *,
-        mechanism: str,
+        mechanism: SpaceTimeMechanism,
         delta_hbm_bytes: int,
         delta_step_ms: float = 0.0,
         delta_concurrency_per_dp: int = 0,
@@ -3959,7 +4249,7 @@ class _MemoryLedgerMixin:
     ) -> SpaceTimeTradeoffSpec:
         """Evaluate a space-time trade-off against the authoritative free HBM headroom."""
         headroom = self.free_hbm_headroom_bytes(replica=replica, stage=stage, rank=rank)
-        direction = "space_for_time" if int(delta_hbm_bytes) >= 0 else "time_for_space"
+        direction: SpaceTimeDirection = "space_for_time" if int(delta_hbm_bytes) >= 0 else "time_for_space"
         feasible = bool(int(delta_hbm_bytes) <= headroom)
         return SpaceTimeTradeoffSpec(
             direction=direction,

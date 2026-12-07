@@ -9,13 +9,14 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""[Role] CI gate: enforce AGENTS.md size budget, internal Markdown links, and zero local paths.
+"""[Role] CI gate: enforce root & scoped AGENTS.md budgets, Markdown links, and zero local paths.
 
 [Invariants]
-- AGENTS.md must exist, <= 40 lines, and <= 800 estimated words/tokens.
-- Relative Markdown links in active docs must resolve to existing repository targets.
-- Active Markdown docs must not leak local machine absolute paths.
-- Gracefully skips docs/archive/ checks when docs/archive/ does not yet exist (Wave 0).
+- Root AGENTS.md must exist, <= 40 lines, and <= 800 estimated words/tokens.
+- Scoped subtree **/AGENTS.md files must stay <= 60 lines and <= 900 estimated words/tokens.
+- Relative Markdown links in active docs and all AGENTS.md files must resolve to existing targets.
+- Active Markdown docs and all AGENTS.md files must not leak local machine absolute paths.
+- Gracefully skips docs/archive/ checks when docs/archive/ does not yet exist.
 [Timeouts & Locks] Pure read-only static scan (<0.2s).
 [Side-Effect Policy] Strictly read-only.
 """
@@ -30,6 +31,8 @@ from urllib.parse import unquote
 
 MAX_AGENTS_LINES = 40
 MAX_AGENTS_TOKENS = 800
+MAX_SCOPED_AGENTS_LINES = 60
+MAX_SCOPED_AGENTS_TOKENS = 900
 
 SKIP_DIRS: frozenset[str] = frozenset(
     {".git", ".venv", "venv", "node_modules", "dist", "build", "__pycache__"}
@@ -68,34 +71,80 @@ def _strip_code(text: str) -> str:
     return _INLINE_CODE_RE.sub("", without_fences)
 
 
-def _iter_markdown_files(root: Path) -> list[Path]:
+def _iter_agents_files(root: Path) -> list[Path]:
     found: list[Path] = []
+    for path in sorted(root.rglob("AGENTS.md")):
+        rel_parts = path.relative_to(root).parts
+        if any(part in SKIP_DIRS for part in rel_parts):
+            continue
+        if rel_parts[:2] == ("plugins", "generated"):
+            continue
+        if path.is_file() and not path.is_symlink():
+            found.append(path)
+    return found
+
+
+def _iter_markdown_files(root: Path) -> list[Path]:
+    seen: set[Path] = set()
+    found: list[Path] = []
+
+    def _add(candidate: Path) -> None:
+        if candidate not in seen and candidate.is_file() and not candidate.is_symlink():
+            seen.add(candidate)
+            found.append(candidate)
+
     for top_md in sorted(root.glob("*.md")):
-        if top_md.is_file() and not top_md.is_symlink():
-            found.append(top_md)
+        _add(top_md)
+    for agents_md in _iter_agents_files(root):
+        _add(agents_md)
     docs_dir = root / "docs"
     if docs_dir.is_dir():
         for path in sorted(docs_dir.rglob("*.md")):
             if any(part in SKIP_DIRS for part in path.relative_to(root).parts):
                 continue
-            if path.is_file() and not path.is_symlink():
-                found.append(path)
+            _add(path)
     return found
+
+
+def _check_single_agents_budget(
+    agents_path: Path,
+    root: Path,
+    *,
+    max_lines: int,
+    max_tokens: int,
+) -> list[str]:
+    rel = agents_path.relative_to(root).as_posix()
+    text = agents_path.read_text(encoding="utf-8")
+    lines = text.splitlines()
+    tokens = _estimate_tokens(text)
+    violations: list[str] = []
+    if len(lines) > max_lines:
+        violations.append(f"{rel}: {len(lines)} lines exceeds budget <= {max_lines}")
+    if tokens > max_tokens:
+        violations.append(f"{rel}: ~{tokens} words/tokens exceeds budget <= {max_tokens}")
+    return violations
 
 
 def _check_agents_budget(root: Path) -> list[str]:
     agents_path = root / "AGENTS.md"
     if not agents_path.is_file():
         return ["AGENTS.md: missing repository AGENTS.md"]
-    text = agents_path.read_text(encoding="utf-8")
-    lines = text.splitlines()
-    tokens = _estimate_tokens(text)
-    violations: list[str] = []
-    if len(lines) > MAX_AGENTS_LINES:
-        violations.append(f"AGENTS.md: {len(lines)} lines exceeds budget <= {MAX_AGENTS_LINES}")
-    if tokens > MAX_AGENTS_TOKENS:
-        violations.append(
-            f"AGENTS.md: ~{tokens} words/tokens exceeds budget <= {MAX_AGENTS_TOKENS}"
+    violations = _check_single_agents_budget(
+        agents_path,
+        root,
+        max_lines=MAX_AGENTS_LINES,
+        max_tokens=MAX_AGENTS_TOKENS,
+    )
+    for scoped_path in _iter_agents_files(root):
+        if scoped_path == agents_path:
+            continue
+        violations.extend(
+            _check_single_agents_budget(
+                scoped_path,
+                root,
+                max_lines=MAX_SCOPED_AGENTS_LINES,
+                max_tokens=MAX_SCOPED_AGENTS_TOKENS,
+            )
         )
     return violations
 

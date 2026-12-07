@@ -6,7 +6,6 @@ conditions:
   - Atlas_A2
   - Atlas_A3
   - Ascend_950
-  - Ascend_310P
 domain_path: infer-core/training-and-alignment/concepts/rlhf-post-training
 evidence_strength: software_contract
 id: unit-infer-core-verl-grpo-dapo-rollout-switch-and-sam-speculative-workflow
@@ -30,7 +29,7 @@ provenance:
   source_locator: cann/cannbot-knowledge@be5882ef29fa9943305085652d2025a038ba491c:knowledge/model/training/concepts/techniques/train_rollout_switch.md
   source_type: cannbot_training_distillation
   supersedes: []
-revision: 1
+revision: 2
 schema: mindie-graded-unit/1
 tier: L3
 title: 'Ascend RLHF/Post-Training workflow: veRL/MindSpeed-RL GRPO/DAPO, co-located

@@ -17,29 +17,54 @@
   external waits.
 [Side-Effect Policy] Owns and mutates the per-run serving state.
 """
+from __future__ import annotations
+
 import math
 from collections import defaultdict
-from dataclasses import replace
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Literal, TypeAlias, TypedDict
 
 from mindie_agent.sim.coverage import combine_coverage
 from mindie_agent.sim.ir import FirstTokenCommitBoundary
-from mindie_agent.sim.prediction.execution.runner import Execution
-from mindie_agent.sim.prediction.frontend.driver import Frontend
-from mindie_agent.sim.prediction.operators.attention.attention import AttentionPolicy
+from mindie_agent.sim.ir.origin_receipt import EvaluatedOriginReceipt
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonValue, Slot
+from mindie_agent.sim.ir.workload_distribution import HandoffDemand
+from mindie_agent.sim.prediction.capacity.contracts import MemoryPolicy
+from mindie_agent.sim.prediction.evaluation import ExecutionProgramSelection, ReportValue
+from mindie_agent.sim.prediction.frontend.driver import Frontend, attention_policy_from_fields
+from mindie_agent.sim.prediction.operator_analysis import normalize_moe_route_for_lowering
+from mindie_agent.sim.prediction.program.binding import Recipe
+from mindie_agent.sim.prediction.program.catalog import submit_pipeline_catalog
+from mindie_agent.sim.prediction.program.primitives import PrimitiveStore
+from mindie_agent.sim.prediction.runtime.engine_types import TaskSubmissionFields
+from mindie_agent.sim.prediction.runtime.host_submission import SubmissionPolicy
 from mindie_agent.sim.prediction.scheduler.batching import Scheduler
+from mindie_agent.sim.prediction.scheduler.progress import Progress
+from mindie_agent.sim.primitives.schema import PrimitiveTable
+from mindie_agent.sim.schema.case import Case, Software
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.json_wire import PlainJsonValue, project_json, wire_mapping
+from mindie_agent.sim.schema.model import RequestSpec, SloSpec
+from mindie_agent.sim.schema.operators import OpSpec
+from mindie_agent.sim.schema.workload import IterationPlan, RequestView
 
 from ..capacity import Memory
-from ..engine import Engine
-from ..evaluation import EvaluationContext
-from ..execution.dispatch import cohorts, submit_batch
+from ..engine import Engine, Event
+from ..evaluation import check_active_deadline, context_for
+from ..execution.dispatch import _DeliveryPolicy, cohorts, submit_batch
+from ..graph_analysis import DeclaredGraphReplay, _wire_value
 from ..network.metrics import serving_boundaries, summarize
 from ..pd_connector import PDConnector, PDHandoff
+from ..runtime.host_submission import ScheduledIteration
 from ..structure import parse_case
 from .handoff import (
+    PlaneBases,
+    PublishedRows,
     _pd_handoff_binding,
     _pending_release_targets,
     _register_consumer_release,
+    _summarize_unique_logical_handoff_bytes,
     compute_expected_pd_handoff_demand,
     pd_destination_rank_offset,
 )
@@ -49,14 +74,101 @@ DEFAULT_PD_TRACE_LIMIT = 2
 DEFAULT_PD_EVENT_LIMIT = 256
 
 
-def _endpoint_execution(execution, memory, pool):
+_PdExecution = Mapping[str, DeclaredGraphReplay]
+_Cases = Mapping[str, Case]
+_Memory = Mapping[str, Memory]
+_Schedulers = Mapping[str, Sequence[Scheduler]]
+if TYPE_CHECKING:
+    from ..body_evaluation import _BodyReport, _PdBodyReport
+
+
+_Placement = Mapping[tuple[str, str], int]
+_Flights = dict[tuple[str, int], ScheduledIteration]
+_Releases = dict[str, dict[int, Event]]
+_ConsumerCallbacks = dict[tuple[str, int], Callable[[], None]]
+_Counts = dict[str, int]
+_Report = dict[str, "ReplayValue"]
+_PdPredictionResult: TypeAlias = "_Report | _BodyReport | _PdBodyReport"
+_RankLocations = Mapping[str, Mapping[int, tuple[int, int, int]]]
+
+
+class _SourceRelease:
+    __slots__ = ("remaining", "released")
+
+    def __init__(self, remaining: set[int]) -> None:
+        self.remaining = remaining
+        self.released = False
+
+
+_SourceReleases = dict[str, _SourceRelease]
+_SourceCallback = Callable[[str, int, _SourceRelease, int], Callable[[], None]]
+
+
+@dataclass(frozen=True, slots=True)
+class _HandoffRecord:
+    request_id: str
+    transport: Event
+    report: _Report
+
+
+class _DeclaredBatchReplay:
+    """Expose the eager replay surface used by shared batch submission."""
+
+    lazy_frontier = False
+    _prev_add_topology: Sequence[OpSpec] | None = None
+
+    @property
+    def legacy_diagnostics(self) -> bool:
+        return False
+
+    def __init__(self, replay: DeclaredGraphReplay) -> None:
+        self.engine = replay.engine
+        self.namespace = replay.namespace
+        self.offload_policy = replay.offload_policy
+        self.readiness_report: JsonValue = replay.readiness_report or {}
+        self.on_operator = replay.on_operator
+        self.serving_io: _DeliveryPolicy = replay.serving_io
+        self.add = replay.add
+        self.add_group = replay.add_group
+        self.prepare_next = replay.prepare_next
+
+
+def _isolated_submission_supported(case: Case, execution: DeclaredGraphReplay) -> bool:
+    if not case.runtime.submission:
+        return True
+    policy = execution.submission
+    # A sealed origin already prices its kernel and capture dispatch. Only
+    # iteration-boundary latency can be added independently of that replay.
+    return not (
+        policy.device_only or policy.kernel_launch_ms.present or policy.graph_replay_ms.present
+        or policy.framework_dispatch_ms.value_or(0.0) or policy.graph_replay_host_ms
+        or policy.piecewise_sync_ms
+    )
+
+
+def _has_cross_replica_stars(execution: DeclaredGraphReplay) -> bool:
+    """Detect active STARS controllers shared by independent replicas."""
+    replicas_by_queue: dict[int, set[int]] = defaultdict(set)
+    for (replica, _stage), entries in execution.stars_queues.items():
+        for _, queue in entries:
+            replicas_by_queue[id(queue)].add(replica)
+    return any(len(replicas) > 1 for replicas in replicas_by_queue.values())
+
+
+def _replay_basis(isolated: int, shared: int, isolated_basis: str) -> str:
+    if not isolated:
+        return "shared_engine"
+    return "mixed" if shared else isolated_basis
+
+
+def _endpoint_execution(execution: DeclaredGraphReplay, memory: Memory | None, pool: str) -> Memory:
     """Attach the endpoint's own T08 ledger to its real T04 tasks.
 
     T04's per-task entry is ``Engine.submit(memory=...)``: every
-    ``Execution.add``/``_start_program`` path forwards ``self.memory`` there,
-    so each endpoint's Scheduler and Execution submit to the same T08 ledger
+    ``DeclaredGraphReplay.add`` path forwards ``self.memory`` there,
+    so each endpoint's scheduler and replay submit to the same T08 ledger
     while sharing one Engine.  ``Engine.bind_memory`` intentionally keeps one
-    *default* ledger; constructing a second Execution with a differing default
+    *default* ledger; binding a second replay with a differing default
     would replace that process-wide slot, so PD passes ``memory=None`` at
     construction and binds the endpoint ledger here.  This replaces the old
     name-prefix router and its decode default.
@@ -67,8 +179,9 @@ def _endpoint_execution(execution, memory, pool):
     return memory
 
 
-def _memory_binding_report(engine, memory, execution):
+def _memory_binding_report(engine: Engine, memory: _Memory, execution: _PdExecution) -> _Report:
     """Expose the real per-endpoint ledgers without a name router or default."""
+    grant_counts = {name: len(ledger.grant_records) for name, ledger in memory.items()}
     return {
         "engine": id(engine),
         "same_engine": all(pool.engine is engine for pool in execution.values()),
@@ -78,64 +191,111 @@ def _memory_binding_report(engine, memory, execution):
         "bound": {name: execution[name].memory is memory[name]
                   for name in memory},
         "name_router": False,
-        "default_ledger": None if engine.memory is None else id(engine.memory),
-        "budget_versions": {name: int(getattr(ledger, "budget_version", 0))
+        "default_ledger": id(engine.memory.value) if engine.memory.present else None,
+        "budget_versions": {name: ledger.budget_version
                             for name, ledger in memory.items()},
-        "grant_records": {name: len(getattr(ledger, "grant_records", {}))
-                          for name, ledger in memory.items()},
+        "grant_records": grant_counts,
     }
 
 
-def _pd_cases(raw, *, apply_defaults):
-    pools = raw["pools"]
+def _pd_cases(raw: Mapping[str, ReplayValue], *, apply_defaults: bool) -> dict[str, Case]:
+    pools = wire_mapping(project_json(raw["pools"]), "pd_pools_required")
     common = {key: value for key, value in raw.items() if key not in {"pools", "connector"}}
-    cases = {name: parse_case({**common, **pools[name], "model": raw["model"], "workload": raw["workload"]})
+    cases = {name: parse_case({**common, **wire_mapping(pools[name], f"pd_{name}_pool_required"), "model": raw["model"], "workload": raw["workload"]})
              for name in ("prefill", "decode")}
-    cases = {
-        name: replace(case, runtime=replace(
-            case.runtime, metadata=tuple({**dict(case.runtime.metadata),
-                                          "deployment_role": f"pd_{name}"}.items()),
-        ))
-        for name, case in cases.items()
-    }
+    for name, case in cases.items():
+        entries = tuple((key, value) for key, value in case.runtime.metadata if key != "deployment_role") + (
+            ("deployment_role", f"pd_{name}"),
+        )
+        cases[name] = normalize_moe_route_for_lowering(
+            replace(case, runtime=replace(case.runtime, metadata=entries))
+        )
     if apply_defaults:
         from ..body_defaults import service_program_defaults, serving_recipe_inventory
 
-        cases = {name: serving_recipe_inventory(service_program_defaults(case))
-                 for name, case in cases.items()}
+        defaults: Callable[[Case], Case] = service_program_defaults
+        inventory: Callable[[Case], Case] = serving_recipe_inventory
+        cases = {name: inventory(defaults(case)) for name, case in cases.items()}
     return cases
 
 
-def _completed_handoff_records(records):
+def _completed_handoff_records(
+    records: Sequence[_HandoffRecord], first_itl: Mapping[str, float], connector: PDConnector,
+) -> list[_Report]:
     return [
-        {key: value for key, value in record.items() if key != "transport_event"}
-        | {"complete_ms": record["transport_event"].time}
+        record.report | {"complete_ms": record.transport.time,
+                         "consumer_ready_ms": record.transport.time,
+                         "transfer_start_ms": connector.handoff_start_ms(record.request_id),
+                         "first_decode_itl_ms": first_itl.get(record.request_id)}
         for record in records
     ]
 
 
-def _pd_slo(cases):
+def _pd_slo(cases: _Cases) -> SloSpec:
     prefill, decode = cases["prefill"].slo, cases["decode"].slo
-    return replace(prefill, itl_ms=decode.itl_ms or prefill.itl_ms)
+    return replace(prefill, tpot_ms=decode.tpot_ms, itl_ms=decode.itl_ms or prefill.itl_ms)
 
 
-def predict_pd(raw, *, primitives=None, recipes=None, submission=None, memory_policy=None,
-               lower=None, trace_limit=DEFAULT_PD_TRACE_LIMIT,
-               event_limit=DEFAULT_PD_EVENT_LIMIT, scope="serving", phase=None,
-               tokens=None, context=None, sequences=None, published=None,
-               token_quotas=None, primitive_table=None, resource_fusion=True,
-               first_token_boundary: FirstTokenCommitBoundary = "prefill_commit"):
+IsolatedStep: TypeAlias = Callable[[Case, RequestView], EvaluatedOriginReceipt]
+ReplayValue: TypeAlias = (
+    JsonNull | bool | int | float | str | Sequence["ReplayValue"] | Mapping[str, "ReplayValue"] | Mapping[int, "ReplayValue"] | None
+)
+
+
+class PdReplayOptions(TypedDict, total=False):
+    primitives: PrimitiveStore | None
+    recipes: ExecutionProgramSelection | Mapping[str, Recipe] | None
+    submission: SubmissionPolicy | None
+    memory_policy: MemoryPolicy | None
+    lower: Frontend | None
+    trace_limit: int
+    event_limit: int
+    scope: str
+    phase: str | None
+    tokens: int | None
+    context: int | None
+    sequences: int | None
+    published: PublishedRows | None
+    token_quotas: Mapping[str, int] | None
+    primitive_table: PrimitiveTable | Literal[False] | None
+    resource_fusion: bool
+    handoff_demands: dict[str, HandoffDemand] | None
+    first_token_boundary: FirstTokenCommitBoundary
+    rank_nodes: tuple[tuple[int, int], ...]
+    max_concurrency: int | None
+    evaluate_isolated_prefill: IsolatedStep | None
+    evaluate_isolated_decode: IsolatedStep | None
+    rank_endpoints: tuple[tuple[int, float | None, str | None], ...]
+
+
+def predict_pd(raw: Mapping[str, ReportValue], *,
+               primitives: PrimitiveStore | None = None,
+               recipes: ExecutionProgramSelection | Mapping[str, Recipe] | None = None,
+               submission: SubmissionPolicy | None = None, memory_policy: MemoryPolicy | None = None,
+               lower: Frontend | None = None, trace_limit: int = DEFAULT_PD_TRACE_LIMIT,
+               event_limit: int = DEFAULT_PD_EVENT_LIMIT, scope: str = "serving", phase: str | None = None,
+               tokens: int | None = None, context: int | None = None, sequences: int | None = None,
+               published: PublishedRows | None = None,
+               token_quotas: Mapping[str, int] | None = None,
+               primitive_table: PrimitiveTable | Literal[False] | None = None, resource_fusion: bool = True,
+               handoff_demands: dict[str, HandoffDemand] | None = None,
+               first_token_boundary: FirstTokenCommitBoundary = "prefill_commit",
+               rank_nodes: tuple[tuple[int, int], ...] = (), max_concurrency: int | None = None,
+               evaluate_isolated_prefill: IsolatedStep | None = None, evaluate_isolated_decode: IsolatedStep | None = None,
+               rank_endpoints: tuple[tuple[int, float | None, str | None], ...] = ()) -> _PdPredictionResult:
     # The direct PD entry enforces the same structural timing gate as predict.
     from ..network.unmodeled_gate import assert_timing_supported
-    assert_timing_supported(raw, entry="predict")
+    assert_timing_supported(wire_mapping(project_json(raw), "pd_case_mapping_required"), entry="predict")
     has_geometry = any(v is not None for v in (phase, tokens, context, sequences))
     if scope in {"body", "model"} or (scope == "serving" and has_geometry):
         from mindie_agent.sim.prediction.body_evaluation import predict_body
         resolved_scope = "model" if scope == "model" else "body"
-        return predict_body(raw, scope=resolved_scope, phase=phase, tokens=tokens, context=context,
-                       sequences=sequences, primitives=primitives, recipes=recipes,
-                       lower=lower, event_limit=event_limit, primitive_table=primitive_table,
-                       resource_fusion=resource_fusion)
+        return predict_body(
+            raw, scope=resolved_scope, phase=phase, tokens=tokens, context=context,
+            sequences=sequences, primitives=primitives, recipes=recipes,
+            lower=lower, event_limit=event_limit, primitive_table=primitive_table,
+            resource_fusion=resource_fusion,
+        )
     if scope != "serving":
         raise ModelingError(f"invalid_prediction_scope:{scope}")
     if first_token_boundary not in ("prefill_commit", "post_handoff_commit"):
@@ -151,102 +311,193 @@ def predict_pd(raw, *, primitives=None, recipes=None, submission=None, memory_po
     unknown = sorted(set(quota) - set(identifiers))
     if unknown:
         raise ModelingError("token_quota_unknown_request:" + ",".join(unknown))
-    connector = PDConnector(raw["connector"])
-    engine = Engine(connector.resources(), trace_limit=event_limit)
+    offset = pd_destination_rank_offset(cases["prefill"], cases["decode"])
+    nodes = dict(rank_nodes)
+    if not nodes:
+        nodes = {die.rank: die.node for die in cases["prefill"].machine.dies}
+        decode_nodes = {die.rank + offset: die.node for die in cases["decode"].machine.dies}
+        node_offset = max(nodes.values()) + 1 if set(nodes.values()).intersection(decode_nodes.values()) else 0
+        nodes.update((rank, node + node_offset) for rank, node in decode_nodes.items())
+    connector_raw = wire_mapping(project_json(raw["connector"]), "pd_connector_mapping_required")
+    connector = PDConnector(connector_raw, nodes=nodes, rank_endpoints=rank_endpoints)
+    engine = Engine(
+        (), trace_limit=event_limit, accel_eager_attach=event_limit == 0,
+        pipeline_catalog_submitter=Slot.of(submit_pipeline_catalog),
+    )
+    engine._compact_step = event_limit == 0
+    engine._limit_periodic_graph_snapshots = True
     memory = {name: Memory(case, memory_policy) for name, case in cases.items()}
     client_declared = [case.runtime.serving_io.get("client_delivery_ms") is not None
                        for case in cases.values()]
     if any(client_declared) and not all(client_declared):
         raise ModelingError("pd_client_delivery_boundary_requires_both_pool_declarations")
-    client_tails = {}
-    from ..operators.recipe_book import recipe_book_from_mapping
-    pool_recipes = {
-        name: recipes if recipes is not None else recipe_book_from_mapping(case.runtime.kernels)
-        for name, case in cases.items()}
+    handoff_demands = dict(handoff_demands or {})
+    if set(handoff_demands).difference(identifiers):
+        raise ModelingError("pd_handoff_demand_unknown_request")
+    client_tails: dict[str, Event] = {}
     evals = {
-        name: EvaluationContext.create(
-            case, pool_recipes[name], primitives, primitive_table=primitive_table,
+        name: context_for(
+            case, None, recipes, primitives, primitive_table=primitive_table,
         )
         for name, case in cases.items()
     }
-    execution = {name: Execution(case, evals[name].cost, ledger=evals[name].cost.ledger,
-                                recipes=pool_recipes[name], submission=submission, engine=engine,
-                                namespace=name + ":", include_serving_io=True,
-                                client_tails=client_tails,
-                                memory_policy=memory[name].policy, memory=None,
-                                bindings=evals[name].bindings, evaluation=evals[name])
-                 for name, case in cases.items()}
+    from ..frontend.leaf_replay import LeafReplayPrograms
+
+    execution = {
+        name: DeclaredGraphReplay(
+            cases[name], evaluation.cost, ledger=evaluation.cost.ledger,
+            bindings=evaluation.bindings, evaluation=evaluation,
+            recipes=(LeafReplayPrograms(evaluation.programs_for(cases[name]), cases[name])
+                     if recipes is None else evaluation.bindings.recipes),
+            submission=submission, engine=engine, namespace=name + ":",
+            include_serving_io=True, client_tails=client_tails,
+            memory_policy=memory[name].policy,
+        )
+        for name, evaluation in evals.items()
+    }
     for name in cases:
         _endpoint_execution(execution[name], memory[name], name)
     lowerers = {name: lower or Frontend(
-                    attention_policy=AttentionPolicy(**case.runtime.attention_policy),
+                    attention_policy=attention_policy_from_fields(case.runtime.attention_policy),
                     resource_fusion=resource_fusion)
                 for name, case in cases.items()}
-    schedulers, states, placement = {}, [], {}
+    schedulers: dict[str, list[Scheduler]] = {}
+    placement: dict[tuple[str, str], int] = {}
+    fleet_admitted: set[str] = set()
     for name, case in cases.items():
-        groups = [[] for _ in range(case.runtime.parallel.dp)]
-        chain_placement = {}
+        groups: list[list[RequestSpec]] = [[] for _ in range(case.runtime.parallel.dp)]
+        chain_placement: dict[int, int] = {}
         for index, request in enumerate(case.workload.requests):
             replica = chain_placement.setdefault(request.chain_id, index % len(groups)) if request.chain_id else index % len(groups)
             groups[replica].append(request)
             placement[name, request.request_id] = replica
-        schedulers[name] = [Scheduler(case, group, memory[name], replica,
-                           eligible=lambda state, pool=name: state.location == pool,
-                           handoff_after_prefill=name == "prefill")
-                           for replica, group in enumerate(groups)]
+        def eligible(state: Progress, pool: str = name) -> bool:
+            return state.location == pool and (
+                pool == "decode" or max_concurrency is None
+                or state.request.request_id in fleet_admitted
+            )
+
+        schedulers[name] = [Scheduler(case, group, memory[name], replica, eligible=eligible,
+                                      handoff_after_prefill=name == "prefill")
+                            for replica, group in enumerate(groups)]
     states = [state for scheduler in schedulers["prefill"] for state in scheduler.states]
     shared = {state.request.request_id: state for state in states}
     for scheduler in schedulers["decode"]:
         scheduler.states = [shared[state.request.request_id] for state in scheduler.states]
         scheduler.by_id = {state.request.request_id: state for state in scheduler.states}
-        scheduler.successors = {key: shared[value.request.request_id] for key, value in scheduler.successors.items()}
+        successors: Mapping[str, Progress] = scheduler.successors
+        scheduler.successors = {key: shared[value.request.request_id] for key, value in successors.items()}
     engine.now = min((r.request.arrival_ms for r in states), default=0)
     slo = _pd_slo(cases)
-    first_itl = {}
-    serving_end, iterations, handoffs, handoff_bytes, handoff_records, traces, stop_reason = _run_pd_loop(
+    first_itl: dict[str, float] = {}
+    rank_locations: dict[str, dict[int, tuple[int, int, int]]] = {}
+    for name, pool in execution.items():
+        ranks: dict[int, tuple[int, int, int]] = {}
+        for (replica, stage), dies in pool.stage_dies.items():
+            for rank_index, die in enumerate(dies):
+                if die.rank in ranks:
+                    raise ModelingError(f"pd_duplicate_physical_port:{name}:{die.rank}")
+                ranks[die.rank] = (replica, stage, rank_index)
+        rank_locations[name] = ranks
+    prefill_case = cases["prefill"]
+    prefill_runtime = prefill_case.runtime
+    prefill_cap = min(
+        prefill_runtime.max_num_batched_tokens,
+        prefill_runtime.max_num_input_tokens.value_or(0) or prefill_runtime.max_num_batched_tokens,
+    )
+    isolated_prefill = (
+        evaluate_isolated_prefill is not None
+        and lower is None and recipes is None and primitives is None and submission is None
+        and primitive_table is None and memory_policy is None and resource_fusion
+        and published is None and not handoff_demands and not prefill_runtime.serving_io
+        and _isolated_submission_supported(prefill_case, execution["prefill"])
+        and not _has_cross_replica_stars(execution["prefill"])
+        and not prefill_runtime.async_scheduling and execution["prefill"].offload_policy is None
+        and any(len(group) == 1 for group in cohorts(prefill_runtime.parallel, prefill_case.machine))
+        and all(r.prompt_tokens - r.prefix_tokens <= prefill_cap for r in prefill_case.workload.requests)
+    )
+    decode_case = cases["decode"]
+    isolated_decode = (
+        evaluate_isolated_decode is not None and isolated_prefill and not quota
+        and not decode_case.runtime.serving_io
+        and _isolated_submission_supported(decode_case, execution["decode"])
+        and not _has_cross_replica_stars(execution["decode"])
+        and not decode_case.runtime.async_scheduling and execution["decode"].offload_policy is None
+        and any(len(group) == 1 for group in cohorts(decode_case.runtime.parallel, decode_case.machine))
+    )
+    isolated_steps: dict[str, IsolatedStep] = {}
+    if isolated_prefill and evaluate_isolated_prefill is not None:
+        isolated_steps["prefill"] = evaluate_isolated_prefill
+    if isolated_decode and evaluate_isolated_decode is not None:
+        isolated_steps["decode"] = evaluate_isolated_decode
+    peak_batch = dict.fromkeys(cases, 0)
+    isolated_counts = dict.fromkeys(cases, 0)
+    shared_counts = dict.fromkeys(cases, 0)
+    serving_end, iterations, handoffs, handoff_bytes, handoff_records, traces, stop_reason, peak_active = _run_pd_loop(
         cases, engine, connector, memory, execution, lowerers, schedulers,
         states, shared, placement, client_tails, published, trace_limit,
-        quota=quota, first_token_boundary=first_token_boundary, first_itl=first_itl)
+        quota=quota, first_token_boundary=first_token_boundary, first_itl=first_itl,
+        handoff_demands=handoff_demands, rank_locations=rank_locations, rank_offset=offset,
+        fleet_admitted=fleet_admitted, max_concurrency=max_concurrency, peak_batch=peak_batch,
+        isolated_steps=isolated_steps, isolated_counts=isolated_counts, shared_counts=shared_counts)
     rows, boundaries = serving_boundaries(
         states, slo,
         host_results=any(pool.serving_io.enabled for pool in execution.values()),
         client_delivery=all(client_declared))
-    rows = [row | {"first_decode_itl_ms": first_itl.get(row["request_id"])} for row in rows]
+    rows = [row | {"first_decode_itl_ms": first_itl.get(str(row["request_id"]))} for row in rows]
     status = (
         "incomplete" if stop_reason == "token_quota"
         else "modeled" if all(state.finish_ms is not None for state in states)
         else "infeasible"
     )
+    memory_reports: dict[str, dict[str, PlainJsonValue]] = {
+        name: ledger.to_dict() for name, ledger in memory.items()
+    }
+    coverage = combine_coverage(case.model for case in cases.values())
     return {
         "schema": "mindie-sim.predict/2", "deployment": "disaggregated",
-        **combine_coverage(case.model for case in cases.values()),
+        "model_coverage": coverage["model_coverage"],
+        "unmodeled_features": coverage["unmodeled_features"],
+        "degraded_submodules": coverage["degraded_submodules"],
+        "prediction_scope": coverage["prediction_scope"],
         "status": status,
         "metrics": summarize(rows, slo, now_ms=serving_end),
         "metric_boundaries": boundaries, "first_token_boundary": first_token_boundary,
         "throughput_window_boundary": "legacy_scheduler_completion",
-        "requests": rows, "memory": {name: ledger.to_dict() for name, ledger in memory.items()},
+        "requests": rows, "memory": memory_reports,
         "execution": {**engine.summary(), "iterations": iterations,
                       "cohort_stop": stop_reason, "token_quotas": dict(quota),
                       "handoffs": handoffs, "handoff_bytes": handoff_bytes,
                       "connector": connector.summary(),
                       "memory_binding": _memory_binding_report(engine, memory, execution),
-                      "pd_handoffs": _completed_handoff_records(handoff_records),
-                      "submission": {name: pool.submission_summary()
-                                     for name, pool in execution.items()},
+                      "pd_handoffs": _completed_handoff_records(handoff_records, first_itl, connector),
+                      "peak_active_requests": peak_active,
+                      "peak_batch_per_dp": peak_batch,
+                      "prefill_replay_basis": _replay_basis(
+                          isolated_counts["prefill"], shared_counts["prefill"], "isolated_origin_step"),
+                      "decode_replay_basis": _replay_basis(
+                          isolated_counts["decode"], shared_counts["decode"], "first_and_tail_origin_steps"),
+                      "submission": {
+                          name: pool.submission_summary(isolated=bool(isolated_counts[name] and not shared_counts[name]))
+                          for name, pool in execution.items()
+                      },
                       "serving_io": {name: pool.serving_io.summary()
                                      for name, pool in execution.items()},
                       "step_summary": {name: pool.step_summary.to_dict()
                                        for name, pool in execution.items()},
                       "transfer_layout": "destination_shards"},
-        "traces": traces, "events": list(engine.trace), "metric_boundary": "device_token_commit",
+        "traces": traces, "events": [{key: _wire_value(value) for key, value in event.items()} for event in engine.trace], "metric_boundary": "device_token_commit",
     }
 
 
 def _schedule_pd_pools(
-    cases, engine, memory, execution, lowerers, schedulers, states,
-    flights, consumer_release, consumer_registered, consumer_callbacks,
-    iterations, quota,
-):
+    cases: _Cases, engine: Engine, memory: _Memory, execution: _PdExecution,
+    lowerers: Mapping[str, Frontend], schedulers: _Schedulers, states: Sequence[Progress],
+    flights: _Flights, consumer_release: _Releases, consumer_registered: set[tuple[str, int]],
+    consumer_callbacks: _ConsumerCallbacks, iterations: int, quota: Mapping[str, int], *,
+    isolated_steps: Mapping[str, IsolatedStep], peak_batch: _Counts,
+    isolated_counts: _Counts, shared_counts: _Counts,
+) -> int:
     from ..execution.serving_io import _quota_scope
 
     for name, case in cases.items():
@@ -266,16 +517,30 @@ def _schedule_pd_pools(
                     if not schedulers[name][r].done else None
                     for r in group
                 }
-            if not any(plans.values()):
+            active_plans = [(replica, plan) for replica, plan in plans.items() if plan is not None]
+            if not active_plans:
                 _submit_pd_retirements(
                     name, group, schedulers, memory, execution,
                     engine, flights, iterations,
                 )
                 continue
-            steps = submit_batch(
-                case, schedulers[name], plans, execution[name],
-                lowerers[name], engine.now,
-            )
+            peak_batch[name] = max(peak_batch[name], *(len(plan.requests) for _, plan in active_plans))
+            replica, plan = active_plans[0]
+            # Idle peers still participate in a coupled replica group's collectives.
+            if (name in isolated_steps and len(group) == 1 and len(plan.requests) == 1
+                    and plan.requests[0].samples):
+                view = plan.requests[0]
+                next_runtime: Callable[[IterationPlan], Software] = schedulers[name][replica].next_runtime
+                runtime = next_runtime(plan)
+                origin = isolated_steps[name](replace(case, runtime=runtime), view)
+                steps = {replica: execution[name].submit_isolated_step(plan, view, origin, replica=replica)}
+                isolated_counts[name] += len(steps)
+            else:
+                steps = submit_batch(
+                    case, {rep: schedulers[name][rep] for rep in plans}, plans, _DeclaredBatchReplay(execution[name]),
+                    lowerers[name], engine.now,
+                )
+                shared_counts[name] += len(steps)
             flights.update({(name, replica): step for replica, step in steps.items()})
             if name == "decode":
                 _bind_pd_decode_consumer_releases(
@@ -287,8 +552,9 @@ def _schedule_pd_pools(
 
 
 def _bind_pd_decode_consumer_releases(
-    engine, steps, consumer_release, consumer_registered, consumer_callbacks,
-):
+    engine: Engine, steps: Mapping[int, ScheduledIteration], consumer_release: _Releases,
+    consumer_registered: set[tuple[str, int]], consumer_callbacks: _ConsumerCallbacks,
+) -> None:
     for replica in steps:
         step = steps[replica]
         for request in step.commits:
@@ -298,70 +564,108 @@ def _bind_pd_decode_consumer_releases(
                 if not release.done and (request, rank) not in consumer_registered
             }
             consumer_registered.update((request, rank) for rank in pending)
-            _register_consumer_release(
-                engine, request, pending, step.device_complete,
-                on_consumer=lambda rank, request=request,
-                registry=consumer_callbacks: registry.get((request, rank)),
-            )
+            def on_consumer(rank: int, request_id: str = request) -> Callable[[], None] | None:
+                return consumer_callbacks.get((request_id, rank))
+
+            _register_consumer_release(engine, request, pending, step.device_complete, on_consumer=on_consumer)
 
 
-def _run_pd_loop(cases, engine, connector, memory, execution, lowerers,
-                 schedulers, states, shared, placement, client_tails,
-                 published, trace_limit, *, first_token_boundary, first_itl, quota=None):
+def _run_pd_loop(
+    cases: _Cases, engine: Engine, connector: PDConnector, memory: _Memory, execution: _PdExecution,
+    lowerers: Mapping[str, Frontend], schedulers: _Schedulers, states: Sequence[Progress],
+    shared: Mapping[str, Progress], placement: _Placement, client_tails: Mapping[str, Event],
+    published: PublishedRows | None, trace_limit: int, *, first_token_boundary: FirstTokenCommitBoundary,
+    first_itl: dict[str, float], handoff_demands: Mapping[str, HandoffDemand], rank_locations: _RankLocations,
+    rank_offset: int, quota: Mapping[str, int] | None = None, fleet_admitted: set[str],
+    max_concurrency: int | None, isolated_steps: Mapping[str, IsolatedStep], peak_batch: _Counts,
+    isolated_counts: _Counts, shared_counts: _Counts,
+) -> tuple[float, int, int, int, list[_HandoffRecord], list[_Report], str, int]:
     from ..execution.serving_io import _quota_boundary, _quota_exhausted, _quota_scope
 
     quota = dict(quota or {})
-    flights, transfers, traces = {}, {}, []
+
+    def release_order(state: Progress) -> tuple[float, str]:
+        return state.release_ms, state.request.request_id
+
+    flights: _Flights = {}
+    transfers: dict[str, Event] = {}
+    traces: list[_Report] = []
     # Real event handles for the three distinct PD boundaries.  They are not
     # fabricated sleeps: source is the prefill device-complete event, grant is
     # the decode admission event, and release is resolved by the first actual
     # decode batch that consumes the handoff.
-    source_ready, consumer_release = {}, {}
-    consumer_callbacks = {}
-    source_release_state = {}
-    consumer_registered = set()
-    handoff_records = []
+    source_ready: dict[str, Event] = {}
+    consumer_release: _Releases = {}
+    consumer_callbacks: _ConsumerCallbacks = {}
+    source_release_state: _SourceReleases = {}
+    consumer_registered: set[tuple[str, int]] = set()
+    handoff_records: list[_HandoffRecord] = []
     handoff_bytes, handoffs, iterations = 0, 0, 0
     stop_reason = "drained"
+    peak_active = 0
 
-    def source_release_callback(request_id, source_rank, source_state, prefill_replica):
-        def release_source(rank=source_rank, state=source_state,
-                           replica=prefill_replica, req=request_id):
-            if state["released"]:
+    def source_release_callback(
+        request_id: str, source_rank: int, source_state: _SourceRelease, prefill_replica: int,
+    ) -> Callable[[], None]:
+        def release_source() -> None:
+            if source_state.released:
                 return
-            state["remaining"].discard(rank)
-            if state["remaining"]:
+            source_state.remaining.discard(source_rank)
+            if source_state.remaining:
                 return
-            state["released"] = True
-            memory["prefill"].release(replica, req)
+            source_state.released = True
+            memory["prefill"].release(prefill_replica, request_id)
         return release_source
 
     while True:
+        check_active_deadline()
         real_done = all(state.done for state in states)
-        quota_reached = _quota_boundary(schedulers["prefill"], quota)
+        terminal_handoff_pending = any(
+            state.location in {"waiting_transfer", "transferring"}
+            and state.generated == state.request.output_tokens and not state.done
+            for state in states
+        )
+        quota_reached = _quota_boundary(schedulers["prefill"], quota) and not terminal_handoff_pending
         if (real_done or quota_reached) and not flights and not transfers:
             stop_reason = "drained" if real_done else "token_quota"
             break
         # Admit to the destination before making any external cache service
         # ready. Waiting transfers retain source ownership and exert backpressure.
         if not quota_reached:
+            if max_concurrency is not None:
+                active = {state.request.request_id for state in states
+                          if not state.done and state.admission_ms is not None}
+                slots = max_concurrency - len(active)
+                pending = sorted(
+                    (state for state in states if not state.done and state.admission_ms is None
+                     and math.isfinite(state.release_ms)),
+                    key=release_order,
+                )
+                fleet_admitted.clear()
+                fleet_admitted.update(active)
+                fleet_admitted.update(state.request.request_id for state in pending[:slots])
             for state in states:
-                if state.done or state.location != "waiting_transfer" or _quota_exhausted(state, quota):
+                terminal = state.generated == state.request.output_tokens
+                if (state.done or state.location != "waiting_transfer"
+                        or (_quota_exhausted(state, quota) and not terminal)):
                     continue
                 request = state.request.request_id
                 volume = _admit_pd_handoff(
                     state, request, cases, engine, connector, memory, execution,
                     schedulers, placement, published, source_ready, consumer_release,
                     consumer_callbacks, source_release_state, source_release_callback,
-                    transfers, handoff_records)
+                    transfers, handoff_records, handoff_demands.get(request), rank_locations,
+                    rank_offset, terminal=terminal)
                 if volume is not None:
                     handoff_bytes += volume
                     handoffs += 1
             iterations = _schedule_pd_pools(
                 cases, engine, memory, execution, lowerers, schedulers, states,
                 flights, consumer_release, consumer_registered, consumer_callbacks,
-                iterations, quota,
+                iterations, quota, isolated_steps=isolated_steps, peak_batch=peak_batch,
+                isolated_counts=isolated_counts, shared_counts=shared_counts,
             )
+        peak_active = max(peak_active, sum(not state.done and state.admission_ms is not None for state in states))
         arrivals = []
         if not quota_reached:
             with _quota_scope(schedulers["prefill"], quota):
@@ -370,7 +674,7 @@ def _run_pd_loop(cases, engine, connector, memory, execution, lowerers,
         horizon = min(arrivals, default=math.inf)
         targets = (tuple(s.completion for s in flights.values())
                    + tuple(transfers.values())
-                   + tuple(client_tails.values())
+                   + tuple(tail for tail in client_tails.values() if not tail.done)
                    + _pending_release_targets(memory))
         if not targets:
             if math.isfinite(horizon):
@@ -386,16 +690,30 @@ def _run_pd_loop(cases, engine, connector, memory, execution, lowerers,
             break
         engine.advance(until=targets, horizon=horizon)
         for key, step in list(flights.items()):
-            if not step.completion.done:
+            completed_ms = step.completion.time
+            if completed_ms is None:
                 continue
             name, replica = key
             scheduler = schedulers[name][replica]
-            commits = {request: event.time for request, event in step.commits.items()}
+            commits = {request: _resolved_ms(event) for request, event in step.commits.items()}
             if name == "decode":
                 for request, commit_ms in commits.items():
-                    if shared[request].generated == 1:
-                        first_itl[request] = commit_ms - shared[request].first_token_ms
-            scheduler.commit(step.completion.time, commits)
+                    first_commit = shared[request].first_token_ms
+                    if shared[request].generated == 1 and first_commit is not None:
+                        first_itl[request] = commit_ms - first_commit
+            # Keep prefill ownership and chain dependencies live through terminal handoff.
+            terminal_requests = {}
+            if name == "prefill" and first_token_boundary == "post_handoff_commit":
+                for request in commits:
+                    state = shared[request]
+                    if state.request.output_tokens == 1:
+                        terminal_requests[request] = state.request
+                        state.request = replace(state.request, output_tokens=state.request.output_tokens + 1)
+            try:
+                scheduler.commit(completed_ms, commits)
+            finally:
+                for request, original in terminal_requests.items():
+                    shared[request].request = original
             if name == "prefill":
                 for request in step.commits:
                     source_ready.setdefault(request, step.device_complete)
@@ -403,45 +721,86 @@ def _run_pd_loop(cases, engine, connector, memory, execution, lowerers,
                     if not state.done and state.first_token_ms is not None and state.location == "prefill":
                         state.location = "waiting_transfer"
             if step.mode != "retire" and len(traces) < trace_limit:
-                traces.append({"pool": name, **step.to_dict()})
+                traces.append({"pool": name, **{key: _wire_value(value) for key, value in step.to_dict().items()}})
             del flights[key]
         for request, event in list(transfers.items()):
             if event.done:
-                # The actual-rank path releases the source exactly at its
-                # per-rank last-use callback; the pool-endpoint path keeps its
-                # existing whole-handoff retirement.
+                # An empty handoff has no per-rank read to release the source.
                 if source_release_state.get(request) is None:
                     memory["prefill"].release(
                         placement["prefill", request], request)
                 state = shared[request]
                 if first_token_boundary == "post_handoff_commit":
-                    state.first_token_ms = state.last_token_ms = max(state.first_token_ms, event.time)
+                    handoff_ms = _resolved_ms(event)
+                    first_ms = state.first_token_ms
+                    state.first_token_ms = state.last_token_ms = max(first_ms, handoff_ms) if first_ms is not None else handoff_ms
                 state.location = "decode"
+                if state.generated == state.request.output_tokens:
+                    state.finish_ms = state.last_token_ms
+                    replica = placement["prefill", request]
+                    scheduler = schedulers["prefill"][replica]
+                    scheduler._live_ids.discard(request)
+                    scheduler._state_slots.pop(request, None)
+                    for release in consumer_release.get(request, {}).values():
+                        if not release.done:
+                            engine.resolve(release)
+                    memory["decode"].release(placement["decode", request], request)
+                    successors: Mapping[str, Progress] = scheduler.successors
+                    successor = successors.get(request)
+                    if successor is not None and state.finish_ms is not None and not cases["prefill"].runtime.serving_io:
+                        successor.release_ms = max(successor.request.arrival_ms,
+                                                   state.finish_ms + successor.request.gap_ms)
                 del transfers[request]
     # A request that never reaches decode must not leave a transport credit
     # allocation or consumer-release task unresolved.  This explicit release
     # is recorded at the actual end of the serving loop, not as elapsed sleep.
-    final_releases = []
+    final_releases: list[Event] = []
     for request, releases in list(consumer_release.items()):
         _schedule_pd_final_releases(
             engine, memory, placement, request, releases, consumer_callbacks,
             source_release_state, final_releases)
     serving_end = _drain_pd_tails(
         engine, memory, consumer_release, transfers, client_tails, final_releases)
-    return serving_end, iterations, handoffs, handoff_bytes, handoff_records, traces, stop_reason
+    return serving_end, iterations, handoffs, handoff_bytes, handoff_records, traces, stop_reason, peak_active
+
+
+def _resolved_ms(event: Event) -> float:
+    if event.time is None:
+        raise ModelingError(f"pd_unresolved_boundary:{event.name}")
+    return event.time
+
+
+def _demand_report(demand: HandoffDemand | None) -> _Report:
+    if demand is None:
+        raise ModelingError("pd_handoff_demand_missing")
+    return {
+        "request_id": demand.request_id,
+        "kv_missing_page_spans": demand.kv_missing_page_spans,
+        "kv_transfer_bytes": demand.kv_transfer_bytes,
+        "mandatory_terminal_state_bytes": demand.mandatory_terminal_state_bytes,
+        "src_instance_id": demand.src_instance_id,
+        "dst_instance_id": demand.dst_instance_id,
+        "kv_source_available_spans": demand.kv_source_available_spans,
+        "kv_dest_materialized_spans": demand.kv_dest_materialized_spans,
+        "lease_generation": demand.lease_generation,
+        "receive_storage": demand.receive_storage,
+    }
 
 
 def _admit_pd_handoff(
-    state, request, cases, engine, connector, memory, execution, schedulers,
-    placement, published, source_ready, consumer_release, consumer_callbacks,
-    source_release_state, source_release_callback, transfers, handoff_records,
-):
+    state: Progress, request: str, cases: _Cases, engine: Engine, connector: PDConnector,
+    memory: _Memory, execution: _PdExecution, schedulers: _Schedulers, placement: _Placement,
+    published: PublishedRows | None, source_ready: Mapping[str, Event], consumer_release: _Releases,
+    consumer_callbacks: _ConsumerCallbacks, source_release_state: _SourceReleases,
+    source_release_callback: _SourceCallback, transfers: dict[str, Event], handoff_records: list[_HandoffRecord],
+    requested_demand: HandoffDemand | None, rank_locations: _RankLocations, rank_offset: int, *, terminal: bool,
+) -> int | None:
     target = placement["decode", request]
     active = sum(s.location in {"decode", "transferring"} and not s.done
                  for s in schedulers["decode"][target].states)
     if active >= cases["decode"].runtime.max_num_seqs:
         return None
-    if not memory["decode"].resize(target, request, state.computed + 1):
+    if not memory["decode"].resize(target, request, state.computed + int(not terminal)):
         return None
     source_event = source_ready.get(request)
     if source_event is None:
@@ -451,106 +810,85 @@ def _admit_pd_handoff(
         cases["prefill"], cases["decode"],
         memory["prefill"], memory["decode"], state.computed,
     )
-    decode_local = demand.decode_local_stage_bytes
-    volume = demand.total_volume_bytes
-    demands = {}
-    for pool in ("prefill", "decode"):
-        replica = placement[pool, request]
-        par = cases[pool].runtime.parallel
-        dcp_dp = max(1, int(getattr(par, "dcp_dp_width", 1) or 1))
-        first_rep = (int(replica) // dcp_dp) * dcp_dp
-        for dp_off in range(dcp_dp):
-            rep_i = first_rep + dp_off
-            if pool == "decode":
-                local = (
-                    demand.decode_cohort_stage_bytes[dp_off]
-                    if dp_off < len(demand.decode_cohort_stage_bytes)
-                    else decode_local
-                )
-            elif (
-                memory[pool].rank_token_owners is not None
-                or (int(getattr(par, "cp", 1) or 1) > 1
-                    and not (getattr(par, "cp_plan", "") == "dsa_cp"
-                             and int(getattr(par, "pcp", 1) or 1) > 1))
-            ):
-                per_rank = [
-                    memory[pool]._rank_cache_bytes(
-                        state.computed, padded=False,
-                        rank=memory[pool]._physical_cache_rank(rep_i, 0, rk),
-                    )
-                    for rk in range(memory[pool].width)
-                ]
-                local = tuple(
-                    float(max((row[st] for row in per_rank), default=0.0))
-                    for st in range(int(par.pp))
-                )
-            else:
-                local = memory[pool].cache_bytes(state.computed, padded=False)
-            for stage, stage_bytes in enumerate(local):
-                roles = execution[pool].stage_names[rep_i, stage]
-                demands[roles["hbm"]] = stage_bytes
+    source_plane_bases: PlaneBases = {}
     handoff, source_ranks, destination_ranks = _pd_handoff_binding(
         request, state.computed, placement, cases, memory, execution,
-        decode_local, volume, demands,
+        demand.decode_local_stage_bytes, demand.total_volume_bytes, {},
         shared_buffer_prefix=(connector.receive_buffer_id
                               if connector.shared_receive_buffer else None),
         shared_buffer_capacity=connector.receive_capacity_bytes,
-        published=published,
-        active_draft=demand.active_draft, connector_kind=connector.kind,
+        published=published, active_draft=demand.active_draft,
+        receive_storage=connector.receive_storage, demand=requested_demand, source_plane_bases_out=source_plane_bases,
     )
-    if handoff.transfers:
-        sent_by_stage_rank: dict[tuple[int, int], float] = {}
-        for item in handoff.transfers:
-            key = (int(item.source_stage), int(item.source_rank))
-            sent_by_stage_rank[key] = sent_by_stage_rank.get(key, 0.0) + float(item.transport_bytes)
-        p_par = cases["prefill"].runtime.parallel
-        p_dcp_dp = max(1, int(getattr(p_par, "dcp_dp_width", 1) or 1))
-        p_first = (int(placement["prefill", request]) // p_dcp_dp) * p_dcp_dp
-        demands_updated = False
-        for dp_off in range(p_dcp_dp):
-            rep_i = p_first + dp_off
-            for stage in range(int(p_par.pp)):
-                stage_rks = tuple(int(rk) for rk in execution["prefill"].topology.ranks(rep_i, stage))
-                fanout_max = max(
-                    (sent_by_stage_rank.get((stage, rk), 0.0) for rk in stage_rks),
-                    default=0.0,
-                )
-                hbm_res = execution["prefill"].stage_names[rep_i, stage]["hbm"]
-                if fanout_max > demands.get(hbm_res, 0.0):
-                    demands[hbm_res] = fanout_max
-                    demands_updated = True
-        if demands_updated:
-            handoff = replace(handoff, memory_work=tuple(sorted(demands.items())))
+    flow_memory_work, demands, staging = _handoff_memory_work(
+        handoff, request, execution, rank_locations,
+    )
+    if staging and not _reserve_staging(memory["decode"], staging):
+        memory["decode"].release(target, request)
+        return None
+    volume = sum(item.payload_bytes for item in handoff.transfers)
+    unique_bytes, _ = _summarize_unique_logical_handoff_bytes(
+        handoff, cases["prefill"], execution["prefill"].topology, source_plane_bases,
+    )
     if not handoff.transfers:
         transfers[request] = engine.submit(
-            f"pd:{request}", owner=f"request:{request}",
-            metadata={"boundary": "pd_empty_handoff",
-                      "request_id": request})
-        handoff_records.append({
+            f"pd:{request}", after=(source_event,), owner=f"request:{request}",
+            metadata=TaskSubmissionFields({"boundary": "pd_empty_handoff",
+                      "request_id": request}))
+        handoff_records.append(_HandoffRecord(request, transfers[request], {
             "request_id": request, "transport_binding": "empty",
             "source_ranks": list(source_ranks),
-            "destination_ranks": list(destination_ranks),
+            "destination_ranks": [rank + rank_offset for rank in destination_ranks],
+            "producer_ready_ms": source_event.time,
+            "unique_useful_bytes": 0, "wire_bytes": 0,
+            "send_bytes_by_rank": {}, "receive_bytes_by_rank": {},
             "transfers": [], "receive_buffer_ids": {},
             "receive_capacity_bytes": {},
-            "memory_work": dict(demands),
+            "memory_work": dict(demands), "demand": _demand_report(handoff.demand),
             "chunk_bytes": connector.chunk_bytes,
-            "transport_event": transfers[request]})
-        state.location = "decode"
-        return None
-    storage_holds = {}
+        }))
+        state.location = "transferring"
+        return 0
+    storage_holds: dict[int, str] = {}
     handoff, destination_ranks = _offset_colliding_decode_ranks(
         handoff, destination_ranks,
-        offset=pd_destination_rank_offset(cases["prefill"], cases["decode"]),
+        offset=rank_offset,
     )
+    wire_before = connector.wire_bytes
     transfers[request] = _submit_rank_handoff(
         engine, connector, handoff, request, source_ranks, destination_ranks,
         source_event, target, state, memory, placement,
         consumer_release, consumer_callbacks, source_release_state,
-        source_release_callback, storage_holds)
-    transport_binding = "actual_rank"
-    handoff_records.append({
+        source_release_callback, storage_holds, flow_memory_work)
+    if staging:
+        copy_work = {grant["resource"]: 2 * grant["bytes"]
+                     for grants in staging.values() for grant in grants}
+
+        def copy_complete(_event: Event) -> None:
+            for replica, grants in staging.items():
+                names = tuple(grant["name"] for grant in grants)
+                memory["decode"].release_grants(replica, names)
+            for release in consumer_release.get(request, {}).values():
+                if not release.done:
+                    engine.resolve(release)
+        transfers[request] = engine.submit(
+            f"pd:{request}:staging_copy", copy_work, after=(transfers[request],),
+            on_complete=copy_complete, metadata=TaskSubmissionFields({"boundary": "pd_receive_copy_to_final", "request_id": request}),
+        )
+    sent: defaultdict[int, int] = defaultdict(int)
+    received: defaultdict[int, int] = defaultdict(int)
+    for item in handoff.transfers:
+        sent[item.source_rank] += item.transport_bytes
+        received[item.destination_rank] += item.transport_bytes
+    handoff_records.append(_HandoffRecord(request, transfers[request], {
         "request_id": request,
-        "transport_binding": transport_binding,
+        "transport_binding": "actual_rank",
+        "producer_ready_ms": source_event.time,
+        "transfer_submitted_ms": engine.now,
+        "unique_useful_bytes": unique_bytes,
+        "wire_bytes": connector.wire_bytes - wire_before,
+        "resource_scope": connector.link.scope.value_or(connector.link.semantics),
+        "send_bytes_by_rank": dict(sent), "receive_bytes_by_rank": dict(received),
         "source_ranks": list(source_ranks),
         "destination_ranks": list(destination_ranks),
         "transfers": [
@@ -575,6 +913,9 @@ def _admit_pd_handoff(
              "destination_storage": item.destination_storage,
              "source_byte_range": list(item.source_byte_range),
              "destination_byte_range": list(item.destination_byte_range),
+             "row_count": item.row_count, "row_bytes": item.row_bytes,
+             "source_stride_bytes": item.source_stride_bytes,
+             "destination_stride_bytes": item.destination_stride_bytes,
              "source_scope": item.source_scope,
              "destination_scope": item.destination_scope}
             for item in handoff.transfers],
@@ -582,15 +923,90 @@ def _admit_pd_handoff(
         "receive_capacity_bytes": dict(handoff.receive_capacity_bytes),
         "receive_host_bytes": dict(handoff.receive_host_bytes),
         "storage_holds": storage_holds,
-        "memory_work": dict(demands),
+        "memory_work": dict(demands), "demand": _demand_report(handoff.demand),
         "chunk_bytes": connector.chunk_bytes,
-        "transport_event": transfers[request],
-    })
+    }))
     state.location = "transferring"
     return volume
 
 
-def _offset_colliding_decode_ranks(handoff, destination_ranks, *, offset: int = 0):
+class _StagingGrant(TypedDict):
+    name: str
+    bytes: int
+    stage: int
+    rank: int
+    resource: str
+
+
+def _handoff_memory_work(
+    handoff: PDHandoff, request: str, execution: _PdExecution, rank_locations: _RankLocations,
+) -> tuple[list[dict[str, float]], dict[str, float], dict[int, list[_StagingGrant]]]:
+    """Bill each flow to physical die ports (INV-PD-RESOURCE, INV-DISAGG-RESOURCE-CONSERVATION)."""
+    flow_work: list[dict[str, float]] = []
+    demands: defaultdict[str, float] = defaultdict(float)
+    staging_bytes: defaultdict[tuple[int, int, int, str], int] = defaultdict(int)
+    ports: dict[str, tuple[str, int]] = {}
+    bindings: dict[tuple[str, int], tuple[int, int, int, str]] = {}
+
+    def bind(pool: str, rank: int) -> tuple[int, int, int, str]:
+        owner = (pool, rank)
+        bound = bindings.get(owner)
+        if bound is not None:
+            return bound
+        location = rank_locations[pool].get(rank)
+        if location is None:
+            raise ModelingError(f"pd_missing_physical_port:{pool}:{rank}")
+        replica, stage, rank_index = location
+        replay = execution[pool]
+        stage_dies = replay.stage_dies.get((replica, stage), ())
+        if not 0 <= rank_index < len(stage_dies) or stage_dies[rank_index].rank != rank:
+            raise ModelingError(f"pd_missing_physical_port:{pool}:{rank}")
+        port = replay.handoff_hbm_port(replica, stage, rank)
+        if ports.setdefault(port.name, owner) != owner:
+            raise ModelingError(f"pd_duplicate_physical_port:{port.name}")
+        if port.name not in replay.engine.resources:
+            replay.engine.extend((port,), _discover_hbm=False)
+        bound = (replica, stage, rank_index, port.name)
+        bindings[owner] = bound
+        return bound
+
+    for item in handoff.transfers:
+        _, _, _, source = bind("prefill", item.source_rank)
+        work = {source: float(item.payload_bytes)}
+        if item.destination_tier == "hbm":
+            replica, stage, die, destination = bind("decode", item.destination_rank)
+            work[destination] = float(item.payload_bytes)
+            if handoff.demand is not None and handoff.demand.receive_storage == "staging":
+                staging_bytes[replica, stage, die, destination] += item.payload_bytes
+        for resource, amount in work.items():
+            demands[resource] += amount
+        flow_work.append(work)
+    staging: defaultdict[int, list[_StagingGrant]] = defaultdict(list)
+    for (replica, stage, die, resource), amount in staging_bytes.items():
+        name = f"pd:{request}:staging:s{stage}:rank{die}"
+        staging[replica].append({"name": name, "bytes": amount, "stage": stage, "rank": die, "resource": resource})
+    return flow_work, dict(demands), dict(staging)
+
+
+def _reserve_staging(memory: Memory, staging: Mapping[int, Sequence[_StagingGrant]]) -> bool:
+    granted: list[int] = []
+    for replica, entries in staging.items():
+        allocations: tuple[Mapping[str, str | int], ...] = tuple(
+            {"name": grant["name"], "bytes": grant["bytes"], "stage": grant["stage"], "rank": grant["rank"]}
+            for grant in entries
+        )
+        if not memory.grant_batch(replica, allocations):
+            for previous in granted:
+                names = tuple(grant["name"] for grant in staging[previous])
+                memory.release_grants(previous, names)
+            return False
+        granted.append(replica)
+    return True
+
+
+def _offset_colliding_decode_ranks(
+    handoff: PDHandoff, destination_ranks: tuple[int, ...], *, offset: int = 0,
+) -> tuple[PDHandoff, tuple[int, ...]]:
     """Apply pool-level connector rank namespace shift consistently across all requests."""
     if offset <= 0:
         return handoff, destination_ranks
@@ -599,10 +1015,9 @@ def _offset_colliding_decode_ranks(handoff, destination_ranks, *, offset: int = 
         replace(item, destination_rank=item.destination_rank + offset)
         for item in handoff.transfers
     )
-    shifted_handoff = PDHandoff(
-        request_id=handoff.request_id,
+    shifted_handoff = replace(
+        handoff,
         transfers=shifted_transfers,
-        memory_work=handoff.memory_work,
         receive_capacity_bytes=tuple(
             (rank + offset, cap) for rank, cap in handoff.receive_capacity_bytes
         ),
@@ -620,23 +1035,26 @@ def _offset_colliding_decode_ranks(handoff, destination_ranks, *, offset: int = 
 
 
 def _submit_rank_handoff(
-    engine, connector, handoff, request, source_ranks, destination_ranks,
-    source_event, target, state, memory, placement, consumer_release,
-    consumer_callbacks, source_release_state, source_release_callback, storage_holds,
-):
+    engine: Engine, connector: PDConnector, handoff: PDHandoff, request: str,
+    source_ranks: Sequence[int], destination_ranks: Sequence[int], source_event: Event,
+    target: int, state: Progress, memory: _Memory, placement: _Placement, consumer_release: _Releases,
+    consumer_callbacks: _ConsumerCallbacks, source_release_state: _SourceReleases,
+    source_release_callback: _SourceCallback, storage_holds: dict[int, str],
+    flow_memory_work: Sequence[Mapping[str, float]],
+) -> Event:
     grant_by_rank = {
         rank: engine.submit(
             f"pd:{request}:destination_grant:r{rank}",
             owner=f"decode:r{target}",
-            metadata={"boundary": "pd_destination_admission",
+            metadata=TaskSubmissionFields({"boundary": "pd_destination_admission",
                       "request_id": request, "rank": rank,
                       "receive_buffer_id": dict(
                           handoff.receive_buffer_ids)[rank],
-                      "tokens": state.computed + 1})
+                      "tokens": state.computed + 1}))
         for rank in destination_ranks}
     hbm_dest_ranks = {item.destination_rank for item in handoff.hbm_transfers()}
     host_bytes_by_rank = dict(handoff.receive_host_bytes)
-    destination_ranges = defaultdict(list)
+    destination_ranges: defaultdict[int, list[tuple[int, int]]] = defaultdict(list)
     for item in handoff.hbm_transfers():
         if item.destination_byte_range:
             destination_ranges[item.destination_rank].append(
@@ -674,16 +1092,16 @@ def _submit_rank_handoff(
         storage_holds[rank] = buffer_id
         keep = (memory["decode"], target, request, consumer_name,
                 generation, hold_event)
-        def release_hold(keep=keep):
-            pool, replica, req, consumer, gen, event = keep
-            return pool.release_async_consumer(
+        def release_hold(binding: tuple[Memory, int, str, str, int, Event] = keep) -> None:
+            pool, replica, req, consumer, gen, event = binding
+            pool.release_async_consumer(
                 replica, req, consumer,
                 generation=gen, event=event)
         # Fixed (pool, replica, request, rank, generation, event)
         # identity; never re-derived from a display name later.
         consumer_callbacks[request, rank] = release_hold
         release_callbacks[rank] = release_hold
-    source_state = {"remaining": set(source_ranks), "released": False}
+    source_state = _SourceRelease(set(source_ranks))
     source_release_state[request] = source_state
     source_callbacks = {}
     prefill_replica = placement["prefill", request]
@@ -697,12 +1115,14 @@ def _submit_rank_handoff(
         destination_ready_by_rank=grant_by_rank,
         release_events=releases,
         source_release_callbacks=source_callbacks,
-        release_callbacks_by_rank=release_callbacks,
+        release_callbacks_by_rank=release_callbacks, flow_memory_work=flow_memory_work,
         name="pd:" + request)
 
 
-def _submit_pd_retirements(name, group, schedulers, memory, execution,
-                           engine, flights, iterations):
+def _submit_pd_retirements(
+    name: str, group: Iterable[int], schedulers: _Schedulers, memory: _Memory,
+    execution: _PdExecution, engine: Engine, flights: _Flights, iterations: int,
+) -> None:
     for r in group:
         if not schedulers[name][r].done and memory[name].has_delayed_releases(r):
             pool_exec = execution[name]
@@ -719,17 +1139,17 @@ def _submit_pd_retirements(name, group, schedulers, memory, execution,
                 f"{pool_exec.namespace}r{r}:retire_complete:{iterations}",
                 after=(sched_ev,), latency=comp_ms, release=engine.now, owner=f"replica:{r}",
             )
-            from mindie_agent.sim.prediction.execution.submission import ScheduledIteration
             flights[name, r] = ScheduledIteration(
                 r, schedulers[name][r].iteration, comp_ev, engine.now,
-                "retire", 0, 0, None, "none", 0, {}, comp_ev, {}, {}, (),
+                "retire", 0, 0, EMPTY_SLOT, "none", 0, {}, comp_ev, {}, {}, (),
             )
 
 
 def _schedule_pd_final_releases(
-    engine, memory, placement, request, releases, consumer_callbacks,
-    source_release_state, final_releases,
-):
+    engine: Engine, memory: _Memory, placement: _Placement, request: str,
+    releases: Mapping[int, Event], consumer_callbacks: _ConsumerCallbacks,
+    source_release_state: _SourceReleases, final_releases: list[Event],
+) -> None:
     for rank, release in releases.items():
         if release.done:
             continue
@@ -737,36 +1157,37 @@ def _schedule_pd_final_releases(
                   else f":r{rank}")
         cancel = consumer_callbacks.get((request, rank))
         source_done = source_release_state.get(request)
-        def finish(_event, target=release, cancel=cancel,
-                   request=request, source_state=source_done):
+        def finish(
+            _event: Event, target: Event = release, cancel_callback: Callable[[], None] | None = cancel,
+            source_state: _SourceRelease | None = source_done,
+        ) -> None:
             if not target.done:
                 engine.resolve(target)
-            if cancel is not None:
-                cancel()
-            if source_state is not None and not source_state["released"]:
-                source_state["remaining"].clear()
-                source_state["released"] = True
+            if cancel_callback is not None:
+                cancel_callback()
+            if source_state is not None and not source_state.released:
+                source_state.remaining.clear()
+                source_state.released = True
                 memory["prefill"].release(
                     placement["prefill", request], request)
         final_releases.append(engine.submit(
             f"pd:{request}:final_release{suffix}",
-            metadata={"boundary": "pd_unconsumed_final_release",
-                      "request_id": request, "rank": rank},
+            metadata=TaskSubmissionFields({"boundary": "pd_unconsumed_final_release",
+                      "request_id": request, "rank": rank}),
             on_complete=finish))
 
 
-def _drain_pd_tails(engine, memory, consumer_release, transfers, client_tails,
-                    final_releases):
+def _drain_pd_tails(
+    engine: Engine, memory: _Memory, consumer_release: _Releases, transfers: Mapping[str, Event],
+    client_tails: Mapping[str, Event], final_releases: Sequence[Event],
+) -> float:
     serving_end = engine.now
     # Complete only this service's causal tail.  An unrelated long timer is
     # not a target and stays pending; same-time service descendants (receive
     # release decisions, consumer cancellation) settle at serving_end.
     device_tail = (tuple(final_releases)
-                   + tuple(consumer_release.get(request, {}).get(rank, None)
-                           for request in consumer_release
-                           for rank in consumer_release[request])
+                   + tuple(event for releases in consumer_release.values() for event in releases.values())
                    + tuple(transfers.values()))
-    device_tail = tuple(event for event in device_tail if event is not None)
     if device_tail:
         engine.advance(until=device_tail, first=False, horizon=serving_end)
     engine.advance(horizon=serving_end)

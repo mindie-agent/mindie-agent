@@ -21,23 +21,26 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, replace
 
+from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
+from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract, OpMemoryContract
+from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.execution.weight_prefetch import PrefetchDecision
 from mindie_agent.sim.prediction.fusion.pool import (
     PoolHolder,
     PrefetchPoolProgram,
     ReleasePoolProgram,
+    ReplayProgramBook,
     register_recipe,
     units_for_pool,
 )
-from mindie_agent.sim.prediction.mechanism import OperatorPlan, PlannedRecipe
-from mindie_agent.sim.prediction.program import RecipeBook
+from mindie_agent.sim.prediction.mechanism import Geometry, OperatorPlan, PlannedRecipe
+from mindie_agent.sim.prediction.program.binding import RecipeContext
 from mindie_agent.sim.schema.hardware import Device
 from mindie_agent.sim.schema.operators import (
     OpSpec,
     Work,
     full_operand_ports,
     replace_input_ports,
-    replace_scalar_metadata,
     rewritten_dependencies,
 )
 
@@ -49,7 +52,7 @@ class HardwareProfile:
     hbm_bytes_per_ms: float
     prefetch_units: int
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if self.hbm_bytes_per_ms <= 0 or not math.isfinite(self.hbm_bytes_per_ms):
             raise ValueError("hardware_rate_invalid:hbm_bytes_per_ms")
         if self.prefetch_units < 1:
@@ -57,18 +60,29 @@ class HardwareProfile:
 
     @classmethod
     def from_die(cls, die: Device) -> HardwareProfile:
-        has_l1 = "l1" in dict(die.buffers)
+        if "l1" not in dict(die.buffers):
+            raise ValueError(f"prefetch_l1_pool_required:{die.rank}")
         return cls(
             hbm_bytes_per_ms=die.total_rate("hbm") / 1000,
-            prefetch_units=die.pool_units("l1") if has_l1 else 1,
+            prefetch_units=die.pool_units("l1"),
         )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
+class _PrefetchHolder:
+    prefetch_id: str
+    holder: PoolHolder
+
+
+@dataclass(frozen=True, slots=True)
 class CanonicalPlan:
     ops: tuple[OpSpec, ...]
-    book: RecipeBook
-    pool_holders: tuple[tuple[str, PoolHolder], ...] = ()
+    book: ReplayProgramBook
+    holders: tuple[_PrefetchHolder, ...] = ()
+
+    @property
+    def pool_holders(self) -> tuple[tuple[str, PoolHolder], ...]:
+        return tuple((entry.prefetch_id, entry.holder) for entry in self.holders)
 
 
 @dataclass(frozen=True)
@@ -81,32 +95,33 @@ def _prefetch_recipe(decision: PrefetchDecision, holder: PoolHolder,
                      amount: int) -> PlannedRecipe:
     work = Work(resources={"hbm": float(amount)})
 
-    def program(context):
+    def program(context: RecipeContext) -> PrefetchPoolProgram:
         names = context.resource_names
+        pools = dict(context.pool_names)
         return PrefetchPoolProgram(
             holder, float(amount), units_for_pool(context, "l1"),
             caps={names["hbm"]: float(decision.spare_bytes_per_ms)},
             priority=decision.priority, work_resource=names["hbm"],
-            pool_name=dict(context.pool_names).get("l1", "l1"))
+            pool_name=pools.get("l1", "l1"))
 
-    def build(op, geometry):
+    def build(op: OpSpec, geometry: Geometry) -> OperatorPlan:
         del op, geometry
-        return OperatorPlan(work, program, metadata={"optimizer_prefetch": True})
+        return OperatorPlan(work, program)
 
     return PlannedRecipe(build)
 
 
 def _release_recipe(holder: PoolHolder) -> PlannedRecipe:
-    def program(context):
+    def program(context: RecipeContext) -> ReleasePoolProgram:
         # The release must resolve the same per-(replica, stage) physical pool
         # namespace the copy acquired; a bare holder lookup would free a peer
         # replica's grant in a shared DP/PP Engine.
-        return ReleasePoolProgram(
-            holder, str(dict(context.pool_names).get("l1", "l1")))
+        pools = dict(context.pool_names)
+        return ReleasePoolProgram(holder, str(pools.get("l1", "l1")))
 
-    def build(op, geometry):
+    def build(op: OpSpec, geometry: Geometry) -> OperatorPlan:
         del op, geometry
-        return OperatorPlan(Work(), program, metadata={"optimizer_pool_release": True})
+        return OperatorPlan(Work(), program)
 
     return PlannedRecipe(build)
 
@@ -117,6 +132,8 @@ def add_prefetch(plan: CanonicalPlan, decision: PrefetchDecision,
     consumer = next((op for op in plan.ops if op.op_id == decision.op_id), None)
     if consumer is None:
         return None
+    if not 0 < decision.target_bytes <= min(decision.weight_bytes, consumer.hbm_bytes):
+        raise ValueError(f"prefetch_weight_access_exceeded:{consumer.op_id}")
     prefetch_id = f"prefetch_W_{decision.op_id}"
     release_id = f"release_W_{decision.op_id}"
     existing = {op.op_id for op in plan.ops}
@@ -130,20 +147,15 @@ def add_prefetch(plan: CanonicalPlan, decision: PrefetchDecision,
         prefetch_layout = raw_layout
     else:
         prefetch_layout = "contiguous"
+    pool_execution = OpExecutionContract(memory=OpMemoryContract(pointer_stable=Slot.of(True)))
     prefetch = OpSpec(
         op_id=prefetch_id, family="prefetch", phase=consumer.phase,
         stage=consumer.stage, layer=consumer.layer, requests=(),
         semantic_shape=(1,), local_shape=(1,), padded_shape=(1,), launch_shape=(1,),
-        hbm_bytes=float(decision.target_bytes), matrix_flops=(),
+        hbm_bytes=float(decision.target_bytes),
         dtype=consumer.dtype, layout=prefetch_layout, recipe=prefetch_id,
         coverage="analytical_prototype", stream="prefetch",
-        metadata=(("prefetch_target", decision.op_id),
-                  ("prefetch_priority", decision.priority),
-                  ("prefetch_caps", {"hbm": float(decision.spare_bytes_per_ms)}),
-                  ("prefetch_pool", "l1"),
-                  ("prefetch_units", int(hardware.prefetch_units)),
-                  ("prefetch_bytes", int(decision.target_bytes)),
-                  ("pointer_stable", True)),
+        execution=pool_execution,
     )
     release = OpSpec(
         op_id=release_id, family="release", phase=consumer.phase,
@@ -153,13 +165,7 @@ def add_prefetch(plan: CanonicalPlan, decision: PrefetchDecision,
         # copy have retired; the consumer alone can outlive a delayed copy.
         deps=(consumer.op_id, prefetch_id), recipe=release_id, coverage="pool_release",
         dtype=consumer.dtype, layout=prefetch_layout, stream=consumer.stream or "main",
-        metadata=(("prefetch_release_for", prefetch_id),
-                  ("prefetch_target", decision.op_id),
-                  ("prefetch_priority", decision.priority),
-                  ("prefetch_release_bytes", int(decision.target_bytes)),
-                  ("prefetch_release_units", int(hardware.prefetch_units)),
-                  ("prefetch_pool", "l1"),
-                  ("pointer_stable", True)),
+        execution=pool_execution,
     )
     book = register_recipe(plan.book, prefetch_id,
                            _prefetch_recipe(decision, holder, decision.target_bytes))
@@ -169,7 +175,7 @@ def add_prefetch(plan: CanonicalPlan, decision: PrefetchDecision,
     after = plan.ops[index + 1:]
     ops = (*before, prefetch, consumer, release, *after)
     updated = replace(plan, ops=ops, book=book,
-                      pool_holders=(*plan.pool_holders, (prefetch_id, holder)))
+                      holders=(*plan.holders, _PrefetchHolder(prefetch_id, holder)))
     return updated, prefetch_id
 
 
@@ -180,18 +186,18 @@ def settle_prefetch_rewrite(plan: CanonicalPlan, decision: PrefetchDecision,
         return None
     prefetch = next((op for op in plan.ops if op.op_id == prefetch_id), None)
     consumer = next((op for op in plan.ops if op.op_id == decision.op_id), None)
-    release_id = f"release_W_{decision.op_id}"
     if prefetch is None or consumer is None:
         return None
-    if done > int(consumer.hbm_bytes) + 1:
-        raise ValueError("prefetch_exceeds_consumer_hbm")
-    holder = dict(plan.pool_holders).get(prefetch_id)
+    if done > min(decision.weight_bytes, consumer.hbm_bytes):
+        raise ValueError("prefetch_exceeds_consumer_weight_access")
+    holders = dict(plan.pool_holders)
+    holder = holders.get(prefetch_id)
     if holder is None:
         raise ValueError("prefetch_pool_holder_missing")
-    resource_work = dict(dict(consumer.metadata).get("resource_work", {}))
-    resource_work["mte1"] = float(resource_work.get("mte1", 0.0) + done)
-    metadata = replace_scalar_metadata(
-        consumer.metadata, resource_work=resource_work, prefetch_hit_bytes=float(done))
+    lowering = consumer.execution.lowering
+    work = lowering.resource_work.value_or(ResourceWorkTerms())
+    work = replace(work, mte1_bytes=work.mte1_bytes + done)
+    lowering = replace(lowering, resource_work=Slot.of(work))
     # The prefetch id is a scheduling dependency, but appending it to a
     # deduplicated ``deps`` tuple must not regroup or delete the consumer's
     # positional data operands.  Materialize the complete sequence first.
@@ -202,19 +208,15 @@ def settle_prefetch_rewrite(plan: CanonicalPlan, decision: PrefetchDecision,
                  prefetch_id)
     consumer = replace(
         consumer, hbm_bytes=float(consumer.hbm_bytes - done),
-        metadata=replace_input_ports(metadata, entries),
-        deps=tuple(dict.fromkeys(scheduled)))
+        execution=replace(consumer.execution, lowering=lowering),
+        ports=replace_input_ports(consumer.ports, entries),
+        deps=tuple({dep: None for dep in scheduled}))
     ops = []
     for op in plan.ops:
         if op.op_id == consumer.op_id:
             ops.append(consumer)
         elif op.op_id == prefetch_id:
-            ops.append(replace(op, hbm_bytes=float(done),
-                               metadata=replace_scalar_metadata(
-                                   op.metadata, prefetch_bytes=int(done))))
-        elif op.op_id == release_id:
-            ops.append(replace(op, metadata=replace_scalar_metadata(
-                op.metadata, prefetch_release_bytes=int(done))))
+            ops.append(replace(op, hbm_bytes=float(done)))
         else:
             ops.append(op)
     return PrefetchRewrite(tuple(ops), _prefetch_recipe(decision, holder, done))

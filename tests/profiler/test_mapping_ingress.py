@@ -26,7 +26,6 @@ import subprocess
 import sys
 from collections import UserDict
 from collections.abc import Mapping
-from pathlib import Path
 from types import MappingProxyType
 
 import pytest
@@ -36,13 +35,10 @@ try:
 except ImportError:
     tiktoken = None
 
-from mapping_fixtures import Deadline, KeyMapping, _raw
-from mindie_agent.profiler.__main__ import main as cli
+from mapping_fixtures import Deadline, KeyMapping
 from mindie_agent.profiler.abi.token_budget import estimate_tokens
-from mindie_agent.profiler.repro import repro_op as op
 from mindie_agent.profiler.sources import values
 from mindie_agent.profiler.sources.events import ProfilerUsageError
-from native_abi_fixtures import paged_binding
 
 
 class ReadOnly(Mapping):
@@ -154,37 +150,6 @@ def test_small_tuple_keys_preserve_traversal_and_projection(carrier):
             fn(view)
 
 
-@pytest.mark.parametrize("carrier", ["userdict", "proxy_userdict", "custom"])
-@pytest.mark.parametrize("direction", ["inputs", "outputs"])
-def test_counted_keys_all_reproducer_ingress(carrier, direction, counted_key,
-                                           tmp_path, monkeypatch, capsys):
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("MINDIE_REPRO_SHORT_ROOT", "cas")
-    data, calls = counted_key
-    view = _wrap(data, carrier)
-    binding = paged_binding()
-    binding[direction][0]["storage"] = {"storage_id": view}
-    raw = _raw(direction, {"storage_id": view})
-    calls[0] = 0
-    for blocked in (False, True):
-        binding["status"] = "blocked" if blocked else "ready"
-        with pytest.raises(ProfilerUsageError):
-            op.generate_single_op_reproducer(binding, output_dir="caller")
-        for payload in (raw, binding):
-            monkeypatch.setattr(op, "load_cli_json", lambda path, _payload=payload: _payload)
-            for mode in (["--dry-run"], ["--output-dir", "caller"]):
-                assert cli(["repro-op", "--row", "virtual.json", *mode]) == 2
-                assert "Traceback" not in capsys.readouterr().err
-    for wrapper in ("ops", "kernels", "occurrences", "operator_rows", "operators", "rows"):
-        payload = {wrapper: [raw]}
-        monkeypatch.setattr(op, "load_cli_json", lambda path, _payload=payload: _payload)
-        for mode in (["--dry-run"], ["--output-dir", "caller"]):
-            assert cli(["repro-op", "--capture", "virtual.json", *mode]) == 2
-            assert "Traceback" not in capsys.readouterr().err
-    assert calls[0] == 0
-    assert not list(tmp_path.iterdir())
-
-
 @pytest.mark.parametrize("total", [1_000_000, 1_000_001])
 def test_key_subtree_uses_one_shared_budget(total):
     calls = [0]
@@ -262,29 +227,6 @@ def test_small_key_validation_has_no_hashes(carrier, hashes):
         calls[0] = 0
         fn(view)
         assert calls[0] == hashes
-
-
-@pytest.mark.parametrize("carrier", ["dict", "userdict", "proxy_userdict", "custom"])
-def test_valid_mapping_cli_and_generator_controls(carrier, tmp_path, monkeypatch, capsys):
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("MINDIE_REPRO_SHORT_ROOT", "cas")
-    data = {"leaf": [None, 1, "value"]}
-    view = _wrap(data, carrier)
-    assert values.bounded_mapping(view) == values.literal_value(view) == data
-    binding = paged_binding()
-    binding["inputs"][0]["storage"] = {"storage_id": view}
-    raw = _raw("inputs", {"storage_id": view})
-    result = op.generate_single_op_reproducer(binding, output_dir="generated")
-    assert result["status"] == "ready"
-    _load_help(Path(result["output_path"]))
-    for index, (source, payload) in enumerate((("--row", raw), ("--row", binding),
-                                              ("--capture", _wrap({"ops": [raw]}, carrier)))):
-        monkeypatch.setattr(op, "load_cli_json", lambda path, _payload=payload: _payload)
-        for mode in (["--dry-run"], ["--output-dir", f"out{index}"]):
-            assert cli(["repro-op", source, "virtual.json", *mode]) == 0
-            assert not capsys.readouterr().err
-        _load_help(Path(f"out{index}/repro.py"))
-    assert dict(view) == {"leaf": [None, 1, "value"]}
 
 
 @pytest.mark.parametrize("depth", [63, 64])

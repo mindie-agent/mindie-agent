@@ -27,6 +27,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from typing import TypedDict
 
 ROOT = Path(__file__).resolve().parents[2]
 _NON_SIM_PKGS = frozenset(
@@ -197,13 +198,23 @@ def compute_workers(file_count: int, max_workers: int = 16) -> int:
     return min(max_workers, max(4, file_count * 2))
 
 
+class Selection(TypedDict):
+    tier: str
+    changed_files: list[str]
+    tests: list[str]
+    test_file_count: int
+    workers: int
+    deferred: list[str]
+    extra_commands: list[str]
+
+
 def select_tests(
     root: Path,
     changed: list[str],
     *,
     tier: str = "standard",
     max_workers: int = 16,
-) -> dict[str, object]:
+) -> Selection:
     resolved = root.resolve()
     selected: list[str] = []
     seen: set[str] = set()
@@ -223,6 +234,13 @@ def select_tests(
             deferred.append(rel)
 
     for rel in changed:
+        formal_change = rel.startswith(("formal/", "docs/architecture/mindie-sim-closure-spec",
+                                        "tests/sim/spec_oracle/")) or rel == "scripts/check_lean_no_sorry.py"
+        sim_change = rel.startswith("mindie_agent/sim/")
+        if formal_change or sim_change or rel.startswith("mindie_agent/profiler/reconcile/"):
+            add("tests/sim/spec_oracle/")
+        if formal_change or (sim_change and tier != "fast"):
+            add(_SIM_RUNTIME_HEAVY)
         if rel.startswith("tests/") and Path(rel).name.startswith("test_") and rel.endswith(".py"):
             add(rel)
             continue
@@ -231,7 +249,7 @@ def select_tests(
             add("tests/scripts/")
             add("scripts/ci/tests/")
             script_path = resolved / rel
-            if script_path.is_file() and "--self-test" in script_path.read_text(encoding="utf-8", errors="replace"):
+            if script_path.is_file() and rel != "scripts/ci/select_tests.py" and "--self-test" in script_path.read_text(encoding="utf-8", errors="replace"):
                 cmd = f"python3 {rel} --self-test"
                 if cmd not in extra_commands:
                     extra_commands.append(cmd)
@@ -342,6 +360,8 @@ def select_tests(
                 defer("tests/chaos/")
                 defer("tests/live_patrol/")
 
+    deferred = [item for item in deferred if item not in seen]
+
     if reverse_targets:
         for caller_pkg in _reverse_importer_packages(resolved, reverse_targets):
             add(f"tests/{caller_pkg}/")
@@ -394,8 +414,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     report = select_tests(resolved_root, changed, tier=args.tier, max_workers=args.max_workers)
-    tests: list[str] = report["tests"]  # type: ignore[assignment]
-    workers: int = report["workers"]  # type: ignore[assignment]
+    tests = report["tests"]
+    workers = report["workers"]
 
     if args.json:
         sys.stdout.write(json.dumps(report, indent=2, ensure_ascii=False) + "\n")

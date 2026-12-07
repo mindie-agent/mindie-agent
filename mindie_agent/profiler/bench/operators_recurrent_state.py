@@ -55,6 +55,7 @@ from .operators_common import (
     ones,
     raise_unmodeled,
     record_actual_shape,
+    require_declared_dtype,
     require_kernel,
     require_npu_surface,
     resolve_case_dtype,
@@ -85,6 +86,7 @@ _RANK_4D = int(OP_CFG["sim_batch_mla_min_stride_rank"])
 _FP32_BYTES = int(OP_CFG["float32_element_bytes"])
 _MAX_RECURRENT_HEADS = int(OP_CFG["attention_head_dim"]) * 2
 _RECURRENT_GDN_MAX_SEQ_LEN = int(OP_CFG["recurrent_gdn_max_seq_len"])
+_FLA_NPU_RECURRENT_HEAD_DIM = 128
 _HEAD_COUNT_KEYS = ("heads", "num_heads", "v_heads", "value_heads", "k_heads", "key_heads")
 _EXPLICIT_HEAD_DIM_KEYS = ("head_dim", "dv", "dk", "value_head_dim", "key_head_dim")
 _HEAD_DIM_KEYS = (*_EXPLICIT_HEAD_DIM_KEYS, "width")
@@ -512,7 +514,9 @@ def _resolve_fla_npu_recurrent_gdn(
     skips real imports for stub torch objects unless ``extra_modules`` injects
     ``fla_npu.ops.ascendc`` explicitly).
     """
-    if str(case.get("op") or "").strip() == "fused_recurrent_gated_delta_rule":
+    if str(case.get("op") or "").strip() in {
+        "npu_recurrent_gated_delta_rule", "fused_recurrent_gated_delta_rule",
+    }:
         return None
     for table_key in ("op_overrides", "extra_ops"):
         overrides = context.get(table_key)
@@ -531,6 +535,32 @@ def _resolve_fla_npu_recurrent_gdn(
     return None
 
 
+def _recurrent_gdn_metadata(
+    torch: Any, case: Mapping[str, Any], context: Mapping[str, Any], *,
+    builder: str, upstream_abi: str, seq_lens: Sequence[int], indices: Sequence[int],
+    state_dtype: str, head_dim: int, fla_npu: bool, device: str,
+) -> dict[str, Any]:
+    if fla_npu and (state_dtype not in {"bf16", "fp32"} or head_dim != _FLA_NPU_RECURRENT_HEAD_DIM):
+        raise_unmodeled(
+            case, builder=builder, upstream_abi=upstream_abi,
+            reason=f"fla_npu_recurrent_geometry_unsupported:state_dtype={state_dtype}:head_dim={head_dim}",
+            context=context,
+        )
+    int32_dt = resolve_case_dtype(torch, {"dtype": INT32})
+    lengths = [0, *seq_lens] if fla_npu else seq_lens
+    metadata = {
+        "actual_seq_lengths": device_values(torch, lengths, dtype=int32_dt, device=device),
+        "ssm_state_indices": device_values(torch, indices, dtype=int32_dt, device=device),
+    }
+    if max(seq_lens) > 1:
+        # The native speculative ABI takes one accepted-token count per request,
+        # including at its maximum sequence length of eight.
+        metadata["num_accepted_tokens"] = device_values(
+            torch, [1] * len(seq_lens), dtype=int32_dt, device=device,
+        )
+    return metadata
+
+
 def _build_indexed_recurrent(
     torch: Any, case: Mapping[str, Any], context: Mapping[str, Any], *,
     builder: str, upstream_abi: str,
@@ -543,9 +573,9 @@ def _build_indexed_recurrent(
         case, shape, context, is_gdn_recurrent=(builder != "fused_recurrent_kda")
     )
     heads, head_dim = geom.eff_heads, geom.eff_head_dim
-    if tokens != batch * q_len or state_len <= tokens:
-        raise ProfilerUsageError("bench_recurrent_state_shape_invalid")
     kda = builder == "fused_recurrent_kda"
+    if tokens != batch * q_len or state_len < tokens or (kda and state_len == tokens):
+        raise ProfilerUsageError("bench_recurrent_state_shape_invalid")
     fla_gdn = False
     fla_npu_op: Any = None
     if kda:
@@ -585,12 +615,26 @@ def _build_indexed_recurrent(
         else:
             op = require_kernel(torch, case, context, ("npu_recurrent_gated_delta_rule",),
                                 builder=builder, upstream_abi=upstream_abi)
-    dtype = resolve_case_dtype(torch, case)
+    dtype_name = require_declared_dtype(case)
+    if not kda and not fla_gdn:
+        # The native and fla_npu TND entry points read BF16 Q/K/V and beta.
+        dtype_name = BFLOAT16
+    dtype = resolve_case_dtype(torch, {"dtype": dtype_name})
     fp32 = getattr(torch, FLOAT32, dtype)
-    dtype_name = str(case["dtype"])
     state_dtype_name, state_dt, state_eb = _resolve_state_dtype(
         torch, case, shape, context, builder=builder, upstream_abi=upstream_abi
     )
+    # Keep the reserved slot when space permits. A native pool can have exactly T slots.
+    first_slot = int(state_len > tokens)
+    indices = [first_slot + idx * (state_len - first_slot) // tokens for idx in range(tokens)]
+    metadata: dict[str, Any] = {}
+    if not kda and not fla_gdn:
+        fla_npu = callable(fla_npu_op) or op.__module__.startswith("fla_npu")
+        metadata = _recurrent_gdn_metadata(
+            torch, case, context, builder=builder, upstream_abi=upstream_abi,
+            seq_lens=[q_len] * batch, indices=indices, state_dtype=state_dtype_name,
+            head_dim=head_dim, device=device, fla_npu=fla_npu,
+        )
     dims = (1, tokens, heads, head_dim) if (kda or fla_gdn) else (tokens, heads, head_dim)
     slot_bytes = tokens * heads * head_dim * element_bytes(dtype_name) * _QKV_TENSOR_COUNT
     slots = cold_ring_slot_count(case, context, slot_bytes)
@@ -637,9 +681,6 @@ def _build_indexed_recurrent(
     gate = _filled(torch, dims if kda else dims[:-1], float(OP_CFG["recurrent_gate_init"]),
                    dtype=fp32, device=device)
     beta = _filled(torch, dims[:-1], float(OP_CFG["recurrent_beta_init"]), dtype=dtype, device=device)
-    # Slot zero is reserved in the indexed KDA path. Spread the live rows
-    # through the pool so the state-length sweep also changes their spacing.
-    indices = [1 + idx * (state_len - 1) // tokens for idx in range(tokens)]
     int32 = getattr(torch, INT32, None)
     scale = 1.0 / math.sqrt(head_dim)
     if kda:
@@ -661,19 +702,8 @@ def _build_indexed_recurrent(
             inplace_final_state=True, cu_seqlens=offsets, ssm_state_indices=state_idx,
             num_accepted_tokens=accepted,
         ), retain_outputs=True)
-    fla_npu_rgdr = (
-        callable(fla_npu_op)
-        or str(getattr(op, "__module__", "")).startswith("fla_npu")
-    )
-    seq_vals = [0] + [q_len] * batch if fla_npu_rgdr else [q_len] * batch
-    lengths = device_values(torch, seq_vals, dtype=int32, device=device)
-    state_idx = device_values(torch, indices, dtype=int32, device=device)
-    spec = {}
-    if q_len > 1:
-        spec["num_accepted_tokens"] = device_values(torch, [1] * batch, dtype=int32, device=device)
     return wrap_ring_step(slots, lambda s: op(
-        q[s], k[s], v[s], state, g=gate, beta=beta, scale=scale,
-        actual_seq_lengths=lengths, ssm_state_indices=state_idx, **spec,
+        q[s], k[s], v[s], state, g=gate, beta=beta, scale=scale, **metadata,
     ), retain_outputs=True)
 
 
@@ -690,15 +720,22 @@ def _verified_state_dtype(tensor: Any, expected: str) -> str:
     return actual
 
 
+def _chunk_kda_beta_dtype(dtype: str) -> str:
+    # The native CANN binding accepts BF16 or FP32 beta for either QKV dtype.
+    if dtype in {"fp16", "float16"}:
+        return FLOAT32
+    if dtype in {"bf16", BFLOAT16}:
+        return dtype
+    raise ProfilerUsageError(f"bench_chunk_kda_dtype_unsupported: {dtype}")
+
+
 def _chunk_kda_operands(
     case: Mapping[str, Any], context: Mapping[str, Any] | None = None
 ) -> tuple[tuple[int, int, int, int], str, str]:
     shape = shape_of(case)
     geom = _resolve_recurrent_geometry(case, shape, context, is_gdn_recurrent=False)
-    dtype = str(case.get("dtype", "bf16"))
-    # The native CANN binding accepts BF16 or FP32 beta for either QKV dtype.
-    beta_dtype = FLOAT32 if dtype in {"fp16", "float16"} else dtype
-    return (1, geom.eff_tokens, geom.eff_heads, geom.eff_head_dim), dtype, beta_dtype
+    dtype = require_declared_dtype(case).lower()
+    return (1, geom.eff_tokens, geom.eff_heads, geom.eff_head_dim), dtype, _chunk_kda_beta_dtype(dtype)
 
 
 def _chunk_kda_buffer_bytes(
@@ -766,8 +803,8 @@ def _build_chunk_kda(
     batch = 1
     tokens, head_dim = geom.tokens, geom.head_dim
     eff_tokens, eff_heads, eff_head_dim = geom.eff_tokens, geom.eff_heads, geom.eff_head_dim
-    dtype_name = str(case.get("dtype", "bf16"))
-    beta_dtype_name = FLOAT32 if dtype_name in {"fp16", "float16"} else dtype_name
+    dtype_name = require_declared_dtype(case).lower()
+    beta_dtype_name = _chunk_kda_beta_dtype(dtype_name)
     is_fla_npu = op_mod.startswith("fla_npu")
     if is_fla_npu:
         rope_dim = int(OP_CFG["mla_rope_dim"])
@@ -779,8 +816,8 @@ def _build_chunk_kda(
     state_dtype_name, state_dt, state_eb = _resolve_state_dtype(
         torch, case, shape, context, builder="chunk_kda_fwd", upstream_abi="chunk_kda_fwd"
     )
-    fp32 = getattr(torch, FLOAT32)
-    beta_dtype = fp32 if beta_dtype_name == FLOAT32 else dtype
+    fp32 = resolve_case_dtype(torch, {"dtype": FLOAT32})
+    beta_dtype = resolve_case_dtype(torch, {"dtype": beta_dtype_name})
     shared_bytes, tensor_bytes, workspace_bytes = _chunk_kda_buffer_bytes(
         exec_dims, dtype_name, beta_dtype_name, state_eb=state_eb
     )
@@ -1041,7 +1078,7 @@ def _build_fused_gdn_gating(
         else:
             gdn_heads = int(OP_CFG["topk_gating_default"])
 
-    dtype_name = str(case.get("dtype", "bf16"))
+    dtype_name = require_declared_dtype(case)
     use_2d = resolved == "fused_gdn_gating_patch"
     if use_2d:
         ensure_triton_device_properties(torch, context)
@@ -1101,18 +1138,22 @@ def _build_tril_step(
     if geom.heads_from_strides:
         tril_extra["eff_heads"] = eff_heads
     if resolved == "npu_solve_tri":
-        dtype_name = str(case.get("dtype") or "bf16").strip().lower() or "bf16"
-        tri_name = dtype_name if dtype_name in {"bf16", "bfloat16", "fp16", "float16"} else BFLOAT16
-        tri_dt = dtype if tri_name == dtype_name else (torch_dtype(torch, BFLOAT16) or dtype)
+        dtype_name = require_declared_dtype(case).lower()
+        if dtype_name not in {"bf16", BFLOAT16, "fp16", "float16"}:
+            raise_unmodeled(
+                case, builder="kda_triangular_solve", upstream_abi="npu_solve_tri",
+                reason=f"npu_solve_tri_dtype_unsupported:{dtype_name}", candidates=(resolved,),
+                context=context,
+            )
         mat_dims = (1, eff_tokens, eff_heads, chunk_sz)
         record_actual_shape(
             context, tokens=geom.tokens, heads=eff_heads, head_dim=tile,
-            dtype=tri_name, actual_executed_shape=list(mat_dims), **tril_extra,
+            dtype=dtype_name, actual_executed_shape=list(mat_dims), **tril_extra,
         )
-        slots = cold_ring_slot_count(case, context, eff_tokens * eff_heads * chunk_sz * element_bytes(tri_name))
+        slots = cold_ring_slot_count(case, context, eff_tokens * eff_heads * chunk_sz * element_bytes(dtype_name))
         mat = slice_ring_tensors(
             torch, context, num_slots=slots, dims=mat_dims,
-            dtype=tri_dt, dtype_name=tri_name, device=device,
+            dtype=dtype, dtype_name=dtype_name, device=device,
         )
         return wrap_ring_step(slots, lambda s: op(mat[s], layout="bsnd"), retain_outputs=True)
     if resolved in {"solve_tril_kda", "solve_tril"}:
@@ -1146,10 +1187,11 @@ def _resolve_seq_lens(
     shape: Mapping[str, Any], *, run_tokens: int, is_gdn_recurrent: bool
 ) -> tuple[int, list[int], bool, bool]:
     has_seq = "sequences" in shape
-    has_q = "q_len" in shape
+    q_key = "length" if is_gdn_recurrent and "q_len" not in shape and "length" in shape else "q_len"
+    has_q = q_key in shape
     if has_seq and has_q:
         batch = dim_int(shape, "sequences", 1)
-        q_len = dim_int(shape, "q_len", 1)
+        q_len = dim_int(shape, q_key, 1)
         if batch * q_len != run_tokens:
             raise ProfilerUsageError("bench_recurrent_state_shape_invalid")
         return batch, [q_len] * batch, has_seq, has_q
@@ -1160,7 +1202,7 @@ def _resolve_seq_lens(
         base_q, rem_q = divmod(run_tokens, batch)
         return batch, [base_q + (1 if idx < rem_q else 0) for idx in range(batch)], has_seq, has_q
     if has_q:
-        q_len = dim_int(shape, "q_len", 1)
+        q_len = dim_int(shape, q_key, 1)
         if q_len > run_tokens or run_tokens % q_len != 0:
             raise ProfilerUsageError("bench_recurrent_state_shape_invalid")
         batch = run_tokens // q_len
@@ -1267,11 +1309,19 @@ def recurrent_builder(
                     reason=f"recurrent_gdn_seq_len_exceeds_native_limit:{max_q}>{_RECURRENT_GDN_MAX_SEQ_LEN}",
                     candidates=("fused_recurrent_gated_delta_rule",), context=context,
                 )
-        qkv_name = BFLOAT16 if (chunk_tnd or recurrent_op) else str(case.get("dtype", "bf16"))
+        qkv_name = BFLOAT16 if (chunk_tnd or recurrent_op) else require_declared_dtype(case)
         qkv_dt = getattr(torch, BFLOAT16, dtype) if (chunk_tnd or recurrent_op) else dtype
         state_dtype_name, state_dt, state_eb = _resolve_state_dtype(
             torch, case, shape, context, builder=builder, upstream_abi=upstream_abi
         )
+        slot_indices = list(range(run_tokens)) if (recurrent_op or fla_recurrent) else []
+        recurrent_metadata: dict[str, Any] = {}
+        if recurrent_op:
+            recurrent_metadata = _recurrent_gdn_metadata(
+                torch, case, context, builder=builder, upstream_abi=upstream_abi,
+                seq_lens=seq_lens, indices=slot_indices, state_dtype=state_dtype_name,
+                head_dim=run_head_dim, fla_npu=fla_npu_rgdr, device=device,
+            )
         tensor_dims = (
             (run_tokens, run_heads, run_head_dim)
             if (chunk_tnd or recurrent_op)
@@ -1343,8 +1393,6 @@ def recurrent_builder(
             charge_alloc_bytes(context, state_bytes)
             state = zeros(torch, *state_dims, dtype=state_dt, device=device)
             _verified_state_dtype(state, state_dtype_name)
-            # Assign a distinct state slot per retained token so multi-token chains preserve earlier recovery snapshots.
-            slot_indices = list(range(run_tokens))
             if fla_recurrent:
                 gated = _filled(torch, (1, run_tokens, run_heads), g_val, dtype=fp32, device=device)
                 beta = _filled(torch, (1, run_tokens, run_heads), b_val, dtype=qkv_dt, device=device)
@@ -1366,17 +1414,10 @@ def recurrent_builder(
                     initial_state=state, inplace_final_state=True,
                     cu_seqlens=cu_seqlens, ssm_state_indices=state_idx, **fla_spec,
                 ), retain_outputs=True)
-            rec_vals = [0, *seq_lens] if fla_npu_rgdr else seq_lens
-            rec_lens = device_values(torch, rec_vals, dtype=int32_dt, device=device)
-            state_idx = device_values(torch, slot_indices, dtype=int32_dt, device=device)
             gated = _filled(torch, (run_tokens, run_heads), g_val, dtype=fp32, device=device)
             beta = _filled(torch, (run_tokens, run_heads), b_val, dtype=qkv_dt, device=device)
-            spec: dict[str, Any] = {}
-            if max_q > 1:
-                spec["num_accepted_tokens"] = device_values(torch, [1] * batch, dtype=int32_dt, device=device)
             return wrap_ring_step(slots, lambda s: op(
-                q_ring[s], k_ring[s], v_ring[s], state, beta=beta, g=gated,
-                actual_seq_lengths=rec_lens, ssm_state_indices=state_idx, scale=scale, **spec,
+                q_ring[s], k_ring[s], v_ring[s], state, beta=beta, g=gated, scale=scale, **recurrent_metadata,
             ), retain_outputs=True)
         if batch > 1 and not vllm_kda:
             raise ProfilerUsageError("bench_recurrent_state_shape_invalid")

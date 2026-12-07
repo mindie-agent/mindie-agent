@@ -26,7 +26,7 @@ provenance:
   source_locator: cann/cannbot-skills@f305e200aa4b1e1fed73cd21ff1f083b8df25a1e:cann/msaicerr-dump-analysis/SKILL.md
   source_type: ecosystem_repo
   supersedes: []
-revision: 1
+revision: 2
 schema: mindie-graded-unit/1
 status: active
 summary: Decodes AI Core exception registers across Stars (hex bitmask, 176 bits,
@@ -72,7 +72,7 @@ updated_at: '2026-10-21'
 | `MTE` | Memory Transfer Engine | 5 sub-dicts: `soc_err_info_dict`, `fmc_err_info_dict`, `fmd_err_info_dict`, `unzip_err_info_dict`, `aipp_err_info_dict` | GM/UB/L1 read-write fault, `FMC`/`FMD` compression error, `UNZIP` overflow, or `AIPP` config fault |
 
 3. **Special Stars Override Rules**:
-   - **`0x800000` + `dha status 1`**: When `error code == 0x800000` (`biu_err`) and the log contains `dha status 1`, override the generic BIU fault with **Return Code `105` (Atomic Accumulation Value Overflow)** (`SetAtomicAdd` produced `INF`/`NAN` in GM).
+   - **`0x800000` + `dha status 1`**: In `msaicerr`, Return Code `105` denotes a **missing framework memset** (requiring evidence that the memset check failed, which takes precedence when present), while Return Code `107` denotes **Atomic Accumulation Value Overflow** (`SetAtomicAdd` produced `INF`/`NAN` in GM). Inspect both the memset check result and `dha status` before classifying the fault.
    - **`0x0` v300 Extend-Info Reconstruction**: When `error code == 0x0`, extract `(err_time, err_pc, err_status)` triples from `aicore_err_extend_info` (`v300`), shift bits (`err_status << 16` or subdomain offset), and re-decode the reconstructed bitmask.
 
 4. **David Architecture Decoding (`dav_m300` Decimal Bit Offsets)**:

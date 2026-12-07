@@ -11,10 +11,13 @@
 """Shared CANN release ordering and inclusive ABI compatibility windows."""
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
-from functools import total_ordering
+from functools import lru_cache, total_ordering
 from types import MappingProxyType
-from typing import Literal
+from typing import Literal, ParamSpec, TypeVar, cast
+
+_CanonicalValue = TypeVar("_CanonicalValue")
 
 CannReleaseEra = Literal["semver_8x", "semver_9x", "calver_26x"]
 CANN_VERSION_TIMELINE = MappingProxyType({
@@ -23,6 +26,18 @@ CANN_VERSION_TIMELINE = MappingProxyType({
     "26.2.rc1": 2620, "26.2.0": 2621,
 })
 _VERSION = re.compile(r"(8|9|26)\.(\d+)(?:\.(\d+))?(?:[.-]?rc(\d+))?", re.IGNORECASE)
+_VERSION_CACHE_SIZE = 256
+_Parameters = ParamSpec("_Parameters")
+_Result = TypeVar("_Result")
+
+
+def _version_cache(func: Callable[_Parameters, _Result]) -> Callable[_Parameters, _Result]:
+    # The cache wrapper forwards the original function's parameters and result.
+    decorate = cast(
+        Callable[[Callable[_Parameters, _Result]], Callable[_Parameters, _Result]],
+        lru_cache(maxsize=_VERSION_CACHE_SIZE),
+    )
+    return decorate(func)
 
 
 @total_ordering
@@ -43,7 +58,19 @@ class CannVersionSpec:
     def _order_key(self) -> tuple[int, int, bool, int]:
         return self.timeline_rank, self.patch, self.rc is None, self.rc or 0
 
+    def canonical_fields(self, encode: Callable[[object], _CanonicalValue]) -> dict[str, _CanonicalValue]:
+        return {
+            "era": encode(self.era),
+            "major": encode(self.major),
+            "minor": encode(self.minor),
+            "patch": encode(self.patch),
+            "raw_version": encode(self.raw_version),
+            "rc": encode(self.rc),
+            "timeline_rank": encode(self.timeline_rank),
+        }
 
+
+@_version_cache
 def parse_cann_version(version: str) -> CannVersionSpec:
     """Parse classic CANN releases and the 26.x calendar-version series."""
     match = _VERSION.fullmatch(version.strip())
@@ -64,6 +91,7 @@ def parse_cann_version(version: str) -> CannVersionSpec:
     return CannVersionSpec(rank, tag, major, minor, patch, rc, era)
 
 
+@_version_cache
 def cann_version_in_window(
     version: CannVersionSpec | str,
     min_cann_version: CannVersionSpec | str | None = None,
@@ -91,13 +119,14 @@ def extract_cann_version_from_text(text: str) -> str | None:
         if not line or line.startswith("#"):
             continue
         for bracket in _BUILD_RELEASE.finditer(line):
-            for token in reversed(bracket[1].split(":")):
+            release: str = bracket.group(1)
+            for token in reversed(release.split(":")):
                 if _RELEASE_TOKEN.fullmatch(token.strip()):
                     return token.strip()
         _, sep, rhs = line.partition("=")
         match = _RELEASE_TOKEN.search(rhs if sep else line)
         if match:
-            return match[0]
+            return match.group(0)
     return None
 
 

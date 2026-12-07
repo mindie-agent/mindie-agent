@@ -32,18 +32,22 @@ from __future__ import annotations
 
 import logging
 import math
-from typing import Any, Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from typing import Any
 
 from mindie_agent.core.observability import record_degraded
 from mindie_agent.profiler.sources import _dfx_trace
 from mindie_agent.profiler.sources.events import ProfilerUsageError
+
 from .abi import bind_device, measure_memory, vram_budget
+from .env_fingerprint import infer_soc_arch
 from .operators_common import (
     _account_alloc_bytes,
     _is_live_torch_npu_runtime,
     bootstrap_vllm_ascend_custom_op_env,
     ensure_triton_device_properties,
     ensure_vllm_ascend_custom_ops,
+    resolve_op,
 )
 from .profiles import profile_section
 
@@ -142,6 +146,10 @@ def cold_ring_plan(
             total = stride
             single_slot_fallback = True
             explicit_l2_flush_required = True
+    disjoint = stride >= CACHELINE_BYTES and stride % CACHELINE_BYTES == 0
+    qualified = disjoint and (
+        single_slot_fallback or (total >= required and (cap is None or total <= cap))
+    )
     return {
         "schema": RING_SCHEMA,
         "l2_bytes": size,
@@ -154,7 +162,8 @@ def cold_ring_plan(
         "required_bytes": required,
         "required_mib": round(required / MIB, _ROUND_US),
         "cacheline_bytes": CACHELINE_BYTES,
-        "disjoint_cacheline": stride >= CACHELINE_BYTES and stride % CACHELINE_BYTES == 0,
+        "disjoint_cacheline": disjoint,
+        "qualified": qualified,
         "single_slot_fallback": single_slot_fallback,
         "explicit_l2_flush_required": explicit_l2_flush_required,
         "rule": (
@@ -188,7 +197,7 @@ class ColdRing:
         self._precycled = 0
         self._hot_calls = 0
 
-    def allocate(self) -> "ColdRing":
+    def allocate(self) -> ColdRing:
         total = int(self.plan["total_bytes"])
         self._buffer = self.torch.empty(
             total, dtype=self.torch.uint8, device=f"npu:{self.ordinal}"
@@ -577,7 +586,13 @@ def build_admitted_context(
     )
     if ring is not None and allocate:
         ring.allocate()
-    return {
+    device_name = str(binding.get("device_name") or "").strip()
+    if not device_name and not allow_cpu_smoke:
+        name_fn = resolve_op(torch, "get_device_name", context=bootstrap_ctx, allow_torch_attr=False)
+        if callable(name_fn):
+            device_name = str(name_fn(binding["ordinal"]) or "").strip()
+    detected_arch = infer_soc_arch(device_name) if device_name else "unknown"
+    ctx: dict[str, Any] = {
         "schema": CONTEXT_SCHEMA,
         "torch": torch,
         "torch_npu": torch_npu,
@@ -592,6 +607,9 @@ def build_admitted_context(
         "allow_cpu_smoke": bool(allow_cpu_smoke),
         "protocol": protocol_cls(runtime),
     }
+    if detected_arch != "unknown":
+        ctx["soc_arch"] = detected_arch
+    return ctx
 
 
 def close_context(context: Mapping[str, Any]) -> None:

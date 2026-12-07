@@ -8,6 +8,9 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
+# Preserve the existing enum string representation.
+# ruff: noqa: UP042
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -21,7 +24,7 @@ from ._validate import (
     require_nonneg_int,
     require_pos_int,
 )
-from .types import CollectiveKind, DType, LinkTier
+from .types import CollectiveKind, DType, HardwareLinkTier
 
 
 class ChipArch(str, Enum):
@@ -139,7 +142,7 @@ class CollectiveProtocolBand:
 
 @dataclass(frozen=True, slots=True)
 class FabricLinkSpec:
-    tier: LinkTier
+    tier: HardwareLinkTier
     unidirectional_bw_gbps: float
     bidirectional_bw_gbps: float
     base_latency_us: float
@@ -171,9 +174,9 @@ class TopologySpec:
     packages_per_node: int
     dies_per_package: int
     total_dies: int
-    intra_package_tier: LinkTier | None
-    intra_node_tier: LinkTier
-    inter_node_tier: LinkTier | None
+    intra_package_tier: HardwareLinkTier | None
+    intra_node_tier: HardwareLinkTier
+    inter_node_tier: HardwareLinkTier | None
     links: tuple[FabricLinkSpec, ...]
 
     def __post_init__(self) -> None:

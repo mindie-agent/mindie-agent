@@ -15,6 +15,7 @@ from __future__ import annotations
 import io
 import json
 import shutil
+import socket
 import sys
 import threading
 import time
@@ -44,14 +45,25 @@ from mindie_agent.mcp import server
 from mindie_agent.mcp.adapters import get_adapter
 from mindie_agent.mcp.api import (
     AdapterInputError,
+    KernelExecutionError,
     KernelExecutor,
     KernelOp,
     KernelResult,
     RemoteAdminOp,
+    RemoteBashOp,
 )
 from mindie_agent.mcp.host_detect import resolve_host_session
+from mindie_agent.mcp.remote_results import finish_remote_bash
 from mindie_agent.mcp.router import InProcessKernelExecutor, MCPRouter
 from mindie_agent.mcp.schemas import build_tool_schemas, compute_watchdog_budget_s
+from mindie_agent.remote.api import AuthProfile, RpcStreamType, TargetSpec
+from mindie_agent.remote.ssh_pool import (
+    RpcConnection,
+    RpcConnectionPool,
+    decode_frame_from_stream,
+    decode_frame_payload,
+    encode_json_frame,
+)
 
 _JOB_CALLS = (
     ("dsh", "canonical", "remote_bash", "remote_job", "action", "job_id"),
@@ -296,8 +308,6 @@ def test_bad_frames_do_not_terminate_stdio() -> None:
 ])
 def test_search_offsets_page_real_matches(remote_kernel, tmp_path, host, tool, pattern_key, path_key) -> None:
     is_glob = tool in ("remote_Glob", "remote_find_by_name")
-    if not is_glob and shutil.which("rg") is None:
-        pytest.skip("ripgrep (rg) binary unavailable in PATH")
     if is_glob:
         for index in range(22):
             (tmp_path / f"word-{index:02d}.txt").touch()
@@ -351,6 +361,22 @@ def test_kb_explain_reports_budget_exclusion(tmp_path) -> None:
 
 
 @pytest.mark.tier0
+@pytest.mark.parametrize("arguments", [{"Path": "sample.txt"}, {}, {"path": "sample.txt", "offset": "1"}])
+def test_read_input_repair_includes_hint(arguments: dict[str, Any]) -> None:
+    out = io.BytesIO()
+    srv = server.create_server(
+        cli_host="dsh", in_stream=io.BytesIO(_call(1, "remote_read", **arguments)),
+        out_stream=out, enable_update_check=False,
+    )
+    assert srv.serve() == 0
+    reply = json.loads(out.getvalue())["result"]
+    assert reply["isError"] is True
+    repair = _result(reply)["input_repair"]
+    assert repair["hint"] == repair["suggestion"]
+    assert repair["hint"]
+
+
+@pytest.mark.tier0
 def test_input_repair() -> None:
     router = _router("dsh")
     typo = _result(router.call_tool("kb_querry", {"query": "npu"}))
@@ -385,7 +411,7 @@ def test_dialect_timeout_and_compact_descriptions() -> None:
         patch = next(tool for name, tool in lookup.items() if name in ("remote_apply_patch", "remote_applypatch"))
         assert "Overwrite by default" in write["description"] and "creates parents" in write["description"]
         assert "per file" in patch["description"] and "changed_paths" in patch["description"]
-        assert "mindie workflow <cmd> --schema" in lookup["mindie_workflow"]["description"]
+        assert "mindie workflow --schema" in lookup["mindie_workflow"]["description"]
         assert "pinned refs" in lookup["kb_explain"]["description"]
         assert "discover" not in lookup["remote_admin"]["inputSchema"]["properties"]
 
@@ -512,8 +538,8 @@ def test_large_workflow_observations_stay_in_memory(tmp_path, monkeypatch) -> No
 
 
 @pytest.mark.tier1
-@pytest.mark.parametrize("payload", [None, {}, {"kind": "text", "path": "test", "content": []}])
-def test_remote_read_surfaces_invalid_success_payload(remote_kernel, tmp_path, monkeypatch, payload) -> None:
+@pytest.mark.parametrize("payload", [None, {}, {"kind": "text", "path": "test", "content": [], "truncated": False}])
+def test_remote_read_surfaces_invalid_success_payload(remote_kernel, tmp_path, payload) -> None:
     path = tmp_path / "message.txt"
     path.write_text("real remote content", encoding="utf-8")
     router = _router("dsh", executor=remote_kernel)
@@ -521,15 +547,40 @@ def test_remote_read_surfaces_invalid_success_payload(remote_kernel, tmp_path, m
     assert not valid["isError"] and _result(valid)["content"] == "real remote content"
     empty = router.call_tool("remote_glob", {"path": str(tmp_path), "pattern": "*.missing"})
     assert not empty["isError"] and _result(empty)["matches"] == []
-    real_read = remote.remote_read
 
-    def drop_payload(req, **kwargs):
-        receipt = real_read(req, **kwargs)
-        assert receipt.payload["content"] == "real remote content"
-        return replace(receipt, payload=payload)
+    # Send malformed success payloads at the MDRP boundary.
+    client, peer = socket.socketpair()
+    with client, peer, ThreadPoolExecutor(max_workers=1) as executor:
+        peer.settimeout(10)
+        peer.sendall(encode_json_frame(RpcStreamType.EVENT_WAKE, 0, {"event": "ready"}))
 
-    monkeypatch.setattr(remote, "remote_read", drop_payload)
-    invalid = router.call_tool("remote_read", {"path": str(path)})
+        def answer_read() -> None:
+            with peer.makefile("rb") as stream:
+                request = decode_frame_from_stream(stream)
+            assert request.stream_type is RpcStreamType.RPC_REQ
+            metadata, _ = decode_frame_payload(request)
+            assert metadata["op"] == "read" and metadata["params"]["path"] == str(path)
+            peer.sendall(encode_json_frame(
+                RpcStreamType.RPC_RESP, request.req_id, {"ok": True, "result": payload},
+            ))
+
+        def connect(
+            target: TargetSpec, _profile: AuthProfile | None, auth_hash: str, _deadline: Deadline,
+        ) -> RpcConnection:
+            return RpcConnection(
+                pool_key=target.pool_key(auth_hash), stdin=client.makefile("wb"), stdout=client.makefile("rb"),
+            )
+
+        pending = executor.submit(answer_read)
+        pool = RpcConnectionPool(connector=connect)
+        try:
+            router = _router("dsh", executor=InProcessKernelExecutor(rpc_pool=pool))
+            invalid = router.call_tool("remote_read", {"path": str(path)})
+            pending.result()
+        finally:
+            peer.shutdown(socket.SHUT_WR)
+            pool.close_all()
+
     assert invalid["isError"] is True
     assert _result(invalid)["error_code"] == "REMOTE_RESULT_INVALID"
 
@@ -581,21 +632,17 @@ def test_mcp_interactive_can_launch_without_tty_and_send_eof(remote_kernel, tmp_
 
 
 @pytest.mark.tier1
-def test_async_bash_requires_typed_effect_from_real_acknowledgement(remote_kernel, tmp_path, monkeypatch) -> None:
-    real_bash = remote.remote_bash
-    jobs = []
+def test_async_bash_requires_typed_effect_from_real_acknowledgement(remote_kernel, tmp_path) -> None:
+    op = RemoteBashOp(command="sleep 2", cwd=str(tmp_path), yield_ms=0)
+    pool = remote_kernel._rpc_pool
+    receipt = remote.remote_bash(
+        remote.RemoteBashRequest(command=op.command, cwd=op.cwd, yield_ms=op.yield_ms), pool=pool,
+    )
+    assert receipt.payload is not None and receipt.payload["state"] == "running"
+    result = finish_remote_bash(op, receipt, pool=pool, cancel_token=None)
+    assert result.status == "running" and result.effect_state is EffectState.UNKNOWN
 
-    def drop_effect(req, **kwargs):
-        receipt = real_bash(req, **kwargs)
-        assert receipt.payload["state"] == "running"
-        jobs.append(receipt.payload["job_id"])
-        return replace(receipt, effect_state=None)
-
-    monkeypatch.setattr(remote, "remote_bash", drop_effect)
-    router = _router("dsh", executor=remote_kernel)
-    result = router.call_tool("remote_bash", {
-        "command": "sleep 2", "cwd": str(tmp_path), "yield_ms": 0,
-    })
-    assert jobs and result["isError"] is True
-    body = _result(result)
-    assert body["error_code"] == "REMOTE_RESULT_INVALID" and body["effect_state"] == "unknown"
+    with pytest.raises(KernelExecutionError) as rejected:
+        finish_remote_bash(op, replace(receipt, effect_state=None), pool=pool, cancel_token=None)
+    assert rejected.value.error_code == "REMOTE_RESULT_INVALID"
+    assert rejected.value.effect_state is EffectState.UNKNOWN

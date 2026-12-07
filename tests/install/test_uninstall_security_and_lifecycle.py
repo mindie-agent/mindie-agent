@@ -18,33 +18,22 @@ import hashlib
 import json
 import os
 import shutil
-import stat
 import subprocess
 import sys
+import tomllib
 import zipfile
-from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 from mindie_agent.core.locks import acquire_generation_lease
-from mindie_agent.core.outcome import Deadline, OutcomeState, PreconditionError
-from mindie_agent.core.platform import PlatformKind
-from mindie_agent.install import installer, shim
-from mindie_agent.install.api import (
-    HostDetection,
-    HostId,
-    HostInstallPlan,
-    HostInstallReceipt,
-)
+from mindie_agent.core.outcome import Deadline, ExitCode, OutcomeState, PreconditionError
+from mindie_agent.core.platform import PlatformKind, current_platform
+from mindie_agent.core.process import ProcessSpec, SpawnSpec, run_owned, spawn_owned
+from mindie_agent.install import installer, shim, updater
+
+from .test_install_and_updater import _host_command
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-
-
-def _make_exec(path: Path, content: str) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(content, encoding="utf-8", newline="\n")
-    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    return path
 
 
 def _build_probe_wheel(dest_dir: Path, version: str = "0.2.0") -> Path:
@@ -95,85 +84,33 @@ def _build_probe_wheel(dest_dir: Path, version: str = "0.2.0") -> Path:
     return whl
 
 
-@dataclass
-class _StubHostDriver:
-    host_id: HostId
-    fail_uninstall: bool = False
-    uninstall_calls: int = 0
-    apply_calls: int = 0
+@pytest.fixture
+def isolated_host_bin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    bin_dir = tmp_path / "host-bin"
+    bin_dir.mkdir()
+    monkeypatch.setenv("PATH", str(bin_dir))
+    return bin_dir
 
-    def detect(self) -> HostDetection:
-        return HostDetection(
-            host_id=self.host_id,
-            installed=True,
-            binary_path=None,
-            config_dir=None,
-            detected_version="1.0.0",
-            notes=("stub",),
-        )
 
-    def plan(
-        self,
-        detection: HostDetection,
-        *,
-        shim_path: Path,
-        signed_python: Path | None = None,
-        surface: str = "all",
-    ) -> HostInstallPlan:
-        return HostInstallPlan(
-            host_id=self.host_id,
-            target_paths=(),
-            mcp_command=(str(signed_python or sys.executable), str(shim_path)),
-            hooks_count=0,
-            skill_path=None,
-            actions=("install stub",),
-        )
-
-    def apply(self, plan: HostInstallPlan, *, deadline: Deadline) -> HostInstallReceipt:
-        self.apply_calls += 1
-        return HostInstallReceipt(
-            host_id=self.host_id,
-            outcome=OutcomeState.SUCCEEDED,
-            written_paths=(),
-            verified=True,
-            message="applied",
-        )
-
-    def verify(self, detection: HostDetection) -> HostInstallReceipt:
-        return HostInstallReceipt(
-            host_id=self.host_id,
-            outcome=OutcomeState.SUCCEEDED,
-            written_paths=(),
-            verified=True,
-            message="verified",
-        )
-
-    def uninstall(self, detection: HostDetection, *, dry_run: bool = False) -> HostInstallReceipt:
-        self.uninstall_calls += 1
-        if self.fail_uninstall:
-            return HostInstallReceipt(
-                host_id=self.host_id,
-                outcome=OutcomeState.FAILED,
-                written_paths=(),
-                verified=False,
-                message=f"simulated uninstall failure for {self.host_id}",
-            )
-        return HostInstallReceipt(
-            host_id=self.host_id,
-            outcome=OutcomeState.SUCCEEDED,
-            written_paths=(),
-            verified=True,
-            message=f"uninstalled {self.host_id}",
-        )
+def _seed_codex_config(home: Path) -> Path:
+    config = home / ".codex" / "config.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text(
+        '[mcp_servers.user_tool]\ncommand = "user-tool"\n\n'
+        '[mcp_servers.mindie_agent]\ncommand = "mindie-agent"\n',
+        encoding="utf-8",
+    )
+    return config
 
 
 def _seed_minimal_install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path, Path, Path]:
-    fake_home = tmp_path / "home"
-    fake_home.mkdir(parents=True, exist_ok=True)
+    home = tmp_path / "home"
+    home.mkdir(parents=True, exist_ok=True)
     data_home = tmp_path / "mindie_data"
     config_home = tmp_path / "mindie_cfg"
     config_home.mkdir(parents=True, exist_ok=True)
-    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.setenv("MINDIE_DATA_HOME", str(data_home))
     monkeypatch.setenv("MINDIE_CONFIG_HOME", str(config_home))
 
@@ -188,7 +125,17 @@ def _seed_minimal_install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tu
     )
     (config_home / "privacy.json").write_text('{"schema": "mindie-consent/1", "tier": "local-only"}\n', encoding="utf-8")
     (config_home / "machines.json").write_text('{"machines": {}}\n', encoding="utf-8")
-    return fake_home, data_home, config_home, slot_dir
+    return home, data_home, config_home, slot_dir
+
+
+def _assert_shared_launchers(home: Path, data_home: Path) -> None:
+    assert (data_home / "current" / "mindie_shim.py").is_file()
+    assert (data_home / "bin" / "mindie").is_file()
+    if os.name == "nt":
+        assert (data_home / "bin" / "mindie.cmd").is_file()
+        assert (data_home / "bin" / "mindie-agent.cmd").is_file()
+    else:
+        assert (home / ".local" / "bin" / "mindie").is_symlink()
 
 
 # ---------------------------------------------------------------------------
@@ -316,13 +263,16 @@ def test_p0_2_rejects_env_homes_git_symlinks_overlaps_and_live_runtime(
 
 
 @pytest.mark.tier1
+@pytest.mark.usefixtures("isolated_host_bin")
 def test_p0_2_rejects_unowned_dir_before_mutation_and_accepts_partial_mindie_without_marker(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    fake_home = tmp_path / "home"
-    fake_home.mkdir()
-    monkeypatch.setenv("HOME", str(fake_home))
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    codex_config = _seed_codex_config(home)
+    original_config = codex_config.read_bytes()
 
     unowned_cfg = tmp_path / "unowned_cfg"
     unowned_cfg.mkdir()
@@ -334,7 +284,6 @@ def test_p0_2_rejects_unowned_dir_before_mutation_and_accepts_partial_mindie_wit
     safe_data.mkdir()
     (safe_data / "campaigns").mkdir()
 
-    stub_codex = _StubHostDriver(host_id="codex")
     with pytest.raises(PreconditionError) as exc_unowned:
         installer.uninstall_mindie_agent(
             installer.UninstallOptions(
@@ -343,10 +292,9 @@ def test_p0_2_rejects_unowned_dir_before_mutation_and_accepts_partial_mindie_wit
                 data_home=safe_data,
                 config_home=unowned_cfg,
             ),
-            host_installers={"codex": stub_codex},
         )
     assert exc_unowned.value.error_code == "UNOWNED_UNINSTALL_ROOT"
-    assert stub_codex.uninstall_calls == 0, "Validation must fail BEFORE mutating any host!"
+    assert codex_config.read_bytes() == original_config
     assert precious.is_file()
 
     # Partial/broken ~/.mindie (corrupt privacy.json, ZERO magic marker) MUST be accepted and purged!
@@ -364,19 +312,24 @@ def test_p0_2_rejects_unowned_dir_before_mutation_and_accepts_partial_mindie_wit
             data_home=broken_data,
             config_home=broken_cfg,
         ),
-        host_installers={"codex": stub_codex},
     )
     assert rcpt.outcome is OutcomeState.SUCCEEDED
+    assert tomllib.loads(codex_config.read_text(encoding="utf-8"))["mcp_servers"] == {
+        "user_tool": {"command": "user-tool"},
+    }
     assert not broken_cfg.exists()
     assert not broken_data.exists()
 
 
 @pytest.mark.tier1
+@pytest.mark.usefixtures("isolated_host_bin")
 def test_p0_2_managed_subpath_purge_preserves_unrelated_files_in_shared_roots(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _, data_home, config_home, _ = _seed_minimal_install(tmp_path, monkeypatch)
+    home, data_home, config_home, _ = _seed_minimal_install(tmp_path, monkeypatch)
+    codex_config = _seed_codex_config(home)
+    original_config = codex_config.read_bytes()
 
     # Plant unrelated user files inside BOTH shared dirs
     user_cfg_note = config_home / "user_notes.txt"
@@ -385,26 +338,42 @@ def test_p0_2_managed_subpath_purge_preserves_unrelated_files_in_shared_roots(
     user_unrelated_cfg.write_text('{"other_tool": 42}\n', encoding="utf-8")
     user_data_file = data_home / "my_precious_dataset.bin"
     user_data_file.write_bytes(b"dataset-bytes")
+    cache_home = tmp_path / "external-cache"
+    monkeypatch.setenv("MINDIE_CACHE_HOME", str(cache_home))
+    (cache_home / "channels").mkdir(parents=True)
+    cache_paths = (
+        cache_home / "install-receipt.json",
+        cache_home / "update-state.json",
+        cache_home / "channels" / "aabb.json",
+    )
+    for path in cache_paths:
+        path.write_bytes(b"{}\n")
+    user_cache_file = cache_home / "other-tool.json"
+    user_cache_file.write_bytes(b'{"owner":"other"}\n')
     (data_home / "campaigns" / "c1").mkdir(parents=True)
     (data_home / "campaigns" / "c1" / "state.json").write_text("{}\n", encoding="utf-8")
 
     # Dry-run purge touches nothing
     dry_rcpt = installer.uninstall_mindie_agent(
         installer.UninstallOptions(hosts=("all",), purge_data=True, dry_run=True, data_home=data_home, config_home=config_home),
-        host_installers={"codex": _StubHostDriver(host_id="codex")},
     )
     assert dry_rcpt.outcome is OutcomeState.SUCCEEDED
+    assert codex_config.read_bytes() == original_config
+    codex_plan = next(receipt for receipt in dry_rcpt.host_receipts if receipt.host_id == "codex")
+    assert codex_plan.written_paths == (codex_config,)
     assert (config_home / "privacy.json").is_file()
     assert (data_home / "campaigns" / "c1" / "state.json").is_file()
     assert config_home not in dry_rcpt.removed_paths
     assert data_home not in dry_rcpt.removed_paths
+    assert all(path.is_file() for path in cache_paths)
+    assert {cache_paths[0], cache_paths[1], cache_home / "channels"} <= set(dry_rcpt.removed_paths)
 
     # Real purge removes ONLY MindIE managed subpaths and preserves unrelated user files
     rcpt = installer.uninstall_mindie_agent(
         installer.UninstallOptions(hosts=("all",), purge_data=True, data_home=data_home, config_home=config_home),
-        host_installers={"codex": _StubHostDriver(host_id="codex")},
     )
     assert rcpt.outcome is OutcomeState.SUCCEEDED
+    assert "mindie_agent" not in tomllib.loads(codex_config.read_text(encoding="utf-8"))["mcp_servers"]
     assert not (config_home / "privacy.json").exists()
     assert not (config_home / "machines.json").exists()
     assert not (data_home / "campaigns").exists()
@@ -413,6 +382,8 @@ def test_p0_2_managed_subpath_purge_preserves_unrelated_files_in_shared_roots(
     assert user_cfg_note.is_file()
     assert user_unrelated_cfg.is_file()
     assert user_data_file.is_file()
+    assert all(not path.exists() for path in cache_paths)
+    assert user_cache_file.read_bytes() == b'{"owner":"other"}\n'
 
 
 # ---------------------------------------------------------------------------
@@ -421,14 +392,17 @@ def test_p0_2_managed_subpath_purge_preserves_unrelated_files_in_shared_roots(
 
 
 @pytest.mark.tier1
+@pytest.mark.usefixtures("isolated_host_bin")
 def test_p1_1_scoped_host_rejects_purge_and_preserves_shared_runtime(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    fake_home, data_home, config_home, slot_dir = _seed_minimal_install(tmp_path, monkeypatch)
-    drv_codex = _StubHostDriver(host_id="codex")
-    drv_cc = _StubHostDriver(host_id="cc")
-    registry = {"codex": drv_codex, "cc": drv_cc}
+    home, data_home, config_home, slot_dir = _seed_minimal_install(tmp_path, monkeypatch)
+    codex_config = _seed_codex_config(home)
+    original_codex = codex_config.read_bytes()
+    claude_config = home / ".claude.json"
+    claude_config.write_text('{"mcpServers": {"mindie-agent": {"command": "mindie-agent"}}}\n', encoding="utf-8")
+    original_claude = claude_config.read_bytes()
 
     # Scoped --host + --purge-data MUST fail before touching anything
     with pytest.raises(PreconditionError) as exc_scoped:
@@ -439,10 +413,10 @@ def test_p1_1_scoped_host_rejects_purge_and_preserves_shared_runtime(
                 data_home=data_home,
                 config_home=config_home,
             ),
-            host_installers=registry,
         )
     assert exc_scoped.value.error_code == "SCOPED_HOST_PURGE_FORBIDDEN"
-    assert drv_codex.uninstall_calls == 0
+    assert codex_config.read_bytes() == original_codex
+    assert claude_config.read_bytes() == original_claude
 
     # Scoped --host codex unregisters ONLY codex and leaves shared shims/symlinks/slots/data untouched!
     rcpt = installer.uninstall_mindie_agent(
@@ -452,16 +426,16 @@ def test_p1_1_scoped_host_rejects_purge_and_preserves_shared_runtime(
             data_home=data_home,
             config_home=config_home,
         ),
-        host_installers=registry,
     )
     assert rcpt.outcome is OutcomeState.SUCCEEDED
-    assert drv_codex.uninstall_calls == 1
-    assert drv_cc.uninstall_calls == 0
+    assert [receipt.host_id for receipt in rcpt.host_receipts] == ["codex"]
+    assert tomllib.loads(codex_config.read_text(encoding="utf-8"))["mcp_servers"] == {
+        "user_tool": {"command": "user-tool"},
+    }
+    assert claude_config.read_bytes() == original_claude
     assert rcpt.removed_paths == ()
     assert rcpt.removed_slots == ()
-    assert (data_home / "current" / "mindie_shim.py").is_file()
-    assert (data_home / "bin" / "mindie").is_file()
-    assert (fake_home / ".local" / "bin" / "mindie").is_symlink()
+    _assert_shared_launchers(home, data_home)
     assert (data_home / "runtime" / "pointers.json").is_file()
     assert slot_dir.is_dir()
     assert (config_home / "privacy.json").is_file()
@@ -471,10 +445,28 @@ def test_p1_1_scoped_host_rejects_purge_and_preserves_shared_runtime(
 def test_p1_1_full_uninstall_aborts_before_shared_deletion_when_host_fails(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    isolated_host_bin: Path,
 ) -> None:
-    fake_home, data_home, config_home, slot_dir = _seed_minimal_install(tmp_path, monkeypatch)
-    drv_codex = _StubHostDriver(host_id="codex", fail_uninstall=True)
-    drv_cc = _StubHostDriver(host_id="cc", fail_uninstall=False)
+    home, data_home, config_home, slot_dir = _seed_minimal_install(tmp_path, monkeypatch)
+    codex_config = _seed_codex_config(home)
+    bundle = codex_config.parent / "plugins" / "mindie-agent-bundle"
+    bundle.mkdir(parents=True)
+    codex_config.write_text(
+        codex_config.read_text(encoding="utf-8")
+        + '\n[marketplaces.mindie-agent-marketplace]\nsource_type = "local"\n'
+        + f"source = {json.dumps(str(bundle))}\n",
+        encoding="utf-8",
+    )
+    original_config = codex_config.read_bytes()
+    _host_command(
+        isolated_host_bin,
+        "codex",
+        "import sys\n"
+        "if sys.argv[1:] != ['plugin', 'marketplace', 'remove', 'mindie-agent-marketplace']:\n"
+        "    sys.exit(2)\n"
+        "print('marketplace registry is locked', file=sys.stderr)\n"
+        "sys.exit(23)\n",
+    )
 
     rcpt = installer.uninstall_mindie_agent(
         installer.UninstallOptions(
@@ -483,15 +475,18 @@ def test_p1_1_full_uninstall_aborts_before_shared_deletion_when_host_fails(
             data_home=data_home,
             config_home=config_home,
         ),
-        host_installers={"codex": drv_codex, "cc": drv_cc},
     )
     assert rcpt.outcome is OutcomeState.FAILED
     assert rcpt.error_code == "HOST_UNINSTALL_FAILED"
+    codex_receipt = next(receipt for receipt in rcpt.host_receipts if receipt.host_id == "codex")
+    assert codex_receipt.outcome is OutcomeState.FAILED
+    assert "exit=23" in codex_receipt.message
+    assert "marketplace registry is locked" in codex_receipt.message
+    assert codex_config.read_bytes() == original_config
+    assert bundle.is_dir()
     assert rcpt.removed_paths == ()
     assert rcpt.removed_slots == ()
-    assert (data_home / "current" / "mindie_shim.py").is_file()
-    assert (data_home / "bin" / "mindie").is_file()
-    assert (fake_home / ".local" / "bin" / "mindie").is_symlink()
+    _assert_shared_launchers(home, data_home)
     assert (data_home / "runtime" / "pointers.json").is_file()
     assert slot_dir.is_dir()
     assert (config_home / "privacy.json").is_file()
@@ -503,33 +498,30 @@ def test_p1_1_full_uninstall_aborts_before_shared_deletion_when_host_fails(
 
 
 @pytest.mark.tier1
+@pytest.mark.usefixtures("isolated_host_bin")
 def test_p1_2_inuse_cross_process_and_self_running_slot_deferred_honestly(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _, data_home, config_home, active_slot = _seed_minimal_install(tmp_path, monkeypatch)
+    home, data_home, config_home, active_slot = _seed_minimal_install(tmp_path / "managed data's root", monkeypatch)
+    codex_config = _seed_codex_config(home)
     inactive_slot = data_home / "runtime" / "runtimes" / "linux-x86_64-0.1.0-old00000"
     inactive_slot.mkdir(parents=True, exist_ok=True)
     (inactive_slot / "old.txt").write_text("old\n", encoding="utf-8")
 
-    # 1. Cross-process child holding shared .inuse flock
+    # 1. Cross-process child holding a shared .inuse lease
     locker_code = (
-        "import fcntl, os, sys\n"
-        "fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o644)\n"
-        "fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)\n"
-        "sys.stdout.write('LOCKED\\n'); sys.stdout.flush()\n"
-        "sys.stdin.read()\n"
+        "import sys\n"
+        "from mindie_agent.core.locks import acquire_generation_lease\n"
+        "with acquire_generation_lease(sys.argv[1]):\n"
+        "    print('LOCKED', flush=True)\n"
+        "    sys.stdin.read()\n"
     )
-    proc = subprocess.Popen(
-        [sys.executable, "-c", locker_code, str(active_slot / ".inuse")],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    try:
-        assert proc.stdout is not None
-        assert proc.stdout.readline().strip() == "LOCKED"
+    with spawn_owned(SpawnSpec(
+        (sys.executable, "-B", "-c", locker_code, str(active_slot)), cwd=REPO_ROOT,
+    )) as proc:
+        assert proc.stdin is not None and proc.stdout is not None
+        assert proc.stdout.readline().strip() == b"LOCKED"
         rcpt = installer.uninstall_mindie_agent(
             installer.UninstallOptions(
                 hosts=("all",),
@@ -537,14 +529,12 @@ def test_p1_2_inuse_cross_process_and_self_running_slot_deferred_honestly(
                 data_home=data_home,
                 config_home=config_home,
             ),
-            host_installers={"codex": _StubHostDriver(host_id="codex")},
         )
-    finally:
-        if proc.stdin is not None:
-            proc.stdin.close()
-        proc.wait(timeout=10)
+        proc.stdin.close()
+        assert proc.wait(timeout=10) == ExitCode.OK
 
     assert rcpt.outcome is OutcomeState.SUCCEEDED
+    assert "mindie_agent" not in tomllib.loads(codex_config.read_text(encoding="utf-8"))["mcp_servers"]
     assert active_slot.name in rcpt.skipped_in_use
     assert rcpt.deferred_cleanup_slots == (active_slot.name,)
     assert rcpt.deferred_cleanup_command is not None
@@ -565,7 +555,6 @@ def test_p1_2_inuse_cross_process_and_self_running_slot_deferred_honestly(
             data_home=data_home,
             config_home=config_home,
         ),
-        host_installers={"codex": _StubHostDriver(host_id="codex")},
     )
     assert rcpt_self.outcome is OutcomeState.SUCCEEDED
     assert active_slot.name in rcpt_self.deferred_cleanup_slots
@@ -576,14 +565,32 @@ def test_p1_2_inuse_cross_process_and_self_running_slot_deferred_honestly(
     with acquire_generation_lease(active_slot):
         rcpt_lease = installer.uninstall_mindie_agent(
             installer.UninstallOptions(hosts=("all",), data_home=data_home, config_home=config_home),
-            host_installers={"codex": _StubHostDriver(host_id="codex")},
         )
         assert active_slot.name in rcpt_lease.skipped_in_use
         assert active_slot.is_dir()
 
+    if os.name == "nt":
+        powershell = Path(os.environ["SYSTEMROOT"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        cleanup = run_owned(ProcessSpec(
+            argv=(str(powershell), "-NoProfile", "-Command",
+                  "$ErrorActionPreference = 'Stop'\n" + rcpt.deferred_cleanup_command),
+            deadline=Deadline.from_timeout(10),
+        ))
+    else:
+        rm = shutil.which("rm", path=os.defpath)
+        assert rm is not None
+        cleanup = run_owned(ProcessSpec(
+            argv=("/bin/sh", "-c", rcpt.deferred_cleanup_command),
+            deadline=Deadline.from_timeout(10),
+            env_overrides=(("PATH", str(Path(rm).parent)),),
+        ))
+    assert cleanup.outcome is OutcomeState.SUCCEEDED, cleanup.stderr
+    assert not active_slot.exists()
+    assert not (data_home / "runtime" / "pointers.json").exists()
+    assert (config_home / "privacy.json").is_file()
+
     rcpt_final = installer.uninstall_mindie_agent(
         installer.UninstallOptions(hosts=("all",), purge_data=True, data_home=data_home, config_home=config_home),
-        host_installers={"codex": _StubHostDriver(host_id="codex")},
     )
     assert rcpt_final.outcome is OutcomeState.SUCCEEDED
     assert rcpt_final.deferred_cleanup_slots == ()
@@ -598,17 +605,20 @@ def test_p1_2_inuse_cross_process_and_self_running_slot_deferred_honestly(
 
 
 @pytest.mark.tier1
+@pytest.mark.usefixtures("isolated_host_bin")
 def test_p2_2_try_reuse_active_slot_rejects_broken_slot_statelessly(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    fake_home = tmp_path / "home"
-    fake_home.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
     data_home = tmp_path / "data"
     config_home = tmp_path / "cfg"
-    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.setenv("MINDIE_DATA_HOME", str(data_home))
     monkeypatch.setenv("MINDIE_CONFIG_HOME", str(config_home))
+    platform = current_platform()
 
     # 1. Fresh install (no pointers.json) -> returns None
     assert (
@@ -616,19 +626,20 @@ def test_p2_2_try_reuse_active_slot_rejects_broken_slot_statelessly(
             data_home=data_home,
             config_home=config_home,
             signed_python=Path(sys.executable),
-            platform_kind=PlatformKind.LINUX,
+            platform_kind=platform,
         )
         is None
     )
 
     # 2. Seed a broken slot whose python binary exists on disk (passes is_file!) but cannot import mindie_agent
-    slot_id = "linux-x86_64-0.2.0-broken01"
+    slot_id = f"{platform.value}-x86_64-0.2.0-broken01"
     slot_dir = data_home / "runtime" / "runtimes" / slot_id
-    fake_py = _make_exec(
-        slot_dir / ".venv" / "bin" / "python",
-        f"#!{sys.executable}\nimport sys; sys.stderr.write('ModuleNotFoundError: mindie_agent\\n'); sys.exit(1)\n",
-    )
-    assert fake_py.is_file()
+    venv = run_owned(ProcessSpec(
+        (sys.executable, "-B", "-m", "venv", "--without-pip", str(slot_dir / ".venv")),
+        Deadline.from_timeout(10),
+    ))
+    assert venv.exit_code == ExitCode.OK, venv.stderr
+    assert updater.slot_python_path(slot_dir, platform_kind=platform).is_file()
     (data_home / "runtime" / "pointers.json").write_text(
         json.dumps({
             "schema": "mindie-runtime-pointers/1", "current": slot_id, "previous": None,
@@ -637,7 +648,6 @@ def test_p2_2_try_reuse_active_slot_rejects_broken_slot_statelessly(
         encoding="utf-8",
     )
 
-    stub_codex = _StubHostDriver(host_id="codex")
     with pytest.raises(PreconditionError) as exc_broken:
         installer.install_mindie_agent(
             installer.InstallOptions(
@@ -646,12 +656,12 @@ def test_p2_2_try_reuse_active_slot_rejects_broken_slot_statelessly(
                 config_home=config_home,
                 skip_corpora=True,
             ),
-            host_installers={"codex": stub_codex},
         )
     assert exc_broken.value.error_code == "ACTIVE_SLOT_BROKEN"
+    assert "probe_a_failed" in str(exc_broken.value)
     assert "repair" in exc_broken.value.remediation.lower() or "upgrade" in exc_broken.value.remediation.lower()
     assert not (data_home / "current" / "mindie_shim.py").exists(), "Must NOT rewrite shims on broken slot!"
-    assert stub_codex.apply_calls == 0, "Must NOT activate hosts on broken slot!"
+    assert not (home / ".codex").exists(), "Must NOT activate hosts on broken slot!"
 
     # Zero persistent lockout files written anywhere under data_home or config_home
     all_names = {p.name.lower() for p in data_home.rglob("*")}
@@ -664,7 +674,7 @@ def test_p2_2_try_reuse_active_slot_rejects_broken_slot_statelessly(
             data_home=data_home,
             config_home=config_home,
             signed_python=Path(sys.executable),
-            platform_kind=PlatformKind.LINUX,
+            platform_kind=platform,
         )
     assert exc_corrupt.value.error_code == "CONFIG_CORRUPT"
 
@@ -679,12 +689,14 @@ def test_p2_2_try_reuse_active_slot_rejects_broken_slot_statelessly(
             wheelhouse_dir=wh_dir,
             data_home=data_home,
             config_home=config_home,
+            no_uv=True,
             skip_corpora=True,
         ),
-        host_installers={"codex": stub_codex},
     )
     assert rcpt_ok.outcome is OutcomeState.SUCCEEDED, rcpt_ok.message
     assert rcpt_ok.update is not None and rcpt_ok.update.slot_id is not None
+    codex_config = tomllib.loads((home / ".codex" / "config.toml").read_text(encoding="utf-8"))
+    assert "mindie_agent" in codex_config["mcp_servers"]
 
     # Healthy slot reuse works with network access blocked.
     monkeypatch.setenv("MINDIE_OFFLINE", "1")
@@ -692,7 +704,7 @@ def test_p2_2_try_reuse_active_slot_rejects_broken_slot_statelessly(
         data_home=data_home,
         config_home=config_home,
         signed_python=Path(sys.executable),
-        platform_kind=PlatformKind.LINUX,
+        platform_kind=platform,
     )
     assert reused is not None
     assert reused.outcome is OutcomeState.SUCCEEDED
@@ -706,7 +718,7 @@ def test_p2_2_try_reuse_active_slot_rejects_broken_slot_statelessly(
             data_home=data_home,
             config_home=config_home,
             signed_python=Path(sys.executable),
-            platform_kind=PlatformKind.LINUX,
+            platform_kind=platform,
         )
     assert exc_ready.value.error_code == "ACTIVE_SLOT_BROKEN"
 

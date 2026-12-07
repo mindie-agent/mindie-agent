@@ -17,7 +17,7 @@
 [Invariants] Bit-identical ``demand`` and ``weight`` scaling to ``_tier_flows``,
   exact ``math.fsum`` per-unit summation, 16-ULP unit saturation, 8-ULP cap
   retirement, and an independent final ``unit_service_overallocated`` guard on
-  every private and shared unit. Returns ``None`` whenever multiple priority
+  every private and shared unit. Declines the fast path whenever multiple priority
   tiers or FIFO resources are present so ``_tiered_coupled`` handles them.
 [Timeouts & Locks] Bounded progressive filling; no threads, sleeps, locks or I/O.
 [Side-Effect Policy] Pure arithmetic over caller-supplied task and resource views.
@@ -25,17 +25,27 @@
 from __future__ import annotations
 
 import ctypes
-from functools import lru_cache
 import math
-import os
 import threading
+from collections import OrderedDict
+from collections.abc import Sequence, Set
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.prediction.ownership import _full_units
+
+if TYPE_CHECKING:
+    from _ctypes import CFuncPtr
+
+    from .engine_types import _ArbiterTask, _Resources, _Tasks
 
 _HALF_STEP = 0.5
 _CAP_ULPS = 8.0
 _SAT_ULPS = 16.0
 _NEXTAFTER_STEPS = 64
 _MAX_ATTEMPTS = 256
-_UNIT_RANGE_CACHE: dict[int, tuple[int, ...]] = {}
+
 
 _FAULT_OK = 0
 _FAULT_SCALE_UNDERFLOW = 1
@@ -50,20 +60,22 @@ _MIN_UNIT_COUNT = 1
 _MAX_NATIVE_COHORT = 2_147_483_647
 _INT32_BYTES = ctypes.sizeof(ctypes.c_int32)
 _PLACE_PACK_CACHE_MAXSIZE = 1024
-_PYTHON_MODES = frozenset({"python", "py", "off", "0"})
-_UNSET = object()
-
-_NATIVE_FN_CACHE: dict[tuple, object] = {}
-_NATIVE_FN_LOCK = threading.Lock()
-_THREAD_SCRATCH = threading.local()
 
 
-@lru_cache(maxsize=_PLACE_PACK_CACHE_MAXSIZE)
-def _pack_place_units(decl: tuple[int, ...]) -> tuple[ctypes.Array, int, int]:
+def _pack_place_units(decl: tuple[int, ...]) -> tuple[ctypes.Array[ctypes.c_int32], int, int]:
     """Pack a repeated placement tuple into a contiguous ``c_int32`` buffer."""
+    packed = _THREAD_SCRATCH.placements
+    cached = packed.get(decl)
+    if cached is not None:
+        packed.move_to_end(decl)
+        return cached
     count = len(decl)
     arr = (ctypes.c_int32 * count)(*(int(u) for u in decl))
-    return arr, count, count * _INT32_BYTES
+    result = arr, count, count * _INT32_BYTES
+    packed[decl] = result
+    if len(packed) > _PLACE_PACK_CACHE_MAXSIZE:
+        packed.popitem(last=False)
+    return result
 
 
 class _CoupledScratch:
@@ -130,99 +142,68 @@ class _CoupledScratch:
         self.place_cap, self.place_units = cap, (ctypes.c_int32 * cap)()
 
 
-def _get_scratch() -> _CoupledScratch:
-    scratch = getattr(_THREAD_SCRATCH, "buf", None)
-    if scratch is None:
-        scratch = _CoupledScratch()
-        _THREAD_SCRATCH.buf = scratch
-    return scratch
+class _ThreadScratch(threading.local):
+    def __init__(self) -> None:
+        self.buf = _CoupledScratch()
+        self.placements: OrderedDict[tuple[int, ...], tuple[ctypes.Array[ctypes.c_int32], int, int]] = OrderedDict()
 
 
-def _get_native_coupled_fn():
-    """Return bound C11 ``msim_fast_single_tier_coupled`` or ``None``."""
-    env = os.environ
-    mode_raw = env.get("MINDIE_SIM_ACCEL")
-    if mode_raw is None:
-        mode_raw = env.get("MINDIE_SIM_ENGINE_BACKEND")
-    if mode_raw is not None and mode_raw.strip().lower() in _PYTHON_MODES:
-        return None
-    cache_base = env.get("MINDIE_CACHE_HOME")
-    if cache_base:
-        base_tag = ("cache", cache_base)
-    else:
-        data_base = env.get("MINDIE_DATA_HOME")
-        if data_base:
-            base_tag = ("data", data_base)
-        else:
-            xdg_base = env.get("XDG_CACHE_HOME")
-            if xdg_base:
-                base_tag = ("xdg", xdg_base)
-            else:
-                base_tag = ("home", env.get("HOME"), env.get("USERPROFILE"))
-    env_key = (mode_raw, base_tag, env.get("MINDIE_SIM_CC"))
-    cached = _NATIVE_FN_CACHE.get(env_key, _UNSET)
-    if cached is not _UNSET:
-        return cached
+_THREAD_SCRATCH = _ThreadScratch()
+
+
+def _get_native_coupled_fn() -> Slot[CFuncPtr]:
+    """Look up the validated native coupled solver."""
     from . import accel_loader, accel_sync
 
-    if accel_sync.resolve_mode(None) == "python":
-        return None
-    with _NATIVE_FN_LOCK:
-        if env_key in _NATIVE_FN_CACHE:
-            return _NATIVE_FN_CACHE[env_key]
-    fn = None
-    try:
-        _status, lib = accel_loader.load_accel_cdll()
-        candidate = getattr(lib, "msim_fast_single_tier_coupled", None)
-        if candidate is not None:
-            fn = candidate
-    except TimeoutError:
-        raise
-    except (accel_loader.AccelUnavailable, OSError, RuntimeError):
-        fn = None
-    with _NATIVE_FN_LOCK:
-        _NATIVE_FN_CACHE[env_key] = fn
-    return fn
+    if accel_sync.resolve_mode() == "python":
+        return EMPTY_SLOT
+    entry = accel_loader.load_prebuilt_accel()
+    if not entry.present:
+        return EMPTY_SLOT
+    fn: CFuncPtr = entry.value[1].msim_fast_single_tier_coupled
+    return Slot.of(fn)
 
 
 def reset_native_coupled_cache() -> None:
-    """Clear process-local native coupled-arbiter handle memo (tests only)."""
-    with _NATIVE_FN_LOCK:
-        _NATIVE_FN_CACHE.clear()
+    """Clear process-local attach results (tests only)."""
+    from .accel_loader import reset_cached_attach
+
+    reset_cached_attach()
 
 
-def _collect_single_tier(tasks, active) -> list[int] | None:
-    """Return sorted active task keys if single-priority, else ``None``."""
+def _collect_single_tier(tasks: _Tasks, active: Set[int]) -> Slot[list[int]]:
+    """Return sorted active task keys if single-priority, or an empty slot."""
     first_prio = None
     tier: list[int] = []
     for key in active:
         task = tasks[key]
         if not task.remaining:
             continue
-        if not task.coupled and getattr(task, "cohort_size", 1) > 1:
-            return None
+        if not task.coupled and task.cohort_size > 1:
+            return EMPTY_SLOT
         prio = task.priority
         if first_prio is None:
             first_prio = prio
         elif prio != first_prio:
-            return None
+            return EMPTY_SLOT
         tier.append(key)
     if len(tier) > _MIN_UNIT_COUNT:
         tier.sort()
-    return tier
+    return Slot.of(tier)
 
 
 def fast_single_tier_coupled_c(
-    resources, tasks, active, *, native_fn=None,
-) -> dict[str, dict[int, float]] | None:
+    resources: _Resources, tasks: _Tasks, active: Set[int], *, native_fn: Slot[CFuncPtr] = EMPTY_SLOT,
+) -> Slot[dict[str, dict[int, float]]]:
     """Native C11 fast path for single-priority non-FIFO coupled tiers."""
-    tier = _collect_single_tier(tasks, active)
-    if tier is None:
-        return None
+    collected = _collect_single_tier(tasks, active)
+    if not collected.present:
+        return EMPTY_SLOT
+    tier = collected.value
     if not tier:
-        return {}
-    fn = _get_native_coupled_fn() if native_fn is None else native_fn
-    if fn is None:
+        return Slot.of({})
+    fn = native_fn if native_fn.present else _get_native_coupled_fn()
+    if not fn.present:
         return fast_single_tier_coupled_py(resources, tasks, active)
 
     res_ids: dict[str, int] = {}
@@ -238,7 +219,7 @@ def fast_single_tier_coupled_c(
             if name not in res_ids:
                 res = resources[name]
                 if res.policy == "fifo":
-                    return None
+                    return EMPTY_SLOT
                 res_ids[name] = len(res_names)
                 res_names.append(name)
             n_links += _MIN_UNIT_COUNT
@@ -247,9 +228,9 @@ def fast_single_tier_coupled_c(
                 if decl is not None:
                     n_place += len(decl)
     if not n_links:
-        return {}
+        return Slot.of({})
 
-    buf = _get_scratch()
+    buf = _THREAD_SCRATCH.buf
     n_res = len(res_names)
     n_tasks = len(tier)
     buf.ensure_res(n_res)
@@ -279,7 +260,7 @@ def fast_single_tier_coupled_c(
         buf.task_link_off[ti] = li
         pl = task.placement
         caps_map = task.caps
-        widened = getattr(task, "cohort_widened", ())
+        widened = task.cohort_widened
         for name, amount in task.remaining.items():
             if amount <= 0.0:
                 continue
@@ -288,18 +269,18 @@ def fast_single_tier_coupled_c(
             cap_val = caps_map.get(name) if caps_map else None
             buf.link_cap_arr[li] = inf if cap_val is None else float(cap_val)
             buf.link_widened[li] = _MIN_UNIT_COUNT if (widened and name in widened) else _FAULT_OK
-            decl = pl.get(name) if pl else None
+            units = pl.get(name) if pl else None
             buf.link_place_off[li] = pi
-            if decl is None:
+            if units is None:
                 buf.link_unplaced[li] = _MIN_UNIT_COUNT
             else:
                 buf.link_unplaced[li] = _FAULT_OK
-                if type(decl) is tuple and decl:
-                    packed_arr, packed_cnt, packed_bytes = _pack_place_units(decl)
+                if units:
+                    packed_arr, packed_cnt, packed_bytes = _pack_place_units(units)
                     memmove(place_base + pi * _INT32_BYTES, packed_arr, packed_bytes)
                     pi += packed_cnt
                 else:
-                    for unit in decl:
+                    for unit in units:
                         buf.place_units[pi] = int(unit)
                         pi += _MIN_UNIT_COUNT
             link_res_names.append(name)
@@ -308,20 +289,20 @@ def fast_single_tier_coupled_c(
     buf.task_link_off[n_tasks] = li
     buf.link_place_off[li] = pi
 
-    rc = int(fn(
+    rc: int = fn.value(
         n_res, buf.res_rate, buf.res_units,
         n_tasks, buf.task_coupled, buf.task_cohort, buf.task_link_off,
         li, buf.link_res, buf.link_rem, buf.link_cap_arr,
         buf.link_widened, buf.link_unplaced, buf.link_place_off, buf.place_units,
         buf.out_rate, buf.out_fault,
-    ))
-    fault_code = int(buf.out_fault[_FAULT_CODE_IDX])
+    )
+    fault_code: int = buf.out_fault[_FAULT_CODE_IDX]
     if rc != _FAULT_OK:
         if fault_code == _FAULT_SCALE_UNDERFLOW:
             raise ZeroDivisionError("coupled_scale_underflow")
         if fault_code == _FAULT_OVERALLOCATED:
-            r_idx = int(buf.out_fault[_FAULT_RES_IDX])
-            u_idx = int(buf.out_fault[_FAULT_UNIT_IDX])
+            r_idx: int = buf.out_fault[_FAULT_RES_IDX]
+            u_idx: int = buf.out_fault[_FAULT_UNIT_IDX]
             r_name = res_names[r_idx] if 0 <= r_idx < n_res else str(r_idx)
             raise AssertionError(f"unit_service_overallocated:{r_name}:{u_idx}")
         return fast_single_tier_coupled_py(resources, tasks, active)
@@ -329,7 +310,7 @@ def fast_single_tier_coupled_c(
     result: dict[str, dict[int, float]] = {}
     out_rate = buf.out_rate
     for idx in range(li):
-        rate = float(out_rate[idx])
+        rate: float = out_rate[idx]
         if rate <= 0.0:
             continue
         rname = link_res_names[idx]
@@ -339,49 +320,72 @@ def fast_single_tier_coupled_c(
             result[rname] = {tkey: rate}
         else:
             target[tkey] = target.get(tkey, 0.0) + rate
-    return result
+    return Slot.of(result)
 
 
 def fast_single_tier_coupled(
-    resources, tasks, active, *, allow_native: bool = True,
-) -> dict[str, dict[int, float]] | None:
-    """Fast path for single-priority non-FIFO cohorts; ``None`` delegates out."""
+    resources: _Resources, tasks: _Tasks, active: Set[int], *, allow_native: bool = True,
+) -> Slot[dict[str, dict[int, float]]]:
+    """Fast path for single-priority non-FIFO cohorts."""
     if allow_native:
         fn = _get_native_coupled_fn()
-        if fn is not None:
+        if fn.present:
             return fast_single_tier_coupled_c(resources, tasks, active, native_fn=fn)
     return fast_single_tier_coupled_py(resources, tasks, active)
 
 
-def _push_slot_item(sbox, is_full: bool, is_unplaced: bool, units, item) -> None:
-    """Append ``(flow_idx, weight, span_id)`` into resource full/unit buckets."""
+_Term = tuple[int, float, int]
+_SlotTerms = _Term | list[_Term]
+_PrivateSlot = tuple[str, int, float, int, float]
+_SharedUnit = tuple[str, int, float, float, float, list[_Term], bool]
+_BindingUnit = tuple[float, float, list[_Term], bool]
+_RemainingUnit = tuple[float, float, list[_Term]]
+_SpanColumns = tuple[list[int], list[float], list[int], list[bool], list[float], list[float]]
+
+
+@dataclass(slots=True)
+class _ResourceSlots:
+    full: Slot[_SlotTerms] = EMPTY_SLOT
+    units: dict[int, _SlotTerms] = field(default_factory=dict)
+    has_unplaced: bool = False
+
+
+_ResourceInfo = tuple[float, int, float, float, _ResourceSlots, tuple[int, ...]]
+
+
+def _push_slot_item(
+    slots: _ResourceSlots, is_full: bool, is_unplaced: bool,
+    units: tuple[int, ...], item: _Term,
+) -> None:
+    """Append a flow contribution to full-resource or individual unit buckets."""
     if is_unplaced:
-        sbox[2] = True
+        slots.has_unplaced = True
     if is_full:
-        fslot = sbox[0]
-        if fslot is None:
-            sbox[0] = item
-        elif type(fslot) is tuple:
-            sbox[0] = [fslot, item]
+        if not slots.full.present:
+            slots.full = Slot.of(item)
         else:
-            fslot.append(item)
+            terms = slots.full.value
+            if isinstance(terms, tuple):
+                slots.full = Slot.of([terms, item])
+            else:
+                terms.append(item)
         return
-    umap = sbox[1]
-    if umap is None:
-        umap = sbox[1] = {}
-    for u in units:
-        cur = umap.get(u)
-        if cur is None:
-            umap[u] = item
-        elif type(cur) is tuple:
-            umap[u] = [cur, item]
+    for unit in units:
+        current = slots.units.get(unit)
+        if current is None:
+            slots.units[unit] = item
+        elif isinstance(current, tuple):
+            slots.units[unit] = [current, item]
         else:
-            cur.append(item)
+            current.append(item)
 
 
-def _collect_coupled_flow(resources, task, key, res_info, flow_keys, flow_limits, flow_rates, span_meta):
+def _collect_coupled_flow(
+    resources: _Resources, task: _ArbiterTask, key: int, res_info: dict[str, _ResourceInfo],
+    flow_keys: list[int], flow_limits: list[float],
+    flow_rates: list[tuple[tuple[str, float], ...]], span_meta: _SpanColumns,
+) -> bool:
     res_get = res_info.get
-    range_get = _UNIT_RANGE_CACHE.get
     ulp = math.ulp
     remaining = task.remaining
     placement = task.placement
@@ -391,8 +395,8 @@ def _collect_coupled_flow(resources, task, key, res_info, flow_keys, flow_limits
     cohort = task.cohort_size or 1
     if cohort < 1:
         cohort = 1
-    widened_set = getattr(task, "cohort_widened", ())
-    spans: list[tuple[str, float, tuple[int, ...], int, float, list, bool, bool]] = []
+    widened_set = task.cohort_widened
+    spans: list[tuple[str, float, tuple[int, ...], int, float, _ResourceSlots, bool, bool]] = []
     blocked = False
     scale = 0.0
     for name, amount in remaining.items():
@@ -407,10 +411,8 @@ def _collect_coupled_flow(resources, task, key, res_info, flow_keys, flow_limits
             u_cap = float(res.rate) / cnt
             sat_tol = _SAT_ULPS * ulp(u_cap)
             bind_thresh = u_cap - _SAT_ULPS * 2.0 * ulp(u_cap)
-            full_u = range_get(cnt)
-            if full_u is None:
-                full_u = _UNIT_RANGE_CACHE[cnt] = tuple(range(cnt))
-            info = res_info[name] = (u_cap, cnt, sat_tol, bind_thresh, [None, None, False], full_u)
+            full_u = _full_units(cnt)
+            info = res_info[name] = (u_cap, cnt, sat_tol, bind_thresh, _ResourceSlots(), full_u)
         u_cap, cnt, _sat_tol, _bind_thresh, sbox, full_u = info
         if u_cap <= 0.0:
             blocked = True
@@ -419,7 +421,7 @@ def _collect_coupled_flow(resources, task, key, res_info, flow_keys, flow_limits
         if decl is None:
             units, n_u, is_full, is_unplaced = full_u, cnt, True, cnt > 1
         else:
-            units = (decl if (decl and 0 <= decl[0] and decl[-1] < cnt
+            units = (decl if (decl and decl[0] >= 0 and decl[-1] < cnt
                               and (len(decl) <= 2 or all(0 <= u < cnt for u in decl)))
                      else tuple(u for u in decl if 0 <= u < cnt))
             n_u = len(units)
@@ -459,9 +461,9 @@ def _collect_coupled_flow(resources, task, key, res_info, flow_keys, flow_limits
     f_idx = len(flow_keys)
     flow_keys.append(key)
     flow_limits.append(limit)
-    flow_rates.append([(name, amt_f / scale) for name, amt_f, _u, _nu, _uc, _sb, _if, _iu in spans])
+    flow_rates.append(tuple((name, amt_f / scale) for name, amt_f, _u, _nu, _uc, _sb, _if, _iu in spans))
     s_flow, s_dem, s_rem, s_unp, s_w, s_ba = span_meta
-    for name, amt_f, units, n_u, _u_cap, sbox, is_full, is_unplaced in spans:
+    for _name, amt_f, units, n_u, _u_cap, sbox, is_full, is_unplaced in spans:
         demand = amt_f / scale
         weight = demand / n_u
         s_id = len(s_flow)
@@ -475,9 +477,12 @@ def _collect_coupled_flow(resources, task, key, res_info, flow_keys, flow_limits
     return True
 
 
-def _collect_independent_flows(resources, task, key, res_info, flow_keys, flow_limits, flow_rates, span_meta):
+def _collect_independent_flows(
+    resources: _Resources, task: _ArbiterTask, key: int, res_info: dict[str, _ResourceInfo],
+    flow_keys: list[int], flow_limits: list[float],
+    flow_rates: list[tuple[tuple[str, float], ...]], span_meta: _SpanColumns,
+) -> bool:
     res_get = res_info.get
-    range_get = _UNIT_RANGE_CACHE.get
     ulp = math.ulp
     remaining = task.remaining
     placement = task.placement
@@ -495,10 +500,8 @@ def _collect_independent_flows(resources, task, key, res_info, flow_keys, flow_l
             u_cap = float(res.rate) / cnt
             sat_tol = _SAT_ULPS * ulp(u_cap)
             bind_thresh = u_cap - _SAT_ULPS * 2.0 * ulp(u_cap)
-            full_u = range_get(cnt)
-            if full_u is None:
-                full_u = _UNIT_RANGE_CACHE[cnt] = tuple(range(cnt))
-            info = res_info[name] = (u_cap, cnt, sat_tol, bind_thresh, [None, None, False], full_u)
+            full_u = _full_units(cnt)
+            info = res_info[name] = (u_cap, cnt, sat_tol, bind_thresh, _ResourceSlots(), full_u)
         u_cap, cnt, _sat_tol, _bind_thresh, sbox, full_u = info
         if u_cap <= 0.0:
             continue
@@ -506,7 +509,7 @@ def _collect_independent_flows(resources, task, key, res_info, flow_keys, flow_l
         if decl is None:
             units, n_u, is_full, is_unplaced = full_u, cnt, True, cnt > 1
         else:
-            units = (decl if (decl and 0 <= decl[0] and decl[-1] < cnt
+            units = (decl if (decl and decl[0] >= 0 and decl[-1] < cnt
                               and (len(decl) <= 2 or all(0 <= u < cnt for u in decl)))
                      else tuple(u for u in decl if 0 <= u < cnt))
             n_u = len(units)
@@ -542,9 +545,12 @@ def _collect_independent_flows(resources, task, key, res_info, flow_keys, flow_l
     return True
 
 
-def _fold_private_slot(pc_append, flow_limits, name: str, u: int, u_cap: float, item) -> None:
+def _fold_private_slot(
+    private_slots: list[_PrivateSlot], flow_limits: list[float],
+    name: str, u: int, u_cap: float, item: _Term,
+) -> None:
     f_idx, w, _sid = item
-    pc_append((name, u, u_cap, f_idx, w))
+    private_slots.append((name, u, u_cap, f_idx, w))
     if w > 0.0:
         b = u_cap / w
         if b < flow_limits[f_idx]:
@@ -553,64 +559,66 @@ def _fold_private_slot(pc_append, flow_limits, name: str, u: int, u_cap: float, 
             flow_limits[f_idx] = math.nextafter(flow_limits[f_idx], 0.0)
 
 
-def _partition_capacity_slots(res_info, flow_limits, s_unp):
-    shared_units = []
+def _partition_capacity_slots(
+    res_info: dict[str, _ResourceInfo], flow_limits: list[float], s_unp: list[bool],
+) -> tuple[list[_PrivateSlot], list[_SharedUnit]]:
+    shared_units: list[_SharedUnit] = []
     su_append = shared_units.append
-    private_checks: list[tuple[str, int, float, int, float]] = []
-    pc_append = private_checks.append
-    for name, (u_cap, cnt, sat_tol, bind_thresh, sbox, full_u) in res_info.items():
-        fslot, umap, has_unplaced = sbox
-        if umap is None:
-            if type(fslot) is tuple:
+    private_checks: list[_PrivateSlot] = []
+    for name, (u_cap, cnt, sat_tol, bind_thresh, slots, full_u) in res_info.items():
+        fslot = (slots.full.value if slots.full.present else None)
+        umap = slots.units
+        if not umap:
+            if isinstance(fslot, tuple):
                 s_unp[fslot[2]] = False
-                _fold_private_slot(pc_append, flow_limits, name, 0, u_cap, fslot)
+                _fold_private_slot(private_checks, flow_limits, name, 0, u_cap, fslot)
             elif fslot is not None:
-                # All ``cnt`` units carry identical contenders and saturate
-                # simultaneously; collapsed spans cannot redistribute.
+                # Identical full-resource contenders saturate together.
                 for _f_idx, _w, s_id in fslot:
                     s_unp[s_id] = False
                 su_append((name, 0, u_cap, sat_tol, bind_thresh, fslot, False))
             continue
         if fslot is None:
-            for u in (sorted(umap) if len(umap) > 1 else umap):
-                cur = umap[u]
-                if type(cur) is tuple:
-                    _fold_private_slot(pc_append, flow_limits, name, u, u_cap, cur)
+            for unit in (sorted(umap) if len(umap) > 1 else umap):
+                current = umap[unit]
+                if isinstance(current, tuple):
+                    _fold_private_slot(private_checks, flow_limits, name, unit, u_cap, current)
                 else:
-                    su_append((name, u, u_cap, sat_tol, bind_thresh, cur, False))
+                    su_append((name, unit, u_cap, sat_tol, bind_thresh, current, False))
             continue
-        f_is_tuple = type(fslot) is tuple
-        f_part = (fslot,) if f_is_tuple else fslot
-        if has_unplaced and cnt > 1:
-            for u in range(cnt):
-                cur = umap.get(u)
-                if cur is None:
+        f_part: Sequence[_Term] = (fslot,) if isinstance(fslot, tuple) else fslot
+        if slots.has_unplaced and cnt > 1:
+            for unit in range(cnt):
+                placed = umap.get(unit)
+                if placed is None:
                     terms = list(f_part)
                 else:
-                    u_part = (cur,) if type(cur) is tuple else cur
-                    terms = sorted([*f_part, *u_part])
-                su_append((name, u, u_cap, sat_tol, bind_thresh, terms, True))
+                    unit_part: Sequence[_Term] = (placed,) if isinstance(placed, tuple) else placed
+                    terms = sorted([*f_part, *unit_part])
+                su_append((name, unit, u_cap, sat_tol, bind_thresh, terms, True))
             continue
         if len(umap) < cnt:
-            u_rep = next(u for u in full_u if u not in umap)
-            if f_is_tuple:
-                _fold_private_slot(pc_append, flow_limits, name, u_rep, u_cap, fslot)
+            unit = next(unit for unit in full_u if unit not in umap)
+            if isinstance(fslot, tuple):
+                _fold_private_slot(private_checks, flow_limits, name, unit, u_cap, fslot)
             else:
-                su_append((name, u_rep, u_cap, sat_tol, bind_thresh, fslot, False))
-        for u in (sorted(umap) if len(umap) > 1 else umap):
-            cur = umap[u]
-            if f_is_tuple and type(cur) is tuple:
-                terms = [fslot, cur] if fslot[0] <= cur[0] else [cur, fslot]
+                su_append((name, unit, u_cap, sat_tol, bind_thresh, fslot, False))
+        for unit in (sorted(umap) if len(umap) > 1 else umap):
+            current = umap[unit]
+            if isinstance(fslot, tuple) and isinstance(current, tuple):
+                terms = [fslot, current] if fslot[0] <= current[0] else [current, fslot]
             else:
-                u_part = (cur,) if type(cur) is tuple else cur
-                terms = sorted([*f_part, *u_part])
-            su_append((name, u, u_cap, sat_tol, bind_thresh, terms, False))
+                current_terms: Sequence[_Term] = (current,) if isinstance(current, tuple) else current
+                terms = sorted([*f_part, *current_terms])
+            su_append((name, unit, u_cap, sat_tol, bind_thresh, terms, False))
     return private_checks, shared_units
 
 
-def _binding_capacity_slots(shared_units, flow_limits):
+def _binding_capacity_slots(
+    shared_units: list[_SharedUnit], flow_limits: list[float],
+) -> tuple[list[_BindingUnit], list[int]]:
     fsum = math.fsum
-    binding_units = []
+    binding_units: list[_BindingUnit] = []
     shared_to_bind: list[int] = [-1] * len(shared_units)
     seen_binding: dict[tuple[float, tuple[tuple[int, float], ...]], int] = {}
     for idx, (_name, _u, cap, sat_tol, bind_thresh, terms, force_bind) in enumerate(shared_units):
@@ -635,7 +643,9 @@ def _binding_capacity_slots(shared_units, flow_limits):
     return binding_units, shared_to_bind
 
 
-def _isolated_slot_delta(cap, sat_tol, terms, flow_limits):
+def _isolated_slot_delta(
+    cap: float, sat_tol: float, terms: list[_Term], flow_limits: list[float],
+) -> Slot[float]:
     """Solve a slot whose flows have no other binding capacity slots."""
     nextafter = math.nextafter
     fsum = math.fsum
@@ -649,7 +659,7 @@ def _isolated_slot_delta(cap, sat_tol, terms, flow_limits):
     denom = slope if n_t == 1 else nextafter(slope, math.inf)
     delta = cap / denom
     if not all(delta <= flow_limits[f_idx] for f_idx, _w, _sid in terms):
-        return None
+        return EMPTY_SLOT
     for attempt in range(_MAX_ATTEMPTS):
         if delta <= 0.0:
             break
@@ -663,13 +673,15 @@ def _isolated_slot_delta(cap, sat_tol, terms, flow_limits):
             tol = (sat_tol if 0.0 <= res_v <= cap
                    else _SAT_ULPS * ulp(max(abs(cap), abs(res_v))))
             if res_v <= tol:
-                return delta
+                return Slot.of(delta)
             break
         delta = nextafter(delta, 0.0) if attempt < _NEXTAFTER_STEPS else delta * _HALF_STEP
-    return None
+    return EMPTY_SLOT
 
 
-def _solve_binding_slots(binding_units, flow_limits, span_meta):
+def _solve_binding_slots(
+    binding_units: list[_BindingUnit], flow_limits: list[float], span_meta: _SpanColumns,
+) -> tuple[list[float], list[int], list[list[float]]]:
     n_flows = len(flow_limits)
     s_unp = span_meta[3]
     alphas = [0.0] * n_flows
@@ -684,7 +696,7 @@ def _solve_binding_slots(binding_units, flow_limits, span_meta):
             alphas[f_idx] = lim
         elif lim > 0.0:
             active_flags[f_idx] = True
-    rem_units = []
+    rem_units: list[_RemainingUnit] = []
     bind_to_rem: list[int] = [-1] * len(binding_units)
     for b_idx, (cap, sat_tol, terms, force_bind) in enumerate(binding_units):
         if not force_bind and all(
@@ -692,9 +704,9 @@ def _solve_binding_slots(binding_units, flow_limits, span_meta):
             for f_idx, _w, s_id in terms
         ):
             delta = _isolated_slot_delta(cap, sat_tol, terms, flow_limits)
-            if delta is not None:
+            if delta.present:
                 for f_idx, _w, _sid in terms:
-                    alphas[f_idx] = delta
+                    alphas[f_idx] = delta.value
                     active_flags[f_idx] = False
                 continue
         bind_to_rem[b_idx] = len(rem_units)
@@ -706,14 +718,17 @@ def _solve_binding_slots(binding_units, flow_limits, span_meta):
     return alphas, bind_to_rem, committed
 
 
-def _slot_term_val(f_idx: int, s_id: int, alpha_next: float, base_c: float, s_w, s_ba) -> float:
+def _slot_term_val(f_idx: int, s_id: int, alpha_next: float, base_c: float, s_w: list[float], s_ba: list[float]) -> float:
     ba = s_ba[s_id]
     w = s_w[s_id]
     return (base_c + (alpha_next - ba) * w) if ba else (alpha_next * w)
 
 
-def _fit_shared_step(delta, act_indices, open_shared, rem_units, base_comm, committed,
-                     alphas, flow_limits, active_flags, s_w, s_ba):
+def _fit_shared_step(
+    delta: float, act_indices: list[int], open_shared: list[int], rem_units: list[_RemainingUnit],
+    base_comm: list[list[float]], committed: list[list[float]], alphas: list[float],
+    flow_limits: list[float], active_flags: list[bool], s_w: list[float], s_ba: list[float],
+) -> tuple[float, list[tuple[int, float]], set[int]]:
     nextafter = math.nextafter
     fsum = math.fsum
     blocking: set[int] = set()
@@ -746,9 +761,11 @@ def _fit_shared_step(delta, act_indices, open_shared, rem_units, base_comm, comm
     return 0.0, [], blocking
 
 
-def _retire_shared_units(open_shared, rem_units, totals, blocking,
-                         alphas, flow_limits, active_flags,
-                         base_comm, committed, span_meta):
+def _retire_shared_units(
+    open_shared: list[int], rem_units: list[_RemainingUnit], totals: list[float], blocking: set[int],
+    alphas: list[float], flow_limits: list[float], active_flags: list[bool],
+    base_comm: list[list[float]], committed: list[list[float]], span_meta: _SpanColumns,
+) -> tuple[list[int], bool]:
     """Freeze pinned flows and redistribute unplaced spans on saturated slots."""
     ulp = math.ulp
     s_flow, s_dem, s_rem, s_unp, s_w, s_ba = span_meta
@@ -796,7 +813,10 @@ def _retire_shared_units(open_shared, rem_units, totals, blocking,
     return next_open, froze_any
 
 
-def _fill_shared_slots(rem_units, flow_limits, alphas, active_flags, span_meta):
+def _fill_shared_slots(
+    rem_units: list[_RemainingUnit], flow_limits: list[float], alphas: list[float],
+    active_flags: list[bool], span_meta: _SpanColumns,
+) -> list[list[float]]:
     nextafter = math.nextafter
     fsum = math.fsum
     ulp = math.ulp
@@ -878,27 +898,28 @@ def _fill_shared_slots(rem_units, flow_limits, alphas, active_flags, span_meta):
     return committed
 
 
-def fast_single_tier_coupled_py(resources, tasks, active) -> dict[str, dict[int, float]] | None:
+def fast_single_tier_coupled_py(resources: _Resources, tasks: _Tasks, active: Set[int]) -> Slot[dict[str, dict[int, float]]]:
     """Pure-Python reference for single-priority non-FIFO coupled tiers."""
-    tier = _collect_single_tier(tasks, active)
-    if tier is None:
-        return None
+    collected = _collect_single_tier(tasks, active)
+    if not collected.present:
+        return EMPTY_SLOT
+    tier = collected.value
     if not tier:
-        return {}
+        return Slot.of({})
 
-    res_info: dict[str, tuple[float, int, float, float, list, tuple[int, ...]]] = {}
+    res_info: dict[str, _ResourceInfo] = {}
     flow_keys: list[int] = []
     flow_limits: list[float] = []
     flow_rates: list[tuple[tuple[str, float], ...]] = []
-    span_meta = ([], [], [], [], [], [])
+    span_meta: _SpanColumns = ([], [], [], [], [], [])
     for key in tier:
         task = tasks[key]
         collect = _collect_coupled_flow if task.coupled else _collect_independent_flows
         if not collect(resources, task, key, res_info, flow_keys, flow_limits, flow_rates, span_meta):
-            return None
+            return EMPTY_SLOT
 
     if not flow_keys:
-        return {}
+        return Slot.of({})
 
     private_checks, shared_units = _partition_capacity_slots(res_info, flow_limits, span_meta[3])
     binding_units, shared_to_bind = _binding_capacity_slots(shared_units, flow_limits)
@@ -942,4 +963,4 @@ def fast_single_tier_coupled_py(resources, tasks, active) -> dict[str, dict[int,
                 result[name] = {key: rate}
             else:
                 target[key] = target.get(key, 0.0) + rate
-    return result
+    return Slot.of(result)

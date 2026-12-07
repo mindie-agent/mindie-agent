@@ -21,11 +21,26 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from typing import Protocol
 
 from mindie_agent.sim.catalog.context_parallel import pcp_rank_chunk_ranges
 from mindie_agent.sim.prediction.topology import Topology
+from mindie_agent.sim.schema.case import Software
+from mindie_agent.sim.schema.hardware import Hardware
+from mindie_agent.sim.schema.model import ModelSpec
+from mindie_agent.sim.schema.parallel import ParallelSpec
+from mindie_agent.sim.schema.workload import RequestView
+
+
+class _GraphSelector(Protocol):
+    def select(self, views: tuple[RequestView, ...], runtime: Software, /) -> tuple[int | None, str]: ...
+
+
+class _RankLedgerFrontend(Protocol):
+    @property
+    def graph(self) -> _GraphSelector: ...
 
 
 @dataclass(frozen=True)
@@ -37,49 +52,46 @@ class RankLedger:
     valid: tuple[int, ...]
     allocated: tuple[int, ...]
     owner: int
-    routing: tuple
+    routing: tuple[RequestView, ...]
 
 
-def ep_groups(parallel, machine, replica, stage):
+def ep_groups(
+    parallel: ParallelSpec,
+    machine: Hardware | None,
+    replica: int,
+    stage: int,
+) -> tuple[dict[int, tuple[int, int, int]], tuple[tuple[int, ...], ...]]:
     """Return ``(rank_to_coords, ep_group_tuples)`` for one pipeline stage."""
     ext_base = (int(replica) // parallel.dp) * parallel.dp
     placement = None
     if machine is None:
-        def rank_at(d, c, t):
+        def rank_at(d: int, c: int, t: int) -> int:
             return ((d * parallel.pp + stage) * parallel.pcp + c) * parallel.tp + t
-    elif hasattr(machine, "validate_placement") and hasattr(parallel, "world_size"):
+    else:
         placement = machine.validate_placement(parallel)
         stage_ranks = {
             d: placement.stage_ranks(d, stage)
             for d in range(ext_base, ext_base + parallel.dp)
         }
 
-        def rank_at(d, c, t):
+        def rank_at(d: int, c: int, t: int) -> int:
             return stage_ranks[d][c * parallel.tp + t]
-    else:
-        def rank_at(d, c, t):
-            idx = ((d * parallel.pp + stage) * parallel.pcp + c) * parallel.tp + t
-            return machine.dies[idx].rank
     coords = {
         rank_at(d, c, t): (d, c, t)
         for d in range(ext_base, ext_base + parallel.dp)
         for c in range(parallel.pcp)
         for t in range(parallel.tp)
     }
-    if parallel.rank_table is not None:
+    if parallel.rank_table.present:
         groups = tuple(
-            tuple(group) for group in parallel.rank_table
+            tuple(group) for group in parallel.rank_table.value
             if all(r in coords for r in group)
         )
     elif placement is not None:
-        groups = tuple(dict.fromkeys(
-            placement.ep_group_ranks(replica, stage, lane=lane)
-            for lane in range(parallel.pcp * parallel.tp)
-        ))
-    elif machine is not None:
-        groups = Topology(machine, parallel).groups("ep", replica, stage)
+        groups = tuple({placement.ep_group_ranks(replica, stage, lane=lane): None
+                        for lane in range(parallel.pcp * parallel.tp)})
     else:
-        etp = max(1, int(getattr(parallel, "etp", 1) or 1))
+        etp = parallel.etp
         ep_tp_w = max(1, parallel.tp // etp)
         ep_spans_pcp = parallel.pcp > 1 and parallel.ep > parallel.dp * ep_tp_w
         if ep_spans_pcp:
@@ -107,12 +119,17 @@ def ep_groups(parallel, machine, replica, stage):
     return coords, groups
 
 
-def ep_replica_group(parallel, machine, participants, replica) -> tuple[int, ...]:
+def ep_replica_group(
+    parallel: ParallelSpec,
+    machine: Hardware | None,
+    participants: Iterable[int],
+    replica: int,
+) -> tuple[int, ...]:
     """Return the subset of ``participants`` sharing an EP collective with ``replica``."""
     members = tuple(participants)
     if len(members) <= 1:
         return members
-    if parallel.rank_table is not None:
+    if parallel.rank_table.present:
         linked = {int(replica)}
         for stage in range(parallel.pp):
             coords, tables = ep_groups(parallel, machine, replica, stage)
@@ -125,14 +142,18 @@ def ep_replica_group(parallel, machine, participants, replica) -> tuple[int, ...
                         linked |= owners
                         changed = True
         return tuple(r for r in members if r in linked)
-    ep_w = max(1, int(getattr(parallel, "ep_dp_width", 1) or 1))
+    ep_w = parallel.ep_dp_width
     first = (int(replica) // ep_w) * ep_w
     return tuple(r for r in members if first <= r < first + ep_w)
 
 
-def replica_cohorts(machine, parallel, groups):
+def replica_cohorts(
+    machine: Hardware | None,
+    parallel: ParallelSpec,
+    groups: list[tuple[int, ...]],
+) -> list[tuple[int, ...]]:
     """Merge replica groups that share any rank-table EP collective."""
-    if parallel.rank_table is None:
+    if not parallel.rank_table.present:
         return groups
     sets = [set(group) for group in groups]
     for stage in range(parallel.pp):
@@ -146,7 +167,13 @@ def replica_cohorts(machine, parallel, groups):
     return sorted(tuple(sorted(group)) for group in sets)
 
 
-def lane_views(views, degree, lane, *, decode=True):
+def lane_views(
+    views: Iterable[RequestView],
+    degree: int,
+    lane: int,
+    *,
+    decode: bool = True,
+) -> tuple[RequestView, ...]:
     """Project prefill request views onto one PCP context-parallel lane."""
     result = []
     for view in views:
@@ -164,7 +191,12 @@ def lane_views(views, degree, lane, *, decode=True):
     return tuple(result)
 
 
-def selected_lane(parallel, machine, replica, rank):
+def selected_lane(
+    parallel: ParallelSpec,
+    machine: Hardware | None,
+    replica: int,
+    rank: int | None,
+) -> int | None:
     """Return the PCP lane index of ``rank`` within ``replica``, or ``None``."""
     if parallel.pcp == 1 or rank is None or machine is None:
         return None
@@ -176,16 +208,16 @@ def selected_lane(parallel, machine, replica, rank):
     return None
 
 
-def routing_union(views):
+def routing_union(views: Iterable[RequestView]) -> tuple[RequestView, ...]:
     """Merge PCP query ranges belonging to the same request into one view."""
-    groups = defaultdict(list)
+    groups: defaultdict[str, list[RequestView]] = defaultdict(list)
     for view in views:
         groups[view.request_id].append(view)
     result = []
     for members in groups.values():
         base = members[0]
         if base.global_q_len and base.phase == "prefill":
-            merged = []
+            merged: list[tuple[int, int]] = []
             for lo, hi in sorted({r for view in members for r in view.query_ranges}):
                 if merged and lo <= merged[-1][1]:
                     merged[-1] = (merged[-1][0], max(hi, merged[-1][1]))
@@ -200,7 +232,12 @@ def routing_union(views):
     return tuple(result)
 
 
-def _resolve_stage_coords(parallel, machine, replica, rank):
+def _resolve_stage_coords(
+    parallel: ParallelSpec,
+    machine: Hardware | None,
+    replica: int,
+    rank: int | None,
+) -> tuple[dict[int, tuple[int, int, int]], tuple[tuple[int, ...], ...], int | None]:
     """Locate the pipeline stage carrying ``rank`` and return ``(coords, groups, physical)``."""
     coords, groups = ep_groups(parallel, machine, replica, 0)
     if rank is not None and rank not in coords and parallel.pp > 1:
@@ -219,8 +256,16 @@ def _resolve_stage_coords(parallel, machine, replica, rank):
 
 
 def rank_ledger_for(
-    frontend, model, runtime, views, tokens, peers, replica, machine, rank,
-    routing_views=None,
+    frontend: _RankLedgerFrontend,
+    model: ModelSpec,
+    runtime: Software,
+    views: Sequence[RequestView],
+    tokens: int | None,
+    peers: Mapping[int, Sequence[RequestView]] | Sequence[Sequence[RequestView]] | None,
+    replica: int,
+    machine: Hardware | None,
+    rank: int | None,
+    routing_views: Iterable[RequestView | Mapping[str, str | int]] | None = None,
 ) -> RankLedger | None:
     """Compute the single-step rank row ledger for one EP group."""
     del model
@@ -235,7 +280,7 @@ def rank_ledger_for(
         )
         peers = {replica: local}
     else:
-        peers = dict(peers) if hasattr(peers, "items") else dict(enumerate(peers))
+        peers = dict(peers) if isinstance(peers, Mapping) else dict(enumerate(peers))
     expanded = {
         d: tuple(
             replace(
@@ -250,7 +295,8 @@ def rank_ledger_for(
     }
     own = expanded[replica]
     if any(v.phase == "prefill" and v.global_q_len for v in views):
-        lanes = (coords[physical][1], *range(p.pcp))
+        _, initial_lane, initial_tp = coords[physical]
+        lanes = (initial_lane, *tuple(range(p.pcp)))
         view_prefill_ranges = tuple(v.query_ranges for v in views if v.phase == "prefill")
         lane = next(
             (
@@ -258,16 +304,16 @@ def rank_ledger_for(
                 if tuple(v.query_ranges for v in lane_views(own, p.pcp, c, decode=False))
                 == view_prefill_ranges
             ),
-            coords[physical][1],
+            initial_lane,
         )
         physical = next(
             r for r, (d, c, t) in coords.items()
-            if (d, c, t) == (replica, lane, coords[physical][2])
+            if (d, c, t) == (replica, lane, initial_tp)
         )
     group = next((g for g in groups if physical in g), ())
     if not group or any(coords[r][0] not in expanded for r in group):
         return None
-    by_lane = defaultdict(list)
+    by_lane: defaultdict[tuple[int, int], list[tuple[int, int]]] = defaultdict(list)
     for position, r in enumerate(group):
         d, c, t = coords[r]
         by_lane[d, c].append((t, position))
@@ -276,12 +322,14 @@ def rank_ledger_for(
     valid = [0] * len(group)
     allocated = [0] * len(group)
     capacity = 0
-    routing = []
-    unit = p.tp if runtime.kernels.get("sequence_parallel") else 1
-    etp = max(1, int(getattr(p, "etp", 1) or 1))
+    routing: list[RequestView] = []
+    sequence_parallel = runtime.kernels.get("sequence_parallel")
+    unit = p.tp if sequence_parallel else 1
+    etp = p.etp
     ep_tp_w = max(1, p.tp // etp)
     sharded_tp = bool(unit > 1 or runtime.kernels.get("moe_token_partition"))
     scoped_tp = p.tp if sharded_tp else min(ep_tp_w, p.ep)
+    represented_d, represented_c, _ = coords[physical]
     for (d, c), members in by_lane.items():
         use_decode = c == 0 or p.pcp_lane_policy in {"replica_lanes", "shard_decode_requests"}
         has_prefill = any(v.phase == "prefill" for v in expanded[d])
@@ -295,7 +343,7 @@ def rank_ledger_for(
             if p.pcp > 1 and has_prefill:
                 extra = sum(hi - lo for lo, hi in pcp_rank_chunk_ranges(extra, p.pcp, c))
             parent += extra
-        represented = (d, c) == coords[physical][:2]
+        represented = d == represented_d and c == represented_c
         if represented and tokens is not None:
             if use_decode:
                 parent = max(count_rows, tokens)
@@ -310,7 +358,8 @@ def rank_ledger_for(
         slot = parent + (-parent) % unit
         if (
             unit > 1
-            and runtime.kernels["sequence_parallel"].get("padding", "none") == "none"
+            and isinstance(sequence_parallel, dict)
+            and sequence_parallel.get("padding", "none") == "none"
             and slot != count_rows
         ):
             return None
@@ -341,12 +390,15 @@ def rank_ledger_for(
             for v in routing_views
         }
 
-        def correlate(v):
+        def correlate(v: RequestView) -> RequestView:
             record = declared.get(v.request_id)
             if record is None:
                 return v
             if isinstance(record, Mapping):
-                return replace(v, context=record.get("context", v.context))
+                context = record.get("context", v.context)
+                if not isinstance(context, int):
+                    raise ValueError("rank_ledger_routing_context_requires_int")
+                return replace(v, context=context)
             return replace(
                 record,
                 q_len=v.q_len,

@@ -11,7 +11,7 @@
 """Common attention geometry/dependency records for catalog lowering.
 
 [Role]
-  Exact causal/compressed pair oracles, collective helper, legal TP widths and
+  Exact causal/compressed pair oracles, typed collectives, legal TP widths and
   the shared AttentionResult record.
 
 [Invariants]
@@ -27,15 +27,19 @@
 """
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Any, Sequence
 
 from mindie_agent.sim.catalog.cache import local_kv_heads as local_kv_heads
-from mindie_agent.sim.catalog.ops import comm_op
+from mindie_agent.sim.catalog.ops import comm_op as comm_op
+from mindie_agent.sim.ir.domain_types import AxisName
+from mindie_agent.sim.ir.op_contracts import OpShardingContract
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.schema.common import dtype_bytes
 from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
 from mindie_agent.sim.schema.operators import OpSpec
-from mindie_agent.sim.schema.common import dtype_bytes
 from mindie_agent.sim.schema.parallel import ParallelSpec
+from mindie_agent.sim.schema.workload import RequestView
 
 ZERO = 0
 ONE = 1
@@ -51,10 +55,10 @@ def min_positive(*bounds: int) -> int:
 
 def active_dcp_degree(parallel: ParallelSpec, phase: str) -> int:
     """Effective KV-sharding DCP width for attention execution in ``phase``."""
-    cp = int(getattr(parallel, "cp", 1) or 1)
+    cp = parallel.cp
     if cp <= 1 or str(phase) in PREFILL_PHASES:
         return 1
-    cp_plan = str(getattr(parallel, "cp_plan", "dcp") or "dcp")
+    cp_plan = parallel.cp_plan
     if cp_plan in {"dcp", "pcp_dcp"}:
         return cp
     return 1
@@ -62,10 +66,10 @@ def active_dcp_degree(parallel: ParallelSpec, phase: str) -> int:
 
 def store_dcp_degree(parallel: ParallelSpec, phase: str) -> int:
     """Effective KV-cache store sharding degree for ``phase``."""
-    cp = int(getattr(parallel, "cp", 1) or 1)
+    cp = parallel.cp
     if cp <= 1:
         return 1
-    cp_plan = str(getattr(parallel, "cp_plan", "dcp") or "dcp")
+    cp_plan = parallel.cp_plan
     if cp_plan == "dcp":
         return cp
     if cp_plan == "pcp_dcp":
@@ -78,14 +82,14 @@ class AttentionResult:
     ops: list[OpSpec] = field(default_factory=list)
     last: str = ""
     output_ids: tuple[str, ...] = ()
-    cache_store_id: str | None = None
-    topk_id: str | None = None
+    cache_store_id: Slot[str] = EMPTY_SLOT
+    topk_id: Slot[str] = EMPTY_SLOT
     selected_rows: int = 0
     index_read_bytes: float = 0.0
     cache_write_rows: int = 0
     attention_outputs: tuple[str, ...] = ()
-    index_store_id: str | None = None
-    candidate_id: str | None = None
+    index_store_id: Slot[str] = EMPTY_SLOT
+    candidate_id: Slot[str] = EMPTY_SLOT
 
 
 def _causal_pairs(q: int, context: int, window: int) -> float:
@@ -123,7 +127,7 @@ def _floor_sum(n: int, m: int, a: int, b: int) -> int:
 
 def _long_selected_pairs(
     q: int, context: int, ratio: int, topk: int, *,
-    noncausal: bool = False, kv_len: int | None = None,
+    noncausal: bool = False, kv_len: Slot[int] = EMPTY_SLOT,
 ) -> float:
     """Exact sum of selected compressed rows; ``topk<=0`` means no cap."""
     q = max(ZERO, int(q))
@@ -133,7 +137,7 @@ def _long_selected_pairs(
         return ZERO_FLOAT
     topk = int(topk)
     if noncausal:
-        horizon = max(ZERO, int(kv_len) if kv_len is not None else context + q)
+        horizon = max(ZERO, kv_len.value_or(context + q))
         avail = horizon // ratio
         return float(q * (min(avail, topk) if topk > ZERO else avail))
     if topk <= ZERO:
@@ -144,7 +148,7 @@ def _long_selected_pairs(
     return float(floor_sum + (q - unsaturated) * topk)
 
 
-def _requests(views: Sequence[Any]) -> tuple[str, ...]:
+def _requests(views: Sequence[RequestView]) -> tuple[str, ...]:
     return tuple(view.request_id for view in views)
 
 
@@ -158,12 +162,11 @@ def _allreduce(
         op_id=f"{prefix}.tp_{suffix}", deps=deps, stage=stage, layer=layer,
         requests=requests, family="allreduce", phase=mode,
         recipe="catalog_tp_allreduce",
+        dtype=model.activation_dtype,
         link_bytes=2.0 * (parallel.tp - 1) / parallel.tp * tokens * h
         * dtype_bytes(model.activation_dtype),
         shape=(tokens, h),
-        metadata=(("collective", "allreduce"), ("group_axis", "tp"),
-                  ("steps", 2 * (parallel.tp - 1)),
-                  ("payload_semantics", "logical_activation")),
+        sharding=OpShardingContract(collective=Slot.of('allreduce'), group_axis=Slot.of(AxisName('tp')), steps=Slot.of(2 * (parallel.tp - 1))),
     )
 
 

@@ -10,162 +10,143 @@
 
 """Fail-closed regression coverage for recurrent benchmark bindings and state dtypes."""
 
-from types import SimpleNamespace
+from inspect import getclosurevars
 
 import pytest
-
 from mindie_agent.profiler.bench import operators_recurrent_mhc as mhc
 from mindie_agent.profiler.bench import operators_recurrent_state as state
 from mindie_agent.profiler.bench.operators_common import BenchUnmodeledOperatorError
 from mindie_agent.profiler.sources.events import ProfilerUsageError
-from tests.profiler.test_bench_builder_silicon_fixes import _StubTensor, _StubTorch
+from tests.profiler.live_npu_bench_support import require_live_npu
 
-_OUTPUT_CASES = [
-    ("vector_add", "add", {}),
-    ("vector_mul_gate", "mul", {}),
-    ("gated_mul_add", "mul", {}),
-    ("ple_lookup", "index_select", {"path": "hbm"}),
-    ("strided_gather", "index_select", {}),
-]
+_OUTPUT_CASES = (
+    ("vector_add", "add", 4, "bfloat16"),
+    ("vector_mul_gate", "mul", 4, "bfloat16"),
+    ("gated_mul_add", "mul", 4, "bfloat16"),
+    ("ple_lookup", "index_select", 8, "uint8"),
+    ("strided_gather", "index_select", 4, "bfloat16"),
+)
 
 
 @pytest.fixture
-def backend(monkeypatch):
-    stub = _StubTorch()
-    torch = SimpleNamespace(
-        zeros=stub.zeros, tensor=stub.tensor, int32=stub.int32, int64=stub.int64,
-        uint8=stub.uint8, bfloat16=stub.bfloat16, float16=stub.float16, float32=stub.float32,
-    )
-    monkeypatch.setattr(mhc, "cold_ring_slot_count", lambda *_: 2)
-    monkeypatch.setattr(_StubTensor, "index_select", _unexpected_fallback)
-    return torch, {"allow_cpu_smoke": True, "device": {"ordinal": 0}, "_actual_shape": {}}
-
-
-def _unexpected_fallback(*_args, **_kwargs):
-    pytest.fail("benchmark invoked an allocating fallback")
+def npu(monkeypatch, tmp_path_factory):
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path_factory.getbasetemp() / "triton"))
+    torch, torch_npu = require_live_npu()
+    return torch, {"torch_npu": torch_npu, "device": {"ordinal": 0}, "_actual_shape": {}}
 
 
 def _case(builder, **extra):
     return {
         "builder": builder, "dtype": "bf16", "shape": {"tokens": 2, "width": 4, "rows": 8},
-        **extra,
+        "cold_ring": True, "cold_ring_bytes": 128, **extra,
     }
 
 
-@pytest.mark.parametrize("builder,op_name,extra", _OUTPUT_CASES)
-def test_preallocated_operator_is_bound_and_rotates_outputs(backend, builder, op_name, extra):
-    torch, context = backend
-    targets = []
-
-    def op(*_args, out):
-        targets.append(out)
-        return out
-
-    setattr(torch, op_name, op)
-    enqueue = mhc.RECURRENT_MHC_BUILDERS[builder](torch, _case(builder, **extra), context)
-    assert len(targets) == 1
-    setattr(torch, op_name, _unexpected_fallback)
+@pytest.mark.live_npu
+@pytest.mark.parametrize("builder,op_name,width,dtype", _OUTPUT_CASES)
+def test_preallocated_operator_is_bound_and_rotates_outputs(npu, builder, op_name, width, dtype):
+    torch, context = npu
+    enqueue = mhc.RECURRENT_MHC_BUILDERS[builder](torch, _case(builder), context)
     first, second, wrapped = enqueue(), enqueue(), enqueue()
-    assert first is targets[0] is targets[1] is wrapped
-    assert second is targets[2] and second is not first
+    torch.npu.synchronize()
+    assert first is wrapped
+    assert second is not first
+    assert first.data_ptr() != second.data_ptr()
+    assert first.device.type == second.device.type == "npu"
+    assert first.shape == second.shape == (2, width)
+    assert first.dtype == second.dtype == getattr(torch, dtype)
+    assert torch.equal(first.cpu(), second.cpu())
+    # The builders bind a native out operator before returning their ring step.
+    step = getclosurevars(enqueue).nonlocals["step_fn"]
+    bound = getclosurevars(step).nonlocals
+    assert bound["op"] is getattr(torch, op_name)
+    assert list(bound["outputs"]) == [first, second]
 
 
-@pytest.mark.parametrize("builder,op_name,extra", _OUTPUT_CASES)
-@pytest.mark.parametrize("failure", ["unsupported", "wrong_result"])
-def test_preallocated_operator_rejected_before_timing(backend, builder, op_name, extra, failure):
-    torch, context = backend
-    calls = []
+@pytest.mark.parametrize("failure,reason", [
+    ("unsupported", "out_operator_failed"),
+    ("wrong_result", "out_operator_returned_different_tensor"),
+])
+def test_preallocated_operator_rejected_before_timing(monkeypatch, failure, reason):
+    monkeypatch.setenv("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
+    import torch
 
-    def op(*_args, **kwargs):
-        calls.append(kwargs)
-        if "out" not in kwargs:
-            _unexpected_fallback()
-        if failure == "unsupported":
-            raise TypeError("unsupported keyword out")
-        return SimpleNamespace()
+    x = torch.arange(4, dtype=torch.float32)
+    if failure == "unsupported":
+        op, out = torch.clone, torch.empty_like(x)
+    else:
+        # sort accepts a real pair of out tensors and returns a different tuple.
+        op, out = torch.sort, (torch.empty_like(x), torch.empty(4, dtype=torch.int64))
+    with pytest.raises(BenchUnmodeledOperatorError, match=reason) as exc:
+        mhc._preallocated_step(
+            _case("vector_add"), {}, builder="vector_add", upstream_abi="aclnnAdd",
+            op=op, slots=1, operands=lambda _: (x,), outputs=[out],
+        )
+    assert exc.value.payload["builder"] == "vector_add"
+    assert exc.value.payload["reason"].startswith(reason)
 
-    setattr(torch, op_name, op)
-    with pytest.raises(BenchUnmodeledOperatorError, match="out_operator_"):
-        mhc.RECURRENT_MHC_BUILDERS[builder](torch, _case(builder, **extra), context)
-    assert len(calls) == 1 and set(calls[0]) == {"out"}
 
+def test_elementwise_checks_result_on_later_slots(monkeypatch):
+    monkeypatch.setenv("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
+    import torch
 
-def test_elementwise_checks_result_on_later_slots(backend):
-    torch, context = backend
-    targets = []
-
-    def add(*_args, out):
-        targets.append(out)
-        return out if out is targets[0] else SimpleNamespace()
-
-    torch.add = add
-    enqueue = mhc.RECURRENT_MHC_BUILDERS["vector_add"](torch, _case("vector_add"), context)
-    assert enqueue() is targets[0]
-    with pytest.raises(BenchUnmodeledOperatorError, match="out_operator_returned_different_tensor"):
+    x = torch.tensor([1.5, 2.5])
+    first = torch.empty_like(x)
+    second = torch.empty(2, dtype=torch.int32)
+    enqueue = mhc._preallocated_step(
+        _case("vector_add"), {}, builder="vector_add", upstream_abi="aclnnAdd",
+        op=torch.add, slots=2, operands=lambda _: (x, x), outputs=[first, second],
+    )
+    assert enqueue() is first
+    assert first.tolist() == [3.0, 5.0]
+    with pytest.raises(BenchUnmodeledOperatorError, match="out_operator_failed.*cast"):
         enqueue()
+    assert enqueue() is first
 
 
+@pytest.mark.live_npu
 @pytest.mark.parametrize("path", ["uva", "uva_gather"])
-def test_uva_stays_on_pinned_host_path(backend, monkeypatch, path):
-    torch, context = backend
-    allocated = []
-    zeros = torch.zeros
-
-    def track_zeros(*args, **kwargs):
-        tensor = zeros(*args, **kwargs)
-        allocated.append(tensor)
-        return tensor
-
-    def pin_memory(tensor):
-        tensor.pinned = True
-        return tensor
-
-    def gather(table, index, *, out):
-        calls.append((table, index, out))
-        assert table.device == "cpu" and table.is_pinned()
-        assert index.device == out.device == "npu:0"
-        return out
-
-    calls = []
-    torch.zeros = track_zeros
-    torch.index_select = _unexpected_fallback
-    monkeypatch.setattr(_StubTensor, "pin_memory", pin_memory)
-    monkeypatch.setattr(_StubTensor, "is_pinned", lambda tensor: tensor.pinned, raising=False)
-    context["op_overrides"] = {"npu_uva_gather": gather}
+def test_uva_stays_on_pinned_host_path(npu, path):
+    torch, context = npu
     enqueue = mhc.build_ple_lookup(torch, _case("ple_lookup", path=path, reuse="rotating"), context)
-    assert [t.device for t in allocated if t.shape == (8, 8)] == ["cpu"]
-    assert enqueue() is calls[0][2]
-    assert enqueue() is calls[2][2]
-    assert calls[0][0] is calls[2][0]
-    assert calls[0][1].values != calls[2][1].values
+    step = getclosurevars(enqueue).nonlocals["step_fn"]
+    bound = getclosurevars(step).nonlocals
+    table, index = bound["operands"](0)
+    second_table, second_index = bound["operands"](1)
+    assert table is second_table
+    assert table.device.type == "cpu"
+    assert table.is_pinned()
+    assert table.shape == (8, 8)
+    assert index.device.type == second_index.device.type == "npu"
+    assert index.cpu().tolist() == [0, 1]
+    assert second_index.cpu().tolist() == [1, 0]
+
+    table.copy_(torch.arange(64, dtype=torch.uint8).view(8, 8))
+    first, second = enqueue(), enqueue()
+    torch.npu.synchronize()
+    assert first is bound["outputs"][0]
+    assert second is bound["outputs"][1]
+    assert first.device == second.device == index.device
+    assert torch.equal(first.cpu(), table[:2])
+    assert torch.equal(second.cpu(), table[:2].flip(0))
 
 
-@pytest.mark.parametrize("failure", ["missing", "unpinned", "pin_error", "dispatch_error"])
-def test_uva_failure_never_switches_memory_paths(backend, monkeypatch, failure):
-    torch, context = backend
-    torch.index_select = _unexpected_fallback
-    torch.npu_uva_gather = _unexpected_fallback
-    monkeypatch.setattr(_StubTensor, "is_pinned", lambda _: failure != "unpinned", raising=False)
-    if failure == "pin_error":
-        def pin_memory(_):
-            raise RuntimeError("pin failed")
+def test_uva_failure_never_switches_memory_paths(monkeypatch):
+    monkeypatch.setenv("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
+    import torch
 
-        monkeypatch.setattr(_StubTensor, "pin_memory", pin_memory)
-
-    def gather(*_args, out):
-        assert failure == "dispatch_error"
-        raise RuntimeError("gather failed")
-
-    if failure != "missing":
-        context["op_overrides"] = {"npu_uva_gather": gather}
-    reason = {
-        "missing": "uva_operator_missing",
-        "unpinned": "uva_source_requires_pinned_cpu_memory",
-        "pin_error": "uva_host_pin_failed",
-        "dispatch_error": "out_operator_failed",
-    }[failure]
-    with pytest.raises(BenchUnmodeledOperatorError, match=reason):
-        mhc.build_ple_lookup(torch, _case("ple_lookup", path="uva_gather"), context)
+    # CPU torch is a real runtime with no NPU operator namespace. Its explicit
+    # smoke mode lets the builder reach its UVA capability check on CPU.
+    context = {"allow_cpu_smoke": True, "device": {"ordinal": 0}, "_actual_shape": {}}
+    assert mhc.resolve_op(torch, "npu_uva_gather", context=context, allow_torch_attr=False) is None
+    with pytest.raises(BenchUnmodeledOperatorError, match="out_operator_missing") as exc:
+        mhc._preallocated_step(
+            _case("ple_lookup", path="uva_gather"), context,
+            builder="ple_lookup", upstream_abi="npu_uva_gather", op=None, slots=1,
+            operands=tuple, outputs=(),
+        )
+    assert exc.value.payload["reason"] == "out_operator_missing"
+    assert exc.value.payload["upstream_abi"] == "npu_uva_gather"
 
 
 @pytest.mark.parametrize(
@@ -206,46 +187,69 @@ def test_state_dtype_default_aliases_and_conflicts():
 @pytest.mark.parametrize(
     "label,attribute,width", [("fp32", "float32", 4), ("fp16", "float16", 2), ("bf16", "bfloat16", 2)],
 )
-def test_state_dtype_requires_matching_runtime_dtype(backend, label, attribute, width):
-    torch, context = backend
+def test_state_dtype_requires_matching_runtime_dtype(monkeypatch, label, attribute, width):
+    monkeypatch.setenv("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
+    import torch
+
     case = _case("ssm_state_gather", state_dtype=label)
 
-    def resolve():
+    def resolve(runtime):
         return state._resolve_state_dtype(
-            torch, case, case["shape"], context, builder="ssm_state_gather",
+            runtime, case, case["shape"], {}, builder="ssm_state_gather",
             upstream_abi="gather_ssm_states",
         )
 
-    assert resolve() == (label, getattr(torch, attribute), width)
-    setattr(torch, attribute, "torch.int8")
-    with pytest.raises(BenchUnmodeledOperatorError, match="state_runtime_dtype_unavailable"):
-        resolve()
-    delattr(torch, attribute)
-    with pytest.raises(BenchUnmodeledOperatorError, match="state_runtime_dtype_unavailable"):
-        resolve()
+    assert resolve(torch) == (label, getattr(torch, attribute), width)
+    with pytest.raises(BenchUnmodeledOperatorError, match="state_runtime_dtype_unavailable") as exc:
+        resolve(None)
+    assert attribute in exc.value.payload["reason"]
 
 
-@pytest.mark.parametrize("dtype,actual", [("torch.int8", "int8"), ("torch.bfloat16", "bf16"), (None, "none")])
-def test_ssm_rejects_wrong_realized_state_dtype(backend, monkeypatch, dtype, actual):
-    torch, context = backend
-    monkeypatch.setattr(
-        state, "slice_ring_tensors", lambda *_args, **_kwargs: [SimpleNamespace(dtype=dtype)],
-    )
-    context["op_overrides"] = {"gather_ssm_states": _unexpected_fallback}
-    build = state.ssm_state_builder(
-        builder="ssm_state_gather", upstream_abi="gather_ssm_states",
-        candidates=("gather_ssm_states",),
-    )
-    assert state._tensor_dtype_name(SimpleNamespace(dtype=dtype)) == actual
-    case = _case("ssm_state_gather", shape={"tokens": 2, "heads": 2, "head_dim": 4})
+@pytest.mark.parametrize("dtype,actual", [("int8", "int8"), ("bfloat16", "bf16"), (None, "")])
+def test_ssm_rejects_wrong_realized_state_dtype(monkeypatch, dtype, actual):
+    monkeypatch.setenv("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
+    import torch
+
+    tensor = None if dtype is None else torch.empty(2, 2, 4, dtype=getattr(torch, dtype))
+    assert state._tensor_dtype_name(tensor) == actual
     with pytest.raises(ProfilerUsageError, match=f"bench_state_dtype_mismatch: expected fp32, got '{actual}'"):
-        build(torch, case, context)
+        state._verified_state_dtype(tensor, "fp32")
 
 
+@pytest.mark.live_npu
 @pytest.mark.parametrize("requested,expected", [({}, "fp32"), ({"dtypes": {"state": "float16"}}, "fp16")])
-def test_ssm_publishes_realized_state_dtype(backend, requested, expected):
-    torch, context = backend
-    context["op_overrides"] = {"gather_ssm_states": lambda pool, _indices, _has_init: pool}
-    case = _case("ssm_state_gather", shape={"tokens": 2, "heads": 2, "head_dim": 4}, **requested)
-    pool = mhc.RECURRENT_MHC_BUILDERS["ssm_state_gather"](torch, case, context)()
-    assert state._tensor_dtype_name(pool) == context["_actual_shape"]["state_dtype"] == expected
+def test_ssm_publishes_realized_state_dtype(npu, requested, expected):
+    torch, context = npu
+    case = _case("ssm_state_gather", shape={"tokens": 2, "heads": 2, "head_dim": 16}, **requested)
+    enqueue = mhc.RECURRENT_MHC_BUILDERS["ssm_state_gather"](torch, case, context)
+    actual = context["_actual_shape"]
+    assert actual["state_shape"] == actual["pool_shape"] == [2, 2, 16, 16]
+    assert actual["state_dtype"] == expected
+    output = enqueue()
+    torch.npu.synchronize()
+    assert state._tensor_dtype_name(output) == expected
+    assert tuple(output.shape) == (2, 2, 16, 16)
+
+
+@pytest.mark.live_npu
+def test_pinned_h2d_staging_rotates_real_host_and_device_buffers(npu):
+    torch, context = npu
+    enqueue = mhc.build_ple_lookup(
+        torch, _case("ple_lookup", path="pinned_h2d", reuse="rotating"), context,
+    )
+    step = getclosurevars(enqueue).nonlocals["step_fn"]
+    bound = getclosurevars(step).nonlocals
+    table = bound["host_table"]
+    staged = bound["staged_ring"]
+    assert table.device.type == "cpu"
+    assert staged[0].is_pinned()
+    assert staged[1].is_pinned()
+    assert staged[0].data_ptr() != staged[1].data_ptr()
+    table.copy_(torch.arange(64, dtype=torch.uint8).view(8, 8))
+    result = [enqueue(), enqueue(), enqueue()]
+    torch.npu.synchronize()
+    assert result[0] is result[2]
+    assert result[0].data_ptr() != result[1].data_ptr()
+    assert result[0].device.type == result[1].device.type == "npu"
+    assert torch.equal(result[0].cpu(), table[:2])
+    assert torch.equal(result[1].cpu(), table[:2].flip(0))

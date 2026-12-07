@@ -21,14 +21,19 @@ from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
+from collections.abc import Callable, Collection, Hashable, Iterable, Iterator, Sequence
 from dataclasses import replace
 from heapq import merge
 from itertools import groupby
 from math import gcd, lcm
+from typing import TypeVar
+
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 
 from ._periodic_stream import (
     _MAX_EXPLICIT_SECTOR_INTERVALS,
     AddressRun,
+    PeriodicSectorRun,
     _ceil_div,
 )
 from ._periodic_stream import (
@@ -36,16 +41,21 @@ from ._periodic_stream import (
 )
 from .memory_physics import SectorCoverage
 
+_Label = TypeVar("_Label", bound=Hashable)
+_Classification = TypeVar("_Classification")
+_WARM_RESIDENCY = Slot.of(True)
+_COLD_RESIDENCY = Slot.of(False)
+
 
 def _range_run(lo: int, hi: int) -> AddressRun:
     return AddressRun(lo, 1, hi - lo, hi - lo)
 
 
-def _run_end(run: AddressRun) -> int:
+def _run_end(run: AddressRun | PeriodicSectorRun) -> int:
     return run.base_byte + (run.rows - 1) * run.stride_bytes + run.row_bytes
 
 
-def _coverage_runs(coverage: SectorCoverage):
+def _coverage_runs(coverage: SectorCoverage) -> Iterator[AddressRun]:
     yield from (_range_run(lo, hi) for lo, hi in coverage.intervals)
     for run in coverage.periodic:
         # A sector-aligned phase repeats after the row's byte offset realigns.
@@ -57,11 +67,14 @@ def _coverage_runs(coverage: SectorCoverage):
             yield AddressRun(lo, rows, hi - lo, stride)
 
 
-def _coalesce_runs(runs) -> tuple[AddressRun, ...]:
+def _coalesce_runs(runs: Iterable[AddressRun]) -> tuple[AddressRun, ...]:
     """Merge overlapping single spans and adjacent equal-stride periodic runs."""
     compacted: list[AddressRun] = []
     multi_tails: dict[tuple[int, int, int], int] = {}
-    for run in sorted(runs, key=lambda item: (item.base_byte, item.stride_bytes, item.row_bytes)):
+    def run_key(item: AddressRun) -> tuple[int, int, int]:
+        return item.base_byte, item.stride_bytes, item.row_bytes
+
+    for run in sorted(runs, key=run_key):
         if not run.rows or not run.row_bytes:
             continue
         if run.rows == 1 or run.stride_bytes <= run.row_bytes:
@@ -101,10 +114,17 @@ def _coalesce_runs(runs) -> tuple[AddressRun, ...]:
     return tuple(compacted)
 
 
-def _sweep(events):
+def _edge_offset(event: tuple[int, _Label, int]) -> int:
+    return event[0]
+
+
+def _sweep(
+    events: Iterable[tuple[int, _Label, int]],
+) -> Iterator[tuple[int, int, Counter[_Label]]]:
     """Yield consecutive byte spans with the labels active throughout each span."""
-    active, previous = Counter(), 0
-    for offset, changes in groupby(events, key=lambda event: event[0]):
+    active: Counter[_Label] = Counter()
+    previous = 0
+    for offset, changes in groupby(events, key=_edge_offset):
         if active and offset > previous:
             yield previous, offset, active
         for _, label, delta in changes:
@@ -114,59 +134,70 @@ def _sweep(events):
         previous = offset
 
 
-def _window_rows(run, lo, hi):
+def _window_rows(run: AddressRun | PeriodicSectorRun, lo: int, hi: int) -> range:
     return range(max(0, (lo - run.base_byte - run.row_bytes) // run.stride_bytes + 1),
                  min(run.rows, _ceil_div(hi - run.base_byte, run.stride_bytes)))
 
 
-def _row_events(run, label, lo, hi):
+def _row_events(
+    run: AddressRun, label: _Label, lo: int, hi: int,
+) -> Iterator[tuple[int, _Label, int]]:
     for row in _window_rows(run, lo, hi):
         start = run.base_byte + row * run.stride_bytes
         yield max(lo, start), label, 1
         yield min(hi, start + run.row_bytes), label, -1
 
 
-def _classified_spans(events, classify):
+def _classified_spans(
+    events: Iterable[tuple[int, _Label, int]],
+    classify: Callable[[Collection[_Label]], Slot[_Classification]],
+) -> Iterator[tuple[int, int, _Classification]]:
     previous = None
     for lo, hi, active in _sweep(events):
         state = classify(active)
-        if previous is not None and previous[1] == lo and previous[2] == state:
-            previous = previous[0], hi, state
+        if previous is not None and previous[1] == lo and state.present and previous[2] == state.value:
+            previous = previous[0], hi, state.value
             continue
         if previous is not None:
             yield previous
-        previous = (lo, hi, state) if state is not None else None
+        previous = (lo, hi, state.value) if state.present else None
     if previous is not None:
         yield previous
 
 
-def _partition_runs(tagged_runs, classify):
+def _partition_runs(
+    tagged_runs: Iterable[tuple[AddressRun, _Label]],
+    classify: Callable[[Collection[_Label]], Slot[_Classification]],
+) -> Iterator[tuple[_Classification, AddressRun]]:
     """Apply a byte-set operation across repeating spans without expanding their rows."""
-    events = []
-    for run, label in dict.fromkeys(tagged_runs):
+    events: list[tuple[int, tuple[AddressRun, _Label], int]] = []
+    for run, label in dict.fromkeys(tagged_runs, True):
         end = _run_end(run)
         if run.rows == 1 or run.stride_bytes <= run.row_bytes:
             run = _range_run(run.base_byte, end)
         events.extend(((run.base_byte, (run, label), 1), (end, (run, label), -1)))
-    for lo, hi, active in _sweep(sorted(events, key=lambda event: event[0])):
+    for lo, hi, active in _sweep(sorted(events, key=_edge_offset)):
         if all(run.rows == 1 for run, _ in active):
-            if (state := classify({label for _, label in active})) is not None:
-                yield state, _range_run(lo, hi)
+            state = classify({label for _, label in active})
+            if state.present:
+                yield state.value, _range_run(lo, hi)
             continue
         # Each active run repeats over its bounding span. Only one common
         # period needs scanning, with the final repeat clipped to the span.
         period = lcm(*(run.stride_bytes for run, _ in active if run.rows > 1))
         end = min(hi, lo + period)
         streams = (_row_events(run, label, lo, end) for run, label in active)
-        for begin, finish, state in _classified_spans(merge(*streams, key=lambda event: event[0]), classify):
+        for begin, finish, classified in _classified_spans(merge(*streams, key=_edge_offset), classify):
             rows = (hi - finish) // period + 1
             width = finish - begin
-            yield state, AddressRun(begin, rows, width, period) if rows > 1 else _range_run(begin, finish)
+            yield classified, AddressRun(begin, rows, width, period) if rows > 1 else _range_run(begin, finish)
             if (tail := hi - (begin + rows * period)) > 0:
-                yield state, _range_run(hi - tail, hi)
+                yield classified, _range_run(hi - tail, hi)
 
 
-def _sparse_window(run, masks) -> bool:
+def _sparse_window(
+    run: AddressRun | PeriodicSectorRun, masks: Sequence[AddressRun | PeriodicSectorRun],
+) -> bool:
     if run.rows <= 1 or run.stride_bytes <= run.row_bytes:
         return False
     period = lcm(run.stride_bytes, *(r.stride_bytes for r in masks if r.rows > 1))
@@ -174,18 +205,21 @@ def _sparse_window(run, masks) -> bool:
     return min(run.rows, period // run.stride_bytes) > max(_MAX_EXPLICIT_SECTOR_INTERVALS, rows)
 
 
-def _disjoint_periodic(runs) -> bool:
+def _disjoint_periodic(runs: Sequence[PeriodicSectorRun]) -> bool:
     if len(runs) <= 1:
         return True
-    ordered = sorted(runs, key=lambda r: r._bounds())
+    ordered = sorted(runs, key=PeriodicSectorRun._bounds)
     return all(left._bounds()[1] <= right._bounds()[0] for left, right in zip(ordered, ordered[1:]))
 
 
-def _coalesce_periodic_runs(runs: tuple) -> tuple:
+def _coalesce_periodic_runs(runs: tuple[PeriodicSectorRun, ...]) -> tuple[PeriodicSectorRun, ...]:
     """Merge consecutive identical-geometry periodic runs into one descriptor."""
     if len(runs) <= 1:
         return runs
-    ordered = sorted(runs, key=lambda r: (r.stride_bytes, r.row_bytes, r.sector_bytes, r.base_byte))
+    def run_key(run: PeriodicSectorRun) -> tuple[int, int, int, int]:
+        return run.stride_bytes, run.row_bytes, run.sector_bytes, run.base_byte
+
+    ordered = sorted(runs, key=run_key)
     merged = [ordered[0]]
     for run in ordered[1:]:
         prev = merged[-1]
@@ -199,11 +233,13 @@ def _coalesce_periodic_runs(runs: tuple) -> tuple:
     return tuple(merged)
 
 
-def _two_color_periodic(runs) -> tuple[tuple, tuple] | None:
+def _two_color_periodic(
+    runs: Sequence[PeriodicSectorRun],
+) -> Slot[tuple[tuple[PeriodicSectorRun, ...], tuple[PeriodicSectorRun, ...]]]:
     """Partition periodic runs into at most two mutually bounding-disjoint groups."""
-    ordered = sorted(runs, key=lambda r: r._bounds())
-    group_a: list = []
-    group_b: list = []
+    ordered = sorted(runs, key=PeriodicSectorRun._bounds)
+    group_a: list[PeriodicSectorRun] = []
+    group_b: list[PeriodicSectorRun] = []
     end_a = -1
     end_b = -1
     for run in ordered:
@@ -217,18 +253,18 @@ def _two_color_periodic(runs) -> tuple[tuple, tuple] | None:
             group_b.append(run)
             end_b = hi
         else:
-            return None
-    return tuple(group_a), tuple(group_b)
+            return EMPTY_SLOT
+    return Slot.of((tuple(group_a), tuple(group_b)))
 
 
 
-def _prune_periodic_subruns(runs: tuple) -> tuple:
+def _prune_periodic_subruns(runs: tuple[PeriodicSectorRun, ...]) -> tuple[PeriodicSectorRun, ...]:
     """Drop periodic descriptors completely covered by another run in O(N log N)."""
-    unique = tuple(dict.fromkeys(runs))
+    unique = tuple(dict.fromkeys(runs, True))
     if len(unique) <= 1:
         return unique
-    groups: dict[tuple[int, int, int, int], list] = defaultdict(list)
-    kept: set = set()
+    groups: dict[tuple[int, int, int, int], list[PeriodicSectorRun]] = defaultdict(list)
+    kept: set[PeriodicSectorRun] = set()
     for run in unique:
         if run.stride_bytes <= 0:
             kept.add(run)
@@ -249,10 +285,10 @@ def _prune_periodic_subruns(runs: tuple) -> tuple:
     return tuple(run for run in unique if run in kept)
 
 
-def _all_covered_by(subs: tuple, sups: tuple) -> bool:
+def _all_covered_by(subs: Sequence[PeriodicSectorRun], sups: Sequence[PeriodicSectorRun]) -> bool:
     """True when every run in ``subs`` is a subrun of some run in ``sups`` in O(N log M)."""
     sup_set = set(sups)
-    groups: dict[tuple[int, int, int, int], list] = defaultdict(list)
+    groups: dict[tuple[int, int, int, int], list[PeriodicSectorRun]] = defaultdict(list)
     for sup in sups:
         if sup.stride_bytes > 0:
             key = (sup.stride_bytes, sup.row_bytes, sup.sector_bytes, sup.base_byte % sup.stride_bytes)
@@ -286,11 +322,16 @@ def _all_covered_by(subs: tuple, sups: tuple) -> bool:
     return True
 
 
-def _intersecting_bounds(a_runs: tuple, b_runs: tuple) -> tuple:
+def _intersecting_bounds(
+    a_runs: Sequence[PeriodicSectorRun], b_runs: Sequence[PeriodicSectorRun],
+) -> tuple[PeriodicSectorRun, ...]:
     """Return runs in ``a_runs`` whose bounding box overlaps any run in ``b_runs`` in O(N log M)."""
     if not a_runs or not b_runs:
         return ()
-    b_bounds = sorted((r._bounds() for r in b_runs), key=lambda pair: pair[0])
+    def start(bounds: tuple[int, int]) -> int:
+        return bounds[0]
+
+    b_bounds = sorted((r._bounds() for r in b_runs), key=start)
     b_los = [pair[0] for pair in b_bounds]
     prefix_his: list[int] = []
     max_hi = -1
@@ -326,7 +367,9 @@ def _coverage_overlap(left: SectorCoverage, right: SectorCoverage) -> int:
         if len(left_p) == 1 and len(right_p) == 1:
             if left_p[0] == right_p[0]:
                 return left_p[0].total_bytes()
-            dense, sparse = sorted((left_p[0], right_p[0]), key=lambda r: r.stride_bytes)
+            dense, sparse = left_p[0], right_p[0]
+            if dense.stride_bytes > sparse.stride_bytes:
+                dense, sparse = sparse, dense
             d_lo, d_hi = dense._bounds()
             s_lo, s_hi = sparse._bounds()
             if d_hi <= s_lo or s_hi <= d_lo:
@@ -354,8 +397,8 @@ def _merged_bytes(coverage: SectorCoverage) -> int:
             if len(runs) == 1:
                 return runs[0].total_bytes()
             colored = _two_color_periodic(runs)
-            if colored is not None:
-                group_a, group_b = colored
+            if colored.present:
+                group_a, group_b = colored.value
                 total = sum(r.total_bytes() for r in group_a) + sum(r.total_bytes() for r in group_b)
                 if group_a and group_b:
                     total -= sum(
@@ -372,7 +415,7 @@ def _merged_bytes(coverage: SectorCoverage) -> int:
     return coverage.measure_bytes()
 
 
-def _clip_rows(run: AddressRun, lo: int, hi: int):
+def _clip_rows(run: AddressRun, lo: int, hi: int) -> Iterator[AddressRun]:
     rows = _window_rows(run, lo, hi)
     if rows and hi > lo:
         first = run.base_byte + rows.start * run.stride_bytes
@@ -384,8 +427,11 @@ def _clip_rows(run: AddressRun, lo: int, hi: int):
             yield _range_run(last, min(hi, last + run.row_bytes))
 
 
-def _disjoint_components(runs: tuple[AddressRun, ...]):
-    ordered = sorted(runs, key=lambda item: (item.base_byte, _run_end(item)))
+def _disjoint_components(runs: tuple[AddressRun, ...]) -> tuple[tuple[AddressRun, ...], ...]:
+    def run_bounds(item: AddressRun) -> tuple[int, int]:
+        return item.base_byte, _run_end(item)
+
+    ordered = sorted(runs, key=run_bounds)
     components: list[tuple[AddressRun, ...]] = []
     group = [ordered[0]]
     limit = _run_end(ordered[0])
@@ -401,10 +447,15 @@ def _disjoint_components(runs: tuple[AddressRun, ...]):
     return tuple(components)
 
 
-def _sparse_residency_run(run: AddressRun, masks: tuple[AddressRun, ...]):
+def _sparse_residency_run(
+    run: AddressRun, masks: tuple[AddressRun, ...],
+) -> Iterator[tuple[bool, AddressRun]]:
     lo, hi = run.base_byte, _run_end(run)
     streams = (_row_events(mask, True, lo, hi) for mask in masks)
-    for begin, end, _ in _classified_spans(merge(*streams, key=lambda e: e[0]), bool):
+    for begin, end, _ in _classified_spans(
+        merge(*streams, key=_edge_offset),
+        lambda active: _WARM_RESIDENCY if active else _COLD_RESIDENCY,
+    ):
         warm = tuple(_clip_rows(run, begin, end))
         if not warm:
             continue
@@ -414,7 +465,9 @@ def _sparse_residency_run(run: AddressRun, masks: tuple[AddressRun, ...]):
     yield from ((False, part) for part in _clip_rows(run, lo, hi))
 
 
-def _residency_runs(data, masks):
+def _residency_runs(
+    data: Iterable[AddressRun], masks: Iterable[AddressRun],
+) -> Iterator[tuple[bool, AddressRun]]:
     data_runs = _coalesce_runs(data)
     mask_runs = _coalesce_runs(masks)
     if not data_runs:
@@ -430,12 +483,12 @@ def _residency_runs(data, masks):
             else:
                 yield from _partition_runs(
                     ((run, False), *((m, True) for m in mask_runs)),
-                    lambda labels: True in labels if False in labels else None,
+                    _classify_residency,
                 )
             continue
         if any(_sparse_window(run, mask_runs) for run in component):
             clean = _coalesce_runs(
-                run for _, run in _partition_runs(((r, True) for r in component), lambda _: True)
+                run for _, run in _partition_runs(((r, True) for r in component), lambda _: _WARM_RESIDENCY)
             )
             for run in clean:
                 if _sparse_window(run, mask_runs):
@@ -443,13 +496,19 @@ def _residency_runs(data, masks):
                 else:
                     yield from _partition_runs(
                         ((run, False), *((m, True) for m in mask_runs)),
-                        lambda labels: True in labels if False in labels else None,
+                        _classify_residency,
                     )
         else:
             yield from _partition_runs(
                 (*((r, False) for r in component), *((m, True) for m in mask_runs)),
-                lambda labels: True in labels if False in labels else None,
+                _classify_residency,
             )
+
+
+def _classify_residency(labels: Collection[bool]) -> Slot[bool]:
+    if False not in labels:
+        return EMPTY_SLOT
+    return _WARM_RESIDENCY if True in labels else _COLD_RESIDENCY
 
 
 __all__ = [

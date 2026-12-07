@@ -32,21 +32,26 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 import ctypes
 import gc
 import math
 import mmap
 import os
-from pathlib import Path
 import re
 import sys
 import tempfile
 import threading
 import time
-from typing import BinaryIO, Callable
+from collections.abc import Callable, Mapping
+from pathlib import Path
+from typing import BinaryIO
 
-from mindie_agent.profiler.sources.events import ProfilerError, ProfilerSchemaError, ProfilerUsageError
+from mindie_agent.profiler.sources import _dfx_trace
+from mindie_agent.profiler.sources.events import (
+    ProfilerError,
+    ProfilerSchemaError,
+    ProfilerUsageError,
+)
 
 from .worker_summary import worker_counter
 
@@ -249,16 +254,18 @@ class PipeTailDrainer:
         except TimeoutError as exc:
             self._errors.append(exc)
             raise
-        except OSError:
-            pass
+        except OSError as exc:
+            _dfx_trace.record_degraded("capture_pipe_read_failed", str(exc))
+            self._errors.append(exc)
         finally:
             try:
                 pipe.close()
             except TimeoutError as exc:
                 self._errors.append(exc)
                 raise
-            except OSError:
-                pass
+            except OSError as exc:
+                _dfx_trace.record_degraded("capture_pipe_close_failed", str(exc))
+                self._errors.append(exc)
 
     def finish(self, *, timeout_s: float = 1.0) -> tuple[str, str]:
         deadline = time.monotonic() + max(0.05, float(timeout_s))
@@ -651,8 +658,8 @@ class CaptureShmSession:
                 gc.collect()
                 try:
                     self._mmap.close()
-                except BufferError:
-                    pass
+                except BufferError as exc:
+                    _dfx_trace.record_degraded("capture_shm_mapping_close_failed", str(exc))
             self._mmap = None
         try:
             try:
@@ -663,18 +670,25 @@ class CaptureShmSession:
                         os.close(fd)
                     except TimeoutError:
                         raise
-                    except OSError:
-                        pass
+                    except OSError as exc:
+                        _dfx_trace.record_degraded("capture_shm_close_failed", str(exc))
             finally:
                 if should_unlink:
                     try:
                         self.path.unlink(missing_ok=True)
                     except TimeoutError:
                         raise
-                    except OSError:
-                        pass
+                    except OSError as exc:
+                        _dfx_trace.record_degraded("capture_shm_unlink_failed", str(exc))
         finally:
             self._release_controller_lock()
+            if should_unlink:
+                try:
+                    self.path.with_name(f".{self.path.name}.ctl.lock").unlink(missing_ok=True)
+                except TimeoutError:
+                    raise
+                except OSError as exc:
+                    _dfx_trace.record_degraded("capture_shm_ctl_lock_unlink_failed", str(exc))
 
     def __enter__(self) -> CaptureShmSession:
         return self

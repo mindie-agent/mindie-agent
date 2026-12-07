@@ -31,11 +31,14 @@
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import math
+import sys
 import types
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from mindie_agent.profiler.sources import _dfx_trace
 from mindie_agent.profiler.sources.events import ProfilerUsageError
 from mindie_agent.profiler.sources.profiler_configs import AdvisorConfig
 
@@ -54,6 +57,7 @@ from .operators_common import (
     element_bytes,
     raise_unmodeled,
     record_actual_shape,
+    require_declared_dtype,
     require_kernel,
     resolve_case_dtype,
     resolve_kv_sequence_geometry,
@@ -71,6 +75,7 @@ from .operators_common import (
 _KV_INPUT_MISMATCH = "bench_kv_input_mismatch"
 _CACHE_ROW_ALIGNMENT = AdvisorConfig().ub_burst_bytes
 _CACHELINE_BYTES = int(OP_CFG["cacheline_bytes"])
+_PA_NZ_TILE_BYTES = 32
 
 
 def ensure_cann_ext_loaded(
@@ -86,33 +91,35 @@ def ensure_cann_ext_loaded(
     ``builder.load()``. Pure-CPU / stub contexts skip immediately
     (``DEV-ZERO-CTX``).
     """
-    _ = op_name
     ctx = context or {}
     if ctx.get("allow_cpu_smoke") or ctx.get("op_overrides") or ctx.get("extra_ops"):
         return False
     if not isinstance(torch, types.ModuleType):
         return False
     extra_modules = ctx.get("extra_modules")
-    try:
-        if isinstance(extra_modules, Mapping):
-            if module_path in extra_modules:
-                mod = extra_modules[module_path]
-            elif "cann_ops_transformer" in extra_modules:
-                return False
-            else:
-                mod = importlib.import_module(module_path)
-        else:
-            mod = importlib.import_module(module_path)
-        builder = getattr(mod, builder_attr, None)
-        loader = getattr(builder, "load", None)
-        if not callable(loader):
+    if isinstance(extra_modules, Mapping) and module_path in extra_modules:
+        mod = extra_modules[module_path]
+    else:
+        if isinstance(extra_modules, Mapping) and "cann_ops_transformer" in extra_modules:
             return False
+        parts = module_path.split(".")
+        for depth in range(1, len(parts) + 1):
+            name = ".".join(parts[:depth])
+            if name not in sys.modules and importlib.util.find_spec(name) is None:
+                return False
+        mod = importlib.import_module(module_path)
+    builder = getattr(mod, builder_attr, None)
+    loader = getattr(builder, "load", None)
+    if not callable(loader):
+        return False
+    try:
         loader()
-        return True
     except TimeoutError:
         raise
-    except (ImportError, OSError):
+    except OSError as exc:
+        _dfx_trace.record_degraded("cann_extension_load_failed", f"{op_name}: {exc}")
         return False
+    return True
 
 
 def _kv_l2_bytes(context: Mapping[str, Any]) -> int:
@@ -210,7 +217,7 @@ def build_kv_compress_epilog(
     cache_col = max(eff_width, ((concat_col + align - 1) // align) * align)
 
     dtype = resolve_case_dtype(torch, case)
-    dtype_name = str(case.get("dtype") or "bf16").strip() or "bf16"
+    dtype_name = require_declared_dtype(case)
     # aclnnKvCompressEpilog compresses BF16/FP16 activations into packed uint8 cache rows.
     if dtype_name.lower() in (A5_ONLY_FP8_DTYPES | {INT8, UINT8}):
         input_dtype = torch_dtype(torch, BFLOAT16) or dtype
@@ -320,13 +327,17 @@ def _scatter_head_dims(shape: Mapping[str, Any], width: int) -> tuple[int, int]:
 def build_scatter_pa_kv_cache(
     torch: Any, case: Mapping[str, Any], context: Mapping[str, Any]
 ) -> Callable[[], Any]:
-    candidates = ("npu_scatter_pa_kv_cache", "npu_reshape_and_cache", "scatter_pa_kv_cache")
+    candidates = ("npu_scatter_pa_kv_cache", "scatter_pa_kv_cache")
     op = require_kernel(
         torch, case, context, candidates,
         builder="scatter_pa_kv_cache", upstream_abi="aclnnScatterPaKvCache",
     )
     resolved = resolved_kernel_name(torch, op, candidates, context)
-    use_norm_mode = resolved == "npu_scatter_pa_kv_cache"
+    cache_mode = case.get("cache_mode", "Norm")
+    if cache_mode not in ("Norm", "PA_NZ"):
+        raise ProfilerUsageError(f"invalid scatter PA cache mode: {cache_mode!r}")
+    if cache_mode == "PA_NZ" and resolved != "npu_scatter_pa_kv_cache":
+        raise ProfilerUsageError("PA_NZ requires npu_scatter_pa_kv_cache")
     shape, device = shape_of(case), device_of(context)
     tokens, width = dims_2d(case)
     if "width" in shape:
@@ -341,7 +352,7 @@ def build_scatter_pa_kv_cache(
     block_size = geom.block_size
     num_blocks = geom.total_blocks
     dtype = resolve_case_dtype(torch, case)
-    dtype_name = str(case.get("dtype") or "bf16").strip() or "bf16"
+    dtype_name = require_declared_dtype(case)
     extra_actual: dict[str, Any] = {}
     if shape.get("kv_len") is not None:
         extra_actual["kv_len"] = seq_len
@@ -360,6 +371,11 @@ def build_scatter_pa_kv_cache(
     input_shape = (tokens, kv_heads, head_dim)
     cache_shape = (num_blocks, block_size, kv_heads, head_dim)
     elem_b = element_bytes(dtype_name)
+    if cache_mode == "PA_NZ":
+        lanes = _PA_NZ_TILE_BYTES // elem_b
+        if width % lanes:
+            raise ProfilerUsageError("PA_NZ cache width must align to the cache row tile")
+        cache_shape = (num_blocks, width // lanes, block_size, lanes)
     alloc_per_slot = 2 * (math.prod(input_shape) + math.prod(cache_shape)) * elem_b
     slots = cold_ring_slot_count(case, context, alloc_per_slot)
     key_ring, value_ring, key_cache_ring, value_cache_ring = (
@@ -418,11 +434,30 @@ def build_scatter_pa_kv_cache(
         ring_idx = slot % len(key_ring)
         key = source(inputs[0]) if inputs else key_ring[ring_idx]
         value = source(inputs[1]) if len(inputs) == 2 else value_ring[ring_idx]
-        if use_norm_mode:
+        if resolved == "npu_scatter_pa_kv_cache":
             return op(
                 key, value, key_cache_ring[ring_idx], value_cache_ring[ring_idx],
-                slot_mappings[slot], cache_mode="Norm",
+                slot_mappings[slot], cache_mode=cache_mode,
             )
         return op(key, value, key_cache_ring[ring_idx], value_cache_ring[ring_idx], slot_mappings[slot])
 
     return wrap_ring_step(len(slot_mappings), step)
+
+
+def build_scatter_pa_cache(
+    torch: Any, case: Mapping[str, Any], context: Mapping[str, Any],
+) -> Callable[[], Any]:
+    op = require_kernel(
+        torch, case, context, ("npu_scatter_pa_cache",),
+        builder="scatter_pa_cache", upstream_abi="aclnnScatterPaCache",
+    )
+    shape, device = shape_of(case), device_of(context)
+    tokens, width = dims_2d(case)
+    heads, head_dim = _scatter_head_dims(shape, width)
+    block_size = dim_int(shape, "block_size")
+    blocks = -(-tokens // block_size)
+    dtype = resolve_case_dtype(torch, case)
+    values = torch.ones((tokens, heads, head_dim), dtype=dtype, device=device)
+    cache = torch.zeros((blocks, block_size, heads, head_dim), dtype=dtype, device=device)
+    slots = torch.arange(tokens, dtype=torch.int32, device=device)
+    return lambda: op(values, slots, key_cache=cache)

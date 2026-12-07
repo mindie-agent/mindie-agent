@@ -26,7 +26,7 @@ provenance:
   source_locator: cann/cann-recipes-infer@3c9266727c2a25bd17d503ad37d189a134ff364b:docs/design/kv_cache_design.md
   source_type: code
   supersedes: []
-revision: 2
+revision: 3
 schema: mindie-graded-unit/1
 summary: Core design specification for KV Cache layouts (BSH/BNSD/PA_BSND/MLA compressed),
   Multi-Token Prediction (MTP) draft-verify state alignment, and Packed Sequence (TND)
@@ -67,16 +67,17 @@ triggers:
    - **Target Verification Step**: Packs $[y_t, \hat{y}_{t+1}, \dots, \hat{y}_{t+K}]$ (`q_len = K + 1` per request) into a single target model forward pass using `FIA` with causal tree/chain mask (`sparse_mode=2` or `3`).
 2. **KV Cache & Position Alignment on Rejection**:
    - Speculative verification produces `1 <= n_accepted <= K + 1` accepted tokens.
-   - For the next step, `positions` advances by `n_accepted`, and unaccepted draft KV slots at the tail of the sequence are overwritten on the next `scatter_update_` / `reshape_and_cache` without copying or reallocating KV blocks.
+   - For the next step, `positions` advances by `n_accepted`, and unaccepted draft KV slots at the tail of the sequence are overwritten on the next `scatter_update_` (contiguous cache) or `DeviceOperator.reshape_and_cache` (vLLM-Ascend paged cache) without copying or reallocating KV blocks.
 
 ## 3. Packed Sequence (`TND`) Design (`docs/design/packed_sequence_design.md`)
 
 1. **`TND` Flattening Invariant**:
    - Flattens variable-length sequences $S_1, S_2, \dots, S_B$ into $T_{\text{total}} = \sum_{i=1}^B S_i$ tokens with tensor layout `[T_total, N_heads, Head_Dim]` (`TND`) for attention and `[T_total, Hidden_Size]` (`TH`) for linear/MoE layers.
-2. **Cumulative Sequence Length Contract (`actual_seq_lengths` / `actual_seq_lengths_kv`)**:
-   - In `TND` mode, `npu_fused_infer_attention_score` requires **cumulative** sequence lengths (`prefix sum`: `[S_1, S_1+S_2, ..., T_total]`), whereas `BSH`/`BSND` mode uses **per-request** lengths (`[S_1, S_2, ..., S_B]`).
-   - Mixing up per-request vs. cumulative `actual_seq_lengths` in `TND` layout causes silent attention corruption or AICore out-of-bounds faults.
+2. **Sequence Length Contract (`actual_seq_lengths` / `actual_seq_lengths_kv`)**:
+   - In `TND` mode, `npu_fused_infer_attention_score` always requires **cumulative** query sequence lengths (`prefix sum`: `[S_1, S_1+S_2, ..., T_total]`).
+   - For `actual_seq_lengths_kv` in `TND` mode, pass **per-request** KV lengths (`[L_1, L_2, ..., L_B]`) when a paged `block_table` is supplied, and **cumulative** prefix-sum KV lengths when KV is non-paged `TND`; in `BSH`/`BSND` mode, both query and KV use **per-request** lengths.
+   - Mixing up per-request vs. cumulative sequence lengths causes silent attention corruption or AICore out-of-bounds faults.
 
 ## Verification Checklist
 
-- Confirm `actual_seq_lengths` and `actual_seq_lengths_kv` are passed as cumulative prefix sums (`torch.cumsum(seq_lens, dim=0)`) whenever `input_layout="TND"` is selected.
+- Confirm `actual_seq_lengths` is passed as cumulative prefix sums (`torch.cumsum(q_lens, dim=0)`) in `input_layout="TND"`, and confirm `actual_seq_lengths_kv` uses per-request KV lengths when `block_table` is provided (or cumulative prefix sums for non-paged `TND`).

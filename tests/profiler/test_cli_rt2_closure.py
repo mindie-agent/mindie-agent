@@ -17,7 +17,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-
 from mindie_agent.profiler.__main__ import main
 
 _FORBIDDEN_BRANDING: tuple[str, ...] = (
@@ -159,7 +158,7 @@ def test_rt2_cli_capture_dry_run_offline_and_documented(capsys: pytest.CaptureFi
     assert payload["status"] == "dry_run"
     assert payload["dry_run"] is True
     assert payload["executed"] is False
-    assert payload["remote_python_check_skipped"] is True
+    assert payload["deferred_checks"] == ["physical die admission", "capture runtime availability"]
     assert payload["command"] == ["echo", "hello"]
 
     # Budget invariant violation is still rejected even in dry-run mode.
@@ -226,13 +225,7 @@ def test_rt2_cli_compare_rc3_incomparable_and_branding(
         ["capture", "--help"],
         ["capture", "http", "--help"],
         ["compare", "--help"],
-        ["memory", "--help"],
-        ["memory", "weights", "--help"],
-        ["memory", "attribute", "--help"],
-        ["memory", "forensics", "--help"],
-        ["memory", "compare", "--help"],
         ["kernels", "--help"],
-        ["research", "--help"],
     ],
 )
 def test_rt2_cli_help_zero_legacy_branding(
@@ -256,8 +249,6 @@ def test_rt2_cli_help_zero_legacy_branding(
         ["not-a-real-cmd"],
         ["aclgraph", "not-a-real-rule"],
         ["aclgraph", "--tool", "aclgraph_launch_floor", "--args-json", "{}"],
-        ["memory", "not-a-real-action"],
-        ["research", "not-a-real-tool"],
     ],
 )
 def test_rt2_cli_error_text_zero_legacy_branding(

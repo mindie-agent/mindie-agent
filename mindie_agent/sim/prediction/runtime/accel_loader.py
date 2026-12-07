@@ -27,131 +27,245 @@
 from __future__ import annotations
 
 import ctypes
+import logging
 import os
+import threading
+from typing import TYPE_CHECKING
+
+from mindie_agent.core.memo_scope import _bounded_lru_cache
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, Slot
+from mindie_agent.sim.schema.json_codec import FrozenJsonMapping, freeze_json
+from mindie_agent.sim.schema.json_wire import normalize_json_object
+
+if TYPE_CHECKING:
+    from _ctypes import CFuncPtr
 
 from . import accel_build, accel_cache
-from .accel_abi import ABI_VERSION, PROBE_GOLDEN, install_signatures
+from .accel_abi import (
+    ABI_VERSION,
+    PROBE_GOLDEN,
+    MsimMatrixCandidate,
+    MsimWavePlan,
+    _FieldOffset,
+    install_signatures,
+)
 
-_LOADED: dict[str, ctypes.CDLL] = {}
+_LOG = logging.getLogger(__name__)
 ABI_PROBE_CELLS = 16
 ABI_PROBE_RC = 0
+AUX_ABI_PROBE_CELLS = 7
+AUX_ABI_WAVE_START = 4
+AUX_ABI_WAVE_END = 6
+AUX_ABI_MATRIX_CELL = 6
+EXPECTED_ACCEL_CAPABILITIES = 7
 MAX_LOADED_LIBRARIES = 8
+_Attached = tuple[JsonObject, ctypes.CDLL]
+_FrozenAttached = tuple[FrozenJsonMapping, ctypes.CDLL]
+_AttachKey = tuple[str, str, str, str, str, str, str, int, int]
+_ATTACH_LOCK = threading.RLock()
+_LIBRARY_LOCK = threading.Lock()
+
+
+def attach_cache_key() -> _AttachKey:
+    env = os.environ
+    return (
+        str(accel_build.cache_root()), env.get("MINDIE_SIM_CC", ""),
+        env.get("PATH", ""), env.get("SDKROOT", ""), env.get("CC", ""),
+        env.get("MINDIE_SIM_CFLAGS", ""), env.get("MINDIE_SIM_ACCEL_FLAGS", ""),
+        os.getpid(), accel_build._MEMO_GENERATION,
+    )
 
 
 class AccelUnavailable(RuntimeError):
     """Explicit native backend requested without a usable library."""
-    def __init__(self, reason: str, status: dict | None = None) -> None:
+    def __init__(self, reason: str, status: Slot[JsonObject] = EMPTY_SLOT) -> None:
         super().__init__(f"accel_backend_unavailable:{reason}")
         self.reason = reason
-        self.status = dict(status or {})
+        self.status = dict(status.value) if status.present else {}
 
 
-def _rebuild_for_load(status: dict, *, force: bool = True) -> dict:
+def _build_reason(status: JsonObject) -> str:
+    reason = status.get("reason")
+    return reason if isinstance(reason, str) and reason else "native_build_unavailable"
+
+
+def _cache_path(status: JsonObject) -> str:
+    path = status.get("cache_path")
+    return path if isinstance(path, str) else ""
+
+
+def _rebuild_for_load(status: JsonObject, *, force: bool = True) -> JsonObject:
     """Rebuild once under the cache lock when a hit path went stale."""
     try:
-        rebuilt = accel_build.build_accel(force=force)
+        rebuilt: JsonObject = accel_build.build_accel(force=force)
     except TimeoutError:
         raise
     except (OSError, RuntimeError) as error:
-        raise AccelUnavailable(f"build_unavailable:{error}", status) from error
+        raise AccelUnavailable(f"build_unavailable:{error}", Slot.of(status)) from error
     if not rebuilt.get("ok"):
-        raise AccelUnavailable(
-            rebuilt.get("reason") or "native_build_unavailable", rebuilt)
+        raise AccelUnavailable(_build_reason(rebuilt), Slot.of(rebuilt))
     return rebuilt
 
 
-def _check_library(library: ctypes.CDLL, status: dict) -> None:
+def _check_library(library: ctypes.CDLL, status: JsonObject) -> None:
     try:
         install_signatures(library)
-        if int(library.msim_abi_version()) != ABI_VERSION:
-            raise AccelUnavailable("abi_version_mismatch", status)
+        abi_version: CFuncPtr = library.msim_abi_version
+        version: int = abi_version()
+        if version != ABI_VERSION:
+            raise AccelUnavailable("abi_version_mismatch", Slot.of(status))
         probe = (ctypes.c_uint64 * ABI_PROBE_CELLS)()
-        if int(library.msim_abi_probe(probe, ABI_PROBE_CELLS)) != ABI_PROBE_RC:
-            raise AccelUnavailable("abi_probe_failed", status)
+        abi_probe: CFuncPtr = library.msim_abi_probe
+        probe_status: int = abi_probe(probe, ABI_PROBE_CELLS)
+        if probe_status != ABI_PROBE_RC:
+            raise AccelUnavailable("abi_probe_failed", Slot.of(status))
         if tuple(int(x) for x in probe) != PROBE_GOLDEN:
-            raise AccelUnavailable("abi_probe_mismatch", status)
+            raise AccelUnavailable("abi_probe_mismatch", Slot.of(status))
+        fp = (ctypes.c_uint64 * 2)()
+        fp_probe: CFuncPtr = library.msim_fp_probe
+        fp_status: int = fp_probe(fp, len(fp))
+        if fp_status or any(int(cell) for cell in fp):
+            raise AccelUnavailable("binary64_contraction_probe_failed", Slot.of(status))
+        aux = (ctypes.c_uint64 * AUX_ABI_PROBE_CELLS)()
+        aux_probe: CFuncPtr = library.msim_aux_abi_probe
+        aux_status: int = aux_probe(aux, len(aux))
+        if aux_status:
+            raise AccelUnavailable("auxiliary_abi_probe_failed", Slot.of(status))
+        wave_type: type[MsimWavePlan] = MsimWavePlan
+        wave_wsig: _FieldOffset = wave_type.wave_wsig
+        wave = (ctypes.sizeof(wave_type), wave_wsig.offset)
+        matrix_type: type[MsimMatrixCandidate] = MsimMatrixCandidate
+        capabilities: CFuncPtr = library.msim_accel_capabilities
+        capability_bits: int = capabilities()
+        if (tuple(aux[AUX_ABI_WAVE_START:AUX_ABI_WAVE_END]) != wave
+                or aux[AUX_ABI_MATRIX_CELL] != ctypes.sizeof(matrix_type)
+                or capability_bits != EXPECTED_ACCEL_CAPABILITIES):
+            raise AccelUnavailable("auxiliary_abi_probe_mismatch", Slot.of(status))
     except TimeoutError:
         raise
     except OSError as error:
-        raise AccelUnavailable(f"library_load_failed:{error}", status) from error
-    except AttributeError as error:
-        raise AccelUnavailable(f"abi_symbol_missing:{error}", status) from error
+        raise AccelUnavailable(f"library_load_failed:{error}", Slot.of(status)) from error
+    except ValueError as error:
+        raise AccelUnavailable(f"abi_layout_mismatch:{error}", Slot.of(status)) from error
+    except Exception as error:
+        if isinstance(error, AttributeError):
+            raise AccelUnavailable(f"abi_symbol_missing:{error}", Slot.of(status)) from error
+        raise
 
 
-def load_library(status: dict) -> ctypes.CDLL:
-    """Map one cached library while holding the cross-process cache lock.
+@_bounded_lru_cache(maxsize=MAX_LOADED_LIBRARIES)
+def _load_validated_library(path: str, loader: type[ctypes.CDLL]) -> ctypes.CDLL:
+    library = loader(path)
+    _check_library(library, {"cache_path": path})
+    return library
 
-    The lock stays held through ``ctypes.CDLL`` so a concurrent publish/prune
-    in another thread or process cannot unlink the path before the inode is
-    mapped.  A stale path (vanished or no longer loadable) is rebuilt once with
-    ``force=True`` under the same lock and mapped again.
-    """
+
+def _map_library(path: str, status: JsonObject) -> ctypes.CDLL:
+    try:
+        with _LIBRARY_LOCK:
+            return _load_validated_library(path, ctypes.CDLL)
+    except AccelUnavailable as error:
+        raise AccelUnavailable(error.reason, Slot.of(status)) from error
+
+
+def load_library(status: JsonObject, *, read_only: bool = False) -> ctypes.CDLL:
+    """Map under the cache lock, rebuilding a stale path once when writable."""
+    path = _cache_path(status)
+    if read_only:
+        if not path:
+            raise AccelUnavailable("library_missing", Slot.of(status))
+        try:
+            return _map_library(path, status)
+        except TimeoutError:
+            raise
+        except OSError as error:
+            raise AccelUnavailable(f"library_load_failed:{error}", Slot.of(status)) from error
     with accel_cache.cache_lock(accel_build.cache_root()):
         current = status
-        path = current.get("cache_path")
-        if path:
-            loaded = _LOADED.get(path)
-            if loaded is not None:
-                return loaded
-        rebuilt = retried = False
-        while True:
-            if not path or not os.path.isfile(path):
-                if rebuilt:
-                    raise AccelUnavailable("library_missing", current)
-                rebuilt = True
-                current = _rebuild_for_load(current)
-                path = current.get("cache_path")
-                continue
-            try:
-                library = ctypes.CDLL(path)
-            except TimeoutError:
-                raise
-            except OSError as error:
-                if retried:
-                    raise AccelUnavailable(
-                        f"library_load_failed:{error}", current) from error
-                retried = rebuilt = True
-                current = _rebuild_for_load(current)
-                path = current.get("cache_path")
-                continue
-            _check_library(library, current)
-            if len(_LOADED) >= MAX_LOADED_LIBRARIES:
-                _LOADED.pop(next(iter(_LOADED)))
-            _LOADED[path] = library
-            return library
+        for attempt in range(2):
+            path = _cache_path(current)
+            if path:
+                try:
+                    return _map_library(path, current)
+                except TimeoutError:
+                    raise
+                except OSError as error:
+                    if attempt:
+                        raise AccelUnavailable(
+                            f"library_load_failed:{error}", Slot.of(current)) from error
+            elif attempt:
+                raise AccelUnavailable("library_missing", Slot.of(current))
+            current = _rebuild_for_load(current)
+    raise AssertionError("accel_load_retry_exhausted")
+
+
+@_bounded_lru_cache(maxsize=MAX_LOADED_LIBRARIES)
+def _inspect_prebuilt(_key: _AttachKey) -> FrozenJsonMapping:
+    status = freeze_json(accel_build.build_accel(check_only=True))
+    assert isinstance(status, FrozenJsonMapping)
+    return status
+
+
+@_bounded_lru_cache(maxsize=MAX_LOADED_LIBRARIES)
+def _attach_prebuilt(key: _AttachKey) -> Slot[_FrozenAttached]:
+    status = _inspect_prebuilt(key)
+    if not status.get("library_ready"):
+        return EMPTY_SLOT
+    return Slot.of((status, load_library(normalize_json_object(status), read_only=True)))
+
+
+def reset_cached_attach() -> None:
+    with _ATTACH_LOCK:
+        _inspect_prebuilt.cache_clear()
+        _attach_prebuilt.cache_clear()
+
+
+def load_prebuilt_accel() -> Slot[_Attached]:
+    """Process-local attach, then read-only cache inspection and mapping."""
+    try:
+        with _ATTACH_LOCK:
+            entry = _attach_prebuilt(attach_cache_key())
+        if not entry.present:
+            return EMPTY_SLOT
+        status, library = entry.value
+        return Slot.of((normalize_json_object(status), library))
+    except TimeoutError:
+        raise
+    except (OSError, RuntimeError) as exc:
+        _LOG.debug("prebuilt_accel_unavailable: %s", exc)
+        return EMPTY_SLOT
 
 
 def cached_library_ready() -> bool:
     """True when the current kernel generation is already built on disk."""
-    try:
-        status = accel_build.build_accel(check_only=True)
-    except TimeoutError:
-        raise
-    except (OSError, RuntimeError):
-        return False
+    status: JsonObject = accel_build.build_accel(check_only=True)
     return bool(status.get("library_ready"))
 
 
 def toolchain_or_cache_ready() -> bool:
     """True when a validated library is cached or a local C compiler exists."""
-    try:
-        status = accel_build.build_accel(check_only=True)
-    except TimeoutError:
-        raise
-    except (OSError, RuntimeError):
-        return False
+    with _ATTACH_LOCK:
+        status = _inspect_prebuilt(attach_cache_key())
     return bool(status.get("library_ready") or status.get("toolchain_ready"))
 
 
-def load_accel_cdll(status: dict | None = None) -> tuple[dict, ctypes.CDLL]:
+def load_accel_cdll(status: Slot[JsonObject] = EMPTY_SLOT, *, read_only: bool = False) -> _Attached:
     """Build (unless supplied) and map under one cache lock.
 
     This is the loader entry point for callers that do not already own a
     status; it removes the standalone ``build_accel`` -> ``CDLL`` window.
     """
+    if read_only:
+        if status.present:
+            return status.value, load_library(status.value, read_only=True)
+        entry = load_prebuilt_accel()
+        if not entry.present:
+            raise AccelUnavailable("library_not_built")
+        return entry.value
     with accel_cache.cache_lock(accel_build.cache_root()):
-        current = status
-        if current is None:
+        if status.present:
+            current = status.value
+        else:
             try:
                 current = accel_build.build_accel()
             except TimeoutError:
@@ -159,6 +273,5 @@ def load_accel_cdll(status: dict | None = None) -> tuple[dict, ctypes.CDLL]:
             except (OSError, RuntimeError) as error:
                 raise AccelUnavailable(f"build_unavailable:{error}") from error
         if not current.get("ok"):
-            raise AccelUnavailable(
-                current.get("reason") or "native_build_unavailable", current)
+            raise AccelUnavailable(_build_reason(current), Slot.of(current))
         return current, load_library(current)

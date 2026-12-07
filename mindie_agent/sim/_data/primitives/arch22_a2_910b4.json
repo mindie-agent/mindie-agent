@@ -1,7 +1,7 @@
 {
   "arch_preset": "npu_arch_2201",
   "cann_version": "9.2.1",
-  "envelope_sha256": "ce48fa4a041237fe8e79ba927dcdd2bb2aab6029b828d96e3f610e446ccb2b0e",
+  "envelope_sha256": "d17e329e524212e6250f3c1eb9d1fbf3378c2d1df416a74ee0386c7e08729df5",
   "primitives": {
     "P01_datacopy": {
       "evidence_id": "capture://a2-910b4-ep/camp-202611-l0/ac44045b6fbccea57a98480a34ac7832078f8b72ca530032c58a33414320a75c",
@@ -1794,7 +1794,8 @@
             "status": "unmeasured"
           }
         },
-        "unmeasured_reason": "requires_aicpu_metadata_select_probe"
+        "unmeasured_reason": "requires_aicpu_metadata_select_probe",
+        "provenance": "unmeasured_bound"
       },
       "status": "unmeasured",
       "units": {

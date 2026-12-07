@@ -117,9 +117,8 @@ _JSON_GUARD_SUBCOMMANDS: frozenset[str] = frozenset(
         "lease",
     }
 )
-_READONLY_DIAG_SUBCOMMANDS: frozenset[str] = frozenset({"trace", "slow", "status"})
 _READONLY_WORKFLOW_SUBCOMMANDS: frozenset[str] = frozenset({"status", "list", "inspect"})
-_NON_OPERATIONAL_FLAGS: frozenset[str] = frozenset({"--help", "-h", "--schema", "--dry-run"})
+_NON_OPERATIONAL_FLAGS: frozenset[str] = frozenset({"--help", "-h", "--schema", "--dry-run", "--stdout-only"})
 
 _HELP_TEXT = """usage: mindie-agent <command> [args...]
 
@@ -137,15 +136,15 @@ commands:
   probe       Probe cluster NPU/HBM capacity
   container   Manage Ascend containers (`create|bind|remove`)
   lease       Acquire and manage NPU/compile/gang leases
-  kb          Knowledge corpus distill/sync/publish/redact/lint/doctor (alias: knowledge)
-  dfx         Inspect live sim and profiler progress artifacts
-  diag        Zero-daemon diagnostics (`status|bundle|report|prune|trace|slow`) (alias: diagnostics)
+  kb          Ascend engineering knowledge corpus search, distillation, sync, and lint (alias: knowledge)
+  dfx         Inspect live progress artifacts for long-running simulation and profiling jobs
+  diag        Zero-daemon diagnostics, health bundles, and trace inspection (alias: diagnostics)
   check       Preflight checkpoint and environment checks
-  dbg         Zero-context Ascend fault triage & precision tools (aliases: debug, debugger)
-  sim         Mechanistic Ascend simulator bridge
-  profiler    Zero-Raw-Pull remote profiler & benchmark bridge (alias: prof)
-  exp         Unified scientific experiment ledger & AB/BA gates
-  workflow    Resumable Ascend NPU engineering workflows (`profile-capture|calibrate-stack|model-advisor|model-ceiling|status|list|inspect|resume|reconcile|abort`) (alias: wf)
+  dbg         Zero-device-context Ascend fault triage and numerical precision tools (aliases: debug, debugger)
+  sim         Causal Ascend NPU performance simulator, deployment solver, and report exporter
+  profiler    Remote Ascend NPU profiler, operator benchmarker, and trace analyzer (alias: prof)
+  exp         Scientific experiment ledger with paired A/B evaluation gates
+  workflow    Resumable Ascend NPU engineering workflows (profile-capture, calibrate-stack, model-advisor, model-ceiling) (alias: wf)
   version     Print mindie-agent version (--version, -V)
   help        Show this help message (--help, -h)
 """
@@ -235,17 +234,23 @@ def _emit_builtin_usage_error(cmd: str, bad_tokens: list[str], *, as_json: bool)
 
 
 def _configure_cold_stdio() -> None:
-    """In-place zero-extra-import UTF-8 stdio reconfiguration for PS5.1 compatibility."""
+    """Configure cold-path UTF-8 stdio for PowerShell 5.1."""
     os.environ.setdefault("PYTHONUTF8", "1")
-    for stream in (sys.stdin, sys.stdout, sys.stderr):
+    for name, stream in (("stdin", sys.stdin), ("stdout", sys.stdout), ("stderr", sys.stderr)):
         reconf = getattr(stream, "reconfigure", None)
         if callable(reconf):
             try:
                 reconf(encoding="utf-8", errors="replace")
             except TimeoutError:
                 raise
-            except (AttributeError, OSError, ValueError):
-                continue
+            except (AttributeError, OSError, ValueError) as exc:
+                import warnings
+
+                warnings.warn(
+                    f"stdio_reconfigure_failed ({name}): {type(exc).__name__}",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
 
 
 def _package_version() -> str:
@@ -325,28 +330,18 @@ def _resolve_target(route_spec: str) -> object:
     return getattr(module, attr_name)
 
 
-def _should_configure_ring(subcmd: str, pre: list[str]) -> bool:
+def _is_operational(subcmd: str, pre: list[str]) -> bool:
     canon = _CANONICAL_ALIAS_MAP.get(subcmd, subcmd)
-    if canon in ("version", "help", "doctor", "dfx", "mcp"):
+    if canon in ("version", "help", "doctor", "dfx", "diag", "mcp"):
         return False
     if any(tok in _NON_OPERATIONAL_FLAGS for tok in pre):
         return False
-    if canon == "diag":
-        first_pos = next((tok for tok in pre if not tok.startswith("-")), "")
-        if not first_pos or first_pos in _READONLY_DIAG_SUBCOMMANDS:
-            return False
-    if canon == "workflow":
-        first_pos = next((tok for tok in pre if not tok.startswith("-")), "")
-        if not first_pos or first_pos in _READONLY_WORKFLOW_SUBCOMMANDS:
-            return False
-    return True
-
-
-def _configure_diagnostics_ring() -> None:
-    ring_mod = importlib.import_module("mindie_agent.diagnostics.ring")
-    configure_fn = getattr(ring_mod, "configure", None)
-    if callable(configure_fn):
-        configure_fn()
+    leaf = next((tok for tok in pre if not tok.startswith("-")), "")
+    if canon == "sim" and leaf in {"doctor", "quickstart", "remote-guide"}:
+        return False
+    if canon == "profiler" and leaf in {"doctor", "version"}:
+        return False
+    return not (canon == "workflow" and (not leaf or leaf in _READONLY_WORKFLOW_SUBCOMMANDS))
 
 
 def _resolve_binding(subcmd: str, route_spec: str, *, parser: bool = False):
@@ -396,6 +391,46 @@ def _invoke_handler(subcmd: str, handler, argv: list[str]) -> int:
     return _validate_handler_result(subcmd, result)
 
 
+_WIN32_HELP_PUNCTUATION: tuple[tuple[str, str], ...] = (
+    ("\u2014", "--"),
+    ("\u2013", "-"),
+    ("\u2011", "-"),
+    ("\u2018", "'"),
+    ("\u2019", "'"),
+    ("\u201c", '"'),
+    ("\u201d", '"'),
+    ("\u2026", "..."),
+    ("\u00b7", "."),
+    ("\u2192", "->"),
+    ("\u2264", "<="),
+    ("\u2265", ">="),
+    ("\u00d7", "x"),
+)
+
+
+def _normalize_win32_help_text(text: str) -> str:
+    for src, dst in _WIN32_HELP_PUNCTUATION:
+        if src in text:
+            text = text.replace(src, dst)
+    return text
+
+
+def _invoke_with_win32_help_ascii(subcmd: str, handler, forward_argv: list[str]) -> int:
+    """Keep human `--help` output free of CP936-breaking typographic punctuation on Windows."""
+    from contextlib import redirect_stderr, redirect_stdout
+    from io import StringIO
+
+    buf_out, buf_err = StringIO(), StringIO()
+    with redirect_stdout(buf_out), redirect_stderr(buf_err):
+        rc = _invoke_handler(subcmd, handler, forward_argv)
+    out_text, err_text = buf_out.getvalue(), buf_err.getvalue()
+    if out_text:
+        sys.stdout.write(_normalize_win32_help_text(out_text))
+    if err_text:
+        sys.stderr.write(_normalize_win32_help_text(err_text))
+    return rc
+
+
 def _invoke_with_json_guard(subcmd: str, handler, forward_argv: list[str]) -> int:
     """Capture legacy argparse/coord output and emit canonical JSON for usage errors."""
     from contextlib import redirect_stderr, redirect_stdout
@@ -414,6 +449,53 @@ def _invoke_with_json_guard(subcmd: str, handler, forward_argv: list[str]) -> in
     if err_text:
         sys.stderr.write(err_text)
     return rc
+
+
+def _persist_dispatch_trace(snapshot) -> None:
+    from contextlib import redirect_stderr
+    from io import StringIO
+    from logging import getLogger
+
+    from mindie_agent.core.outcome import ExitCode
+    from mindie_agent.diagnostics.ring import _trace_sink
+
+    if snapshot.surface != "cli":
+        _trace_sink(snapshot)
+    elif snapshot.error_code != ExitCode.USAGE_ERROR.name:
+        # Contain warnings from the best-effort ring flush, leaving handler stderr alone.
+        try:
+            with redirect_stderr(StringIO()):
+                _trace_sink(snapshot)
+        except TimeoutError:
+            getLogger(__name__).debug("CLI trace persistence exceeded its time budget")
+
+
+def _invoke_with_trace(subcmd: str, invoke, handler, argv: list[str]) -> int:
+    from mindie_agent.core.observability import (
+        phase_timer,
+        register_trace_sink,
+        set_trace_outcome,
+        trace_operation,
+    )
+    from mindie_agent.core.outcome import ExitCode, MindieCoreError, OutcomeState
+    from mindie_agent.diagnostics.ring import configure
+
+    configure()
+    register_trace_sink(_persist_dispatch_trace)
+    command = _CANONICAL_ALIAS_MAP.get(subcmd, subcmd)
+    with trace_operation(command, surface="cli"), phase_timer("dispatch_ms"):
+        try:
+            rc = invoke(subcmd, handler, argv)
+        except (MindieCoreError, ValueError) as exc:
+            if isinstance(exc, ValueError) or exc.exit_code == ExitCode.USAGE_ERROR:
+                set_trace_outcome(OutcomeState.FAILED, error_code=ExitCode.USAGE_ERROR.name)
+            raise
+        outcome = {
+            ExitCode.OK: OutcomeState.SUCCEEDED,
+            ExitCode.UNCERTAIN: OutcomeState.UNKNOWN,
+        }.get(rc, OutcomeState.FAILED)
+        set_trace_outcome(outcome, error_code=ExitCode.USAGE_ERROR.name if rc == ExitCode.USAGE_ERROR else None)
+        return rc
 
 
 def _dispatch_subcommand(subcmd: str, rest: list[str]) -> int:
@@ -440,13 +522,15 @@ def _dispatch_subcommand(subcmd: str, rest: list[str]) -> int:
             return 0
         if subcmd == "uninstall":
             _resolve_binding(subcmd, _PARSER_ROUTES[subcmd], parser=True)
-        if _should_configure_ring(subcmd, pre):
-            _configure_diagnostics_ring()
-        if as_json and subcmd in _JSON_GUARD_SUBCOMMANDS and not any(
-            flag in pre for flag in ("-h", "--help", "--schema")
-        ):
-            return _invoke_with_json_guard(subcmd, handler, forward_argv)
-        return _invoke_handler(subcmd, handler, forward_argv)
+        invoke = _invoke_handler
+        is_help_request = "-h" in pre or "--help" in pre
+        if as_json and subcmd in _JSON_GUARD_SUBCOMMANDS and not (is_help_request or "--schema" in pre):
+            invoke = _invoke_with_json_guard
+        elif sys.platform == "win32" and not as_json and not as_schema and not raw_stdio and is_help_request:
+            invoke = _invoke_with_win32_help_ascii
+        if not _is_operational(subcmd, pre):
+            return invoke(subcmd, handler, forward_argv)
+        return _invoke_with_trace(subcmd, invoke, handler, forward_argv)
     except KeyboardInterrupt:
         if as_json:
             return emit_error_result(KeyboardInterrupt(), as_json=True)
@@ -459,6 +543,8 @@ def _dispatch_subcommand(subcmd: str, rest: list[str]) -> int:
 def main(argv: list[str] | None = None) -> int:
     """Lazy top-level CLI entrypoint (`mindie-agent`)."""
     args = list(sys.argv[1:] if argv is None else argv)
+    if args[:2] == ["coord", "lease"]:
+        args = args[1:]
     first = args[0] if args else ""
 
     if first in ("", "--help", "-h", "help", "--version", "-V", "version", "--schema"):
@@ -516,3 +602,13 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+else:
+    from types import ModuleType
+
+    # Importing the dispatcher also binds it as cli.main on the package.
+    class _CallableMainModule(ModuleType):
+        def __call__(self, argv: list[str] | None = None) -> int:
+            return main(argv)
+
+    _module = sys.modules[__name__]
+    _module.__class__ = _CallableMainModule

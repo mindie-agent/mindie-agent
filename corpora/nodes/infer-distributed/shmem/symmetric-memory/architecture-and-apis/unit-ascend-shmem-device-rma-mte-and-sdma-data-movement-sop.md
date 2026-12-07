@@ -8,7 +8,7 @@ tier: L2
 category: sop
 evidence_strength: software_contract
 status: active
-revision: 1
+revision: 2
 conditions:
   accelerator: ascend
   communication_stack: shmem
@@ -73,11 +73,13 @@ Inside AscendC kernels, `aclshmem` provides blocking and non-blocking (`_nbi`) o
 
 1. **Never Issue Separate `put_nbi` + `quiet` + `signal_op` for Producer-Consumer Handoff**:
    - Issuing a standalone `aclshmem_put_nbi` followed by `aclshmem_quiet()` and a separate signal write incurs two round-trip flushes.
-2. **Use Fused Put-With-Signal (`aclshmem_putmem_signal` / `aclshmem_putmem_signal_nbi` / `aclshmemx_ub_putmem_signal_nbi`)**:
-   - ```cpp
-     aclshmemx_ub_putmem_signal_nbi(
-         remote_dst_gm, local_src_ub, nbytes,
-         remote_sig_addr_gm, /*sig_val=*/1ULL,
+2. **Use Fused GM Put-With-Signal (`aclshmem_putmem_signal_nbi`) or Staged UB Transfer + `aclshmemx_signal_op`**:
+   - Public device headers provide typed UB transfers (`aclshmem_<type>_put_nbi` / `aclshmem_<type>_get_nbi`) and GM-to-GM put-with-signal (`aclshmem_putmem_signal_nbi`) with a 32-bit `int32_t` symmetric signal word:
+     ```cpp
+     // GM-to-GM fused put-with-signal (stage source in GM first, int32_t signal word):
+     aclshmem_putmem_signal_nbi(
+         remote_dst_gm, local_src_gm, nbytes,
+         remote_sig_addr_gm, /*sig_val=*/1,
          ACLSHMEM_SIGNAL_ADD, target_pe);
      ```
-   - Hardware guarantees that the remote signal update (`ACLSHMEM_SIGNAL_SET` or `ACLSHMEM_SIGNAL_ADD` on `uint64_t* remote_sig_addr_gm`) becomes visible to `target_pe` **only after** all bytes of `remote_dst_gm` have landed in remote HBM.
+   - For direct UB-to-GM typed transfers (`aclshmem_<type>_put_nbi`), ensure payload completion before issuing `aclshmemx_signal_op`. With GM-to-GM `aclshmem_putmem_signal_nbi`, hardware guarantees the `int32_t` remote signal update becomes visible to `target_pe` **only after** all bytes of `remote_dst_gm` have landed in remote HBM.

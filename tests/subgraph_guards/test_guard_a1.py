@@ -24,6 +24,7 @@ from mindie_agent.sim.catalog.checkpoint_reader import (
 )
 from mindie_agent.sim.catalog.draft import declare_native_auxiliary_plans
 from mindie_agent.sim.catalog.speculative_state import speculative_state_plan
+from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.model_catalog import CONFIG_DIR, load_model
 from mindie_agent.sim.prediction.network.peaks import _resolve_speculative_tokens
 from mindie_agent.sim.primitives import load_tilelang_calibration
@@ -61,6 +62,13 @@ def _case(model, sku=DT, **options):
     return sim.parse_case(sim.compose_case(model, sku, **(defaults | options)))
 
 
+def _kv_port_geometry(op):
+    return tuple(
+        (row.port.value, row.heads, row.width, row.dtype.value, row.row_bytes.value)
+        for row in op.ports.kv_ports
+    )
+
+
 def _op(ops, op_id):
     matches = [op for op in ops if op.op_id == op_id]
     assert len(matches) == 1, f"expected exactly one {op_id}, found {len(matches)}"
@@ -87,7 +95,7 @@ def test_hardware_and_model_matrix(model, sku, arch, tp):
     heads, dim = {QWEN: (64, 128), GEMMA: (32, 256)}.get(model, (24, 256))
     assert attn.local_shape[0] == 2 and attn.local_shape[-2:] == (heads // tp, dim), (model, sku)
     assert attn.hbm_bytes > 0 and attn.flops > 0
-    assert _op(ops, f"s0.l{layer}.qkv").precision_abi.compute_dtype == "bf16"
+    assert _op(ops, f"s0.l{layer}.qkv").precision_abi.value.compute_dtype == "bf16"
     registry = default_abi_registry()
     for symbol in ("aclnnMatmul", "aclnnFusedInferAttentionScore", "hcom_allReduce"):
         assert registry.lookup(symbol, arch), (sku, symbol)
@@ -97,7 +105,7 @@ def test_hardware_and_model_matrix(model, sku, arch, tp):
         if arch == "A5":
             scans = [op for op in ops if op.family == "recurrent_vector"]
             assert [op.layer for op in scans] == [0, 1, 2]
-            assert all(dict(op.metadata)["physical_query_rows"] == 2 for op in scans), (sku, model)
+            assert all(op.execution.attention.physical_query_rows.value == 2 for op in scans), (sku, model)
 
 
 @pytest.mark.parametrize("dp,tp", ((4, 1), (2, 2), (4, 2)))
@@ -121,8 +129,7 @@ def test_dense_dp_replicas_have_private_kv_and_local_tp_groups(dp, tp):
         assert len(reductions) == (0 if tp == 1 else 3), (dp, tp, [op.op_id for op in reductions])
         if tp > 1:
             attention = _op(reductions, "s0.l0.tp_attn")
-            meta = dict(attention.metadata)
-            assert (meta["group_axis"], meta["comm_group_size"]) == ("tp", tp)
+            assert (attention.sharding.group_axis.value.value, attention.sharding.comm_group_size.value) == ("tp", tp)
     assert len(request_ids) == 8
 
 
@@ -140,8 +147,7 @@ def test_dense_tp_sequence_parallel_shards_activations():
         op = _op(ops, f"s0.l0.{suffix}")
         assert (op.local_shape, op.family) == (shape, family), suffix
         if family != "rmsnorm":
-            meta = dict(op.metadata)
-            assert (meta["group_axis"], meta["comm_group_size"]) == ("tp", 2)
+            assert (op.sharding.group_axis.value.value, op.sharding.comm_group_size.value) == ("tp", 2)
     assert _op(ops, "s0.l0.cache").local_shape[0] == 33, "SP padding must not enter KV"
     with pytest.raises(sim.ModelingError, match="sequence_parallel_invalid_topology"):
         _case(QWEN, A3, tp=1, sp=True)
@@ -155,14 +161,14 @@ def test_pcp_prefill_and_dcp_decode_use_distinct_collectives():
                                    scope="model", layer_limit=1)
     decode = sim.target_operators(case, **DECODE, scope="model", layer_limit=1)
     hidden_gather = _op(prefill, "pcp_hidden_gather")
-    assert dict(hidden_gather.metadata)["comm_group_size"] == 2
+    assert hidden_gather.sharding.comm_group_size.value == 2
     gather = next(op for op in prefill if op.recipe == "pcp_kv_gather")
-    assert dict(gather.metadata)["group_axis"] == "pcp"
+    assert gather.sharding.group_axis.value.value == "pcp"
     assert gather.link_bytes > 0
     assert _op(prefill, "s0.l0.qkv").local_shape[0] == 16
     gather = _op(decode, "s0.l0.dcp_pcp_allgather")
     assert gather.local_shape == (2, 1, 2, 16, 128)
-    assert dict(gather.metadata)["comm_group_size"] == 2
+    assert gather.sharding.comm_group_size.value == 2
     assert any(op.recipe == "dcp_lse_merge" for op in decode)
     with pytest.raises(sim.ModelingError, match="cp_exceeds_gqa_decode_domain"):
         _case(QWEN, A3, tp=16, dcp=16)
@@ -177,7 +183,7 @@ def test_pipeline_stage_owns_layers_and_transfers_hidden_rows():
     sends = [op for op in ops if op.recipe == "pipeline_send"]
     assert len(sends) == 1
     send = sends[0]
-    assert (send.stage, send.layer, dict(send.metadata)["destination_stage"]) == (0, 31, 1)
+    assert (send.stage, send.layer, send.sharding.destination_stage.value) == (0, 31, 1)
     assert (send.local_shape, send.link_bytes) == ((2, 5120), 2 * 5120 * 2)
     assert send.op_id in _op(ops, "s1.l32.norm1").deps
 
@@ -219,14 +225,14 @@ def test_curated_checkpoint_precision_and_cache(repo, model, sku):
     if model == QWEN:
         assert (checkpoint.cache_rule.kv_tag, checkpoint.cache_rule.kv_scale_dtype,
                 checkpoint.cache_rule.kv_offset_dtype) == ("C8", "fp32", "int8")
-        assert _op(ops, "s0.l0.qkv").precision_abi.linear_method == "w8a8"
-        ports = dict(_op(ops, "s0.l0.cache").metadata)["kv_ports"]
+        assert _op(ops, "s0.l0.qkv").precision_abi.value.linear_method == "w8a8"
+        ports = _kv_port_geometry(_op(ops, "s0.l0.cache"))
         assert ports == (("key", 4, 128, "int8", 512.0), ("value", 4, 128, "int8", 512.0))
     elif model == GEMMA:
         assert checkpoint.model_quant_type == "W4A4_MXFP4"
         assert default_abi_registry().lookup("aclnnQuantMatmulV5", "A5")
-        assert _op(ops, "s0.l0.qkv").precision_abi.linear_method == "mx_fp8"
-        assert _op(ops, "s0.l1.gate_up").precision_abi.linear_method == "dense"
+        assert _op(ops, "s0.l0.qkv").precision_abi.value.linear_method == "mx_fp8"
+        assert _op(ops, "s0.l1.gate_up").precision_abi.value.linear_method == "dense"
         _assert_mx_pack(ops, "s0.l0.gate_up", "mx_fp4", "fp4_e2m1", "mxfp4", 5376)
     elif "mxfp8" in repo:
         assert checkpoint.cache_rule.kv_tag == "QK_MXFP8_DYNAMIC_V_MXFP8_PER_CHANNEL"
@@ -238,30 +244,29 @@ def test_curated_checkpoint_precision_and_cache(repo, model, sku):
         _assert_mx_pack(ops, "s0.l0.linear_qkvz", "mx_fp8", "fp8_e4m3", "fp8_e4m3", 5120)
         # These two descriptors explicitly quantize in_proj_a and in_proj_b.
         gate = _op(ops, "s0.l0.linear_beta_alpha")
-        assert gate.precision_abi.linear_method == "mx_fp8" and gate.precision_abi.output_dtype == "bf16"
+        assert gate.precision_abi.value.linear_method == "mx_fp8" and gate.precision_abi.value.output_dtype == "bf16"
         for plane in ("key", "value"):
             store = _op(ops, f"s0.l3.cache_{plane}")
-            assert dict(store.metadata)["kv_ports"] == ((plane, 2, 256, "fp8_e4m3", 528.0),)
+            assert _kv_port_geometry(store) == ((plane, 2, 256, "fp8_e4m3", 528.0),)
     else:
         assert checkpoint.model_quant_type == "W8A8_DYNAMIC"
         gemm = _op(ops, "s0.l3.gate_up")
-        assert gemm.precision_abi.weight_dtype == "int8", repo
+        assert gemm.precision_abi.value.weight_dtype == "int8", repo
         quant = _op(ops, "s0.l3.gate_up.quantize")
-        assert dict(quant.metadata)["activation_scale_bytes"] == 2 * 4, repo
+        assert quant.quant.activation_scale_bytes.value == 2 * 4, repo
         if model in HYBRIDS[:2]:
-            assert _op(ops, "s0.l0.linear_beta_alpha").precision_abi.linear_method == "dense"
+            assert _op(ops, "s0.l0.linear_beta_alpha").precision_abi.value.linear_method == "dense"
 
 
 def _assert_mx_pack(ops, op_id, method, dtype, weight_dtype, width):
-    abi = _op(ops, op_id).precision_abi
+    abi = _op(ops, op_id).precision_abi.value
     assert (abi.linear_method, abi.input_dtype, abi.weight_dtype) == (method, dtype, weight_dtype), op_id
     assert (abi.act_group_size, abi.weight_block, abi.act_scale_pack) == (32, (1, 32), "pack2")
     assert (abi.act_scale_dtype, abi.weight_scale_dtype, abi.weight_scale_bytes) == (
         "fp8_e8m0", "fp8_e8m0", 1,
     )
     quant = _op(ops, op_id + ".quantize")
-    meta = dict(quant.metadata)
-    assert (meta["activation_scale_shape"], meta["activation_scale_bytes"]) == (
+    assert (quant.quant.activation_scale_shape.value, quant.quant.activation_scale_bytes.value) == (
         (2, width // 64, 2), 2 * width // 32,
     ), op_id
 
@@ -281,7 +286,7 @@ def test_quarot_vl_uses_exact_descriptor_with_released_text_backbone(size, width
     ops = sim.target_operators(case, **DECODE, scope="model", layer_limit=1)
     qkv = _op(ops, "s0.l0.qkv")
     assert qkv.local_shape == (2, (heads + 2 * 8) * 128 // 2, width)
-    assert qkv.precision_abi.weight_dtype == "int8"
+    assert qkv.precision_abi.value.weight_dtype == "int8"
 
 
 @pytest.mark.parametrize("sku", (A2, A3, "Ascend910_9382"))
@@ -306,11 +311,11 @@ def test_hybrid_verify_width_replay_and_persistent_state(model, proposals, accep
     scans = [op for op in graphs[0] if op.family == "recurrent_vector" and op.op_id.startswith("s0.")]
     assert [(op.layer, op.local_shape) for op in scans] == [(i, (2 * q_len, 12, 128, 128)) for i in range(3)]
     for scan in scans:
-        assert scan.recipe == "vllm_ascend_recurrent_gated_delta_rule_arch35_fp32_recover_ssm"
-        assert dict(scan.metadata)["recover_ssm_stage"] == "verify_compact_record"
+        assert "recurrent_gated_delta_rule_arch35_fp32_recover_ssm" in scan.recipe
+        assert scan.execution.recurrent.state_contract.value == "compact_record"
     assert sum(op.recipe == "draft_features" for op in graphs[0]) == proposals
     assert sum(op.recipe == "recover_ssm_state_publish" for op in graphs[0]) == 3
-    assert dict(_op(graphs[0], "s0.l0.norm1").metadata)["norm_weight_offset"] == 1.0
+    assert _op(graphs[0], "s0.l0.norm1").execution.pointwise.norm_weight_offset.value == 1.0
     _assert_gdn_capacity(case, q_len)
     effective_q, effective_emit = _resolve_speculative_tokens(
         case, output_budget=9, tokens_per_seq=None, emitted_tokens_per_seq=None,
@@ -343,7 +348,7 @@ def _external_draft_model(method):
                           kv_cache_elements=1280, weight_category="mtp", vocab_size=32000,
                           target_layer_ids=(2, 32, 61), target_shared_embedding=True,
                           output_head_owned=True, execution_mode="eagle3_serial", max_position_embeddings=40960)
-        model = replace(load_model(QWEN), auxiliary=AuxiliarySpec(mtp=draft))
+        model = replace(load_model(QWEN), auxiliary=Slot.of(AuxiliarySpec(mtp=Slot.of(draft))))
     else:
         draft = DraftSpec(kind="dflash", layers=5, hidden_size=5120, intermediate_size=17408,
                           num_heads=32, num_kv_heads=8, head_dim=128, q_width=4096, kv_width=1024,
@@ -352,7 +357,7 @@ def _external_draft_model(method):
                           target_shared_lm_head=True, execution_mode="block_dspark", sliding_window=2048,
                           block_size=8, noncausal_query_block=True, max_position_embeddings=262144,
                           context_projection_mode="per_layer_qkv")
-        model = replace(load_model(HYBRIDS[2]), auxiliary=AuxiliarySpec(dspark=draft))
+        model = replace(load_model(HYBRIDS[2]), auxiliary=Slot.of(AuxiliarySpec(dspark=Slot.of(draft))))
     return declare_native_auxiliary_plans(model).to_dict()
 
 

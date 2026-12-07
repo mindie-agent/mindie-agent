@@ -24,7 +24,7 @@ in-place exit_hooks, and bounded paginated GC.
 - Lock files (daemon.lock, job.lock) are NEVER unlinked.
 - Always checks `except TimeoutError: raise` before `except OSError:`.
 [Timeouts & Locks] fcntl.flock(LOCK_EX | LOCK_NB) on daemon.lock; STOP_DRAIN >= STOP_GRACE + 3s;
-exit_hooks bounded by timeout_ms (default 5000ms); GC bounded by 300s cooldown + 2.0s budget.
+exit_hooks bounded by timeout_ms (default 15000ms); GC bounded by 300s cooldown + 2.0s budget.
 [Side-Effect Policy] Zero side effects on import; filesystem mutations occur only inside the
 configured run_dir and jobs_dir when running the daemon.
 """
@@ -34,11 +34,9 @@ from __future__ import annotations
 import argparse
 import contextlib
 import ctypes
-import fcntl
 import json
 import math
 import os
-import pty
 import re
 import selectors
 import shlex
@@ -48,13 +46,26 @@ import socket
 import stat
 import struct
 import sys
-import termios
+import threading
 import time
 import uuid
 from collections import deque
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
+
+fcntl: Any = None
+pty: Any = None
+termios: Any = None
+if os.name != "nt":
+    import fcntl as _fcntl
+    import pty as _pty
+    import termios as _termios
+
+    fcntl = _fcntl
+    pty = _pty
+    termios = _termios
 
 __all__ = (
     "CAPPED_LOG_BYTES",
@@ -96,7 +107,7 @@ SEGMENT_BYTES = 128 * 1024 * 1024
 IDLE_EXIT_S = 300.0
 STOP_GRACE_S = 10.0
 STOP_DRAIN_S = 15.0
-EXIT_HOOK_TIMEOUT_MS = 5000
+EXIT_HOOK_TIMEOUT_MS = 15000
 HEARTBEAT_INTERVAL_S = 30.0
 PREVIEW_HEAD_BYTES = 16 * 1024
 PREVIEW_TAIL_BYTES = 32 * 1024
@@ -160,11 +171,11 @@ def _atomic_write_text(path: Path, text: str, mode: int = 0o600) -> None:
     except BaseException:
         os.close(fd)
         try:
-            os.unlink(tmp)
+            Path(tmp).unlink(missing_ok=True)
         except TimeoutError:
             raise
-        except OSError:
-            pass
+        except OSError as exc:
+            _log_warn(f"Temporary state cleanup failed: errno={exc.errno}")
         raise
     os.close(fd)
     os.replace(tmp, path)
@@ -176,7 +187,8 @@ def get_pid_namespace_inode() -> int:
         return int(os.stat("/proc/self/ns/pid").st_ino)
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        _log_warn(f"pid_namespace_probe_failed: {type(exc).__name__}")
         return 0
 
 
@@ -188,8 +200,8 @@ def get_boot_id() -> str:
             return val
     except TimeoutError:
         raise
-    except OSError:
-        pass
+    except OSError as exc:
+        _log_warn(f"boot_id_read_failed: {type(exc).__name__}")
     return f"posix-{os.uname().nodename}"
 
 
@@ -346,7 +358,8 @@ def parse_proc_net_tcp_listening_ports(text: str) -> set[int]:
             continue
         try:
             ports.add(int(local_addr[colon + 1 :], 16))
-        except ValueError:
+        except ValueError as exc:
+            _log_warn(f"proc_port_invalid: {type(exc).__name__}")
             continue
     return ports
 
@@ -370,7 +383,8 @@ def check_listening_ports_from_proc(
                 )
         except TimeoutError:
             raise
-        except OSError:
+        except OSError as exc:
+            _log_warn(f"proc_ports_read_failed: {type(exc).__name__}")
             continue
     return tuple(sorted(target_set & listening))
 
@@ -487,8 +501,8 @@ def _get_rss_kb() -> int:
                     return int(parts[1])
     except TimeoutError:
         raise
-    except OSError:
-        pass
+    except OSError as exc:
+        _log_warn(f"proc_rss_read_failed: {type(exc).__name__}")
     try:
         import resource
 
@@ -496,7 +510,8 @@ def _get_rss_kb() -> int:
         return int(usage // 1024) if sys.platform == "darwin" else int(usage)
     except TimeoutError:
         raise
-    except (ImportError, OSError, ValueError):
+    except (ImportError, OSError, ValueError) as exc:
+        _log_warn(f"resource_usage_failed: {type(exc).__name__}")
         return 0
 
 
@@ -509,7 +524,8 @@ def _try_enable_subreaper() -> bool:
         return rc == 0
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        _log_warn(f"subreaper_enable_failed: {type(exc).__name__}")
         return False
 
 
@@ -547,12 +563,26 @@ def decode_uds_frame_from_sock(sock: socket.socket) -> dict[str, Any]:
     return parsed
 
 
+@contextlib.contextmanager
+def _socket_address(path: Path) -> Iterator[str]:
+    if not sys.platform.startswith("linux") or len(os.fsencode(path)) < 108:
+        yield str(path)
+        return
+    # Match rpc_worker for long paths while keeping the socket in the runtime directory.
+    fd = os.open(path.parent, os.O_PATH | os.O_DIRECTORY)
+    try:
+        yield f"/proc/self/fd/{fd}/{path.name}"
+    finally:
+        os.close(fd)
+
+
 def uds_call(sock_path: Path | str, payload: dict[str, Any], *, timeout_s: float = 30.0) -> dict[str, Any]:
     """Perform a single synchronous request/response round-trip over daemon.sock."""
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     sock.settimeout(timeout_s)
     try:
-        sock.connect(str(sock_path))
+        with _socket_address(Path(sock_path)) as address:
+            sock.connect(address)
         sock.sendall(encode_uds_frame(payload))
         return decode_uds_frame_from_sock(sock)
     finally:
@@ -733,7 +763,8 @@ class CappedLog:
             )
         except TimeoutError:
             raise
-        except OSError:
+        except OSError as exc:
+            _log_warn(f"log_ledger_write_failed: {type(exc).__name__}")
             return
 
     def close(self) -> None:
@@ -742,8 +773,8 @@ class CappedLog:
                 os.close(self._fd)
             except TimeoutError:
                 raise
-            except OSError:
-                pass
+            except OSError as exc:
+                _log_warn(f"job_log_close_failed: {type(exc).__name__}")
             self._fd = None
 
     def _read_logical_slice(self, start: int, end: int) -> bytes:
@@ -1001,6 +1032,7 @@ class _ManagedJob:
     drained: bool = False
     drained_clean: bool = True
     drain_observation_error: str | None = None
+    exit_hooks_pending: bool = False
     exit_hooks_receipt: dict[str, Any] | None = None
     lease_error: str | None = None
     lease_heartbeat_error: str | None = None
@@ -1042,6 +1074,7 @@ class _ManagedJob:
             "started_at": self.started_at,
             "finished_at": self.finished_at,
             "stale_warning": None,
+            "exit_hooks_pending": self.exit_hooks_pending,
             "exit_hooks_receipt": self.exit_hooks_receipt,
             "drained": self.drained,
             "drained_clean": self.drained_clean,
@@ -1061,7 +1094,8 @@ def _job_dfx_dir(job: _ManagedJob, env: dict[str, str]) -> str | None:
         lexer = shlex.shlex(job.command, posix=True, punctuation_chars=True)
         lexer.whitespace_split = True
         argv = list(lexer)
-    except ValueError:
+    except ValueError as exc:
+        _log_warn(f"job_command_parse_failed: {type(exc).__name__}")
         return None
     if any(token and all(char in "();<>|&" for char in token) for token in argv):
         return None
@@ -1114,8 +1148,8 @@ def _spawn_posix_command(
             fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
         except TimeoutError:
             raise
-        except OSError:
-            pass
+        except OSError as exc:
+            _log_warn(f"container_signal_failed: {type(exc).__name__}")
         pid = os.fork()
         if pid == 0:
             try:
@@ -1181,15 +1215,25 @@ def _spawn_posix_command(
     return (pid, out_r, err_r, in_w)
 
 
-def _run_short_helper_posix(
+def _run_short_helper_split_posix(
     argv: list[str],
     *,
     timeout_s: float,
     stdin_bytes: bytes | None = None,
     max_capture_bytes: int = 65536,
-) -> tuple[int, str]:
-    """Run a short helper script via os.fork+os.execvpe with hard timeout (for exit_hooks/heartbeat)."""
+    max_stderr_bytes: int = 65536,
+    wait_helper_pid: Callable[[int], int | None] | None = None,
+) -> tuple[int, str, str]:
+    """Run a short helper via posix_spawn (or fork fallback), keeping stdout and stderr strictly separate."""
+    exec_env = dict(os.environ)
+    exec_path = argv[0] if os.path.sep in argv[0] else (shutil.which(argv[0], path=exec_env.get("PATH")) or argv[0])
     out_r, out_w = os.pipe()
+    try:
+        err_r, err_w = os.pipe()
+    except BaseException:
+        os.close(out_r)
+        os.close(out_w)
+        raise
     in_r: int | None = None
     in_w: int | None = None
     if stdin_bytes is not None:
@@ -1198,40 +1242,87 @@ def _run_short_helper_posix(
         except BaseException:
             os.close(out_r)
             os.close(out_w)
+            os.close(err_r)
+            os.close(err_w)
             raise
-    try:
-        pid = os.fork()
-    except BaseException:
-        os.close(out_r)
-        os.close(out_w)
-        if in_r is not None:
-            os.close(in_r)
+
+    def _close_spawn_fds() -> None:
+        for fd in (out_r, out_w, err_r, err_w, in_r, in_w):
+            if fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+
+    if hasattr(os, "posix_spawn"):
+        file_actions: list[tuple[Any, ...]] = [
+            (os.POSIX_SPAWN_CLOSE, out_r),
+            (os.POSIX_SPAWN_CLOSE, err_r),
+        ]
         if in_w is not None:
-            os.close(in_w)
-        raise
-    if pid == 0:
+            file_actions.append((os.POSIX_SPAWN_CLOSE, in_w))
+        if in_r is not None:
+            if in_r != 0:
+                file_actions.append((os.POSIX_SPAWN_DUP2, in_r, 0))
+            if in_r > 2:
+                file_actions.append((os.POSIX_SPAWN_CLOSE, in_r))
+        else:
+            file_actions.append((os.POSIX_SPAWN_OPEN, 0, os.devnull, os.O_RDONLY, 0))
+        if out_w != 1:
+            file_actions.append((os.POSIX_SPAWN_DUP2, out_w, 1))
+        if err_w != 2:
+            file_actions.append((os.POSIX_SPAWN_DUP2, err_w, 2))
+        if out_w > 2:
+            file_actions.append((os.POSIX_SPAWN_CLOSE, out_w))
+        if err_w > 2:
+            file_actions.append((os.POSIX_SPAWN_CLOSE, err_w))
         try:
-            os.setsid()
-            os.close(out_r)
-            if in_w is not None:
-                os.close(in_w)
-            if in_r is not None:
-                os.dup2(in_r, 0)
-                if in_r > 2:
-                    os.close(in_r)
-            else:
-                devnull = os.open(os.devnull, os.O_RDONLY)
-                os.dup2(devnull, 0)
-                if devnull > 2:
-                    os.close(devnull)
-            os.dup2(out_w, 1)
-            os.dup2(out_w, 2)
-            os.close(out_w)
-            os.execvpe(argv[0], argv, dict(os.environ))
+            pid = os.posix_spawn(
+                exec_path,
+                argv,
+                exec_env,
+                file_actions=file_actions,
+                setpgroup=0,
+            )
         except BaseException:
-            os._exit(127)
+            _close_spawn_fds()
+            raise
+    else:
+        try:
+            pid = os.fork()
+        except BaseException:
+            _close_spawn_fds()
+            raise
+        if pid == 0:
+            try:
+                os.setsid()
+                os.close(out_r)
+                os.close(err_r)
+                if in_w is not None:
+                    os.close(in_w)
+                if in_r is not None:
+                    if in_r != 0:
+                        os.dup2(in_r, 0)
+                    if in_r > 2:
+                        os.close(in_r)
+                else:
+                    devnull = os.open(os.devnull, os.O_RDONLY)
+                    if devnull != 0:
+                        os.dup2(devnull, 0)
+                    if devnull > 2:
+                        os.close(devnull)
+                if out_w != 1:
+                    os.dup2(out_w, 1)
+                if err_w != 2:
+                    os.dup2(err_w, 2)
+                if out_w > 2:
+                    os.close(out_w)
+                if err_w > 2:
+                    os.close(err_w)
+                os.execve(exec_path, argv, exec_env)
+            except BaseException:
+                os._exit(127)
 
     os.close(out_w)
+    os.close(err_w)
     if in_r is not None:
         os.close(in_r)
     if in_w is not None:
@@ -1246,59 +1337,116 @@ def _run_short_helper_posix(
                 off += n
         except TimeoutError:
             raise
-        except OSError:
-            pass
+        except OSError as exc:
+            _log_warn(f"short helper stdin write interrupted for {argv[0]}: {exc}")
         finally:
             with contextlib.suppress(OSError):
                 os.close(in_w)
     os.set_blocking(out_r, False)
+    os.set_blocking(err_r, False)
     deadline = time.monotonic() + max(0.1, timeout_s)
-    buf = bytearray()
+    out_buf = bytearray()
+    err_buf = bytearray()
     sel = selectors.DefaultSelector()
-    sel.register(out_r, selectors.EVENT_READ)
+    sel.register(out_r, selectors.EVENT_READ, data="out")
+    sel.register(err_r, selectors.EVENT_READ, data="err")
     rc: int | None = None
-    eof = False
-    truncated = False
+    out_eof = False
+    err_eof = False
+    out_truncated = False
+
+    def _default_wait_pid(target_pid: int) -> int | None:
+        wpid, status = os.waitpid(target_pid, os.WNOHANG)
+        return status if wpid == target_pid else None
+
+    wait_fn = wait_helper_pid or _default_wait_pid
     try:
-        while rc is None or not eof:
+        while rc is None or not out_eof or not err_eof:
             if rc is None:
                 try:
-                    wpid, status = os.waitpid(pid, os.WNOHANG)
-                    if wpid == pid:
-                        rc = os.waitstatus_to_exitcode(status)
+                    status = wait_fn(pid)
                 except ChildProcessError as exc:
-                    raise _HelperExitUnconfirmed(f"Wait status unavailable for helper {argv[0]}") from exc
-            if rc is not None and eof:
+                    raise _HelperExitUnconfirmed(
+                        f"Wait status unavailable for helper {argv[0]}"
+                    ) from exc
+                if status is not None:
+                    rc = os.waitstatus_to_exitcode(status)
+            if rc is not None and out_eof and err_eof:
                 break
             rem = deadline - time.monotonic()
             if rem <= 0:
                 if rc is None:
                     with contextlib.suppress(ProcessLookupError):
                         os.killpg(pid, signal.SIGKILL)
-                    try:
-                        os.waitpid(pid, 0)
-                    except ChildProcessError as exc:
-                        raise _HelperExitUnconfirmed(f"Wait status unavailable for helper {argv[0]}") from exc
+                    reap_deadline = time.monotonic() + 1.0
+                    while time.monotonic() < reap_deadline:
+                        try:
+                            if wait_fn(pid) is not None:
+                                break
+                        except ChildProcessError:
+                            break
+                        time.sleep(0.01)
                 raise _HelperExitUnconfirmed(f"Helper did not complete before its deadline: {argv[0]}")
-            for _, _ in sel.select(timeout=min(0.05, rem)):
+            if out_eof and err_eof:
+                time.sleep(min(0.01, rem))
+                continue
+            for key, _ in sel.select(timeout=min(0.05, rem)):
+                fd = key.fileobj
+                assert isinstance(fd, int)
                 try:
-                    chunk = os.read(out_r, 8192)
+                    chunk = os.read(fd, 8192)
                 except BlockingIOError:
                     continue
-                if not chunk:
-                    eof = True
-                    sel.unregister(out_r)
+                if key.data == "out":
+                    if not chunk:
+                        out_eof = True
+                        sel.unregister(out_r)
+                    else:
+                        space = max_capture_bytes - len(out_buf)
+                        if space > 0:
+                            out_buf.extend(chunk[:space])
+                        out_truncated |= len(chunk) > space
                 else:
-                    space = max_capture_bytes - len(buf)
-                    buf.extend(chunk[:space])
-                    truncated |= len(chunk) > space
+                    if not chunk:
+                        err_eof = True
+                        sel.unregister(err_r)
+                    else:
+                        space = max_stderr_bytes - len(err_buf)
+                        if space > 0:
+                            err_buf.extend(chunk[:space])
     finally:
         sel.close()
         os.close(out_r)
-    if truncated:
+        os.close(err_r)
+    if out_truncated:
         raise _HelperExitUnconfirmed(f"Helper output exceeded {max_capture_bytes} bytes: {argv[0]}")
     assert rc is not None
-    return (rc, buf.decode("utf-8", errors="replace").strip())
+    return (
+        rc,
+        out_buf.decode("utf-8", errors="replace").strip(),
+        err_buf.decode("utf-8", errors="replace").strip(),
+    )
+
+
+def _run_short_helper_posix(
+    argv: list[str],
+    *,
+    timeout_s: float,
+    stdin_bytes: bytes | None = None,
+    max_capture_bytes: int = 65536,
+    wait_helper_pid: Callable[[int], int | None] | None = None,
+) -> tuple[int, str]:
+    """Run a short helper script via os.posix_spawn (or os.fork fallback) with hard timeout."""
+    rc, out, err = _run_short_helper_split_posix(
+        argv,
+        timeout_s=timeout_s,
+        stdin_bytes=stdin_bytes,
+        max_capture_bytes=max_capture_bytes,
+        wait_helper_pid=wait_helper_pid,
+    )
+    if out and err:
+        return (rc, f"{out}\n{err}")
+    return (rc, out or err)
 
 
 _DAEMON_CAPABILITIES: tuple[str, ...] = (
@@ -1306,6 +1454,8 @@ _DAEMON_CAPABILITIES: tuple[str, ...] = (
     "stderr_cursor",
     "container_dispatch",
     "fail_closed_observation",
+    "helper_split_streams",
+    "fenced_release_receipts",
 )
 
 _CONTAINER_ID_64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -1338,7 +1488,7 @@ def _resolve_container_ref_posix(
     if not target:
         return (None, None)
     try:
-        rc, out = _run_short_helper_posix(
+        rc, out, err = _run_short_helper_split_posix(
             ["docker", "inspect", "--format", "{{.Id}} {{.State.Running}}", "--", target],
             timeout_s=5.0,
         )
@@ -1347,7 +1497,8 @@ def _resolve_container_ref_posix(
     except (OSError, ValueError) as exc:
         return (None, f"container_inspect_failed:{type(exc).__name__}")
     if rc != 0:
-        return (None, f"container_inspect_failed:{out[:160] or rc}")
+        detail = (err or out)[:160]
+        return (None, f"container_inspect_failed:{detail or rc}")
     parts = out.strip().split()
     if len(parts) < 2:
         return (None, "container_inspect_malformed")
@@ -1383,7 +1534,7 @@ done
 printf '%s\n' scan_complete
 """
     try:
-        rc, out = _run_short_helper_posix(
+        rc, out, err = _run_short_helper_split_posix(
             ["docker", "exec", container_ref, "/bin/sh", "-c", script, "_", job_token],
             timeout_s=2.0,
         )
@@ -1393,7 +1544,8 @@ printf '%s\n' scan_complete
         raise _ProcessObservationError(f"Cannot scan container {container_ref}: {exc}") from exc
     lines = out.splitlines()
     if rc != 0 or not lines or lines[-1] != "scan_complete":
-        raise _ProcessObservationError(f"Container {container_ref} scan unconfirmed (exit {rc}): {out}")
+        diag = f"{out} [stderr: {err[:240]}]" if err else out
+        raise _ProcessObservationError(f"Container {container_ref} scan unconfirmed (exit {rc}): {diag}")
     try:
         if any(not re.fullmatch(r"[0-9]+", line) for line in lines[:-1]):
             raise ValueError("invalid PID record")
@@ -1422,13 +1574,14 @@ def _signal_container_descendants_posix(container_ref: str, job_token: str, sig_
         "printf '%s\\n' \"$cnt\""
     )
     try:
-        rc, out = _run_short_helper_posix(
+        rc, out, _ = _run_short_helper_split_posix(
             ["docker", "exec", container_ref, "/bin/sh", "-c", script, "_", job_token, str(int(sig_num))],
             timeout_s=2.0,
         )
     except TimeoutError:
         raise
-    except (OSError, ValueError):
+    except (OSError, ValueError) as exc:
+        _log_warn(f"job_state_write_failed: {type(exc).__name__}")
         return 0
     if rc != 0 or not out:
         return 0
@@ -1509,6 +1662,8 @@ class SubreaperDaemon:
         self._sel = selectors.DefaultSelector()
         self._sig_r: int | None = None
         self._sig_w: int | None = None
+        self._hook_wake_r: int | None = None
+        self._hook_wake_w: int | None = None
         self._stop_requested = False
 
         self._jobs: dict[str, _ManagedJob] = {}
@@ -1516,6 +1671,11 @@ class SubreaperDaemon:
         self._fd_to_stream: dict[int, tuple[_ManagedJob, str]] = {}
         self._clients: dict[int, _ClientConn] = {}
         self._waiters: list[_Waiter] = []
+        self._pending_exit_hooks: dict[str, threading.Thread] = {}
+        self._hook_results_lock = threading.Lock()
+        self._completed_exit_hooks: list[tuple[str, dict[str, Any]]] = []
+        self._helper_reap_lock = threading.Lock()
+        self._reaped_helper_statuses: dict[int, int] = {}
         self._idle_since: float = time.monotonic()
 
     def _acquire_daemon_lock(self) -> bool:
@@ -1555,18 +1715,36 @@ class SubreaperDaemon:
         signal.signal(signal.SIGINT, _term_handler)
         self._sel.register(r_fd, selectors.EVENT_READ, ("signal", None))
 
+    def _setup_hook_wakeup(self) -> None:
+        r_fd, w_fd = os.pipe()
+        os.set_blocking(r_fd, False)
+        os.set_blocking(w_fd, False)
+        self._hook_wake_r = r_fd
+        self._hook_wake_w = w_fd
+        self._sel.register(r_fd, selectors.EVENT_READ, ("hook_wake", None))
+
+    def _drain_hook_wake_pipe(self) -> None:
+        if self._hook_wake_r is None:
+            return
+        while True:
+            try:
+                data = os.read(self._hook_wake_r, 256)
+                if not data:
+                    break
+            except BlockingIOError:
+                break
+            except TimeoutError:
+                raise
+            except OSError:
+                break
+
     def _setup_socket(self) -> None:
-        try:
-            if self.sock_path.exists():
-                self.sock_path.unlink()
-        except TimeoutError:
-            raise
-        except OSError:
-            pass
+        self.sock_path.unlink(missing_ok=True)
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         old_umask = os.umask(0o177)
         try:
-            srv.bind(str(self.sock_path))
+            with _socket_address(self.sock_path) as address:
+                srv.bind(address)
         finally:
             os.umask(old_umask)
         os.chmod(self.sock_path, 0o600)
@@ -1593,6 +1771,7 @@ class SubreaperDaemon:
         if not self._acquire_daemon_lock():
             return 0
         self._setup_signals()
+        self._setup_hook_wakeup()
         self._setup_socket()
         self._idle_since = time.monotonic()
 
@@ -1612,6 +1791,9 @@ class SubreaperDaemon:
                     kind, obj = key.data
                     if kind == "signal":
                         self._drain_signal_pipe()
+                    elif kind == "hook_wake":
+                        self._drain_hook_wake_pipe()
+                        self._drain_completed_exit_hooks()
                     elif kind == "accept":
                         self._accept_clients()
                     elif kind == "client":
@@ -1622,6 +1804,7 @@ class SubreaperDaemon:
                         self._flush_job_stdin(obj)
 
                 self._reap_children()
+                self._drain_completed_exit_hooks()
                 self._tick_timers()
 
                 if self._is_completely_idle():
@@ -1647,10 +1830,14 @@ class SubreaperDaemon:
             tmp.close()
 
     def _is_completely_idle(self) -> bool:
-        if self._waiters:
+        if self._waiters or self._pending_exit_hooks:
             return False
         for job in self._jobs.values():
-            if job.state in ("prepared", "running", "stopping") or not job.drained:
+            if (
+                job.state in ("prepared", "running", "stopping")
+                or not job.drained
+                or job.exit_hooks_pending
+            ):
                 return False
         return True
 
@@ -1668,12 +1855,12 @@ class SubreaperDaemon:
                 next_at = min(next_at, job.yield_deadline_mono)
             if job.state == "running" and job.hard_timeout_mono is not None:
                 next_at = min(next_at, job.hard_timeout_mono)
-            if job.state == "stopping":
+            if job.state == "stopping" and not job.exit_hooks_pending:
                 if job.stop_grace_deadline_mono is not None and not job.stop_sigkill_sent:
                     next_at = min(next_at, job.stop_grace_deadline_mono)
                 if job.stop_drain_deadline_mono is not None:
                     next_at = min(next_at, min(now + 0.05, job.stop_drain_deadline_mono))
-            elif job.main_exited and not job.drained:
+            elif job.main_exited and not job.drained and not job.exit_hooks_pending:
                 next_at = min(next_at, now + 0.02)
             if job.state == "running" and job.lease_attachment is not None:
                 hb = float(job.lease_attachment.get("heartbeat_interval_s", HEARTBEAT_INTERVAL_S))
@@ -1742,11 +1929,12 @@ class SubreaperDaemon:
     def _handle_client_readable(self, conn: _ClientConn) -> None:
         try:
             data = conn.sock.recv(65536)
-        except BlockingIOError:
-            return
         except TimeoutError:
             raise
-        except OSError:
+        except OSError as exc:
+            if isinstance(exc, BlockingIOError):
+                return
+            _log_warn(f"Client socket read failed: errno={exc.errno}")
             self._close_client(conn)
             return
         if not data:
@@ -1980,7 +2168,8 @@ class SubreaperDaemon:
             )
         except TimeoutError:
             raise
-        except OSError:
+        except OSError as exc:
+            _log_warn(f"gc_job_stat_failed: {type(exc).__name__}")
             return
 
     def _promote_to_disk(self, job: _ManagedJob) -> None:
@@ -2223,10 +2412,11 @@ class SubreaperDaemon:
 
         argv = [sys.executable, "-I", str(script)]
         try:
-            rc, out = _run_short_helper_posix(
+            rc, out, err = _run_short_helper_split_posix(
                 argv,
                 timeout_s=5.0,
                 stdin_bytes=json.dumps(req_payload, separators=(",", ":")).encode("utf-8"),
+                wait_helper_pid=self._wait_helper_pid,
             )
         except TimeoutError:
             raise
@@ -2245,7 +2435,12 @@ class SubreaperDaemon:
         resp = (
             parsed
             if isinstance(parsed, dict)
-            else {"ok": False, "rc": rc, "raw_output": out[:512]}
+            else {
+                "ok": False,
+                "rc": rc,
+                "raw_output": out[:512],
+                **({"raw_stderr": err[:512]} if err else {}),
+            }
         )
         raw_code = resp.get("error_code")
         error_code = (
@@ -2297,7 +2492,10 @@ class SubreaperDaemon:
         self._send_reply(conn, {"ok": False, "error": f"job_not_found:{job_id}"})
 
     def _op_batch_status(self, conn: _ClientConn, req: dict[str, Any]) -> None:
-        job_ids = [str(j) for j in (req.get("job_ids") or ())]
+        job_ids = req.get("job_ids")
+        if not isinstance(job_ids, list) or any(not isinstance(job_id, str) for job_id in job_ids):
+            self._send_reply(conn, {"ok": False, "error_code": "invalid_job_ids", "error": "job_ids must be a list of strings"})
+            return
         statuses: dict[str, dict[str, Any] | None] = {}
         errors: dict[str, dict[str, Any]] = {}
         for jid in job_ids:
@@ -2560,14 +2758,20 @@ class SubreaperDaemon:
         # Enforce STOP_DRAIN >= STOP_GRACE + 3s invariant
         drain_ms = max(drain_ms, grace_ms + 3000)
 
-        self._initiate_stop(job, grace_s=grace_ms / 1000.0, drain_s=drain_ms / 1000.0)
+        if not job.exit_hooks_pending:
+            self._initiate_stop(job, grace_s=grace_ms / 1000.0, drain_s=drain_ms / 1000.0)
+        hook_budget_s = (
+            sum(max(0.5, int(h.get("timeout_ms") or EXIT_HOOK_TIMEOUT_MS) / 1000.0) for h in job.exit_hooks)
+            if job.exit_hooks
+            else 0.0
+        )
         conn.parked = True
         self._waiters.append(
             _Waiter(
                 conn=conn,
                 job_id=job.job_id,
                 kind="stop",
-                deadline_mono=time.monotonic() + (drain_ms / 1000.0) + 1.0,
+                deadline_mono=time.monotonic() + (drain_ms / 1000.0) + hook_budget_s + 1.0,
             )
         )
 
@@ -2642,20 +2846,37 @@ class SubreaperDaemon:
         else:
             job.stderr_fd = None
 
+    def _wait_helper_pid(self, pid: int) -> int | None:
+        with self._helper_reap_lock:
+            cached = self._reaped_helper_statuses.pop(pid, None)
+            if cached is not None:
+                return cached
+            wpid, status = os.waitpid(pid, os.WNOHANG)
+            return status if wpid == pid else None
+
     def _reap_children(self) -> None:
         while True:
-            try:
-                pid, status = os.waitpid(-1, os.WNOHANG)
-            except ChildProcessError:
-                break
-            except TimeoutError:
-                raise
-            except OSError:
-                break
-            if pid <= 0:
-                break
-            job = self._pid_to_job.pop(pid, None)
-            if job is not None:
+            job_entry: tuple[_ManagedJob, int] | None = None
+            with self._helper_reap_lock:
+                try:
+                    pid, status = os.waitpid(-1, os.WNOHANG)
+                except ChildProcessError:
+                    break
+                except TimeoutError:
+                    raise
+                except OSError:
+                    break
+                if pid <= 0:
+                    break
+                job = self._pid_to_job.pop(pid, None)
+                if job is not None:
+                    job_entry = (job, status)
+                else:
+                    self._reaped_helper_statuses[pid] = status
+                    while len(self._reaped_helper_statuses) > 256:
+                        self._reaped_helper_statuses.pop(next(iter(self._reaped_helper_statuses)))
+            if job_entry is not None:
+                job, status = job_entry
                 job.exit_code = os.waitstatus_to_exitcode(status)
                 job.main_exited = True
                 # Drain any remaining buffered pipe bytes immediately
@@ -2673,17 +2894,19 @@ class SubreaperDaemon:
     ) -> list[int]:
         """Discover matching same-UID descendants on non-/proc POSIX hosts (e.g. macOS) via /bin/ps -E."""
         try:
-            rc, out = _run_short_helper_posix(
+            rc, out, err = _run_short_helper_split_posix(
                 ["/bin/ps", "-E", "-ww", "-u", str(self.uid), "-o", "pid=,pgid=,stat=,command="],
                 timeout_s=2.0,
                 max_capture_bytes=4 * 1024 * 1024,
+                wait_helper_pid=self._wait_helper_pid,
             )
         except TimeoutError:
             raise
         except OSError as exc:
             raise _ProcessObservationError(f"Cannot enumerate processes via ps: {exc}") from exc
         if rc != 0 or not out:
-            raise _ProcessObservationError(f"Process scan via ps unconfirmed (exit {rc}): {out}")
+            diag = f"{out} [stderr: {err[:240]}]" if err else out
+            raise _ProcessObservationError(f"Process scan via ps unconfirmed (exit {rc}): {diag}")
         needle = f"{REMOTE_DEV_JOB_TOKEN_ENV}={job_token}"
         pids: list[int] = []
         for raw_line in out.splitlines():
@@ -2805,31 +3028,36 @@ class SubreaperDaemon:
             _log_warn(f"Cannot finish signalling descendants for job {job.job_id}: {exc}")
         self._reap_children()
 
-    def _execute_exit_hooks(self, job: _ManagedJob) -> dict[str, Any] | None:
-        if not job.exit_hooks:
-            return None
+    def _run_exit_hooks_for_snapshot(
+        self,
+        *,
+        job_id: str,
+        exit_hooks: list[dict[str, Any]],
+        drained_clean: bool,
+        drain_observation_error: str | None,
+    ) -> dict[str, Any]:
         results: list[dict[str, Any]] = []
-        for hook in job.exit_hooks:
+        for hook in exit_hooks:
             t0 = time.monotonic()
             hook_id = str(hook.get("hook_id") or "hook")
             kind = str(hook.get("kind") or "")
             quiet_req = bool(hook.get("quiet", True))
-            effective_quiet = quiet_req and job.drained_clean
+            effective_quiet = quiet_req and drained_clean
             timeout_ms = int(hook.get("timeout_ms") or EXIT_HOOK_TIMEOUT_MS)
             entry: dict[str, Any] = {
                 "hook_id": hook_id,
                 "kind": kind,
                 "effective_quiet": effective_quiet,
-                "drained_clean": job.drained_clean,
+                "drained_clean": drained_clean,
                 "ts": time.time(),
             }
             try:
                 if kind != "hostqueue_release":
                     entry["status"] = "error"
                     entry["error"] = f"unsupported_hook_kind:{kind}"
-                elif job.drain_observation_error is not None:
+                elif drain_observation_error is not None:
                     entry["status"] = "error"
-                    entry["error"] = f"drain_observation_unavailable: {job.drain_observation_error}"
+                    entry["error"] = f"drain_observation_unavailable: {drain_observation_error}"
                 else:
                     status, detail = self._run_hostqueue_release_hook(
                         hook,
@@ -2839,18 +3067,20 @@ class SubreaperDaemon:
                     entry["status"] = status
                     if detail:
                         entry["detail"] = detail
-            except Exception as exc:
+            except (TimeoutError, TypeError, ValueError) as exc:
                 entry["status"] = "error"
                 entry["error"] = f"{type(exc).__name__}: {exc}"
             entry["duration_ms"] = round((time.monotonic() - t0) * 1000.0, 2)
             results.append(entry)
 
-        receipt = {
-            "job_id": job.job_id,
-            "drained_clean": job.drained_clean,
+        return {
+            "job_id": job_id,
+            "drained_clean": drained_clean,
             "executed_at": time.time(),
             "hooks": results,
         }
+
+    def _persist_exit_hooks_receipt(self, job: _ManagedJob, receipt: dict[str, Any]) -> None:
         job.exit_hooks_receipt = receipt
         if job.job_dir is not None:
             try:
@@ -2861,9 +3091,91 @@ class SubreaperDaemon:
                 )
             except TimeoutError:
                 raise
-            except OSError:
-                pass
+            except OSError as exc:
+                _log_warn(f"Failed writing exit_hooks_receipt.json for {job.job_id}: {exc}")
+
+    def _execute_exit_hooks(self, job: _ManagedJob) -> dict[str, Any] | None:
+        if not job.exit_hooks:
+            return None
+        receipt = self._run_exit_hooks_for_snapshot(
+            job_id=job.job_id,
+            exit_hooks=[dict(h) for h in job.exit_hooks],
+            drained_clean=job.drained_clean,
+            drain_observation_error=job.drain_observation_error,
+        )
+        self._persist_exit_hooks_receipt(job, receipt)
         return receipt
+
+    def _launch_exit_hooks_async(self, job: _ManagedJob) -> None:
+        job_id = job.job_id
+        hooks_snapshot = [dict(h) for h in job.exit_hooks]
+        drained_clean = job.drained_clean
+        drain_err = job.drain_observation_error
+        wake_w = self._hook_wake_w
+
+        def _worker() -> None:
+            receipt: dict[str, Any] | None = None
+            try:
+                receipt = self._run_exit_hooks_for_snapshot(
+                    job_id=job_id,
+                    exit_hooks=hooks_snapshot,
+                    drained_clean=drained_clean,
+                    drain_observation_error=drain_err,
+                )
+            except Exception as exc:
+                receipt = {
+                    "job_id": job_id,
+                    "drained_clean": drained_clean,
+                    "executed_at": time.time(),
+                    "hooks": [
+                        {
+                            "hook_id": "exit_hooks_worker",
+                            "kind": "internal",
+                            "status": "error",
+                            "error": f"{type(exc).__name__}: {exc}",
+                        }
+                    ],
+                }
+            finally:
+                assert receipt is not None
+                with self._hook_results_lock:
+                    self._completed_exit_hooks.append((job_id, receipt))
+                if wake_w is not None:
+                    with contextlib.suppress(BlockingIOError, OSError):
+                        os.write(wake_w, b"\x01")
+
+        thread = threading.Thread(target=_worker, name=f"exit-hooks-{job_id[:12]}", daemon=False)
+        self._pending_exit_hooks[job_id] = thread
+        thread.start()
+
+    def _drain_completed_exit_hooks(self) -> None:
+        with self._hook_results_lock:
+            if not self._completed_exit_hooks:
+                return
+            completed = list(self._completed_exit_hooks)
+            self._completed_exit_hooks.clear()
+
+        for job_id, receipt in completed:
+            thread = self._pending_exit_hooks.pop(job_id, None)
+            if thread is not None:
+                thread.join(timeout=0.05)
+            job = self._jobs.get(job_id)
+            if job is None:
+                continue
+            job.exit_hooks_pending = False
+            if job.state == "stopping":
+                job.state = "killed"
+            elif job.exit_code == 0:
+                job.state = "completed"
+            else:
+                job.state = "failed"
+            job.finished_at = job.finished_at or time.time()
+            job.drained = True
+            self._persist_exit_hooks_receipt(job, receipt)
+            self._release_job_lock_fd(job)
+            self._persist_job_json(job)
+            self._run_gc(force=False)
+            self._wake_all_waiters_on_terminal(job)
 
     def _run_hostqueue_release_hook(
         self,
@@ -2889,10 +3201,11 @@ class SubreaperDaemon:
         except OSError as exc:
             return ("error", f"hostqueue_db_unavailable: {exc}")
 
+        host_state_dir = str(hook.get("host_state_dir") or Path(db_path).parent)
         req = {
             "protocol_version": 2,
             "db_path": db_path,
-            "host_state_dir": str(hook.get("host_state_dir") or Path(db_path).parent),
+            "host_state_dir": host_state_dir,
             "lease_id": lease_id,
         }
         deadline = time.monotonic() + timeout_s
@@ -2902,28 +3215,38 @@ class SubreaperDaemon:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise _HelperExitUnconfirmed("HostQueue hook deadline expired")
-            rc, out = _run_short_helper_posix(
+            rc, out, err = _run_short_helper_split_posix(
                 argv,
                 timeout_s=remaining,
                 stdin_bytes=json.dumps(
                     {**req, "action": action, "budget_s": max(0.001, remaining - 0.25), **kwargs},
                     separators=(",", ":"),
                 ).encode("utf-8"),
+                wait_helper_pid=self._wait_helper_pid,
             )
+            diag = f"{out} [stderr: {err[:240]}]" if err else out
             try:
                 parsed = json.loads(out)
             except json.JSONDecodeError as exc:
-                return rc, f"{out} (invalid HostQueue response JSON: {exc})", None
-            return rc, out, parsed if isinstance(parsed, dict) else None
+                return rc, f"{diag} (invalid HostQueue response JSON: {exc})", None
+            if not isinstance(parsed, dict):
+                return rc, diag, None
+            return rc, (out if rc == 0 and parsed.get("ok") is True else diag), parsed
+
+        def matches_binding(reply: dict[str, Any], lease: Any) -> bool:
+            # Earlier helpers identify the queue through the request's DB path and epoch.
+            return (
+                reply.get("coordination_epoch") == epoch
+                and reply.get("host_state_dir", host_state_dir) == host_state_dir
+                and isinstance(lease, dict) and lease.get("lease_id") == lease_id
+                and type(lease.get("fence_token")) is int and lease["fence_token"] == fence_token
+            )
 
         try:
             rc, out, reply = call("release", expected_epoch=epoch, fence_token=fence_token, quiet=effective_quiet)
             if rc == 0 and reply is not None and reply.get("ok") is True:
                 lease = reply.get("lease")
-                if (
-                    reply.get("coordination_epoch") != epoch
-                    or not isinstance(lease, dict) or lease.get("lease_id") != lease_id
-                ):
+                if not matches_binding(reply, lease):
                     return ("error", f"invalid_release_ack: {out}")
                 lease_state = lease.get("state")
                 if lease_state == "orphaned_busy":
@@ -2940,12 +3263,12 @@ class SubreaperDaemon:
                 rc, status_out, status = call("status")
                 if (
                     rc == 0 and status is not None and status.get("ok") is True
-                    and status.get("initialized") is True and status.get("coordination_epoch") == epoch
+                    and status.get("initialized") is True
                     and isinstance(status.get("leases"), list) and len(status["leases"]) == 1
                 ):
                     lease = status["leases"][0]
                     if (
-                        isinstance(lease, dict) and lease.get("lease_id") == lease_id
+                        matches_binding(status, lease)
                         and lease.get("state") in ("released", "expired")
                     ):
                         return ("already_released", status_out)
@@ -2974,23 +3297,6 @@ class SubreaperDaemon:
             if still_open:
                 job.drained_clean = False
 
-        if job.state == "stopping":
-            job.state = "killed"
-        elif job.exit_code == 0:
-            job.state = "completed"
-        else:
-            job.state = "failed"
-        job.finished_at = time.time()
-        job.drained = True
-        if job.drain_observation_error is not None:
-            job.lease_error = f"drain_observation_unavailable: {job.drain_observation_error}"
-
-        if job.stdout_log is not None:
-            job.stdout_log.flush_ledger(peer=job.stderr_log)
-            job.stdout_log.close()
-        if job.stderr_log is not None:
-            job.stderr_log.close()
-
         # A cleanly drained job must relinquish its anchor before HostQueue checks it.
         if job.drained_clean:
             self._release_job_lock_fd(job)
@@ -2999,8 +3305,49 @@ class SubreaperDaemon:
                 # Exit hooks require receipt persistence on disk if job_dir wasn't created yet
                 job.job_dir = self.jobs_dir / job.job_id
                 job.job_dir.mkdir(parents=True, exist_ok=True)
+            if job.drain_observation_error is None and self._hook_wake_w is not None:
+                job.finished_at = time.time()
+                if job.stdout_log is not None:
+                    job.stdout_log.flush_ledger(peer=job.stderr_log)
+                    job.stdout_log.close()
+                if job.stderr_log is not None:
+                    job.stderr_log.close()
+                job.exit_hooks_pending = True
+                self._persist_job_json(job)
+                self._launch_exit_hooks_async(job)
+                return
+            if job.state == "stopping":
+                job.state = "killed"
+            elif job.exit_code == 0:
+                job.state = "completed"
+            else:
+                job.state = "failed"
+            job.finished_at = time.time()
+            if job.drain_observation_error is not None:
+                job.lease_error = f"drain_observation_unavailable: {job.drain_observation_error}"
+            if job.stdout_log is not None:
+                job.stdout_log.flush_ledger(peer=job.stderr_log)
+                job.stdout_log.close()
+            if job.stderr_log is not None:
+                job.stderr_log.close()
             self._execute_exit_hooks(job)
+        else:
+            if job.state == "stopping":
+                job.state = "killed"
+            elif job.exit_code == 0:
+                job.state = "completed"
+            else:
+                job.state = "failed"
+            job.finished_at = time.time()
+            if job.drain_observation_error is not None:
+                job.lease_error = f"drain_observation_unavailable: {job.drain_observation_error}"
+            if job.stdout_log is not None:
+                job.stdout_log.flush_ledger(peer=job.stderr_log)
+                job.stdout_log.close()
+            if job.stderr_log is not None:
+                job.stderr_log.close()
 
+        job.drained = True
         self._release_job_lock_fd(job)
 
         self._persist_job_json(job)
@@ -3025,6 +3372,8 @@ class SubreaperDaemon:
             # 2. Hard timeout_ms enforcement
             if (
                 job.state == "running"
+                and not job.main_exited
+                and not job.exit_hooks_pending
                 and job.hard_timeout_mono is not None
                 and now >= job.hard_timeout_mono
             ):
@@ -3042,14 +3391,19 @@ class SubreaperDaemon:
                 self._wake_fast_waiters_as_background(job)
 
             # 4. Local 30s lease heartbeat (zero SSH traffic)
-            if job.state == "running" and job.lease_attachment is not None:
+            if (
+                job.state == "running"
+                and not job.main_exited
+                and not job.exit_hooks_pending
+                and job.lease_attachment is not None
+            ):
                 hb = float(job.lease_attachment.get("heartbeat_interval_s", HEARTBEAT_INTERVAL_S))
                 if (now - job.last_heartbeat_mono) >= max(1.0, hb):
                     job.last_heartbeat_mono = now
                     self._send_local_heartbeat(job)
 
             # 5. Stopping / Draining progression
-            if job.state == "stopping" and not job.drained:
+            if job.state == "stopping" and not job.drained and not job.exit_hooks_pending:
                 if (
                     job.stop_grace_deadline_mono is not None
                     and now >= job.stop_grace_deadline_mono
@@ -3064,7 +3418,7 @@ class SubreaperDaemon:
                 elif job.stop_drain_deadline_mono is not None and now >= job.stop_drain_deadline_mono:
                     job.drained_clean = False
                     self._finalize_job(job)
-            elif job.main_exited and not job.drained:
+            elif job.main_exited and not job.drained and not job.exit_hooks_pending:
                 alive = self._observe_live_descendants(job)
                 if alive is not False:
                     if job.stop_drain_deadline_mono is None:
@@ -3118,9 +3472,15 @@ class SubreaperDaemon:
             self._persist_job_json(job)
             return
         db_path = str(la.get("db_path", ""))
-        try:
-            fence_token = int(la.get("fence_token", 0))
-        except (TypeError, ValueError):
+        raw_token = la.get("fence_token", 0)
+        if isinstance(raw_token, bool) or not isinstance(raw_token, (int, str)):
+            fence_token = None
+        else:
+            try:
+                fence_token = int(raw_token)
+            except ValueError:
+                fence_token = None
+        if fence_token is None:
             job.lease_heartbeat_error = "invalid_fence_token"
             _log_warn(f"lease heartbeat invalid fence_token for job {job.job_id}; stopping workload")
             if job.state == "running":
@@ -3145,10 +3505,11 @@ class SubreaperDaemon:
             req_payload["expected_phy_ids"] = list(la["expected_phy_ids"])
         argv = [sys.executable, "-I", str(script)]
         try:
-            rc, out = _run_short_helper_posix(
+            rc, out, _ = _run_short_helper_split_posix(
                 argv,
                 timeout_s=5.0,
                 stdin_bytes=json.dumps(req_payload, separators=(",", ":")).encode("utf-8"),
+                wait_helper_pid=self._wait_helper_pid,
             )
         except TimeoutError:
             raise
@@ -3334,7 +3695,8 @@ class SubreaperDaemon:
                         st = entry.stat(follow_symlinks=False)
                     except TimeoutError:
                         raise
-                    except OSError:
+                    except OSError as exc:
+                        _log_warn(f"gc_job_cleanup_failed: {type(exc).__name__}")
                         continue
                     if st.st_uid != self.uid:
                         continue
@@ -3394,12 +3756,12 @@ class SubreaperDaemon:
                 trash = self.jobs_dir / f".trash-{jdir.name}-{time.time_ns()}"
                 try:
                     os.rename(jdir, trash)
-                    shutil.rmtree(trash, ignore_errors=True)
+                    shutil.rmtree(trash)
                     result["removed"] += 1
                 except TimeoutError:
                     raise
-                except OSError:
-                    continue
+                except OSError as exc:
+                    _log_warn(f"Job GC cleanup failed for {jdir.name}: errno={exc.errno}")
             else:
                 kept_bytes += sz
 
@@ -3412,6 +3774,24 @@ class SubreaperDaemon:
         return result
 
     def _cleanup(self) -> None:
+        if self._pending_exit_hooks:
+            max_wait_s = max(
+                (EXIT_HOOK_TIMEOUT_MS / 1000.0) + 1.0,
+                max(
+                    (
+                        sum(max(0.5, int(h.get("timeout_ms") or EXIT_HOOK_TIMEOUT_MS) / 1000.0) for h in j.exit_hooks)
+                        + 1.0
+                        for jid, j in self._jobs.items()
+                        if jid in self._pending_exit_hooks
+                    ),
+                    default=0.0,
+                ),
+            )
+            join_deadline = time.monotonic() + max_wait_s
+            for thread in list(self._pending_exit_hooks.values()):
+                rem = max(0.0, join_deadline - time.monotonic())
+                thread.join(timeout=rem)
+        self._drain_completed_exit_hooks()
         for job in list(self._jobs.values()):
             self._close_job_stream_fd(job, "stdout")
             self._close_job_stream_fd(job, "stderr")
@@ -3450,6 +3830,14 @@ class SubreaperDaemon:
         if self._sig_w is not None:
             os.close(self._sig_w)
             self._sig_w = None
+        if self._hook_wake_r is not None:
+            with contextlib.suppress(KeyError, ValueError, OSError):
+                self._sel.unregister(self._hook_wake_r)
+            os.close(self._hook_wake_r)
+            self._hook_wake_r = None
+        if self._hook_wake_w is not None:
+            os.close(self._hook_wake_w)
+            self._hook_wake_w = None
         self._sel.close()
         if self._lock_fd is not None:
             with contextlib.suppress(OSError):

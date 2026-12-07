@@ -20,38 +20,68 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections import Counter, defaultdict
-from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass, field, replace
+from collections import defaultdict
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from graphlib import CycleError, TopologicalSorter
 from math import isfinite, lcm, prod
-from typing import Any, Iterable, Literal
+from types import MappingProxyType
+from typing import Literal, Protocol, TypedDict, TypeVar, Unpack
 
-from mindie_agent.sim.prediction.program.stages import KernelProgram
-from mindie_agent.sim.prediction.runtime.l2_residency import (
-    _coalesce_runs,
-    _coverage_runs,
-    _partition_runs,
-    _range_run,
-    _residency_runs,
-    _run_end,
+from mindie_agent.sim.ir.op_domain_contracts import TensorGeometry
+from mindie_agent.sim.ir.op_enums import EvgKind as EvgKind
+from mindie_agent.sim.ir.op_semantics import (
+    AttentionSemantics,
+    CollectiveSemantics,
+    ExpertLogitWeightLaw,
+    GroupedTopkScoreSelector,
+    LinearSemantics,
+    MoeRoutingSemantics,
+    NormPointwiseSemantics,
+    TopkScoreSelector,
 )
+from mindie_agent.sim.ir.total_values import (
+    EMPTY_SLOT,
+    JsonObject,
+    JsonValue,
+    LookupResult,
+    Slot,
+)
+from mindie_agent.sim.prediction.runtime.engine_types import Event
 from mindie_agent.sim.prediction.runtime.memory_physics import (
     _MAX_EXPLICIT_SECTOR_INTERVALS,
     AddressRun,
+    MemoryAccessPattern,
     SectorCoverage,
     _merge_byte_intervals,
 )
+from mindie_agent.sim.prediction.runtime.periodic_runs import (
+    _coalesce_runs,
+    _coverage_runs,
+    _range_run,
+    _residency_runs,
+)
+from mindie_agent.sim.prediction.runtime.periodic_runs import (
+    _partition_runs as _partition_runs,
+)
+from mindie_agent.sim.prediction.runtime.periodic_runs import (
+    _run_end as _run_end,
+)
+from mindie_agent.sim.prediction.runtime.stage import ProgramRuntime
 from mindie_agent.sim.prediction.runtime.tile_solver import (
     AlgorithmKind,
     TilePipelineSpec,
     TileSolution,
 )
-from mindie_agent.sim.schema.abi import SOC_ARCHS, SocArch
+from mindie_agent.sim.schema.abi import SocArch, validate_soc_arch
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
-from mindie_agent.sim.schema.datapath import SourceRef
-from mindie_agent.sim.schema.operators import OpSpec, input_port_entries
+from mindie_agent.sim.schema.datapath import DatapathCapabilitySpec, SourceRef
+from mindie_agent.sim.schema.json_wire import WireEncoder, project_json, wire_mapping
+from mindie_agent.sim.schema.operators import (
+    OpSpec,
+    input_port_entries,
+)
 
 COMMIT_HEX_LENGTH = 40
 SHA256_HEX_LENGTH = 64
@@ -75,17 +105,18 @@ LOWERING_TIER_KINDS: frozenset[str] = frozenset({
     "tier1_shipping_abi", "tilelang_simt", "tilelang_simd", "ascendc", "catlass",
 })
 
-EvgKind = Literal[
-    "acc_load", "aux_load", "row_broadcast", "col_broadcast", "exp", "relu",
-    "sqrt", "rsqrt_fast", "leaky_relu", "silu", "cast", "mul", "muls", "add",
-    "aux_store",
-]
-_EVG_ARITY = {
+CatlassScheduler = Literal["dataparallel", "streamk", "multi_core_splitk", "grouped_slice_m"]
+CatlassSwizzle = Literal["Zn", "Nz"]
+CatlassEpilogue = Literal["none", "evg_gm", "evg_ub", "grouped_swiglu_mx_quant", "finalize_routing"]
+MatrixEngine = Literal["cube", "aiv_simd", "aiv_simt"]
+SemanticWorkKind = Literal["matrix_mac", "vector_alu", "vector_sfu", "vector_reduce", "sort_topk"]
+
+_EVG_ARITY = MappingProxyType({
     "acc_load": 0, "aux_load": 0, "row_broadcast": 0, "col_broadcast": 0,
     "exp": 1, "relu": 1, "sqrt": 1, "rsqrt_fast": 1, "leaky_relu": 1,
     "silu": 1, "cast": 1, "mul": 2, "muls": 1, "add": 2, "aux_store": 1,
-}
-_EVG_TENSOR_NODES = {"aux_load", "row_broadcast", "col_broadcast", "aux_store"}
+})
+_EVG_TENSOR_NODES = frozenset({"aux_load", "row_broadcast", "col_broadcast", "aux_store"})
 
 
 def _hex(value: str, length: int) -> bool:
@@ -111,7 +142,7 @@ def ceil_div(numerator: int, denominator: int) -> int:
     return (numerator + denominator - 1) // denominator
 
 
-def attn_res_ub_footprint(d, tile_t, depth):
+def attn_res_ub_footprint(d: int, tile_t: int, depth: int) -> int:
     if min(d, tile_t, depth) < 1:
         raise ModelingError("attn_res_tile_invalid")
     s32 = ceil_div(d, ATTN_RES_FP32_ALIGN) * ATTN_RES_FP32_ALIGN
@@ -139,7 +170,9 @@ def attn_res_tiling(tokens: int, aiv: int, ub_bytes: int, hidden_size: int) -> t
     return ceil_div(tokens, rows), rows, ceil_div(rows, count), 1 if count == 1 else 2
 
 
-def flash_kda_rounds(chunks, heads, slots, max_group):
+def flash_kda_rounds(
+    chunks: Sequence[int], heads: int, slots: int, max_group: int,
+) -> Iterator[tuple[int, tuple[int, ...]]]:
     batches_per_set = slots // heads
     if min(batches_per_set, max_group) < 1:
         raise ModelingError("flash_kda_workspace_group_invalid")
@@ -155,24 +188,35 @@ def flash_kda_rounds(chunks, heads, slots, max_group):
                     high = mid - 1
             take = tuple(min(count, low) for count in remaining)
             yield first, take
-            remaining = [left - used for left, used in zip(remaining, take)]
+            remaining = [left - used for left, used in zip(remaining, take, strict=True)]
 
 
-def commit_replay_bytes(row_partitions, accepted=1, d=KDA_HEAD_DIM):
+def commit_replay_bytes(row_partitions: int, accepted: int = 1, d: int = KDA_HEAD_DIM) -> int:
     if not 1 <= row_partitions <= d or accepted < 0 or d != KDA_HEAD_DIM:
         raise ModelingError("commit_kda_replay_geometry_invalid")
     return accepted * d * (FP32_BYTES + (BF16_BYTES + FP32_BYTES) * row_partitions)
 
 
-def commit_rows(p, aiv_budget):
+class _CommitRowsProblem(Protocol):
+    @property
+    def accepted(self) -> tuple[int, ...]: ...
+
+    @property
+    def heads(self) -> int: ...
+
+    @property
+    def row_partitions(self) -> Slot[int]: ...
+
+
+def commit_rows(p: _CommitRowsProblem, aiv_budget: int) -> tuple[tuple[tuple[int, int, int], ...], ...]:
     """Rows assigned to each AIV lane, including split halves in the large regime."""
     heads = len(p.accepted) * p.heads
     if not heads:
         return ()
-    if p.row_partitions is not None or heads <= COMMIT_MEDIUM_HEADS:
-        partitions = p.row_partitions
-        if partitions is None:
-            partitions = KDA_HEAD_DIM // (COMMIT_SMALL_ROWS if heads <= COMMIT_SMALL_HEADS else KDA_STATE_HALF)
+    if p.row_partitions.present or heads <= COMMIT_MEDIUM_HEADS:
+        partitions = p.row_partitions.value_or(
+            KDA_HEAD_DIM // (COMMIT_SMALL_ROWS if heads <= COMMIT_SMALL_HEADS else KDA_STATE_HALF)
+        )
         if partitions < 1 or KDA_HEAD_DIM % partitions:
             raise ModelingError("commit_kda_row_partition_invalid")
         rows = KDA_HEAD_DIM // partitions
@@ -225,8 +269,8 @@ class TemplateSourceRef:
     def to_source_ref(self) -> SourceRef:
         return SourceRef(self.repository, self.revision, self.relative_path, self.source_sha256)
 
-    def to_dict(self) -> dict:
-        return asdict(self)
+    def to_dict(self) -> JsonObject:
+        return wire_mapping(project_json(self), type(self).__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -236,20 +280,28 @@ class EvgVisitorNode:
     dtype: str
     layout: str = "RowMajor"
     inputs: tuple[str, ...] = ()
-    aux_tensor_id: str | None = None
-    scalar_param: float | None = None
+    aux_tensor_id: Slot[str] = EMPTY_SLOT
+    scalar_param: Slot[float] = EMPTY_SLOT
 
     def __post_init__(self) -> None:
         if self.kind not in _EVG_ARITY or not self.node_id or not self.dtype or not self.layout:
             raise ModelingError(f"evg_node_invalid:{self.node_id}:{self.kind}")
         if type(self.inputs) is not tuple or len(self.inputs) != _EVG_ARITY[self.kind]:
             raise ModelingError(f"evg_node_arity_invalid:{self.node_id}")
-        if self.kind in _EVG_TENSOR_NODES and not self.aux_tensor_id:
+        if self.kind in _EVG_TENSOR_NODES and not self.aux_tensor_id.value_or(""):
             raise ModelingError(f"evg_aux_tensor_required:{self.node_id}")
         if self.kind in {"muls", "leaky_relu"} and (
-            self.scalar_param is None or not isfinite(self.scalar_param)
+            not self.scalar_param.present or not isfinite(self.scalar_param.value)
         ):
             raise ModelingError(f"evg_scalar_required:{self.node_id}")
+
+
+    def wire_fields(self, encode: WireEncoder) -> JsonObject:
+        return {
+            "node_id": self.node_id, "kind": self.kind, "dtype": self.dtype,
+            "inputs": encode(self.inputs), "aux_tensor_id": encode(self.aux_tensor_id),
+            "scalar_param": encode(self.scalar_param),
+        }
 
 
 def evg_order(nodes: tuple[EvgVisitorNode, ...]) -> tuple[EvgVisitorNode, ...]:
@@ -275,10 +327,10 @@ class CatlassKernelSpec:
     layout_a: str
     layout_b: str
     layout_c: str
-    prologue_a: str | None
-    prologue_b: str | None
+    prologue_a: Slot[str]
+    prologue_b: Slot[str]
     mx_scale_group: int
-    scale_layout: str | None
+    scale_layout: Slot[str]
     l1_scale_factor_k: int
     l1_tile_shape: tuple[int, int, int]
     l0_tile_shape: tuple[int, int, int]
@@ -286,15 +338,15 @@ class CatlassKernelSpec:
     has_bias: bool
     enable_unit_flag: bool
     enable_l1_resident: bool
-    scheduler: Literal["dataparallel", "streamk", "multi_core_splitk", "grouped_slice_m"]
+    scheduler: CatlassScheduler
     splitk_factor: int
     swizzle_offset: int
-    swizzle_direction: Literal["Zn", "Nz"]
+    swizzle_direction: CatlassSwizzle
     l2_cache_hint_b: Literal["normal", "disable"]
-    epilogue_kind: Literal["none", "evg_gm", "evg_ub", "grouped_swiglu_mx_quant", "finalize_routing"]
+    epilogue_kind: CatlassEpilogue
     evg_tree: tuple[EvgVisitorNode, ...]
     workspace_bytes: int
-    simt_thread_block_dim: tuple[int, int, int] | None
+    simt_thread_block_dim: Slot[tuple[int, int, int]]
     aic_budget: int
     aiv_budget: int
     source_refs: tuple[TemplateSourceRef | SourceRef, ...]
@@ -304,8 +356,45 @@ class CatlassKernelSpec:
             raise ModelingError("evg_tree_epilogue_mismatch")
         evg_order(self.evg_tree)
 
-    def to_dict(self) -> dict:
-        return asdict(self)
+    def to_dict(self) -> JsonObject:
+        return self.wire_fields(project_json)
+
+    def wire_fields(self, encode: WireEncoder) -> JsonObject:
+        return {
+            "template_id": self.template_id,
+            "arch_tag": self.arch_tag,
+            "dispatch_policy": self.dispatch_policy,
+            "dtype_a": self.dtype_a,
+            "dtype_b": self.dtype_b,
+            "dtype_c": self.dtype_c,
+            "dtype_acc": self.dtype_acc,
+            "layout_a": self.layout_a,
+            "layout_b": self.layout_b,
+            "layout_c": self.layout_c,
+            "prologue_a": encode(self.prologue_a),
+            "prologue_b": encode(self.prologue_b),
+            "mx_scale_group": self.mx_scale_group,
+            "scale_layout": encode(self.scale_layout),
+            "l1_scale_factor_k": self.l1_scale_factor_k,
+            "l1_tile_shape": encode(self.l1_tile_shape),
+            "l0_tile_shape": encode(self.l0_tile_shape),
+            "stages": encode(self.stages),
+            "has_bias": self.has_bias,
+            "enable_unit_flag": self.enable_unit_flag,
+            "enable_l1_resident": self.enable_l1_resident,
+            "scheduler": self.scheduler,
+            "splitk_factor": self.splitk_factor,
+            "swizzle_offset": self.swizzle_offset,
+            "swizzle_direction": self.swizzle_direction,
+            "l2_cache_hint_b": self.l2_cache_hint_b,
+            "epilogue_kind": self.epilogue_kind,
+            "evg_tree": encode(self.evg_tree),
+            "workspace_bytes": self.workspace_bytes,
+            "simt_thread_block_dim": encode(self.simt_thread_block_dim),
+            "aic_budget": self.aic_budget,
+            "aiv_budget": self.aiv_budget,
+            "source_refs": encode(self.source_refs),
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -329,8 +418,8 @@ class DslKernelSpec:
     l0c_peak_bytes: int
     source_refs: tuple[TemplateSourceRef | SourceRef, ...]
 
-    def to_dict(self) -> dict:
-        return asdict(self)
+    def to_dict(self) -> JsonObject:
+        return wire_mapping(project_json(self), type(self).__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -421,6 +510,24 @@ class TileLangLoweringProfile:
 
 
 @dataclass(frozen=True, slots=True)
+class MegaKernelFeasibilityProof:
+    pipeline_sram_fits: bool
+    l1_peak_bytes: int
+    l1_budget_bytes: int
+    ub_peak_bytes: int
+    ub_budget_bytes: int
+    double_buffered: bool
+    parallelism_safe: bool
+    active_parallelism: str
+    respected_collective_boundaries: tuple[str, ...]
+    varlen_seqlen_safe: bool
+    supported_layouts: tuple[str, ...]
+    eliminated_intermediate_hbm_bytes: int
+    blocking_reasons: tuple[str, ...]
+    pool_peaks: tuple[tuple[str, int, int], ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class FuseRegionSpec:
     region_id: str
     op_ids: tuple[str, ...]
@@ -430,16 +537,17 @@ class FuseRegionSpec:
     reduction_class: AlgorithmKind
     tile_solution: TileSolution
     backend: FuseRegionBackend
-    tilelang_profile: TileLangLoweringProfile | None = None
+    tilelang_profile: Slot[TileLangLoweringProfile] = EMPTY_SLOT
+    feasibility: Slot[MegaKernelFeasibilityProof] = EMPTY_SLOT
 
 
 @dataclass(frozen=True, slots=True)
 class SemanticWorkItem:
     work_id: str
-    kind: Literal["matrix_mac", "vector_alu", "vector_sfu", "vector_reduce", "sort_topk"]
+    kind: SemanticWorkKind
     dtype: str
     logical_ops: int
-    admitted_engines: tuple[Literal["cube", "aiv_simd", "aiv_simt"], ...] = ("cube",)
+    admitted_engines: tuple[MatrixEngine, ...] = ("cube",)
     admissible_schedulers: tuple[str, ...] = ("dataparallel",)
     inline_epilogue_absorbable: bool = False
     die: int = 0
@@ -488,13 +596,42 @@ class BilinearContractionSpec:
     address_injective_across_k: bool = False
 
 
-def _indexed_fp16(problem) -> bool:
+class _MatrixEligibilityProblem(Protocol):
+    @property
+    def has_bias(self) -> bool: ...
+
+    @property
+    def groups(self) -> tuple[int, ...]: ...
+
+    @property
+    def dtype_a(self) -> str: ...
+
+    @property
+    def dtype_b(self) -> str: ...
+
+    @property
+    def dtype_c(self) -> str: ...
+
+    @property
+    def dtype_acc(self) -> str: ...
+
+    @property
+    def k(self) -> int: ...
+
+    @property
+    def indices(self) -> Slot[tuple[int, ...]]: ...
+
+    @property
+    def physical_m(self) -> Slot[int]: ...
+
+
+def _indexed_fp16(problem: _MatrixEligibilityProblem) -> bool:
     return (not problem.has_bias and not problem.groups
             and {dtype.lower() for dtype in (problem.dtype_a, problem.dtype_b, problem.dtype_c)} <= {"fp16", "float16"}
             and problem.dtype_acc.lower() in {"fp32", "float32"})
 
 
-def full_load_a_eligible(problem, datapath) -> bool:
+def full_load_a_eligible(problem: _MatrixEligibilityProblem, datapath: DatapathCapabilitySpec) -> bool:
     return (datapath.arch_id in DIRECT_MATRIX_ARCH_IDS and datapath.has_l0c_to_ub and datapath.aiv_count > 0
             and _indexed_fp16(problem)
             and problem.k <= FULL_LOAD_A_MAX_K and problem.k % FP16_ELEMENTS_PER_BLOCK == 0)
@@ -505,15 +642,15 @@ _GROUPED_MX_FP8_DTYPES = frozenset({
 })
 
 
-def eligible_matrix_engines(problem, datapath) -> tuple[str, ...]:
-    if problem.indices is not None or problem.physical_m is not None:
+def eligible_matrix_engines(problem: _MatrixEligibilityProblem, datapath: DatapathCapabilitySpec) -> tuple[MatrixEngine, ...]:
+    if problem.indices.present or problem.physical_m.present:
         if (problem.groups and datapath.arch_id in DIRECT_MATRIX_ARCH_IDS
-                and problem.indices is not None
+                and problem.indices.present
                 and {problem.dtype_a.lower(), problem.dtype_b.lower()} <= _GROUPED_MX_FP8_DTYPES
                 and problem.dtype_acc.lower() in {"fp32", "float32"}
                 and problem.dtype_c.lower() in {"fp32", "float32"}):
             return ("cube",)
-        engines = ("cube",) if full_load_a_eligible(problem, datapath) else ()
+        engines: tuple[MatrixEngine, ...] = ("cube",) if full_load_a_eligible(problem, datapath) else ()
         if (datapath.arch_id in DIRECT_MATRIX_ARCH_IDS and datapath.simt_ub_carveout_bytes > 0
                 and _indexed_fp16(problem)):
             engines += ("aiv_simt",)
@@ -527,6 +664,22 @@ def eligible_matrix_engines(problem, datapath) -> tuple[str, ...]:
 
 
 @dataclass(frozen=True, slots=True)
+class FusedRegionDelivery:
+    """Delivery and residency observations for one region invocation."""
+
+    read_obligations: tuple[TensorRangeObligation, ...] = ()
+    write_obligations: tuple[TensorRangeObligation, ...] = ()
+    logical_transfer_bytes: int = 0
+    issued_copy_bytes: int = 0
+    dram_sector_bytes: int = 0
+    turnaround_service_bytes: Fraction = Fraction()
+    realized_l2_hit_bytes: int = 0
+    realized_hbm_delivered_bytes: Slot[float] = EMPTY_SLOT
+    realized_l2_miss_bytes: int = 0
+    dram_bus_service_bytes: Slot[float] = EMPTY_SLOT
+
+
+@dataclass(frozen=True, slots=True)
 class FusedRegionSummary:
     tier: Literal["K1", "K2", "K3"]
     region_id: str
@@ -534,25 +687,60 @@ class FusedRegionSummary:
     semantic_work: tuple[SemanticWorkItem, ...]
     issued_cube_flops_by_dtype: tuple[tuple[str, int], ...]
     vector_ops_by_pipe: tuple[tuple[str, float], ...]
-    read_obligations: tuple[TensorRangeObligation, ...]
-    write_obligations: tuple[TensorRangeObligation, ...]
-    logical_transfer_bytes: int
-    issued_copy_bytes: int
-    dram_sector_bytes: int
-    turnaround_service_bytes: Fraction
-    realized_l2_hit_bytes: int
     comm_wire_bytes_by_link: tuple[tuple[str, int], ...]
     stars_launch_count: int
     aicpu_metadata_ms: Fraction
     sram_peaks_bytes: tuple[tuple[str, int], ...]
-    spec: CatlassKernelSpec | DslKernelSpec | FuseRegionSpec | None
-    # A live program publishes the latest completed invocation's directional delivery and bus service separately.
-    realized_hbm_delivered_bytes: float | None = field(default=None, compare=False)
-    realized_l2_miss_bytes: int = field(default=0, compare=False)
-    dram_bus_service_bytes: float | None = field(default=None, compare=False)
+    spec: Slot[CatlassKernelSpec | DslKernelSpec | FuseRegionSpec]
+    delivery: FusedRegionDelivery = FusedRegionDelivery()
+    feasibility: Slot[MegaKernelFeasibilityProof] = EMPTY_SLOT
 
     @property
-    def realized_hbm_bytes(self) -> float | None:
+    def current_delivery(self) -> FusedRegionDelivery:
+        return self.delivery
+
+    @property
+    def read_obligations(self) -> tuple[TensorRangeObligation, ...]:
+        return self.current_delivery.read_obligations
+
+    @property
+    def write_obligations(self) -> tuple[TensorRangeObligation, ...]:
+        return self.current_delivery.write_obligations
+
+    @property
+    def logical_transfer_bytes(self) -> int:
+        return self.current_delivery.logical_transfer_bytes
+
+    @property
+    def issued_copy_bytes(self) -> int:
+        return self.current_delivery.issued_copy_bytes
+
+    @property
+    def dram_sector_bytes(self) -> int:
+        return self.current_delivery.dram_sector_bytes
+
+    @property
+    def turnaround_service_bytes(self) -> Fraction:
+        return self.current_delivery.turnaround_service_bytes
+
+    @property
+    def realized_l2_hit_bytes(self) -> int:
+        return self.current_delivery.realized_l2_hit_bytes
+
+    @property
+    def realized_hbm_delivered_bytes(self) -> Slot[float]:
+        return self.current_delivery.realized_hbm_delivered_bytes
+
+    @property
+    def realized_l2_miss_bytes(self) -> int:
+        return self.current_delivery.realized_l2_miss_bytes
+
+    @property
+    def dram_bus_service_bytes(self) -> Slot[float]:
+        return self.current_delivery.dram_bus_service_bytes
+
+    @property
+    def realized_hbm_bytes(self) -> Slot[float]:
         return self.realized_hbm_delivered_bytes
 
     @property
@@ -563,21 +751,74 @@ class FusedRegionSummary:
     def l2_miss_bytes(self) -> int:
         return self.realized_l2_miss_bytes
 
-    def _record_delivery(self, delivered, reads, writes):
-        object.__setattr__(self, "read_obligations", reads)
-        object.__setattr__(self, "write_obligations", writes)
-        for name in (
-            "logical_transfer_bytes", "issued_copy_bytes", "dram_sector_bytes", "turnaround_service_bytes",
-            "realized_l2_hit_bytes", "realized_l2_miss_bytes",
-            "realized_hbm_delivered_bytes", "dram_bus_service_bytes",
-        ):
-            if name in delivered:
-                object.__setattr__(self, name, delivered[name])
+    def snapshot(self) -> FusedRegionSummary:
+        return self
+
+    def with_obligations(
+        self, reads: tuple[TensorRangeObligation, ...], writes: tuple[TensorRangeObligation, ...],
+    ) -> FusedRegionSummary:
+        delivery = replace(self.current_delivery, read_obligations=reads, write_obligations=writes)
+        return replace(self, delivery=delivery)
+
+    def _record_delivery(
+        self, delivered: Mapping[str, int | float | Fraction],
+        reads: tuple[TensorRangeObligation, ...], writes: tuple[TensorRangeObligation, ...],
+    ) -> FusedRegionSummary:
+        """Return a new summary for the completed invocation."""
+        previous = self.delivery
+        return replace(self, delivery=FusedRegionDelivery(
+            read_obligations=reads,
+            write_obligations=writes,
+            logical_transfer_bytes=int(delivered.get("logical_transfer_bytes", previous.logical_transfer_bytes)),
+            issued_copy_bytes=int(delivered.get("issued_copy_bytes", previous.issued_copy_bytes)),
+            dram_sector_bytes=int(delivered.get("dram_sector_bytes", previous.dram_sector_bytes)),
+            turnaround_service_bytes=Fraction(delivered.get("turnaround_service_bytes", previous.turnaround_service_bytes)),
+            realized_l2_hit_bytes=int(delivered.get("realized_l2_hit_bytes", previous.realized_l2_hit_bytes)),
+            realized_l2_miss_bytes=int(delivered.get("realized_l2_miss_bytes", previous.realized_l2_miss_bytes)),
+            realized_hbm_delivered_bytes=(
+                Slot.of(float(delivered["realized_hbm_delivered_bytes"]))
+                if "realized_hbm_delivered_bytes" in delivered else previous.realized_hbm_delivered_bytes
+            ),
+            dram_bus_service_bytes=(
+                Slot.of(float(delivered["dram_bus_service_bytes"]))
+                if "dram_bus_service_bytes" in delivered else previous.dram_bus_service_bytes
+            ),
+        ))
+
+    def wire_fields(self, encode: WireEncoder) -> JsonObject:
+        return {
+            "tier": encode(self.tier),
+            "region_id": encode(self.region_id),
+            "op_ids": encode(self.op_ids),
+            "semantic_work": encode(self.semantic_work),
+            "issued_cube_flops_by_dtype": encode(self.issued_cube_flops_by_dtype),
+            "vector_ops_by_pipe": encode(self.vector_ops_by_pipe),
+            "comm_wire_bytes_by_link": encode(self.comm_wire_bytes_by_link),
+            "stars_launch_count": encode(self.stars_launch_count),
+            "aicpu_metadata_ms": encode(self.aicpu_metadata_ms),
+            "sram_peaks_bytes": encode(self.sram_peaks_bytes),
+            "spec": encode(self.spec),
+            "feasibility": encode(self.feasibility),
+            "read_obligations": encode(self.read_obligations),
+            "write_obligations": encode(self.write_obligations),
+            "logical_transfer_bytes": encode(self.logical_transfer_bytes),
+            "issued_copy_bytes": encode(self.issued_copy_bytes),
+            "dram_sector_bytes": encode(self.dram_sector_bytes),
+            "turnaround_service_bytes": encode(self.turnaround_service_bytes),
+            "realized_l2_hit_bytes": encode(self.realized_l2_hit_bytes),
+            "realized_hbm_delivered_bytes": encode(self.realized_hbm_delivered_bytes),
+            "realized_l2_miss_bytes": encode(self.realized_l2_miss_bytes),
+            "dram_bus_service_bytes": encode(self.dram_bus_service_bytes),
+        }
+
+
+class TemplateProgram(Protocol):
+    def start(self, engine: ProgramRuntime, name: str, ready: Event, *, owner: str = "") -> Event: ...
 
 
 @dataclass(frozen=True, slots=True)
 class TemplateLoweringResult:
-    program: KernelProgram
+    program: TemplateProgram
     summary: FusedRegionSummary
     stages_count: int
 
@@ -590,7 +831,7 @@ class TemplateLoweringResult:
         return self.summary.l2_miss_bytes
 
 
-def _strict_int(value: object, code: str, *, minimum: int = 0) -> int:
+def _strict_int(value: int, code: str, *, minimum: int = 0) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
         raise ModelingError(f"{code}:{value!r}")
     return int(value)
@@ -618,8 +859,8 @@ class UbAdmissionReceipt:
     def __post_init__(self) -> None:
         if not isinstance(self.region_id, str) or not self.region_id.strip():
             raise ModelingError("ub_admission_region_id_required")
-        if self.soc_arch not in SOC_ARCHS:
-            raise ModelingError(f"ub_admission_soc_arch_invalid:{self.soc_arch!r}")
+        # An admission receipt remains readable after the issuing catalog is unregistered.
+        validate_soc_arch(self.soc_arch, "ub_admission_soc_arch_invalid")
         if self.tier_kind not in LOWERING_TIER_KINDS:
             raise ModelingError(f"ub_admission_tier_kind_invalid:{self.tier_kind!r}")
         if not isinstance(self.algorithm, str) or not self.algorithm.strip():
@@ -646,8 +887,8 @@ class UbAdmissionReceipt:
     def headroom_bytes(self) -> int:
         return self.ub_wall_bytes - self.peak_ub_bytes
 
-    def to_dict(self) -> dict:
-        return asdict(self)
+    def to_dict(self) -> JsonObject:
+        return wire_mapping(project_json(self), type(self).__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -657,10 +898,10 @@ class TierLoweringOutcome:
     tier_kind: LoweringTierKind
     backend_target: str
     admitted: bool
-    step_ns: int | None
+    step_ns: Slot[int]
     lowering_id: str = ""
     lowering_sha256: str = ""
-    ub_receipt: UbAdmissionReceipt | None = None
+    ub_receipt: Slot[UbAdmissionReceipt] = EMPTY_SLOT
     rejection_reason: str = ""
 
     def __post_init__(self) -> None:
@@ -670,95 +911,137 @@ class TierLoweringOutcome:
             raise ModelingError("tier_lowering_outcome_backend_required")
         if not isinstance(self.admitted, bool):
             raise ModelingError("tier_lowering_outcome_admitted_invalid")
-        if self.ub_receipt is not None:
-            if not isinstance(self.ub_receipt, UbAdmissionReceipt):
+        if self.ub_receipt.present:
+            if not isinstance(self.ub_receipt.value, UbAdmissionReceipt):
                 raise ModelingError("tier_lowering_outcome_ub_receipt_invalid")
-            if self.ub_receipt.tier_kind != self.tier_kind:
+            if self.ub_receipt.value.tier_kind != self.tier_kind:
                 raise ModelingError(
-                    f"tier_lowering_outcome_ub_tier_mismatch:{self.ub_receipt.tier_kind}!={self.tier_kind}"
+                    f"tier_lowering_outcome_ub_tier_mismatch:{self.ub_receipt.value.tier_kind}!={self.tier_kind}"
                 )
         if self.admitted:
-            _strict_int(self.step_ns, "tier_lowering_outcome_step_ns_required", minimum=0)
-            if self.ub_receipt is not None and not self.ub_receipt.admitted:
+            if not self.step_ns.present:
+                raise ModelingError("tier_lowering_outcome_step_ns_required:None")
+            _strict_int(self.step_ns.value, "tier_lowering_outcome_step_ns_required", minimum=0)
+            if self.ub_receipt.present and not self.ub_receipt.value.admitted:
                 raise ModelingError("tier_lowering_outcome_admitted_with_rejected_ub")
         else:
-            if self.step_ns is not None:
-                _strict_int(self.step_ns, "tier_lowering_outcome_step_ns_invalid", minimum=0)
+            if self.step_ns.present:
+                _strict_int(self.step_ns.value, "tier_lowering_outcome_step_ns_invalid", minimum=0)
             if not isinstance(self.rejection_reason, str) or not self.rejection_reason.strip():
                 raise ModelingError("tier_lowering_outcome_rejection_reason_required")
 
-    def to_dict(self) -> dict:
-        return asdict(self)
+    def wire_fields(self, encode: WireEncoder) -> JsonObject:
+        return {
+            "tier_kind": encode(self.tier_kind),
+            "backend_target": encode(self.backend_target),
+            "admitted": encode(self.admitted),
+            "step_ns": encode(self.step_ns),
+            "lowering_id": encode(self.lowering_id),
+            "lowering_sha256": encode(self.lowering_sha256),
+            "ub_receipt": encode(self.ub_receipt),
+            "rejection_reason": encode(self.rejection_reason),
+        }
+
+    def to_dict(self) -> JsonObject:
+        return self.wire_fields(project_json)
 
 
 @dataclass(frozen=True, slots=True)
-class DualTierLoweringReceipt:
+class _DualTierLoweringReceiptFields:
     """Combined receipt across independent shipping/synthesis tier trials selecting strict min ns."""
 
     region_id: str
     predecessor_step_ns: int
     tier_outcomes: tuple[TierLoweringOutcome, ...]
-    best_feasible_tier: LoweringTierKind | None = None
+    best_feasible_tier: Slot[LoweringTierKind] = EMPTY_SLOT
     best_lowering_id: str = ""
     best_lowering_sha256: str = ""
-    best_step_ns: int | None = None
+    best_step_ns: Slot[int] = EMPTY_SLOT
 
-    def __post_init__(self) -> None:
-        if not isinstance(self.region_id, str) or not self.region_id.strip():
+
+class DualTierLoweringReceipt(_DualTierLoweringReceiptFields):
+    __slots__ = ()
+
+    def __init__(
+        self, region_id: str, predecessor_step_ns: int, tier_outcomes: Sequence[TierLoweringOutcome],
+        best_feasible_tier: Slot[LoweringTierKind] = EMPTY_SLOT,
+        best_lowering_id: str = "", best_lowering_sha256: str = "",
+        best_step_ns: Slot[int] = EMPTY_SLOT,
+    ) -> None:
+        if not region_id.strip():
             raise ModelingError("dual_tier_receipt_region_id_required")
-        _strict_int(self.predecessor_step_ns, "dual_tier_receipt_predecessor_ns_invalid", minimum=0)
-        outcomes = tuple(self.tier_outcomes)
-        if not outcomes or not all(isinstance(o, TierLoweringOutcome) for o in outcomes):
+        _strict_int(predecessor_step_ns, "dual_tier_receipt_predecessor_ns_invalid", minimum=0)
+        outcomes = tuple(tier_outcomes)
+        if not outcomes or not all(isinstance(outcome, TierLoweringOutcome) for outcome in outcomes):
             raise ModelingError("dual_tier_receipt_outcomes_invalid")
-        if len({o.tier_kind for o in outcomes}) != len(outcomes):
+        if len({outcome.tier_kind for outcome in outcomes}) != len(outcomes):
             raise ModelingError("dual_tier_receipt_duplicate_tier_kind")
         for outcome in outcomes:
-            if outcome.ub_receipt is not None and outcome.ub_receipt.region_id != self.region_id:
+            if outcome.ub_receipt.present and outcome.ub_receipt.value.region_id != region_id:
                 raise ModelingError(
-                    f"dual_tier_receipt_ub_region_mismatch:{outcome.ub_receipt.region_id}!={self.region_id}"
+                    f"dual_tier_receipt_ub_region_mismatch:{outcome.ub_receipt.value.region_id}!={region_id}"
                 )
-        object.__setattr__(self, "tier_outcomes", outcomes)
-        admitted = [o for o in outcomes if o.admitted]
+        admitted = [outcome for outcome in outcomes if outcome.admitted]
         if not admitted:
-            if (
-                self.best_feasible_tier is not None
-                or self.best_step_ns is not None
-                or bool(self.best_lowering_id)
-                or bool(self.best_lowering_sha256)
-            ):
+            if best_feasible_tier.present or best_step_ns.present or best_lowering_id or best_lowering_sha256:
                 raise ModelingError("dual_tier_receipt_best_forbidden_when_none_admitted")
-            return
-        min_ns = min(int(o.step_ns) for o in admitted if o.step_ns is not None)
-        if self.best_feasible_tier is None:
-            best = min(admitted, key=lambda item: int(item.step_ns if item.step_ns is not None else 0))
-            object.__setattr__(self, "best_feasible_tier", best.tier_kind)
-            object.__setattr__(self, "best_lowering_id", best.lowering_id)
-            object.__setattr__(self, "best_lowering_sha256", best.lowering_sha256)
-            object.__setattr__(self, "best_step_ns", best.step_ns)
-            return
-        matched = next((o for o in admitted if o.tier_kind == self.best_feasible_tier), None)
-        if matched is None:
-            raise ModelingError(f"dual_tier_receipt_selected_tier_not_admitted:{self.best_feasible_tier}")
-        best_ns = _strict_int(self.best_step_ns, "dual_tier_receipt_best_step_ns_required", minimum=0)
-        if best_ns != matched.step_ns or best_ns > min_ns:
-            raise ModelingError(
-                f"dual_tier_receipt_best_step_ns_not_minimal:selected={best_ns}:matched={matched.step_ns}:min={min_ns}"
-            )
-        if self.best_lowering_id and self.best_lowering_id != matched.lowering_id:
-            raise ModelingError("dual_tier_receipt_lowering_id_mismatch")
-        if self.best_lowering_sha256 and self.best_lowering_sha256 != matched.lowering_sha256:
-            raise ModelingError("dual_tier_receipt_lowering_sha256_mismatch")
+        else:
+            def duration(outcome: TierLoweringOutcome) -> int:
+                return outcome.step_ns.value
 
-    def to_dict(self) -> dict:
-        return asdict(self)
+            best = min(admitted, key=duration)
+            if not best_feasible_tier.present:
+                best_feasible_tier = Slot.of(best.tier_kind)
+                best_lowering_id = best.lowering_id
+                best_lowering_sha256 = best.lowering_sha256
+                best_step_ns = best.step_ns
+            else:
+                matched = next((outcome for outcome in admitted if outcome.tier_kind == best_feasible_tier.value), None)
+                if matched is None:
+                    raise ModelingError(f"dual_tier_receipt_selected_tier_not_admitted:{best_feasible_tier.value}")
+                if not best_step_ns.present:
+                    raise ModelingError("dual_tier_receipt_best_step_ns_required:None")
+                best_ns = _strict_int(best_step_ns.value, "dual_tier_receipt_best_step_ns_required", minimum=0)
+                if best_ns != matched.step_ns.value or best_ns > best.step_ns.value:
+                    raise ModelingError(
+                        f"dual_tier_receipt_best_step_ns_not_minimal:"
+                        f"selected={best_ns}:matched={matched.step_ns.value}:min={best.step_ns.value}"
+                    )
+                if best_lowering_id and best_lowering_id != matched.lowering_id:
+                    raise ModelingError("dual_tier_receipt_lowering_id_mismatch")
+                if best_lowering_sha256 and best_lowering_sha256 != matched.lowering_sha256:
+                    raise ModelingError("dual_tier_receipt_lowering_sha256_mismatch")
+        super().__init__(region_id, predecessor_step_ns, outcomes, best_feasible_tier,
+                         best_lowering_id, best_lowering_sha256, best_step_ns)
+
+    def wire_fields(self, encode: WireEncoder) -> JsonObject:
+        return {
+            "region_id": encode(self.region_id),
+            "predecessor_step_ns": encode(self.predecessor_step_ns),
+            "tier_outcomes": encode(self.tier_outcomes),
+            "best_feasible_tier": encode(self.best_feasible_tier),
+            "best_lowering_id": encode(self.best_lowering_id),
+            "best_lowering_sha256": encode(self.best_lowering_sha256),
+            "best_step_ns": encode(self.best_step_ns),
+        }
+
+    def to_dict(self) -> JsonObject:
+        return self.wire_fields(project_json)
 
 
-def _obligation_runs(entry):
+def _obligation_runs(entry: TensorRangeObligation) -> Iterator[AddressRun]:
     yield from (_range_run(lo, hi) for lo, hi in entry.ranges)
     yield from entry.address_runs
 
 
-def _entry_with_runs(entry, runs, **updates):
+class _ObligationUpdates(TypedDict, total=False):
+    initial_residency: Literal["hbm_cold", "l2_warm", "onchip_resident"]
+    required_final_visibility: Literal["owner", "die", "device", "host"]
+
+
+def _entry_with_runs(
+    entry: TensorRangeObligation, runs: Iterable[AddressRun], **updates: Unpack[_ObligationUpdates],
+) -> TensorRangeObligation:
     ranges, address_runs = [], []
     for run in _coalesce_runs(runs):
         if run.rows == 1 or run.stride_bytes <= run.row_bytes:
@@ -768,7 +1051,7 @@ def _entry_with_runs(entry, runs, **updates):
     return replace(entry, ranges=_merge_byte_intervals(ranges), address_runs=tuple(address_runs), **updates)
 
 
-def _logical_obligation(pattern):
+def _logical_obligation(pattern: MemoryAccessPattern) -> LookupResult[TensorRangeObligation]:
     ranges, runs = [], []
     for run in pattern.runs.runs:
         if not run.rows or not run.row_bytes:
@@ -778,18 +1061,21 @@ def _logical_obligation(pattern):
         else:
             runs.append(run)
     if ranges or runs:
-        return TensorRangeObligation(
+        return LookupResult.hit(TensorRangeObligation(
             pattern.die, pattern.tensor_id, pattern.version, _merge_byte_intervals(ranges),
             "hbm_cold", pattern.visibility.scope, tuple(runs),
-        )
+        ))
+    return LookupResult.miss()
 
 
-def _split_entry_residency(entry, resident: SectorCoverage):
+def _split_entry_residency(
+    entry: TensorRangeObligation, resident: SectorCoverage,
+) -> Iterator[TensorRangeObligation]:
     if resident.empty:
         yield entry
         return
     data, masks = tuple(_obligation_runs(entry)), tuple(_coverage_runs(resident))
-    groups = defaultdict(list)
+    groups: defaultdict[bool, list[AddressRun]] = defaultdict(list)
     for state, run in _residency_runs(data, masks):
         groups[state].append(run)
     for warm, runs in groups.items():
@@ -799,20 +1085,20 @@ def _split_entry_residency(entry, resident: SectorCoverage):
 def _union_obligations(
     obligations: Iterable[TensorRangeObligation],
 ) -> tuple[TensorRangeObligation, ...]:
-    grouped = defaultdict(list)
+    grouped: defaultdict[tuple[int, str, int], list[TensorRangeObligation]] = defaultdict(list)
     for obligation in obligations:
         grouped[obligation.die, obligation.allocation_id, obligation.tensor_version].append(obligation)
-    visibility = ("owner", "die", "device", "host")
-    residency = ("hbm_cold", "l2_warm", "onchip_resident")
+    visibility: tuple[Literal["owner", "die", "device", "host"], ...] = ("owner", "die", "device", "host")
+    residency: tuple[Literal["hbm_cold", "l2_warm", "onchip_resident"], ...] = ("hbm_cold", "l2_warm", "onchip_resident")
 
-    def classify(labels):
-        return min(r for r, _ in labels), max(v for _, v in labels)
+    def classify(labels: Iterable[tuple[int, int]]) -> Slot[tuple[int, int]]:
+        return Slot.of((min(r for r, _ in labels), max(v for _, v in labels)))
 
     result = []
     for _, entries in sorted(grouped.items()):
         if all((e.initial_residency, e.required_final_visibility) ==
                (entries[0].initial_residency, entries[0].required_final_visibility) for e in entries):
-            runs = tuple(dict.fromkeys(run for entry in entries for run in _obligation_runs(entry)))
+            runs = tuple(dict.fromkeys((run for entry in entries for run in _obligation_runs(entry)), False))
             periodic = tuple(run for run in runs if run.rows > 1 and run.stride_bytes > run.row_bytes)
             period = lcm(*(run.stride_bytes for run in periodic))
             if len(runs) == 1 or any(min(run.rows, period // run.stride_bytes) > _MAX_EXPLICIT_SECTOR_INTERVALS
@@ -825,7 +1111,7 @@ def _union_obligations(
             (run, (residency.index(entry.initial_residency), visibility.index(entry.required_final_visibility)))
             for entry in entries for run in _obligation_runs(entry)
         )
-        merged = defaultdict(list)
+        merged: defaultdict[tuple[int, int], list[AddressRun]] = defaultdict(list)
         for state, run in _partition_runs(tagged, classify):
             merged[state].append(run)
         result.extend(_entry_with_runs(entries[0], runs, initial_residency=residency[r],
@@ -837,7 +1123,9 @@ def compose_step_obligations(
     summaries: Iterable[FusedRegionSummary],
 ) -> tuple[tuple[TensorRangeObligation, ...], tuple[TensorRangeObligation, ...]]:
     """Return canonical compulsory step reads and live-out writes, respectively."""
-    produced, reads, writes = {}, [], []
+    produced: _ProducedRuns = {}
+    reads: list[TensorRangeObligation] = []
+    writes: list[TensorRangeObligation] = []
     for summary in summaries:
         reads.extend(entry for entry in _external_reads(summary.read_obligations, produced)
                      if entry.initial_residency == "hbm_cold")
@@ -846,7 +1134,12 @@ def compose_step_obligations(
     return _union_obligations(reads), _union_obligations(writes)
 
 
-def _external_reads(reads, produced):
+_ProducedRuns = dict[tuple[int, str, int], set[AddressRun]]
+
+
+def _external_reads(
+    reads: Iterable[TensorRangeObligation], produced: _ProducedRuns,
+) -> Iterator[TensorRangeObligation]:
     for entry in reads:
         key = entry.die, entry.allocation_id, entry.tensor_version
         if not (written := produced.get(key)):
@@ -855,26 +1148,33 @@ def _external_reads(reads, produced):
         tagged = [(run, True) for run in _obligation_runs(entry)]
         tagged.extend((run, False) for run in written)
         runs = tuple(run for _, run in _partition_runs(
-            tagged, lambda labels: True if True in labels and False not in labels else None,
+            tagged, lambda labels: Slot.of(True) if True in labels and False not in labels else EMPTY_SLOT,
         ))
         if runs:
             yield _entry_with_runs(entry, runs)
 
 
-def _record_produced(produced, writes):
+def _record_produced(produced: _ProducedRuns, writes: Iterable[TensorRangeObligation]) -> None:
     for entry in writes:
         key = entry.die, entry.allocation_id, entry.tensor_version
         produced.setdefault(key, set()).update(_obligation_runs(entry))
 
 
-def _topological(parents, message):
+_Node = TypeVar("_Node")
+
+
+def _topological(parents: Mapping[_Node, Iterable[_Node]], message: str) -> tuple[_Node, ...]:
     try:
         return tuple(TopologicalSorter(parents).static_order())
     except CycleError as exc:
         raise ModelingError(message) from exc
 
 
-def _region_order(op_ids, dependencies, barriers, edge_routes, waits, numerics, views):
+def _region_order(
+    op_ids: Sequence[str], dependencies: Mapping[str, Iterable[str]], barriers: Iterable[str],
+    edge_routes: Sequence[EdgeRouteBinding], waits: Sequence[tuple[str, str]],
+    numerics: Mapping[str, tuple[str, str]], views: Mapping[str, tuple[str, int, int]],
+) -> tuple[tuple[str, ...], dict[str, set[str]]]:
     selected = set(op_ids)
     if not selected or len(selected) != len(op_ids) or not selected <= dependencies.keys():
         raise ModelingError("fuse_region_op_ids_invalid")
@@ -883,7 +1183,7 @@ def _region_order(op_ids, dependencies, barriers, edge_routes, waits, numerics, 
     if any(parent not in dependencies for parents in dependencies.values() for parent in parents):
         raise ModelingError("fuse_region_graph_parent_unknown")
     order = _topological(dependencies, "fuse_region_graph_cycle")
-    escaped = set()
+    escaped: set[str] = set()
     for name in order:
         if name in selected:
             if escaped.intersection(dependencies[name]):
@@ -911,7 +1211,7 @@ def _region_order(op_ids, dependencies, barriers, edge_routes, waits, numerics, 
     if not numerics.keys() <= selected or any(before != after for before, after in numerics.values()):
         raise ModelingError("fuse_region_numerical_equivalence_failed")
 
-    def precedes(earlier, later):
+    def precedes(earlier: str, later: str) -> bool:
         pending = list(internal[later])
         visited = set()
         while pending:
@@ -954,7 +1254,7 @@ MXFP_BLOCK_GROUP = 32
 MATMUL_SHAPE_RANK = 3
 BindingState = Literal["bound_implementation", "unbound_formula_projection"]
 
-_FORMULA_DTYPE_BYTES: Mapping[str, float] = {
+_FORMULA_DTYPE_BYTES: Mapping[str, float] = MappingProxyType({
     "fp8_e4m3fn": 1.0,
     "fp8_e4m3": 1.0,
     "fp8_e5m2": 1.0,
@@ -965,8 +1265,8 @@ _FORMULA_DTYPE_BYTES: Mapping[str, float] = {
     "float16": 2.0,
     "float32": 4.0,
     "float64": 8.0,
-}
-_EQUATION_IDENT_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")
+})
+_EQUATION_IDENT_RE: re.Pattern[str] = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")
 _ROW_REDUCTION_FAMILIES = frozenset({
     "rmsnorm", "layernorm", "add_rmsnorm", "add_rmsnorm_quant", "rmsnorm_quant",
     "norm_gate", "l2norm", "softmax", "quantize", "dynamic_quant", "dynamic_mx_quant",
@@ -993,31 +1293,33 @@ def formula_elem_bytes(dtype: str) -> float:
 
 
 def _strip_op_prefix(op_id: str) -> str:
-    tail = str(op_id or "").split(".")[-1]
+    tail = op_id.rsplit(".", 1)[-1]
     return re.sub(r"[^A-Za-z0-9_]+", "_", tail).strip("_")
 
 
+_NON_ACTIVATION_PORTS = frozenset({"weight", "control", "barrier", "event"})
+
+
+def _tensor_port_name(entry: TensorGeometry, *, operand: bool) -> str:
+    port = entry.producer_port.value_or(entry.port) if operand else entry.port
+    return "output" if port.value == "out" else port.value
+
+
+def _tensor_port_version(entry: TensorGeometry) -> int:
+    version = entry.data_version.value_or(0)
+    return version if isinstance(version, int) else 0
+
+
 def _extract_op_operand_ports(op: OpSpec) -> list[tuple[str, str, int]]:
-    """Extract ordered ``(producer_id, port_name, version)`` activation operands preserving multiplicity."""
-    ports: list[tuple[str, str, int]] = []
-    meta = dict(op.metadata) if op.metadata else {}
-    for key in ("typed_inputs", "input_ports"):
-        raw = meta.get(key, ())
-        if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
-            for entry in raw:
-                if not isinstance(entry, Mapping):
-                    continue
-                if str(entry.get("role") or "").strip().lower() in {"weight", "control", "barrier", "event"}:
-                    continue
-                prod_id = entry.get("producer")
-                if isinstance(prod_id, str) and prod_id and prod_id != op.op_id:
-                    pname = str(entry.get("port") or entry.get("output") or entry.get("name") or "output")
-                    ver = int(entry.get("version", entry.get("state_version", 0)) or 0)
-                    ports.append((prod_id, "output" if pname == "out" else pname, ver))
-        if ports:
-            break
+    """Extract ordered activation operands preserving multiplicity."""
+    ports = [
+        (entry.producer.value.value, _tensor_port_name(entry, operand=True), _tensor_port_version(entry))
+        for entry in op.ports.tensor_inputs
+        if entry.port.value not in _NON_ACTIVATION_PORTS
+        and entry.producer.present and entry.producer.value.value != op.op_id
+    ]
     if not ports:
-        for dep, port in input_port_entries(op.metadata):
+        for dep, port in input_port_entries(op):
             if dep and dep != op.op_id:
                 pname = port.removeprefix(dep + ":")
                 if pname != "weight":
@@ -1033,17 +1335,15 @@ def _infer_op_symbolic_kind(op: OpSpec) -> tuple[str, bool, bool, str, tuple[tup
     """Classify ``op`` locally as ``(kind, is_matrix, is_row_red, activation, act_params)``."""
     fam = str(op.family or "").strip().lower()
     rec = str(op.recipe or "").strip().lower()
-    meta = dict(op.metadata) if op.metadata else {}
-    act = str(meta.get("activation") or "").strip().lower()
-    act_params_raw = meta.get("activation_params") or ()
-    if not act and isinstance(act_params_raw, Mapping):
-        act = str(act_params_raw.get("activation") or "").strip().lower()
-    act_params_iter = act_params_raw.items() if isinstance(act_params_raw, Mapping) else act_params_raw
-    act_params = tuple(
-        (str(k), float(v))
-        for k, v in act_params_iter
-        if isinstance(v, (int, float)) and not isinstance(v, bool)
-    )
+    act = op.execution.pointwise.activation.text_or("").strip().lower()
+    semantics = op.semantics.value if op.semantics.present else None
+    act_params: tuple[tuple[str, float], ...] = ()
+    if isinstance(semantics, NormPointwiseSemantics) and semantics.activation.kind != "none":
+        activation = semantics.activation
+        act = act or activation.kind
+        act_params = (("alpha", activation.alpha), ("beta", activation.beta))
+        if activation.clamp_limit.present:
+            act_params += (("clamp_limit", activation.clamp_limit.value),)
     has_flops = bool(op.matrix_flops) or float(op.flops or 0.0) > 0.0
     is_matrix = has_flops or fam in _MATMUL_FAMILIES
     is_row_red = (
@@ -1052,7 +1352,8 @@ def _infer_op_symbolic_kind(op: OpSpec) -> tuple[str, bool, bool, str, tuple[tup
     )
     if "megamoe" in fam or "megamoe" in rec:
         return "megamoe", True, True, act or "swiglu", act_params
-    if "gating" in fam and "topk" in rec:
+    if ((isinstance(semantics, MoeRoutingSemantics) and semantics.phase == "gate_select")
+            or ("gating" in fam and "topk" in rec)):
         return "moe_router_topk", False, True, act, act_params
     if fam in {"all_gather_matmul", "matmul_reduce_scatter", "allgather", "reduce_scatter"}:
         return fam, fam in {"all_gather_matmul", "matmul_reduce_scatter"}, False, act, act_params
@@ -1085,14 +1386,17 @@ def _format_megamoe_equation(
     shape_tag: str,
     param_txt: str,
     act_kind: str,
-    meta: Mapping[str, Any],
+    op: OpSpec,
 ) -> str:
-    ep = int(meta.get("ep", meta.get("ep_size", 1)) or 1)
-    has_ep = ep > 1 or bool(meta.get("all_to_all") or meta.get("ep_dispatch"))
-    comp_dt = str(meta.get("compute_dtype") or meta.get("weight_format") or meta.get("op_dtype") or "").strip()
-    act = act_kind or str(meta.get("activation") or "swiglu")
-    has_shared = bool(meta.get("has_shared_expert") or int(meta.get("shared_expert_intermediate", 0) or 0) > 0)
-    shared_inter = int(meta.get("shared_expert_intermediate", 0) or 0)
+    transport = op.execution.moe.megamoe_geometry
+    ep = op.sharding.ep.value_or(transport.value.world_size.value_or(1) if transport.present else 1)
+    has_ep = ep > 1 or op.sharding.collective.value_or("allreduce") in {"alltoall", "alltoallv"}
+    precision = op.precision_abi.value if op.precision_abi.present else None
+    comp_dt = op.quant.compute_format.text_or("") or op.quant.weight_format.text_or("") or (
+        (precision.compute_dtype or precision.weight_dtype) if precision is not None else ""
+    ) or (op.matrix_flops_typed[0].dtype.value if op.matrix_flops_typed else op.dtype)
+    act = act_kind or op.execution.pointwise.activation.value_or("swiglu")
+    has_shared = op.execution.moe.shared_owner.value_or(False)
     disp_step = f"h_disp = AllToAllDispatch({prev}, ep={ep})" if has_ep else f"h_disp = LocalTokenPermute({prev})"
     dt_tag = f" [{comp_dt}]" if comp_dt else ""
     gmm1 = f"u = GroupedMatMul(h_disp, W_gate_up^T{dt_tag})"
@@ -1100,8 +1404,7 @@ def _format_megamoe_equation(
     gmm2 = "y_loc = GroupedMatMul(a, W_down^T, scales=s)"
     comb_expr = "AllToAllCombine(y_loc, topk_w)" if has_ep else "LocalWeightedCombine(y_loc, topk_w)"
     if has_shared:
-        shared_tag = f", inter={shared_inter}" if shared_inter > 0 else ""
-        tail = f"y_routed = {comb_expr}; y_shared = SharedFFN({prev}{shared_tag}); {out} = y_routed + y_shared"
+        tail = f"y_routed = {comb_expr}; y_shared = SharedFFN({prev}); {out} = y_routed + y_shared"
     else:
         tail = f"{out} = {comb_expr}"
     return f"{disp_step}; {gmm1}; {act_step}; {gmm2}; {tail} [{shape_tag}, Persistent Megakernel]"
@@ -1111,18 +1414,27 @@ def _format_moe_gating_equation(
     prev: str,
     out: str,
     shape_tag: str,
-    meta: Mapping[str, Any],
+    op: OpSpec,
 ) -> str:
-    raw_mode = str(meta.get("router_mode") or meta.get("score_function") or "").strip().lower()
+    routing = op.execution.moe
+    semantics = op.semantics.value if op.semantics.present else None
+    selector, law = (semantics.id_selector, semantics.weight_law) if isinstance(semantics, MoeRoutingSemantics) else (None, None)
+    groups = routing.groups.value_or(0)
+    group_topk = routing.group_topk.value_or(0)
+    if isinstance(selector, GroupedTopkScoreSelector):
+        groups, group_topk = selector.num_expert_groups, selector.topk_group
+    raw_mode: str
+    if isinstance(selector, (TopkScoreSelector, GroupedTopkScoreSelector)):
+        raw_mode, selector_bias = selector.score_fn, selector.use_correction_bias
+    else:
+        raw_mode, selector_bias = routing.score_function.text_or("").strip().lower(), False
     score_fn = raw_mode if raw_mode in {"softmax", "sigmoid"} else "softmax/sigmoid"
-    noaux = bool(meta.get("noaux_tc"))
-    groups = int(meta.get("groups", 0) or 0)
-    group_topk = int(meta.get("group_topk", 0) or 0)
-    top_k = int(meta.get("top_k", 0) or 0)
-    has_bias = bool(meta.get("correction_bias") or meta.get("bias") or noaux)
-    norm_topk = meta.get("norm_topk")
-    scale = meta.get("routed_scaling_factor")
-    sel_name = "group_limited_topk" if (noaux or groups > 1) else "TopK"
+    top_k = selector.top_k if selector is not None else routing.top_k.value_or(0)
+    noaux = routing.noaux_tc.value_or(False)
+    has_bias = noaux or routing.correction_bias_elements.value_or(0) > 0 or selector_bias
+    norm_topk = Slot.of(law.renormalize_selected) if isinstance(law, ExpertLogitWeightLaw) else routing.renorm
+    scale = Slot.of(law.routed_scaling_factor) if isinstance(law, ExpertLogitWeightLaw) else routing.routed_scaling_factor
+    sel_name = "group_limited_topk" if noaux or groups > 1 else "TopK"
     score_expr = f"{score_fn}({prev})"
     if has_bias:
         score_expr = f"{score_expr} + e_bias"
@@ -1133,17 +1445,16 @@ def _format_moe_gating_equation(
         extras.append(f"groups={groups}")
     if group_topk > 0:
         extras.append(f"group_topk={group_topk}")
-    if norm_topk is not None:
-        extras.append(f"norm={bool(norm_topk)}")
-    if scale is not None and float(scale) != 1.0:
-        extras.append(f"scale={float(scale):g}")
+    if norm_topk.present:
+        extras.append(f"norm={norm_topk.value}")
+    if scale.present and scale.value != 1.0:
+        extras.append(f"scale={scale.value:g}")
     extra_txt = (", " + ", ".join(extras)) if extras else ""
     return f"{out}, topk_ids = {sel_name}({score_expr}{extra_txt}) [{shape_tag}, UB FP32]"
 
 
 def _format_dag_equation(
-    op_id: str,
-    shape: Sequence[int],
+    op: OpSpec,
     kind: str,
     input_syms: Sequence[str],
     out_sym: str,
@@ -1153,25 +1464,23 @@ def _format_dag_equation(
     activation_params: Sequence[tuple[str, float]] = (),
     group_size: int = 0,
     collective_axis: str = "",
-    op_meta: Mapping[str, Any] | None = None,
 ) -> str:
     prev = input_syms[0] if input_syms else "x"
     rhs_second = input_syms[1] if len(input_syms) > 1 else ""
     all_args = ", ".join(input_syms) if input_syms else "x"
     out = out_sym
-    meta = op_meta or {}
     gs = group_size or MXFP_BLOCK_GROUP
-    shape_tag = "x".join(str(d) for d in shape) if shape else "?"
+    shape_tag = "x".join(str(d) for d in op.local_shape) if op.local_shape else "?"
     param_txt = (
         "; " + ", ".join(f"{pk}={pv:g}" for pk, pv in activation_params)
         if activation_params else ""
     )
-    w_tag = _strip_op_prefix(op_id)
+    w_tag = _strip_op_prefix(op.op_id)
     w_sym = f"W_{w_tag}" if w_tag else "W"
     if kind == "megamoe":
-        return _format_megamoe_equation(prev, out, shape_tag, param_txt, activation_kind, meta)
+        return _format_megamoe_equation(prev, out, shape_tag, param_txt, activation_kind, op)
     if kind == "moe_router_topk":
-        return _format_moe_gating_equation(prev, out, shape_tag, meta)
+        return _format_moe_gating_equation(prev, out, shape_tag, op)
     eq_map = {
         "view_copy": f"{out} = strided_view({prev}) [zero-copy metadata elision]",
         "grouped_matmul": f"{out} = GroupedMatMul({prev}, {w_sym}_e^T) [{shape_tag}, L0C FP32]",
@@ -1246,14 +1555,14 @@ class PipeStageSpec:
     name: str
     pipe_kind: Literal["cube", "vector", "link"]
     share: float = 1.0
-    after: tuple[str, ...] = ()
+    after: tuple[str, ...] = field(default_factory=tuple)
     row_reduction: bool = False
     fixpipe_share: float = 0.0
 
 
 def _condense_pipe_nodes(
     elem_nodes: Sequence[tuple[str, Literal["cube", "vector", "link"], float, bool, tuple[str, ...]]],
-    fixpipe_by_id: Mapping[str, float] | None = None,
+    fixpipe_by_id: Mapping[str, float] = MappingProxyType({}),
 ) -> tuple[PipeStageSpec, ...]:
     """Condense elementary pipe DAG without merging nodes whose dependency/consumer sets differ."""
     if not elem_nodes:
@@ -1261,7 +1570,7 @@ def _condense_pipe_nodes(
     fp_map = fixpipe_by_id or {}
     node_ids = {eid for eid, _, _, _, _ in elem_nodes}
     preds_by_id: dict[str, tuple[str, ...]] = {
-        eid: tuple(dict.fromkeys(p for p in preds if p in node_ids and p != eid))
+        eid: tuple(dict.fromkeys((p for p in preds if p in node_ids and p != eid), False))
         for eid, _, _, _, preds in elem_nodes
     }
     succs_by_id: dict[str, list[str]] = {eid: [] for eid in node_ids}
@@ -1320,7 +1629,10 @@ def _condense_pipe_nodes(
                 group_preds[gk].append(pgk)
 
     kind_rank = {"link": 0, "vector": 1, "cube": 2}
-    group_order.sort(key=lambda item: (item[0], kind_rank[item[1]], group_first_pos[item]))
+    def group_sort_key(item: GroupKey) -> tuple[int, int, int]:
+        return item[0], kind_rank[item[1]], group_first_pos[item]
+
+    group_order.sort(key=group_sort_key)
     counts_by_kind: dict[str, int] = defaultdict(int)
     for gk in group_order:
         counts_by_kind[gk[1]] += 1
@@ -1370,8 +1682,8 @@ def _derive_pipe_stages_from_ops(ops: Sequence[OpSpec]) -> tuple[PipeStageSpec, 
 
     for op in ordered:
         ports = _extract_op_operand_ports(op)
-        int_preds = tuple(dict.fromkeys(p[0] for p in ports if p[0] in member_ids))
-        pred_eids = tuple(dict.fromkeys(eid for pid in int_preds for eid in exit_eid.get(pid, ())))
+        int_preds = tuple(dict.fromkeys((p[0] for p in ports if p[0] in member_ids), False))
+        pred_eids = tuple(dict.fromkeys((eid for pid in int_preds for eid in exit_eid.get(pid, ())), False))
         fam = str(op.family or "").strip().lower()
         _, is_matrix, is_red, _, _ = _infer_op_symbolic_kind(op)
         cube_w = sum(float(fl) for _, fl in op.matrix_flops) if op.matrix_flops else float(op.flops or 0.0)
@@ -1441,14 +1753,14 @@ def _derive_pipe_stages_from_equations(
             pkind = "vector"
         if (pkind == "cube" and not has_cube) or (pkind == "vector" and not has_vector) or (pkind == "link" and not has_link):
             continue
-        rhs_idents = _EQUATION_IDENT_RE.findall(rhs_txt)
-        preds = tuple(dict.fromkeys(producer_by_sym[tok] for tok in rhs_idents if tok in producer_by_sym))
+        rhs_idents = (match.group() for match in _EQUATION_IDENT_RE.finditer(rhs_txt))
+        preds = tuple(dict.fromkeys((producer_by_sym[tok] for tok in rhs_idents if tok in producer_by_sym), False))
         eid = f"eq:{idx}"
         is_red = pkind == "vector" and (row_reduction or any(t in rhs_low for t in ("norm", "softmax", "quant")))
         elem_nodes.append((eid, pkind, 1.0, is_red, preds))
         if sep:
-            for sym in _EQUATION_IDENT_RE.findall(lhs):
-                producer_by_sym[sym] = eid
+            for match in _EQUATION_IDENT_RE.finditer(lhs):
+                producer_by_sym[match.group()] = eid
     return _condense_pipe_nodes(elem_nodes)
 
 
@@ -1468,44 +1780,42 @@ def _op_output_shape(op: OpSpec, is_matrix: bool) -> tuple[int, ...]:
     return tuple(int(d) for d in op.local_shape)
 
 
-def _resolve_op_input_dtype(op: OpSpec, meta: Mapping[str, Any] | None = None) -> str:
-    """Resolve activation input dtype honoring canonical ``TensorPrecisionABI`` first."""
-    m = meta if meta is not None else (dict(op.metadata) if op.metadata else {})
-    abi = getattr(op, "precision_abi", None)
-    return str(
-        (getattr(abi, "input_dtype", "") if abi is not None else "")
-        or m.get("activation_format")
-        or m.get("input_format")
-        or m.get("input_dtype")
+def _resolve_op_input_dtype(op: OpSpec) -> str:
+    """Resolve the input dtype from the bound ABI or typed quantization."""
+    abi = op.precision_abi.value if op.precision_abi.present else None
+    quant = op.quant
+    return (
+        (abi.input_dtype if abi is not None else "")
+        or (quant.activation_format.value.value if quant.activation_format.present else "")
+        or quant.input_format.text_or("")
+        or (quant.input_dtype.value.value if quant.input_dtype.present else "")
         or op.dtype
     )
 
 
-def _resolve_op_output_dtype(op: OpSpec, meta: Mapping[str, Any] | None = None) -> str:
-    """Resolve primary output dtype honoring canonical ``TensorPrecisionABI`` first."""
-    m = meta if meta is not None else (dict(op.metadata) if op.metadata else {})
-    abi = getattr(op, "precision_abi", None)
-    return str(
-        (getattr(abi, "output_dtype", "") if abi is not None else "")
-        or m.get("output_format")
-        or m.get("output_dtype")
-        or m.get("payload_dtype")
+def _resolve_op_output_dtype(op: OpSpec) -> str:
+    """Resolve the output dtype from the bound ABI or typed quantization."""
+    abi = op.precision_abi.value if op.precision_abi.present else None
+    quant = op.quant
+    return (
+        (abi.output_dtype if abi is not None else "")
+        or quant.output_format.text_or("")
+        or (quant.output_dtype.value.value if quant.output_dtype.present else "")
+        or (quant.payload_dtype.value.value if quant.payload_dtype.present else "")
         or op.dtype
     )
 
 
 def _shape_from_dims_or_bytes(
-    raw_shape: Any,
+    raw_shape: tuple[int, ...],
     raw_bytes: float,
     dtype: str,
     *,
     fallback_rows: int = 0,
     fallback_cols: int = 0,
 ) -> tuple[int, ...]:
-    if isinstance(raw_shape, Sequence) and not isinstance(raw_shape, (str, bytes)):
-        dims = tuple(int(d) for d in raw_shape if isinstance(d, int) and not isinstance(d, bool) and d > 0)
-        if dims and len(dims) == len(raw_shape):
-            return dims
+    if raw_shape and all(type(dim) is int and dim > 0 for dim in raw_shape):
+        return raw_shape
     if raw_bytes > 0.0:
         elems = max(1, round(raw_bytes / formula_elem_bytes(dtype)))
         if fallback_rows > 0 and fallback_cols > 0 and fallback_rows * fallback_cols == elems:
@@ -1514,54 +1824,30 @@ def _shape_from_dims_or_bytes(
     return ()
 
 
-def _typed_input_entry(
-    op: OpSpec, prod_id: str, pname: str, ver: int,
-) -> Mapping[str, Any] | None:
-    """Return matching ``typed_inputs`` / ``input_ports`` descriptor for an operand edge."""
-    meta = dict(op.metadata) if op.metadata else {}
-    for key in ("typed_inputs", "input_ports"):
-        raw = meta.get(key, ())
-        if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
-            continue
-        for entry in raw:
-            if not isinstance(entry, Mapping):
-                continue
-            if str(entry.get("role") or "").strip().lower() in {"weight", "control", "barrier", "event"}:
-                continue
-            ep = entry.get("producer")
-            if isinstance(ep, str) and ep == prod_id:
-                raw_name = str(entry.get("port") or entry.get("output") or entry.get("name") or "output")
-                norm_name = "output" if raw_name == "out" else raw_name
-                e_ver = int(entry.get("version", entry.get("state_version", 0)) or 0)
-                if norm_name == pname and e_ver == ver:
-                    return entry
-    return None
+def _typed_input_entry(op: OpSpec, prod_id: str, pname: str, ver: int) -> Slot[TensorGeometry]:
+    """Return the producer binding for one operand edge."""
+    for entry in op.ports.tensor_inputs:
+        if (entry.port.value not in _NON_ACTIVATION_PORTS
+                and entry.producer.present and entry.producer.value.value == prod_id
+                and _tensor_port_name(entry, operand=True) == pname and _tensor_port_version(entry) == ver):
+            return Slot.of(entry)
+    return EMPTY_SLOT
 
 
-def _typed_output_entry(op: OpSpec, pname: str, ver: int) -> Mapping[str, Any] | None:
-    """Return matching ``typed_outputs`` descriptor on producer ``op``."""
-    meta = dict(op.metadata) if op.metadata else {}
-    raw = meta.get("typed_outputs")
-    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
-        return None
-    for entry in raw:
-        if not isinstance(entry, Mapping):
-            continue
-        raw_name = str(entry.get("port") or entry.get("output") or entry.get("name") or "output")
-        norm_name = "output" if raw_name == "out" else raw_name
-        e_ver = int(entry.get("version", entry.get("state_version", 0)) or 0)
-        if norm_name == pname and e_ver == ver:
-            return entry
-    return None
+def _typed_output_entry(op: OpSpec, pname: str, ver: int) -> Slot[TensorGeometry]:
+    for entry in op.ports.tensor_outputs:
+        if _tensor_port_name(entry, operand=False) == pname and _tensor_port_version(entry) == ver:
+            return Slot.of(entry)
+    return EMPTY_SLOT
 
 
-def _entry_byte_size(entry: Mapping[str, Any], default_dtype: str) -> float:
-    nbytes = float(entry.get("bytes", entry.get("nbytes", entry.get("byte_size", 0.0))) or 0.0)
-    if nbytes > 0.0:
-        return nbytes
-    dt = str(entry.get("dtype") or default_dtype)
-    sh = _shape_from_dims_or_bytes(entry.get("shape"), 0.0, dt)
-    return float(prod(sh)) * formula_elem_bytes(dt) if sh else 0.0
+def _entry_byte_size(entry: TensorGeometry, operator_dtype: str) -> float:
+    """Use the port override or its owning operator's resolved precision."""
+    nbytes = entry.storage_bytes.value_or(0)
+    if nbytes > 0:
+        return float(nbytes)
+    shape = entry.shape.value_or(())
+    return float(prod(shape)) * formula_elem_bytes(entry.dtype.text_or(operator_dtype)) if shape else 0.0
 
 
 def _op_port_edge_bytes(
@@ -1569,21 +1855,21 @@ def _op_port_edge_bytes(
 ) -> float:
     """Compute exact byte volume flowing across a single ``(src, pname, ver) -> dst`` edge."""
     in_entry = _typed_input_entry(dst, src.op_id, pname, ver)
-    if in_entry is not None:
-        size = _entry_byte_size(in_entry, _resolve_op_input_dtype(dst))
+    if in_entry.present:
+        size = _entry_byte_size(in_entry.value, _resolve_op_input_dtype(dst))
         if size > 0.0:
             return size
     out_entry = _typed_output_entry(src, pname, ver)
-    if out_entry is not None:
-        size = _entry_byte_size(out_entry, _resolve_op_output_dtype(src))
+    if out_entry.present:
+        size = _entry_byte_size(out_entry.value, _resolve_op_output_dtype(src))
         if size > 0.0:
             return size
-    src_meta = dict(src.metadata) if src.metadata else {}
-    if "scale" in pname and float(src_meta.get("activation_scale_bytes") or 0.0) > 0.0:
-        return float(src_meta["activation_scale_bytes"])
+    scale_bytes = src.quant.activation_scale_bytes.value_or(0.0)
+    if "scale" in pname and scale_bytes > 0.0:
+        return scale_bytes
     sh = _op_output_shape(src, src_is_matrix)
     if sh:
-        shape_b = float(prod(sh)) * formula_elem_bytes(_resolve_op_output_dtype(src, src_meta))
+        shape_b = float(prod(sh)) * formula_elem_bytes(_resolve_op_output_dtype(src))
         src_b = float(src.mte3_bytes or 0.0)
         dst_b = float(dst.mte2_bytes or 0.0)
         caps = [b for b in (shape_b, src_b, dst_b) if b > 0.0]
@@ -1595,7 +1881,6 @@ def _op_declared_outputs(
     op: OpSpec,
     sym: str,
     is_matrix: bool,
-    meta: Mapping[str, Any],
 ) -> list[FormulaTensorSpec]:
     """Emit all declared output port specs (typed outputs, quant scales, state writebacks)."""
     outs: list[FormulaTensorSpec] = []
@@ -1611,22 +1896,16 @@ def _op_declared_outputs(
         used_names.add(cand)
         return cand
 
-    raw_typed = meta.get("typed_outputs")
     parsed_typed: list[tuple[str, int, tuple[int, ...], str]] = []
-    if isinstance(raw_typed, Sequence) and not isinstance(raw_typed, (str, bytes)):
-        for entry in raw_typed:
-            if not isinstance(entry, Mapping):
-                continue
-            pname = str(entry.get("port") or entry.get("output") or entry.get("name") or "output")
-            norm_port = "output" if pname == "out" else pname
-            ver = int(entry.get("version", entry.get("state_version", 0)) or 0)
-            dt = str(entry.get("dtype") or _resolve_op_output_dtype(op, meta))
-            nbytes = float(entry.get("bytes", entry.get("nbytes", entry.get("byte_size", 0.0))) or 0.0)
-            sh = _shape_from_dims_or_bytes(entry.get("shape"), nbytes, dt)
-            if not sh or (norm_port, ver) in seen_ports:
-                continue
-            seen_ports.add((norm_port, ver))
-            parsed_typed.append((norm_port, ver, sh, dt))
+    for entry in op.ports.tensor_outputs:
+        norm_port = _tensor_port_name(entry, operand=False)
+        ver = _tensor_port_version(entry)
+        dt = entry.dtype.value.value if entry.dtype.present else _resolve_op_output_dtype(op)
+        sh = _shape_from_dims_or_bytes(entry.shape.value_or(()), entry.storage_bytes.value_or(0), dt)
+        if not sh or (norm_port, ver) in seen_ports:
+            continue
+        seen_ports.add((norm_port, ver))
+        parsed_typed.append((norm_port, ver, sh, dt))
 
     if parsed_typed:
         primary_idx = next((i for i, item in enumerate(parsed_typed) if item[0] == "output"), 0)
@@ -1637,20 +1916,22 @@ def _op_declared_outputs(
     else:
         sh = _op_output_shape(op, is_matrix)
         if sh:
-            out_dt = _resolve_op_output_dtype(op, meta)
+            out_dt = _resolve_op_output_dtype(op)
             seen_ports.add(("output", 0))
             outs.append(FormulaTensorSpec(_unique_name(sym), sh, out_dt, "output", port="output", version=0))
 
-    scale_bytes = float(meta.get("activation_scale_bytes") or 0.0)
-    scale_shape_raw = meta.get("activation_scale_shape")
+    scale_bytes = op.quant.activation_scale_bytes.value_or(0.0)
+    scale_shape_raw = op.quant.activation_scale_shape.value_or(())
     if (scale_bytes > 0.0 or scale_shape_raw) and not any("scale" in p for p, _ in seen_ports):
-        abi = getattr(op, "precision_abi", None)
+        abi = op.precision_abi.value if op.precision_abi.present else None
         scale_dt = str(
-            (getattr(abi, "act_scale_dtype", "") if abi is not None else "")
-            or meta.get("activation_scale_format")
-            or meta.get("scale_dtype")
-            or "fp32"
-        )
+            (abi.act_scale_dtype if abi is not None else "")
+            or op.quant.activation_scale_format.text_or("")
+            or (op.quant.scale_dtype.value.value if op.quant.scale_dtype.present else "")
+            or ""
+        ).strip()
+        if not scale_dt:
+            raise ModelingError(f"formula_activation_scale_dtype_required:{op.op_id}")
         scale_sh = _shape_from_dims_or_bytes(scale_shape_raw, scale_bytes, scale_dt)
         if scale_sh:
             seen_ports.add(("activation_scale", 0))
@@ -1658,76 +1939,18 @@ def _op_declared_outputs(
                 _unique_name(f"{sym}_scale"), scale_sh, scale_dt, "output", port="activation_scale", version=0,
             ))
 
-    state_bytes = float(meta.get("state_write_bytes") or 0.0)
+    state_bytes = op.execution.recurrent.state_write_bytes.value_or(0.0)
     if state_bytes > 0.0 and not any("state" in p for p, _ in seen_ports):
-        contract = meta.get("gdn_state_contract")
-        contract_map = contract if isinstance(contract, Mapping) else {}
-        explicit_state_dt = str(
-            meta.get("state_dtype")
-            or contract_map.get("conv_state_dtype")
-            or contract_map.get("state_dtype")
-            or ""
-        )
-        fallback_state_dt = explicit_state_dt or str(op.dtype)
-        raw_state_outs = meta.get("state_value_outputs") or contract_map.get("value_outputs") or ()
-        state_entries = (
-            tuple(e for e in raw_state_outs if isinstance(e, Mapping))
-            if isinstance(raw_state_outs, Sequence) and not isinstance(raw_state_outs, (str, bytes))
-            else ()
-        )
-        state_rows = int(meta.get("state_rows") or meta.get("state_history_slots") or 0)
-        state_dim = int(meta.get("dim") or 0)
-        if state_entries:
-            resolved_state: list[tuple[int, str, int, str, tuple[int, ...] | None]] = []
-            used_bytes = 0.0
-            missing_indices: list[int] = []
-            for idx, entry in enumerate(state_entries):
-                t_port = str(entry.get("output") or entry.get("port") or entry.get("name") or f"state_{idx}")
-                t_ver = int(entry.get("state_version", entry.get("version", 0)) or 0)
-                t_dt = explicit_state_dt or str(entry.get("dtype") or fallback_state_dt)
-                entry_b = float(entry.get("bytes", entry.get("nbytes", entry.get("byte_size", 0.0))) or 0.0)
-                t_sh = _shape_from_dims_or_bytes(
-                    entry.get("shape"), entry_b, t_dt,
-                    fallback_rows=state_rows, fallback_cols=state_dim,
-                )
-                if t_sh:
-                    used_bytes += float(prod(t_sh)) * formula_elem_bytes(t_dt)
-                    resolved_state.append((idx, t_port, t_ver, t_dt, t_sh))
-                else:
-                    missing_indices.append(idx)
-                    resolved_state.append((idx, t_port, t_ver, t_dt, None))
-            if missing_indices:
-                rem_bytes = max(0.0, state_bytes - used_bytes)
-                elem_b = formula_elem_bytes(fallback_state_dt)
-                total_elems = max(len(missing_indices), round(rem_bytes / elem_b)) if rem_bytes > 0.0 else 0
-                base_elems, extra_elems = divmod(total_elems, len(missing_indices))
-                missing_pos = {idx: pos for pos, idx in enumerate(missing_indices)}
-                for pos_r, (idx, t_port, t_ver, t_dt, t_sh) in enumerate(resolved_state):
-                    if t_sh is not None:
-                        continue
-                    elems = base_elems + (1 if missing_pos[idx] < extra_elems else 0)
-                    if elems <= 0:
-                        continue
-                    sh_fill = (
-                        (state_rows, state_dim)
-                        if (state_rows > 0 and state_dim > 0 and state_rows * state_dim == elems)
-                        else (elems,)
-                    )
-                    resolved_state[pos_r] = (idx, t_port, t_ver, t_dt, sh_fill)
-            for idx, t_port, t_ver, t_dt, t_sh in resolved_state:
-                if not t_sh:
-                    continue
-                t_name = _unique_name(f"{sym}_state" if len(state_entries) == 1 else f"{sym}_state{idx}")
-                outs.append(FormulaTensorSpec(t_name, t_sh, t_dt, "output", port=t_port, version=t_ver))
-        else:
-            st_sh = _shape_from_dims_or_bytes(
-                meta.get("state_shape"), state_bytes, fallback_state_dt,
-                fallback_rows=state_rows, fallback_cols=state_dim,
-            )
-            if st_sh:
-                outs.append(FormulaTensorSpec(
-                    _unique_name(f"{sym}_state"), st_sh, fallback_state_dt, "output", port="state", version=0,
-                ))
+        state_dtype = op.quant.state_dtype.value.value if op.quant.state_dtype.present else op.dtype
+        kernels = op.execution.kernels
+        shape = kernels.value.state_shape.value_or(()) if kernels.present else ()
+        if kernels.present and kernels.value.recurrent.present:
+            state_dtype = kernels.value.recurrent.value.state_dtype
+        state_shape = _shape_from_dims_or_bytes(shape, state_bytes, state_dtype)
+        if state_shape:
+            outs.append(FormulaTensorSpec(
+                _unique_name(f"{sym}_state"), state_shape, state_dtype, "output", port="state", version=0,
+            ))
     return outs
 
 
@@ -1749,7 +1972,7 @@ def _compose_dag_equations_and_ports(
     unique_ext: list[tuple[tuple[str, str, int], OpSpec, bool]] = []
     seen_ext: set[tuple[str, str, int]] = set()
 
-    for op, info in zip(ordered, infos):
+    for op, info in zip(ordered, infos, strict=True):
         ports = tuple(_extract_op_operand_ports(op))
         if not ports:
             ports = ((f"__ext__:{op.op_id}", "output", 0),)
@@ -1772,15 +1995,15 @@ def _compose_dag_equations_and_ports(
     for idx, (ek, op, is_mat) in enumerate(unique_ext):
         sym = "x" if len(unique_ext) == 1 else f"x{idx}"
         ext_sym[ek] = sym
-        meta = dict(op.metadata) if op.metadata else {}
-        entry = _typed_input_entry(op, ek[0], ek[1], ek[2])
-        if entry is not None:
-            in_dt = str(entry.get("dtype") or _resolve_op_input_dtype(op, meta))
-            nbytes = float(entry.get("bytes", entry.get("nbytes", entry.get("byte_size", 0.0))) or 0.0)
-            sh = _shape_from_dims_or_bytes(entry.get("shape"), nbytes, in_dt) or _op_input_shape(op, is_mat)
+        entry_slot = _typed_input_entry(op, ek[0], ek[1], ek[2])
+        if entry_slot.present:
+            entry = entry_slot.value
+            in_dt = entry.dtype.value.value if entry.dtype.present else _resolve_op_input_dtype(op)
+            sh = _shape_from_dims_or_bytes(entry.shape.value_or(()), entry.storage_bytes.value_or(0), in_dt)
+            sh = sh or _op_input_shape(op, is_mat)
         else:
             sh = _op_input_shape(op, is_mat)
-            in_dt = _resolve_op_input_dtype(op, meta)
+            in_dt = _resolve_op_input_dtype(op)
         if sh:
             in_specs.append(FormulaTensorSpec(sym, sh, in_dt, "input", port=ek[1], version=ek[2]))
 
@@ -1794,24 +2017,23 @@ def _compose_dag_equations_and_ports(
     out_specs: list[FormulaTensorSpec] = []
     temp_idx = 1
     out_idx = 0
-    for op, info in zip(ordered, infos):
-        meta = dict(op.metadata) if op.metadata else {}
+    for op, info in zip(ordered, infos, strict=True):
         if op.op_id in live_out_set:
             sym = "y" if len(live_out_ids) == 1 else f"y{out_idx}"
             out_idx += 1
             sym_by_id[op.op_id] = sym
-            out_specs.extend(_op_declared_outputs(op, sym, info[1], meta))
+            out_specs.extend(_op_declared_outputs(op, sym, info[1]))
         else:
             sym = f"t{temp_idx}"
             sym_by_id[op.op_id] = sym
             temp_idx += 1
             consumed = consumed_ports[op.op_id]
-            for spec_out in _op_declared_outputs(op, sym, info[1], meta):
+            for spec_out in _op_declared_outputs(op, sym, info[1]):
                 if (spec_out.port, spec_out.version) not in consumed:
                     out_specs.append(spec_out)
 
     equations: list[str] = []
-    for op, (kind, _is_mat, _is_red, act_kind, act_params) in zip(ordered, infos):
+    for op, (kind, _is_mat, _is_red, act_kind, act_params) in zip(ordered, infos, strict=True):
         in_syms_list: list[str] = []
         for prod_id, pname, ver in operand_ports[op.op_id]:
             if prod_id in member_ids:
@@ -1826,26 +2048,16 @@ def _compose_dag_equations_and_ports(
                     in_syms_list.append(base_sym)
             else:
                 in_syms_list.append(ext_sym[(prod_id, pname, ver)])
-        meta = dict(op.metadata) if op.metadata else {}
-        if "compute_dtype" not in meta and "weight_format" not in meta:
-            p_abi = getattr(op, "precision_abi", None)
-            resolved_dt = str(
-                (getattr(p_abi, "compute_dtype", "") if p_abi is not None else "")
-                or (getattr(p_abi, "weight_dtype", "") if p_abi is not None else "")
-                or (op.matrix_flops[0][0] if op.matrix_flops else "")
-                or op.dtype
-                or ""
-            ).strip()
-            if resolved_dt:
-                meta["op_dtype"] = resolved_dt
+        semantics = op.semantics.value if op.semantics.present else None
+        axis = op.sharding.group_axis if op.sharding.group_axis.present else op.sharding.comm_axis
         equations.append(_format_dag_equation(
-            op.op_id, op.local_shape, kind, tuple(in_syms_list), sym_by_id[op.op_id],
-            output_dtype=_resolve_op_output_dtype(op, meta),
+            op, kind, tuple(in_syms_list), sym_by_id[op.op_id],
+            output_dtype=_resolve_op_output_dtype(op),
             activation_kind=act_kind,
             activation_params=act_params,
-            group_size=int(meta.get("group_size", 0) or 0),
-            collective_axis=str(meta.get("collective_axis") or ""),
-            op_meta=meta,
+            group_size=op.quant.group_size.value_or(0),
+            collective_axis=(semantics.comm_domain if isinstance(semantics, CollectiveSemantics)
+                             else axis.value.value if axis.present else ""),
         ))
     elided_ids = tuple(
         op.op_id for op in ordered
@@ -1858,13 +2070,15 @@ def _resolve_reduction_order_from_ops(ops: Sequence[OpSpec]) -> str:
     """Resolve declared floating-point reduction order across absorbed atomic ops."""
     found: list[tuple[str, str]] = []
     for op in ops:
-        meta = dict(op.metadata) if op.metadata else {}
-        raw = str(meta.get("reduction_order") or "").strip()
-        if raw:
-            found.append((op.op_id, raw))
+        semantics = op.semantics.value if op.semantics.present else None
+        match semantics:
+            case LinearSemantics(reduction=reduction) | AttentionSemantics(score_reduction=reduction):
+                found.append((op.op_id, reduction.order_kind.value))
+            case CollectiveSemantics(reduction=slot) | NormPointwiseSemantics(variance_reduction=slot) if slot.present:
+                found.append((op.op_id, slot.value.order_kind.value))
     if not found:
         return ""
-    unique = tuple(dict.fromkeys(val for _, val in found))
+    unique = tuple(dict.fromkeys((val for _, val in found), False))
     if len(unique) == 1:
         return unique[0]
     return ",".join(f"{oid}:{val}" for oid, val in found)
@@ -1889,32 +2103,32 @@ class FormulaKernelSpec:
     family: str = "formula_kernel"
     activation: str = ""
     activation_params: tuple[tuple[str, float], ...] = ()
-    hbm_bytes_override: float | None = None
-    mte2_bytes_override: float | None = None
-    mte3_bytes_override: float | None = None
+    hbm_bytes_override: Slot[float] = EMPTY_SLOT
+    mte2_bytes_override: Slot[float] = EMPTY_SLOT
+    mte3_bytes_override: Slot[float] = EMPTY_SLOT
     pipe_stages: tuple[PipeStageSpec, ...] = ()
     reduction_order: str = ""
 
     def resolved_abi_signature(self) -> str:
         if self.abi_signature_id:
             return self.abi_signature_id
-        payload = json.dumps(
-            {
-                "name": self.name,
-                "equations": list(self.equations),
-                "inputs": [(t.name, list(t.shape), t.dtype, t.port, int(t.version)) for t in self.inputs],
-                "outputs": [(t.name, list(t.shape), t.dtype, t.port, int(t.version)) for t in self.outputs],
-                "weights": [(t.name, list(t.shape), t.dtype, t.port, int(t.version)) for t in self.weights],
-                "matrix_flops": [[dt, float(fl)] for dt, fl in self.matrix_flops],
-                "row_reduction": bool(self.row_reduction),
-                "uses_simt": bool(self.uses_simt),
-                "reduction_order": str(self.reduction_order),
-                "activation": self.activation,
-                "activation_params": [[k, float(v)] for k, v in self.activation_params],
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        )
+        def tensor_rows(tensors: Sequence[FormulaTensorSpec]) -> list[JsonValue]:
+            return [[tensor.name, list(tensor.shape), tensor.dtype, tensor.port, int(tensor.version)] for tensor in tensors]
+
+        signature: JsonObject = {
+            "name": self.name,
+            "equations": list(self.equations),
+            "inputs": tensor_rows(self.inputs),
+            "outputs": tensor_rows(self.outputs),
+            "weights": tensor_rows(self.weights),
+            "matrix_flops": [[dtype, float(flops)] for dtype, flops in self.matrix_flops],
+            "row_reduction": bool(self.row_reduction),
+            "uses_simt": bool(self.uses_simt),
+            "reduction_order": str(self.reduction_order),
+            "activation": self.activation,
+            "activation_params": [[name, float(value)] for name, value in self.activation_params],
+        }
+        payload = json.dumps(signature, sort_keys=True, separators=(",", ":"))
         digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:ABI_DIGEST_LEN]
         return f"formula:{self.name}:{digest}"
 
@@ -1928,7 +2142,7 @@ class FormulaKernelSpec:
         saved_read_bytes: float = 0.0,
         saved_write_bytes: float = 0.0,
         preserve_port_ids: Sequence[str] = (),
-        uses_simt: bool | None = None,
+        uses_simt: Slot[bool] = EMPTY_SLOT,
         reduction_order: str = "",
     ) -> FormulaKernelSpec:
         """Construct a ``FormulaKernelSpec`` directly from absorbed atomic ``OpSpec``s."""
@@ -1959,15 +2173,14 @@ class FormulaKernelSpec:
         )
         comp_eqs = tuple(equations) if equations else dag_eqs
         pipe_stages = _derive_pipe_stages_from_ops(ordered)
-        if uses_simt is None:
+        if not uses_simt.present:
             inferred_simt = any(
-                bool(m.get("uses_simt"))
-                or str(m.get("backend") or m.get("backend_target") or "").strip().lower()
-                in {"tilelang_simt", "tla_simt"}
-                for m in (dict(op.metadata) if op.metadata else {} for op in ordered)
+                rewrite.uses_simt.value_or(False)
+                or rewrite.backend_target.text_or("").strip().lower() in {"tilelang_simt", "tla_simt"}
+                for op in ordered if op.execution.rewrite.present for rewrite in (op.execution.rewrite.value,)
             )
         else:
-            inferred_simt = bool(uses_simt)
+            inferred_simt = uses_simt.value
         eff_red_order = str(reduction_order or "").strip() or _resolve_reduction_order_from_ops(ordered)
         return cls(
             name=kernel_name,
@@ -1983,9 +2196,9 @@ class FormulaKernelSpec:
             family="rewrite_fused",
             activation=acts[0] if acts else "",
             activation_params=act_params,
-            hbm_bytes_override=hbm,
-            mte2_bytes_override=mte2,
-            mte3_bytes_override=mte3,
+            hbm_bytes_override=Slot.of(hbm),
+            mte2_bytes_override=Slot.of(mte2),
+            mte3_bytes_override=Slot.of(mte3),
             pipe_stages=pipe_stages,
             reduction_order=eff_red_order,
         )
@@ -2000,7 +2213,7 @@ class FormulaKernelEvaluation:
     composed_equations: tuple[str, ...]
     projected_us: float
     l_star_us: float
-    tile_spec: TilePipelineSpec | None
+    tile_spec: Slot[TilePipelineSpec]
     ub_peak_bytes: int
     ub_budget_bytes: int
     l1_peak_bytes: int
@@ -2018,7 +2231,7 @@ class FormulaKernelEvaluation:
     l1_budget_bytes: int = 0
     l0_budget_bytes: int = 0
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> JsonObject:
         return {
             "name": self.name,
             "abi_signature_id": self.abi_signature_id,
@@ -2087,11 +2300,11 @@ class KernelSynthesisSpec:
     target_attainment_pct: float
     abi_signature_id: str = ""
     binding_state: BindingState = "unbound_formula_projection"
-    exposed_before_us: float | None = None
-    ub_wall_warning: str | None = None
+    exposed_before_us: Slot[float] = EMPTY_SLOT
+    ub_wall_warning: Slot[str] = EMPTY_SLOT
 
-    def to_dict(self) -> dict[str, Any]:
-        payload: dict[str, Any] = {
+    def to_dict(self) -> JsonObject:
+        payload: JsonObject = {
             "spec_id": self.spec_id,
             "kernel_name": self.kernel_name,
             "abi_tier": self.abi_tier,
@@ -2118,15 +2331,15 @@ class KernelSynthesisSpec:
             "l_star_us": round(float(self.l_star_us), 3),
             "before_us": round(float(self.before_us), 3),
             "exposed_before_us": round(
-                float(self.exposed_before_us if self.exposed_before_us is not None else self.before_us), 3,
+                float(self.exposed_before_us.value_or(self.before_us)), 3,
             ),
             "target_us": round(float(self.target_us), 3),
             "target_attainment_pct": round(float(self.target_attainment_pct), 1),
             "abi_signature_id": self.abi_signature_id,
             "binding_state": self.binding_state,
         }
-        if self.ub_wall_warning:
-            payload["ub_wall_warning"] = self.ub_wall_warning
+        if self.ub_wall_warning.present:
+            payload["ub_wall_warning"] = self.ub_wall_warning.value
         return payload
 
     def format_formula_block(self) -> str:
@@ -2136,7 +2349,7 @@ class KernelSynthesisSpec:
         l1_kb = self.l1_peak_bytes / KIB_BYTES
         l1_cap_kb = self.l1_budget_bytes / KIB_BYTES
         elided_kb = self.elided_hbm_bytes / KIB_BYTES
-        warn_suffix = f" | WARN: {self.ub_wall_warning}" if self.ub_wall_warning else ""
+        warn_suffix = f" | WARN: {self.ub_wall_warning.value}" if self.ub_wall_warning.present else ""
         return (
             f"Math: {eq_txt} | "
             f"Tile: {self.tile_algorithm} {self.tile_shape} ({self.ub_precision_mode}) | "

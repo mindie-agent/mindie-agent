@@ -10,7 +10,9 @@
 """HostQueue engine used by the stdlib-only SSH zipapp."""
 
 import contextlib
+import errno
 import json
+import math
 import os
 import re
 import sqlite3
@@ -22,6 +24,7 @@ from collections import Counter
 from pathlib import Path
 
 from ..core.outcome import Deadline, PreconditionError
+from ..core.platform import _notify_degraded
 from ..core.process import ProcessSpec, run_owned
 from ..core.sqlite import SqlitePolicy, open_database
 from .api import DEFAULT_MAX_COMPILE_SLOTS
@@ -165,7 +168,7 @@ def is_anchor_alive(anchor, *, proc_root="/proc", boot_id_override=None):
     if not anchor:
         return False
     lp = anchor.get("lock_path")
-    if lp and fcntl and os.path.exists(str(lp)):
+    if lp and fcntl:
         fd = -1
         try:
             fd = os.open(str(lp), os.O_RDWR)
@@ -176,27 +179,38 @@ def is_anchor_alive(anchor, *, proc_root="/proc", boot_id_override=None):
             return True
         except TimeoutError:
             raise
-        except OSError:
-            pass
+        except FileNotFoundError:
+            # The lock path disappeared; use the process identity below.
+            _notify_degraded("anchor_lock_disappeared", str(lp))
+        except PermissionError:
+            if fd >= 0:
+                raise
+            _notify_degraded("anchor_lock_permission_denied", str(lp))
         finally:
             if fd >= 0:
                 os.close(fd)
     pid, ticks, boot = anchor.get("host_pid"), anchor.get("start_ticks"), anchor.get("boot_id")
     if not pid or ticks is None or not boot:
         return False
-    try:
-        cur = boot_id_override if boot_id_override is not None else _rd(f"{proc_root}/sys/kernel/random/boot_id").strip()
-        if cur != str(boot):
-            return False
-        st = _rd(f"{proc_root}/{int(pid)}/stat")
-    except FileNotFoundError:
+    cur = boot_id_override if boot_id_override is not None else _rd(f"{proc_root}/sys/kernel/random/boot_id").strip()
+    if not cur:
+        raise ValueError("Empty process anchor boot ID")
+    if cur != str(boot):
         return False
+    try:
+        st = _rd(f"{proc_root}/{int(pid)}/stat")
     except TimeoutError:
         raise
-    except OSError:
-        return True
-    f = st[st.rfind(")") + 2 :].split() if ")" in st else []
-    return True if len(f) <= 19 else (False if f[0] == "Z" else int(f[19]) == int(ticks))
+    except OSError as exc:
+        if isinstance(exc, (FileNotFoundError, ProcessLookupError)) or exc.errno == errno.ESRCH:
+            return False
+        if exc.errno in {errno.EPERM, errno.EACCES}:
+            return True
+        raise
+    fields = st[st.rfind(")") + 2 :].split() if ")" in st else []
+    if len(fields) <= 19:
+        raise ValueError(f"Malformed process stat for anchor PID {pid}")
+    return fields[0] != "Z" and int(fields[19]) == int(ticks)
 
 
 def _up(q, lid, **kw):
@@ -227,7 +241,7 @@ def _busy(r, lp, hw, listen, env):
 def _expire_queued(q, t):
     seq = 0
     for r in q("SELECT lease_id,owner,queued_at,queue_ttl_s FROM leases WHERE state='queued'").fetchall():
-        if t > r[2] + r[3]:
+        if t >= r[2] + r[3]:
             seq = _end(q, r[0], t, "expired", "queue_ttl_expired", "queue_expired", r[1], {})
     return seq
 
@@ -239,7 +253,7 @@ def _housekeep(q, t, hw, listen, env):
         pbl.setdefault(pr[0], []).append(pr[1])
     for r in q("SELECT * FROM leases WHERE state IN('active','orphaned_busy')").fetchall():
         lid = r["lease_id"]
-        if r["state"] == "active" and t <= r["expires_at"]:
+        if r["state"] == "active" and t < r["expires_at"]:
             continue
         if r["mode"] == "exclusive" and hw is None:
             continue
@@ -259,7 +273,7 @@ def _akey(r, t):
     return (-(r["priority"] + int(max(0.0, t - r["queued_at"]) // 120.0)), r["queued_at"], r["lease_id"])
 
 
-def _pick(cands, cnt, hw):
+def _pick_pool(cands, cnt, hw):
     cs = set(cands)
     if cnt > 0 and (cnt & (cnt - 1)) == 0:
         for s in cands:
@@ -279,6 +293,19 @@ def _pick(cands, cnt, hw):
         if cands[i + cnt - 1] - cands[i] == cnt - 1:
             return cands[i : i + cnt]
     return cands[:cnt]
+
+
+def _pick(cands, cnt, hw):
+    chosen = []
+    for tier in (0, 1, 2):
+        rem = cnt - len(chosen)
+        if rem <= 0:
+            break
+        pool = [p for p in cands if hw[p].health_tier == tier]
+        if not pool:
+            continue
+        chosen.extend(pool if len(pool) <= rem else _pick_pool(pool, rem, hw))
+    return sorted(chosen[:cnt])
 
 
 def _ports(r, occ, port_ok=True):
@@ -332,6 +359,8 @@ def schedule_queued_npu_leases(c, now, hw, listen, *, port_ok=True):
             if p in forb or p in eb or p not in hw:
                 return False
             d = hw[p]
+            if not d.is_healthy:
+                return False
             if sh:
                 return d.can_admit_shared(max(0, hbm) + committed[p])
             return not sb[p] and not d.busy_exclusive and (
@@ -368,7 +397,7 @@ def schedule_queued_npu_leases(c, now, hw, listen, *, port_ok=True):
             else:
                 rd_req = json.loads(r["requested_devices_json"])
                 cand_pool = set(rd_req) if rd_req else set(hw)
-                res = {p for p in cand_pool if p in hw and p not in hx and not hw[p].busy_exclusive}
+                res = {p for p in cand_pool if p in hw and p not in hx and hw[p].is_healthy and not hw[p].busy_exclusive}
     return (act, seq)
 
 
@@ -409,10 +438,17 @@ def _sched_compile(q, t, listen, b_ov, proc_root, cgroup_root, *, port_ok=True, 
     return (act, seq)
 
 
-def _ser(q, r):
+def _ser(q, r, now=None):
     pts = [x[0] for x in q("SELECT port FROM ports WHERE lease_id=? ORDER BY port", (r["lease_id"],))]
     cs = q("SELECT * FROM compile_slots WHERE lease_id=?", (r["lease_id"],)).fetchone()
-    d = {k: r[k] for k in ("lease_id", "owner", "mode", "state", "priority", "fence_token", "queued_at", "activated_at", "expires_at", "released_at", "container_name", "gang_id", "reason")}
+    d = {k: r[k] for k in ("lease_id", "owner", "mode", "state", "priority", "fence_token", "queued_at", "activated_at", "last_heartbeat_at", "heartbeat_ttl_s", "expires_at", "released_at", "container_name", "gang_id", "reason")}
+    if now is not None:
+        d["ttl_elapsed"] = now >= r["expires_at"]
+    if r["state"] == "orphaned_busy":
+        event = q("SELECT detail_json FROM events WHERE lease_id=? AND action='orphaned_busy' ORDER BY seq DESC LIMIT 1",
+                  (r["lease_id"],)).fetchone()
+        if event is not None:
+            d["busy_evidence"] = json.loads(event[0])
     d["allowed_phy_ids"] = json.loads(r["allocated_phy_ids_json"])
     d["service_ports"] = pts
     d["compile_budget"] = {k: cs[k] for k in ("slots", "jobs_per_slot", "memory_limit_mb", "cpu_quota_cores")} if cs else None
@@ -424,16 +460,19 @@ def _budget_end(req):
     if raw is None:
         return None
     try:
-        return time.monotonic() + max(0.0, float(raw))
-    except (TypeError, ValueError):
-        return None
+        budget = float(raw)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"invalid_request_budget_s:{raw!r}") from exc
+    if isinstance(raw, bool) or not math.isfinite(budget):
+        raise ValueError(f"invalid_request_budget_s:{raw!r}")
+    return time.monotonic() + max(0.0, budget)
 
 
 def _rem_s(end):
     return None if end is None else max(0.0, end - time.monotonic())
 
 
-def _status(db, req, end=None):
+def _status(db, req, end=None, now=None):
     deadline = None if end is None else Deadline.from_monotonic(end)
     c = open_database(db, policy=SqlitePolicy(readonly=True, sealed_snapshot=not any(Path(f'{db}-{s}').exists() for s in ('wal','shm'))), deadline=deadline)
     if c is None:
@@ -451,8 +490,9 @@ def _status(db, req, end=None):
             return _perr(mpv)
         lid = req.get("lease_id")
         rows = q("SELECT * FROM leases WHERE lease_id=?" if lid else "SELECT * FROM leases ORDER BY queued_at,lease_id", (str(lid),) if lid else ()).fetchall()
+        observed_at = time.time() if now is None else float(now)
         return {"ok": True, "initialized": True, "coordination_epoch": meta["coordination_epoch"] if meta else None, "min_protocol_version": mpv,
-               "leases": [_ser(q, r) for r in rows],
+               "leases": [_ser(q, r, observed_at) for r in rows],
                "ports": [{"port": p[0], "lease_id": p[1]} for p in q("SELECT port,lease_id FROM ports ORDER BY port")],
                "compile_slots": [{"lease_id": x[0], "slots": x[1], "jobs_per_slot": x[2]} for x in q("SELECT lease_id,slots,jobs_per_slot FROM compile_slots")]}
     finally:
@@ -508,6 +548,75 @@ def _collect_env(act, mode, npu_text, lports, end=None):
     return hw, listen, port_ok, inc
 
 
+def _die_hbm_cap(d):
+    cap = d.hbm_total_mb
+    return cap if type(cap) is int and cap > 0 else 0
+
+
+def _pos_finite(raw, default):
+    v = default if raw is None else raw
+    if isinstance(v, bool):
+        return None
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) and f > 0.0 else None
+
+
+def _check_npu_feasibility(req, hw):
+    rd = [int(x) for x in req.get("requested_devices", [])]
+    cnt = len(rd) if rd else int(req.get("requested_count", 0))
+    hbm = int(req.get("per_die_hbm_mb", 0))
+    healthy_hw = {p: d for p, d in hw.items() if d.is_healthy}
+    healthy_ids = sorted(healthy_hw)
+    if rd:
+        missing = [p for p in rd if p not in hw]
+        if missing:
+            return {
+                "ok": False, "error_code": "lease_devices_unsatisfiable",
+                "message": f"Requested device(s) {missing} not present on host (available={healthy_ids})",
+                "remediation": f"Choose healthy phy_ids within {healthy_ids} or lower --count.",
+            }
+        unhealthy = [(p, hw[p].health) for p in rd if not hw[p].is_healthy]
+        if unhealthy:
+            bad = ", ".join(f"{p}:{h}" for p, h in unhealthy)
+            return {
+                "ok": False, "error_code": "lease_devices_unhealthy",
+                "message": f"Requested device(s) unhealthy ({bad}); healthy available={healthy_ids}",
+                "remediation": f"Choose healthy phy_ids within {healthy_ids} or lower --count.",
+            }
+        if hbm > 0:
+            too_small = [(p, cap) for p in rd if (cap := _die_hbm_cap(hw[p])) > 0 and hbm > cap]
+            if too_small:
+                cap = min(c for _, c in too_small)
+                bad_ids = [p for p, _ in too_small]
+                return {
+                    "ok": False, "error_code": "lease_hbm_unsatisfiable",
+                    "message": f"Requested per_die_hbm_mb={hbm} MB exceeds physical HBM capacity ({cap} MB on devices {bad_ids})",
+                    "remediation": f"Lower --per-die-hbm-mb to <= {cap} MB or target a higher-HBM host.",
+                }
+        return None
+    if cnt > len(healthy_hw):
+        unhealthy_ids = sorted(p for p, d in hw.items() if not d.is_healthy)
+        unhealthy_note = f"; unhealthy excluded={unhealthy_ids}" if unhealthy_ids else ""
+        return {
+            "ok": False, "error_code": "lease_device_count_unsatisfiable",
+            "message": f"Requested {cnt} NPU die(s) exceeds healthy die count ({len(healthy_hw)}/{len(hw)}{unhealthy_note})",
+            "remediation": f"Request --count <= {len(healthy_hw)} or use `mindie-agent lease gang`.",
+        }
+    if hbm > 0:
+        capable = sum(1 for d in healthy_hw.values() if (cap := _die_hbm_cap(d)) == 0 or cap >= hbm)
+        if capable < cnt:
+            cap = max((_die_hbm_cap(d) for d in healthy_hw.values()), default=0)
+            return {
+                "ok": False, "error_code": "lease_hbm_unsatisfiable",
+                "message": f"Requested per_die_hbm_mb={hbm} MB exceeds healthy physical HBM capacity (max={cap} MB; {capable}/{cnt} capable dies)",
+                "remediation": f"Lower --per-die-hbm-mb to <= {cap} MB or target a higher-HBM host.",
+            }
+    return None
+
+
 def handle_request(
     req, *, now=None, npu_smi_text=None, listening_ports=None, compile_budget_override=None,
     proc_root="/proc", cgroup_root="/sys/fs/cgroup", boot_id_override=None, protected_regular_path="/proc/sys/fs/protected_regular",
@@ -518,10 +627,24 @@ def handle_request(
     if pv < 2:
         return _perr(2)
     if act == "status":
-        return _status(db, req, end)
+        status = _status(db, req, end, now)
+        if status["ok"]:
+            status["host_state_dir"] = sdir
+        return status
     mode = str(req.get("mode", "exclusive"))
     budgets = {}
+    hb_ttl = q_ttl = est_dur = None
     if act == "submit-acquire":
+        hb_ttl = _pos_finite(req.get("heartbeat_ttl_s"), 120.0)
+        q_ttl = _pos_finite(req.get("queue_ttl_s"), 3600.0)
+        est_dur = _pos_finite(req.get("estimated_duration_s"), 3600.0)
+        if hb_ttl is None or q_ttl is None or est_dur is None:
+            bad_k = "heartbeat_ttl_s" if hb_ttl is None else ("queue_ttl_s" if q_ttl is None else "estimated_duration_s")
+            return {
+                "ok": False, "error_code": "lease_ttl_invalid",
+                "message": f"{bad_k} must be a finite number > 0 (got {req.get(bad_k)!r})",
+                "remediation": "Pass a positive finite TTL/duration in seconds (e.g. --ttl 120).",
+            }
         if mode == "compile":
             slots = req.get("compile_slots")
             if type(slots) is not int or not 1 <= slots <= DEFAULT_MAX_COMPILE_SLOTS:
@@ -536,13 +659,19 @@ def handle_request(
                             "message": str(exc), "remediation": exc.remediation}
         elif mode not in ("exclusive", "shared"):
             return {"ok": False, "error_code": "lease_mode_invalid"}
-        elif not req.get("requested_devices") and int(req.get("requested_count", 0)) <= 0:
-            return {"ok": False, "error_code": "lease_device_count_invalid"}
+        else:
+            rd_raw = [int(x) for x in req.get("requested_devices", [])]
+            if (not rd_raw and int(req.get("requested_count", 0)) <= 0) or len(set(rd_raw)) != len(rd_raw) or any(x < 0 for x in rd_raw):
+                return {"ok": False, "error_code": "lease_device_count_invalid"}
     try:
         um = ensure_non_sticky_state_dir(sdir, req.get("shared_group") or os.environ.get("MINDIE_COORD_SHARED_GROUP") or None, protected_regular_path=protected_regular_path)
     except HostStateDirError as e:
         return {"ok": False, "error_code": e.error_code, "message": e.message, "remediation": e.remediation}
     hw, listen, port_ok, obs_inc = _collect_env(act, mode, npu_smi_text, listening_ports, end)
+    if act == "submit-acquire" and mode in ("exclusive", "shared") and hw:
+        feas_err = _check_npu_feasibility(req, hw)
+        if feas_err is not None:
+            return feas_err
     env = {"proc": proc_root, "boot": boot_id_override, "port_ok": port_ok}
     old_u, c = os.umask(um), None
     try:
@@ -582,18 +711,48 @@ def handle_request(
 
         seq, lid, resp = 0, None, None
         if act == "submit-acquire":
-            lid, own, qttl = str(req.get("lease_id") or f"lease-{uuid.uuid4().hex[:12]}"), str(req.get("owner") or "user"), float(req.get("queue_ttl_s", 3600.0))
+            lid, own, qttl = str(req.get("lease_id") or f"lease-{uuid.uuid4().hex[:12]}"), str(req.get("owner") or "user"), q_ttl
+            allow_q = bool(req.get("allow_queue", True))
             ins = {"lease_id": lid, "owner": own, "mode": mode, "state": "queued", "priority": int(req.get("priority", 0)),
                    "requested_count": int(req.get("requested_count", 0)), "requested_devices_json": json.dumps([int(x) for x in req.get("requested_devices", [])]),
                    "per_die_hbm_mb": int(req.get("per_die_hbm_mb", 0)), "allow_external_busy": 1 if req.get("allow_external_busy") else 0,
                    "compile_slots_req": int(req.get("compile_slots", 0)), "service_port_count": int(req.get("service_port_count", 0)),
                    "requested_ports_json": json.dumps([int(x) for x in req.get("requested_ports", [])]), "queue_ttl_s": qttl,
-                   "heartbeat_ttl_s": float(req.get("heartbeat_ttl_s", 120.0)), "estimated_duration_s": float(req.get("estimated_duration_s", 3600.0)),
+                   "heartbeat_ttl_s": hb_ttl, "estimated_duration_s": est_dur,
                    "queued_at": t, "expires_at": t + qttl, "container_name": req.get("container_name"), "gang_id": req.get("gang_id")}
-            q(f"INSERT INTO leases({','.join(ins)}) VALUES({','.join('?' * len(ins))})", tuple(ins.values()))
-            seq = max(_log(q, t, lid, "queued", own, {"mode": mode}), _housekeep(q, t, None if mode == "compile" else hw, listen, env))
-            _, s2 = _sched_compile(q, t, listen, compile_budget_override, proc_root, cgroup_root, port_ok=port_ok, budgets=budgets) if mode == "compile" else schedule_queued_npu_leases(c, t, hw or {}, listen, port_ok=port_ok)
-            seq = max(seq, s2)
+            if allow_q:
+                q(f"INSERT INTO leases({','.join(ins)}) VALUES({','.join('?' * len(ins))})", tuple(ins.values()))
+                seq = max(_log(q, t, lid, "queued", own, {"mode": mode}), _housekeep(q, t, None if mode == "compile" else hw, listen, env))
+                _, s2 = _sched_compile(q, t, listen, compile_budget_override, proc_root, cgroup_root, port_ok=port_ok, budgets=budgets) if mode == "compile" else schedule_queued_npu_leases(c, t, hw or {}, listen, port_ok=port_ok)
+                seq = max(seq, s2)
+            else:
+                seq = _housekeep(q, t, None if mode == "compile" else hw, listen, env)
+                _, s0 = _sched_compile(q, t, listen, compile_budget_override, proc_root, cgroup_root, port_ok=port_ok, budgets=budgets) if mode == "compile" else schedule_queued_npu_leases(c, t, hw or {}, listen, port_ok=port_ok)
+                seq = max(seq, s0)
+                q("SAVEPOINT noq;")
+                q(f"INSERT INTO leases({','.join(ins)}) VALUES({','.join('?' * len(ins))})", tuple(ins.values()))
+                seq2 = _log(q, t, lid, "queued", own, {"mode": mode})
+                _, s2 = _sched_compile(q, t, listen, compile_budget_override, proc_root, cgroup_root, port_ok=port_ok, budgets=budgets) if mode == "compile" else schedule_queued_npu_leases(c, t, hw or {}, listen, port_ok=port_ok)
+                row = get_r(lid)
+                if row["state"] == "active":
+                    q("RELEASE SAVEPOINT noq;")
+                    seq = max(seq, seq2, s2)
+                else:
+                    reason = row["reason"] or ("compile_budget_insufficient" if mode == "compile" else "resource_unavailable")
+                    q("ROLLBACK TO SAVEPOINT noq;")
+                    q("RELEASE SAVEPOINT noq;")
+                    resp = {
+                        "ok": True,
+                        "coordination_epoch": ep,
+                        "lease": {
+                            "lease_id": lid, "owner": own, "mode": mode, "state": "released",
+                            "priority": ins["priority"], "fence_token": 0, "queued_at": t,
+                            "activated_at": None, "expires_at": None, "released_at": t,
+                            "container_name": ins["container_name"], "gang_id": ins["gang_id"],
+                            "reason": reason, "allowed_phy_ids": [], "service_ports": [],
+                            "compile_budget": None,
+                        },
+                    }
         elif act in ("heartbeat", "anchor"):
             if exp_ep != ep:
                 return fail("epoch_mismatch", coordination_epoch=ep)
@@ -603,7 +762,7 @@ def handle_request(
             if (type(fence) is not int or fence <= 0 or row is None
                     or row["state"] != "active" or row["fence_token"] != fence):
                 return fail("fence_mismatch", coordination_epoch=ep)
-            if t > row["expires_at"]:
+            if t >= row["expires_at"]:
                 return fail("lease_expired", coordination_epoch=ep)
             exp_phys = req.get("expected_phy_ids")
             if exp_phys is not None:
@@ -614,7 +773,10 @@ def handle_request(
                 if want != sorted(json.loads(row["allocated_phy_ids_json"])):
                     return fail("device_mismatch", coordination_epoch=ep)
             if act == "heartbeat":
-                _up(q, lid, last_heartbeat_at=t, expires_at=t + row["heartbeat_ttl_s"])
+                ttl = _pos_finite(req.get("heartbeat_ttl_s"), row["heartbeat_ttl_s"])
+                if ttl is None:
+                    return fail("lease_ttl_invalid", coordination_epoch=ep)
+                _up(q, lid, heartbeat_ttl_s=ttl, last_heartbeat_at=t, expires_at=t + ttl)
             else:
                 a = req.get("anchor") or {}
                 cur_a = {"host_pid": row["anchor_host_pid"], "start_ticks": row["anchor_start_ticks"],
@@ -644,27 +806,25 @@ def handle_request(
         elif act in ("release", "reclaim"):
             if act == "reclaim" and not req.get("force"):
                 return fail("reclaim_requires_force", coordination_epoch=ep)
-            lid, quiet = str(req["lease_id"]), bool(req.get("quiet", False))
+            lid = str(req["lease_id"])
             row = get_r(lid)
+            if exp_ep != ep:
+                return fail("epoch_mismatch", coordination_epoch=ep)
             if row is None:
-                if act == "release" and quiet:
-                    q("COMMIT;")
-                    return {"ok": True, "coordination_epoch": ep, "lease": {
-                        "lease_id": lid, "state": "released", "mode": mode, "owner": "",
-                        "allowed_phy_ids": [], "service_ports": [], "fence_token": 0,
-                    }}
                 return fail("lease_not_found", coordination_epoch=ep)
+            supplied_fence = req.get("fence_token")
+            if act == "release" and supplied_fence is not None and (
+                type(supplied_fence) is not int or supplied_fence <= 0 or row["fence_token"] != supplied_fence
+            ):
+                return fail("fence_mismatch", coordination_epoch=ep)
             if act == "reclaim":
                 seq = _end(q, lid, t, "released", "reclaim_force", "reclaim_force", row["owner"], {"killed_pids": []})
             elif row["state"] not in ("released", "expired"):
-                if row["state"] in ("active", "orphaned_busy"):
-                    if exp_ep != ep:
-                        return fail("epoch_mismatch", coordination_epoch=ep)
-                    fence = req.get("fence_token")
-                    if type(fence) is not int or fence <= 0 or row["fence_token"] != fence:
-                        return fail("fence_mismatch", coordination_epoch=ep)
+                if row["state"] in ("active", "orphaned_busy") and supplied_fence is None:
+                    return fail("fence_mismatch", coordination_epoch=ep)
+                quiet = req.get("quiet") is True
                 if row["state"] == "queued":
-                    seq = _end(q, lid, t, "released", "cancelled_queued", "released", row["owner"], {})
+                    seq = _end(q, lid, t, "released", "cancelled_queued", "released", row["owner"], {"quiet": quiet})
                 else:
                     lp = [x[0] for x in q("SELECT port FROM ports WHERE lease_id=?", (lid,))]
                     pb, ab, hb = _busy(row, lp, hw, listen, env)
@@ -672,7 +832,7 @@ def handle_request(
                         _up(q, lid, state="orphaned_busy", reason="release_observed_busy")
                         seq = _log(q, t, lid, "orphaned_busy", row["owner"], {"ports": pb, "anchor": ab, "hw": hb})
                     else:
-                        seq = _end(q, lid, t, "released", "released_clean", "released", row["owner"], {"quiet": False})
+                        seq = _end(q, lid, t, "released", "released_clean", "released", row["owner"], {"quiet": quiet})
             seq = max(seq, _expire_queued(q, t))
             _, s2 = _sched_compile(q, t, listen, compile_budget_override, proc_root, cgroup_root, port_ok=port_ok) if row["mode"] == "compile" else (schedule_queued_npu_leases(c, t, hw, listen, port_ok=port_ok) if hw else ([], 0))
             seq = max(seq, s2)
@@ -685,7 +845,12 @@ def handle_request(
             return fail("unknown_action", action=act)
 
         if resp is None:
-            resp = {"ok": True, "coordination_epoch": ep, "lease": _ser(q, get_r(lid))}
+            lser = _ser(q, get_r(lid))
+            if hw and lser.get("allowed_phy_ids"):
+                hw_warns = [w for p in lser["allowed_phy_ids"] if p in hw and (w := hw[p].health_warning)]
+                if hw_warns:
+                    lser["health_warnings"] = hw_warns
+            resp = {"ok": True, "coordination_epoch": ep, "host_state_dir": sdir, "lease": lser}
         mr = q("SELECT last_pruned_at,writes_since_prune FROM meta WHERE id=1").fetchone()
         pruned = False
         if mr and (t - mr[0] >= 300.0 or mr[1] >= 64 or (seq > 4096 and seq % 64 == 0)):

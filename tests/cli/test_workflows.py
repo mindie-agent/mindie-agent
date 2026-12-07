@@ -16,19 +16,20 @@ import ast
 import hashlib
 import importlib.util
 import json
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
 import pytest
 import yaml
-
 from mindie_agent.cli.main import main as cli_main
-from mindie_agent.core.artifacts import RunArtifactRef, register_run_artifact
+from mindie_agent.core.artifacts import RunArtifactRef, RunManifest, write_run_manifest
 from mindie_agent.core.consent import ConsentTier, write_consent
 from mindie_agent.exp.api import ExperimentFingerprint, LoadedNativeLib, TrialMeasurement
-from mindie_agent.exp.ledger import ExperimentLedger
+from mindie_agent.exp.ledger import EvidenceIntent, ExperimentLedger
 from mindie_agent.knowledge.api import UNIT_SCHEMA_VERSION
 from mindie_agent.knowledge.snapshot import build_snapshot, write_snapshot
+from tests.exp.test_ledger_custody import BASELINE, WORKLOAD, qualified_trials
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS_PATH = REPO_ROOT / "mindie_agent" / "cli" / "workflows.py"
@@ -68,6 +69,16 @@ def _seed_hbm_oom_kb(kb_root: Path, count: int = 5) -> Path:
     return kb_root
 
 
+def pr_ab_artifact(path: Path, exp_id: str, trials: tuple[TrialMeasurement, ...]) -> EvidenceIntent:
+    schema = "mindie-bench-pr-ab/1"
+    content = json.dumps({"schema": schema, "trials": [asdict(row) for row in trials]}).encode("utf-8")
+    path.write_bytes(content)
+    return EvidenceIntent(RunArtifactRef(
+        "profiler_pr_ab", schema, str(path), hashlib.sha256(content).hexdigest(),
+        "2026-11-29T00:00:00Z", exp_id,
+    ))
+
+
 def _seed_supported_experiment(
     tmp_path: Path,
     *,
@@ -87,19 +98,6 @@ def _seed_supported_experiment(
         noise_margin=0.01,
     )
 
-    pr_ab_doc = {
-        "schema": "mindie-bench-pr-ab/1",
-        "trials": [
-            {"round_index": 1, "order": "AB", "baseline_metric": 20.0, "candidate_metric": 16.0, "card_seconds": 4.0},
-            {"round_index": 2, "order": "BA", "baseline_metric": 20.2, "candidate_metric": 16.1, "card_seconds": 4.0},
-            {"round_index": 3, "order": "AB", "baseline_metric": 19.9, "candidate_metric": 15.9, "card_seconds": 4.0},
-        ],
-    }
-    pr_ab_path = tmp_path / "pr-ab.json"
-    pr_ab_bytes = (json.dumps(pr_ab_doc, indent=2) + "\n").encode("utf-8")
-    pr_ab_path.write_bytes(pr_ab_bytes)
-    pr_ab_sha = hashlib.sha256(pr_ab_bytes).hexdigest()
-
     fp = ExperimentFingerprint(
         source_digest="sha256:" + "b" * 64,
         git_head="a" * 40,
@@ -107,43 +105,30 @@ def _seed_supported_experiment(
         config_key="enable_fused_fa=true",
         loaded_so_sha256=(LoadedNativeLib(path="/usr/local/lib/libcustom.so", sha256="d" * 64),),
     )
-    trials = tuple(
-        TrialMeasurement(
-            round_index=int(t["round_index"]),
-            order=str(t["order"]),  # type: ignore[arg-type]
-            baseline_metric=float(t["baseline_metric"]),
-            candidate_metric=float(t["candidate_metric"]),
-            card_seconds=float(t["card_seconds"]),
-        )
-        for t in pr_ab_doc["trials"]
+    trials = qualified_trials(
+        fp, exp_id, (1.25, 1.254, 1.252, 1.248, 1.251),
+        metric="tpot_ms", direction="minimize", unit="ms", card_seconds=4.0,
     )
+    pr_ab_path = tmp_path / "pr-ab.json"
     rec = ledger.record_experiment(
         campaign_id,
         exp_id=exp_id,
         hypothesis="Enable fused FlashAttention kernel to cut decode TPOT by ~20%",
         fingerprint=fp,
         trials=trials,
+        run_ids=tuple(trial.candidate_run_id for trial in trials if trial.candidate_run_id is not None),
+        baseline_source_digest=BASELINE,
+        workload_id=WORKLOAD,
         conditions={"soc": ["Ascend910_93"], "cann": ">=8.0"},
         compile_ok=True,
         oracle_passed=True,
         generalization_ok=True,
+        evidence=(pr_ab_artifact(pr_ab_path, exp_id, trials),),
     )
     assert rec.record.gate_verdict.verdict == "supported"
     assert rec.record.gate_verdict.distill_ready is True
 
-    register_run_artifact(
-        exp_id,
-        RunArtifactRef(
-            kind="profiler_pr_ab",
-            schema="mindie-bench-pr-ab/1",
-            path=str(pr_ab_path),
-            sha256=pr_ab_sha,
-            created_at="2026-11-29T00:00:00Z",
-            exp_id=exp_id,
-        ),
-        campaign_id=campaign_id,
-        data_home=data_home,
-    )
+    assert ledger.verify_experiment(campaign_id, exp_id).verified
     return data_home, db_path, pr_ab_path, tmp_path / "workspace"
 
 
@@ -266,7 +251,8 @@ def test_exp_verify_validates_manifest_sha256_and_detects_tampering(
     out_bad = json.loads(capsys.readouterr().out)
     assert rc_bad == 3, out_bad
     assert out_bad["is_error"] is True
-    assert out_bad["error_code"] == "ARTIFACT_SHA256_MISMATCH"
+    assert out_bad["error_code"] == "EXP_EVIDENCE_UNVERIFIED"
+    assert "sha256_mismatch" in out_bad["payload"]["artifact_mismatches"][0]
 
 
 @pytest.mark.tier1
@@ -277,6 +263,7 @@ def test_exp_promote_to_kb_runs_kb_distill_with_consent_enforcement(
 ) -> None:
     """`exp promote-to-kb` enforces consent (exit 10 when denied) and distills a real graded KB unit when allowed."""
     data_home, db_path, _, ws_root = _seed_supported_experiment(tmp_path)
+    write_run_manifest(RunManifest("exp-w3-001", campaign_id="other-campaign"), data_home=data_home)
     monkeypatch.setenv("MINDIE_EXP_LEDGER", str(db_path))
     ws_root.mkdir(parents=True, exist_ok=True)
     kb_root = data_home / "kb"
@@ -349,3 +336,85 @@ def test_exp_promote_to_kb_runs_kb_distill_with_consent_enforcement(
     assert ok_obj["payload"]["distill_receipt"]["ok"] is True
     distilled_files = list((kb_root / "local").rglob("*.md"))
     assert len(distilled_files) == 1, f"Expected 1 distilled KB markdown file, got {distilled_files}"
+
+
+@pytest.mark.tier1
+def test_bug75_exp_promote_to_kb_and_export_missing_exp_return_experiment_not_found(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """BUG-75: `exp promote-to-kb` and `exp export --format distill-candidate` return structured EXPERIMENT_NOT_FOUND (rc=10) on missing --exp, and CAMPAIGN_NOT_FOUND (rc=2) on missing --campaign."""
+    data_home, db_path, _, _ = _seed_supported_experiment(tmp_path)
+    monkeypatch.setenv("MINDIE_EXP_LEDGER", str(db_path))
+
+    # 1. Parity baseline: `exp verify` on missing exp returns rc=10 + EXPERIMENT_NOT_FOUND
+    rc_v = cli_main(
+        ["exp", "verify", "--exp", "exp-does-not-exist", "--campaign", "camp-w3", "--data-home", str(data_home), "--json"]
+    )
+    doc_v = json.loads(capsys.readouterr().out)
+    assert rc_v == 10, doc_v
+    assert doc_v["is_error"] is True and doc_v["error_code"] == "EXPERIMENT_NOT_FOUND"
+
+    # 2. `exp promote-to-kb` on missing exp returns rc=10 + EXPERIMENT_NOT_FOUND (never uncaught KeyError rc=1)
+    rc_p = cli_main(
+        [
+            "exp",
+            "promote-to-kb",
+            "--exp",
+            "exp-does-not-exist",
+            "--campaign",
+            "camp-w3",
+            "--ledger",
+            str(db_path),
+            "--data-home",
+            str(data_home),
+            "--json",
+        ]
+    )
+    doc_p = json.loads(capsys.readouterr().out)
+    assert rc_p == 10, doc_p
+    assert doc_p["is_error"] is True and doc_p["error_code"] == "EXPERIMENT_NOT_FOUND"
+    assert "exp-does-not-exist" in doc_p["message"]
+
+    # 3. `exp export --format distill-candidate` on missing exp also returns rc=10 + EXPERIMENT_NOT_FOUND (never CAMPAIGN_NOT_FOUND rc=2)
+    rc_e = cli_main(
+        [
+            "exp",
+            "export",
+            "--campaign",
+            "camp-w3",
+            "--format",
+            "distill-candidate",
+            "--exp-id",
+            "exp-does-not-exist",
+            "--output",
+            "-",
+            "--ledger",
+            str(db_path),
+            "--json",
+        ]
+    )
+    doc_e = json.loads(capsys.readouterr().out)
+    assert rc_e == 10, doc_e
+    assert doc_e["is_error"] is True and doc_e["error_code"] == "EXPERIMENT_NOT_FOUND"
+
+    # 4. `exp promote-to-kb` on missing campaign returns rc=2 + CAMPAIGN_NOT_FOUND (matching other exp subcommands)
+    rc_c = cli_main(
+        [
+            "exp",
+            "promote-to-kb",
+            "--exp",
+            "exp-w3-001",
+            "--campaign",
+            "camp-does-not-exist",
+            "--ledger",
+            str(db_path),
+            "--data-home",
+            str(data_home),
+            "--json",
+        ]
+    )
+    doc_c = json.loads(capsys.readouterr().out)
+    assert rc_c == 2, doc_c
+    assert doc_c["is_error"] is True and doc_c["error_code"] == "CAMPAIGN_NOT_FOUND"

@@ -20,12 +20,115 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
+from typing import TYPE_CHECKING, Protocol, TypedDict, TypeGuard
 
-from mindie_agent.sim.prediction.engine import Resource
+from mindie_agent.sim.prediction.runtime.contracts import Event
+from mindie_agent.sim.prediction.runtime.engine_types import Resource
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.json_wire import (
+    JsonObject,
+    JsonValue,
+    PlainJsonValue,
+    plain_json_value,
+    project_json,
+)
 from mindie_agent.sim.schema.subgraphs import EventPortSpec, PortSet
+
+if TYPE_CHECKING:
+    from mindie_agent.sim.prediction.runtime.engine import Engine
+    from mindie_agent.sim.schema.case import Case
+    from mindie_agent.sim.schema.hardware import Device
+    from mindie_agent.sim.schema.model import RequestSpec
+    from mindie_agent.sim.schema.operators import IterationWork
+
+
+class _TransferOptions(TypedDict, total=False):
+    bytes_per_s: float
+    fixed_bytes: float
+    bytes_per_token: float
+    bytes_per_request: float
+    latency_us: float
+    token_basis: str
+
+
+def _is_transfer_mapping(value: JsonValue) -> TypeGuard[_TransferOptions]:
+    # TransferPolicy validates the unpacked declaration.
+    return isinstance(value, Mapping)
+
+
+def _host_time(value: JsonValue) -> float:
+    if isinstance(value, (str, int, float)):
+        return float(value)
+    raise TypeError(f"float() argument must be a string or a real number, not '{type(value).__name__}'")
+
+
+def _invalid_host_time(value: JsonValue) -> bool:
+    if isinstance(value, (int, float)):
+        return not math.isfinite(value) or value < 0
+    raise TypeError(f"must be real number, not {type(value).__name__}")
+
+
+class _BatchEvents(TypedDict, total=False):
+    replica: int
+    requests: tuple[str, ...]
+    tokens: int
+    schedule: Event
+    host_prepare: Event
+    input_ready: Event
+    input_bytes: float
+    output_ready: Event
+    d2h_ready: Event
+    d2h_bytes: float
+    host_result: Event
+    client_propagation: Event | None
+    deliveries: dict[str, Event]
+
+
+_TimelineValue = str | int | float | None | dict[str, int | float | None]
+
+
+class _ServingExecution(Protocol):
+    @property
+    def case(self) -> Case: ...
+
+    @property
+    def stage_names(self) -> Mapping[tuple[int, int], Mapping[str, str]]: ...
+
+    @property
+    def stage_dies(self) -> Mapping[tuple[int, int], tuple[Device, ...]]: ...
+
+    @property
+    def namespace(self) -> str: ...
+
+    @property
+    def engine(self) -> Engine: ...
+
+
+class _RequestProgress(Protocol):
+    request: RequestSpec
+    release_ms: float
+
+    @property
+    def generated(self) -> int: ...
+
+    @property
+    def done(self) -> bool: ...
+
+    def to_dict(self) -> dict[str, _TimelineValue]: ...
+
+
+class _QuotaScheduler(Protocol):
+    @property
+    def by_id(self) -> Mapping[str, _RequestProgress]: ...
+
+    @property
+    def successors(self) -> Mapping[str, _RequestProgress]: ...
+
+    @property
+    def states(self) -> Sequence[_RequestProgress]: ...
 
 
 @dataclass(frozen=True)
@@ -37,7 +140,7 @@ class TransferPolicy:
     latency_us: float = 0
     token_basis: str = "valid"
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if (not math.isfinite(self.bytes_per_s) or self.bytes_per_s <= 0
                 or any(not math.isfinite(value) or value < 0 for value in (
                     self.fixed_bytes, self.bytes_per_token,
@@ -46,7 +149,7 @@ class TransferPolicy:
         if self.token_basis not in {"valid", "padded"}:
             raise ModelingError("serving_transfer_token_basis_requires_valid_or_padded")
 
-    def volume(self, tokens, requests):
+    def volume(self, tokens: float, requests: float) -> float:
         return self.fixed_bytes + self.bytes_per_token * tokens + self.bytes_per_request * requests
 
 
@@ -66,11 +169,12 @@ class WorkBasis:
     per_request: float = 0.0
     basis: str = "actual_batch"
 
-    def volume(self, tokens, requests):
+    def volume(self, tokens: float, requests: float) -> float:
         return self.fixed + self.per_token * tokens + self.per_request * requests
 
-    def to_dict(self):
-        return asdict(self)
+    def to_dict(self) -> dict[str, PlainJsonValue]:
+        fields: dict[str, PlainJsonValue] = asdict(self)
+        return fields
 
 
 @dataclass(frozen=True)
@@ -92,7 +196,7 @@ class FrameworkFragment:
     event_names: tuple[str, ...] = ()
     notes: tuple[str, ...] = ()
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if self.layer is not None:
             raise ModelingError("framework_fragment_must_not_own_a_layer")
         if not self.name or not self.trigger:
@@ -104,50 +208,67 @@ class FrameworkFragment:
                 raise ModelingError(
                     f"framework_fragment_work_invalid:{self.name}:{item.resource}")
 
-    def to_dict(self):
+    def to_dict(self) -> dict[str, PlainJsonValue]:
         return {
             "name": self.name, "origin": self.origin, "layer": self.layer,
-            "trigger": self.trigger, "ports": self.ports.to_dict(),
+            "trigger": self.trigger, "ports": plain_json_value(project_json(self.ports.to_dict())),
             "work": [item.to_dict() for item in self.work],
             "events": list(self.event_names), "notes": list(self.notes),
         }
 
 
 class ServingIO:
-    def __init__(self, raw, namespace, replicas, client_tails=None):
-        raw = dict(raw)
-        unknown = raw.keys() - {"host_prepare_ms", "host_result_ms", "h2d", "d2h", "client_delivery_ms"}
+    def __init__(
+        self, raw: Mapping[str, JsonValue], namespace: str, replicas: int,
+        client_tails: dict[str, Event] | None = None,
+    ) -> None:
+        fields = dict(raw)
+        allowed = {"host_prepare_ms", "host_result_ms", "h2d", "d2h", "client_delivery_ms"}
+        unknown = set(fields).difference(allowed)
         if unknown:
             raise ModelingError("unknown_serving_io_fields:" + ",".join(sorted(unknown)))
-        self.enabled = bool(raw)
+        self.enabled = bool(fields)
         self.namespace, self.replicas = namespace, replicas
         self.client_tails = client_tails if client_tails is not None else {}
-        self.host_prepare_ms = float(raw.get("host_prepare_ms", 0))
-        self.host_result_ms = float(raw.get("host_result_ms", 0))
-        self.client_delivery_ms = raw.get("client_delivery_ms")
-        if any(not math.isfinite(value) or value < 0 for value in (
-                self.host_prepare_ms, self.host_result_ms,
-                *(() if self.client_delivery_ms is None else (self.client_delivery_ms,)))):
+        self.host_prepare_ms = _host_time(fields.get("host_prepare_ms", 0))
+        self.host_result_ms = _host_time(fields.get("host_result_ms", 0))
+        delivery = fields.get("client_delivery_ms")
+        times: tuple[JsonValue, ...] = (
+            self.host_prepare_ms, self.host_result_ms,
+            *(() if delivery is None else (delivery,)),
+        )
+        if any(map(_invalid_host_time, times)):
             raise ModelingError("serving_host_times_require_finite_nonnegative_ms")
-        self.transfers = {direction: TransferPolicy(**raw[direction])
-                          for direction in ("h2d", "d2h") if direction in raw}
+        assert delivery is None or isinstance(delivery, (int, float))
+        self.client_delivery_ms = delivery
+        self.transfers: dict[str, TransferPolicy] = {}
+        for direction in ("h2d", "d2h"):
+            if direction in fields:
+                options = fields[direction]
+                if not _is_transfer_mapping(options):
+                    raise TypeError(
+                        f"{TransferPolicy.__module__}.{TransferPolicy.__qualname__}() "
+                        f"argument after ** must be a mapping, not {type(options).__name__}")
+                self.transfers[direction] = TransferPolicy(**options)
         if "d2h" in self.transfers and self.transfers["d2h"].token_basis != "valid":
             raise ModelingError("d2h_payload_uses_committed_tokens_not_graph_padding")
         # Actual event handles/work volumes for the active batch. They are
         # retained only for an assembler that pops each batch; ordinary serving
         # keeps this disabled so request history stays bounded.
         self.record_events = False
-        self.batch_events = {}
+        self.batch_events: dict[str, _BatchEvents] = {}
 
-    def resources(self):
+    def resources(self) -> list[Resource]:
         return [Resource(self.name(direction, replica), policy.bytes_per_s / 1000, "bytes")
                 for direction, policy in self.transfers.items() for replica in range(self.replicas)]
 
-    def name(self, direction, replica):
+    def name(self, direction: str, replica: int) -> str:
         return f"{self.namespace}{direction}@r{replica}"
 
-    def transfer_plan(self, direction, replica, *, stage_hbm=None,
-                      tokens=0, requests=0):
+    def transfer_plan(
+        self, direction: str, replica: int, *, stage_hbm: str | None = None,
+        tokens: int = 0, requests: int = 0,
+    ) -> tuple[WorkBasis, ...]:
         """Instantiate the same WorkBasis used by execution and fragments."""
         policy = self.transfers.get(direction)
         if policy is None:
@@ -163,7 +284,10 @@ class ServingIO:
             per_token=policy.bytes_per_token,
             per_request=policy.bytes_per_request, basis=policy.token_basis))
 
-    def transfer(self, execution, direction, prefix, replica, ready, tokens, requests):
+    def transfer(
+        self, execution: _ServingExecution, direction: str, prefix: str, replica: int,
+        ready: Event, tokens: int, requests: int,
+    ) -> Event:
         policy = self.transfers.get(direction)
         if policy is None:
             return ready
@@ -175,7 +299,7 @@ class ServingIO:
         demand = {basis.resource: basis.volume(tokens, requests) for basis in plan}
         coupled = False
         dies = execution.stage_dies.get((replica, stage), ())
-        machine = getattr(execution.case, "machine", None)
+        machine = execution.case.machine
         if volume > 0.0 and dies and machine is not None:
             from mindie_agent.sim.prediction.collectives.ports import (
                 host_dma_resources_for_dies,
@@ -205,7 +329,10 @@ class ServingIO:
         return execution.engine.submit(prefix + ":" + direction + ":complete", after=(copied,),
                                        latency=policy.latency_us / 1000, owner=f"replica:{replica}")
 
-    def input(self, execution, prefix, replica, schedule, work):
+    def input(
+        self, execution: _ServingExecution, prefix: str, replica: int,
+        schedule: Event, work: IterationWork,
+    ) -> tuple[Event, Event]:
         if not self.enabled or not work.plan.requests:
             return schedule, schedule
         prepared = execution.engine.submit(
@@ -213,9 +340,7 @@ class ServingIO:
             after=(schedule,), owner=f"replica:{replica}")
         policy = self.transfers.get("h2d")
         tokens = work.padded_tokens if policy and policy.token_basis == "padded" else work.valid_tokens
-        client_requests = sum(
-            1 for view in work.plan.requests if not getattr(view, "padding", False)
-        )
+        client_requests = sum(1 for view in work.plan.requests if not view.padding)
         copied = self.transfer(execution, "h2d", prefix, replica, prepared,
                                tokens, client_requests)
         if not self.record_events:
@@ -232,7 +357,10 @@ class ServingIO:
         }
         return prepared, copied
 
-    def output(self, execution, prefix, replica, work, commits, body_complete, emitted):
+    def output(
+        self, execution: _ServingExecution, prefix: str, replica: int, work: IterationWork,
+        commits: Mapping[str, Event], body_complete: Event, emitted: Mapping[str, int],
+    ) -> tuple[dict[str, Event], dict[str, Event], Event]:
         if not self.enabled:
             return {request: commits[request] for request in emitted}, {}, body_complete
         if not work.plan.requests:
@@ -275,11 +403,13 @@ class ServingIO:
         # Even a chunk with no sampled token has CPU completion work.
         return host_results, client, host
 
-    def pop_batch_events(self, prefix):
+    def pop_batch_events(self, prefix: str) -> _BatchEvents | None:
         """Take the active batch's actual event handles and release the entry."""
         return self.batch_events.pop(prefix, None)
 
-    def fragments(self, replica=0, *, h2d_hbm=None, d2h_hbm=None):
+    def fragments(
+        self, replica: int = 0, *, h2d_hbm: str | None = None, d2h_hbm: str | None = None,
+    ) -> tuple[FrameworkFragment, ...]:
         """Declared no-layer framework tasks, triggers and typed ports.
 
         These declarations describe the same submissions performed by
@@ -290,21 +420,21 @@ class ServingIO:
             return ()
         scheduler = f"{self.namespace}scheduler@r{replica}"
 
-        def ready(name):
+        def ready(name: str) -> EventPortSpec:
             return EventPortSpec(name="ready." + name, direction="in", event="ready",
                                  scope="cohort", readiness="same_invocation")
 
-        def complete(name, scope="cohort"):
+        def complete(name: str, scope: str = "cohort") -> EventPortSpec:
             return EventPortSpec(name="complete." + name, direction="out",
                                  event="complete", scope=scope,
                                  readiness="producer_complete")
 
-        def done(name, scope="cohort"):
+        def done(name: str, scope: str = "cohort") -> EventPortSpec:
             return EventPortSpec(name="done." + name, direction="in",
                                  event="complete", scope=scope,
                                  readiness="producer_complete")
 
-        def recorded(name):
+        def recorded(name: str) -> EventPortSpec:
             return EventPortSpec(name="record." + name, direction="out",
                                  event="record", scope="cohort",
                                  readiness="producer_complete")
@@ -385,14 +515,25 @@ class ServingIO:
             ))
         return tuple(fragments)
 
-    def summary(self):
+    def summary(self) -> dict[str, JsonValue | None]:
+        transfers: JsonObject = {}
+        for name, policy in self.transfers.items():
+            fields: JsonObject = asdict(policy)
+            transfers[name] = fields
         return {"enabled": self.enabled, "host_prepare_ms": self.host_prepare_ms,
                 "host_result_ms": self.host_result_ms,
                 "client_delivery_ms": self.client_delivery_ms,
-                "transfers": {name: asdict(policy) for name, policy in self.transfers.items()},
+                "transfers": transfers,
                 "payload_scope": "representative_shard",
                 "host_resource": "replica_scheduler_fifo",
                 "copy_resources": "separate_direction_links_shared_with_endpoint_hbm"}
+
+
+def _elapsed_ms(later: float | None, earlier: _TimelineValue) -> float:
+    if later is not None and isinstance(earlier, (int, float)):
+        return later - earlier
+    raise TypeError(
+        f"unsupported operand type(s) for -: '{type(later).__name__}' and '{type(earlier).__name__}'")
 
 
 @dataclass
@@ -403,46 +544,50 @@ class TokenTimeline:
     itl_sum: float = 0
     itl_max: float = 0
 
-    def record(self, count, at_ms):
+    def record(self, count: int, at_ms: float) -> None:
         if self.first_ms is None:
             self.first_ms = at_ms
         else:
-            gap = at_ms - self.last_ms
+            gap = _elapsed_ms(at_ms, self.last_ms)
             self.itl_sum += gap
             self.itl_max = max(self.itl_max, gap)
         self.last_ms = at_ms
         self.tokens += count
 
-    def row(self, state):
-        row = state.to_dict()
+    def row(self, state: _RequestProgress) -> dict[str, _TimelineValue]:
+        row: dict[str, _TimelineValue] = state.to_dict()
         complete = self.tokens >= state.request.output_tokens
         intervals = max(0, self.tokens - 1)
+        itl = {"count": intervals, "mean_ms": self.itl_sum / intervals if intervals else None,
+               "max_ms": self.itl_max if intervals else None}
         return {**row, "generated_tokens": self.tokens,
                 "first_token_abs_ms": self.first_ms, "last_token_abs_ms": self.last_ms,
                 "finish_ms": self.last_ms if complete else None,
-                "ttft_ms": None if self.first_ms is None else self.first_ms - row["arrival_ms"],
-                "tpot_ms": ((self.last_ms - self.first_ms) / intervals
+                "ttft_ms": None if self.first_ms is None else _elapsed_ms(self.first_ms, row["arrival_ms"]),
+                "tpot_ms": (_elapsed_ms(self.last_ms, self.first_ms) / intervals
                             if complete and intervals else None),
-                "e2e_ms": self.last_ms - row["arrival_ms"] if complete else None,
+                "e2e_ms": _elapsed_ms(self.last_ms, row["arrival_ms"]) if complete else None,
                 "status": "served" if complete else "unserved",
-                "itl": {"count": intervals, "mean_ms": self.itl_sum / intervals if intervals else None,
-                        "max_ms": self.itl_max if intervals else None}}
+                "itl": itl}
 
 
-def _quota_exhausted(state, quota) -> bool:
+def _quota_exhausted(state: _RequestProgress, quota: Mapping[str, int]) -> bool:
     request_id = state.request.request_id
     return request_id in quota and state.generated >= quota[request_id]
 
 
-def _blocked_by_quota_ancestor(state, scheduler, predecessor_of, quota) -> bool:
+def _blocked_by_quota_ancestor(
+    state: _RequestProgress, scheduler: _QuotaScheduler, predecessor_of: Mapping[str, str], quota: Mapping[str, int],
+) -> bool:
     seen: set[str] = set()
-    cursor = state
+    by_id: Mapping[str, _RequestProgress] = scheduler.by_id
+    cursor: _RequestProgress | None = state
     while cursor is not None and cursor.request.request_id not in seen:
         seen.add(cursor.request.request_id)
         pred_id = predecessor_of.get(cursor.request.request_id)
         if pred_id is None:
             return False
-        prior = scheduler.by_id.get(pred_id)
+        prior = by_id.get(pred_id)
         if prior is None:
             return False
         if prior.done:
@@ -455,13 +600,14 @@ def _blocked_by_quota_ancestor(state, scheduler, predecessor_of, quota) -> bool:
     return False
 
 
-def _quota_boundary(schedulers, quota) -> bool:
+def _quota_boundary(schedulers: Iterable[_QuotaScheduler], quota: Mapping[str, int]) -> bool:
     if not quota:
         return False
     for scheduler in schedulers:
+        successors: Mapping[str, _RequestProgress] = scheduler.successors
         predecessor_of = {
             successor.request.request_id: request_id
-            for request_id, successor in scheduler.successors.items()
+            for request_id, successor in successors.items()
         }
         for state in scheduler.states:
             if state.done or _quota_exhausted(state, quota):
@@ -474,7 +620,7 @@ def _quota_boundary(schedulers, quota) -> bool:
 
 
 @contextmanager
-def _quota_scope(schedulers, quota):
+def _quota_scope(schedulers: Iterable[_QuotaScheduler], quota: Mapping[str, int]) -> Iterator[None]:
     """Apply the observation/emission quota only around schedule().
 
     ``Progress.request.output_tokens`` keeps its original request value at all
@@ -482,8 +628,8 @@ def _quota_scope(schedulers, quota):
     forms the next plan, so a bounded window cannot turn a short remainder into
     a completed request or release its closed-loop successor.
     """
-    saved_release = []
-    saved_request = []
+    saved_release: list[tuple[_RequestProgress, float]] = []
+    saved_request: list[tuple[_RequestProgress, RequestSpec]] = []
     try:
         if quota:
             for scheduler in schedulers:

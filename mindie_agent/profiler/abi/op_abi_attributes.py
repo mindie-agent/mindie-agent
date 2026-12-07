@@ -37,14 +37,21 @@
 from __future__ import annotations
 
 import math
-from mindie_agent.profiler.sources.values import bounded_summary, bounded_mapping, bounded_sequence, validate_count_attributes
-from mindie_agent.profiler.sources.events import ProfilerUsageError
 from collections.abc import Mapping, Sequence
 from typing import Any
+
+from mindie_agent.profiler.sources.events import ProfilerUsageError
+from mindie_agent.profiler.sources.values import (
+    bounded_mapping,
+    bounded_sequence,
+    bounded_summary,
+    validate_count_attributes,
+)
 
 ATTR_ALIASES = {
     "head_num": ("num_heads", "num_query_heads"),
     "num_key_value_heads": ("num_kv_heads",),
+    "num_kv_heads": ("num_key_value_heads",),
     "scale_value": ("scale", "softmax_scale"),
     "keep_prob": ("keep_probability",),
     "pre_tokens": ("pre_tockens",),
@@ -52,7 +59,7 @@ ATTR_ALIASES = {
     "actual_seq_q_len": ("actual_seq_lengths_q", "actual_seq_qlen", "actual_seq_lengths_query"),
     "actual_seq_kv_len": ("actual_seq_lengths_kv", "actual_seq_kvlen"),
     "actual_seq_lengths": ("actual_seq_lengths_q", "actual_seq_qlen"),
-    "actual_seq_lengths_kv": ("actual_seq_lengths_kv", "actual_seq_kvlen"),
+    "actual_seq_lengths_kv": ("actual_seq_kvlen",),
     "expert_tokens_count_or_cumsum_flag": ("expert_tokens_num_type",),
     "expert_tokens_before_capacity_flag": ("expert_tokens_num_flag",),
     "block_size": ("block_size",),
@@ -60,7 +67,7 @@ ATTR_ALIASES = {
 }
 INT_RULES: dict[str, tuple[float, float]] = {
     "head_num": (1, 1 << 20), "num_heads": (1, 1 << 20),
-    "num_key_value_heads": (0, 1 << 20), "expert_num": (1, 1 << 24),
+    "num_key_value_heads": (0, 1 << 20), "num_kv_heads": (0, 1 << 20), "expert_num": (1, 1 << 24),
     "num_experts": (1, 1 << 24), "k": (1, 1 << 20),
     "block_size": (1, 1 << 24), "sparse_mode": (0, 255),
     "inner_precise": (0, 255), "split_item": (0, 255),
@@ -117,6 +124,9 @@ def attr_issue(name: str, kind: str, value: Any,
                ) -> tuple[dict[str, Any] | None, Any]:
     """Validate one scalar attribute and return an issue plus normalized value."""
     spec = bounded_mapping(spec, "attribute specification") if spec is not None else None
+    if value == "?[unobserved]":
+        return {"code": "invalid_attribute_value", "name": name,
+                "detail": "kernel attribute was not observed"}, None
     if kind == "int":
         if isinstance(value, (str, bytes)):
             return {"code": "invalid_attribute_type", "name": name,
@@ -200,14 +210,13 @@ def attr_issue(name: str, kind: str, value: Any,
             return {"code": "invalid_array_range", "name": name,
                     "detail": f"element below {minimum}: {bounded_summary(items)}"}, None
         if metadata.get("ordered") and any(
-                right < left for left, right in zip(items, items[1:])):
+                right < left for left, right in zip(items, items[1:], strict=False)):
             return {"code": "invalid_array_order", "name": name,
                     "detail": f"not non-decreasing: {bounded_summary(items)}"}, None
         return None, items
-    if kind == "str":
-        if not isinstance(value, str):
-            return {"code": "invalid_attribute_type", "name": name,
-                    "detail": f"expected str, got {bounded_summary(value)}"}, None
+    if kind == "str" and not isinstance(value, str):
+        return {"code": "invalid_attribute_type", "name": name,
+                "detail": f"expected str, got {bounded_summary(value)}"}, None
     text = str(value)
     enum = STR_ENUMS.get(name)
     if enum is not None and text not in enum:

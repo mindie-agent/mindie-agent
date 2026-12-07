@@ -32,9 +32,14 @@ import collections
 import ctypes
 import dataclasses
 import hashlib
+import math
+import re
+import struct
 import sys
+from bisect import bisect_right
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import product
 from typing import Any, Literal
 
 from mindie_agent.debugger.api import NumericIssueKind
@@ -95,6 +100,123 @@ _DTYPE_ELEMENT_BYTES: dict[str, int] = {
     "complex64": 8,
     "complex128": 16,
 }
+
+
+_TENSOR_FORMATS = {
+    "bool": "?", "uint8": "B", "int8": "b", "int16": "h", "uint16": "H",
+    "int32": "i", "uint32": "I", "int64": "q", "uint64": "Q",
+    "float16": "e", "bfloat16": "H", "float32": "f", "float64": "d",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class ArchivedTensor:
+    """A dense, row-major tensor with its original dtype and little-endian element bytes."""
+
+    dtype: str
+    shape: tuple[int, ...]
+    data: bytes
+
+    def __post_init__(self) -> None:
+        if self.dtype not in _TENSOR_FORMATS:
+            raise ValueError(f"Unsupported archived tensor dtype {self.dtype!r}.")
+        if len(self.shape) > MAX_TREE_DEPTH or any(type(dim) is not int or dim < 0 for dim in self.shape):
+            raise ValueError(f"Invalid archived tensor shape {self.shape!r}.")
+        if len(self.data) != math.prod(self.shape) * _DTYPE_ELEMENT_BYTES[self.dtype]:
+            raise ValueError(f"Tensor byte length does not match {self.dtype} {self.shape}.")
+
+    @property
+    def stride(self) -> tuple[int, ...]:
+        return self._stride_for_shape(self.shape)
+
+    def values(self) -> tuple[int | float, ...]:
+        words = struct.iter_unpack("<" + _TENSOR_FORMATS[self.dtype], self.data)
+        if self.dtype == "bfloat16":
+            return tuple(struct.unpack("<f", struct.pack("<I", word << 16))[0] for (word,) in words)
+        return tuple(value for (value,) in words)
+
+    @classmethod
+    def from_values(cls, dtype: str, shape: tuple[int, ...], values: Sequence[int | float]) -> ArchivedTensor:
+        if dtype not in _TENSOR_FORMATS:
+            raise ValueError(f"Unsupported archived tensor dtype {dtype!r}.")
+        try:
+            if dtype == "bfloat16":
+                # Round the binary32 mantissa to nearest even and preserve NaN as NaN.
+                words = []
+                for value in values:
+                    bits, = struct.unpack("<I", struct.pack("<f", value))
+                    words.append((bits >> 16) | 0x40 if math.isnan(value) else (bits + 0x7FFF + ((bits >> 16) & 1)) >> 16)
+                data = struct.pack(f"<{len(words)}H", *words)
+            else:
+                data = struct.pack(f"<{len(values)}{_TENSOR_FORMATS[dtype]}", *values)
+        except (struct.error, OverflowError) as exc:
+            raise ValueError(f"Tensor values cannot be encoded as {dtype}: {exc}") from exc
+        return cls(dtype, shape, data)
+
+    @classmethod
+    def from_storage(
+        cls,
+        dtype: str,
+        shape: tuple[int, ...],
+        stride: tuple[int, ...],
+        offset: int,
+        active_runs: tuple[tuple[int, int], ...],
+        payload: bytes,
+        *,
+        max_bytes: int,
+    ) -> ArchivedTensor:
+        if dtype not in _TENSOR_FORMATS:
+            raise ValueError(f"Unsupported archived tensor dtype {dtype!r}.")
+        if (
+            len(shape) > MAX_TREE_DEPTH or len(shape) != len(stride)
+            or any(type(x) is not int or x < 0 for x in (*shape, *stride, offset))
+        ):
+            raise ValueError("Invalid archived tensor shape, stride or storage offset.")
+        item_size = _DTYPE_ELEMENT_BYTES[dtype]
+        byte_count = math.prod(shape) * item_size
+        if byte_count > max_bytes:
+            raise ValueError(f"Tensor view needs {byte_count} bytes, above the {max_bytes} byte limit.")
+        if not byte_count:
+            return cls(dtype, shape, b"")
+        packed_offset = 0
+        starts = []
+        runs = []
+        for start, end in active_runs:
+            if runs and start < runs[-1][0]:
+                raise ValueError("Tensor storage runs overlap or are out of order.")
+            starts.append(start)
+            runs.append((end, packed_offset))
+            packed_offset += end - start
+        if packed_offset != len(payload):
+            raise ValueError("Tensor storage runs do not cover the verified payload length.")
+
+        def read(start: int, count: int) -> bytes:
+            index = bisect_right(starts, start) - 1
+            if index < 0 or start + count > runs[index][0]:
+                raise ValueError("Tensor view accesses bytes outside its captured storage runs.")
+            packed = runs[index][1] + start - starts[index]
+            return payload[packed:packed + count]
+
+        start = offset * item_size
+        dense = all(actual == expected or dim <= 1 for actual, expected, dim in zip(
+            stride, cls._stride_for_shape(shape), shape, strict=True,
+        ))
+        if dense:
+            return cls(dtype, shape, read(start, byte_count))
+        data = bytearray()
+        for indices in product(*(range(dim) for dim in shape)):
+            position = start + item_size * sum(i * step for i, step in zip(indices, stride, strict=True))
+            data.extend(read(position, item_size))
+        return cls(dtype, shape, bytes(data))
+
+    @staticmethod
+    def _stride_for_shape(shape: tuple[int, ...]) -> tuple[int, ...]:
+        stride = 1
+        sizes = []
+        for dim in reversed(shape):
+            sizes.append(stride)
+            stride *= max(dim, 1)
+        return tuple(reversed(sizes))
 
 
 class SnapshotBudgetExceededError(RuntimeError):
@@ -1198,3 +1320,147 @@ def _compare_torch_tensors(
 
 # Convenience alias so callers migrating from `collections.namedtuple` checks remain readable.
 _ = collections.namedtuple
+
+
+@dataclass(frozen=True, slots=True)
+class StorageObservation:
+    """One tensor's recorded allocation and optional observed byte digest."""
+
+    name: str
+    device: str
+    data_ptr: int
+    nbytes: int
+    allocation_id: str | None
+    sha256: str | None
+
+    @property
+    def address(self) -> tuple[str, int]:
+        return self.device, self.data_ptr
+
+
+@dataclass(frozen=True, slots=True)
+class StorageEvidence:
+    """Storage observations from a single address space identified by a capture scope."""
+
+    scope: str
+    tensors: tuple[StorageObservation, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class StorageChange:
+    name: str
+    identity: Literal["same_allocation", "rebound", "same_address", "unavailable"]
+    bytes_changed: bool | None
+
+
+@dataclass(frozen=True, slots=True)
+class StorageInventory:
+    tensors: int
+    storages: int
+    observed_bytes: int
+    alias_groups: tuple[tuple[str, ...], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryEvidenceReport:
+    before: StorageInventory
+    after: StorageInventory | None
+    changes: tuple[StorageChange, ...]
+
+
+def parse_storage_evidence(value: object) -> StorageEvidence:
+    """Validate debugger storage snapshot JSON at ingress."""
+    if not isinstance(value, Mapping) or not isinstance(value.get("tensors"), list):
+        raise ValueError("Storage evidence requires an object with a tensors array.")
+    scope = value.get("scope")
+    if type(scope) is not str or not scope.strip():
+        raise ValueError("Storage evidence requires a nonempty address-space scope.")
+    entries = {}
+    for entry in value["tensors"]:
+        if not isinstance(entry, Mapping):
+            raise ValueError("Each storage observation must be an object.")
+        name, device = entry.get("name"), entry.get("device")
+        ptr, nbytes = entry.get("data_ptr"), entry.get("nbytes")
+        allocation, digest = entry.get("allocation_id"), entry.get("sha256")
+        if (
+            type(name) is not str or not name or name in entries
+            or type(device) is not str or not device
+            or type(ptr) is not int or ptr <= 0
+            or type(nbytes) is not int or nbytes < 0
+            or (allocation is not None and (type(allocation) is not str or not allocation))
+            or (digest is not None and (type(digest) is not str or not re.fullmatch(r"[0-9a-f]{64}", digest)))
+        ):
+            raise ValueError("Storage evidence has an invalid or duplicate tensor observation.")
+        entries[name] = StorageObservation(name, device, ptr, nbytes, allocation, digest)
+    if not entries:
+        raise ValueError("Storage evidence requires at least one observation.")
+    return StorageEvidence(scope, tuple(entries.values()))
+
+
+def compare_storage_evidence(before: StorageEvidence, after: StorageEvidence) -> tuple[StorageChange, ...]:
+    """Compare observed addresses and byte digests from comparable capture scopes."""
+    left = {record.name: record for record in before.tensors}
+    right = {record.name: record for record in after.tensors}
+    changes = []
+    for name in dict.fromkeys((*left, *right)):
+        a, b = left.get(name), right.get(name)
+        if a is None or b is None or before.scope != after.scope:
+            changes.append(StorageChange(name, "unavailable", None))
+            continue
+        identity: Literal["same_allocation", "rebound", "same_address", "unavailable"]
+        if a.address != b.address or (a.allocation_id and b.allocation_id and a.allocation_id != b.allocation_id):
+            identity = "rebound"
+        elif a.allocation_id and a.allocation_id == b.allocation_id:
+            identity = "same_allocation"
+        else:
+            identity = "same_address"
+        comparable = a.nbytes == b.nbytes and a.sha256 is not None and b.sha256 is not None
+        changes.append(StorageChange(name, identity, a.sha256 != b.sha256 if comparable else None))
+    return tuple(changes)
+
+
+def _storage_inventory(snapshot: StorageEvidence) -> StorageInventory:
+    groups: dict[tuple[str, int], list[StorageObservation]] = {}
+    for item in snapshot.tensors:
+        groups.setdefault(item.address, []).append(item)
+    if any(len({item.nbytes for item in group}) != 1 for group in groups.values()):
+        raise ValueError("Aliased storage observations disagree on allocation size.")
+    return StorageInventory(
+        len(snapshot.tensors), len(groups), sum(group[0].nbytes for group in groups.values()),
+        tuple(tuple(item.name for item in group) for group in groups.values() if len(group) > 1),
+    )
+
+
+def inspect_memory_evidence(before: StorageEvidence, after: StorageEvidence | None) -> MemoryEvidenceReport:
+    return MemoryEvidenceReport(
+        _storage_inventory(before), _storage_inventory(after) if after is not None else None,
+        compare_storage_evidence(before, after) if after is not None else (),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class ArchivedTensorMemory:
+    name: str
+    dtype: str
+    shape: tuple[int, ...]
+    logical_bytes: int
+
+
+@dataclass(frozen=True, slots=True)
+class ArchivedMemoryReport:
+    before: tuple[ArchivedTensorMemory, ...]
+    after: tuple[ArchivedTensorMemory, ...] | None
+    storage_identity: None = None
+
+
+def inspect_archived_memory(
+    before: Mapping[str, ArchivedTensor], after: Mapping[str, ArchivedTensor] | None,
+) -> ArchivedMemoryReport:
+    """Report logical tensor sizes for files without runtime storage addresses."""
+    def inventory(tensors: Mapping[str, ArchivedTensor]) -> tuple[ArchivedTensorMemory, ...]:
+        return tuple(
+            ArchivedTensorMemory(name, tensor.dtype, tensor.shape, len(tensor.data))
+            for name, tensor in tensors.items()
+        )
+
+    return ArchivedMemoryReport(inventory(before), inventory(after) if after is not None else None)

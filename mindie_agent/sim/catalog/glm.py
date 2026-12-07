@@ -39,11 +39,20 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any
+from typing import TypedDict
 
-from mindie_agent.sim.catalog.config import _int, _require
+from mindie_agent.sim.catalog.config import _int
 from mindie_agent.sim.catalog.draft_spec import parse_draft_max_position_embeddings
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonValue, Slot
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.datapath import SourceRef
+from mindie_agent.sim.schema.json_wire import (
+    is_wire_null,
+    wire_array,
+    wire_integer,
+    wire_number,
+    wire_required_integer,
+)
 from mindie_agent.sim.schema.model import LayerPlan
 from mindie_agent.sim.schema.model_types import AuxiliarySpec, DraftSpec, merge_source
 
@@ -51,23 +60,59 @@ DEFAULT_QK_HEAD_DIM = 256
 MTP_PP_CAPABILITY = (1, 2, 4, 8, 16)
 GLM_KDA_GATE_LOWER_BOUND = -5.0
 FP32_STATE_BYTES = 4
-GLM_MTP_SOURCE: dict[str, str] = {
-    "repository": "vllm-project/vllm-ascend",
-    "revision": "405617bae227fe5b097ff163efaa60bb7f22c698",
-    "relative_path": "vllm_ascend/models/glm5next/model.py",
-    "source_sha256": "0af1c43f5827441974c9f7691acd1868c924250bbb041fb390987732731b46cd",
-}
+GLM_MTP_SOURCE: dict[str, str] = SourceRef(
+    repository="vllm-project/vllm-ascend",
+    revision="405617bae227fe5b097ff163efaa60bb7f22c698",
+    relative_path="vllm_ascend/models/glm5next/model.py",
+    source_sha256="0af1c43f5827441974c9f7691acd1868c924250bbb041fb390987732731b46cd",
+).to_dict()
 
 
-def _index_pool(c):
-    size = int(c.get("index_kpool") or 1)
+class _IndexPoolFields(TypedDict):
+    index_kpool: int
+    index_kpool_compress: bool
+    index_kpool_always_select_tail: bool
+
+
+class _RouterFields(TypedDict, total=False):
+    router_dtype: str
+    router_output_dtype: str
+    router_precast_weight_copy: bool
+
+
+class _HybridFfnFields(_RouterFields):
+    intermediate_size: int
+    num_experts: int
+    top_k: int
+    moe_intermediate_size: int
+    num_shared_experts: int
+    router_input_size: int
+    router_mode: str
+    router_norm_topk: bool
+    router_groups: int
+    router_group_topk: int
+    routed_scaling_factor: float
+    swiglu_limit: float
+    hyper_connections: bool
+    hc_mult: int
+    hc_sinkhorn_iters: int
+    hc_final_collapse: str
+    native_layer_id: int
+    scope: str
+    ffn: str
+    shared_intermediate_size: int
+    router_noaux_tc: bool
+
+
+def _index_pool(c: Mapping[str, JsonValue]) -> _IndexPoolFields:
+    size = wire_integer(c.get("index_kpool") or 1, "invalid_index_kpool")
     compress = bool(c.get("index_kpool_compress", False))
     tail = bool(c.get("index_kpool_always_select_tail", False))
     topk = _int(c, "index_topk")
     if size < 1 or (size > 1 and (not compress or topk <= 0 or topk % size)):
         raise ModelingError("model_config_index_pool_requires_compression_and_integral_topk_pools")
-    return dict(index_kpool=size, index_kpool_compress=compress,
-                index_kpool_always_select_tail=tail)
+    return {"index_kpool": size, "index_kpool_compress": compress,
+            "index_kpool_always_select_tail": tail}
 
 
 #: The checkpoint may declare an FP32 gate matrix.  ``vllm-ascend``'s
@@ -77,7 +122,7 @@ def _index_pool(c):
 _FP32_ROUTER_DECLARATIONS = frozenset({"float32", "fp32"})
 
 
-def _router_tier4(c: Mapping[str, Any]) -> dict[str, Any]:
+def _router_tier4(c: Mapping[str, JsonValue]) -> _RouterFields:
     """Declared router operands for the checkpoint's declared gate precision."""
     if str(c.get("moe_router_dtype", "")).strip().lower() in _FP32_ROUTER_DECLARATIONS:
         return {"router_dtype": "", "router_output_dtype": "fp32",
@@ -85,18 +130,18 @@ def _router_tier4(c: Mapping[str, Any]) -> dict[str, Any]:
     return {}
 
 
-def _glm_plans(c: Mapping[str, Any]) -> list[LayerPlan]:
+def _glm_plans(c: Mapping[str, JsonValue]) -> list[LayerPlan]:
     if c.get("layer_types") or c.get("linear_attn_config"):
         return _glm_hybrid_plans(c)
-    layers = int(_require(c, "num_hidden_layers"))
-    h = int(_require(c, "hidden_size"))
-    heads = int(_require(c, "num_attention_heads"))
-    q_rank = int(_require(c, "q_lora_rank"))
-    kv_rank = int(_require(c, "kv_lora_rank"))
-    qk_head = int(c.get("qk_head_dim", 0) or 0)
-    qk_nope = int(c.get("qk_nope_head_dim", 0) or 0)
-    rope = int(c.get("qk_rope_head_dim", 0) or 0)
-    v_dim = int(c.get("v_head_dim", 0) or 0)
+    layers = wire_required_integer(c, "num_hidden_layers")
+    h = wire_required_integer(c, "hidden_size")
+    heads = wire_required_integer(c, "num_attention_heads")
+    q_rank = wire_required_integer(c, "q_lora_rank")
+    kv_rank = wire_required_integer(c, "kv_lora_rank")
+    qk_head = wire_integer(c.get("qk_head_dim", 0) or 0, "invalid_qk_head_dim")
+    qk_nope = wire_integer(c.get("qk_nope_head_dim", 0) or 0, "invalid_qk_nope_head_dim")
+    rope = wire_integer(c.get("qk_rope_head_dim", 0) or 0, "invalid_qk_rope_head_dim")
+    v_dim = wire_integer(c.get("v_head_dim", 0) or 0, "invalid_v_head_dim")
     mla_use_nope = bool(c.get("mla_use_nope", False))
     if rope == 0 and not mla_use_nope:
         raise ModelingError("model_config_glm_mla_rope_missing_without_nope")
@@ -104,8 +149,8 @@ def _glm_plans(c: Mapping[str, Any]) -> list[LayerPlan]:
         raise ModelingError("model_config_glm_mla_dims_missing")
     if qk_nope + rope != qk_head:
         raise ModelingError(f"model_config_glm_qk_split_mismatch:{qk_nope}+{rope}!={qk_head}")
-    mlp_types = [str(v) for v in (c.get("mlp_layer_types") or ())]
-    index_types = [str(v) for v in (c.get("indexer_types") or ())]
+    mlp_types = [str(v) for v in (wire_array(c.get("mlp_layer_types") or [], "invalid_mlp_layer_types"))]
+    index_types = [str(v) for v in (wire_array(c.get("indexer_types") or [], "invalid_indexer_types"))]
     first_dense = _int(c, "first_k_dense_replace")
     dense_i = _int(c, "intermediate_size")
     experts = _int(c, "n_routed_experts")
@@ -135,7 +180,7 @@ def _glm_plans(c: Mapping[str, Any]) -> list[LayerPlan]:
             index=index, attention="mla", architecture="mla_dsa", ffn=ffn,
             indexer=indexer,
             indexer_type=indexer_type if indexer_type in {"full", "shared"} else "shared",
-            num_heads=heads, num_kv_heads=int(c.get("num_key_value_heads", heads) or heads),
+            num_heads=heads, num_kv_heads=wire_integer(c.get("num_key_value_heads", heads) or heads, "invalid_num_key_value_heads"),
             head_dim=qk_head, q_lora_rank=q_rank, kv_lora_rank=kv_rank,
             qk_nope_head_dim=qk_nope, qk_rope_head_dim=rope, v_head_dim=v_dim,
             mla_variant="latent_mla", mla_use_nope=mla_use_nope,
@@ -150,8 +195,8 @@ def _glm_plans(c: Mapping[str, Any]) -> list[LayerPlan]:
             router_groups=_int(c, "n_group"),
             router_group_topk=_int(c, "topk_group"),
             router_noaux_tc=bool(ffn == "moe" and str(c.get("topk_method", "")) == "noaux_tc"),
-            routed_scaling_factor=float(c.get("routed_scaling_factor") or 1.0),
-            swiglu_limit=float(c.get("swiglu_limit") or 0.0),
+            routed_scaling_factor=wire_number(c.get("routed_scaling_factor") or 1.0, "invalid_routed_scaling_factor"),
+            swiglu_limit=wire_number(c.get("swiglu_limit") or 0.0, "invalid_swiglu_limit"),
             shared_intermediate_size=shared * moe_i if ffn == "moe" else 0,
             index_source_layer_id=owner,
             index_k_owner_layer_id=index if indexer else owner,
@@ -172,7 +217,7 @@ def _glm_plans(c: Mapping[str, Any]) -> list[LayerPlan]:
 
 def _glm_kda_plan(
     index: int, kda_heads: int, kda_dim: int, conv_k: int, conv_width: int,
-    ffn_fields: Mapping[str, Any],
+    ffn_fields: _HybridFfnFields,
 ) -> LayerPlan:
     return LayerPlan(
         index=index, attention="kda", architecture="kda",
@@ -185,7 +230,7 @@ def _glm_kda_plan(
         recurrent_state_dtype="fp32",
         conv_state_elements=conv_width * (conv_k - 1),
         conv_state_dtype="bf16",
-        kda_gate_lower_bound=GLM_KDA_GATE_LOWER_BOUND,
+        kda_gate_lower_bound=Slot.of(GLM_KDA_GATE_LOWER_BOUND),
         kda_batch_chunk_norm=True,
         state_bytes=float(
             kda_heads * kda_dim * kda_dim * FP32_STATE_BYTES
@@ -195,7 +240,7 @@ def _glm_kda_plan(
     )
 
 
-def _glm_hybrid_plans(c: Mapping[str, Any]) -> list[LayerPlan]:
+def _glm_hybrid_plans(c: Mapping[str, JsonValue]) -> list[LayerPlan]:
     """Plans for the Flash release: native ``layer_types`` + KDA config.
 
     The schedule is the checkpoint's own zero-based array (45 entries:
@@ -203,16 +248,16 @@ def _glm_hybrid_plans(c: Mapping[str, Any]) -> list[LayerPlan]:
     an O(1)-in-sequence recurrent layer; every DSA entry is the GLM latent-MLA
     layer with a full indexer that owns its token-level index plane.
     """
-    layers = int(_require(c, "num_hidden_layers"))
-    h = int(_require(c, "hidden_size"))
-    heads = int(_require(c, "num_attention_heads"))
-    kv_heads = int(c.get("num_key_value_heads", heads) or heads)
-    q_rank = int(_require(c, "q_lora_rank"))
-    kv_rank = int(_require(c, "kv_lora_rank"))
-    qk_head = int(c.get("qk_head_dim", 0) or 0)
-    qk_nope = int(c.get("qk_nope_head_dim", 0) or 0)
-    rope = int(c.get("qk_rope_head_dim", 0) or 0)
-    v_dim = int(c.get("v_head_dim", 0) or 0)
+    layers = wire_required_integer(c, "num_hidden_layers")
+    h = wire_required_integer(c, "hidden_size")
+    heads = wire_required_integer(c, "num_attention_heads")
+    kv_heads = wire_integer(c.get("num_key_value_heads", heads) or heads, "invalid_num_key_value_heads")
+    q_rank = wire_required_integer(c, "q_lora_rank")
+    kv_rank = wire_required_integer(c, "kv_lora_rank")
+    qk_head = wire_integer(c.get("qk_head_dim", 0) or 0, "invalid_qk_head_dim")
+    qk_nope = wire_integer(c.get("qk_nope_head_dim", 0) or 0, "invalid_qk_nope_head_dim")
+    rope = wire_integer(c.get("qk_rope_head_dim", 0) or 0, "invalid_qk_rope_head_dim")
+    v_dim = wire_integer(c.get("v_head_dim", 0) or 0, "invalid_v_head_dim")
     mla_use_nope = bool(c.get("mla_use_nope", False))
     if rope == 0 and not mla_use_nope:
         raise ModelingError("model_config_glm_mla_rope_missing_without_nope")
@@ -222,12 +267,33 @@ def _glm_hybrid_plans(c: Mapping[str, Any]) -> list[LayerPlan]:
         raise ModelingError(
             f"model_config_glm_qk_split_mismatch:{qk_nope}+{rope}!={qk_head}"
         )
-    layer_types = [str(v) for v in (c.get("layer_types") or ())]
+    layer_types = [str(v) for v in (wire_array(c.get("layer_types") or [], "invalid_layer_types"))]
     if len(layer_types) != layers:
         raise ModelingError(
             f"model_config_glm_layer_schedule_mismatch:{len(layer_types)}!={layers}"
         )
-    mlp_types = [str(v) for v in (c.get("mlp_layer_types") or ())]
+    raw_mlp = c.get("mlp_layer_types", JsonNull.NULL)
+    first_dense = _int(c, "first_k_dense_replace")
+    if not 0 <= first_dense <= layers:
+        raise ModelingError("model_config_glm_dense_prefix_invalid")
+    if is_wire_null(raw_mlp):
+        mlp_types = ("dense",) * first_dense + ("sparse",) * (layers - first_dense)
+    else:
+        mlp_types = tuple(str(v) for v in wire_array(raw_mlp, "invalid_mlp_layer_types"))
+        if len(mlp_types) != layers or any(k not in {"dense", "sparse", "moe"} for k in mlp_types):
+            raise ModelingError("model_config_glm_mlp_schedule_invalid")
+        if "first_k_dense_replace" in c and any(
+            (kind == "dense") != (index < first_dense) for index, kind in enumerate(mlp_types)
+        ):
+            raise ModelingError("model_config_glm_dense_prefix_invalid")
+    index_types = c.get("indexer_types", JsonNull.NULL)
+    if not is_wire_null(index_types):
+        index_schedule = wire_array(index_types, "invalid_indexer_types")
+        if len(index_schedule) != layers or any(
+            value != "full" and (value != "none" or kind not in {"linear_attention", "kda"})
+            for kind, value in zip(layer_types, index_schedule, strict=True)
+        ):
+            raise ModelingError("model_config_glm_indexer_schedule_invalid")
     dense_i = _int(c, "intermediate_size")
     experts = _int(c, "n_routed_experts")
     top_k = _int(c, "num_experts_per_tok")
@@ -236,16 +302,16 @@ def _glm_hybrid_plans(c: Mapping[str, Any]) -> list[LayerPlan]:
     linear = c.get("linear_attn_config")
     if not isinstance(linear, Mapping):
         raise ModelingError("model_config_glm_linear_attn_missing")
-    kda_heads = int(linear.get("num_heads", 0) or 0)
-    kda_dim = int(linear.get("head_dim", 0) or 0)
-    conv_k = int(linear.get("short_conv_kernel_size", 4) or 4)
+    kda_heads = wire_integer(linear.get("num_heads", 0) or 0, "invalid_num_heads")
+    kda_dim = wire_integer(linear.get("head_dim", 0) or 0, "invalid_head_dim")
+    conv_k = wire_integer(linear.get("short_conv_kernel_size", 4) or 4, "invalid_short_conv_kernel_size")
     if kda_heads <= 0 or kda_dim <= 0:
         raise ModelingError("model_config_glm_kda_heads_missing")
     conv_width = 3 * kda_heads * kda_dim
     hyper = bool(c.get("mhc"))
     hc_mult = _int(c, "hc_mult") if hyper else 0
     hc_iters = _int(c, "hc_sinkhorn_iters") if hyper else 0
-    common = {
+    common: _HybridFfnFields = {
         "intermediate_size": dense_i,
         "num_experts": experts,
         "top_k": top_k,
@@ -256,35 +322,32 @@ def _glm_hybrid_plans(c: Mapping[str, Any]) -> list[LayerPlan]:
         "router_norm_topk": bool(c.get("norm_topk_prob", False)),
         "router_groups": _int(c, "n_group"),
         "router_group_topk": _int(c, "topk_group"),
-        "routed_scaling_factor": float(c.get("routed_scaling_factor") or 1.0),
-        "swiglu_limit": float(c.get("swiglu_limit") or 0.0),
+        "routed_scaling_factor": wire_number(c.get("routed_scaling_factor") or 1.0, "invalid_routed_scaling_factor"),
+        "swiglu_limit": wire_number(c.get("swiglu_limit") or 0.0, "invalid_swiglu_limit"),
         "hyper_connections": hyper,
         "hc_mult": hc_mult,
         "hc_sinkhorn_iters": hc_iters,
         "hc_final_collapse": "mean" if hyper else "learned",
         "native_layer_id": 0,
+        "ffn": "dense", "shared_intermediate_size": 0, "router_noaux_tc": False,
         "scope": "body",
         **_router_tier4(c),
     }
     plans: list[LayerPlan] = []
     for index, kind in enumerate(layer_types):
-        ffn = (
-            "dense"
-            if (index < len(mlp_types) and mlp_types[index] == "dense")
-            else "moe"
-        )
-        ffn_fields = dict(
-            common,
-            ffn=ffn,
-            intermediate_size=dense_i if ffn == "dense" else 0,
-            num_experts=experts if ffn == "moe" else 0,
-            top_k=top_k if ffn == "moe" else 0,
-            moe_intermediate_size=moe_i if ffn == "moe" else 0,
-            num_shared_experts=shared if ffn == "moe" else 0,
-            shared_intermediate_size=shared * moe_i if ffn == "moe" else 0,
-            router_noaux_tc=bool(ffn == "moe" and str(c.get("topk_method", "")) == "noaux_tc"),
-            native_layer_id=index,
-        )
+        ffn = "dense" if mlp_types[index] == "dense" else "moe"
+        ffn_fields: _HybridFfnFields = {
+            **common,
+            "ffn": ffn,
+            "intermediate_size": dense_i if ffn == "dense" else 0,
+            "num_experts": experts if ffn == "moe" else 0,
+            "top_k": top_k if ffn == "moe" else 0,
+            "moe_intermediate_size": moe_i if ffn == "moe" else 0,
+            "num_shared_experts": shared if ffn == "moe" else 0,
+            "shared_intermediate_size": shared * moe_i if ffn == "moe" else 0,
+            "router_noaux_tc": bool(ffn == "moe" and str(c.get("topk_method", "")) == "noaux_tc"),
+            "native_layer_id": index,
+        }
         if kind in {"linear_attention", "kda"}:
             plans.append(_glm_kda_plan(index, kda_heads, kda_dim, conv_k, conv_width, ffn_fields))
         elif kind in {"full_attention", "mla"} or kind.endswith("_sparse_attention"):
@@ -326,80 +389,81 @@ def _glm_hybrid_plans(c: Mapping[str, Any]) -> list[LayerPlan]:
     return plans
 
 
-def _aux_glm(c: Mapping[str, Any]) -> AuxiliarySpec:
+def _aux_glm(c: Mapping[str, JsonValue]) -> AuxiliarySpec:
     nextn = _int(c, "num_nextn_predict_layers")
     if nextn <= 0:
         return AuxiliarySpec()
-    h = int(c["hidden_size"])
+    h = wire_integer(c["hidden_size"], "invalid_hidden_size")
     experts = _int(c, "n_routed_experts")
     top_k = _int(c, "num_experts_per_tok")
     moe_i = _int(c, "moe_intermediate_size")
     shared = _int(c, "n_shared_experts")
-    kv_rank = int(c["kv_lora_rank"])
-    rope_dim = int(c["qk_rope_head_dim"])
+    kv_rank = wire_integer(c["kv_lora_rank"], "invalid_kv_lora_rank")
+    rope_dim = wire_integer(c["qk_rope_head_dim"], "invalid_qk_rope_head_dim")
     hyper = bool(c.get("mhc"))
     normalized_mtp_input = bool(c.get("layer_types") or c.get("linear_attn_config"))
     mtp = DraftSpec(
         kind="mtp", layers=nextn, hidden_size=h, intermediate_size=moe_i,
-        num_heads=int(c["num_attention_heads"]),
-        num_kv_heads=int(c.get("num_key_value_heads", 1) or 1),
-        head_dim=int(c.get("qk_head_dim", DEFAULT_QK_HEAD_DIM) or DEFAULT_QK_HEAD_DIM),
-        q_width=int(c["num_attention_heads"]) * int(c.get("qk_head_dim", DEFAULT_QK_HEAD_DIM) or DEFAULT_QK_HEAD_DIM),
-        kv_width=int(c.get("qk_head_dim", DEFAULT_QK_HEAD_DIM) or DEFAULT_QK_HEAD_DIM), attention_kind="mla",
+        num_heads=wire_integer(c["num_attention_heads"], "invalid_num_attention_heads"),
+        num_kv_heads=wire_integer(c.get("num_key_value_heads", 1) or 1, "invalid_num_key_value_heads"),
+        head_dim=wire_integer(c.get("qk_head_dim", DEFAULT_QK_HEAD_DIM) or DEFAULT_QK_HEAD_DIM, "invalid_qk_head_dim"),
+        q_width=wire_integer(c["num_attention_heads"], "invalid_num_attention_heads") * wire_integer(c.get("qk_head_dim", DEFAULT_QK_HEAD_DIM) or DEFAULT_QK_HEAD_DIM, "invalid_qk_head_dim"),
+        kv_width=wire_integer(c.get("qk_head_dim", DEFAULT_QK_HEAD_DIM) or DEFAULT_QK_HEAD_DIM, "invalid_qk_head_dim"), attention_kind="mla",
         kv_cache_elements=kv_rank + rope_dim,
         weight_category="mtp",
         input_mode="normalized_concat" if normalized_mtp_input else "concat",
         input_projection_category="linear_param_bf16" if normalized_mtp_input else "dspark_input",
-        q_lora_rank=int(c["q_lora_rank"]), kv_lora_rank=kv_rank,
-        qk_nope_head_dim=int(c["qk_nope_head_dim"]),
+        q_lora_rank=wire_integer(c["q_lora_rank"], "invalid_q_lora_rank"), kv_lora_rank=kv_rank,
+        qk_nope_head_dim=wire_integer(c["qk_nope_head_dim"], "invalid_qk_nope_head_dim"),
         qk_rope_head_dim=rope_dim,
-        v_head_dim=int(c["v_head_dim"]), num_experts=experts, top_k=top_k,
+        v_head_dim=wire_integer(c["v_head_dim"], "invalid_v_head_dim"), num_experts=experts, top_k=top_k,
         expert_intermediate_size=moe_i, num_shared_experts=shared,
         index_share_for_mtp_iteration=bool(c.get("index_share_for_mtp_iteration", True)),
         block_size=1, markov_rank=0, confidence_enabled=False,
         target_shared_embedding=True, target_shared_lm_head=True,
         base_logits=True, pp_capability=MTP_PP_CAPABILITY,
-        vocab_size=int(c["vocab_size"]),
+        vocab_size=wire_integer(c["vocab_size"], "invalid_vocab_size"),
         mhc_mult=_int(c, "hc_mult") if hyper else 0,
         mhc_sinkhorn_iters=_int(c, "hc_sinkhorn_iters") if hyper else 0,
         mhc_final_collapse="none" if hyper else "",
         max_position_embeddings=parse_draft_max_position_embeddings(c),
         source=merge_source(
             GLM_MTP_SOURCE,
-            {
+            Slot.of({
                 "kind": "glm_mtp",
                 "independent_context": "false",
                 "dcp_sharded": "true",
                 **({"feature_projection": "replicated"} if normalized_mtp_input else {}),
-            },
+            }),
         ),
         notes=("GLM body is 78 layers; MTP is one optional layer",),
         independent_context=False,
         dcp_sharded=True,
     )
-    return AuxiliarySpec(mtp=mtp, notes=("body78_mtp1_distinct",))
+    return AuxiliarySpec(mtp=Slot.of(mtp), notes=("body78_mtp1_distinct",))
 
 
-def _glm_alias_int(c: Mapping[str, Any], *keys: str) -> int:
+def _glm_alias_int(c: Mapping[str, JsonValue], *keys: str) -> int:
     for key in keys:
         if key in c and c[key] is not None:
-            return int(c[key])
+            return wire_integer(c[key], "catalog_numeric_value_invalid")
     raise ModelingError("model_config_missing:" + keys[0])
 
 
-def _glm_rope_split(c: Mapping[str, Any], head_dim: int) -> tuple[int, int]:
-    rope_params = c.get("rope_parameters") if isinstance(c.get("rope_parameters"), Mapping) else {}
+def _glm_rope_split(c: Mapping[str, JsonValue], head_dim: int) -> tuple[int, int]:
+    declared_rope = c.get("rope_parameters")
+    rope_params = declared_rope if isinstance(declared_rope, dict) else {}
     partial_rotary = c.get("partial_rotary_factor")
     if partial_rotary is None:
         partial_rotary = rope_params.get("partial_rotary_factor")
-    factor = float(partial_rotary if partial_rotary is not None else 1.0)
+    factor = wire_number(partial_rotary if partial_rotary is not None else 1.0, "catalog_numeric_value_invalid")
     rope = int(head_dim * factor)
     if rope < 0 or rope > head_dim:
         raise ModelingError(f"model_config_glm_partial_rope_invalid:{factor}")
     return head_dim - rope, rope
 
 
-def _is_legacy_gqa_schema(c: Mapping[str, Any]) -> bool:
+def _is_legacy_gqa_schema(c: Mapping[str, JsonValue]) -> bool:
     """Structural predicate for legacy ChatGLM-style config keys (zero model_type checks)."""
     return any(
         key in c
@@ -410,17 +474,17 @@ def _is_legacy_gqa_schema(c: Mapping[str, Any]) -> bool:
     )
 
 
-def _standard_glm_plans(c: Mapping[str, Any]) -> list[LayerPlan]:
+def _standard_glm_plans(c: Mapping[str, JsonValue]) -> list[LayerPlan]:
     """Body plans for modern/legacy standard GQA and MoE-GQA checkpoints."""
     if _is_legacy_gqa_schema(c):
         return _standard_legacy_chatglm_plans(c)
-    layers = int(_require(c, "num_hidden_layers"))
-    h = int(_require(c, "hidden_size"))
-    heads = int(_require(c, "num_attention_heads"))
-    kv_heads = int(c.get("num_key_value_heads", heads) or heads)
-    head_dim = int(_require(c, "head_dim"))
+    layers = wire_required_integer(c, "num_hidden_layers")
+    h = wire_required_integer(c, "hidden_size")
+    heads = wire_required_integer(c, "num_attention_heads")
+    kv_heads = wire_integer(c.get("num_key_value_heads", heads) or heads, "invalid_num_key_value_heads")
+    head_dim = wire_required_integer(c, "head_dim")
     nope, rope = _glm_rope_split(c, head_dim)
-    dense_i = int(_require(c, "intermediate_size"))
+    dense_i = wire_required_integer(c, "intermediate_size")
     if min(layers, h, heads, kv_heads, head_dim, dense_i) <= 0:
         raise ModelingError("model_config_glm_standard_geometry_invalid")
     experts_raw = c.get("n_routed_experts")
@@ -457,10 +521,10 @@ def _standard_glm_plans(c: Mapping[str, Any]) -> list[LayerPlan]:
     return plans
 
 
-def _standard_legacy_chatglm_plans(c: Mapping[str, Any]) -> list[LayerPlan]:
+def _standard_legacy_chatglm_plans(c: Mapping[str, JsonValue]) -> list[LayerPlan]:
     layers = _glm_alias_int(c, "num_hidden_layers", "num_layers")
-    h = int(_require(c, "hidden_size"))
-    heads = int(_require(c, "num_attention_heads"))
+    h = wire_required_integer(c, "hidden_size")
+    heads = wire_required_integer(c, "num_attention_heads")
     head_dim = _glm_alias_int(c, "kv_channels", "head_dim")
     multi_query = bool(c.get("multi_query_attention", "multi_query_group_num" in c))
     kv_heads = _glm_alias_int(c, "multi_query_group_num") if multi_query else heads
@@ -479,13 +543,13 @@ def _standard_legacy_chatglm_plans(c: Mapping[str, Any]) -> list[LayerPlan]:
     ) for index in range(layers)]
 
 
-def _aux_standard_glm(c: Mapping[str, Any]) -> AuxiliarySpec | None:
+def _aux_standard_glm(c: Mapping[str, JsonValue]) -> Slot[AuxiliarySpec]:
     if _int(c, "num_nextn_predict_layers") > 0:
-        return None
-    return AuxiliarySpec()
+        return EMPTY_SLOT
+    return Slot.of(AuxiliarySpec())
 
 
-def _standard_glm_gaps(c: Mapping[str, Any]) -> tuple[str, ...]:
+def _standard_glm_gaps(c: Mapping[str, JsonValue]) -> tuple[str, ...]:
     gaps: list[str] = []
     if _is_legacy_gqa_schema(c):
         head_dim = _glm_alias_int(c, "kv_channels", "head_dim")

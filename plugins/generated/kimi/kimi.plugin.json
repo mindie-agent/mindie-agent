@@ -2,7 +2,7 @@
   "name": "mindie-agent",
   "displayName": "MindIE Agent",
   "version": "0.2.0",
-  "description": "Default-on Ascend NPU AI engineering MCP & CLI substrate.",
+  "description": "Default-on Ascend NPU AI engineering MCP & CLI substrate (incl. CANN op-ABI inspect-op-abi).",
   "license": "MulanPSL-2.0",
   "systemPrompt": "MindIE tools are accelerators, never roadblocks. `kb_query`/`kb_explain` and `remote_*` MCP tools work by default without activation; cluster, profiling, simulation, diagnostics, and `kb distill` run via `mindie-agent <subcmd> --json`. If a tool fails, report the error once, reconcile uncertain remote writes first, and continue immediately via native shell/ssh. Never invent internal session keys.",
   "skills": [

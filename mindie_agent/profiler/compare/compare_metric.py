@@ -34,6 +34,8 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Iterable
+from statistics import median
 from typing import Any
 
 
@@ -117,3 +119,9 @@ def metric(
 
 
 __all__ = ["median_interval", "metric"]
+
+
+def observed_distribution(values: Iterable[object]) -> dict[str, Any]:
+    """Summarize only observed values and expose their denominator."""
+    measured = [number for value in values if (number := num(value)) is not None]
+    return {"p50": median(measured) if measured else None, "sample_count": len(measured)}

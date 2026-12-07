@@ -23,14 +23,15 @@
   than silently rounded to a span.
 [Side-Effect Policy] Immutable values only.
 """
+from collections.abc import Iterable
 from dataclasses import dataclass
 from heapq import heappop, heappush
 from math import gcd
 
 from mindie_agent.sim.schema.common import ModelingError
 
-
 Range = tuple[int, int]
+Spans = tuple["Span", ...]
 # Range enumeration is a reporting convenience, never the internal set
 # representation. Above this many runs the compact spans remain authoritative.
 _ENUM_LIMIT = 1 << 16
@@ -52,9 +53,9 @@ class Span:
     stride: int
     count: int
 
-    def __post_init__(self):
-        for name in ("start", "width", "stride", "count"):
-            value = getattr(self, name)
+    def __post_init__(self) -> None:
+        for name, value in (("start", self.start), ("width", self.width),
+                            ("stride", self.stride), ("count", self.count)):
             if type(value) is not int:
                 raise ModelingError(f"cache_span_requires_integer:{name}")
         if self.start < 0:
@@ -76,10 +77,10 @@ class Span:
     def contiguous(self) -> bool:
         return self.count == 1 or self.width == self.stride
 
-    def to_tuple(self):
+    def to_tuple(self) -> tuple[int, int, int, int]:
         return (self.start, self.width, self.stride, self.count)
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, int]:
         return {"start": self.start, "width": self.width,
                 "stride": self.stride, "count": self.count}
 
@@ -99,27 +100,27 @@ def _canonical(item: Span) -> Span:
     return item
 
 
-def range_count(spans) -> int:
+def range_count(spans: Iterable[Span]) -> int:
     return sum(item.total for item in spans)
 
 
-def normalize_spans(spans):
+def normalize_spans(spans: Iterable[Span]) -> Spans:
     """Return disjoint, ordered spans covering exactly the union of ``spans``."""
     items = [_canonical(item) for item in spans if item.count > 0]
     items.sort(key=lambda item: (item.start, item.end, item.stride))
-    result = []
+    result: list[Span] = []
     for item in items:
         remaining = [item]
         for prior in result:
             if not remaining:
                 break
-            peeled = []
+            peeled: list[Span] = []
             for piece in remaining:
                 peeled.extend(subtract_span(piece, prior))
             remaining = peeled
         result.extend(remaining)
     result.sort(key=lambda item: (item.start, item.end, item.stride))
-    merged = []
+    merged: list[Span] = []
     for item in result:
         if merged:
             prior = merged[-1]
@@ -138,15 +139,15 @@ def normalize_spans(spans):
     return tuple(merged)
 
 
-def union_spans(*sets):
+def union_spans(*sets: Iterable[Span]) -> Spans:
     return normalize_spans(item for group in sets for item in group)
 
 
-def _interval_span(start, end):
+def _interval_span(start: int, end: int) -> Spans:
     return (span(start, end - start),) if end > start else ()
 
 
-def _intersect_interval_with_repeat(interval, item):
+def _intersect_interval_with_repeat(interval: Range, item: Span) -> Spans:
     lo, hi = interval
     first = -((-(lo - (item.start + item.width) + 1)) // item.stride)
     last = (hi - 1 - item.start) // item.stride
@@ -154,7 +155,7 @@ def _intersect_interval_with_repeat(interval, item):
     last = min(item.count - 1, last)
     if first > last:
         return ()
-    pieces = []
+    pieces: list[Span] = []
     row = item.start + first * item.stride
     left, right = max(lo, row), min(hi, row + item.width)
     if right > left:
@@ -170,7 +171,7 @@ def _intersect_interval_with_repeat(interval, item):
     return normalize_spans(pieces)
 
 
-def _intersect_point_progressions(left: Span, right: Span):
+def _intersect_point_progressions(left: Span, right: Span) -> Spans:
     """Exact intersection of two unit-width arithmetic progressions."""
     d1, d2 = left.stride, right.stride
     divisor = gcd(d1, d2)
@@ -179,11 +180,7 @@ def _intersect_point_progressions(left: Span, right: Span):
         return ()
     period = d1 // divisor * d2
     modulus = d2 // divisor
-    if modulus == 1:
-        residue = 0
-    else:
-        residue = ((delta // divisor)
-                   * pow(d1 // divisor, -1, modulus)) % modulus
+    residue = 0 if modulus == 1 else ((delta // divisor) * pow(d1 // divisor, -1, modulus)) % modulus
     need = max(left.start, right.start)
     start = left.start + residue * d1
     if start < need:
@@ -203,7 +200,7 @@ def _ceil_div(value: int, divisor: int) -> int:
     return -((-value) // divisor)
 
 
-def _intersect_same_stride(left: Span, right: Span):
+def _intersect_same_stride(left: Span, right: Span) -> Spans:
     """Exact intersection when both progressions share one step.
 
     A phase shift can make every row overlap (or touch nothing). The overlap
@@ -218,7 +215,7 @@ def _intersect_same_stride(left: Span, right: Span):
     last_shift = _ceil_div(left.width - delta, stride) - 1
     if first_shift > last_shift:
         return ()
-    pieces = []
+    pieces: list[Span] = []
     for shift in range(first_shift, last_shift + 1):
         first = max(0, -shift)
         last = min(left.count - 1, right.count - 1 - shift)
@@ -239,14 +236,14 @@ def _intersect_same_stride(left: Span, right: Span):
     return normalize_spans(pieces)
 
 
-def _intersect_periodic_rows(small: Span, large: Span):
+def _intersect_periodic_rows(small: Span, large: Span) -> Spans:
     """Exact periodic intersection by iterating only the smaller row set.
 
     Two rows are cheap even when the relative-phase candidate count
     ``(width_left+width_right)/gcd`` is enormous.  This is the bounded form
     used when the finite row pairs are fewer than the phase candidates.
     """
-    pieces = []
+    pieces: list[Span] = []
     for index in range(small.count):
         row = small.start + index * small.stride
         pieces.extend(_intersect_interval_with_repeat(
@@ -254,7 +251,7 @@ def _intersect_periodic_rows(small: Span, large: Span):
     return normalize_spans(pieces)
 
 
-def _intersect_periodic(left: Span, right: Span):
+def _intersect_periodic(left: Span, right: Span) -> Spans:
     """Exact intersection of two interval progressions with different steps.
 
     For a fixed ``t = i*left.stride - j*right.stride`` the relative row offset
@@ -286,11 +283,8 @@ def _intersect_periodic(left: Span, right: Span):
     if (small.count <= _PERIODIC_ROW_SCAN_LIMIT
             or small.count * _PERIODIC_ROW_SCAN_COST_RATIO < candidate_count):
         return _intersect_periodic_rows(small, large)
-    if b_reduced == 1:
-        inverse = 0
-    else:
-        inverse = pow(a_reduced % b_reduced, -1, b_reduced)
-    pieces = []
+    inverse = 0 if b_reduced == 1 else pow(a_reduced % b_reduced, -1, b_reduced)
+    pieces: list[Span] = []
     chunk = _PERIODIC_PHASE_CHUNK_SIZE
     for chunk_start in range(first_t, high + 1, divisor * chunk):
         chunk_end = min(high + 1, chunk_start + divisor * chunk)
@@ -322,7 +316,7 @@ def _intersect_periodic(left: Span, right: Span):
     return normalize_spans(pieces)
 
 
-def intersect_span(left: Span, right: Span):
+def intersect_span(left: Span, right: Span) -> Spans:
     if left.contiguous and right.contiguous:
         start = max(left.start, right.start)
         end = min(left.end, right.end)
@@ -338,9 +332,9 @@ def intersect_span(left: Span, right: Span):
     return _intersect_periodic(left, right)
 
 
-def intersect_spans(left, right):
+def intersect_spans(left: Iterable[Span], right: Iterable[Span]) -> Spans:
     left, right = normalize_spans(left), normalize_spans(right)
-    result = []
+    result: list[Span] = []
     # Sparse spans have holes, so ``end`` is not a sweep cursor: a span may
     # end beyond a later span while its last row starts after it. Pairwise
     # intersection keeps the compact arithmetic exact; normalized sets are
@@ -352,14 +346,14 @@ def intersect_spans(left, right):
     return normalize_spans(result)
 
 
-def _subtract_interval_from_repeat(item: Span, lo: int, hi: int):
+def _subtract_interval_from_repeat(item: Span, lo: int, hi: int) -> Spans:
     first = -((-(lo - (item.start + item.width) + 1)) // item.stride)
     last = (hi - 1 - item.start) // item.stride
     first = max(0, first)
     last = min(item.count - 1, last)
     if first > last:
         return (item,)
-    pieces = []
+    pieces: list[Span] = []
     if first > 0:
         pieces.append(Span(item.start, item.width, item.stride, first))
     row = item.start + first * item.stride
@@ -377,8 +371,8 @@ def _subtract_interval_from_repeat(item: Span, lo: int, hi: int):
     return normalize_spans(pieces)
 
 
-def _subtract_interval_from_run(item: Span, lo: int, hi: int):
-    pieces = []
+def _subtract_interval_from_run(item: Span, lo: int, hi: int) -> Spans:
+    pieces: list[Span] = []
     if item.start < lo:
         pieces.append(span(item.start, min(item.end, lo) - item.start))
     if item.end > hi:
@@ -386,7 +380,7 @@ def _subtract_interval_from_run(item: Span, lo: int, hi: int):
     return tuple(pieces)
 
 
-def _subtract_periodic_from_span(left: Span, right: Span):
+def _subtract_periodic_from_span(left: Span, right: Span) -> Spans:
     """Exact difference using the complement pieces of the removed repeat.
 
     The complement is the head before the first removed row, the gaps between
@@ -394,7 +388,7 @@ def _subtract_periodic_from_span(left: Span, right: Span):
     itself one compact span, so this uses the exact intersection arithmetic
     instead of iterating one row (or one shortened remainder) at a time.
     """
-    pieces = []
+    pieces: list[Span] = []
     if right.start > left.start:
         head_end = min(right.start, left.end)
         if head_end > left.start:
@@ -412,7 +406,7 @@ def _subtract_periodic_from_span(left: Span, right: Span):
     return normalize_spans(pieces)
 
 
-def subtract_span(left: Span, right: Span):
+def subtract_span(left: Span, right: Span) -> Spans:
     """Return ``left \\ right`` as compact spans."""
     if left.contiguous and right.contiguous:
         return _subtract_interval_from_run(left, right.start, right.end)
@@ -421,15 +415,15 @@ def subtract_span(left: Span, right: Span):
     return _subtract_periodic_from_span(left, right)
 
 
-def subtract_spans(left, right):
-    result = []
+def subtract_spans(left: Iterable[Span], right: Iterable[Span]) -> Spans:
+    result: list[Span] = []
     right = normalize_spans(right)
     for item in normalize_spans(left):
-        current = (item,)
+        current: Spans = (item,)
         for removed in right:
             if not current:
                 break
-            updated = []
+            updated: list[Span] = []
             for piece in current:
                 updated.extend(subtract_span(piece, removed))
             current = tuple(updated)
@@ -437,10 +431,10 @@ def subtract_spans(left, right):
     return normalize_spans(result)
 
 
-def ranges_of(spans, limit: int | None = None):
+def ranges_of(spans: Iterable[Span], limit: int | None = None) -> tuple[Range, ...]:
     """Enumerate compact spans to ``(start, count)`` runs, with a bound."""
     limit = _ENUM_LIMIT if limit is None else int(limit)
-    result = []
+    result: list[Range] = []
     for item in normalize_spans(spans):
         if item.contiguous:
             result.append((item.start, item.total))
@@ -449,7 +443,7 @@ def ranges_of(spans, limit: int | None = None):
             raise ModelingError("cache_span_enumeration_exceeds_bound")
         for index in range(item.count):
             result.append((item.start + index * item.stride, item.width))
-    merged = []
+    merged: list[Range] = []
     for start, count in sorted(result):
         if merged and start <= merged[-1][0] + merged[-1][1]:
             merged[-1] = (merged[-1][0],
@@ -460,7 +454,7 @@ def ranges_of(spans, limit: int | None = None):
     return tuple(merged)
 
 
-def try_ranges_of(spans, limit: int | None = None):
+def try_ranges_of(spans: Iterable[Span], limit: int | None = None) -> tuple[Range, ...] | None:
     try:
         return ranges_of(spans, limit)
     except ModelingError as exc:
@@ -469,7 +463,7 @@ def try_ranges_of(spans, limit: int | None = None):
         raise
 
 
-def take_first_spans(spans, limit):
+def take_first_spans(spans: Iterable[Span], limit: int) -> Spans:
     """Keep the first ``limit`` covered units in spatial order.
 
     A compact repeat can enclose another disjoint span in its gaps, so span
@@ -482,10 +476,10 @@ def take_first_spans(spans, limit):
         return ()
     if remaining >= range_count(items):
         return items
-    heap = []
+    heap: list[tuple[int, int, Span, int]] = []
     for order, item in enumerate(items):
         heappush(heap, (item.start, order, item, 0))
-    result = []
+    result: list[Span] = []
     while remaining > 0 and heap:
         start, order, item, index = heappop(heap)
         rows_left = item.count - index
@@ -519,7 +513,7 @@ def take_first_spans(spans, limit):
     return normalize_spans(result)
 
 
-def drop_last_spans(spans, limit):
+def drop_last_spans(spans: Iterable[Span], limit: int) -> tuple[Spans, Spans]:
     """Drop the last ``limit`` covered units; return (kept, dropped)."""
     items = normalize_spans(spans)
     kept = take_first_spans(items, max(0, range_count(items) - int(limit)))
@@ -527,7 +521,7 @@ def drop_last_spans(spans, limit):
     return kept, dropped
 
 
-def lines_of_byte_spans(spans, line: int):
+def lines_of_byte_spans(spans: Iterable[Span], line: int) -> Spans:
     """Project byte spans to the transaction lines they touch.
 
     Alignment/stride phase is exploited directly. For a non-aligned repeat the
@@ -536,7 +530,7 @@ def lines_of_byte_spans(spans, line: int):
     """
     if type(line) is not int or line < 1:
         raise ModelingError("cache_line_bytes_must_be_positive_integer")
-    result = []
+    result: list[Span] = []
     for item in normalize_spans(spans):
         if item.contiguous:
             first = item.start // line
@@ -563,7 +557,7 @@ def lines_of_byte_spans(spans, line: int):
     return normalize_spans(result)
 
 
-def byte_spans_of_line_spans(spans, line: int):
+def byte_spans_of_line_spans(spans: Iterable[Span], line: int) -> Spans:
     if type(line) is not int or line < 1:
         raise ModelingError("cache_line_bytes_must_be_positive_integer")
     return normalize_spans(
@@ -571,7 +565,7 @@ def byte_spans_of_line_spans(spans, line: int):
              item.count) for item in normalize_spans(spans))
 
 
-def full_line_spans(byte_spans, line: int):
+def full_line_spans(byte_spans: Iterable[Span], line: int) -> Spans:
     """Lines completely covered by the byte union, as transaction spans.
 
     A line is incomplete exactly when it meets one of the gaps between the
@@ -625,7 +619,7 @@ class TransactionSummary:
     byte_ranges: tuple[Range, ...] = ()
     ranges_complete: bool = False
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, int | list[list[int]] | list[tuple[int, int, int, int]]]:
         return {
             "line_bytes": self.line_bytes, "first_line": self.first_line,
             "line_count": self.line_count, "logical_bytes": self.logical_bytes,
@@ -664,10 +658,10 @@ class CacheAccessGeometry:
     packing: int = 1
     partial_line: str = "masked"
 
-    def __post_init__(self):
-        for name in ("offset_bytes", "rows", "row_bytes", "stride_bytes",
-                     "page_bytes", "packing"):
-            value = getattr(self, name)
+    def __post_init__(self) -> None:
+        for name, value in (("offset_bytes", self.offset_bytes), ("rows", self.rows),
+                            ("row_bytes", self.row_bytes), ("stride_bytes", self.stride_bytes),
+                            ("page_bytes", self.page_bytes), ("packing", self.packing)):
             if type(value) is not int or value < 0:
                 raise ModelingError(f"cache_access_geometry_invalid:{name}")
         if self.packing < 1:
@@ -696,6 +690,7 @@ class CacheAccessGeometry:
                                       self.packing)
         start = self.offset_bytes
         end = start + (rows - 1) * stride + row_bytes
+        byte_segments: Spans
         if stride < row_bytes:
             byte_segments = (span(start, end - start),)
         elif rows == 1:
@@ -709,7 +704,7 @@ class CacheAccessGeometry:
         first_line = line_segments[0].start
         last_line = max(item.end for item in line_segments) - 1
 
-        def covered_in(line_no):
+        def covered_in(line_no: int) -> int:
             return range_count(intersect_spans(
                 byte_segments, (span(line_no * line_bytes, line_bytes),)))
 

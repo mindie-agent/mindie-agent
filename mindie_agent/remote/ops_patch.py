@@ -30,6 +30,7 @@
 
 from __future__ import annotations
 
+import codecs
 import contextlib
 import hashlib
 import ntpath
@@ -87,6 +88,7 @@ __all__ = (
 
 PatchFormat = Literal["codex_freeform", "unified_diff"]
 _UNIFIED_HUNK_RE = re.compile(r"^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@(.*)$")
+_NO_NEWLINE_MARKERS = (r"\ No newline at end of file", r"\\ No newline at end of file")
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,6 +100,8 @@ class PatchHunk:
     old_start: int | None = None
     context_header: str | None = None
     is_eof: bool = False
+    context_lines: tuple[tuple[int, int], ...] = ()
+    new_endings: tuple[str | None, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -186,11 +190,12 @@ def _parse_freeform(patch_text: str) -> tuple[PatchFileOp, ...]:
             hunks: list[PatchHunk] = []
             cur_old: list[str] | None = None
             cur_new: list[str] | None = None
+            cur_context: list[tuple[int, int]] = []
             cur_hdr: str | None = None
             cur_eof = False
 
             def _flush(target_hunks: list[PatchHunk] = hunks) -> None:
-                nonlocal cur_old, cur_new, cur_hdr, cur_eof
+                nonlocal cur_old, cur_new, cur_context, cur_hdr, cur_eof
                 if cur_old is not None and cur_new is not None and (cur_old or cur_new):
                     target_hunks.append(
                         PatchHunk(
@@ -198,28 +203,35 @@ def _parse_freeform(patch_text: str) -> tuple[PatchFileOp, ...]:
                             new_lines=tuple(cur_new),
                             context_header=cur_hdr,
                             is_eof=cur_eof,
+                            context_lines=tuple(cur_context),
                         )
                     )
                 cur_old = None
                 cur_new = None
+                cur_context = []
                 cur_hdr = None
                 cur_eof = False
 
-            while i < len(lines) and not lines[i].startswith("*** "):
+            while i < len(lines):
                 ln = lines[i]
+                if ln == "*** End of File":
+                    cur_eof = True
+                    i += 1
+                    break
+                if ln.startswith("*** "):
+                    break
                 if ln == "@@" or ln.startswith("@@ "):
                     _flush()
                     cur_old = []
                     cur_new = []
                     cur_hdr = ln[2:].strip() or None
-                elif ln == "*** End of File":
-                    cur_eof = True
                 elif ln.startswith((" ", "-", "+")):
                     if cur_old is None or cur_new is None:
                         cur_old = []
                         cur_new = []
                     tag, body = ln[0], ln[1:]
                     if tag == " ":
+                        cur_context.append((len(cur_old), len(cur_new)))
                         cur_old.append(body)
                         cur_new.append(body)
                     elif tag == "-":
@@ -231,6 +243,7 @@ def _parse_freeform(patch_text: str) -> tuple[PatchFileOp, ...]:
                         i += 1
                         continue
                     if cur_old is not None and cur_new is not None:
+                        cur_context.append((len(cur_old), len(cur_new)))
                         cur_old.append("")
                         cur_new.append("")
                 else:
@@ -258,7 +271,7 @@ def _parse_freeform(patch_text: str) -> tuple[PatchFileOp, ...]:
 
 
 def _parse_unified(patch_text: str) -> tuple[PatchFileOp, ...]:
-    lines = patch_text.replace("\r\n", "\n").split("\n")
+    lines = patch_text.split("\n")
     ops: list[PatchFileOp] = []
     i = 0
     while i < len(lines):
@@ -309,39 +322,57 @@ def _parse_unified(patch_text: str) -> tuple[PatchFileOp, ...]:
                 i += 1
                 h_old: list[str] = []
                 h_new: list[str] = []
+                h_endings: list[str | None] = []
+                h_context: list[tuple[int, int]] = []
+                has_crlf = False
                 seen_old = 0
                 seen_new = 0
                 while i < len(lines) and (seen_old < old_count or seen_new < new_count):
                     ln = lines[i]
-                    if ln.startswith("\\ No newline at end of file"):
+                    if i + 1 < len(lines) and lines[i + 1].removesuffix("\r") in _NO_NEWLINE_MARKERS:
+                        body = ln[1:].removesuffix("\r") if lines[i + 1].endswith("\r") else ln[1:]
+                        ending = ""
                         i += 1
-                        continue
+                    else:
+                        body = ln[1:].removesuffix("\r")
+                        ending = "\r\n" if ln.endswith("\r") else "\n"
+                        has_crlf |= ending == "\r\n"
                     if ln.startswith(" "):
-                        h_old.append(ln[1:])
-                        h_new.append(ln[1:])
+                        h_context.append((seen_old, seen_new))
+                        h_old.append(body)
+                        h_new.append(body)
+                        h_endings.append(ending)
                         seen_old += 1
                         seen_new += 1
                     elif ln.startswith("-"):
-                        h_old.append(ln[1:])
+                        h_old.append(body)
                         seen_old += 1
                     elif ln.startswith("+"):
-                        h_new.append(ln[1:])
+                        h_new.append(body)
+                        h_endings.append(ending)
                         seen_new += 1
                     elif ln == "" and seen_old < old_count and seen_new < new_count:
+                        h_context.append((seen_old, seen_new))
                         h_old.append("")
                         h_new.append("")
+                        h_endings.append(ending)
                         seen_old += 1
                         seen_new += 1
                     else:
                         break
                     i += 1
-                if i < len(lines) and lines[i].startswith("\\ No newline at end of file"):
-                    i += 1
-                hunks.append(PatchHunk(old_lines=tuple(h_old), new_lines=tuple(h_new), old_start=old_start))
+                if not has_crlf:
+                    h_endings = [None if ending == "\n" else ending for ending in h_endings]
+                hunks.append(PatchHunk(
+                    old_lines=tuple(h_old), new_lines=tuple(h_new), old_start=old_start,
+                    context_lines=tuple(h_context), new_endings=tuple(h_endings),
+                ))
 
             if is_add:
-                added_lines = [ln for hk in hunks for ln in hk.new_lines]
-                content = "\n".join(added_lines) + ("\n" if added_lines else "")
+                content = "".join(
+                    line + (ending if ending is not None else "\n") for hk in hunks
+                    for line, ending in zip(hk.new_lines, hk.new_endings, strict=True)
+                )
                 ops.append(PatchFileOp(kind="add", src_path=dst_path, dst_path=dst_path, new_content=content))
             elif is_delete:
                 ops.append(PatchFileOp(kind="delete", src_path=src_path, dst_path=src_path, hunks=tuple(hunks)))
@@ -349,7 +380,7 @@ def _parse_unified(patch_text: str) -> tuple[PatchFileOp, ...]:
                 if not hunks and src_path == dst_path:
                     raise RemoteError("patch_parse_error", f"Unified diff for {src_path!r} has no hunks")
                 for hk in hunks:
-                    if not hk.old_lines:
+                    if not hk.old_lines and hk.old_start != 0:
                         raise RemoteError(
                             "patch_empty_context",
                             f"Refusing context-free blind hunk on {src_path!r}",
@@ -414,15 +445,27 @@ def _find_hunk_index(file_lines: list[str], hk: PatchHunk, hint_start: int | Non
     return _search(lambda a, b: [x.rstrip() for x in a] == [y.rstrip() for y in b])
 
 
-def _apply_hunks(path: str, text: str, hunks: Sequence[PatchHunk]) -> str:
-    had_crlf = "\r\n" in text
-    had_trailing_nl = text.endswith("\n")
-    norm_text = text.replace("\r\n", "\n")
-    file_lines = (
-        []
-        if norm_text == ""
-        else (norm_text[:-1].split("\n") if had_trailing_nl else norm_text.split("\n"))
-    )
+def _apply_hunks(
+    path: str, raw: bytes, hunks: Sequence[PatchHunk], *, require_context: bool = False,
+) -> bytes:
+    encoding = "utf-8-sig" if raw.startswith(codecs.BOM_UTF8) else "utf-8"
+    split_lines = raw.decode(encoding, errors="surrogateescape").split("\n")
+    tail = split_lines.pop()
+    endings = ["\r\n" if line.endswith("\r") else "\n" for line in split_lines]
+    default_ending = "\r\n" if "\r\n" in endings else "\n"
+    file_lines = [line.removesuffix("\r") for line in split_lines]
+    if tail:
+        file_lines.append(tail)
+        endings.append("")
+    whole_short_file = len(hunks) == 1 and len(file_lines) <= 1
+    if require_context:
+        for idx, hk in enumerate(hunks):
+            if not hk.context_lines and not (whole_short_file and len(hk.old_lines) == len(file_lines)):
+                raise RemoteError(
+                    "patch_empty_context",
+                    f"Unified diff hunk #{idx} on {path!r} requires an unchanged context line",
+                    details={"path": path, "hunk_index": idx},
+                )
     line_delta = 0
     for idx, hk in enumerate(hunks):
         hint = (hk.old_start + line_delta) if hk.old_start is not None else None
@@ -433,13 +476,93 @@ def _apply_hunks(path: str, text: str, hunks: Sequence[PatchHunk]) -> str:
                 f"Hunk #{idx} failed to match in {path!r}",
                 details={"path": path, "hunk_index": idx},
             )
-        file_lines[pos : pos + len(hk.old_lines)] = list(hk.new_lines)
-        line_delta += len(hk.new_lines) - len(hk.old_lines)
+        old_len, new_len = len(hk.old_lines), len(hk.new_lines)
+        replacement = list(hk.new_lines)
+        replacement_endings: list[str] = []
+        old_start = new_start = 0
+        for old_end, new_end in (*hk.context_lines, (old_len, new_len)):
+            for offset in range(new_end - new_start):
+                ending = hk.new_endings[new_start + offset] if hk.new_endings else None
+                if ending is None:
+                    source = max(0, pos + min(old_start + offset, old_end - 1))
+                    ending = endings[source] if source < len(endings) else ""
+                    ending = ending or default_ending
+                replacement_endings.append(ending)
+            if old_end < old_len:
+                replacement[new_end] = file_lines[pos + old_end]
+                replacement_endings.append(endings[pos + old_end])
+            old_start, new_start = old_end + 1, new_end + 1
+        file_lines[pos : pos + old_len] = replacement
+        endings[pos : pos + old_len] = replacement_endings
+        line_delta += new_len - old_len
 
-    out = "\n".join(file_lines)
-    if file_lines and (had_trailing_nl or hunks):
-        out += "\n"
-    return out.replace("\n", "\r\n") if had_crlf else out
+    for idx in range(len(endings) - 1):
+        endings[idx] = endings[idx] or default_ending
+    out = "".join(line + ending for line, ending in zip(file_lines, endings, strict=True))
+    return out.encode(encoding, errors="surrogateescape")
+
+
+def _is_symlink_or_junction(path: Path) -> bool:
+    """Return True if path is a POSIX/Win32 symlink or a Windows NTFS directory junction."""
+    if path.is_symlink():
+        return True
+    is_junction = getattr(path, "is_junction", None)
+    return bool(is_junction()) if callable(is_junction) else False
+
+
+def _is_within_local_root(candidate: str, root_real: str) -> bool:
+    cand_cmp = os.path.normcase(os.path.normpath(candidate))
+    root_cmp = os.path.normcase(os.path.normpath(root_real))
+    return Path(cand_cmp).is_relative_to(Path(root_cmp))
+
+
+def _verify_local_root_containment(norm: str, root: str) -> None:
+    """Enforce deepest-existing-ancestor realpath containment strictly inside `root`."""
+    root_norm = os.path.normpath(root)
+    root_real = os.path.realpath(root_norm)
+    parent = os.path.dirname(norm)
+    probe = parent
+    while probe and not os.path.lexists(probe):
+        next_probe = os.path.dirname(probe)
+        if next_probe == probe:
+            break
+        probe = next_probe
+    parent_real = os.path.realpath(probe) if os.path.lexists(probe) else probe
+    rel_tail = os.path.relpath(parent, probe) if probe != parent else ""
+    effective_parent = (
+        parent_real
+        if not rel_tail or rel_tail == "."
+        else os.path.normpath(os.path.join(parent_real, rel_tail))
+    )
+    if (os.path.lexists(root_norm) and not _is_within_local_root(parent_real, root_real)) or (
+        not _is_within_local_root(effective_parent, root_real)
+    ):
+        raise PathPolicyError(
+            "path_outside_root",
+            f"Target parent {parent!r} escapes root {root!r} via symlink or junction",
+            submission_state=SubmissionState.NOT_SENT,
+            details={"path": norm, "root": root},
+        )
+    # Fail closed on broken/unresolvable symlink or NTFS junction ancestors below root.
+    cur = probe
+    root_cmp = os.path.normcase(root_norm)
+    while cur and os.path.normcase(os.path.normpath(cur)) != root_cmp:
+        if os.path.lexists(cur) and _is_symlink_or_junction(Path(cur)):
+            cur_real = os.path.realpath(cur)
+            unresolved_broken = (not os.path.exists(cur)) and (
+                os.path.normcase(os.path.normpath(cur_real)) == os.path.normcase(os.path.normpath(cur))
+            )
+            if unresolved_broken or not _is_within_local_root(cur_real, root_real):
+                raise PathPolicyError(
+                    "path_outside_root",
+                    f"Ancestor {cur!r} escapes or cannot be verified within root {root!r}",
+                    submission_state=SubmissionState.NOT_SENT,
+                    details={"path": norm, "root": root},
+                )
+        nxt = os.path.dirname(cur)
+        if nxt == cur:
+            break
+        cur = nxt
 
 
 def _validate_local_patch_path(
@@ -451,8 +574,12 @@ def _validate_local_patch_path(
 ) -> str:
     """Validate and resolve a local patch path across POSIX and Windows (`C:\\...`) safely."""
     win = (os.name == "nt") if is_windows is None else bool(is_windows)
+    live_os_match = win == (os.name == "nt")
     if not win:
-        return validate_remote_path(raw_path, root=root, cwd=cwd)
+        norm = validate_remote_path(raw_path, root=root, cwd=cwd)
+        if root is not None and live_os_match:
+            _verify_local_root_containment(norm, root)
+        return norm
     if not raw_path or "\x00" in raw_path or any(ord(ch) < 0x20 for ch in raw_path):
         raise PathPolicyError(
             "invalid_local_path",
@@ -481,6 +608,8 @@ def _validate_local_patch_path(
                 f"Path {norm!r} escapes root {root_norm!r}",
                 submission_state=SubmissionState.NOT_SENT,
             )
+        if live_os_match:
+            _verify_local_root_containment(norm, root_norm)
     return norm
 
 
@@ -549,12 +678,14 @@ def apply_patch_local(
             nonlocal budget_used
             if path in before:
                 return before[path]
+            if root is not None:
+                _verify_local_root_containment(path, root)
             try:
                 lst = os.lstat(path)
             except FileNotFoundError:
                 before[path] = (False, b"", 0o644)
                 return before[path]
-            if stat.S_ISLNK(lst.st_mode):
+            if stat.S_ISLNK(lst.st_mode) or _is_symlink_or_junction(Path(path)):
                 raise PathPolicyError("refuse_overwrite_symlink", f"Refusing to patch symlink: {path!r}")
             if budget_used + lst.st_size > MAX_PATCH_SNAPSHOT_BYTES:
                 raise RemoteError("patch_budget_exceeded", "Patch exceeds 32 MiB snapshot budget")
@@ -581,7 +712,7 @@ def apply_patch_local(
                     raise RemoteError("patch_delete_missing", f"Delete target missing: {op.src_path!r}")
                 if op.hunks:
                     src_b = cur["bytes"] if cur is not None else orig_b
-                    _apply_hunks(op.src_path, src_b.decode("utf-8", errors="replace"), op.hunks)
+                    _apply_hunks(op.src_path, src_b, op.hunks)
                 virtual[op.src_path] = {"deleted": True, "bytes": b"", "mode": orig_m, "action": "delete"}
             else:
                 existed, orig_b, orig_m = _snap(op.src_path)
@@ -594,8 +725,9 @@ def apply_patch_local(
                     if not existed:
                         raise RemoteError("patch_update_missing", f"Target missing: {op.src_path!r}")
                     src_b, src_m = orig_b, orig_m
-                updated = _apply_hunks(op.src_path, src_b.decode("utf-8", errors="replace"), op.hunks) if op.hunks else src_b.decode("utf-8", errors="replace")
-                upd_b = updated.encode("utf-8")
+                upd_b = _apply_hunks(
+                    op.src_path, src_b, op.hunks, require_context=patch_fmt == "unified_diff",
+                ) if op.hunks else src_b
                 if op.dst_path != op.src_path:
                     dst_ex, _, _ = _snap(op.dst_path)
                     dst_cur = virtual.get(op.dst_path)
@@ -633,6 +765,10 @@ def apply_patch_local(
 
         try:
             for path, vf in [(p, v) for p, v in virtual.items() if not v["deleted"]]:
+                if root is not None:
+                    _verify_local_root_containment(path, root)
+                if os.path.lexists(path) and _is_symlink_or_junction(Path(path)):
+                    raise PathPolicyError("refuse_overwrite_symlink", f"Refusing to patch symlink: {path!r}")
                 _ensure_dirs(path)
                 st = writer(path, vf["bytes"], vf["mode"])
                 committed.append(path)
@@ -650,7 +786,11 @@ def apply_patch_local(
                 files_changed.append(rec)
 
             for path, _ in [(p, v) for p, v in virtual.items() if v["deleted"]]:
+                if root is not None:
+                    _verify_local_root_containment(path, root)
                 if os.path.lexists(path):
+                    if _is_symlink_or_junction(Path(path)):
+                        raise PathPolicyError("refuse_overwrite_symlink", f"Refusing to delete symlink: {path!r}")
                     os.unlink(path)
                     committed.append(path)
                 files_changed.append({"path": path, "action": "delete"})

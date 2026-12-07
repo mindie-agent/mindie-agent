@@ -52,12 +52,10 @@ from mindie_agent.knowledge.api import (
     UnitRoute,
 )
 from mindie_agent.knowledge.budget import (
-    MAX_BUDGET_EXCLUDED_ITEMS,
     assemble_explain_response,
     assemble_query_response,
-    estimate_card_base_bytes,
-    estimate_card_condition_bytes,
-    estimate_unit_bytes,
+    measure_response_tokens,
+    unit_view_bytes,
 )
 from mindie_agent.knowledge.conditions import (
     combine_applicability,
@@ -106,56 +104,8 @@ _TIER_RANK: Mapping[str, int] = MappingProxyType({"L1": 1, "L2": 2, "L3": 3, "L4
 _CardKey = tuple[str, int, ApplicabilityState, bool]
 
 _EMPTY_MISMATCH_MAP: Mapping[str, Mapping[str, Any]] = MappingProxyType({})
-_EMPTY_BYTE_MAP: Mapping[tuple[str, int], int] = MappingProxyType({})
 _VERDICT_CACHE_MAX_ENTRIES: int = 64
 _ENVELOPE_OVERHEAD_BYTES: int = 440
-_MIN_CARD_BYTES: int = 365
-_UNIT_META_OVERHEAD_BYTES: int = 420
-_REF_ENTRY_OVERHEAD_BYTES: int = 16
-
-
-def _utf8_len(text: str) -> int:
-    return len(text) if text.isascii() else len(text.encode("utf-8"))
-
-
-def _estimate_indexed_unit_bytes(unit: IndexedUnit, eff_app: ApplicabilityResult) -> int:
-    """O(1) zero-I/O byte estimate for a deduped unit aligned with budget.estimate_unit_bytes."""
-    cond_b = sum(_utf8_len(str(k)) + _utf8_len(str(v)) + 8 for k, v in unit.conditions.items())
-    prov_b = sum(_utf8_len(str(k)) + _utf8_len(str(v)) + 8 for k, v in unit.provenance.items())
-    inh_b = sum(_utf8_len(uid) + 4 for uid in unit.inherits_from)
-    miss_b = sum(_utf8_len(k) + 4 for k in eff_app.missing_conditions)
-    mm_b = len(eff_app.mismatched_conditions) * 96
-    raw = (
-        _UNIT_META_OVERHEAD_BYTES
-        + _utf8_len(unit.ref)
-        + _utf8_len(unit.unit_id)
-        + _utf8_len(unit.node_path)
-        + _utf8_len(unit.title)
-        + (unit.body_tokens * 4)
-        + cond_b
-        + prov_b
-        + inh_b
-        + miss_b
-        + mm_b
-    )
-    return int(raw * 1.05) + 8
-
-
-def _card_bytes_for_doc(
-    doc_idx: int,
-    eff_app: ApplicabilityResult,
-    card_base_bytes: tuple[int, ...],
-    cond_extra_memo: dict[int, int],
-) -> int:
-    cond_extra = cond_extra_memo.get(doc_idx)
-    if cond_extra is None:
-        mismatched = eff_app.mismatched_conditions
-        cond_extra = estimate_card_condition_bytes(
-            eff_app.missing_conditions,
-            {mm.key for mm in mismatched} if mismatched else (),
-        )
-        cond_extra_memo[doc_idx] = cond_extra
-    return card_base_bytes[doc_idx] + cond_extra
 
 
 class _LazyConditionGroupCache(dict[str, ApplicabilityResult]):
@@ -307,7 +257,6 @@ class _SnapshotQueryAccel:
     """Immutable per-snapshot lookup tables for sub-millisecond hot kb_query."""
 
     refs: tuple[str, ...]
-    card_base_bytes: tuple[int, ...]
     bm25_doc_norm: tuple[float, ...]
     tier_rank: tuple[int, ...]
     unit_ids: tuple[str, ...]
@@ -322,7 +271,6 @@ def _build_snapshot_accel(snapshot: FrozenKnowledgeSnapshot) -> _SnapshotQueryAc
     inv_avgdl = _BM25_B / avgdl
 
     refs: list[str] = []
-    card_base_bytes: list[int] = []
     bm25_doc_norm: list[float] = []
     tier_rank: list[int] = []
     unit_ids: list[str] = []
@@ -333,15 +281,6 @@ def _build_snapshot_accel(snapshot: FrozenKnowledgeSnapshot) -> _SnapshotQueryAc
     for idx, unit in enumerate(snapshot.units):
         ref = unit.ref
         refs.append(ref)
-        card_base_bytes.append(
-            estimate_card_base_bytes(
-                ref,
-                unit.title,
-                unit.summary,
-                unit_id=unit.unit_id,
-                node_path=unit.node_path,
-            )
-        )
         bm25_doc_norm.append(_BM25_K1 * (one_minus_b + unit.doc_len * inv_avgdl))
         tier_rank.append(_TIER_RANK[unit.tier])
         unit_ids.append(unit.unit_id)
@@ -361,7 +300,6 @@ def _build_snapshot_accel(snapshot: FrozenKnowledgeSnapshot) -> _SnapshotQueryAc
 
     return _SnapshotQueryAccel(
         refs=tuple(refs),
-        card_base_bytes=tuple(card_base_bytes),
         bm25_doc_norm=tuple(bm25_doc_norm),
         tier_rank=tuple(tier_rank),
         unit_ids=tuple(unit_ids),
@@ -379,7 +317,7 @@ def _score_bm25(
     mode: str,
     accel: _SnapshotQueryAccel | None = None,
 ) -> list[tuple[int, float]]:
-    """Require HCCL/CANN overlap for agent-engineering hits in unscoped topic queries."""
+    """Score relevance before evaluating applicability or expanding prerequisites."""
     q_weights = tokenize_query_weights(query, snapshot.vocab)
     if not q_weights:
         return []
@@ -403,16 +341,7 @@ def _score_bm25(
     raw_get = raw_scores.get
     header_postings = accel.header_postings
     path_postings = accel.path_postings
-    header_hits: set[int] = set()
-    path_hits: set[int] = set()
-
-    for term, weight in q_weights.items():
-        hp = header_postings.get(term)
-        if hp:
-            header_hits.update(hp)
-        pp = path_postings.get(term)
-        if pp:
-            path_hits.update(pp)
+    for term, weight in sorted(q_weights.items()):
         postings = inverted.get(term)
         if not postings:
             continue
@@ -420,25 +349,26 @@ def _score_bm25(
             idf = idf_map[term]
         except KeyError as exc:
             raise IndexIntegrityError(f"Missing IDF for indexed term {term!r}") from exc
-        if idf <= 0.0:
-            continue
-        w_idf = weight * idf
-        if cand_lookup is None:
-            for doc_idx, tf in postings:
-                raw_scores[doc_idx] = (
-                    raw_get(doc_idx, 0.0) + w_idf * (tf * k1_plus_1) / (tf + doc_norms[doc_idx])
-                )
-        else:
-            for doc_idx, tf in postings:
-                if doc_idx not in cand_lookup:
-                    continue
-                raw_scores[doc_idx] = (
-                    raw_get(doc_idx, 0.0) + w_idf * (tf * k1_plus_1) / (tf + doc_norms[doc_idx])
-                )
+        headers = set(header_postings.get(term, ()))
+        paths = set(path_postings.get(term, ()))
+        numeric_code = len(term) == 6 and term.isdecimal()
+        identifier = len(term) > 3 and term.isascii() and any(char.isdigit() for char in term) and any(char.isalpha() for char in term)
+        specificity = 5.0 if numeric_code else 3.0 if identifier and weight == 1.0 else 1.0
+        w_idf = weight * idf * specificity
+        for doc_idx, tf in postings:
+            if cand_lookup is not None and doc_idx not in cand_lookup:
+                continue
+            field_weight = 1.65 if doc_idx in headers else 1.15 if doc_idx in paths else 1.0
+            raw_scores[doc_idx] = (
+                raw_get(doc_idx, 0.0)
+                + w_idf * field_weight * (tf * k1_plus_1) / (tf + doc_norms[doc_idx])
+            )
 
     if not raw_scores:
         return []
 
+    codes = {term for term in q_weights if len(term) == 6 and term.isdecimal() and term in inverted}
+    code_docs = {doc_idx for term in codes for doc_idx, _ in inverted[term]}
     topic_terms = _ASCEND_TOPIC_TERMS.intersection(q_weights) if norm_prefix is None else ()
     topic_docs = {
         doc_idx for term in topic_terms for doc_idx, _ in inverted.get(term, ())
@@ -452,14 +382,12 @@ def _score_bm25(
     scored_tuples: list[tuple[float, int, str, int]] = []
     append_tuple = scored_tuples.append
     for doc_idx, score in raw_scores.items():
-        if topic_terms and doc_idx not in topic_docs:
-            node_path = snapshot.units[doc_idx].node_path
-            if node_path == "agent-engineering" or node_path.startswith("agent-engineering/"):
+        if code_docs and doc_idx not in code_docs:
+            continue
+        if topic_terms and snapshot.units[doc_idx].node_path.split("/")[0] == "agent-engineering":
+            if doc_idx not in topic_docs:
                 continue
-        if doc_idx in header_hits:
-            score *= 1.25
-        if doc_idx in path_hits:
-            score *= 1.10
+            score *= 0.5
         if is_l4[doc_idx]:
             score *= l4_mult
         append_tuple((-score, tier_ranks[doc_idx], unit_ids[doc_idx], doc_idx))
@@ -468,91 +396,74 @@ def _score_bm25(
     return [(doc_idx, -neg_score) for neg_score, _, _, doc_idx in scored_tuples]
 
 
+def _adaptive_target(
+    snap: FrozenKnowledgeSnapshot,
+    query: str,
+    ranked: Sequence[tuple[int, float, ApplicabilityResult, bool]],
+) -> IndexedUnit | None:
+    if not ranked:
+        return None
+    top_idx, score, _, stale = ranked[0]
+    target = snap.units[top_idx]
+    if stale or target.tier not in ("L1", "L2"):
+        return None
+    normalized = query.strip().lower()
+    if (
+        len(ranked) == 1
+        or score >= 1.35 * ranked[1][1]
+        or normalized == target.unit_id
+        or (normalized in target.header_terms and normalized not in snap.units[ranked[1][0]].header_terms)
+    ):
+        return target
+    return None
+
+
 def _record_known_hit(hits: list[str], seen: set[str], ref: str) -> None:
     if ref not in seen:
         seen.add(ref)
         hits.append(ref)
 
 
-def _admit_cards_into_window(
-    candidates: Iterable[tuple[int, float, ApplicabilityResult, bool]],
-    *,
-    snap: FrozenKnowledgeSnapshot,
-    accel: _SnapshotQueryAccel,
-    cond_extra_memo: dict[int, int],
-    intent: QueryIntent,
+def _suppress_session_deliveries(
+    response: KbQueryResponse,
+    known_bodies: frozenset[tuple[str, int]],
     known_cards: frozenset[_CardKey],
     explicit_known: frozenset[tuple[str, int]],
-    emitted_ids: set[str],
-    skip_known_hit_ids: set[str],
-    known_hits: list[str],
-    known_hits_seen: set[str],
-    excluded: list[str],
-    out_cards: list[NavigationCard],
-    virtual_used: int,
-    max_bytes: int,
-) -> int:
-    """Admit cards into the query budget window while reserving slots for deduped hits."""
-    units = snap.units
-    refs = accel.refs
-    unit_ids = accel.unit_ids
-    card_base_bytes = accel.card_base_bytes
-    has_explicit = bool(explicit_known)
+    *,
+    adaptive: bool,
+) -> KbQueryResponse:
+    """Deduplicate within the same ranked budget window on repeated session requests."""
+    if not known_bodies and not known_cards and not explicit_known:
+        return response
+    hits = list(response.known_ref_hits)
+    seen = set(hits)
 
-    for doc_idx, score, eff_app, has_stale in candidates:
-        unit_id = unit_ids[doc_idx]
-        if unit_id in emitted_ids:
-            continue
-        unit = units[doc_idx]
-        key = (unit_id, unit.revision)
-        ref = refs[doc_idx]
+    def new_cards(cards: tuple[NavigationCard, ...]) -> tuple[NavigationCard, ...]:
+        remaining = []
+        for card in cards:
+            key = (card.unit_id, card.revision, card.applicability_state, card.ready_to_apply)
+            if key in known_cards or (card.unit_id, card.revision) in explicit_known:
+                _record_known_hit(hits, seen, card.ref)
+            else:
+                remaining.append(card)
+        return tuple(remaining)
 
-        if max_bytes - virtual_used < _MIN_CARD_BYTES:
-            if has_explicit and key in explicit_known:
-                emitted_ids.add(unit_id)
-                if unit_id not in skip_known_hit_ids:
-                    _record_known_hit(known_hits, known_hits_seen, ref)
-                continue
-            if len(excluded) < MAX_BUDGET_EXCLUDED_ITEMS:
-                emitted_ids.add(unit_id)
-                excluded.append(ref)
-                continue
-            if not has_explicit:
-                break
-            continue
-
-        emitted_ids.add(unit_id)
-        c_bytes = _card_bytes_for_doc(doc_idx, eff_app, card_base_bytes, cond_extra_memo)
-
-        card_key = (unit_id, unit.revision, eff_app.state, _ready_to_apply(unit, eff_app, has_stale, intent))
-        if key in explicit_known or card_key in known_cards:
-            if unit_id in skip_known_hit_ids:
-                continue
-            if virtual_used + c_bytes <= max_bytes:
-                _record_known_hit(known_hits, known_hits_seen, ref)
-                virtual_used += c_bytes
-            elif has_explicit and key in explicit_known:
-                _record_known_hit(known_hits, known_hits_seen, ref)
-            elif len(excluded) < MAX_BUDGET_EXCLUDED_ITEMS:
-                excluded.append(ref)
-            continue
-
-        if virtual_used + c_bytes <= max_bytes:
-            virtual_used += c_bytes
-            out_cards.append(
-                _make_card(
-                    unit,
-                    ref=ref,
-                    score=score,
-                    applicability=eff_app,
-                    has_stale=has_stale,
-                    intent=intent,
-                )
-            )
-        elif len(excluded) < MAX_BUDGET_EXCLUDED_ITEMS:
-            excluded.append(ref)
-
-    return virtual_used
+    units = []
+    for unit in response.units:
+        if (unit.unit_id, unit.revision) in known_bodies or (unit.unit_id, unit.revision) in explicit_known:
+            _record_known_hit(hits, seen, unit.ref)
+        else:
+            units.append(unit)
+    response = replace(
+        response,
+        navigation_only=response.navigation_only or (adaptive and not units),
+        cards=new_cards(response.cards),
+        foundation_cards=new_cards(response.foundation_cards),
+        reference_cards=new_cards(response.reference_cards),
+        units=tuple(units),
+        known_ref_hits=tuple(hits),
+    )
+    return replace(response, usage=replace(response.usage, estimated_tokens=measure_response_tokens(response)))
 
 
 class _SessionDedupTracker:
@@ -570,25 +481,19 @@ class _SessionDedupTracker:
 
     def __init__(self, max_entries: int = 512) -> None:
         self._lock = threading.Lock()
-        self._bodies: OrderedDict[tuple[str, str, int], int] = OrderedDict()
+        self._bodies: OrderedDict[tuple[str, str, int], None] = OrderedDict()
         self._cards: OrderedDict[tuple[str, _CardKey], None] = OrderedDict()
         self._max_entries = max(1, max_entries)
         self._cache_digest: str | None = None
-        self._cache_bodies: Mapping[tuple[str, int], int] = _EMPTY_BYTE_MAP
+        self._cache_bodies: frozenset[tuple[str, int]] = frozenset()
         self._cache_cards: frozenset[_CardKey] = frozenset()
 
     def _snapshot_views_locked(
         self, snapshot_digest: str
-    ) -> tuple[Mapping[tuple[str, int], int], frozenset[_CardKey]]:
+    ) -> tuple[frozenset[tuple[str, int]], frozenset[_CardKey]]:
         if self._cache_digest == snapshot_digest:
             return self._cache_bodies, self._cache_cards
-        bodies = MappingProxyType(
-            {
-                (uid, rev): est_bytes
-                for (digest, uid, rev), est_bytes in self._bodies.items()
-                if digest == snapshot_digest
-            }
-        )
+        bodies = frozenset((uid, rev) for digest, uid, rev in self._bodies if digest == snapshot_digest)
         cards = frozenset(
             key for digest, key in self._cards if digest == snapshot_digest
         )
@@ -601,12 +506,12 @@ class _SessionDedupTracker:
         """Return (unit_id, revision) pairs delivered as full unit bodies."""
         with self._lock:
             bodies, _ = self._snapshot_views_locked(snapshot_digest)
-            return frozenset(bodies)
+            return bodies
 
     def delivered_state_for(
         self, snapshot_digest: str
-    ) -> tuple[Mapping[tuple[str, int], int], frozenset[_CardKey]]:
-        """Return (body_bytes_map, delivered_card_keys) for snapshot_digest."""
+    ) -> tuple[frozenset[tuple[str, int]], frozenset[_CardKey]]:
+        """Return delivered body and card keys for snapshot_digest."""
         with self._lock:
             return self._snapshot_views_locked(snapshot_digest)
 
@@ -622,10 +527,9 @@ class _SessionDedupTracker:
             changed = False
             for unit in units:
                 key = (snapshot_digest, unit.unit_id, unit.revision)
-                u_bytes = estimate_unit_bytes(unit)
-                if self._bodies.get(key) != u_bytes:
+                if key not in self._bodies:
                     changed = True
-                self._bodies[key] = u_bytes
+                self._bodies[key] = None
                 self._bodies.move_to_end(key)
             for card in chain(units, cards):
                 key = (snapshot_digest, (card.unit_id, card.revision, card.applicability_state, card.ready_to_apply))
@@ -716,7 +620,7 @@ class KnowledgeEngine:
         self._verdict_lock = threading.Lock()
         self._verdict_cache: OrderedDict[
             tuple[str, str],
-            tuple[_LazyConditionGroupCache, dict[int, tuple[ApplicabilityResult, bool]], dict[int, int]],
+            tuple[_LazyConditionGroupCache, dict[int, tuple[ApplicabilityResult, bool]]],
         ] = OrderedDict()
         self._last_accel_pair: tuple[FrozenKnowledgeSnapshot, _SnapshotQueryAccel] | None = None
         self._session_dedup: _SessionDedupTracker | None = (
@@ -746,7 +650,6 @@ class KnowledgeEngine:
     ) -> tuple[
         Mapping[str, ApplicabilityResult],
         dict[int, tuple[ApplicabilityResult, bool]],
-        dict[int, int],
     ]:
         cache_key = (snap.snapshot_digest, _observed_cache_key(observed))
         with self._verdict_lock:
@@ -754,7 +657,7 @@ class KnowledgeEngine:
             if hit is not None:
                 self._verdict_cache.move_to_end(cache_key)
                 return hit
-            entry = (_LazyConditionGroupCache(snap.condition_groups, observed), {}, {})
+            entry = (_LazyConditionGroupCache(snap.condition_groups, observed), {})
             self._verdict_cache[cache_key] = entry
             if len(self._verdict_cache) > _VERDICT_CACHE_MAX_ENTRIES:
                 self._verdict_cache.popitem(last=False)
@@ -785,11 +688,10 @@ class KnowledgeEngine:
                 snap.snapshot_digest
             )
         else:
-            session_bodies, session_cards = _EMPTY_BYTE_MAP, frozenset()
-        known_bodies = explicit_known | frozenset(session_bodies) if session_bodies else explicit_known
+            session_bodies, session_cards = frozenset(), frozenset()
         observed = req.conditions if req.conditions is not None else {}
 
-        group_results, verdict_memo, cond_extra_memo = self._get_verdict_caches(snap, observed)
+        group_results, verdict_memo = self._get_verdict_caches(snap, observed)
         accel = self._get_snapshot_accel(snap)
 
         scored = _score_bm25(
@@ -860,400 +762,171 @@ class KnowledgeEngine:
                 if match_conditions(avoid_entry.conditions, observed).state == "matched":
                     conditional_avoid.append(avoid_entry)
 
+        foundation = tuple(dict.fromkeys(chain(common_indices, promoted_indices)))
+        foundation_set = set(foundation)
+        ranked_hits = sorted(
+            (hit for hit in chain(matched_hits, unknown_hits) if hit[0] not in foundation_set),
+            key=lambda hit: -hit[1],
+        )
+        ref_slice = reference_hits[:_MAX_REFERENCE_CARDS]
+        matched_refs = tuple(accel.refs[hit[0]] for hit in chain(ranked_hits, ref_slice))
+        if not matched_refs:
+            matched_refs = tuple(accel.refs[hit[0]] for hit in chain(matched_hits, unknown_hits))
         known_hits: list[str] = []
         known_hits_seen: set[str] = set()
         max_bytes = budget * 4
-        base_skeleton_bytes = _ENVELOPE_OVERHEAD_BYTES + sum(
-            _REF_ENTRY_OVERHEAD_BYTES + _utf8_len(uid) for uid in stripped_l3_ids
-        )
-        ref_slice = reference_hits[:_MAX_REFERENCE_CARDS]
+        virtual_used = _ENVELOPE_OVERHEAD_BYTES
+        body_views: dict[str, UnitBodyView] = {}
+        closures: dict[str, tuple[str, ...]] = {}
+        full = req.navigation_only is False
+        omitted_bodies = False
 
-        if req.navigation_only is not False:
-            # Tri-state navigation_only: True = strict cards; None = adaptive inline L1/L2 expansion
-            auto_units, auto_virtual_bytes = self._try_adaptive_inline(
-                snap,
-                req,
-                budget=budget,
-                matched_hits=matched_hits,
-                unknown_hits=unknown_hits,
-                known_bodies=known_bodies,
-                session_bodies=session_bodies,
-                group_results=group_results,
-                verdict_memo=verdict_memo,
-                known_hits=known_hits,
-                known_hits_seen=known_hits_seen,
-            )
-            auto_unit_ids = {u.unit_id for u in auto_units}
-            virtual_used = base_skeleton_bytes + auto_virtual_bytes
-            emitted_ids: set[str] = set()
-            tail_excluded: list[str] = []
+        if req.navigation_only is None and budget >= 2048:
+            top = _adaptive_target(snap, req.query, ranked_hits)
+            if top is not None:
+                inline = self._load_query_closure(
+                    snap, top, req.intent, group_results, verdict_memo, explicit_known, body_views,
+                    min(int(budget * 0.40), 2400) * 4,
+                )
+                if inline is not None:
+                    views, cost = inline
+                    virtual_used += cost
+                    closures[top.ref] = tuple(view.ref for view in views)
+                    body_views.update((view.ref, view) for view in views)
 
-            foundation_candidates = [
-                (doc_idx, _BASELINE_SCORE, verdict_memo[doc_idx][0], verdict_memo[doc_idx][1])
-                for doc_idx in chain(common_indices, promoted_indices)
-            ]
-            foundation_cards: list[NavigationCard] = []
-            virtual_used = _admit_cards_into_window(
-                foundation_candidates,
-                snap=snap,
-                accel=accel,
-                cond_extra_memo=cond_extra_memo,
-                intent=req.intent,
-                known_cards=session_cards,
-                explicit_known=explicit_known,
-                emitted_ids=emitted_ids,
-                skip_known_hit_ids=auto_unit_ids,
-                known_hits=known_hits,
-                known_hits_seen=known_hits_seen,
-                excluded=tail_excluded,
-                out_cards=foundation_cards,
-                virtual_used=virtual_used,
-                max_bytes=max_bytes,
-            )
-
+        def make_cards(
+            hits: Iterable[tuple[int, float, ApplicabilityResult, bool]],
+            intent: QueryIntent,
+            *,
+            route: UnitRoute = "direct_hit",
+            bodies: bool = full,
+        ) -> list[NavigationCard]:
+            nonlocal virtual_used, omitted_bodies
             cards: list[NavigationCard] = []
-            virtual_used = _admit_cards_into_window(
-                chain(matched_hits, unknown_hits),
-                snap=snap,
-                accel=accel,
-                cond_extra_memo=cond_extra_memo,
-                intent=req.intent,
-                known_cards=session_cards,
-                explicit_known=explicit_known,
-                emitted_ids=emitted_ids,
-                skip_known_hit_ids=auto_unit_ids,
-                known_hits=known_hits,
-                known_hits_seen=known_hits_seen,
-                excluded=tail_excluded,
-                out_cards=cards,
-                virtual_used=virtual_used,
-                max_bytes=max_bytes,
-            )
+            for idx, score, applicability, stale in hits:
+                unit = snap.units[idx]
+                wants_body = bodies and applicability.state == "matched"
+                if wants_body:
+                    closure = self._load_query_closure(
+                        snap, unit, req.intent, group_results, verdict_memo, explicit_known,
+                        body_views, max_bytes - virtual_used, route=route,
+                    )
+                    if closure is not None:
+                        views, cost = closure
+                        virtual_used += cost
+                        closures[unit.ref] = tuple(view.ref for view in views)
+                        body_views.update((view.ref, view) for view in views)
+                        for ancestor in unit.closure:
+                            dependency = snap.units[_required_unit_index(snap, ancestor)]
+                            if (dependency.unit_id, dependency.revision) in explicit_known:
+                                _record_known_hit(known_hits, known_hits_seen, dependency.ref)
+                    else:
+                        omitted_bodies = True
+                cards.append(_make_card(
+                    unit, score=score, applicability=applicability, has_stale=stale, intent=intent
+                ))
+            return cards
 
-            reference_cards: list[NavigationCard] = []
-            if ref_slice:
-                _admit_cards_into_window(
-                    ref_slice,
-                    snap=snap,
-                    accel=accel,
-                    cond_extra_memo=cond_extra_memo,
-                    intent="reference",
-                    known_cards=session_cards,
-                    explicit_known=explicit_known,
-                    emitted_ids=emitted_ids,
-                    skip_known_hit_ids=auto_unit_ids,
-                    known_hits=known_hits,
-                    known_hits_seen=known_hits_seen,
-                    excluded=tail_excluded,
-                    out_cards=reference_cards,
-                    virtual_used=virtual_used,
-                    max_bytes=max_bytes,
-                )
-
-            resp = assemble_query_response(
-                intent=req.intent,
-                mode=req.mode,
-                navigation_only=(len(auto_units) == 0),
-                cards=cards,
-                foundation_cards=foundation_cards,
-                reference_cards=reference_cards,
-                units=auto_units,
-                stripped_l3_ids=stripped_l3_ids,
-                conditional_avoid=conditional_avoid,
-                known_ref_hits=known_hits,
-                pre_excluded=tail_excluded,
-                token_budget=budget,
-                snapshot_digest=snap.snapshot_digest,
-            )
-            if req.navigation_only is None:
-                resp = replace(resp, navigation_only=(len(resp.units) == 0))
-            if len(snap.units) == 0:
-                resp = replace(
-                    resp,
-                    warnings=(*resp.warnings, CORPORA_EMPTY_WARNING),
-                    remediation=CORPORA_EMPTY_REMEDIATION,
-                )
-            if self._session_dedup is not None:
-                self._session_dedup.record(
-                    snap.snapshot_digest,
-                    units=resp.units,
-                    cards=(*resp.foundation_cards, *resp.cards, *resp.reference_cards),
-                )
-            return resp
-
-        # navigation_only=False: single deduplicated units[] array (zero mirror copies)
-        loaded_units: list[UnitBodyView] = []
-        pre_excluded: list[str] = []
-        seen_unit_ids: set[str] = set()
-        virtual_used_bytes = base_skeleton_bytes
-
-        def _try_load_unit(
-            doc_idx: int,
-            route: UnitRoute,
-            eff_app: ApplicabilityResult,
-            has_stale: bool,
-        ) -> None:
-            nonlocal virtual_used_bytes
-            unit = snap.units[doc_idx]
-            if unit.unit_id in seen_unit_ids:
-                return
-            seen_unit_ids.add(unit.unit_id)
-            key = (unit.unit_id, unit.revision)
-
-            if key in known_bodies:
-                u_bytes = session_bodies.get(key)
-                if u_bytes is None:
-                    u_bytes = _estimate_indexed_unit_bytes(unit, eff_app)
-                if unit.tier == "L1" or virtual_used_bytes + u_bytes <= max_bytes:
-                    _record_known_hit(known_hits, known_hits_seen, unit.ref)
-                    virtual_used_bytes += u_bytes
-                elif key in explicit_known:
-                    _record_known_hit(known_hits, known_hits_seen, unit.ref)
-                elif len(pre_excluded) < MAX_BUDGET_EXCLUDED_ITEMS:
-                    pre_excluded.append(unit.ref)
-                return
-
-            # Always read L1 units in full; for non-L1 skip disk read if guaranteed over budget
-            if unit.tier != "L1":
-                min_possible = _UNIT_META_OVERHEAD_BYTES + max(0, (unit.body_tokens - 1) * 4)
-                if virtual_used_bytes + min_possible > max_bytes:
-                    if len(pre_excluded) < MAX_BUDGET_EXCLUDED_ITEMS:
-                        pre_excluded.append(unit.ref)
-                    return
-
-            body = self._manager.read_unit_body(snap, unit)
-            view = _make_body_view(
-                unit,
-                body=body,
-                route="reference_only" if req.intent == "reference" else route,
-                applicability=eff_app,
-                has_stale=has_stale,
-                intent=req.intent,
-            )
-            u_bytes = estimate_unit_bytes(view)
-            if unit.tier != "L1" and virtual_used_bytes + u_bytes > max_bytes:
-                if len(pre_excluded) < MAX_BUDGET_EXCLUDED_ITEMS:
-                    pre_excluded.append(unit.ref)
-                return
-            loaded_units.append(view)
-            virtual_used_bytes += u_bytes
-
-        # Admit L1 units first (budget.py Tier 2 never-truncate guarantee), then non-L1 (Tier 3).
-        unit_candidates: list[tuple[int, UnitRoute, ApplicabilityResult, bool]] = []
-        for doc_idx in common_indices:
-            eff_app, has_stale = verdict_memo[doc_idx]
-            unit_candidates.append((doc_idx, "foundation_baseline", eff_app, has_stale))
-        for doc_idx in promoted_indices:
-            eff_app, has_stale = verdict_memo[doc_idx]
-            unit_candidates.append((doc_idx, "promoted_l3_foundation", eff_app, has_stale))
-        for doc_idx, _score, eff_app, has_stale in matched_hits:
-            unit_candidates.append((doc_idx, "direct_hit", eff_app, has_stale))
-
-        for doc_idx, route, eff_app, has_stale in unit_candidates:
-            if snap.units[doc_idx].tier == "L1":
-                _try_load_unit(doc_idx, route, eff_app, has_stale)
-        for doc_idx, route, eff_app, has_stale in unit_candidates:
-            if snap.units[doc_idx].tier != "L1":
-                _try_load_unit(doc_idx, route, eff_app, has_stale)
-
-        unknown_cards: list[NavigationCard] = []
-        virtual_used_bytes = _admit_cards_into_window(
-            unknown_hits,
-            snap=snap,
-            accel=accel,
-            cond_extra_memo=cond_extra_memo,
-            intent=req.intent,
-            known_cards=session_cards,
-            explicit_known=explicit_known,
-            emitted_ids=seen_unit_ids,
-            skip_known_hit_ids=set(),
-            known_hits=known_hits,
-            known_hits_seen=known_hits_seen,
-            excluded=pre_excluded,
-            out_cards=unknown_cards,
-            virtual_used=virtual_used_bytes,
-            max_bytes=max_bytes,
+        cards = make_cards(ranked_hits, req.intent)
+        refs = make_cards(ref_slice, "reference")
+        foundation_cards = make_cards(
+            ((idx, _BASELINE_SCORE, *verdict_memo[idx]) for idx in promoted_indices),
+            req.intent,
+            route="promoted_l3_foundation",
         )
-
-        full_ref_cards: list[NavigationCard] = []
-        if ref_slice:
-            _admit_cards_into_window(
-                ref_slice,
-                snap=snap,
-                accel=accel,
-                cond_extra_memo=cond_extra_memo,
-                intent="reference",
-                known_cards=session_cards,
-                explicit_known=explicit_known,
-                emitted_ids=seen_unit_ids,
-                skip_known_hit_ids=set(),
-                known_hits=known_hits,
-                known_hits_seen=known_hits_seen,
-                excluded=pre_excluded,
-                out_cards=full_ref_cards,
-                virtual_used=virtual_used_bytes,
-                max_bytes=max_bytes,
+        promoted = set(promoted_indices)
+        foundation_cards.extend(make_cards(
+            ((idx, _BASELINE_SCORE, *verdict_memo[idx]) for idx in common_indices if idx not in promoted),
+            req.intent,
+            route="foundation_baseline",
+        ))
+        warnings: tuple[str, ...] = ()
+        remediation = None
+        if full and (unknown_hits or ref_slice or omitted_bodies):
+            warnings = ("bodies_withheld",)
+            remediation = (
+                "Bodies require matching conditions and a complete closure within the token budget. "
+                "See each card's missing conditions or use kb explain REF --intent reference."
             )
+        if not snap.units:
+            warnings = (CORPORA_EMPTY_WARNING,)
+            remediation = CORPORA_EMPTY_REMEDIATION
 
-        full_resp = assemble_query_response(
+        resp = assemble_query_response(
             intent=req.intent,
             mode=req.mode,
-            navigation_only=False,
-            cards=unknown_cards,
-            foundation_cards=(),
-            reference_cards=full_ref_cards,
-            units=loaded_units,
+            navigation_only=not full,
+            cards=cards,
+            foundation_cards=foundation_cards,
+            reference_cards=refs,
+            units=tuple(body_views.values()),
+            unit_closures=closures,
             stripped_l3_ids=stripped_l3_ids,
             conditional_avoid=conditional_avoid,
             known_ref_hits=known_hits,
-            pre_excluded=pre_excluded,
+            matched_refs=matched_refs,
             token_budget=budget,
             snapshot_digest=snap.snapshot_digest,
+            warnings=warnings,
+            remediation=remediation,
         )
-        if len(snap.units) == 0:
-            full_resp = replace(
-                full_resp,
-                warnings=(*full_resp.warnings, CORPORA_EMPTY_WARNING),
-                remediation=CORPORA_EMPTY_REMEDIATION,
-            )
+        resp = _suppress_session_deliveries(
+            resp, session_bodies, session_cards, explicit_known, adaptive=req.navigation_only is None
+        )
         if self._session_dedup is not None:
             self._session_dedup.record(
                 snap.snapshot_digest,
-                units=full_resp.units,
-                cards=(*full_resp.foundation_cards, *full_resp.cards, *full_resp.reference_cards),
+                units=resp.units,
+                cards=(*resp.foundation_cards, *resp.cards, *resp.reference_cards),
             )
-        return full_resp
+        return resp
 
-    def _try_adaptive_inline(
+    def _load_query_closure(
         self,
         snap: FrozenKnowledgeSnapshot,
-        req: KbQueryRequest,
+        target: IndexedUnit,
+        intent: QueryIntent,
+        groups: Mapping[str, ApplicabilityResult],
+        verdicts: dict[int, tuple[ApplicabilityResult, bool]],
+        known: frozenset[tuple[str, int]],
+        cached: Mapping[str, UnitBodyView],
+        bytes_available: int,
         *,
-        budget: int,
-        matched_hits: Sequence[tuple[int, float, ApplicabilityResult, bool]],
-        unknown_hits: Sequence[tuple[int, float, ApplicabilityResult, bool]],
-        known_bodies: frozenset[tuple[str, int]],
-        session_bodies: Mapping[tuple[str, int], int],
-        group_results: Mapping[str, ApplicabilityResult],
-        verdict_memo: dict[int, tuple[ApplicabilityResult, bool]],
-        known_hits: list[str],
-        known_hits_seen: set[str],
-    ) -> tuple[list[UnitBodyView], int]:
-        """Expand an unambiguous L1/L2 top hit inline (navigation_only=None), returning (units, virtual_bytes)."""
-        if req.navigation_only is not None or budget < 2048:
-            return [], 0
-        ranked = matched_hits if matched_hits else unknown_hits
-        if not ranked:
-            return [], 0
-        top_idx, top_score, top_app, top_stale = ranked[0]
-        top_unit = snap.units[top_idx]
-        q_norm = req.query.strip().lower()
-        is_unambiguous = (
-            len(ranked) == 1
-            or top_score >= 1.35 * ranked[1][1]
-            or q_norm == top_unit.unit_id
-            or (
-                q_norm in top_unit.header_terms
-                and q_norm not in snap.units[ranked[1][0]].header_terms
+        route: UnitRoute = "direct_hit",
+    ) -> tuple[tuple[UnitBodyView, ...], int] | None:
+        units = [
+            snap.units[_required_unit_index(snap, uid)]
+            for uid in (*target.closure, target.unit_id)
+        ]
+        pending = [
+            unit for unit in units
+            if unit is target or (unit.unit_id, unit.revision) not in known
+        ]
+        unloaded = [unit for unit in pending if unit.ref not in cached]
+        if sum(max(0, (unit.body_tokens - 1) * 4) for unit in unloaded) > bytes_available:
+            return None
+        views = {}
+        cost = 0
+        for unit in unloaded:
+            idx = _required_unit_index(snap, unit.unit_id)
+            applicability, stale = _compute_effective_verdict(snap, idx, groups, verdicts)
+            view = _make_body_view(
+                unit,
+                body=self._manager.read_unit_body(snap, unit),
+                route=(
+                    "reference_only" if intent == "reference" or applicability.state == "unknown"
+                    else route if unit is target
+                    else "dependency_closure"
+                ),
+                applicability=applicability,
+                has_stale=stale,
+                intent=intent,
             )
-        )
-        if not (
-            is_unambiguous
-            and top_unit.tier in ("L1", "L2")
-            and not top_stale
-            and top_app.state != "mismatch"
-        ):
-            return [], 0
-
-        top_key = (top_unit.unit_id, top_unit.revision)
-        if top_key in known_bodies:
-            _record_known_hit(known_hits, known_hits_seen, top_unit.ref)
-            dedup_bytes = session_bodies.get(top_key)
-            if dedup_bytes is None:
-                dedup_bytes = _estimate_indexed_unit_bytes(top_unit, top_app)
-            for aid in top_unit.closure:
-                aid_idx = _required_unit_index(snap, aid)
-                anc = snap.units[aid_idx]
-                anc_key = (anc.unit_id, anc.revision)
-                if anc.tier != "L1" or anc.status != "active" or anc_key not in known_bodies:
-                    continue
-                _record_known_hit(known_hits, known_hits_seen, anc.ref)
-                anc_bytes = session_bodies.get(anc_key)
-                if anc_bytes is None:
-                    anc_app, _ = _compute_effective_verdict(
-                        snap, aid_idx, group_results, verdict_memo
-                    )
-                    anc_bytes = _estimate_indexed_unit_bytes(anc, anc_app)
-                dedup_bytes += anc_bytes
-            return [], dedup_bytes
-
-        l1_prereq_indices: list[int] = []
-        prereq_tokens = 0
-        dedup_prereq_bytes = 0
-        for aid in top_unit.closure:
-            aid_idx = _required_unit_index(snap, aid)
-            anc = snap.units[aid_idx]
-            if anc.tier != "L1" or anc.status != "active":
-                continue
-            anc_key = (anc.unit_id, anc.revision)
-            if anc_key in known_bodies:
-                _record_known_hit(known_hits, known_hits_seen, anc.ref)
-                anc_bytes = session_bodies.get(anc_key)
-                if anc_bytes is None:
-                    anc_app, _ = _compute_effective_verdict(
-                        snap, aid_idx, group_results, verdict_memo
-                    )
-                    anc_bytes = _estimate_indexed_unit_bytes(anc, anc_app)
-                dedup_prereq_bytes += anc_bytes
-                continue
-            l1_prereq_indices.append(aid_idx)
-            prereq_tokens += anc.body_tokens
-
-        max_inline_tokens = min(int(budget * 0.40), 2400)
-        if top_unit.body_tokens + prereq_tokens > max_inline_tokens:
-            return [], dedup_prereq_bytes
-
-        auto_units: list[UnitBodyView] = []
-        virtual_bytes = dedup_prereq_bytes
-        for aid_idx in l1_prereq_indices:
-            anc = snap.units[aid_idx]
-            anc_app, anc_stale = _compute_effective_verdict(
-                snap, aid_idx, group_results, verdict_memo
-            )
-            anc_body = self._manager.read_unit_body(snap, anc)
-            anc_route: UnitRoute = (
-                "reference_only"
-                if req.intent == "reference" or anc_app.state == "unknown"
-                else "foundation_baseline"
-            )
-            anc_view = _make_body_view(
-                anc,
-                body=anc_body,
-                route=anc_route,
-                applicability=anc_app,
-                has_stale=anc_stale,
-                intent=req.intent,
-            )
-            auto_units.append(anc_view)
-            virtual_bytes += estimate_unit_bytes(anc_view)
-
-        top_body = self._manager.read_unit_body(snap, top_unit)
-        top_route: UnitRoute = (
-            "reference_only"
-            if req.intent == "reference" or top_app.state == "unknown"
-            else "direct_hit"
-        )
-        top_view = _make_body_view(
-            top_unit,
-            body=top_body,
-            route=top_route,
-            applicability=top_app,
-            has_stale=top_stale,
-            intent=req.intent,
-        )
-        auto_units.append(top_view)
-        virtual_bytes += estimate_unit_bytes(top_view)
-        return auto_units, virtual_bytes
+            cost += unit_view_bytes(view) + 1
+            if cost > bytes_available:
+                return None
+            views[unit.ref] = view
+        return tuple(cached[unit.ref] if unit.ref in cached else views[unit.ref] for unit in pending), cost
 
     def _collect_applicable_commons(
         self,
@@ -1278,14 +951,12 @@ class KnowledgeEngine:
         if norm_prefix is not None:
             _add_chain(norm_prefix)
         else:
-            top_hits = (*matched_hits, *unknown_hits)[:_TOP_HITS_FOR_COMMON_CHAIN]
+            top_hits = sorted(chain(matched_hits, unknown_hits), key=lambda hit: -hit[1])[:_TOP_HITS_FOR_COMMON_CHAIN]
             if not top_hits:
                 top_hits = tuple(reference_hits[:_TOP_HITS_FOR_COMMON_CHAIN])
             if top_hits:
                 for doc_idx, _, _, _ in top_hits:
                     _add_chain(snap.units[doc_idx].node_path)
-            else:
-                _add_chain("")
 
         applicable: list[int] = []
         for idx in raw_indices:
@@ -1320,7 +991,7 @@ class KnowledgeEngine:
         )
         prereq_known = explicit_known | session_known
         observed = req.conditions if req.conditions is not None else {}
-        group_results, verdict_memo, _ = self._get_verdict_caches(snap, observed)
+        group_results, verdict_memo = self._get_verdict_caches(snap, observed)
         accel = self._get_snapshot_accel(snap)
 
         unresolved: list[Mapping[str, Any]] = []

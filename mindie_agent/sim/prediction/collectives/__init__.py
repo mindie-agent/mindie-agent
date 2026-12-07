@@ -8,18 +8,8 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Collective implementations with lazy access to the public pairwise exports."""
+"""Collective implementations with public pairwise exports."""
+
+from .ring_pairwise import PairwiseCollective, _joint_complete, _ready_by_rank
 
 __all__ = ["PairwiseCollective", "_joint_complete", "_ready_by_rank"]
-
-
-def __getattr__(name: str):
-    if name not in __all__:
-        raise AttributeError(name)
-    from .ring_pairwise import PairwiseCollective, _joint_complete, _ready_by_rank
-
-    return {
-        "PairwiseCollective": PairwiseCollective,
-        "_joint_complete": _joint_complete,
-        "_ready_by_rank": _ready_by_rank,
-    }[name]

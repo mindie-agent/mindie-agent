@@ -27,7 +27,7 @@ from mindie_agent.remote.ssh_pool import (
 )
 from mindie_agent.remote.target import (
     clear_caches,
-    parse_ssh_config,
+    resolve_ssh_config,
     resolve_target,
     update_machine_entry,
 )
@@ -46,6 +46,7 @@ def _fail_out(rc: int = 255, stderr: bytes = b"Permission denied (publickey).\n"
 
 
 @pytest.mark.tier1
+@pytest.mark.skipif(shutil.which("ssh") is None, reason="requires native OpenSSH client")
 def test_ssh_config_include_and_alias_preserved_in_ssh_argv(tmp_path: Path) -> None:
     """Codex #20/#22: Include + ProxyJump aliases stay intact in build_ssh_argv and setup_access."""
     clear_caches()
@@ -61,12 +62,12 @@ def test_ssh_config_include_and_alias_preserved_in_ssh_argv(tmp_path: Path) -> N
         "  IdentityFile ~/.ssh/corp_ed25519\n",
         encoding="utf-8",
     )
-    (ssh_dir / "config").write_text("Include config.d/*.conf\n", encoding="utf-8")
+    (ssh_dir / "config").write_text(f'Include "{conf_d}/*.conf"\n', encoding="utf-8")
 
-    parsed = parse_ssh_config()
-    assert "npu-bastion" in parsed
-    assert parsed["npu-bastion"]["hostname"] == "198.51.100.40"
-    assert parsed["npu-bastion"]["proxyjump"] == "jump-1.example"
+    options, matched, _ = resolve_ssh_config("npu-bastion")
+    assert matched
+    assert options["hostname"] == "198.51.100.40"
+    assert options["proxyjump"] == "jump-1.example"
 
     spec = resolve_target("npu-bastion")
     assert spec.source == "ssh_config"
@@ -233,17 +234,20 @@ def test_resolve_ssh_command_for_machine_allows_spaces_in_identity_file(tmp_path
 
 
 @pytest.mark.tier1
+@pytest.mark.skipif(shutil.which("ssh") is None, reason="requires native OpenSSH client")
+@pytest.mark.parametrize("configured_host", ["ascend-a2-qa", "github.com"])
 def test_rt_live_008_isolated_home_passes_dash_f_and_preserves_ssh_config_auth(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    configured_host: str,
 ) -> None:
-    """RT-LIVE-008: isolated $HOME injects '-F $HOME/.ssh/config' & avoids forcing MindIE key over ProxyJump."""
+    """RT-LIVE-008: pass the isolated SSH config and honor ProxyJump for matching destinations."""
     fake_home = tmp_path / "isolated_home"
     ssh_dir = fake_home / ".ssh"
     ssh_dir.mkdir(parents=True)
     cfg_file = ssh_dir / "config"
     cfg_file.write_text(
-        "Host ascend-a2-qa\n"
+        f"Host {configured_host}\n"
         "  HostName 203.0.113.99\n"
         "  User root\n"
         "  Port 2222\n"
@@ -251,11 +255,10 @@ def test_rt_live_008_isolated_home_passes_dash_f_and_preserves_ssh_config_auth(
         encoding="utf-8",
     )
     monkeypatch.setenv("HOME", str(fake_home))
-    # Seed a default MindIE key to prove resolve_ssh_command_for_machine doesn't shadow ProxyJump config!
-    mindie_key = tmp_path / "cfg_mindie" / "ssh" / "keys" / "id_ed25519"
+    mindie_key = fake_home / ".mindie" / "ssh" / "id_ed25519"
     mindie_key.parent.mkdir(parents=True)
     mindie_key.write_text("MINDIE-KEY\n", encoding="utf-8")
-    monkeypatch.setenv("MINDIE_CONFIG_HOME", str(tmp_path / "cfg_mindie"))
+    monkeypatch.setenv("MINDIE_CONFIG_HOME", str(fake_home / ".mindie"))
     clear_caches()
 
     argv = resolve_ssh_command_for_machine(
@@ -266,13 +269,13 @@ def test_rt_live_008_isolated_home_passes_dash_f_and_preserves_ssh_config_auth(
             "ssh_port": 2222,
         },
         "uname -a",
-        ssh_bin="/usr/bin/ssh",
     )
     assert "-F" in argv and argv[argv.index("-F") + 1] == str(cfg_file)
     assert argv[argv.index("--") + 1] == "ascend-a2-qa"
-    assert "IdentitiesOnly=yes" not in argv, (
-        f"Must not force IdentitiesOnly=yes + MindIE key when ~/.ssh/config has ProxyJump: {argv!r}"
-    )
+    if configured_host == "github.com":
+        assert argv[argv.index("-i") + 1] == str(mindie_key)
+    else:
+        assert "-i" not in argv
 
 
 @pytest.mark.tier1
@@ -374,3 +377,143 @@ def test_rt_live_021_remote_grep_emits_completed_effect_state(
     assert not result.is_error and result.effect_state is EffectState.COMPLETED, result
     assert result.payload is not None
     assert [match["rel_path"] for match in result.payload["matches"]] == ["match.txt"]
+
+
+@pytest.mark.tier0
+@pytest.mark.skipif(shutil.which("ssh") is None, reason="requires native OpenSSH client")
+def test_native_ssh_config_and_json_bom_handling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """OpenSSH owns config validation while JSON registries continue to accept UTF-8 BOM."""
+    from mindie_agent.remote.target import _read_json_dict, load_machines_doc, resolve_target
+
+    # Case 1: UTF-8 BOM + CRLF on line-1 Host block (Windows PowerShell 5.1 / Notepad)
+    cfg = tmp_path / "config_host"
+    cfg.write_bytes(
+        b"\xef\xbb\xbfHost a5box\r\n"
+        b"  HostName 192.0.2.44\r\n"
+        b"  User root\r\n"
+        b"  Port 33491\r\n"
+    )
+    empty_machines = tmp_path / "empty_machines.json"
+    monkeypatch.setenv("MINDIE_SSH_CONFIG", str(cfg))
+    with pytest.raises(RemoteError, match="OpenSSH could not resolve") as invalid:
+        resolve_target("a5box", machines_path=empty_machines)
+    assert invalid.value.code == "ssh_config_invalid"
+
+    cfg.write_bytes(cfg.read_bytes().removeprefix(b"\xef\xbb\xbf"))
+    resolved = resolve_target("a5box", machines_path=empty_machines)
+    assert resolved.host == "192.0.2.44"
+    assert resolved.user == "root"
+    assert resolved.port == 33491
+
+    # Case 3: UTF-8 BOM in machines.json and _read_json_dict state JSON
+    bom_machines = tmp_path / "machines.json"
+    bom_machines.write_bytes(
+        b'\xef\xbb\xbf{"version": 1, "machines": {"bom-box": {"host": "203.0.113.9", "user": "ops", "port": 2222}}}'
+    )
+    doc = load_machines_doc(machines_path=bom_machines)
+    assert doc["machines"]["bom-box"]["host"] == "203.0.113.9"
+
+    bom_state = tmp_path / "state.json"
+    bom_state.write_bytes(b'\xef\xbb\xbf{"entries": {"k": {"size": 1}}}')
+    assert _read_json_dict(bom_state) == {"entries": {"k": {"size": 1}}}
+
+
+@pytest.mark.tier1
+def test_resolve_ssh_command_fallback_key_does_not_force_identities_only(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#449: fallback ~/.mindie/ssh/keys/id_ed25519 must not force IdentitiesOnly=yes over user ~/.ssh/id_* keys."""
+    fake_home = tmp_path / "home"
+    (fake_home / ".ssh").mkdir(parents=True)
+    cfg_home = tmp_path / "mindie_cfg"
+    fb_key = cfg_home / "ssh" / "keys" / "id_ed25519"
+    fb_key.parent.mkdir(parents=True)
+    fb_key.write_text("MINDIE-FALLBACK-KEY\n", encoding="utf-8")
+    explicit_key = tmp_path / "explicit_key"
+    explicit_key.write_text("EXPLICIT-KEY\n", encoding="utf-8")
+
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("MINDIE_CONFIG_HOME", str(cfg_home))
+    monkeypatch.setenv("REMOTE_DEV_AUTH_DIR", str(cfg_home / "ssh"))
+    clear_caches()
+
+    # 1. No explicit identity_file, no AuthProfile, not in ~/.ssh/config -> fallback key uses IdentitiesOnly=no.
+    argv_fb = resolve_ssh_command_for_machine(
+        {"alias": "a3-plain", "ssh_host": "203.0.113.77", "ssh_user": "root", "ssh_port": 22},
+        "true",
+        ssh_bin="/usr/bin/ssh",
+    )
+    assert "-i" in argv_fb and argv_fb[argv_fb.index("-i") + 1] == str(fb_key)
+    assert "IdentitiesOnly=no" in argv_fb
+    assert "IdentitiesOnly=yes" not in argv_fb
+
+    # 2. Explicit identity_file STILL enforces IdentitiesOnly=yes.
+    argv_exp = resolve_ssh_command_for_machine(
+        {
+            "alias": "a3-explicit",
+            "ssh_host": "203.0.113.77",
+            "ssh_user": "root",
+            "ssh_port": 22,
+            "identity_file": str(explicit_key),
+        },
+        "true",
+        ssh_bin="/usr/bin/ssh",
+    )
+    assert "-i" in argv_exp and argv_exp[argv_exp.index("-i") + 1] == str(explicit_key)
+    assert "IdentitiesOnly=yes" in argv_exp
+
+
+@pytest.mark.tier1
+@pytest.mark.skipif(shutil.which("ssh") is None, reason="requires native OpenSSH client")
+def test_native_ssh_wildcards_match_and_explicit_route(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from dataclasses import replace
+
+    from mindie_agent.coord.api import MachineRecord
+    from mindie_agent.coord.machines import machine_to_target_spec
+    from mindie_agent.remote.ssh_pool import ContainerIdCache
+    from mindie_agent.remote.target import with_ssh_route
+
+    config = tmp_path / "team-ssh"
+    config.write_text(
+        "Host lab-* !lab-excluded\n"
+        "  HostName endpoint.example\n  Port 2222\n  User operator\n"
+        "  ProxyCommand ssh -W %h:%p via-command\n  ProxyJump ignored\n"
+        "Match originalhost model-a\n"
+        "  HostName model.example\n  Port 2201\n"
+        "Host *\n  ServerAliveInterval 15\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("MINDIE_SSH_CONFIG", str(config))
+    wildcard = resolve_target("lab-test:2299")
+    assert (wildcard.host, wildcard.user, wildcard.port) == ("endpoint.example", "operator", 2299)
+    assert wildcard.route_key == ("endpoint.example", None, "ssh -W %h:%p via-command")
+    argv = build_ssh_argv(wildcard, "true", ssh_bin="ssh")
+    assert argv[1:3] == ("-F", str(config)) and argv[-2] == "lab-test" and "-J" not in argv
+    assert resolve_target("model-a").port == 2201
+    with pytest.raises(RemoteError) as unmatched:
+        resolve_target("lab-excluded")
+    assert unmatched.value.code == "target_port_required"
+
+    origin = MachineRecord(alias="lease-host", ssh_host="lab-test.example", ssh_port=2299, ssh_user="operator",
+                           extra_fields=(("proxy_jump", "jump-a"),))
+    other = replace(origin, extra_fields=(("proxy_jump", "jump-b"),))
+    a, b = (with_ssh_route(machine_to_target_spec(record)) for record in (origin, other))
+    assert a.route_key == ("endpoint.example", "jump-a", None)
+    assert b.route_key == ("endpoint.example", "jump-b", None)
+    assert a.pool_key("same-key") != b.pool_key("same-key")
+    mux = [
+        build_ssh_argv(target, "true", ssh_bin="ssh", use_mux=True, disable_mux=False)
+        for target in (a, b)
+    ]
+    assert all(argv.count("-J") == 1 for argv in mux)
+    assert [argv[argv.index("-J") + 1] for argv in mux] == ["jump-a", "jump-b"]
+    assert next(x for x in mux[0] if x.startswith("ControlPath=")) != next(
+        x for x in mux[1] if x.startswith("ControlPath=")
+    )
+    a, b = (replace(target, container_name="worker") for target in (a, b))
+    cache = ContainerIdCache()
+    cache.put(a, "same-key", "a" * 64)
+    assert cache.get(a, "same-key") == "a" * 64 and cache.get(b, "same-key") is None

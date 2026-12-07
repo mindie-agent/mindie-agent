@@ -19,7 +19,7 @@ provenance:
   source_locator: vllm-project/vllm-ascend@175ef4d49c2072f9233619636f0309f4f88b4e2c:vllm_ascend/attention/attention_v1.py
   source_type: architecture_and_runtime_guide
   supersedes: []
-revision: 2
+revision: 3
 schema: mindie-graded-unit/1
 tier: L2
 title: Unified attention backend routing (Standard V1, MLA, DSA V1, SFA V1, FA3) and
@@ -53,7 +53,7 @@ Use this SOP when diagnosing attention backend selection in `NPUPlatform.get_att
    - **Ascend310P:** Routes exclusively to `vllm_ascend._310p.attention.attention_v1.AscendAttentionBackend310` (paged `NZ` KV cache `[2, num_blocks, num_kv_heads * head_size // 16, block_size, 16]`).
    - **DeepSeek Sparse Attention (DSA / DSV4 Compress-4 & Compress-128):** Routes to `vllm_ascend.attention.dsa_v1.AscendDSABackend` (and `AscendDSAC4Backend` / `AscendDSAC128Backend` for indexer/compressor caches).
    - **Sparse Flash Attention (SFA / DSV3.2 / GLM-5 Lightning Indexer):** Routes to `vllm_ascend.attention.sfa_v1.AscendSFABackend` when sparse top-k indexers are configured.
-   - **Multi-Head Latent Attention (MLA / DSV3 / R1 / Kimi K2):** Routes to `vllm_ascend.attention.mla_v1.AscendMLABackend` (`use_mla=True`), splitting KV cache into `nope` (`kv_lora_rank=512`) and `rope` (`qk_rope_head_dim=64`) planes and enabling `VLLM_ASCEND_ENABLE_MLAPO=1` fused decode preprocessing when supported.
+   - **Multi-Head Latent Attention (MLA / DSV3 / R1 / Kimi K2):** Routes to `vllm_ascend.attention.mla_v1.AscendMLABackend` (`use_mla=True`), splitting KV cache into `nope` (`kv_lora_rank=512`) and `rope` (`qk_rope_head_dim=64`) planes and enabling fused decode preprocessing via `--additional-config '{"enable_mlapo": true}'` (`AscendConfig.enable_mlapo`) when supported.
    - **FA3 quantized attention (`fa3_v1.py`):** Selected when `fa3_quant` per-head FP8/INT8 KV scales (`q_scale`, `k_scale`, `v_scale`) are present in the quantization config.
    - **Standard GQA/MHA (`attention_v1.py`):** Routes to `AscendAttentionBackend` using `torch_npu.npu_fused_infer_attention_score` (FIA) or `npu_paged_attention`.
 2. **Verify `AscendAttentionState` transitions (`vllm_ascend/attention/attention_v1.py`):**

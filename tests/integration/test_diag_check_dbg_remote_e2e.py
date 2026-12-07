@@ -145,8 +145,11 @@ def _write_real_safetensors(
     return offset
 
 
-def _current_peak_rss_kib() -> int:
-    """Return current process peak RSS in KiB on both macOS and Linux."""
+def _current_peak_rss_kib() -> int | None:
+    """Return process peak RSS in KiB where resource is available."""
+    if sys.platform == "win32":
+        return None
+
     import resource
 
     raw = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
@@ -226,7 +229,7 @@ def test_triage_streaming_memory_root_cause_and_remote_script_e2e(tmp_path: Path
     plog_dir.mkdir()
 
     noise_line = (
-        "2026-11-29 10:01:00.000000 [INFO] RUNTIME(12345,python3):[rank_id: 0] "
+        "2026-11-29 10:01:00.000000 [INFO] RUNTIME(4242,python3):[rank_id: 0] "
         "[stream_dispatch.cc:412] AscendCL steady-state kernel launch enqueue_ok "
         "stream_id=7 task_id=102488 op_name=FlashAttentionScoreV2_fp16_b16_s4096 "
         "workspace_bytes=16777216 padding=" + ("0123456789abcdef" * 10) + "\n"
@@ -234,7 +237,7 @@ def test_triage_streaming_memory_root_cause_and_remote_script_e2e(tmp_path: Path
     assert 350 <= len(noise_line) <= 460
 
     # Rank 0 (~11 MiB): head init -> skipped middle with sentinel fault -> tail earliest root cause.
-    rank0_log = plog_dir / "plog_rank0.log"
+    rank0_log = plog_dir / "plog-4242_rank0.log"
     with open(rank0_log, "wb") as fh:
         # Head (<256 KiB)
         fh.write(
@@ -268,7 +271,7 @@ def test_triage_streaming_memory_root_cause_and_remote_script_e2e(tmp_path: Path
             )
 
     # Rank 1 (~4.5 MiB): later critical HBM OOM (10:05:15 > 10:05:12) + 5 post-fault cascading timeouts.
-    rank1_log = plog_dir / "plog_rank1.log"
+    rank1_log = plog_dir / "plog-4242_rank1.log"
     with open(rank1_log, "wb") as fh:
         pad_r1 = (4 * 1024 * 1024 + 512 * 1024) // len(noise_line)
         fh.write(noise_line * pad_r1)
@@ -283,7 +286,7 @@ def test_triage_streaming_memory_root_cause_and_remote_script_e2e(tmp_path: Path
             )
 
     # Rank 2 (~1.0 MiB): 2 pre-fault timeouts (must be excluded from cascading) + 5 post-fault timeouts.
-    rank2_log = plog_dir / "plog_rank2.log"
+    rank2_log = plog_dir / "plog-4242_rank2.log"
     with open(rank2_log, "wb") as fh:
         pad_r2 = (1024 * 1024) // len(noise_line)
         fh.write(noise_line * pad_r2)
@@ -338,15 +341,22 @@ def test_triage_streaming_memory_root_cause_and_remote_script_e2e(tmp_path: Path
     assert peak_traced_bytes < 16 * 1024 * 1024, (
         f"Streaming triage tracemalloc peak {peak_traced_bytes} exceeded 16 MiB"
     )
-    assert (rss_after_kib - rss_before_kib) < 16 * 1024, (
-        f"Streaming triage RSS delta {rss_after_kib - rss_before_kib} KiB exceeded 16 MiB"
-    )
+    if sys.platform != "win32":
+        assert rss_before_kib is not None and rss_after_kib is not None
+        assert (rss_after_kib - rss_before_kib) < 16 * 1024, (
+            f"Streaming triage RSS delta {rss_after_kib - rss_before_kib} KiB exceeded 16 MiB"
+        )
+    else:
+        assert rss_before_kib is None and rss_after_kib is None
 
     # Fresh-process RSS delta measurement (guards against pytest high-water-mark masking).
     mem_probe_code = (
-        "import gc, json, resource, sys, tracemalloc\n"
+        "import gc, json, sys, tracemalloc\n"
         "from mindie_agent.debugger.triage import triage_ascend_plog\n"
         "def rss_kib():\n"
+        "    if sys.platform == 'win32':\n"
+        "        return None\n"
+        "    import resource\n"
         "    r = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)\n"
         "    return r // 1024 if sys.platform == 'darwin' else r\n"
         "gc.collect()\n"
@@ -356,7 +366,8 @@ def test_triage_streaming_memory_root_cause_and_remote_script_e2e(tmp_path: Path
         "_, peak = tracemalloc.get_traced_memory()\n"
         "tracemalloc.stop()\n"
         "r1 = rss_kib()\n"
-        "print(json.dumps({'peak_bytes': peak, 'rss_delta_kib': r1 - r0, 'bytes_scanned': rep.bytes_scanned}))\n"
+        "rss_delta = r1 - r0 if r0 is not None and r1 is not None else None\n"
+        "print(json.dumps({'peak_bytes': peak, 'rss_delta_kib': rss_delta, 'bytes_scanned': rep.bytes_scanned}))\n"
     )
     probe_out = run_owned(
         ProcessSpec(
@@ -370,7 +381,8 @@ def test_triage_streaming_memory_root_cause_and_remote_script_e2e(tmp_path: Path
     )
     probe_metrics = json.loads(probe_out.stdout.decode("utf-8"))
     assert probe_metrics["peak_bytes"] < 16 * 1024 * 1024
-    assert probe_metrics["rss_delta_kib"] < 16 * 1024
+    if sys.platform != "win32":
+        assert probe_metrics["rss_delta_kib"] < 16 * 1024
 
     # Validate frozen triage contract & root-cause selection.
     verify_triage_payload_contract(report)
@@ -459,15 +471,15 @@ def test_remote_default_runner_resolution_contract() -> None:
 
 @pytest.mark.tier1
 def test_checkpoint_and_env_preflight_local_and_remote_e2e(tmp_path: Path) -> None:
-    """Track 2: real 8B-header safetensors preflight, 4 vllm-ascend env rules, read-only /proc & SHM, and `python3 -I` scripts."""
+    """Exercise safetensors geometry, vllm-ascend env rules, read-only /proc and SHM, and isolated scripts."""
     # --- Part A1: Valid sharded W8A8 MoE checkpoint ---
     valid_dir = tmp_path / "ckpt_valid"
     valid_dir.mkdir()
     (valid_dir / "config.json").write_text(
         json.dumps(
             {
-                "hidden_size": 4096,
-                "num_attention_heads": 32,
+                "hidden_size": 64,
+                "num_attention_heads": 2,
                 "torch_dtype": "bfloat16",
             }
         ),
@@ -517,7 +529,7 @@ def test_checkpoint_and_env_preflight_local_and_remote_e2e(tmp_path: Path) -> No
     assert valid_rep.issues == ()
     assert valid_rep.shard_count == 2
     assert valid_rep.declared_quantization == "W8A8"
-    assert valid_rep.head_dim == 128
+    assert valid_rep.head_dim == 32
     assert valid_rep.head_dim_elem_bytes == 2
     assert valid_rep.ub_32b_aligned is True
     by_role = {rb.role: rb for rb in valid_rep.role_breakdown}
@@ -644,6 +656,7 @@ def test_checkpoint_and_env_preflight_local_and_remote_e2e(tmp_path: Path) -> No
     proc_pid_dir = fake_proc / "31337"
     proc_pid_dir.mkdir(parents=True)
     conflicting_env = {
+        "ASCEND_TOOLKIT_HOME": "/usr/local/Ascend/ascend-toolkit/latest",
         "ASCEND_LAUNCH_BLOCKING": "1",
         "DUMP_GE_GRAPH": "2",
         "ASCEND_GLOBAL_LOG_LEVEL": "1",
@@ -684,13 +697,16 @@ def test_checkpoint_and_env_preflight_local_and_remote_e2e(tmp_path: Path) -> No
     assert env_rep.status == "invalid"
     assert env_rep.pid_inspected == 31337
     assert env_rep.deletion_authorized is False
-    conflict_codes = {c.code for c in env_rep.conflicts}
-    assert conflict_codes == {
+    expected_env_conflicts = {
         "aclgraph_launch_blocking_conflict",
         "missing_custom_op_library_path",
         "multinode_socket_ifname_mismatch",
         "npu_allocator_fragmentation_hazard",
     }
+    assert env_rep.host_probe is not None
+    if not env_rep.host_probe.davinci_devices:
+        expected_env_conflicts.add("davinci_devices_missing")
+    assert {c.code for c in env_rep.conflicts} == expected_env_conflicts
     warning_codes = {w.code for w in env_rep.warnings}
     assert "stale_hccl_shm_detected" in warning_codes
     assert "aclgraph_launch_blocking_conflict" in warning_codes
@@ -760,15 +776,7 @@ def test_checkpoint_and_env_preflight_local_and_remote_e2e(tmp_path: Path) -> No
     assert remote_env.executed_remotely is True
     assert remote_env.valid is False
     assert remote_env.deletion_authorized is False
-    expected_remote_conflicts = {
-        "aclgraph_launch_blocking_conflict",
-        "missing_custom_op_library_path",
-        "multinode_socket_ifname_mismatch",
-        "npu_allocator_fragmentation_hazard",
-    }
-    if not Path("/dev/davinci0").exists():
-        expected_remote_conflicts.add("davinci_devices_missing")
-    assert {c.code for c in remote_env.conflicts} == expected_remote_conflicts
+    assert {c.code for c in remote_env.conflicts} == expected_env_conflicts
     assert any(e.stale_candidate and e.path.endswith("hccl_rank0_stale") for e in remote_env.stale_hccl_shm)
     assert all(e.deletion_authorized is False for e in remote_env.stale_hccl_shm)
     assert stale_shm.exists() and fresh_shm.exists()
@@ -1288,8 +1296,7 @@ def test_diagnostics_ring_outbox_and_bundle_e2e(tmp_path: Path) -> None:
         secret_pem = "-----BEGIN " + "RSA PRIVATE KEY-----"
         secret_url = "https://" + "svcuser:supersecretpass99" + "@internal.example.com/api"
 
-        # Verify ring.record_failure redacts string attributes at write time, then append 3 raw
-        # legacy unredacted ring records so `build_bundle` also proves outbound `events_dropped_redaction == 3`.
+        # Check write-time redaction while all three events are still in the active slot.
         for idx, secret_val in enumerate((secret_pat, secret_pem, secret_url)):
             record_failure(
                 "bundle_comp",
@@ -1298,6 +1305,12 @@ def test_diagnostics_ring_outbox_and_bundle_e2e(tmp_path: Path) -> None:
                 attributes={"note": f"context={secret_val}"},
                 diagnostics_root=bundle_root,
             )
+        slot0 = bundle_root / "logs" / "bundle_comp" / "slot-0.jsonl"
+        redacted_lines = slot0.read_text(encoding="utf-8").splitlines()
+        assert len(redacted_lines) == 3
+        assert all(secret_pat not in line for line in redacted_lines)
+        assert all(secret_pem not in line for line in redacted_lines)
+        assert all("supersecretpass99" not in line for line in redacted_lines)
 
         # Record clean events whose total serialized size exceeds 1 MiB to prove the 1 MiB output cap.
         large_clean_attrs = {f"k{i}": ("v" * 450) for i in range(6)}  # ~2.8 KiB/event
@@ -1310,19 +1323,23 @@ def test_diagnostics_ring_outbox_and_bundle_e2e(tmp_path: Path) -> None:
                 diagnostics_root=bundle_root,
             )
 
-        slot0 = bundle_root / "logs" / "bundle_comp" / "slot-0.jsonl"
         slot0_text = slot0.read_text(encoding="utf-8")
-        assert secret_pat not in slot0_text
-        assert secret_pem not in slot0_text
-        assert "supersecretpass99" not in slot0_text
-        template_rec = json.loads(next(ln for ln in slot0_text.splitlines() if ln.strip()))
+        # These path fragments survive projection and trigger the outbound leak verifier.
+        residual_paths = (
+            "%2525252FUsers%2525252Falice%2525252Fprivate%2525252Fcapture.log",
+            "[REDACTED:DIAGNOSTIC] Private Fixtures/capture.log",
+            r"[REDACTED:DIAGNOSTIC] Private Fixtures\capture.log",
+        )
+        template_rec = json.loads(redacted_lines[0])
         raw_leaky_lines = []
-        for idx, secret_val in enumerate((secret_pat, secret_pem, secret_url)):
-            rec = json.loads(json.dumps(template_rec))
-            rec["operation"] = f"leaky_op_{idx}"
-            rec["evidence"]["attributes"] = {"note": f"context={secret_val}"}
+        for idx, residual in enumerate(residual_paths):
+            rec = {**template_rec, "operation": f"leaky_op_{idx}", "attributes": [["note", residual]]}
             raw_leaky_lines.append(json.dumps(rec, ensure_ascii=False))
         slot0.write_text("\n".join(raw_leaky_lines) + "\n" + slot0_text, encoding="utf-8", newline="\n")
+        # Bundle scans newest mtime first. Give the active slot a distinct lead over rotated slots.
+        for slot in slot0.parent.glob("slot-*.jsonl"):
+            mtime = base_t + 2.0 if slot == slot0 else base_t
+            os.utime(slot, (mtime, mtime))
 
         public_out = tmp_path / "support_public.json"
         pub_receipt, pub_text = build_bundle(

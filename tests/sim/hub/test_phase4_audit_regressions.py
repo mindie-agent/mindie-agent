@@ -1,0 +1,260 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
+# MindIE is licensed under Mulan PSL v2.
+# You can use this software according to the terms and conditions of the Mulan PSL v2.
+# You may obtain a copy of Mulan PSL v2 at:
+#          http://license.coscl.org.cn/MulanPSL2
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+# See the Mulan PSL v2 for more details.
+
+"""Exercise declarative Track A bindings and frontend metadata boundaries."""
+
+from dataclasses import replace
+
+import pytest
+from mindie_agent.sim import predict
+from mindie_agent.sim.compose import compose_case
+from mindie_agent.sim.ir.feature_plan import CaptureSegmentKey
+from mindie_agent.sim.ir.leaf_specs import RecurrentKernelSpec
+from mindie_agent.sim.ir.op_contracts import PhysicalCaptureDeclaration
+from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract, OpLoweringContract
+from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.prediction.frontend.attention_builders import gqa
+from mindie_agent.sim.prediction.frontend.gqa_request_geometry import (
+    _selected_supports_sparse_selection,
+)
+from mindie_agent.sim.prediction.frontend.mla_resource_fusion import (
+    _ARCH35_PROFILE,
+    lower_native_fusions,
+)
+from mindie_agent.sim.prediction.frontend.mqsmla_builders import _serialize_manifest_binding
+from mindie_agent.sim.prediction.frontend.software_bindings import (
+    Selection,
+    lower_operators,
+    select,
+)
+from mindie_agent.sim.prediction.operators.linear_attention.leaf import GDN_CHUNK32_TOKENS
+from mindie_agent.sim.prediction.structure import parse_case
+from mindie_agent.sim.prediction.structure_groups import _DeclaredSubgraph, _MlaPrologView
+from mindie_agent.sim.prediction.transforms import lower_implementations
+from mindie_agent.sim.public.api_support import compile_origin_step
+from mindie_agent.sim.schema.case import Software
+from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.operators import OpSpec
+from mindie_agent.sim.schema.stack import (
+    ManifestBinding,
+    RecipeLoweringBinding,
+    RuntimeQuantPlan,
+    compile_selector_lowering_policy,
+)
+from mindie_agent.sim.schema.step import StepRequest
+from mindie_agent.sim.schema.workload import RequestView
+from mindie_agent.sim.stacks.vllm_ascend.adapter import VllmAscendStackAdapter
+
+pytestmark = pytest.mark.tier0
+
+_FIRST_SEGMENT = 1
+_NEXT_SEGMENT = _FIRST_SEGMENT + 1
+_CAPTURE_KEY = CaptureSegmentKey("body", "body", _FIRST_SEGMENT)
+_MLA_OPTIONS = {"roles": ["mla_prolog"]}
+_TWO_REQUESTS = 2
+_OUTPUT_TOKENS_WITH_DECODE = 2
+_KDA_QUERY_TOKENS = 64
+_MIXED_PROMPT_TOKENS = 128
+_MIXED_TOKEN_BUDGET = 80
+_RECURRENT_CASE_OPTIONS = {
+    "hardware": "Ascend950DT_9582", "layers": 1, "tp": 1, "ep": 1, "dp": 1,
+    "mtp_proposal_tokens": 0,
+}
+
+
+def _op(op_id: str, family: str, *, phase: str = "decode") -> OpSpec:
+    return OpSpec(
+        op_id=op_id, family=family, phase=phase, stage=0, layer=0, requests=(),
+        semantic_shape=(), local_shape=(), padded_shape=(), launch_shape=(), dtype="bf16",
+    )
+
+
+def _assert_declarative_lowering(stack: str, binding: RecipeLoweringBinding, op: OpSpec) -> Selection:
+    lowerings = {binding.selector: compile_selector_lowering_policy(((binding, dict(binding.options)),))}
+    selected = select(lowerings, binding.selector)
+    assert selected is not None
+    assert selected.name == binding.recipe_id
+    assert not selected.has_frontend
+
+    runtime = Software(stack_impl=stack, kernels={"lowerings": lowerings}, lowering_passes=())
+    ops = (op,)
+    assert lower_operators(ops, lowerings, final=True) == ops
+    assert lower_implementations(ops, runtime, "bf16") == ops
+    return selected
+
+
+@pytest.mark.parametrize(("selector", "implementation", "op_name", "sparse"), [
+    ("gqa_attention", "mindie_sd_custom_ops", "rainfusion", True),
+    ("gqa_attention", "mindie_sd_rainfusion", "rainfusion", True),
+    ("gqa_attention", "mindie_sd_ada_bsa", "ada_bsa", True),
+    ("gqa_attention", "mindie_sd_eagle_bsa", "eagle_bsa", True),
+    ("gqa_attention", "mindie_sd_eagle_qbsa", "eagle_qbsa", True),
+    ("adalayernorm", "mindie_sd_adalayernorm", "adalayernorm", False),
+    ("norm_rope_concat", "mindie_sd_norm_rope_concat", "norm_rope_concat", False),
+    ("laurel", "mindie_sd_laurel", "laurel", False),
+    ("quant_four_over_six_a5", "mindie_sd_quant_four_over_six_a5", "quant_four_over_six_a5", False),
+    ("eagle_ffn", "mindie_sd_eagle_ffn", "eagle_ffn", False),
+])
+def test_diffusion_native_binding_survives_frontend(
+    selector: str, implementation: str, op_name: str, sparse: bool,
+) -> None:
+    options = (("op_name", op_name),) if implementation == "mindie_sd_custom_ops" else ()
+    binding = RecipeLoweringBinding(selector, implementation, options=options)
+    selected = _assert_declarative_lowering(
+        "diffusion-native", binding, _op(selector, selector, phase="denoise_step"),
+    )
+    assert selected.options["op_name"] == op_name
+    assert _selected_supports_sparse_selection(selected) is sparse
+
+
+@pytest.mark.parametrize("implementation", ["ascendc_grouped_nd_bf16", "ascend_w4a8_msd_grouped_down"])
+def test_vllm_ascend_grouped_gemm_binding_survives_frontend(implementation: str) -> None:
+    binding = RecipeLoweringBinding("grouped_gemm", implementation)
+    _assert_declarative_lowering("vllm-ascend", binding, _op("moe.down", binding.selector))
+
+
+def test_diffusion_native_custom_gqa_binding_reaches_request_builder() -> None:
+    case = parse_case(compose_case(
+        "hunyuan-video-dit", hardware="Ascend950DT_9582", runtime_stack="diffusion-native",
+        diffusion_options={"custom_ops": {"gqa_attention": {"op_name": "rainfusion"}}},
+    ))
+    model, runtime = case.model, case.runtime
+    selected = select(runtime.kernels["lowerings"], "gqa_attention")
+    assert selected is not None and selected.name == "mindie_sd_custom_ops"
+    view = RequestView.create("request", 1, 0, False, "prefill")
+    attention = gqa(
+        prefix="layer", plan=model.layer_plans[0], views=(view,), stage=0, deps="input",
+        model=model, parallel=runtime.parallel, quant=model.quant.value, mode=view.phase,
+        padded_tokens=view.q_len, runtime=runtime, machine=case.machine,
+    )
+    assert any(op.family == "attention" for op in attention.ops)
+
+
+def test_vllm_ascend_grouped_gemm_bf16_nd_option_emits_declarative_binding() -> None:
+    case = parse_case(compose_case("qwen3-30b-a3b", hardware="Ascend910B4"))
+    adapter = VllmAscendStackAdapter()
+    model, hardware, parallel = case.model, case.machine, case.runtime.parallel
+    options = adapter.resolve_options(
+        model, hardware, parallel, role="colocated", track="shipping",
+        requested_options={"grouped_gemm_bf16_nd": True}, field_origins={},
+    )
+    plan = adapter.select_lowering_plan(
+        model, RuntimeQuantPlan("", "vllm-ascend"), hardware, parallel, options,
+    )
+    binding, = (entry for entry in plan.recipe_bindings if entry.selector == "grouped_gemm")
+    assert binding.recipe_id == "ascendc_grouped_nd_bf16"
+    _assert_declarative_lowering("vllm-ascend", binding, _op("moe.down", binding.selector))
+
+
+def test_mqsmla_serializes_mapping_and_typed_manifest_binding() -> None:
+    assert _serialize_manifest_binding({"key": "val"}) == {"key": "val"}
+    binding = ManifestBinding("mqsmla", "merged", "shipping")
+    assert _serialize_manifest_binding(binding) == binding.to_dict()
+
+
+def _mla_members(capture: PhysicalCaptureDeclaration) -> tuple[OpSpec, OpSpec]:
+    group = _DeclaredSubgraph(
+        "layer.mla_prolog", role=Slot.of("mla_prolog"),
+        mla_prolog=Slot.of(_MlaPrologView(0, 0, "", "", (), "", "", "", False)),
+    )
+    norm = replace(_op("kv.norm", "rmsnorm"), recipe="kv_norm", capture=Slot.of(capture))
+    store = replace(
+        _op("kv.store", "kv_store"), recipe="kv_store", deps=(norm.op_id,),
+        capture=Slot.of(capture), execution=OpExecutionContract(lowering=OpLoweringContract(
+            structure_subgraph_memberships=(group,), structure_subgraphs=(group,),
+        )),
+    )
+    return norm, store
+
+
+def test_mla_fusion_preserves_capture_assignment() -> None:
+    members = _mla_members(PhysicalCaptureDeclaration(
+        graph_captured=Slot.of(True), segment_ordinal=_FIRST_SEGMENT,
+        segment=Slot.of(_CAPTURE_KEY), mode=Slot.of("aclgraph_piecewise"),
+    ))
+    options = {**_MLA_OPTIONS, "traffic_profile": _ARCH35_PROFILE}
+    fused, = lower_native_fusions(members, Software(), options)
+    assert fused.capture.value.graph_captured.value
+    assert fused.capture.value.segment_ordinal == _FIRST_SEGMENT
+    assert fused.capture_replay.segment.value == _CAPTURE_KEY
+    assert fused.capture_replay.mode.value == "aclgraph_piecewise"
+
+
+@pytest.mark.parametrize(("first", "second"), [
+    (PhysicalCaptureDeclaration(graph_captured=Slot.of(False)),
+     PhysicalCaptureDeclaration(graph_captured=Slot.of(True))),
+    (PhysicalCaptureDeclaration(segment_ordinal=_FIRST_SEGMENT),
+     PhysicalCaptureDeclaration(segment_ordinal=_NEXT_SEGMENT)),
+    (PhysicalCaptureDeclaration(segment=Slot.of(_CAPTURE_KEY)),
+     PhysicalCaptureDeclaration(segment=Slot.of(CaptureSegmentKey("body", "split", _FIRST_SEGMENT)))),
+])
+def test_mla_fusion_rejects_mixed_capture_assignment(
+    first: PhysicalCaptureDeclaration, second: PhysicalCaptureDeclaration,
+) -> None:
+    norm, store = _mla_members(second)
+    members = (norm.with_capture(first), store)
+    with pytest.raises(ModelingError, match="^native_fusion_crosses_graph_capture_boundary$"):
+        lower_native_fusions(members, Software(), _MLA_OPTIONS)
+
+
+def test_gdn_default_chunk32_prefill_replays_all_three_leaves() -> None:
+    case = compose_case(
+        "qwen3.5-27b", prompt_tokens=GDN_CHUNK32_TOKENS, output_tokens=1, concurrency=1,
+        **_RECURRENT_CASE_OPTIONS,
+    )
+    result = predict(case)
+    assert result["execution_status"] == "completed"
+    recipes = {
+        "gdn_prepare_arch35_chunk32", "gdn_state_arch35_chunk32", "gdn_output_arch35_chunk32",
+    }
+    assert recipes <= result["execution"]["recipes"].keys()
+
+
+def test_gdn_mixed_step_replays_decode_l2norm_source_kernels() -> None:
+    case = compose_case(
+        "qwen3.5-27b", prompt_tokens=_MIXED_PROMPT_TOKENS, max_num_batched_tokens=_MIXED_TOKEN_BUDGET,
+        output_tokens=_OUTPUT_TOKENS_WITH_DECODE, concurrency=_TWO_REQUESTS, **_RECURRENT_CASE_OPTIONS,
+    )
+    result = predict(case)
+    assert result["execution_status"] == "completed"
+    modes = result["execution"]["iteration_modes"]
+    assert modes["mixed"] > 0
+    recipes = result["execution"]["recipes"]
+    for name in ("decode_q_l2norm", "decode_k_l2norm"):
+        assert recipes[name] == modes["mixed"] + modes["decode"]
+        assert f"mixed_decode_{name}" not in recipes
+
+
+def test_kda_multi_request_prefill_replays_request_local_geometry() -> None:
+    case = parse_case(compose_case(
+        "Eco-Tech/Kimi-K3.1-Pro-w4a8-mxfp", prompt_tokens=_KDA_QUERY_TOKENS, output_tokens=1,
+        concurrency=_TWO_REQUESTS, **_RECURRENT_CASE_OPTIONS,
+    ))
+    assert predict(case)["execution_status"] == "completed"
+    request = StepRequest("prefill", tokens=_KDA_QUERY_TOKENS, sequences=_TWO_REQUESTS, scope="model")
+    _, _, _, physical = compile_origin_step(case, request)
+    (_, kernels), = physical.kernels_by_rank
+    layer, = case.model.layer_plans
+    stages = ("chunk_products", "triangular_solve", "wy_transform", "recurrent_scan", "recurrent_output")
+    expected = {f"{stage}{index}" for index in range(_TWO_REQUESTS) for stage in stages}
+    seen: set[str] = set()
+    for op in kernels:
+        name = op.occurrence_key[-1].rsplit(".", 1)[-1]
+        if name not in expected:
+            continue
+        seen.add(name)
+        assert isinstance(op.spec, RecurrentKernelSpec)
+        assert op.spec.lengths == (_KDA_QUERY_TOKENS,)
+        geometry = op.spec.kda.value
+        assert geometry.heads == (layer.linear_value_heads or layer.linear_heads)
+        assert geometry.key_heads == (layer.linear_key_heads or layer.linear_heads)
+        assert geometry.dk == (layer.linear_key_head_dim or layer.linear_head_dim)
+        assert geometry.dv == layer.linear_head_dim
+    assert seen == expected

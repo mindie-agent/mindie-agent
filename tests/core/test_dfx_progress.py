@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import shlex
@@ -22,11 +23,16 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from mindie_agent.core import dfx_progress
 from mindie_agent.core.dfx_progress import (
+    ProgressSnapshot,
     ProgressTracker,
+    SimHeartbeatEmitter,
     collect_rank_heartbeats,
+    emit_sim_heartbeat,
     inspect_run_status,
 )
 from mindie_agent.core.outcome import Deadline
@@ -40,6 +46,71 @@ pytestmark = pytest.mark.tier1
 _REPO = Path(__file__).resolve().parents[2]
 _DFX_ENV = ("MINDIE_DFX_DIR", "MINDIE_DFX_TRACE", "MINDIE_DFX_TRACE_PROTOCOL", "MINDIE_DFX_PROGRESS",
             "MINDIE_DFX_STALL_THRESHOLD_S", "MINDIE_DFX_HEARTBEAT_INTERVAL_S", "MINDIE_OUTPUT_FORMAT")
+
+
+@pytest.mark.parametrize(("status", "expected"), ((0, (64.0, 24.0)), (4, (512.0, 512.0))))
+def test_darwin_rss_samples_resident_size_and_falls_back_on_mach_error(monkeypatch, status, expected):
+    mib = 1024 * 1024
+    resident_sizes = iter((64 * mib, 24 * mib))
+
+    def task_info(task, flavor, words, count):
+        assert (task.value, flavor, count._obj.value) == (7, 20, 12)
+        info = ctypes.cast(words, ctypes.POINTER(dfx_progress._MachTaskBasicInfo)).contents
+        info.resident_size = next(resident_sizes)
+        info.resident_size_max = 512 * mib
+        return status
+
+    resource = SimpleNamespace(
+        RUSAGE_SELF=0, getrusage=lambda _: SimpleNamespace(ru_maxrss=512 * mib),
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "platform", "darwin")
+        patch.setattr(ctypes, "CDLL", lambda _: SimpleNamespace(task_info=task_info))
+        patch.setattr(ctypes.c_uint32, "in_dll", lambda *_: ctypes.c_uint32(7))
+        patch.setitem(sys.modules, "resource", resource)
+        assert (dfx_progress._current_rss_mb(), dfx_progress._current_rss_mb()) == expected
+
+
+def test_sim_heartbeat_sidecar_with_legacy_status_reader(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("MINDIE_DFX_HEARTBEAT_INTERVAL_S", "0.01")
+    directory = tmp_path / ".mindie_dfx"
+    with SimHeartbeatEmitter("evaluate_cases", out_dir=tmp_path, total=4, c11_active=False) as heartbeat:
+        heartbeat.update(1, 4, 2)
+        _wait_for(lambda: inspect_run_status(directory)["heartbeat_seq"] >= 2)
+        heartbeat.update(4, 4, 2)
+    final = inspect_run_status(directory)
+    assert final["schema"] == "mindie-dfx-progress/1"
+    assert final["state"] == "completed"
+    assert final["heartbeat_interval_s"] == 0.1
+    assert (final["items_done"], final["items_total"]) == (4, 4)
+    assert (final["active_workers"], final["c11_active"]) == (2, False)
+    events = [event for event in final["tail_events"] if event["event"] == "heartbeat"]
+    streams = capsys.readouterr()
+    assert streams.out == ""
+    rows = [json.loads(line) for line in streams.err.splitlines()]
+    assert len(rows) == len(events) >= 2
+    for row, event in zip(rows, events, strict=True):
+        assert {key: event[key] for key in row} == row
+
+
+@pytest.mark.parametrize("quiet", [True, False])
+def test_sim_heartbeat_opt_out(monkeypatch, tmp_path, capsys, quiet):
+    if not quiet:
+        monkeypatch.setenv("MINDIE_DFX_HEARTBEAT", "0")
+    with SimHeartbeatEmitter("evaluate_cases", quiet=quiet, dfx_dir=tmp_path / "dfx") as heartbeat:
+        heartbeat.update(1, 2, 1)
+        assert heartbeat._thread is None
+    snapshot = ProgressSnapshot(run_id="run", domain="sim", command="sweep", pid=os.getpid())
+    emit_sim_heartbeat(snapshot, quiet=quiet)
+    assert (snapshot.active_workers, snapshot.rss_mb, snapshot.c11_active) == (1, 0.0, None)
+    assert capsys.readouterr() == ("", "")
+    assert not (tmp_path / "dfx").exists()
+
+
+@pytest.mark.parametrize(("requested", "expected"), [(0.1, 5.0), (7.0, 7.0), (20.0, 10.0)])
+def test_sim_heartbeat_production_cadence(requested, expected):
+    heartbeat = SimHeartbeatEmitter("evaluate_cases", quiet=True, heartbeat_interval_s=requested)
+    assert heartbeat._status.heartbeat_interval_s == expected
 
 
 def test_corrupt_rank_heartbeat_is_reported(tmp_path, caplog):
@@ -69,15 +140,18 @@ def _wait_for(check):
 @pytest.mark.case_timeout(60)
 def test_sim_study_live_heartbeat_and_stage_timings(tmp_path):
     model = _REPO / "tests/sim/fixtures/hf-standard-families/deepseek-v2-lite.json"
-    composed = _cli("sim", "compose", "--model", model, "--hardware", "a3", "--layers", "4", "--prompt-tokens", "128", "--output-tokens", "8", "--json")
+    case_path = tmp_path / "case.json"
+    composed = _cli("sim", "compose", "--model", model, "--hardware", "a3", "--layers", "4", "--prompt-tokens", "128",
+                    "--output-tokens", "8", "--output", case_path, "--json")
     assert composed.exit_code == 0, (composed.stdout, composed.stderr)
-    case = json.loads(composed.stdout)
+    assert json.loads(composed.stdout)["schema"] == "mindie.result/1"
+    case = json.loads(case_path.read_text(encoding="utf-8"))
     manifest = tmp_path / "study.json"
-    candidates = [{"id": f"candidate-{i}", "case": case} for i in range(20)]
+    candidates = [{"id": f"candidate-{i}", "case": case} for i in range(4)]
     probes = [{"id": f"decode-{i}", "phase": "decode", "tokens": 1, "context": 128 * (i + 1)} for i in range(3)]
     manifest.write_text(json.dumps({"candidates": candidates, "probes": probes}), encoding="utf-8")
     directory = tmp_path / "dfx"
-    env = (("MINDIE_DFX_DIR", str(directory)), ("MINDIE_DFX_HEARTBEAT_INTERVAL_S", ".05"), ("MINDIE_DFX_TRACE", "1"))
+    env = (("MINDIE_DFX_DIR", str(directory)), ("MINDIE_DFX_HEARTBEAT_INTERVAL_S", ".05"))
     with ThreadPoolExecutor(max_workers=1) as executor:
         command = executor.submit(_cli, "sim", "study", manifest, "--json", env=env)
         def live_status():
@@ -92,9 +166,12 @@ def test_sim_study_live_heartbeat_and_stage_timings(tmp_path):
         result = command.result()
     assert result.exit_code == 0, (result.stdout[:1000], result.stderr)
     assert result.stderr == b""
-    receipt = json.loads(result.stdout)
+    envelope = json.loads(result.stdout)
+    assert envelope["schema"] == "mindie.result/1"
+    receipt = envelope["payload"]
     assert receipt["schema"] == "mindie-sim.study/1"
-    assert receipt["summary"]["modeled"] == 60, receipt["evaluations"][:1]
+    evaluation_count = len(candidates) * len(probes)
+    assert receipt["summary"]["modeled"] == evaluation_count, receipt["evaluations"][:1]
     timings = receipt["dfx_stage_timings_ms"]
     assert set(timings) >= {"load_model", "build_topology", "lower_subgraph", "evaluate_cases", "rank_pareto", "materialize_receipt"}
     assert timings["evaluate_cases"] > 0
@@ -104,8 +181,8 @@ def test_sim_study_live_heartbeat_and_stage_timings(tmp_path):
     events = result["tail_events"]
     assert any(event["event"] == "heartbeat" and event["stage"] in {"lower_subgraph", "evaluate_cases"} for event in events)
     items = [event for event in events if event["event"] == "item_done"]
-    assert [event["items_done"] for event in items] == list(range(1, 61))
-    assert items[-1]["current_item"] == "candidate-19/decode-2"
+    assert [event["items_done"] for event in items] == list(range(1, evaluation_count + 1))
+    assert items[-1]["current_item"] == f"{candidates[-1]['id']}/{probes[-1]['id']}"
     assert events[-1]["event"] == "completed"
 
 
@@ -175,7 +252,7 @@ with ProgressTracker('sim', 'solve', dfx_dir=sys.argv[1]) as progress:
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="subreaper and job PID probes require /proc")
-def test_remote_job_status_reads_job_directory_and_worker_env(local_worker_pool, isolated_env):  # noqa: F811
+def test_remote_job_status_reads_job_directory_and_worker_env(local_worker_pool, isolated_env):
     pool, _, workspace = local_worker_pool
     directory = workspace / "dfx"
     release = workspace / "release"

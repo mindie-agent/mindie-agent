@@ -19,15 +19,64 @@
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Mapping as _AbcMapping
+from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping as _AbcMapping  # noqa: F401 - compatibility alias
 from dataclasses import replace
-from typing import TYPE_CHECKING, Mapping, Sequence
+from typing import TYPE_CHECKING, ClassVar, Protocol
 
-from ..runtime.engine_types import Allocation, Event
-from ..runtime.state_ledger import FragmentContractError
+from mindie_agent.sim.ir.total_values import JsonValue
+
+from ..runtime.engine_types import Allocation, Event, _PreparedTask
+from ..runtime.stage import Stage, _ScopeAllocations, _StageSubmitOptions
+from ..runtime.state import _PeriodicRun
+from .state import FragmentContractError
 
 if TYPE_CHECKING:
     from ..runtime.engine import Engine
+
+_IndexCoordinates = tuple[int, int, int, int, int]
+_StageGroup = tuple[Stage, ...]
+_StageCacheKey = tuple[
+    str, tuple[tuple[str, float], ...], float, tuple[tuple[str, float], ...],
+    tuple[tuple[str, tuple[int, ...]], ...], bool, int, tuple[tuple[str, str], ...],
+    bool, tuple[tuple[str, float], ...], int, tuple[str, ...],
+    tuple[tuple[str, tuple[tuple[int, ...], ...]], ...], bool,
+]
+
+
+class _PipelinePhase(Protocol):
+    @property
+    def stages(self) -> _StageGroup: ...
+    @property
+    def residue_stages(self) -> tuple[_StageGroup, ...]: ...
+    @property
+    def count(self) -> int: ...
+    @property
+    def end(self) -> int | None: ...
+    def stages_for(self, index: int) -> _StageGroup: ...
+
+
+class _PipelinePlan(Protocol):
+    @property
+    def owner(self) -> int: ...
+    @property
+    def slots(self) -> int: ...
+    @property
+    def phases(self) -> tuple[_PipelinePhase, ...]: ...
+    @property
+    def setup(self) -> _StageGroup: ...
+    @property
+    def drain(self) -> _StageGroup: ...
+    @property
+    def setup_ms(self) -> float: ...
+    @property
+    def minimum_ms(self) -> float: ...
+    @property
+    def indexed_panels(self) -> int | None: ...
+    @property
+    def index_of(self) -> Callable[[int], _IndexCoordinates] | None: ...
+    @property
+    def allocation_bindings(self) -> Sequence[Mapping[str, JsonValue]]: ...
 
 
 def _scoped_allocations(
@@ -69,7 +118,7 @@ def _scoped_allocations(
 def _indexed_scoped_allocations(
     items: Sequence[Allocation], *, launch_uid: str, owner: int, index: int,
     output: int | None, panel: int | None, slot: int | None,
-    bindings: Mapping[str, Mapping],
+    bindings: Mapping[str, Mapping[str, JsonValue]],
     persistent: frozenset[str],
 ) -> tuple[Allocation, ...]:
     """Bind one indexed tile's allocations by real scope ordinal.
@@ -82,7 +131,9 @@ def _indexed_scoped_allocations(
     result = []
     for item in items:
         row = bindings.get(item.name)
-        row = row if isinstance(row, _AbcMapping) else {}
+        row = row if row is not None else {}
+        raw_ordinal = row.get("ordinal", 0)
+        ordinal = int(raw_ordinal) if isinstance(raw_ordinal, (int, float, str)) else 0
         scope = row.get("scope")
         explicit = None
         for key in ("identity", "physical", "physical_name", "external"):
@@ -95,16 +146,15 @@ def _indexed_scoped_allocations(
         elif scope == "invocation":
             name = f"{launch_uid}:owner{owner}:invocation0:{item.name}"
         elif scope == "output":
-            ordinal = output if output is not None else int(
-                row.get("ordinal", 0))
+            ordinal = output if output is not None else ordinal
             name = f"{launch_uid}:owner{owner}:output{ordinal}:{item.name}"
         elif scope == "slot":
-            ordinal = slot if slot is not None else int(row.get("ordinal", 0))
+            ordinal = slot if slot is not None else ordinal
             name = f"{launch_uid}:owner{owner}:slot{ordinal}:{item.name}"
         elif scope == "panel" or item.name not in persistent:
             # A panel is one concrete absolute panel, not a recurring wave
             # residue: using the absolute index keeps overlapping slots apart.
-            ordinal = index if index is not None else int(row.get("ordinal", 0))
+            ordinal = index
             name = f"{launch_uid}:owner{owner}:panel{ordinal}:{item.name}"
         else:
             name = f"{launch_uid}:owner{owner}:invocation0:{item.name}"
@@ -121,40 +171,29 @@ def _pipeline_scope(label: str) -> str:
 
 def _drop_periodic_run(engine: Engine, run_id: int) -> None:
     engine._periodic_runs.pop(run_id, None)
-    for sequence, metadata in tuple(engine._periodic_tasks.items()):
-        if metadata and metadata[0] == run_id:
+    for sequence, task in tuple(engine._periodic_tasks.items()):
+        if task[0] == run_id:
             engine._periodic_tasks.pop(sequence, None)
 
 
 def _reachable_phase_stage_groups(
-    phase, *, indexed: bool, cursor: int
-) -> tuple[tuple, ...]:
-    """Return every stage group actually reachable during ``phase``."""
-    residue = tuple(getattr(phase, "residue_stages", ()) or ())
-    if not residue:
-        return (tuple(getattr(phase, "stages", ())),)
+    phase: _PipelinePhase, *, indexed: bool, cursor: int,
+) -> tuple[_StageGroup, ...]:
+    """Return every stage group actually reachable during the phase."""
+    if not phase.residue_stages:
+        return (phase.stages,)
     if indexed:
-        return tuple(tuple(group) for group in residue)
-    count = int(getattr(phase, "count", 0))
-    period = len(residue)
-    selector = getattr(phase, "stages_for", None)
-    if callable(selector):
-        return tuple(
-            tuple(selector(cursor + offset))
-            for offset in range(min(count, period))
-        )
-    return tuple(
-        tuple(residue[(cursor + offset) % period])
-        for offset in range(min(count, period))
-    )
+        return phase.residue_stages
+    return tuple(phase.stages_for(cursor + offset)
+                 for offset in range(min(phase.count, len(phase.residue_stages))))
 
 
-def _uniform_template_stages(phases) -> tuple | None:
+def _uniform_template_stages(phases: tuple[_PipelinePhase, ...]) -> _StageGroup | None:
     """Return the single stage tuple if every reachable tile across ``phases`` is identical."""
     batch_stages = None
     cursor = 0
     for phase in phases:
-        count = int(getattr(phase, "count", 0))
+        count = phase.count
         for group in _reachable_phase_stage_groups(phase, indexed=False, cursor=cursor):
             if batch_stages is None:
                 batch_stages = group
@@ -167,7 +206,11 @@ def _uniform_template_stages(phases) -> tuple | None:
 class _PipelineTemplateRun:
     """Retain the bounded live state shared by a template's Engine callbacks."""
 
-    def __init__(self, engine, template, name, owner, phases, slots, indexed, index_of, total):
+    def __init__(
+        self, engine: Engine, template: _PipelinePlan, name: str, owner: str,
+        phases: tuple[_PipelinePhase, ...], slots: int, indexed: bool,
+        index_of: Callable[[int], _IndexCoordinates] | None, total: int,
+    ) -> None:
         self.engine = engine
         self.template = template
         self.name = name
@@ -188,44 +231,44 @@ class _PipelineTemplateRun:
         for phase_index, phase in enumerate(phases):
             groups = _reachable_phase_stage_groups(
                 phase, indexed=indexed, cursor=cursor)
-            cursor += int(getattr(phase, "count", 0))
+            cursor += phase.count
             for group_index, group in enumerate(groups):
                 group_id = (phase_index, group_index)
                 for stage in group:
-                    for allocation in tuple(getattr(stage, "acquire", ())):
+                    for allocation in stage.acquire:
                         acquire_group.setdefault(allocation.name, set()).add(group_id)
-                    for allocation in tuple(getattr(stage, "free", ())):
+                    for allocation in stage.free:
                         free_group.setdefault(allocation.name, set()).add(group_id)
-                    for _, lag in getattr(stage, "previous_lags", ()):
+                    for _, lag in stage.previous_lags:
                         has_previous_lags = True
                         if lag > max_lag:
                             max_lag = lag
         persistent_names = frozenset(
             name for name, acquired in acquire_group.items()
             if free_group.get(name) != acquired)
-        binding_rows = tuple(getattr(template, "allocation_bindings", ()) or ())
+        binding_rows = template.allocation_bindings
         allocation_bindings = {
             str(row.get("name")): str(row.get("scope"))
-            for row in binding_rows if isinstance(row, _AbcMapping) and row.get("name")}
+            for row in binding_rows if row.get("name")}
         indexed_binding_rows = {
             str(row.get("name")): dict(row)
             for row in binding_rows
-            if isinstance(row, _AbcMapping) and row.get("name")}
+            if row.get("name")}
         # Immutable, allocation-free Stage validation can be shared by every
         # repeat. Acquire/free stages still bind each occurrence's allocation id and
         # therefore keep Stage.prepare dynamic.
-        prepared_cache: dict[tuple, object] = {}
-        setup = tuple(getattr(template, "setup", ()))
-        drain = tuple(getattr(template, "drain", ()))
+        prepared_cache: dict[_StageCacheKey, _PreparedTask] = {}
+        setup = template.setup
+        drain = template.drain
         for stage in drain:
-            for _, lag in getattr(stage, "previous_lags", ()):
+            for _, lag in stage.previous_lags:
                 has_previous_lags = True
                 if lag > max_lag:
                     max_lag = lag
         # Setup/body/drain share the same invocation symbols. The producer's
         # allocation_bindings scans body phases; any allocation first visible in
         # setup/drain is invocation-scoped here rather than getting a new label.
-        template_owner = getattr(template, "owner", 0)
+        template_owner = template.owner
         if indexed and (type(template_owner) is not int or template_owner < 0):
             raise FragmentContractError("pipeline_template_owner_invalid")
         for stage in (*setup, *drain):
@@ -261,35 +304,18 @@ class _PipelineTemplateRun:
         self._retire_slot: dict[int, int] = {}
         self._last_slot: int = 0
 
-    def _prepared_for(self, stage):
+    def _prepared_for(self, stage: Stage) -> _PreparedTask | None:
         engine = self.engine
         prepared_cache = self.prepared_cache
-        if stage.acquire or stage.free or stage.program is not None:
+        if stage.acquire or stage.free or stage.program.present:
             return None
-        cohort_members = getattr(stage, "cohort_members", ())
-        members_key = (
-            tuple(sorted((res, tuple(tuple(row) for row in rows))
-                         for res, rows in cohort_members.items()))
-            if isinstance(cohort_members, _AbcMapping)
-            else tuple(cohort_members)
-        )
         key = (
-            stage.name,
-            tuple(stage.work.items()),
-            stage.latency,
-            tuple(sorted(stage.caps.items())),
-            tuple(sorted((res, tuple(units))
-                         for res, units in stage.placement.items())),
-            stage.coupled,
-            stage.priority,
-            tuple(sorted(stage.work_units.items())),
-            bool(getattr(stage, "latency_from_first_service", False)),
-            tuple(getattr(stage, "deliveries", ())),
-            int(getattr(stage, "cohort_size", 1)),
-            tuple(getattr(stage, "cohort_widened", ())),
-            members_key,
-            bool(getattr(stage, "keep_empty", False)),
-            tuple(sorted(getattr(stage, "metadata", {}).items())),
+            stage.name, tuple(stage.work.items()), stage.latency,
+            tuple(sorted(stage.caps.items())), tuple(sorted(stage.placement.items())),
+            stage.coupled, stage.priority, tuple(sorted(stage.work_units.items())),
+            stage.latency_from_first_service, stage.deliveries, stage.cohort_size,
+            stage.cohort_widened, tuple(sorted(stage.cohort_members.items())),
+            stage.keep_empty,
         )
         prepared = prepared_cache.get(key)
         if prepared is None:
@@ -297,8 +323,12 @@ class _PipelineTemplateRun:
             prepared_cache[key] = prepared
         return prepared
 
+    def _prepared_options(self, stage: Stage) -> _StageSubmitOptions:
+        prepared = self._prepared_for(stage)
+        return {"prepared": prepared} if prepared is not None else {}
+
     def _scoped_at(self, label: str, index: int, output: int | None,
-                   panel: int | None, slot: int | None):
+                   panel: int | None, slot: int | None) -> _ScopeAllocations:
         name, persistent_names = self.name, self.persistent_names
         if self.indexed:
             return lambda items: _indexed_scoped_allocations(
@@ -310,7 +340,9 @@ class _PipelineTemplateRun:
             label, items, root=name, bindings=self.allocation_bindings,
             persistent=persistent_names, slot=resolved_slot)
 
-    def _indexed_mapping(self, index: int):
+    def _indexed_mapping(self, index: int) -> _IndexCoordinates:
+        if self.index_of is None:
+            raise FragmentContractError("pipeline_index_mapping_invalid")
         mapped = self.index_of(index)
         if not isinstance(mapped, tuple) or len(mapped) != 5:
             raise FragmentContractError("pipeline_index_mapping_invalid")
@@ -323,12 +355,12 @@ class _PipelineTemplateRun:
             raise FragmentContractError("pipeline_index_mapping_invalid")
         return phase_id, end, output, panel, slot
 
-    def start(self, ready, quiescent):
+    def start(self, ready: Event, quiescent: bool) -> Event:
         engine, template, name, owner = self.engine, self.template, self.name, self.owner
         phases, indexed, total = self.phases, self.indexed, self.total
-        setup, persistent_names = self.setup, self.persistent_names
-        setup_ms = float(getattr(template, "setup_ms", 0.0))
-        minimum_ms = float(getattr(template, "minimum_ms", 0.0))
+        setup = self.setup
+        setup_ms = template.setup_ms
+        minimum_ms = template.minimum_ms
         if setup_ms < 0 or minimum_ms < 0:
             raise FragmentContractError("pipeline_template_negative_fixed_time")
         drain_index = total - 1 if total else 0
@@ -350,7 +382,7 @@ class _PipelineTemplateRun:
                 scoped = self._scoped_at(name + ":setup:" + stage.name, 0, 0, 0, 0)
                 local[stage.name] = stage.submit(
                     engine, f"{name}:setup:{stage.name}", deps or (current,),
-                    scoped, owner, prepared=self._prepared_for(stage))
+                    scoped, owner, **self._prepared_options(stage))
             current = engine.submit(name + ":setup_complete",
                                     after=tuple(local.values()) or (current,),
                                     owner=owner)
@@ -359,12 +391,11 @@ class _PipelineTemplateRun:
                        if minimum_ms > 0 else current)
         complete = engine.future(name + ":complete")
         run_id = complete.sequence
-        periodic_run = {
-            "run_id": run_id, "template": template, "name": name, "owner": owner,
+        periodic_run: _PeriodicRun = {
             "phase_ordinal": 0,
-            "phase_end": int(getattr(phases[0], "count", 0)) if phases else 0,
+            "phase_end": phases[0].count if phases else 0,
             "next": 0, "finished": 0, "slots": (),
-            "live_tiles": set(), "retire_tiles": {}, "stage_tail": {}, "retire": None,
+            "live_tiles": set(), "retire_tiles": {}, "total": total,
             "indexed": indexed,
         }
         if self._track_periodic:
@@ -373,23 +404,19 @@ class _PipelineTemplateRun:
         self.complete = complete
         self.periodic_run = periodic_run
         self.run_id = run_id
+        self.stage_tail: dict[str, Event] = {}
+        self.last_events: tuple[Event, ...] = (current,)
         if not self._try_batch(quiescent):
-            periodic_run.update({
-                "next": 0, "finished": 0, "phase_ordinal": 0,
-                "phase_end": int(getattr(phases[0], "count", 0)) if phases else 0,
-                "stage_tail": {}, "last_events": (current,), "retire": None,
-                "total": total, "persistent_names": persistent_names,
-            })
             engine.submit(name + ":begin", after=(current,), on_complete=self._begin,
                           owner=owner)
         return engine.submit(name + ":complete_outer",
                              after=(complete, observation), owner=owner)
 
-    def _try_batch(self, quiescent):
+    def _try_batch(self, quiescent: bool) -> bool:
         engine, name, owner = self.engine, self.name, self.owner
         phases, indexed, total = self.phases, self.indexed, self.total
         current, periodic_run, run_id = self.current, self.periodic_run, self.run_id
-        allocation_bindings, persistent_names = self.allocation_bindings, self.persistent_names
+        allocation_bindings = self.allocation_bindings
         if not (quiescent and not indexed and phases and total > 1):
             return False
         batch_stages = _uniform_template_stages(phases)
@@ -403,15 +430,15 @@ class _PipelineTemplateRun:
         # tile-by-tile execution exactly.
         batch_count = total
         active = [res for res, amount in stage.work.items() if amount]
-        aliases = getattr(engine, "_hbm_bus_aliases", None) or {}
-        cohort_size = int(getattr(stage, "cohort_size", 1))
+        aliases = engine._hbm_bus_aliases
+        cohort_size = stage.cohort_size
         batchable = (
             not stage.after
             and not stage.previous
-            and not getattr(stage, "previous_lags", ())
+            and not stage.previous_lags
             and not stage.acquire
             and not stage.free
-            and stage.program is None
+            and not stage.program.present
             and stage.latency == 0
             and (len(active) <= 1 or stage.coupled)
             and (stage.coupled or not any(res in aliases for res in active))
@@ -425,7 +452,7 @@ class _PipelineTemplateRun:
         for stage in batch_stages:
             work = {resource: amount * batch_count
                     for resource, amount in stage.work.items()}
-            raw_deliveries = getattr(stage, "deliveries", ())
+            raw_deliveries = stage.deliveries
             if raw_deliveries:
                 deliveries = tuple(
                     (counter, amount * batch_count)
@@ -439,14 +466,12 @@ class _PipelineTemplateRun:
                 (current,), lambda items: _scoped_allocations(
                     name, items, root=name,
                     bindings=allocation_bindings), owner,
-                prepared=self._prepared_for(batched)))
+                **self._prepared_options(batched)))
         periodic_run.update({
             "next": total, "finished": total, "phase_ordinal": 0,
-            "phase_end": total, "stage_tail": {},
-            "last_events": tuple(barrier) or (current,),
-            "total": total, "persistent_names": persistent_names,
-            "batch_mode": True,
+            "phase_end": total,
         })
+        self.last_events = tuple(barrier) or (current,)
         batch_complete = engine.submit(
             name + ":batch_complete", after=tuple(barrier) or (current,),
             on_complete=self._drain_and_resolve, owner=owner)
@@ -456,7 +481,7 @@ class _PipelineTemplateRun:
         periodic_run["slots"] = ()
         return True
 
-    def _select_stages(self, index: int):
+    def _select_stages(self, index: int) -> tuple[_StageGroup, tuple[int, int, int] | None, int]:
         indexed, phases, periodic_run = self.indexed, self.phases, self.periodic_run
         if indexed:
             phase_id, end, output, panel, slot = self._indexed_mapping(index)
@@ -466,10 +491,7 @@ class _PipelineTemplateRun:
             periodic_run["phase_ordinal"] = phase_id
             periodic_run["phase_end"] = end
             phase = phases[phase_id]
-            selector = getattr(phase, "stages_for", None)
-            stages = (selector(index) if callable(selector)
-                      else getattr(phase, "stages"))
-            selected = tuple(stages)
+            selected = phase.stages_for(index)
             if not selected:
                 raise FragmentContractError(
                     "pipeline_indexed_phase_requires_stages")
@@ -478,38 +500,34 @@ class _PipelineTemplateRun:
                and index >= periodic_run["phase_end"]):
             ordinal = periodic_run["phase_ordinal"] + 1
             periodic_run["phase_ordinal"] = ordinal
-            periodic_run["phase_end"] += int(
-                getattr(phases[ordinal], "count", 0))
+            periodic_run["phase_end"] += phases[ordinal].count
         phase = phases[periodic_run["phase_ordinal"]]
-        selector = getattr(phase, "stages_for", None)
-        stages = (selector(index) if callable(selector)
-                  else getattr(phase, "stages"))
-        selected = tuple(stages)
+        selected = phase.stages_for(index)
         if not selected:
             raise FragmentContractError("pipeline_template_phase_requires_stages")
-        residue = tuple(getattr(phase, "residue_stages", ()) or ())
+        residue = phase.residue_stages
         period = len(residue) if residue else 1
         return selected, None, period
 
-    def _reusable_acquire_deps(self, scoped, stage) -> list[Event]:
+    def _reusable_acquire_deps(self, scoped: _ScopeAllocations, stage: Stage) -> list[Event]:
         if not self._reusable_alloc_names or not stage.acquire:
             return []
         result: list[Event] = []
-        for raw, bound in zip(stage.acquire, scoped(stage.acquire)):
+        for raw, bound in zip(stage.acquire, scoped(stage.acquire), strict=True):
             if raw.name in self._reusable_alloc_names:
                 prior = self._slot_alloc_free.get(bound.name)
                 if prior is not None:
                     result.append(prior)
         return result
 
-    def _record_reusable_frees(self, scoped, stage, event: Event) -> None:
+    def _record_reusable_frees(self, scoped: _ScopeAllocations, stage: Stage, event: Event) -> None:
         if not self._reusable_alloc_names or not stage.free:
             return
-        for raw, bound in zip(stage.free, scoped(stage.free)):
+        for raw, bound in zip(stage.free, scoped(stage.free), strict=True):
             if raw.name in self._reusable_alloc_names:
                 self._slot_alloc_free[bound.name] = event
 
-    def _finish(self, _event: Event) -> None:
+    def _finish(self, _event: Event | None = None) -> None:
         self._tile_events.clear()
         self._retire_slot.clear()
         self._slot_alloc_free.clear()
@@ -517,22 +535,21 @@ class _PipelineTemplateRun:
         if self._track_periodic:
             _drop_periodic_run(self.engine, self.run_id)
 
-    def _drain_and_resolve(self, _event=None) -> None:
+    def _drain_and_resolve(self, _event: Event | None = None) -> None:
         if not self.drain:
             self._finish(_event)
             return
         engine, name, owner = self.engine, self.name, self.owner
-        periodic_run = self.periodic_run
         drain_index, drain_output, drain_panel, drain_slot = self.drain_coordinates
         if not self.indexed:
             drain_slot = self._last_slot
         local: dict[str, Event] = {}
         for stage in self.drain:
             deps = [local[key] for key in stage.after]
-            deps.extend(periodic_run["stage_tail"][key]
+            deps.extend(self.stage_tail[key]
                         for key in stage.previous
-                        if key in periodic_run["stage_tail"])
-            for dep_name, lag in getattr(stage, "previous_lags", ()):
+                        if key in self.stage_tail)
+            for dep_name, lag in stage.previous_lags:
                 target = self.total - lag
                 if target >= 0:
                     prior_tile = self._tile_events.get(target)
@@ -544,8 +561,8 @@ class _PipelineTemplateRun:
                 deps.extend(self._reusable_acquire_deps(scoped, stage))
             event = stage.submit(
                 engine, f"{name}:drain:{stage.name}",
-                tuple(dict.fromkeys(deps)) or periodic_run["last_events"], scoped, owner,
-                prepared=self._prepared_for(stage))
+                tuple({event: None for event in deps}) or self.last_events, scoped, owner,
+                **self._prepared_options(stage))
             local[stage.name] = event
             if self.indexed:
                 self._record_reusable_frees(scoped, stage, event)
@@ -581,10 +598,10 @@ class _PipelineTemplateRun:
         local: dict[str, Event] = {}
         # One immutable snapshot per panel: a same-panel ``after`` edge never
         # masquerades as the previous panel's stream tail.
-        previous = dict(periodic_run["stage_tail"])
+        previous = dict(self.stage_tail)
         label = f"{name}:tile{index}"
         assigned_slot: int | None = None
-        if indexed:
+        if coordinates is not None:
             output, panel, slot = coordinates
             scoped = self._scoped_at(label, index, output, panel, slot)
         else:
@@ -605,7 +622,7 @@ class _PipelineTemplateRun:
             deps = [local[key] for key in stage.after]
             deps.extend(previous[key] for key in stage.previous
                         if key in previous)
-            for dep_name, lag in getattr(stage, "previous_lags", ()):
+            for dep_name, lag in stage.previous_lags:
                 target = index - lag
                 if target >= 0:
                     prior_tile = self._tile_events.get(target)
@@ -617,20 +634,19 @@ class _PipelineTemplateRun:
                 deps.extend(self._reusable_acquire_deps(scoped, stage))
             event = stage.submit(
                 engine, f"{label}:{stage.name}",
-                tuple(dict.fromkeys(deps)) or (current,), scoped, owner,
-                prepared=self._prepared_for(stage))
+                tuple({event: None for event in deps}) or (current,), scoped, owner,
+                **self._prepared_options(stage))
             local[stage.name] = event
-            periodic_run["stage_tail"][stage.name] = event
+            self.stage_tail[stage.name] = event
             if indexed:
                 self._record_reusable_frees(scoped, stage, event)
             if self._track_periodic:
                 engine._periodic_tasks[event.sequence] = (
                     run_id, index, len(local) - 1, stage_kind)
-        periodic_run["last_events"] = tuple(local.values())
+        self.last_events = tuple(local.values())
         retire_event = engine.submit(f"{label}:retire",
-                                     after=periodic_run["last_events"],
+                                     after=self.last_events,
                                      on_complete=self._retire, owner=owner)
-        periodic_run["retire"] = retire_event
         if assigned_slot is not None:
             self._retire_slot[retire_event.sequence] = assigned_slot
         if self._track_periodic:
@@ -656,8 +672,8 @@ class _PipelineTemplateRun:
             self._issue()
 
 
-def start_pipeline_template(
-    engine: Engine, template, name: str, ready: Event, *, owner: str = "",
+def _start_pipeline_template(
+    engine: Engine, template: _PipelinePlan, name: str, ready: Event, *, owner: str = "",
     quiescent: bool = False,
 ) -> Event:
     """Submit a finite ``PipelineTemplate`` lazily on the caller's Engine.
@@ -672,27 +688,26 @@ def start_pipeline_template(
     An indexed template is selected by absolute ``index_of(i)`` and
     ``phases[phase_id].stages_for(i)``; it never materializes every panel.
     """
-    phases = tuple(getattr(template, "phases", ()))
-    slots = int(getattr(template, "slots", 0))
+    phases = template.phases
+    slots = template.slots
     if slots < 1:
         raise FragmentContractError("pipeline_template_requires_positive_slots")
-    indexed_panels = getattr(template, "indexed_panels", None)
-    index_of = getattr(template, "index_of", None)
+    indexed_panels = template.indexed_panels
+    index_of = template.index_of
     has_indexed_panels = indexed_panels is not None
     has_index_of = index_of is not None
     if has_indexed_panels != has_index_of:
         raise FragmentContractError(
             "pipeline_indexed_template_requires_both_fields")
-    indexed = has_indexed_panels and has_index_of
+    indexed = indexed_panels is not None and index_of is not None
     if indexed:
         if (type(indexed_panels) is not int or indexed_panels < 0
                 or not callable(index_of)):
             raise FragmentContractError("pipeline_indexed_panels_invalid")
-        if any(type(getattr(phase, "count", 0)) is not int
-               or getattr(phase, "count") != 1 for phase in phases):
+        if any(type(phase.count) is not int or phase.count != 1 for phase in phases):
             raise FragmentContractError(
                 "pipeline_indexed_phase_count_must_be_one")
-        if any(getattr(phase, "end", None) is not None for phase in phases):
+        if any(phase.end is not None for phase in phases):
             raise FragmentContractError(
                 "pipeline_indexed_phase_end_must_be_none")
         if indexed_panels and not phases:
@@ -700,15 +715,15 @@ def start_pipeline_template(
                 "pipeline_indexed_template_requires_catalog")
         total = indexed_panels
     else:
-        total = sum(int(getattr(phase, "count", 0)) for phase in phases)
+        total = sum(phase.count for phase in phases)
         if total < 0:
             raise FragmentContractError("pipeline_template_count_invalid")
     for phase in phases:
-        residue = tuple(getattr(phase, "residue_stages", ()) or ())
-        if (not tuple(getattr(phase, "stages", ()))
+        residue = phase.residue_stages
+        if (not phase.stages
                 or any(not tuple(group) for group in residue)):
             raise FragmentContractError("pipeline_template_phase_requires_stages")
-        if int(getattr(phase, "count", 0)) < 1:
+        if phase.count < 1:
             raise FragmentContractError("pipeline_template_phase_requires_positive_count")
     run = _PipelineTemplateRun(engine, template, name, owner, phases, slots, indexed, index_of, total)
     return run.start(ready, quiescent)
@@ -717,4 +732,10 @@ def start_pipeline_template(
 # Capability evidence is the real callable's integer marker, never a producer
 # self-report.  The indexed reader above is connected before this is published;
 # old readers still see no marker and keep the exact legacy encoding.
-start_pipeline_template.indexed_panels_abi = 1
+class _TemplateStarter:
+    __slots__ = ()
+    indexed_panels_abi: ClassVar[int] = 1
+    __call__ = staticmethod(_start_pipeline_template)
+
+
+start_pipeline_template = _TemplateStarter()

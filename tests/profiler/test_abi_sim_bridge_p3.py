@@ -121,6 +121,7 @@ def test_a3_case_export_requires_explicit_route_b_fields():
         "model_name": "custom-inline",
         "model_config": {
             "model_type": "qwen3",
+            "torch_dtype": "bfloat16",
             "hidden_size": 1024,
             "num_attention_heads": 16,
             "num_key_value_heads": 8,
@@ -148,6 +149,19 @@ def test_a3_case_export_requires_explicit_route_b_fields():
     assert case["runtime"]["parallel"]["tp"] == 4
     assert case["runtime"]["parallel"]["cp"] == case["runtime"]["parallel"]["pcp"] == 1
     assert [request["prefix_tokens"] for request in case["workload"]["requests"]] == [0, 0]
+    assert "profile_step" not in case["runtime"]["metadata"]
+
+    requests = [
+        dict(request_id=f"captured-{index}", arrival_ms=0, prompt_tokens=128,
+             output_tokens=8, prefix_tokens=0)
+        for index in range(2)
+    ]
+    per_request_capture = {**capture, "workload": {**capture["workload"], "requests": requests}}
+    with pytest.raises(ProfilerUsageError, match=r"runtime\.metadata\.profile_step\.replica_assignment"):
+        export_sim_case(per_request_capture)
+    requests[0]["replica"], requests[1]["dp_rank"] = 1, 0
+    metadata = export_sim_case(per_request_capture)["runtime"]["metadata"]
+    assert metadata["profile_step"]["replica_assignment"] == {"captured-0": 1, "captured-1": 0}
 
     del capture["graph_mode"], capture["parallelism"]["cp"], capture["parallelism"]["pcp"]
     del capture["workload"]["prefix_len"]

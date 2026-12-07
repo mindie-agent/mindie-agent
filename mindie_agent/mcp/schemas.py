@@ -74,36 +74,78 @@ _I: Mapping[str, Any] = MappingProxyType({"type": "integer"})
 _NONNEG_I: Mapping[str, Any] = MappingProxyType({"type": "integer", "minimum": 0})
 _B: Mapping[str, Any] = MappingProxyType({"type": "boolean"})
 _SA: Mapping[str, Any] = MappingProxyType({"type": "array", "items": {"type": "string"}})
+_OPT: Mapping[str, Any] = MappingProxyType({})
 _TARGET_WITH_FORMAT: Mapping[str, Any] = MappingProxyType(
     {"type": "string", "description": "<registered-alias> or [user@]host:port[/container][:cwd]"}
 )
-_EDITS_PROP: Mapping[str, Any] = MappingProxyType(
+_EDITS_ITEM_SCHEMA: Mapping[str, Any] = MappingProxyType(
     {
-        "type": "array",
-        "items": {
-            "type": "object",
-            "required": ["old_string", "new_string"],
-            "additionalProperties": False,
-            "properties": {
-                "old_string": {"type": "string"},
-                "new_string": {"type": "string"},
-                "replace_all": {"type": "boolean"},
-            },
+        "type": "object",
+        "required": ["old_string", "new_string"],
+        "additionalProperties": False,
+        "properties": {
+            "old_string": {"type": "string"},
+            "new_string": {"type": "string"},
+            "replace_all": {"type": "boolean"},
         },
     }
 )
+_EDITS_PROP: Mapping[str, Any] = MappingProxyType({"type": "array", "items": {"type": "object"}})
+_IMPLICIT_FIELD_TYPES: Mapping[str, str | tuple[str, ...]] = MappingProxyType(
+    {
+        "conditions": "object",
+        "target": "string",
+        "path": "string",
+        "SearchPath": "string",
+        "SearchDirectory": "string",
+        "glob": "string",
+        "cwd": "string",
+        "workdir": "string",
+        "description": "string",
+        "shell": "string",
+        "job_id": "string",
+        "task_id": "string",
+        "TaskId": "string",
+        "session_id": ("string", "integer"),
+        "chars": "string",
+        "Input": "string",
+        "filter": "string",
+        "start_line": "integer",
+        "end_line": "integer",
+        "offset": "integer",
+        "limit": "integer",
+        "head_limit": "integer",
+        "context_lines": "integer",
+        "-C": "integer",
+        "wait_ms": "integer",
+        "yield_time_ms": "integer",
+        "yield_ms": "integer",
+        "timeout_ms": "integer",
+        "timeout": "integer",
+        "WaitMsBeforeAsync": "integer",
+        "cursor": "integer",
+        "stderr_cursor": "integer",
+        "tail_lines": "integer",
+        "grace_ms": "integer",
+        "MaxDepth": "integer",
+        "Includes": "array",
+        "Excludes": "array",
+        "Extensions": "array",
+        "active_only": "boolean",
+    }
+)
 _WRITE_MODES: tuple[str, ...] = ("overwrite", "create_only", "append")
-_WRITE_DESCRIPTION = "Overwrite by default, creates parents. Use create_only to prevent replacement."
+_WRITE_DESCRIPTION = "Overwrite by default; creates parents."
 _PATCH_DESCRIPTION = "Apply patch per file. On timeout, inspect changed_paths before retrying."
 _JOB_CONTROL_PROPS = {
-    "cursor": _I, "stderr_cursor": _I, "eof": _B, "tail_lines": _I, "grace_ms": _I, "confirm": _B,
+    "cursor": _OPT, "stderr_cursor": _OPT, "eof": _B, "tail_lines": _OPT, "grace_ms": _OPT, "confirm": _B,
 }
 _JOB_ACTIONS: tuple[str, ...] = ("status", "output", "stdin", "stop", "list")
 _TASK_ACTIONS: tuple[str, ...] = ("output", "status", "stdin", "stop", "list")
 
 
 def _enum(values: Sequence[str], desc: str | None = None) -> dict[str, Any]:
-    out: dict[str, Any] = {"type": "string", "enum": list(values)}
+    out: dict[str, Any] = {"enum": list(values)}
     if desc:
         out["description"] = desc
     return out
@@ -150,17 +192,17 @@ def _admin_tool_schema() -> dict[str, Any]:
 
 def _canonical_remote_schemas(dialect: DialectVariant) -> tuple[dict[str, Any], ...]:
     bash_props: dict[str, Mapping[str, Any]] = {
-        "command": _S, "target": _TARGET_WITH_FORMAT, "cwd": _S,
+        "command": _S, "target": _S, "cwd": _S,
         "yield_ms": _I, "timeout_ms": _I,
         "tty": _B, "interactive": _B, "confirm": _B,
         "description": _S,
     }
     if dialect == "opencode":
-        bash_props["timeout"] = {"type": "integer", "description": "Hard kill timeout (ms)"}
+        bash_props["timeout"] = _OPT
     return (
         _tool(
             "remote_read",
-            "Read remote text lines or image (1-based offset; negative reads tail).",
+            "Read remote text/image (1-based offset; <0 tail).",
             {"path": _S, "target": _TARGET_WITH_FORMAT, "offset": _I, "limit": _I, "max_chars": _I, "byte_offset": _NONNEG_I},
             ("path",),
         ),
@@ -180,16 +222,16 @@ def _canonical_remote_schemas(dialect: DialectVariant) -> tuple[dict[str, Any], 
         ),
         _tool(
             "remote_edit",
-            "Replace exact text. start_line/end_line narrow the search window.",
+            "Edit",
             {
                 "path": _S,
-                "target": _S,
+                "target": _OPT,
                 "old_string": _S,
                 "new_string": _S,
                 "replace_all": _B,
                 "edits": _EDITS_PROP,
-                "start_line": _I,
-                "end_line": _I,
+                "start_line": _OPT,
+                "end_line": _OPT,
                 "require_prior_read": _B,
                 "expected_sha256": _S,
             },
@@ -218,7 +260,7 @@ def _canonical_remote_schemas(dialect: DialectVariant) -> tuple[dict[str, Any], 
         ),
         _tool(
             "remote_grep",
-            "Search remote files by regex or fixed string.",
+            "Grep files.",
             {
                 "pattern": _S,
                 "target": _S,
@@ -227,9 +269,9 @@ def _canonical_remote_schemas(dialect: DialectVariant) -> tuple[dict[str, Any], 
                 "output_mode": _enum(("content", "files", "count")),
                 "case_insensitive": _B,
                 "fixed_strings": _B,
-                "context_lines": _I,
-                "limit": _I,
-                "offset": _I,
+                "context_lines": _OPT,
+                "limit": _OPT,
+                "offset": _OPT,
             },
             ("pattern",),
         ),
@@ -247,21 +289,21 @@ def _canonical_remote_schemas(dialect: DialectVariant) -> tuple[dict[str, Any], 
         ),
         _tool(
             "remote_bash",
-            "Run remote shell command (yield_ms auto-backgrounds; 0=immediate).",
+            "Run cmd (yield_ms backgrounds; 0=now).",
             bash_props,
             ("command",),
         ),
         _tool(
             "remote_job",
-            "Inspect or control remote jobs.",
+            "Manage jobs.",
             {
                 "action": _enum(_JOB_ACTIONS),
-                "target": _S,
-                "job_id": _S,
-                "wait_ms": _I,
-                "chars": _S,
+                "target": _OPT,
+                "job_id": _OPT,
+                "wait_ms": _OPT,
+                "chars": _OPT,
                 **_JOB_CONTROL_PROPS,
-                "filter": _S,
+                "filter": _OPT,
                 "full": _B,
                 "active_only": _B,
             },
@@ -274,7 +316,7 @@ def _claude_wb_remote_schemas() -> tuple[dict[str, Any], ...]:
     return (
         _tool(
             "remote_Read",
-            "Read remote file lines or image (1-based offset; negative reads tail).",
+            "Read remote text/image (1-based offset; <0 tail).",
             {"file_path": _S, "target": _TARGET_WITH_FORMAT, "offset": _I, "limit": _I, "max_chars": _I},
             ("file_path",),
         ),
@@ -292,7 +334,7 @@ def _claude_wb_remote_schemas() -> tuple[dict[str, Any], ...]:
         ),
         _tool(
             "remote_Edit",
-            "Atomic exact replacement or multi-edit on remote file (prior Read required).",
+            "Edit file (prior Read required).",
             {
                 "file_path": _S,
                 "target": _S,
@@ -324,7 +366,7 @@ def _claude_wb_remote_schemas() -> tuple[dict[str, Any], ...]:
         ),
         _tool(
             "remote_Grep",
-            "Search remote files (defaults to files_with_matches).",
+            "Grep files.",
             {
                 "pattern": _S,
                 "target": _S,
@@ -332,10 +374,10 @@ def _claude_wb_remote_schemas() -> tuple[dict[str, Any], ...]:
                 "glob": _S,
                 "output_mode": _enum(("files_with_matches", "content", "count")),
                 "-i": _B,
-                "-C": _I,
+                "-C": _OPT,
                 "fixed_strings": _B,
-                "head_limit": _I,
-                "offset": _I,
+                "head_limit": _OPT,
+                "offset": _OPT,
             },
             ("pattern",),
         ),
@@ -346,11 +388,11 @@ def _claude_wb_remote_schemas() -> tuple[dict[str, Any], ...]:
         ),
         _tool(
             "remote_Bash",
-            "Run remote shell command (timeout ms auto-backgrounds; never hard-kills).",
+            "Run cmd (timeout ms backgrounds).",
             {
                 "interactive": _B,
                 "command": _S,
-                "target": _TARGET_WITH_FORMAT,
+                "target": _S,
                 "cwd": _S,
                 "timeout": _I,
                 "run_in_background": _B,
@@ -361,18 +403,18 @@ def _claude_wb_remote_schemas() -> tuple[dict[str, Any], ...]:
         ),
         _tool(
             "remote_Task",
-            "Manage remote background tasks (output/status/stdin/stop/list).",
+            "Tasks.",
             {
                 "action": _enum(_TASK_ACTIONS),
-                "target": _S,
-                "task_id": _S,
+                "target": _OPT,
+                "task_id": _OPT,
                 "block": _B,
-                "timeout": _I,
-                "chars": _S,
+                "timeout": _OPT,
+                "chars": _OPT,
                 **_JOB_CONTROL_PROPS,
-                "filter": _S,
+                "filter": _OPT,
                 "full": _B,
-                "active_only": _B,
+                "active_only": _OPT,
             },
             ("action",),
         ),
@@ -383,19 +425,19 @@ def _agy_remote_schemas() -> tuple[dict[str, Any], ...]:
     return (
         _tool(
             "remote_read_file",
-            "Read remote file (inclusive 1-based StartLine..EndLine) or image.",
+            "Read remote file/image (1-based StartLine..EndLine).",
             {"Path": _S, "target": _TARGET_WITH_FORMAT, "StartLine": _I, "EndLine": _I, "ByteOffset": _I},
             ("Path",),
         ),
         _tool(
             "remote_write_file",
-            "Overwrite by default, creates parents. Use Overwrite=false to prevent replacement.",
+            "Overwrite by default; creates parents.",
             {"Path": _S, "Content": _S, "target": _S, "Overwrite": _B, "Append": _B},
             ("Path", "Content"),
         ),
         _tool(
             "remote_edit_file",
-            "Replace exact Target/Replacement or atomic edits[] in remote file.",
+            "Edit remote file.",
             {
                 "Path": _S,
                 "target": _S,
@@ -414,34 +456,34 @@ def _agy_remote_schemas() -> tuple[dict[str, Any], ...]:
         ),
         _tool(
             "remote_find_by_name",
-            "Find remote files/directories by glob pattern.",
+            "Find remote files.",
             {
                 "Pattern": _S,
                 "target": _S,
-                "SearchDirectory": _S,
-                "Extensions": _SA,
-                "Excludes": _SA,
-                "MaxDepth": _I,
+                "SearchDirectory": _OPT,
+                "Extensions": _OPT,
+                "Excludes": _OPT,
+                "MaxDepth": _OPT,
                 "Type": {**_enum(("file", "directory", "any")), "default": "file"},
-                "limit": _I,
-                "offset": _NONNEG_I,
+                "limit": _OPT,
+                "offset": _OPT,
             },
             ("Pattern",),
         ),
         _tool(
             "remote_grep_search",
-            "Search remote files by query (regex by default).",
+            "Grep remote files.",
             {
                 "Query": _S,
-                "target": _S,
-                "SearchPath": _S,
-                "Includes": _SA,
-                "Excludes": _SA,
+                "target": _OPT,
+                "SearchPath": _OPT,
+                "Includes": _OPT,
+                "Excludes": _OPT,
                 "CaseInsensitive": _B,
                 "IsRegex": _B,
                 "MatchPerLine": _B,
-                "limit": _I,
-                "offset": _NONNEG_I,
+                "limit": _OPT,
+                "offset": _OPT,
             },
             ("Query",),
         ),
@@ -452,11 +494,11 @@ def _agy_remote_schemas() -> tuple[dict[str, Any], ...]:
         ),
         _tool(
             "remote_run_command",
-            "Run a remote command.",
+            "Run remote command.",
             {
                 "interactive": _B,
                 "CommandLine": _S,
-                "target": _TARGET_WITH_FORMAT,
+                "target": _S,
                 "cwd": _S,
                 "WaitMsBeforeAsync": _I,
                 "IsDaemon": _B,
@@ -466,15 +508,15 @@ def _agy_remote_schemas() -> tuple[dict[str, Any], ...]:
         ),
         _tool(
             "remote_manage_task",
-            "Control remote tasks.",
+            "Control tasks.",
             {
                 "Action": _enum(("list", "status", "output", "send_input", "kill")),
-                "target": _S,
-                "TaskId": _S,
-                "Input": _S,
+                "target": _OPT,
+                "TaskId": _OPT,
+                "Input": _OPT,
                 **_JOB_CONTROL_PROPS,
-                "wait_ms": _I,
-                "filter": _S,
+                "wait_ms": _OPT,
+                "filter": _OPT,
                 "full": _B,
             },
             ("Action",),
@@ -486,7 +528,7 @@ def _codex_remote_schemas() -> tuple[dict[str, Any], ...]:
     return (
         _tool(
             "remote_read",
-            "Read remote file lines or image (1-based offset; negative reads tail).",
+            "Read remote text/image (1-based offset; <0 tail).",
             {"path": _S, "target": _TARGET_WITH_FORMAT, "offset": _I, "limit": _I, "max_chars": _I},
             ("path",),
         ),
@@ -504,7 +546,7 @@ def _codex_remote_schemas() -> tuple[dict[str, Any], ...]:
         ),
         _tool(
             "remote_edit",
-            "Replace exact text in a remote file.",
+            "Edit remote file.",
             {
                 "path": _S,
                 "target": _S,
@@ -536,7 +578,7 @@ def _codex_remote_schemas() -> tuple[dict[str, Any], ...]:
         ),
         _tool(
             "remote_grep",
-            "Search remote files by regex or literal.",
+            "Grep files.",
             {
                 "pattern": _S,
                 "target": _S,
@@ -545,9 +587,9 @@ def _codex_remote_schemas() -> tuple[dict[str, Any], ...]:
                 "output_mode": _enum(("content", "files", "count")),
                 "case_insensitive": _B,
                 "fixed_strings": _B,
-                "context_lines": _I,
-                "limit": _I,
-                "offset": _NONNEG_I,
+                "context_lines": _OPT,
+                "limit": _OPT,
+                "offset": _OPT,
             },
             ("pattern",),
         ),
@@ -558,11 +600,11 @@ def _codex_remote_schemas() -> tuple[dict[str, Any], ...]:
         ),
         _tool(
             "remote_exec_command",
-            "Run remotely (yield_time_ms auto-backgrounds).",
+            "Run cmd (yield_time_ms backgrounds).",
             {
                 "interactive": _B,
                 "cmd": _S,
-                "target": _TARGET_WITH_FORMAT,
+                "target": _S,
                 "workdir": _S,
                 "yield_time_ms": _I,
                 "tty": _B,
@@ -574,15 +616,15 @@ def _codex_remote_schemas() -> tuple[dict[str, Any], ...]:
         ),
         _tool(
             "remote_write_stdin",
-            "Poll output, send input, or close stdin with eof=true.",
+            "Poll/stdin/stop jobs.",
             {
-                "session_id": {"type": ["string", "integer"]},
-                "target": _S,
+                "session_id": _OPT,
+                "target": _OPT,
                 "action": _enum(("stdin", "output", "status", "stop", "list")),
-                "chars": _S,
+                "chars": _OPT,
                 **_JOB_CONTROL_PROPS,
-                "yield_time_ms": _I,
-                "filter": _S,
+                "yield_time_ms": _OPT,
+                "filter": _OPT,
                 "full": _B,
                 "active_only": _B,
             },
@@ -594,7 +636,7 @@ def _kimi_remote_schemas() -> tuple[dict[str, Any], ...]:
     return (
         _tool(
             "remote_Read",
-            "Read remote file lines or image (non-zero line_offset; negative reads tail).",
+            "Read remote text/image (line_offset; <0 tail).",
             {"path": _S, "target": _TARGET_WITH_FORMAT, "line_offset": _I, "n_lines": _I, "max_chars": _I},
             ("path",),
         ),
@@ -612,7 +654,7 @@ def _kimi_remote_schemas() -> tuple[dict[str, Any], ...]:
         ),
         _tool(
             "remote_Edit",
-            "Atomic exact replacement or multi-edit on a remote file.",
+            "Edit remote file.",
             {
                 "path": _S,
                 "target": _S,
@@ -631,7 +673,7 @@ def _kimi_remote_schemas() -> tuple[dict[str, Any], ...]:
         ),
         _tool(
             "remote_Glob",
-            "Find remote files matching glob pattern (head_limit=0 -> 1000).",
+            "Find remote files (head_limit=0 -> 1000).",
             {
                 "pattern": _S,
                 "target": _S,
@@ -644,7 +686,7 @@ def _kimi_remote_schemas() -> tuple[dict[str, Any], ...]:
         ),
         _tool(
             "remote_Grep",
-            "Search remote files (defaults to files_with_matches).",
+            "Grep files.",
             {
                 "pattern": _S,
                 "target": _S,
@@ -652,9 +694,9 @@ def _kimi_remote_schemas() -> tuple[dict[str, Any], ...]:
                 "glob": _S,
                 "output_mode": _enum(("files_with_matches", "content", "count_matches")),
                 "-i": _B,
-                "-C": _I,
-                "head_limit": _I,
-                "offset": _NONNEG_I,
+                "-C": _OPT,
+                "head_limit": _OPT,
+                "offset": _OPT,
                 "include_ignored": _B,
             },
             ("pattern",),
@@ -666,11 +708,11 @@ def _kimi_remote_schemas() -> tuple[dict[str, Any], ...]:
         ),
         _tool(
             "remote_Bash",
-            "Run remotely (timeout in seconds). disable_timeout applies to background runs.",
+            "Run cmd (timeout s).",
             {
                 "interactive": _B,
                 "command": _S,
-                "target": _TARGET_WITH_FORMAT,
+                "target": _S,
                 "cwd": _S,
                 "timeout": _I,
                 "run_in_background": _B,
@@ -682,15 +724,15 @@ def _kimi_remote_schemas() -> tuple[dict[str, Any], ...]:
         ),
         _tool(
             "remote_Task",
-            "Manage remote background tasks (output/status/stdin/stop/list).",
+            "Manage tasks.",
             {
                 "action": _enum(_TASK_ACTIONS),
-                "target": _S,
-                "task_id": _S,
-                "wait_ms": _I,
-                "chars": _S,
+                "target": _OPT,
+                "task_id": _OPT,
+                "wait_ms": _OPT,
+                "chars": _OPT,
                 **_JOB_CONTROL_PROPS,
-                "filter": _S,
+                "filter": _OPT,
                 "full": _B,
                 "active_only": _B,
             },
@@ -701,8 +743,8 @@ def _kimi_remote_schemas() -> tuple[dict[str, Any], ...]:
 
 _KB_DESCRIPTIONS: Mapping[str, str] = MappingProxyType(
     {
-        "kb_query": "Search KB",
-        "kb_explain": "KB apply(condition)/reference(@REV). Split pinned refs by budget.",
+        "kb_query": "kb",
+        "kb_explain": "KB apply(condition)/reference(@REV); split pinned refs.",
     }
 )
 _KB_PROP_DESCRIPTIONS: Mapping[str, Mapping[str, str]] = MappingProxyType(
@@ -724,7 +766,11 @@ def _build_kb_tool_schemas() -> tuple[dict[str, Any], ...]:
             item["description"] = _KB_DESCRIPTIONS[name]
         props = item.get("inputSchema", {}).get("properties", {})
         if isinstance(props, dict):
-            props["intent"].pop("type")
+            props["intent"].pop("type", None)
+            if isinstance(props.get("mode"), dict):
+                props["mode"].pop("type", None)
+            if name == "kb_query" and isinstance(props.get("conditions"), dict):
+                props["conditions"].pop("type", None)
             if isinstance(props.get("token_budget"), dict):
                 props["token_budget"]["minimum"] = _KB_TOKEN_BUDGET_MINIMUM
             for prop_key, prop_desc in _KB_PROP_DESCRIPTIONS.get(name, {}).items():
@@ -735,14 +781,14 @@ def _build_kb_tool_schemas() -> tuple[dict[str, Any], ...]:
 
 
 _WORKFLOW_ACTIONS: tuple[str, ...] = ("start", "status", "list", "resume", "inspect", "reconcile", "abort")
-_WORKFLOW_NAMES: tuple[str, ...] = ("profile-capture", "calibrate-stack", "model-ceiling", "model-advisor")
+_WORKFLOW_NAMES: tuple[str, ...] = ("profile-capture", "calibrate-stack", "model-ceiling", "model-advisor", "sim")
 
 
 def _workflow_tool_schema() -> dict[str, Any]:
     """Opt-in `--surface workflow` tool schema (<= 450 B serialized tools/list envelope)."""
     return _tool(
         "mindie_workflow",
-        "`mindie workflow <cmd> --schema`",
+        "mindie workflow --schema",
         {
             "action": _enum(_WORKFLOW_ACTIONS),
             "workflow": _enum(_WORKFLOW_NAMES),
@@ -1210,7 +1256,7 @@ def lookup_repair_hint(
             field=offending_key,
             problem="unknown_property",
             expected="<omit>",
-            suggestion=f"Remove unknown parameter {offending_key!r} (additionalProperties is false).",
+            suggestion=f"Remove {offending_key!r}.",
         ),
     )
 
@@ -1259,63 +1305,68 @@ def _validate_value(
     canonical_op: str,
     family: AdapterFamily,
 ) -> None:
-    expected_type = prop_schema.get("type")
+    expected_type = prop_schema.get("type") or _IMPLICIT_FIELD_TYPES.get(field_name)
     if expected_type is not None and not _matches_json_type(val, expected_type):
         raise AdapterInputError(
-            f"Field {field_name!r} must have type {expected_type!r}",
+            f"{field_name!r} expects {expected_type!r}",
             error_code="invalid_argument",
             input_repair=InputRepairHint(
                 field=field_name,
                 problem="type_mismatch",
                 expected=str(expected_type),
-                suggestion=f"Provide {field_name!r} as {expected_type!r}.",
+                suggestion=f"Pass {field_name!r} as {expected_type!r}.",
             ),
         )
     allowed_enum = prop_schema.get("enum")
     if allowed_enum is not None and val not in allowed_enum:
         raise AdapterInputError(
-            f"Field {field_name!r} must be one of {allowed_enum!r}",
+            f"{field_name!r} not in {allowed_enum!r}",
             error_code="invalid_argument",
             input_repair=InputRepairHint(
                 field=field_name,
                 problem="invalid_enum",
                 expected="|".join(str(x) for x in allowed_enum),
-                suggestion=f"Use one of {allowed_enum!r} for {field_name!r}.",
+                suggestion=f"Use {allowed_enum!r}.",
             ),
         )
     min_len = prop_schema.get("minLength")
     if isinstance(min_len, int) and isinstance(val, str) and len(val) < min_len:
         raise AdapterInputError(
-            f"Field {field_name!r} must have length >= {min_len}",
+            f"{field_name!r} len < {min_len}",
             error_code="invalid_argument",
             input_repair=InputRepairHint(
                 field=field_name,
                 problem="too_short",
                 expected=f"len>={min_len}",
-                suggestion=f"Provide a non-empty string for {field_name!r}.",
+                suggestion=f"Pass non-empty {field_name!r}.",
             ),
         )
     if isinstance(val, list):
         min_items = prop_schema.get("minItems")
         if isinstance(min_items, int) and len(val) < min_items:
             raise AdapterInputError(
-                f"Field {field_name!r} must contain at least {min_items} item(s)",
+                f"{field_name!r} needs >={min_items} item",
                 error_code="invalid_argument",
                 input_repair=InputRepairHint(
                     field=field_name,
                     problem="too_few_items",
                     expected=f"len>={min_items}",
-                    suggestion=f"Provide at least {min_items} item(s) in {field_name!r}.",
+                    suggestion=f"Pass >={min_items} in {field_name!r}.",
                 ),
             )
         item_schema = prop_schema.get("items")
+        if item_schema is None:
+            if field_name == "edits":
+                item_schema = _EDITS_ITEM_SCHEMA
+            elif field_name in ("known_refs", "Includes", "Excludes", "Extensions"):
+                item_schema = _S
         if isinstance(item_schema, Mapping):
             for idx, item in enumerate(val):
                 item_name = f"{field_name}[{idx}]"
                 if item_schema.get("type") == "object":
                     if not isinstance(item, Mapping):
                         raise AdapterInputError(
-                            f"Field {item_name!r} must be an object",
+                            f"{item_name!r} expects object",
                             error_code="invalid_argument",
                         )
                     validate_tool_args(
@@ -1367,20 +1418,20 @@ def validate_tool_args(
         if key not in props:
             code, hint = lookup_repair_hint(canonical_op, key, family=family)
             raise AdapterInputError(
-                f"Unexpected parameter {key!r} on {canonical_op}",
+                f"Unknown {key!r} on {canonical_op}",
                 error_code=code,
                 input_repair=hint,
             )
     for req_key in input_schema.get("required", ()):
         if req_key not in args or args[req_key] is None:
             raise AdapterInputError(
-                f"Missing required parameter {req_key!r}",
+                f"Missing {req_key!r}",
                 error_code="invalid_argument",
                 input_repair=InputRepairHint(
                     field=req_key,
                     problem="missing_required",
                     expected=str(props.get(req_key, {}).get("type", "value")),
-                    suggestion=f"Provide required field {req_key!r}.",
+                    suggestion=f"Pass {req_key!r}.",
                 ),
             )
     for key, val in args.items():

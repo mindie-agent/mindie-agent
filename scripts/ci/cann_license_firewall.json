@@ -5,7 +5,7 @@
       "destination": "mindie_agent/profiler/capture/_cann9_capture_mspti.h",
       "origin_commit": "15ecc58d50612d2bbac81b8d23acf89d3379c81f",
       "source_path": "mindie_profiler/_cann9_capture_mspti.h",
-      "sha256": "25b3e2debf1c640beee5f623dabff83ff230b207a62f3f18ca1642137c42a242",
+      "sha256": "e0a41286c28d778490af4282069c7f76339f2ea21cb4b42408ef6bfd9a86a38d",
       "license": "MulanPSL-2.0",
       "clearance": "L4 Appendix A authored native source"
     },
@@ -13,65 +13,73 @@
       "destination": "mindie_agent/profiler/capture/_cann9_capture_shim.c",
       "origin_commit": "15ecc58d50612d2bbac81b8d23acf89d3379c81f",
       "source_path": "mindie_profiler/_cann9_capture_shim.c",
-      "sha256": "b535be13268b1773d7052295dd9e9b4cd4022e0994df1a40bcce99eedfa6fc65",
+      "sha256": "6045e634de508cc3c257a1522e7ce11e02ef1c4111fac0710dd85ead79fb67fa",
       "license": "MulanPSL-2.0",
       "clearance": "L4 Appendix A authored native source"
     },
     {
       "destination": "mindie_agent/sim/prediction/runtime/_engine_accel.c",
-      "origin_commit": "b1a71d0c0a2e5e1be3e2420a1a6026729fd06d2c",
-      "source_path": "mindie_sim/prediction/runtime/_engine_accel.c",
-      "sha256": "2851038f1590957b55d0d71231ab838e43cae7248618549a915153e4d643ef45",
+      "origin_commit": "d8b4a0d906e45cd48986790fff03b0d0dd305727",
+      "source_path": "mindie_agent/sim/prediction/runtime/_engine_accel.c",
+      "sha256": "02189b8876184cdb215bbeb54c5927e90241bc979c53457f4a3affb9ac797649",
       "license": "MulanPSL-2.0",
-      "clearance": "L4 Appendix A authored native source"
+      "clearance": "P0 OSS CANN clean-room review of the C11 simulator arena and event queues"
     },
     {
       "destination": "mindie_agent/sim/prediction/runtime/_engine_accel_abi.h",
-      "origin_commit": "b1a71d0c0a2e5e1be3e2420a1a6026729fd06d2c",
-      "source_path": "mindie_sim/prediction/runtime/_engine_accel_abi.h",
-      "sha256": "42f609e1bd07398806bfe9319ed60cf1b4a8bfcaebeff9312043ef7940c1ff09",
+      "origin_commit": "e6aba68263f172a690efc0c53d4184f8b723bca1",
+      "source_path": "mindie_agent/sim/prediction/runtime/_engine_accel_abi.h",
+      "sha256": "d3b83fe539bda1e72bafafe128fbd5cd755d6a4b5b3ae5e5bff2be499610bcda",
       "license": "MulanPSL-2.0",
-      "clearance": "L4 Appendix A authored native source"
+      "clearance": "P0 OSS CANN clean-room review of the C11 simulator ABI and event execution"
     },
     {
       "destination": "mindie_agent/sim/prediction/runtime/_engine_accel_core.h",
-      "origin_commit": "b1a71d0c0a2e5e1be3e2420a1a6026729fd06d2c",
-      "source_path": "mindie_sim/prediction/runtime/_engine_accel_core.h",
-      "sha256": "142842b03303b35570b6fa3853afe96b864400d48bf53f9290727321d817acd1",
+      "origin_commit": "8b5691ed00e722796608eaeff63400c385b5844b",
+      "source_path": "mindie_agent/sim/prediction/runtime/_engine_accel_core.h",
+      "sha256": "95e3c2c7898a83790d0a5aee19d55a4fa64c0262014d805234b158f57900c436",
       "license": "MulanPSL-2.0",
-      "clearance": "L4 Appendix A authored native source"
+      "clearance": "P0 OSS CANN clean-room review of C11 simulator state and CPython math.fsum-compatible arithmetic"
     },
     {
       "destination": "mindie_agent/sim/prediction/runtime/_engine_accel_coupled.h",
-      "origin_commit": "b1a71d0c0a2e5e1be3e2420a1a6026729fd06d2c",
-      "source_path": "mindie_sim/prediction/runtime/_engine_accel_coupled.h",
-      "sha256": "b024eca34937f9d6f04d6f19ecfdf1d6853494eba42a08ec5e5fbb974a430030",
+      "origin_commit": "d8b4a0d906e45cd48986790fff03b0d0dd305727",
+      "source_path": "mindie_agent/sim/prediction/runtime/_engine_accel_coupled.h",
+      "sha256": "c462d7d8a0cfc933c4a85ecc4c564b1be79e72753252b7b524006afa97a139a6",
       "license": "MulanPSL-2.0",
-      "clearance": "L4 Appendix A authored native source"
+      "clearance": "P0 OSS CANN clean-room review of the C11 coupled resource solver"
+    },
+    {
+      "destination": "mindie_agent/sim/prediction/runtime/_engine_accel_matrix.h",
+      "origin_commit": "d8b4a0d906e45cd48986790fff03b0d0dd305727",
+      "source_path": "mindie_agent/sim/prediction/runtime/_engine_accel_matrix.h",
+      "sha256": "bdc172bb9ffefdd5c52a20f5544cf84c47ee0215418a4796f6a63c5af57f062c",
+      "license": "MulanPSL-2.0",
+      "clearance": "P0 OSS CANN clean-room review of C11 matrix tiling with compiler-assisted integer arithmetic"
     },
     {
       "destination": "mindie_agent/sim/prediction/runtime/_engine_accel_rates.h",
-      "origin_commit": "b1a71d0c0a2e5e1be3e2420a1a6026729fd06d2c",
-      "source_path": "mindie_sim/prediction/runtime/_engine_accel_rates.h",
-      "sha256": "bf858e292561fc0a871d07704aec90660e4ec45036bb2d2db9078245c84b7f5c",
+      "origin_commit": "d8b4a0d906e45cd48986790fff03b0d0dd305727",
+      "source_path": "mindie_agent/sim/prediction/runtime/_engine_accel_rates.h",
+      "sha256": "dfb2e6dc692f14baa0e463aee2f9831c9cc119d15b44d3c9087212bc76273592",
       "license": "MulanPSL-2.0",
-      "clearance": "L4 Appendix A authored native source"
+      "clearance": "P0 OSS CANN clean-room review of C11 resource rate calculations"
     },
     {
       "destination": "mindie_agent/sim/prediction/runtime/_engine_accel_submit.h",
-      "origin_commit": "b1a71d0c0a2e5e1be3e2420a1a6026729fd06d2c",
-      "source_path": "mindie_sim/prediction/runtime/_engine_accel_submit.h",
-      "sha256": "47039d2645495fb0816c3d5ffeb0dc7732d77d2f0559820d3e721e44831ca3f8",
+      "origin_commit": "8b5691ed00e722796608eaeff63400c385b5844b",
+      "source_path": "mindie_agent/sim/prediction/runtime/_engine_accel_submit.h",
+      "sha256": "b8a44ffea95fbbf912c34990a4445f8572266b750f68f0c37f67500e9a9297b8",
       "license": "MulanPSL-2.0",
-      "clearance": "L4 Appendix A authored native source"
+      "clearance": "P0 OSS CANN clean-room review of C11 simulator task validation and submission"
     },
     {
       "destination": "mindie_agent/sim/prediction/runtime/_engine_accel_terms.h",
-      "origin_commit": "b1a71d0c0a2e5e1be3e2420a1a6026729fd06d2c",
-      "source_path": "mindie_sim/prediction/runtime/_engine_accel_terms.h",
-      "sha256": "7a113ff757e0cd2e7abd79e99b328717cf623d38c269e4a8d44d3d359b9ab2b1",
+      "origin_commit": "d8b4a0d906e45cd48986790fff03b0d0dd305727",
+      "source_path": "mindie_agent/sim/prediction/runtime/_engine_accel_terms.h",
+      "sha256": "f5946197e8c708b5ff132e02bcd415c1e04d4d3bdae74a33cb63d10df8244fa0",
       "license": "MulanPSL-2.0",
-      "clearance": "L4 Appendix A authored native source"
+      "clearance": "P0 OSS CANN clean-room review of C11 capacity allocation and integration"
     },
     {
       "destination": "tests/sim/runtime/native/accel_sanitizer_handback.h",
@@ -160,6 +168,7 @@
     "mindie_agent/sim/prediction/runtime/_engine_accel_abi.h",
     "mindie_agent/sim/prediction/runtime/_engine_accel_core.h",
     "mindie_agent/sim/prediction/runtime/_engine_accel_coupled.h",
+    "mindie_agent/sim/prediction/runtime/_engine_accel_matrix.h",
     "mindie_agent/sim/prediction/runtime/_engine_accel_rates.h",
     "mindie_agent/sim/prediction/runtime/_engine_accel_submit.h",
     "mindie_agent/sim/prediction/runtime/_engine_accel_terms.h"

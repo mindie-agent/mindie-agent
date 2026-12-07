@@ -10,27 +10,62 @@
 
 """Constructive framework optimization over immutable rewrite plans.
 
-[Role] Propose local, collective, stream and prefetch interventions for replay
-  via forward ``fusion_witness`` discovery and one-way post-hoc ``abi_attribution``.
-[Invariants] Only a strictly faster full-occurrence, verified replay wins; zero
-  ``rewrite.algebra`` imports, zero ``.recipe`` substring matching, and zero
-  discovery-time ABI registry probing.
-[Timeouts & Locks] Trial counts bound search. The oracle owns replay deadlines.
+[Role] Explore fixed-placement rewrite compositions and rank their realized
+  goodput, tail risk, latency, and HBM headroom. Attribute ABI support after discovery.
+[Invariants] Full-occurrence verification gates every candidate. Retain a
+  non-regressing latency witness alongside the distributional incumbent.
+[Timeouts & Locks] The solve-wide controller charges realized replays and
+  propagates its deadline into the rewrite oracle.
 [Side-Effect Policy] Read-only scenario and plan handling through the rewrite oracle.
 """
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, fields, is_dataclass, replace
-from itertools import islice, zip_longest
-from math import gcd
-from typing import TYPE_CHECKING, Any, Literal
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
+from contextvars import ContextVar
+from dataclasses import dataclass, replace
+from gc import collect
+from itertools import islice, pairwise, zip_longest
+from math import gcd, isfinite
+from pathlib import Path
+from threading import Lock
+from time import monotonic
+from types import EllipsisType, MappingProxyType
+from typing import TYPE_CHECKING, Literal, TypeVar
 
+from mindie_agent.core import platform
+from mindie_agent.core.dfx_progress import _current_rss_mb
+from mindie_agent.core.observability import record_degraded
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
-from mindie_agent.sim.schema.abi import SocArch
-from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.datapath import datapath_for_die
+from mindie_agent.sim.ir.bindings import OccurrenceKey, ResolvedAbiCapability, ResolvedHardwareEnv
+from mindie_agent.sim.ir.ceiling_ir import CandidateScore, PlanOptimizerCallback
+from mindie_agent.sim.ir.leaf_linkage import CaptureEligibility, TensorPortContract
+from mindie_agent.sim.ir.leaf_program import (
+    LeafExecutionProgram,
+    MemoryFootprintDelta,
+    ResourceWorkTerms,
+)
+from mindie_agent.sim.ir.origin_receipt import EvaluatedOriginReceipt
+from mindie_agent.sim.ir.physical_plan import (
+    PhysicalKernelOp,
+    PhysicalKernelPlan,
+    SealedRegionProgram,
+    executable_port_bindings,
+)
+from mindie_agent.sim.ir.sla_ramp import SolveBudgetController, SolveCoverageReceipt
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, Metric, Slot
+from mindie_agent.sim.ir.workload_distribution import ProductionViabilityKind, WorkloadMode
+from mindie_agent.sim.prediction.runtime.engine import (
+    ACTIVE_DEADLINE_MONO,
+    check_active_deadline,
+)
+from mindie_agent.sim.rewrite.apply import ResolvedScenario
+from mindie_agent.sim.schema.common import ModelingError, SimulationDeadlineExceeded
+from mindie_agent.sim.schema.compute_peak_aliases import matrix_peak
+from mindie_agent.sim.schema.datapath import DatapathCapabilitySpec, datapath_for_die
+from mindie_agent.sim.schema.hardware import Device
+from mindie_agent.sim.schema.json_wire import WireEncoder, plain_json_object, project_json
+from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.physical_mechanisms import (
     MAIN_STREAM,
     StreamCoreBudget,
@@ -38,33 +73,66 @@ from mindie_agent.sim.schema.physical_mechanisms import (
     StreamLane,
     StreamPlan,
 )
-
-from .abi_attribution import (
-    UNKNOWN_SNAPSHOT_VERSION,
-    StageTransitionProvenance,
-    _extract_lowering_context,
-    _op_ids_from_edit,
-    _resolve_soc_arch_and_sku,
-    build_abi_query_key_for_boundary,
-    classify_abi_query,
+from mindie_agent.sim.schema.step import (
+    FusedPipelineDescriptor,
+    OpOccurrence,
+    OriginStepEvaluation,
+    OriginStepRow,
+    RankOps,
+    ReplayOptions,
+    StepEvaluation,
+    WorkUnit,
 )
+from mindie_agent.sim.schema.workload import RequestView
+from mindie_agent.sim.templates.fuse_region import (
+    ResidentRegion,
+    ResidentTransfer,
+    compile_private_l2_edge,
+    compile_resident_region,
+)
+from mindie_agent.sim.workload.viability import evaluate_feature_production_viability
+
+from .abi_attribution import StageTransitionProvenance, _op_ids_from_edit, tag_discovered_fusions
 from .dual_bound import (
     NS_PER_MS,
     DualSubgradientReport,
+    EventDagSpec,
+    OptimalityCertificate,
+    ResourceChoiceProgram,
     _atomic_ops,
-    _machine,
     _op_contract_key,
     _unique_ops,
 )
-from .fusion_witness import generate_forward_witness_candidates
+from .fusion_witness import (
+    GraphAlias,
+    WitnessCandidate,
+    _bind_witness_operation,
+    _candidate_operation_op_ids,
+    _resolve_witness_memory_context,
+    _WitnessCompileMemo,
+    _WitnessMemoryCache,
+    append_witness_operations,
+    generate_forward_witness_candidates,
+    materialize_candidate_workspace_grants,
+    recompute_witness_memory_receipt,
+)
 
 bind_stream_owners = CanonicalOriginSpine.bind_stream_owners
 lower_stream_edges = CanonicalOriginSpine.lower_stream_edges
 proportional_coupled_placement = CanonicalOriginSpine.proportional_coupled_placement
 
 if TYPE_CHECKING:
-    from mindie_agent.sim.rewrite.oracle import FullPlanEvaluation, ScenarioDossier
-    from mindie_agent.sim.rewrite.schema import RewritePlan
+    from mindie_agent.sim.rewrite.oracle import (
+        CandidateEvaluation,
+        FullPlanEvaluation,
+        ScenarioDossier,
+        ScenarioHandle,
+    )
+    from mindie_agent.sim.rewrite.schema import OpRef, RewriteOp, RewritePlan, StreamSchedule
+    from mindie_agent.sim.rewrite.verify import VerificationReceipt
+    from mindie_agent.sim.schema.stack import StackTrack
+
+_T = TypeVar("_T")
 
 DEFAULT_MAX_TRIALS = 24
 ORACLE_BATCH_SIZE = 8
@@ -72,17 +140,39 @@ REQUIRED_GATE_COUNT = 5
 _US_PER_SECOND = 1_000_000.0
 _MIN_STREAM_OVERLAP_SERVICE_US = 2.0
 _MAX_DIFF_WINNING_OPS = 4
-_DEFAULT_SHIPPING_STACK_PASSES: frozenset[str] = frozenset({
-    "mm_reduce_scatter_fusion",
-    "norm_quant_fusion",
+DEFAULT_BEAM_WIDTH = 8
+DEFAULT_BEAM_DEPTH = 3
+DEFAULT_BRANCH_WIDTH = 8
+DEFAULT_SOLVE_DEADLINE_MS = 30_000
+COMPARISON_STARTED_MONO: ContextVar[float | None] = ContextVar("mindie_sim_comparison_started_mono", default=None)
+_BYTES_PER_MIB = 1024**2
+_BYTES_PER_GIB = 1024**3
+_HOST_RESERVE_MIN_BYTES = int(2.5 * _BYTES_PER_GIB)
+_HOST_RESERVE_MAX_BYTES = 8 * _BYTES_PER_GIB
+_HOST_RESERVE_FRACTION = 0.15
+_MAX_PHYSICAL_CGROUP_BYTES = 1 << 60
+_MEMORY_CGROUPS = (
+    (Path("/sys/fs/cgroup/memory.max"), Path("/sys/fs/cgroup/memory.current")),
+    (Path("/sys/fs/cgroup/memory/memory.limit_in_bytes"), Path("/sys/fs/cgroup/memory/memory.usage_in_bytes")),
+)
+_TAIL_RISK_WEIGHT = 0.20
+_VIABILITY_RANK: Mapping[ProductionViabilityKind, int] = MappingProxyType({
+    "production_ready": 0,
+    "conditional_variable_length": 1,
+    "fixed_length_benchmark_only": 2,
 })
-FRAMEWORK_STAGES = (
-    "F1_local_k1", "F2_collective_dbo", "F3_stream_core", "F4_prefetch",
-)
 __all__ = (
-    "CandidateSearchStats", "CoreLatticePoint", "FrameworkSolveResult",
-    "generate_gcd_core_lattice", "solve_framework",
+    "BeamReplayBinding", "CandidateRejectionCount", "CandidateSearchStats", "CoreLatticePoint",
+    "EditImpact", "FrameworkSolveResult",
+    "FrameworkSolveBudget", "SolveBudgetController", "SolveBudgetExhausted", "SolveCoverageReceipt",
+    "generate_gcd_core_lattice", "inner_beam_key", "solve_framework",
 )
+
+
+@dataclass(frozen=True, slots=True)
+class CandidateRejectionCount:
+    reason: str
+    count: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,18 +183,27 @@ class CandidateSearchStats:
     generated_candidates: int = 0
     rejected_candidates: int = 0
     replayed_candidates: int = 0
-    rejection_reasons: tuple[tuple[str, int], ...] = ()
+    rejection_reasons: tuple[CandidateRejectionCount, ...] = ()
 
     def merge(self, other: CandidateSearchStats) -> CandidateSearchStats:
-        reasons = Counter(dict(self.rejection_reasons))
-        reasons.update(dict(other.rejection_reasons))
+        reasons = Counter({entry.reason: entry.count for entry in self.rejection_reasons})
+        reasons.update({entry.reason: entry.count for entry in other.rejection_reasons})
         return CandidateSearchStats(
             eligible_sites=self.eligible_sites + other.eligible_sites,
             generated_candidates=self.generated_candidates + other.generated_candidates,
             rejected_candidates=self.rejected_candidates + other.rejected_candidates,
             replayed_candidates=self.replayed_candidates + other.replayed_candidates,
-            rejection_reasons=tuple(sorted(reasons.items())),
+            rejection_reasons=tuple(CandidateRejectionCount(reason, count) for reason, count in sorted(reasons.items())),
         )
+
+    def wire_fields(self, encode: WireEncoder) -> JsonObject:
+        return {
+            "eligible_sites": encode(self.eligible_sites),
+            "generated_candidates": encode(self.generated_candidates),
+            "rejected_candidates": encode(self.rejected_candidates),
+            "replayed_candidates": encode(self.replayed_candidates),
+            "rejection_reasons": encode(tuple((entry.reason, entry.count) for entry in self.rejection_reasons)),
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,20 +212,50 @@ class CoreLatticePoint:
     isolation: Literal["disjoint", "shared_cap"]
     gcd_step: tuple[int, int]
 
+
+@dataclass(frozen=True, slots=True)
+class EditImpact:
+    edit_id: str
+    impact_ns: int
+
+    def __iter__(self) -> Iterator[str | int]:
+        # The ladder unpacks impacts when constructing its waterfall.
+        return iter((self.edit_id, self.impact_ns))
+
+
 @dataclass(frozen=True, slots=True)
 class FrameworkSolveResult:
+    """Ranked incumbent, non-regressing upper bound, and search coverage."""
+
     best_plan: RewritePlan
     best_eval: FullPlanEvaluation
     best_wall_ns: int
     seed_u_ns: int
     seed_m_ns: int
     stage_history: tuple[tuple[str, int, str], ...]
-    loo_impacts: tuple[tuple[str, int], ...]
+    loo_impacts: tuple[EditImpact, ...]
     tried_candidates: int
     search_stats: CandidateSearchStats = CandidateSearchStats()
     stage_provenance: tuple[StageTransitionProvenance, ...] = ()
+    coverage_receipt: SolveCoverageReceipt | None = None
+    upper_bound_plan: RewritePlan | None = None
+    upper_bound_eval: FullPlanEvaluation | None = None
 
-def _wave_points(counts, total, step=1):
+    @property
+    def error_code(self) -> str | None:
+        if self.coverage_receipt is None:
+            return None
+        if self.coverage_receipt.status != "complete":
+            return SolveBudgetExhausted.error_code
+        if self.coverage_receipt.unresolved_candidates:
+            return "SIM_UNRESOLVED_TAIL"
+        return None
+
+    @property
+    def exit_code(self) -> int:
+        return SolveBudgetExhausted.exit_code if self.error_code is not None else 0
+
+def _wave_points(counts: Sequence[int], total: int, step: int = 1) -> tuple[int, ...]:
     if not total or not step:
         return ()
     widths = tuple(range(step, total + 1, step))
@@ -157,14 +286,15 @@ def generate_gcd_core_lattice(
     if all(step):
         main_budgets.extend((aic, aic // step[0] * step[1])
                             for aic in reversed(_wave_points(tile_counts, aic_total, step[0])))
-    points = []
-    for isolation in ("disjoint", "shared_cap"):
-        def emit(budgets):
-            lanes = tuple(StreamLane(name, StreamCoreBudget(aic, aiv, isolation))
+    points: list[CoreLatticePoint] = []
+    isolations: tuple[Literal["disjoint", "shared_cap"], ...] = ("disjoint", "shared_cap")
+    for isolation in isolations:
+        def emit(budgets: Sequence[tuple[str, tuple[int, int]]], isolation: Literal["disjoint", "shared_cap"] = isolation) -> None:
+            lanes = tuple(StreamLane(name, StreamCoreBudget(Slot.of(aic), Slot.of(aiv), isolation))
                           for name, (aic, aiv) in budgets)
             points.append(CoreLatticePoint(lanes, isolation, step))
 
-        for aic, aiv in dict.fromkeys(main_budgets):
+        for aic, aiv in dict.fromkeys(main_budgets, True):
             main = (MAIN_STREAM, (aic, aiv))
             emit((main, ("comm", (0, 0))))
             if not include_three_stream or not aic:
@@ -176,61 +306,77 @@ def generate_gcd_core_lattice(
             if max_aiv:
                 aux.insert(0, (0, max_aiv))
             aux.extend((k * step[0], k * step[1]) for k in range(groups, 0, -1))
-            for sparse in dict.fromkeys(aux):
+            for sparse in dict.fromkeys(aux, True):
                 emit((main, ("csa", sparse), ("comm", (0, 0))))
     return tuple(points)
 
-def _field(record, *names):
+def _field(
+    record: ScenarioDossier | ScenarioHandle | FullPlanEvaluation | StepEvaluation,
+    *names: str,
+) -> ScenarioHandle | StepEvaluation | RewritePlan | VerificationReceipt | str:
+    """Read fields used by the ladder's compatibility entry points."""
+    from mindie_agent.sim.rewrite.oracle import FullPlanEvaluation, ScenarioDossier
+
     for name in names:
-        value = getattr(record, name, None)
-        if value is not None:
-            return value
+        match record:
+            case ScenarioDossier():
+                if name in {"handle", "scenario"}:
+                    return record.handle
+                if name in {"mainline_eval", "mainline"}:
+                    return record.mainline_eval
+                if name in {"unmerge_eval", "unmerge"}:
+                    return record.unmerge_eval
+                if name == "mainline_plan":
+                    return record.mainline_plan
+                if name == "unmerge_plan":
+                    return record.unmerge_plan
+            case FullPlanEvaluation():
+                if name in {"evaluation", "step_eval", "step"}:
+                    return record.step_eval
+                if name in {"verification", "receipt"}:
+                    return record.verification
+            case _:
+                if name in {"scenario_digest", "digest"}:
+                    return record.scenario_digest
     raise AttributeError(f"{type(record).__name__} must supply {names[0]}")
 
-def _resolved(dossier):
-    value = _field(dossier, "resolved", "resolved_scenario", "scenario", "handle")
-    return getattr(value, "resolved", getattr(value, "scenario", value))
 
-def _step(evaluation):
-    if hasattr(evaluation, "span_ms") and hasattr(evaluation, "operators"):
-        return evaluation
-    return _field(evaluation, "evaluation", "step_eval", "step")
+def _resolved(dossier: ScenarioDossier) -> ResolvedScenario:
+    return dossier.handle.scenario
 
-def _wall(evaluation):
-    wall = getattr(evaluation, "wall_ns", None)
-    if wall is None:
-        wall = getattr(evaluation, "estimated_wall_ns", None)
-    return wall if wall is not None else round(_step(evaluation).span_ms * NS_PER_MS)
 
-def _verification(evaluation):
-    return _field(evaluation, "verification", "receipt")
+def _step(evaluation: StepEvaluation | FullPlanEvaluation) -> StepEvaluation:
+    return evaluation if isinstance(evaluation, StepEvaluation) else evaluation.step_eval
 
-def _accepted(evaluation):
+
+def _wall(evaluation: StepEvaluation | FullPlanEvaluation | CandidateEvaluation) -> int:
+    from mindie_agent.sim.rewrite.oracle import CandidateEvaluation
+
+    if isinstance(evaluation, StepEvaluation):
+        return round(evaluation.span_ms * NS_PER_MS)
+    if isinstance(evaluation, CandidateEvaluation):
+        if evaluation.estimated_wall_ns is None:
+            raise AttributeError("candidate evaluation must supply estimated wall time")
+        return evaluation.estimated_wall_ns
+    return evaluation.wall_ns
+
+
+def _verification(evaluation: FullPlanEvaluation) -> VerificationReceipt:
+    return evaluation.verification
+
+
+def _accepted(evaluation: FullPlanEvaluation) -> bool:
     receipt = _verification(evaluation)
-    gates = _field(receipt, "gates", "gate_receipts")
-    if hasattr(gates, "values"):
-        gates = gates.values()
-    gates = tuple(gates)
-    return (len(gates) == REQUIRED_GATE_COUNT
-            and all(_field(gate, "passed", "ok") for gate in gates)
-            and getattr(receipt, "scope", "full") == "full")
+    return receipt.scope == "full" and len(receipt.gates) == REQUIRED_GATE_COUNT and receipt.passed
 
 
-def _operation_dependencies(operation):
-    from mindie_agent.sim.rewrite.schema import KernelBoundary, OpRef, PortRef
+def _operation_dependencies(operation: RewriteOp | EllipsisType) -> tuple[str, ...]:
+    if isinstance(operation, EllipsisType):
+        raise ModelingError("rewrite_edit_operation_required")
+    return _bind_witness_operation(operation, None, substitute=False)[1]
 
-    def visit(value):
-        if isinstance(value, OpRef):
-            return (value.id,) if value.kind == "result_of" else ()
-        if isinstance(value, tuple):
-            return tuple(dict.fromkeys(dep for item in value for dep in visit(item)))
-        if is_dataclass(value) and (value is operation or isinstance(value, (PortRef, KernelBoundary))):
-            return visit(tuple(getattr(value, field.name) for field in fields(value)))
-        return ()
 
-    return visit(operation)
-
-def _without_edit(plan, edit_id):
+def _without_edit(plan: RewritePlan, edit_id: str) -> RewritePlan:
     dependencies = {edit.edit_id: set(edit.after + _operation_dependencies(edit.operation))
                     for edit in plan.edits}
     remove = {edit_id}
@@ -240,7 +386,7 @@ def _without_edit(plan, edit_id):
             return replace(plan, edits=tuple(edit for edit in plan.edits if edit.edit_id not in remove))
         remove.update(dependents)
 
-def _with_operations(plan, stage, operations):
+def _with_operations(plan: RewritePlan, stage: str, operations: Iterable[RewriteOp]) -> RewritePlan:
     from mindie_agent.sim.rewrite.schema import Edit
 
     edits = list(plan.edits)
@@ -258,13 +404,20 @@ def _with_operations(plan, stage, operations):
     return replace(plan, edits=tuple(edits))
 
 class _TrialSearch:
-    def __init__(self, dossier, max_trials, *, dual_program=None, event_dag=None, dual_certificate=None):
+    def __init__(
+        self, dossier: ScenarioDossier, max_trials: int, *,
+        dual_program: ResourceChoiceProgram | None = None, event_dag: EventDagSpec | None = None,
+        dual_certificate: OptimalityCertificate | None = None, deadline_mono: float | None = None,
+    ) -> None:
         from mindie_agent.sim.rewrite.oracle import EvalBudget
 
-        self.handle = _field(dossier, "handle", "scenario")
-        self.budget = getattr(dossier, "budget", None) or EvalBudget()
-        self.options = dict(dual_program=dual_program, event_dag=event_dag,
-                            dual_certificate=dual_certificate)
+        self.handle = dossier.handle
+        budget = EvalBudget()
+        self.budget = replace(budget, deadline_mono=_evaluation_deadline(budget.deadline_mono, deadline_mono))
+        self.dual_program = dual_program
+        self.event_dag = event_dag
+        self.dual_certificate = dual_certificate
+        self._incumbent: tuple[RewritePlan, FullPlanEvaluation] | None = None
         self.remaining = max(0, max_trials)
         self.tried = 0
         self.eligible_sites = 0
@@ -272,10 +425,10 @@ class _TrialSearch:
         self.rejected = 0
         self.replayed = 0
         self.rejection_reasons: Counter[str] = Counter()
-        self.history = []
+        self.history: list[tuple[str, int, str]] = []
         self.provenance: list[StageTransitionProvenance] = []
-        self.seen = set()
-        self.frontier = {}
+        self.seen: set[str] = set()
+        self.frontier: dict[str, tuple[RewritePlan, FullPlanEvaluation]] = {}
 
     def stats(self) -> CandidateSearchStats:
         return CandidateSearchStats(
@@ -283,43 +436,79 @@ class _TrialSearch:
             generated_candidates=self.generated,
             rejected_candidates=self.rejected,
             replayed_candidates=self.replayed,
-            rejection_reasons=tuple(sorted(self.rejection_reasons.items())),
+            rejection_reasons=tuple(
+                CandidateRejectionCount(reason, count) for reason, count in sorted(self.rejection_reasons.items())
+            ),
         )
 
     def note_eligible(self, count: int) -> None:
         self.eligible_sites += max(0, int(count))
 
-    def finalize(self, plan):
-        from mindie_agent.sim.rewrite.oracle import finalize_plan
-        if getattr(self, "best_plan", None) == plan:
-            return self.best_eval
-        handle_base = getattr(getattr(self.handle, "scenario", None), "base_graph_sha256", None)
-        options = self.options if (handle_base is None or plan.base_graph_sha256 == handle_base) else {}
-        return finalize_plan(self.handle, plan, budget=self.budget, **options)
+    def expired(self) -> bool:
+        deadline = self.budget.deadline_mono
+        return deadline is not None and monotonic() >= deadline
 
-    def seed(self, plan, evaluation):
+    @property
+    def best_plan(self) -> RewritePlan:
+        if self._incumbent is None:
+            raise ModelingError("framework_incumbent_required")
+        return self._incumbent[0]
+
+    @property
+    def best_eval(self) -> FullPlanEvaluation:
+        if self._incumbent is None:
+            raise ModelingError("framework_incumbent_required")
+        return self._incumbent[1]
+
+    def finalize(self, plan: RewritePlan) -> FullPlanEvaluation:
+        from mindie_agent.sim.rewrite.oracle import finalize_plan
+        if self._incumbent is not None and self._incumbent[0] == plan:
+            return self._incumbent[1]
+        same_base = plan.base_graph_sha256 == self.handle.scenario.base_graph_sha256
+        try:
+            return finalize_plan(
+                self.handle, plan, budget=self.budget,
+                dual_program=self.dual_program if same_base else None,
+                event_dag=self.event_dag if same_base else None,
+                dual_certificate=self.dual_certificate if same_base else None,
+            )
+        finally:
+            # The search owns its frontier. The oracle memo must not keep a
+            # second copy of every full replay alive after frontier selection.
+            with self.handle._cache_lock:
+                self.handle._finalized.clear()
+            _reclaim_evaluation_memory()
+
+    def seed(self, plan: RewritePlan, evaluation: FullPlanEvaluation) -> None:
         from mindie_agent.sim.rewrite.schema import plan_sha256
 
-        self.best_plan, self.best_eval = plan, evaluation
+        self._incumbent = plan, evaluation
         self.seen.add(plan_sha256(plan))
         self.frontier[plan.base_graph_sha256] = (plan, evaluation)
 
-    def try_finalize(self, plan):
+    def try_finalize(self, plan: RewritePlan) -> FullPlanEvaluation | None:
         from mindie_agent.sim.rewrite.verify import SoundnessInversionError
 
         try:
             return self.finalize(plan)
         except SoundnessInversionError:
             raise
+        except TimeoutError as exc:
+            if not self.expired():
+                raise
+            record_degraded("SIM_REWRITE_REPLAY_DEADLINE", str(exc), component="sim.optimization",
+                            fallback_used="retained_parent")
+            self.rejection_reasons["rewrite_oracle_deadline"] += 1
+            return None
         except ModelingError as exc:
             self.rejection_reasons[str(exc).partition(":")[0] or "modeling_error"] += 1
             return None
 
-    def compare(self, plans, limit):
+    def compare(self, plans: Iterable[RewritePlan], limit: int) -> None:
         from mindie_agent.sim.rewrite.oracle import evaluate_rewrites
         from mindie_agent.sim.rewrite.schema import StreamSchedule, plan_sha256
 
-        def unique():
+        def unique() -> Iterator[RewritePlan]:
             for plan in plans:
                 digest = plan_sha256(plan)
                 if digest not in self.seen:
@@ -328,32 +517,40 @@ class _TrialSearch:
                     yield plan
 
         pending = unique()
-        while limit > 0 and self.remaining > 0:
+        while limit > 0 and self.remaining > 0 and not self.expired():
             batch = tuple(islice(pending, min(limit, self.remaining, self.budget.max_candidates, ORACLE_BATCH_SIZE)))
             if not batch:
                 return
             limit -= len(batch)
             self.remaining -= len(batch)
             self.tried += len(batch)
-            screened = evaluate_rewrites(self.handle, batch, budget=self.budget)
-            evaluations = tuple(_field(screened, "candidates", "evaluations", "results"))
+            evaluations: list[CandidateEvaluation] = []
+            try:
+                for plan in batch:
+                    screened = evaluate_rewrites(self.handle, (plan,), budget=self.budget)
+                    evaluations.extend(screened.results)
+                    with self.handle._cache_lock:
+                        self.handle._layer_cache.clear()
+            finally:
+                _reclaim_evaluation_memory()
             if len(evaluations) != len(batch):
                 raise ValueError("oracle did not return one result per candidate")
             ranked = []
-            for plan, estimate in zip(batch, evaluations):
-                if getattr(estimate, "accepted", True) is False:
+            for plan, estimate in zip(batch, evaluations, strict=True):
+                if not estimate.accepted:
                     self.rejected += 1
-                    reason = str(getattr(estimate, "reason", "") or getattr(estimate, "status", "rejected"))
+                    reason = estimate.reason or estimate.status
                     self.rejection_reasons[reason.partition(":")[0] or "rejected"] += 1
                     continue
-                try:
-                    estimated_wall = _wall(estimate)
-                except AttributeError:
+                estimated_wall = estimate.estimated_wall_ns
+                if estimated_wall is None:
                     self.rejected += 1
                     self.rejection_reasons["missing_wall_estimate"] += 1
                     continue
                 ranked.append((estimated_wall, plan_sha256(plan), plan))
             for estimated_wall, _, plan in sorted(ranked):
+                if self.expired():
+                    return
                 base_entry = self.frontier.get(plan.base_graph_sha256)
                 base_wall = _wall(base_entry[1]) if base_entry is not None else _wall(self.best_eval)
                 if (
@@ -378,17 +575,18 @@ class _TrialSearch:
                         self.rejection_reasons["finalize_gate_failed"] += 1
                     else:
                         self.rejection_reasons["finalize_error"] += 1
+                del result
 
     def _build_transition_provenance(
         self,
         stage_id: str,
         *,
         before_ns: int,
-        before_plan,
-        before_eval,
+        before_plan: RewritePlan,
+        before_eval: FullPlanEvaluation | StepEvaluation,
         after_ns: int,
-        after_plan,
-        after_eval,
+        after_plan: RewritePlan,
+        after_eval: FullPlanEvaluation,
         explicit_kind: str = "",
     ) -> StageTransitionProvenance:
         from mindie_agent.sim.rewrite.schema import FuseRegion, SelectTemplate, plan_sha256
@@ -405,7 +603,7 @@ class _TrialSearch:
             if isinstance(edit.operation, SelectTemplate):
                 winning_abi_id = edit.operation.template_id
                 break
-        op_ids = tuple(dict.fromkeys(oid for edit in added_edits for oid in _op_ids_from_edit(edit)))
+        op_ids = tuple(dict.fromkeys((oid for edit in added_edits for oid in _op_ids_from_edit(edit)), True))
         kind = explicit_kind
         if not kind:
             if added_edits:
@@ -429,7 +627,10 @@ class _TrialSearch:
             winning_abi_id=winning_abi_id,
         )
 
-    def record_seed_transition(self, stage_id: str, *, before_ns: int, before_plan, before_eval, transition_kind: str) -> None:
+    def record_seed_transition(
+        self, stage_id: str, *, before_ns: int, before_plan: RewritePlan,
+        before_eval: FullPlanEvaluation | StepEvaluation, transition_kind: str,
+    ) -> None:
         from mindie_agent.sim.rewrite.schema import plan_sha256
 
         after_ns = _wall(self.best_eval)
@@ -447,7 +648,7 @@ class _TrialSearch:
             )
         )
 
-    def stage(self, stage_id, plans, limit):
+    def stage(self, stage_id: str, plans: Iterable[RewritePlan], limit: int) -> None:
         from mindie_agent.sim.rewrite.schema import plan_sha256
 
         before_plan, before_eval, before_ns = self.best_plan, self.best_eval, _wall(self.best_eval)
@@ -466,9 +667,11 @@ class _TrialSearch:
             )
         )
 
-    def loo(self, plan, wall_ns, limit, *, consider=False):
+    def loo(self, plan: RewritePlan, wall_ns: int, limit: int, *, consider: bool = False) -> tuple[tuple[str, int], ...]:
         impacts = []
         for edit in islice(plan.edits, min(limit, self.remaining)):
+            if self.expired():
+                break
             reduced = _without_edit(plan, edit.edit_id)
             self.remaining -= 1
             self.tried += 1
@@ -477,53 +680,40 @@ class _TrialSearch:
                 impacts.append((edit.edit_id, _wall(result) - wall_ns))
                 if consider and _wall(result) < _wall(self.best_eval):
                     self.seed(reduced, result)
+            del result
         return tuple(impacts)
 
-def _seed_plans(dossier):
-    from mindie_agent.sim.rewrite.schema import empty_plan
-
-    mainline = _field(dossier, "mainline_plan")
-    unmerge = getattr(dossier, "unmerge_plan", None)
-    if unmerge is None:
-        unmerge = empty_plan(base_graph_sha256=mainline.base_graph_sha256,
-                             framing_sha256=mainline.framing_sha256)
-    return unmerge, mainline
+def _seed_plans(dossier: ScenarioDossier) -> tuple[RewritePlan, RewritePlan]:
+    return dossier.unmerge_plan, dossier.mainline_plan
 
 
-def _search_bases(dossier, search):
-    from mindie_agent.sim.rewrite.oracle import ScenarioHandle, _baseline
+def _search_bases(dossier: ScenarioDossier, search: _TrialSearch) -> Iterator[tuple[RewritePlan, ResolvedScenario]]:
+    from mindie_agent.sim.rewrite.oracle import _baseline
 
-    seen = []
+    seen: set[RewritePlan] = set()
     for seed in (search.best_plan, *_seed_plans(dossier)):
-        plan, _ = search.frontier.get(seed.base_graph_sha256, (seed, None))
-        if plan in seen:
-            continue
-        seen.append(plan)
-        scenario = (_baseline(search.handle, plan).scenario
-                    if isinstance(search.handle, ScenarioHandle) else _resolved(dossier))
-        yield plan, scenario
+        entry = search.frontier.get(seed.base_graph_sha256)
+        plan = seed if entry is None else entry[0]
+        if plan not in seen:
+            seen.add(plan)
+            yield plan, _baseline(search.handle, plan).scenario
 
 
-def _interleave(proposals):
+def _interleave(proposals: Iterable[Iterable[_T]]) -> Iterator[_T]:
     return (plan for wave in zip_longest(*proposals) for plan in wave if plan is not None)
 
-def _scenario_lowering_plan(scenario):
-    for owner in (scenario, getattr(scenario, "mainline_step", None), getattr(scenario, "atomic_step", None)):
-        plan = getattr(owner, "stack_lowering_plan", None)
-        if plan is not None:
-            return plan
-    return None
 
-
-def _diff_winning_ops(before_eval, after_eval) -> tuple[str, ...]:
+def _diff_winning_ops(
+    before_eval: FullPlanEvaluation | StepEvaluation, after_eval: FullPlanEvaluation,
+) -> tuple[str, ...]:
     """Identify op IDs with at least one occurrence whose isolated duration strictly dropped."""
     before_step, after_step = _step(before_eval), _step(after_eval)
-    b_dur: dict[object, float] = defaultdict(float)
-    a_dur: dict[object, float] = defaultdict(float)
+    b_dur: dict[OpOccurrence, float] = defaultdict(float)
+    a_dur: dict[OpOccurrence, float] = defaultdict(float)
     for row in before_step.operators:
-        b_dur[row.occurrence] += max(0.0, float(row.isolated_ms or 0.0))
+        b_dur[row.occurrence] += max(0.0, float((row.isolated_ms.value if row.isolated_ms.status == "present" else None) or 0.0))
     for row in after_step.operators:
-        a_dur[row.occurrence] += max(0.0, float(row.isolated_ms or 0.0))
+        a_dur[row.occurrence] += max(0.0, float((row.isolated_ms.value if row.isolated_ms.status == "present" else None) or 0.0))
     drop_by_op: dict[str, float] = defaultdict(float)
     for occ, b_ms in b_dur.items():
         delta = b_ms - a_dur.get(occ, 0.0)
@@ -531,212 +721,11 @@ def _diff_winning_ops(before_eval, after_eval) -> tuple[str, ...]:
             drop_by_op[occ.op_id] += delta
     if not drop_by_op:
         return ()
-    drops = sorted(
-        ((delta, oid) for oid, delta in drop_by_op.items()),
-        key=lambda item: (-item[0], item[1]),
-    )
+    drops = sorted((-delta, oid) for oid, delta in drop_by_op.items())
     return tuple(oid for _, oid in drops[:_MAX_DIFF_WINNING_OPS])
 
 
-def _admit_framework_fuse_region(
-    region,
-    *,
-    scenario,
-    ops_by_id: Mapping[str, object],
-    soc_arch: SocArch,
-    sku_id: str,
-    stack_version: str,
-    eff_track,
-    allowed_classes: frozenset[str],
-    enabled_passes: frozenset[str],
-    manifest_bindings: tuple,
-    shipping_bindings: tuple,
-    abi_registry,
-):
-    """Post-hoc one-way read-only ABI admission for one forward-discovered ``FuseRegion``."""
-    if not region.kernel_boundaries or not region.kernel_boundaries[0].abi_id:
-        return None
-    if any(str(ref.id).startswith("rewrite:") for ref in region.members):
-        return None
-    atom_refs = tuple(ref for ref in region.members if ref.kind == "atom")
-    member_ops = tuple(ops_by_id[ref.id] for ref in atom_refs if ref.id in ops_by_id)
-    if not member_ops or len(member_ops) != len(atom_refs):
-        return None
-    abi_id = region.kernel_boundaries[0].abi_id
-    query = build_abi_query_key_for_boundary(
-        soc_arch=soc_arch,
-        sku_id=sku_id,
-        stack_version=stack_version,
-        abi_id=abi_id,
-        target_ops=member_ops,  # type: ignore[arg-type]
-        scenario=scenario,
-        pr_track=eff_track,
-        enabled_passes=enabled_passes,
-    )
-    category, _, detail = classify_abi_query(
-        query,
-        abi_registry=abi_registry,
-        shipping_bindings=shipping_bindings,
-        manifest_bindings=manifest_bindings,
-    )
-    admitted_tier: Literal["K1_shipping", "K1_proposed_pr"] | None = None
-    if (
-        "shipping" in allowed_classes
-        and category in {"tune", "framework_integration"}
-        and detail.startswith("admitted_shipping_")
-    ):
-        admitted_tier = "K1_shipping"
-    elif (
-        "proposed_pr" in allowed_classes
-        and eff_track in {"proposed", "target"}
-        and category == "framework_integration"
-        and detail.startswith("admitted_proposed_pr:")
-    ):
-        admitted_tier = "K1_proposed_pr"
-    if admitted_tier is None:
-        return None
-    return replace(
-        region,
-        fusion_tier=admitted_tier,
-        abi_verdict=None,
-        abi_query_digest=query.canonical_digest(),
-    )
-
-
-def _local_operations(
-    scenario,
-    ops,
-    mainline,
-    *,
-    track_override: str | None,
-    bottleneck_ops: Mapping[str, float],
-):
-    from mindie_agent.sim.backends.abi_registry import default_abi_registry
-    from mindie_agent.sim.rewrite.schema import FuseRegion, HoistOrDeduplicate, OpRef
-
-    groups = defaultdict(list)
-    if track_override != "proposed":
-        for op in ops:
-            meta = dict(op.metadata)
-            targets = (OpRef("atom", op.op_id),)
-            key = _op_contract_key(op, meta)
-            if key is not None:
-                groups[key].extend(targets)
-            if meta.get("load_time"):
-                yield HoistOrDeduplicate(targets, "load_time")
-            if meta.get("device_group_list_elide_d2h"):
-                yield HoistOrDeduplicate(targets, "device_group_list_elide_d2h")
-        for targets in groups.values():
-            if len(targets) > 1:
-                yield HoistOrDeduplicate(tuple(targets), "intra_step")
-
-    lowering_plan = _scenario_lowering_plan(scenario)
-    eff_track, enabled_passes, manifest_bindings = _extract_lowering_context(scenario)
-    if track_override == "shipping":
-        allowed_classes = frozenset({"shipping"})
-        eff_track = "shipping"
-        manifest_bindings = ()
-    elif track_override == "proposed":
-        allowed_classes = frozenset({"proposed_pr"})
-        eff_track = "proposed"
-    else:
-        allowed_classes = (
-            lowering_plan.allowed_rewrite_classes
-            if lowering_plan is not None
-            else frozenset({"shipping"})
-        )
-    if eff_track == "eager":
-        return
-    if "shipping" not in allowed_classes and not manifest_bindings and not mainline.edits:
-        return
-    if not enabled_passes:
-        enabled_passes = _DEFAULT_SHIPPING_STACK_PASSES
-
-    candidate_regions: list[FuseRegion] = [
-        edit.operation
-        for edit in mainline.edits
-        if not edit.after
-        and not _operation_dependencies(edit.operation)
-        and isinstance(edit.operation, FuseRegion)
-    ]
-    devices = getattr(_machine(scenario), "dies", ())
-    paths = tuple(datapath_for_die(device) for device in devices)
-    if paths:
-        fw_cands, _ = generate_forward_witness_candidates(
-            scenario,
-            datapath=paths[0],
-            aic_budget=min(p.aic_count for p in paths),
-            aiv_budget=min(p.aiv_count for p in paths),
-            bottleneck_ops=bottleneck_ops,
-        )
-        for cand in fw_cands:
-            if len(cand.operations) == 1 and isinstance(cand.operations[0], FuseRegion):
-                candidate_regions.append(cand.operations[0])
-    if not candidate_regions:
-        return
-
-    soc_arch, sku_id = _resolve_soc_arch_and_sku(scenario)
-    if soc_arch is None:
-        return
-    abi_registry = default_abi_registry()
-    stack_version = (
-        abi_registry.get_snapshot(soc_arch).stack_or_cann_version
-        if soc_arch in abi_registry.archs
-        else UNKNOWN_SNAPSHOT_VERSION
-    )
-    ops_by_id = {op.op_id: op for op in ops}
-    shipping_bindings = tuple(op.kernel_binding for op in ops if op.kernel_binding is not None)
-    yielded_keys: set[tuple[str, tuple[str, ...]]] = set()
-    for region in candidate_regions:
-        if not region.kernel_boundaries or not region.kernel_boundaries[0].abi_id:
-            continue
-        key = (region.kernel_boundaries[0].abi_id, tuple(ref.id for ref in region.members))
-        if key in yielded_keys:
-            continue
-        admitted = _admit_framework_fuse_region(
-            region,
-            scenario=scenario,
-            ops_by_id=ops_by_id,
-            soc_arch=soc_arch,
-            sku_id=sku_id,
-            stack_version=stack_version,
-            eff_track=eff_track,
-            allowed_classes=allowed_classes,
-            enabled_passes=enabled_passes,
-            manifest_bindings=manifest_bindings,
-            shipping_bindings=shipping_bindings,
-            abi_registry=abi_registry,
-        )
-        if admitted is not None:
-            yielded_keys.add(key)
-            yield admitted
-
-def _collective_operations(ops, dual_report):
-    from mindie_agent.sim.rewrite.schema import CollectiveTransform, OpRef, PipelineTiles
-
-    links = () if dual_report is None else tuple(
-        name.removeprefix("link:").split("@", 1)[0]
-        for name, weight in zip(dual_report.resource_names, dual_report.weights)
-        if weight > 0 and name.startswith("link:")
-    )
-    by_priority = []
-    dbo = []
-    for op in ops:
-        meta = dict(op.metadata)
-        ref = OpRef("atom", op.op_id)
-        for mode, route in meta.get("collective_transforms", ()):
-            by_priority.append((route not in links, op.op_id, mode, route,
-                                CollectiveTransform(ref, mode, route)))
-        tile = meta.get("dbo_tile_spec", meta.get("tile_pipeline_spec"))
-        if op.family in {"grouped_gemm", "grouped_moe", "mc2"}:
-            dbo.append(PipelineTiles(ref, tile, cohort_split="dbo_2cohort"))
-    ranked = sorted(by_priority, key=lambda entry: entry[:-1])
-    yield from (entry[-1] for entry in ranked if not entry[0])
-    yield from dbo[:1]
-    yield from (entry[-1] for entry in ranked if entry[0])
-    yield from dbo[1:]
-
-def _ancestor_bitmasks(ops):
+def _ancestor_bitmasks(ops: Sequence[OpSpec]) -> tuple[dict[str, int], dict[str, int]]:
     """Compute exact transitive ancestor bitmasks over ``ops`` in O(V + E)."""
     by_id = {op.op_id: op for op in ops}
     bit = {op.op_id: 1 << idx for idx, op in enumerate(ops)}
@@ -766,14 +755,18 @@ def _ancestor_bitmasks(ops):
     return bit, anc
 
 
-def _independent(left, right, by_id, *, bit=None, anc=None):
+def _independent(
+    left: OpSpec, right: OpSpec, by_id: Mapping[str, OpSpec], *,
+    bit: Mapping[str, int] | None = None, anc: Mapping[str, int] | None = None,
+) -> bool:
     if left.stage != right.stage:
         return False
     if bit is not None and anc is not None:
         lid, rid = left.op_id, right.op_id
         return not ((anc[rid] & bit[lid]) or (anc[lid] & bit[rid]))
     for source, target in ((left, right), (right, left)):
-        pending, visited = list(target.deps), set()
+        pending = list(target.deps)
+        visited: set[str] = set()
         while pending:
             op_id = pending.pop()
             if op_id == source.op_id:
@@ -783,67 +776,64 @@ def _independent(left, right, by_id, *, bit=None, anc=None):
                 pending.extend(by_id[op_id].deps)
     return True
 
-def _op_service_us(op, devices) -> float:
-    """Estimate active physical service duration (us) from declared die rates and peaks."""
+def _op_service_us(op: OpSpec, devices: Sequence[Device]) -> float:
+    """Resolve every used pipe on each physical participant and take the critical die."""
     if not devices:
-        return 0.0
-    device = devices[0]
-    rates = dict(getattr(device, "rates", ()) or ())
+        raise ModelingError(f"framework_service_placement_required:{op.op_id}")
+    matrix_entries = (
+        tuple((item.dtype.value, item.flops) for item in op.matrix_flops_typed)
+        or op.matrix_flops or (((op.dtype, op.flops),) if op.flops else ())
+    )
+    read_pipe = op.execution.memory.read_pipe.text_or().strip().lower()
+    if not read_pipe:
+        read_pipe = "aic" if matrix_entries and not op.vector_ops else "aiv"
+    read_pipe = {"aic": "mte2_aic", "aiv": "mte2_aiv"}.get(read_pipe, read_pipe)
+    if op.mte2_bytes > 0 and read_pipe not in {"mte2", "mte2_aic", "mte2_aiv"}:
+        raise ModelingError(f"framework_service_read_pipe_invalid:{op.op_id}:{read_pipe}")
+    rewrite = op.execution.rewrite.value if op.execution.rewrite.present else None
+    read_uses: tuple[tuple[float, str], ...] = ((op.mte2_bytes, read_pipe),)
+    if rewrite is not None and (rewrite.fused_mte2_aic_bytes.present or rewrite.fused_mte2_aiv_bytes.present):
+        read_uses = ((rewrite.fused_mte2_aic_bytes.value_or(0.0), "mte2_aic"),
+                     (rewrite.fused_mte2_aiv_bytes.value_or(0.0), "mte2_aiv"))
+
+    def service(amount: float, rate: float, role: str, rank: int) -> float:
+        if amount <= 0:
+            return 0.0
+        if not isfinite(rate) or rate <= 0:
+            raise ModelingError(f"framework_service_rate_required:{op.op_id}:{rank}:{role}")
+        return amount / rate * _US_PER_SECOND
+
     best_us = 0.0
-    for amount, role in (
-        (float(getattr(op, "hbm_bytes", 0.0) or 0.0), "hbm"),
-        (float(getattr(op, "vector_ops", 0.0) or 0.0), "vector"),
-        (float(getattr(op, "mte3_bytes", 0.0) or 0.0), "mte3"),
-    ):
-        rate = float(rates.get(role, 0.0) or 0.0)
-        if amount > 0.0 and rate > 0.0:
-            best_us = max(best_us, amount / rate * _US_PER_SECOND)
-    mte2_bytes = float(getattr(op, "mte2_bytes", 0.0) or 0.0)
-    if mte2_bytes > 0.0:
-        read_pipe = str(dict(getattr(op, "metadata", ()) or ()).get("read_pipe") or "").strip().lower()
-        is_aic_read = (
-            read_pipe in {"aic", "mte2_aic"}
-            or (not read_pipe and bool(op.matrix_flops or op.flops) and not float(getattr(op, "vector_ops", 0.0) or 0.0))
+    for device in devices:
+        rates = dict(device.rates)
+        arch = Slot.of(device.compute_arch) if device.compute_arch is not None else Slot.empty()
+        cube_us = sum(
+            service(flops, matrix_peak(
+                dtype, device.compute_peaks, device.compute_peak_aliases, arch,
+                require_native=True,
+            ), f"cube:{dtype}", device.rank)
+            for dtype, flops in matrix_entries if flops > 0
         )
-        if is_aic_read:
-            mte2_rate = (
-                float(rates.get("mte2_aic", 0.0) or 0.0)
-                or float(rates.get("mte2", 0.0) or 0.0)
-                or float(rates.get("mte2_aiv", 0.0) or 0.0)
-            )
-        elif read_pipe in {"aiv", "mte2_aiv"}:
-            mte2_rate = (
-                float(rates.get("mte2_aiv", 0.0) or 0.0)
-                or float(rates.get("mte2", 0.0) or 0.0)
-                or float(rates.get("mte2_aic", 0.0) or 0.0)
-            )
-        else:
-            mte2_rate = (
-                float(rates.get("mte2_aiv", 0.0) or 0.0)
-                or float(rates.get("mte2", 0.0) or 0.0)
-                or float(rates.get("mte2_aic", 0.0) or 0.0)
-            )
-        if mte2_rate > 0.0:
-            best_us = max(best_us, mte2_bytes / mte2_rate * _US_PER_SECOND)
-    matrix_entries = op.matrix_flops or (((op.dtype, op.flops),) if op.flops else ())
-    if matrix_entries:
-        cube_us = 0.0
-        for dt, flops in matrix_entries:
-            amt = float(flops or 0.0)
-            if amt <= 0.0:
-                continue
-            try:
-                cube_us += amt / float(device.peak(str(dt or "bf16").lower())) * _US_PER_SECOND
-            except ModelingError:
-                try:
-                    cube_us += amt / float(device.cube_flops_per_s) * _US_PER_SECOND
-                except ModelingError:
-                    pass
-        best_us = max(best_us, cube_us)
+        pipe_uses = (
+            (op.hbm_bytes, "hbm"),
+            (op.vector_ops, "vector"),
+            (op.mte3_bytes, "mte3"),
+            *read_uses,
+            (op.quant.fixpipe_bytes.value_or(0.0), "fixpipe"),
+        )
+        pipe_us = max(
+            service(amount, rates.get(role, rates.get("mte2", 0.0) if role.startswith("mte2") else 0.0),
+                    role, device.rank)
+            for amount, role in pipe_uses
+        )
+        best_us = max(best_us, cube_us, pipe_us)
     return best_us
 
 
-def _fifo_concurrent_partners(target, partners, ops, idx_of, by_id, bit, anc):
+def _fifo_concurrent_partners(
+    target: OpSpec, partners: Sequence[OpSpec], ops: Sequence[OpSpec], idx_of: Mapping[str, int],
+    by_id: Mapping[str, OpSpec], bit: Mapping[str, int], anc: Mapping[str, int],
+) -> list[OpSpec]:
     """Return independent same-stage partners that sit strictly inside target's main-FIFO window."""
     tid = target.op_id
     t_stage = target.stage
@@ -860,8 +850,7 @@ def _fifo_concurrent_partners(target, partners, ops, idx_of, by_id, bit, anc):
             if j > p_max:
                 p_max = j
         elif anc[oid] & t_bit:
-            if j < s_min:
-                s_min = j
+            s_min = min(s_min, j)
     return [
         partner for partner in partners
         if partner.op_id != tid
@@ -871,28 +860,48 @@ def _fifo_concurrent_partners(target, partners, ops, idx_of, by_id, bit, anc):
     ]
 
 
-def _min_stream_service_us(paths) -> float:
+def _min_stream_service_us(paths: Sequence[tuple[int, DatapathCapabilitySpec]]) -> float:
     """Return the minimum active service (us) needed to exceed launch bubble and achieve real overlap."""
     launch_us = 0.0
     for _, path in paths:
-        stars = getattr(path, "stars_spec", None)
-        if stars is not None:
-            launch_us = max(
-                launch_us,
-                float(getattr(stars, "first_issue_us", 0.0) or 0.0)
-                + float(getattr(stars, "issue_interval_us", 0.0) or 0.0),
-            )
+        if path.stars_spec.present:
+            stars = path.stars_spec.value
+            launch_us = max(launch_us, stars.first_issue_us + stars.issue_interval_us)
     return max(launch_us, _MIN_STREAM_OVERLAP_SERVICE_US)
 
 
-def _stream_candidates(scenario, ops, op_refs=()):
+@dataclass(frozen=True, slots=True)
+class _StreamTarget:
+    op_id: str
+    lane: str
+    ref: OpRef
+
+
+@dataclass(frozen=True, slots=True)
+class _StreamAssignment:
+    lane_ids: frozenset[str]
+    events: tuple[StreamEvent, ...]
+    targets: tuple[_StreamTarget, ...]
+    lane_needs: Mapping[str, tuple[bool, bool, bool]]
+
+
+def _stream_candidates(
+    scenario: ResolvedScenario, ops: Sequence[OpSpec], op_refs: Sequence[tuple[str, OpRef]] = (),
+    *, executable: Sequence[RankOps] = (),
+) -> Iterator[StreamSchedule]:
+    """[Cohesive-Pipeline] Discover and verify FIFO-overlapped stream placements."""
     from mindie_agent.sim.rewrite.schema import OpRef, StreamSchedule
 
-    machine = _machine(scenario)
-    devices = getattr(machine, "dies", ())
-    if not devices:
-        return
-    paths = tuple((device.rank, datapath_for_die(device)) for device in devices)
+    case = scenario.atomic_step.case
+    placement = case.machine.validate_placement(case.runtime.parallel)
+    placed_sites: defaultdict[str, list[tuple[OpSpec, tuple[int, ...]]]] = defaultdict(list)
+    rank_ops = ((entry.replica, op) for entry in executable for op in entry.ops) if executable else _atomic_ops(scenario)
+    replicas = set()
+    for replica, op in rank_ops:
+        replicas.add(replica)
+        placed_sites[op.op_id].append((op, placement.stage_ranks(replica, op.stage)))
+    devices = {rank: placement.die_for_rank(rank) for rank in placement.logical_to_physical}
+    paths = tuple((rank, datapath_for_die(device)) for rank, device in devices.items())
     aic = min(path.aic_count for _, path in paths)
     aiv = min(path.aiv_count for _, path in paths)
     handles = dict(op_refs)
@@ -900,20 +909,29 @@ def _stream_candidates(scenario, ops, op_refs=()):
     idx_of = {op.op_id: i for i, op in enumerate(ops)}
     bit, anc = _ancestor_bitmasks(ops)
     min_service_us = _min_stream_service_us(paths)
-    service_us_by_id = {op.op_id: _op_service_us(op, devices) for op in ops}
+    service_us_by_id = {}
+    for op in ops:
+        sites = placed_sites.get(op.op_id)
+        if not sites and op.op_id in handles:
+            sites = [(op, placement.stage_ranks(rep, op.stage)) for rep in sorted(replicas)]
+        if not sites:
+            raise ModelingError(f"framework_service_placement_required:{op.op_id}")
+        service_us_by_id[op.op_id] = max(
+            _op_service_us(site, tuple(devices[rank] for rank in ranks)) for site, ranks in sites
+        )
     kinds, sparse = {}, set()
     for op in ops:
-        meta = dict(op.metadata)
-        cube = bool(op.flops or op.matrix_flops or meta.get("requires_aic"))
-        vec = bool(op.vector_ops or meta.get("requires_aiv"))
+        rewrite = op.execution.rewrite.value if op.execution.rewrite.present else None
+        cube = bool(op.flops or op.matrix_flops_typed or op.matrix_flops
+                    or (rewrite is not None and rewrite.requires_aic.value_or(False)))
+        vec = bool(op.vector_ops or (rewrite is not None and rewrite.requires_aiv.value_or(False)))
         kinds[op.op_id] = cube, vec
-        if meta.get("sparse") or "sparse" in op.family or "indexer" in op.family:
+        if (rewrite is not None and rewrite.sparse.value_or(False)) or "sparse" in op.family or "indexer" in op.family:
             sparse.add(op.op_id)
     comm = [op for op in ops if op.link_bytes and not any(kinds[op.op_id])]
     cube_ops = [op for op in ops if kinds[op.op_id][0] and not op.link_bytes]
     side = [op for op in ops if not op.link_bytes and (
-        op.op_id in sparse or kinds[op.op_id] == (False, True) or
-        dict(op.metadata).get("independent_stream")
+        op.op_id in sparse or kinds[op.op_id] == (False, True)
     )]
     layouts = []
     for transfer in comm:
@@ -953,22 +971,20 @@ def _stream_candidates(scenario, ops, op_refs=()):
                 best_aux = auxiliary
         if best_aux is not None:
             layouts.append({best_aux.op_id: "csa"})
-    counts = tuple(sorted({int(value) for op in ops
-                          if (value := dict(op.metadata).get("tile_count", 0)) > 0}))
 
-    def prepare_assignment(assignment):
-        lane_ids = set(assignment.values()) | {MAIN_STREAM}
-        grouped = defaultdict(list)
+    def prepare_assignment(assignment: Mapping[str, str]) -> _StreamAssignment:
+        lane_ids = frozenset(assignment.values()) | {MAIN_STREAM}
+        grouped: defaultdict[tuple[str, str, str], list[str]] = defaultdict(list)
         for op in ops:
             target = assignment.get(op.op_id, MAIN_STREAM)
             for dep in op.deps:
                 source = assignment.get(dep, MAIN_STREAM)
                 if dep in by_id and by_id[dep].stage == op.stage and source != target:
                     grouped[dep, source, target].append(op.op_id)
-        events = tuple(StreamEvent(f"event_{i}", source, dep, target, tuple(dict.fromkeys(wait)))
+        events = tuple(StreamEvent(f"event_{i}", source, dep, target, tuple(dict.fromkeys(wait, True)))
                        for i, ((dep, source, target), wait) in enumerate(grouped.items()))
-        raw = tuple(assignment.items())
-        refs = tuple((handles.get(op_id, OpRef("atom", op_id)), lane) for op_id, lane in raw)
+        targets = tuple(_StreamTarget(op_id, lane, handles.get(op_id, OpRef("atom", op_id)))
+                        for op_id, lane in assignment.items())
         lane_needs: dict[str, tuple[bool, bool, bool]] = {}
         for op_id, (needs_cube, needs_vec) in kinds.items():
             lane = assignment.get(op_id, MAIN_STREAM)
@@ -978,10 +994,12 @@ def _stream_candidates(scenario, ops, op_refs=()):
                 prev_v or needs_vec,
                 prev_cv or (needs_cube and needs_vec),
             )
-        return lane_ids, events, raw, refs, lane_needs
+        return _StreamAssignment(lane_ids, events, targets, lane_needs)
 
-    def schedule(prepared, point, edges_verified):
-        lane_ids, events, raw, refs, lane_needs = prepared
+    def schedule(prepared: _StreamAssignment, point: CoreLatticePoint, edges_verified: bool) -> tuple[StreamSchedule | None, bool]:
+        lane_ids, events = prepared.lane_ids, prepared.events
+        raw = tuple((target.op_id, target.lane) for target in prepared.targets)
+        refs = tuple((target.ref, target.lane) for target in prepared.targets)
         lanes = tuple(lane for lane in point.lanes if lane.stream_id in lane_ids)
         if {lane.stream_id for lane in lanes} != lane_ids:
             return None, edges_verified
@@ -990,14 +1008,14 @@ def _stream_candidates(scenario, ops, op_refs=()):
             for rank, path in paths:
                 plan = StreamPlan(rank, lanes, raw, events)
                 owners = bind_stream_owners(plan, path)
-                for lane, (needs_cube, needs_vec, needs_both) in lane_needs.items():
+                for lane, (needs_cube, needs_vec, needs_both) in prepared.lane_needs.items():
                     bound = owners[lane]
                     if (needs_cube and not bound.aic_limit) or (needs_vec and not bound.aiv_limit):
                         return None, edges_verified
                     if needs_both and bound.isolation == "disjoint":
                         proportional_coupled_placement(bound, path, stream_id=lane)
             if not edges_verified and plan is not None:
-                lower_stream_edges(ops, plan)
+                lower_stream_edges(tuple(ops), plan)
                 edges_verified = True
         except ModelingError:
             return None, edges_verified
@@ -1007,141 +1025,1211 @@ def _stream_candidates(scenario, ops, op_refs=()):
     for assignment in layouts:
         prepared = prepare_assignment(assignment)
         with_aux = "csa" in assignment.values()
-        points = generate_gcd_core_lattice(aic, aiv, counts, include_three_stream=with_aux)
+        points = generate_gcd_core_lattice(aic, aiv, include_three_stream=with_aux)
         for isolation in ("shared_cap", "disjoint"):
             groups.append((prepared, iter(tuple(p for p in points if p.isolation == isolation)), [False]))
     while groups:
         pending = []
-        for prepared, points, verified_flag in groups:
-            for point in points:
+        for prepared, remaining_points, verified_flag in groups:
+            for point in remaining_points:
                 candidate, verified = schedule(prepared, point, verified_flag[0])
                 verified_flag[0] = verified
                 if candidate is not None:
                     yield candidate
-                    pending.append((prepared, points, verified_flag))
+                    pending.append((prepared, remaining_points, verified_flag))
                     break
         groups = pending
 
-def _stream_plan(plan, stage, operation):
+def _stream_plan(plan: RewritePlan, stage: str, operation: StreamSchedule) -> RewritePlan:
     from mindie_agent.sim.rewrite.schema import StreamSchedule
 
     for edit in reversed(plan.edits):
         if isinstance(edit.operation, StreamSchedule):
             return replace(plan, edits=tuple(
                 replace(item, operation=operation,
-                        after=tuple(dict.fromkeys(item.after + _operation_dependencies(operation))))
+                        after=tuple(dict.fromkeys(item.after + _operation_dependencies(operation), True)))
                 if item.edit_id == edit.edit_id else item
                 for item in plan.edits
             ))
     return _with_operations(plan, stage, (operation,))
 
-def _prefetch_operations(scenario, ops):
-    from mindie_agent.sim.rewrite.schema import WeightPrefetch
 
-    paths = (datapath_for_die(device) for device in getattr(_machine(scenario), "dies", ()))
-    capacity = min((dict(path.buffers).get("l1", 0) for path in paths), default=0)
-    for op in ops:
-        for port, anchor, byte_count in dict(op.metadata).get("prefetch_windows", ()):
-            if 0 < byte_count <= capacity:
-                yield WeightPrefetch(port, anchor, max_bytes=byte_count)
+def _evaluation_deadline(*deadlines: float | None) -> float | None:
+    active = (active_deadline.value if (active_deadline := ACTIVE_DEADLINE_MONO.get()).present else None)
+    return min((value for value in (*deadlines, active) if value is not None), default=None)
+
+
+def _reclaim_evaluation_memory() -> None:
+    CanonicalOriginSpine.clear_evaluation_memos()
+    # Engine completions and callbacks can form cycles within an exact replay.
+    collect()
+
+
+class FrameworkSolveBudget:
+    """A reusable solve counter with a monotonic deadline and process-group RSS sampling.
+
+    A coordinator with worker processes supplies their aggregate RSS sampler.
+    Single-process callers use the current process RSS.
+    """
+
+    def __init__(
+        self,
+        max_exact_replays: int,
+        *,
+        deadline_ms: float = DEFAULT_SOLVE_DEADLINE_MS,
+        deadline_mono: float | None = None,
+        max_rss_bytes: int | None = None,
+        aggregate_rss: Callable[[], int] | None = None,
+        defer_deadline_until_search: bool = False,
+    ) -> None:
+        if max_exact_replays < 0 or deadline_ms < 0 or (max_rss_bytes is not None and max_rss_bytes < 0):
+            raise ValueError("solve budget limits must be nonnegative")
+        self.max_exact_replays = max_exact_replays
+        self.deadline_ms = deadline_ms
+        self._outer_deadline = _evaluation_deadline(deadline_mono)
+        self._aggregate_rss = aggregate_rss or (lambda: int(_current_rss_mb() * _BYTES_PER_MIB))
+        self.entry_rss_bytes = self._aggregate_rss()
+        self._automatic = max_rss_bytes is None
+        headroom = self._host_headroom_bytes() if self._automatic else None
+        self.max_rss_bytes = self.entry_rss_bytes + (headroom or 0) if max_rss_bytes is None else max_rss_bytes
+        self._started = monotonic()
+        self._search_started = None if defer_deadline_until_search else self._started
+        self._realized = 0
+        self._reserved = 0
+        self._peak_rss = self.entry_rss_bytes
+        self._denied = False
+        self._rss_denied = False
+        self._deadline_denied = False
+        self._recent_eval_s = 0.0
+        self._finalization_reserve_s = 0.0
+        self._lock = Lock()
+        if defer_deadline_until_search and self._outer_deadline is not None:
+            baseline_started = COMPARISON_STARTED_MONO.get()
+            # A complete comparison arm must compile and replay the whole step.
+            # Use the elapsed comparison preparation as its admission estimate.
+            if baseline_started is not None and self._started - baseline_started >= self._outer_deadline - self._started:
+                self._deadline_denied = True
+                raise SolveBudgetExhausted(self.finalize(covered_frontier_count=0, unresolved_candidates=1))
+
+    def begin_search(self, *, finalization_reserve_s: float = 0.0) -> None:
+        """Allow baseline preparation to finish before starting the search deadline."""
+        with self._lock:
+            if self._search_started is None:
+                self._search_started = monotonic()
+            self._finalization_reserve_s = finalization_reserve_s
+
+    def admit_root_certificate(self, deadline_mono: float | None) -> None:
+        """Reserve time for preparing and sealing a full-model certificate."""
+        with self._lock:
+            self._outer_deadline = _evaluation_deadline(self._outer_deadline, deadline_mono)
+            if self._outer_deadline is None:
+                return
+            now = monotonic()
+            native_replay_s = now - self._started
+            denied = now + native_replay_s >= self._outer_deadline
+            self._deadline_denied |= denied
+        if denied:
+            raise SolveBudgetExhausted(self.finalize(covered_frontier_count=0, unresolved_candidates=1))
+
+    @property
+    def deadline_mono(self) -> float:
+        search = self._search_started
+        local = search + self.deadline_ms / 1000 if search is not None else float("inf")
+        return min(local, self._outer_deadline - self._finalization_reserve_s) if self._outer_deadline is not None else local
+
+    @staticmethod
+    def _host_headroom_bytes() -> int | None:
+        # Match sweep worker headroom policy using the same cross-platform RAM probe.
+        try:
+            ram = platform.check_local_ram_circuit_breaker(min_available_bytes=0, max_swap_used_pct=100.0)
+        except platform.PlatformProbeError as error:
+            record_degraded("SIM_SOLVE_MEMORY_TELEMETRY_UNAVAILABLE", str(error),
+                            component="sim.optimization", fallback_used="baseline_only")
+            return None
+        total_bytes, available_bytes = ram.total_bytes, ram.available_bytes
+        if ram.swap_metric_kind == "commit_charge":
+            available_bytes = min(available_bytes, ram.commit_total_bytes - ram.commit_used_bytes)
+        for limit_path, usage_path in _MEMORY_CGROUPS:
+            try:
+                limit = limit_path.read_text(encoding="utf-8").strip()
+                if limit == "max" or not 0 < int(limit) < _MAX_PHYSICAL_CGROUP_BYTES:
+                    continue
+                usage = int(usage_path.read_text(encoding="utf-8"))
+            except TimeoutError:
+                raise
+            except FileNotFoundError:
+                continue
+            total_bytes, available_bytes = min(total_bytes, int(limit)), min(available_bytes, int(limit) - usage)
+            break
+        reserve = min(_HOST_RESERVE_MAX_BYTES, max(_HOST_RESERVE_MIN_BYTES, total_bytes * _HOST_RESERVE_FRACTION))
+        return int(max(0, available_bytes - reserve))
+
+    def _sample_rss(self) -> int:
+        current = self._aggregate_rss()
+        self._peak_rss = max(self._peak_rss, current)
+        return current
+
+    def _can_spend(self) -> bool:
+        current_rss = self._sample_rss()
+        rss_blocked = current_rss >= self.max_rss_bytes
+        if self._automatic and self._realized > 0 and not rss_blocked:
+            rss_blocked = not self._host_headroom_bytes()
+        self._rss_denied |= rss_blocked
+        now = monotonic()
+        # Once an exact replay has a measured cost, avoid starting a replay
+        # unlikely to reach a verified result before the caller's deadline.
+        deadline_blocked = now >= self.deadline_mono or (
+            self._finalization_reserve_s > 0 and self._outer_deadline is not None
+            and now + self._recent_eval_s >= self.deadline_mono
+        )
+        self._deadline_denied |= deadline_blocked
+        allowed = (
+            not deadline_blocked and not rss_blocked
+            and self._realized + self._reserved < self.max_exact_replays
+        )
+        self._denied |= not allowed
+        return allowed
+
+    def can_spend_eval(self) -> bool:
+        with self._lock:
+            return self._can_spend()
+
+    def reserve_eval(self) -> bool:
+        """Reserve an evaluation before dispatching work to a worker."""
+        with self._lock:
+            if not self._can_spend():
+                return False
+            self._reserved += 1
+            return True
+
+    def record_eval(self, *, elapsed_ms: float, aggregate_rss_bytes: int) -> None:
+        with self._lock:
+            self._record(elapsed_ms, aggregate_rss_bytes)
+
+    def record_reserved_eval(self, *, elapsed_ms: float, aggregate_rss_bytes: int) -> None:
+        with self._lock:
+            if not self._reserved:
+                raise RuntimeError("no reserved evaluation to record")
+            self._reserved -= 1
+            self._record(elapsed_ms, aggregate_rss_bytes)
+
+    def _record(self, elapsed_ms: float, aggregate_rss_bytes: int) -> None:
+        self._realized += 1
+        self._recent_eval_s = elapsed_ms / 1000
+        self._peak_rss = max(self._peak_rss, aggregate_rss_bytes)
+        self._sample_rss()
+
+    def finalize(
+        self, *, covered_frontier_count: int, unresolved_candidates: int,
+        unresolved_ranges: tuple[tuple[int, int], ...] = (), candidates_pruned_static: int = 0,
+        beam_pruned_frontier: int = 0, proof_excluded_domains: tuple[str, ...] = (),
+    ) -> SolveCoverageReceipt:
+        with self._lock:
+            wall_ms = (monotonic() - self._started) * 1000
+            current_rss = self._sample_rss()
+            status: Literal["complete", "budget_exhausted", "deadline_exceeded", "rss_capped"] = "complete"
+            if self._rss_denied or current_rss >= self.max_rss_bytes:
+                status = "rss_capped"
+            elif self._deadline_denied or monotonic() >= self.deadline_mono:
+                status = "deadline_exceeded"
+            elif self._denied:
+                status = "budget_exhausted"
+            return SolveCoverageReceipt(
+                status, self._realized, self.max_exact_replays, wall_ms, self.deadline_ms,
+                self._peak_rss, self.max_rss_bytes, covered_frontier_count, unresolved_candidates,
+                unresolved_ranges, candidates_pruned_static, beam_pruned_frontier, proof_excluded_domains,
+            )
+
+
+class SolveBudgetExhausted(ModelingError):
+    """The solve stopped before producing a verified incumbent."""
+
+    error_code = "SIM_BUDGET_EXHAUSTED"
+    exit_code = 3
+
+    def __init__(self, receipt: SolveCoverageReceipt) -> None:
+        super().__init__(f"{self.error_code}:{receipt.status}")
+        self.coverage_receipt = receipt
+        self.payload = {
+            "domain_outcome": "partial",
+            "status": "partial_budget_exceeded",
+            "error_code": self.error_code,
+            "budget_exceeded": True,
+            "coverage_receipt": plain_json_object(receipt.wire_fields(project_json)),
+        }
+
+
+def inner_beam_key(
+    viability_rank: int, score: CandidateScore, edit_count: int, plan_sha256: str,
+) -> tuple[int, float, float, int, int, int, int, str]:
+    risk_adjusted_step_ns = (1 - _TAIL_RISK_WEIGHT) * score.expected_step_ns + _TAIL_RISK_WEIGHT * score.cvar_p95_ns
+    return (
+        viability_rank,
+        -score.passing_output_tps_per_allocated_die,
+        risk_adjusted_step_ns,
+        score.expected_step_ns,
+        score.cvar_p95_ns,
+        -score.hbm_headroom_bytes,
+        edit_count,
+        plan_sha256,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class BeamReplayBinding:
+    """Identity of the ordered workload evaluated by a distributional callback."""
+
+    placement_sha256: str
+    workload_binding_sha256: str
+    cache_state_sha256: str
+    concurrency: int
+    seed: int
+
+
+@dataclass(frozen=True, slots=True)
+class _BeamEntry:
+    plan: RewritePlan
+    replay: FullPlanEvaluation
+    digest: str
+    score: CandidateScore
+    viability_rank: int
+    witnesses: tuple[WitnessCandidate, ...] = ()
+
+    @property
+    def key(self) -> tuple[int, float, float, int, int, int, int, str]:
+        return inner_beam_key(self.viability_rank, self.score, len(self.plan.edits), self.digest)
+
+
+@dataclass(frozen=True, slots=True)
+class _BeamFrontier:
+    entries: tuple[_BeamEntry, ...]
+    pruned: int
+
+
+def _beam_key(entry: _BeamEntry) -> tuple[int, float, float, int, int, int, int, str]:
+    return entry.key
+
+
+def _beam_wall(entry: _BeamEntry) -> int:
+    return entry.replay.wall_ns
+
+
+def _select_frontier(entries: Iterable[_BeamEntry], width: int) -> _BeamFrontier:
+    ordered = sorted(entries, key=_beam_key)
+    return _BeamFrontier(tuple(ordered[:width]), max(0, len(ordered) - width))
+
+
+@dataclass(frozen=True, slots=True)
+class _BeamProposal:
+    plan: RewritePlan
+    witnesses: tuple[WitnessCandidate, ...] = ()
+
+
+class _FrameworkBeam(_TrialSearch):
+    def __init__(
+        self, dossier: ScenarioDossier, *, controller: SolveBudgetController,
+        callback: PlanOptimizerCallback | None, binding: BeamReplayBinding | None,
+        viability_for: Callable[[str], ProductionViabilityKind] | None,
+        workload_mode: WorkloadMode, shipping: bool,
+        dual_program: ResourceChoiceProgram | None = None, event_dag: EventDagSpec | None = None,
+        dual_certificate: OptimalityCertificate | None = None, deadline_mono: float | None = None,
+    ) -> None:
+        super().__init__(dossier, 0, dual_program=dual_program, event_dag=event_dag,
+                         dual_certificate=dual_certificate, deadline_mono=deadline_mono)
+        self.controller = controller
+        self.callback = callback
+        self.binding = binding
+        self.viability_for = viability_for
+        self.workload_mode = workload_mode
+        self.shipping = shipping
+        self.compile_memo = _WitnessCompileMemo()
+        self.memory_cache = _WitnessMemoryCache()
+        self.beam_pruned = 0
+        self.static_pruned = 0
+        self.covered = 0
+        self.unresolved = 0
+        self.timed_out = False
+
+    def _replay(self, plan: RewritePlan) -> FullPlanEvaluation | None:
+        controller = self.controller
+        if self.expired():
+            self.timed_out = True
+            self.unresolved += 1
+            return None
+        if isinstance(controller, FrameworkSolveBudget):
+            allowed, record = controller.reserve_eval(), controller.record_reserved_eval
+        else:
+            allowed, record = controller.can_spend_eval(), controller.record_eval
+        if not allowed:
+            self.unresolved += 1
+            return None
+        started = monotonic()
+        self.tried += 1
+        self.replayed += 1
+        try:
+            result = self.try_finalize(plan)
+            if result is None and self.expired():
+                self.timed_out = True
+                self.unresolved += 1
+            return result
+        except TimeoutError:
+            self.timed_out = True
+            self.unresolved += 1
+            return None
+        finally:
+            record(elapsed_ms=(monotonic() - started) * 1000,
+                   aggregate_rss_bytes=int(_current_rss_mb() * _BYTES_PER_MIB))
+
+    def _score(
+        self, proposal: _BeamProposal, digest: str, evaluation: FullPlanEvaluation,
+    ) -> CandidateScore | None:
+        from mindie_agent.sim.rewrite.oracle import _baseline
+        from mindie_agent.sim.schema.workload import commit_tokens_for_view
+
+        plan = proposal.plan
+        scenario = _baseline(self.handle, plan).scenario
+        views = scenario.atomic_step.graph.request_views
+        extra_grants, rejection = materialize_candidate_workspace_grants(
+            tuple((witness, _candidate_operation_op_ids(witness)) for witness in proposal.witnesses),
+            evaluation.region_summaries, evaluation.step_eval, case=scenario.case,
+        )
+        if rejection is not None:
+            self.rejection_reasons[rejection.reason] += 1
+            return None
+        memory, baseline, grants = _resolve_witness_memory_context(
+            self.memory_cache, scenario.case, scenario.step, views, occurrence="framework_base",
+        )
+        receipt, oom = recompute_witness_memory_receipt(
+            scenario.case, scenario.step, plan=plan, applied=evaluation.applied,
+            region_summaries=evaluation.region_summaries, step_eval=evaluation.step_eval,
+            lowered_views=views, extra_grants=extra_grants, occurrence="framework_candidate", memory_model=memory,
+            base_receipt=baseline, receipt_cache=grants,
+        )
+        if oom is not None:
+            self.rejection_reasons[oom.reason] += 1
+            return None
+        if self.callback is not None and self.binding is not None:
+            return self.callback.evaluate_candidate(
+                plan_sha256=digest, placement_sha256=self.binding.placement_sha256,
+                workload_binding_sha256=self.binding.workload_binding_sha256,
+                cache_state_sha256=self.binding.cache_state_sha256,
+                concurrency=self.binding.concurrency, seed=self.binding.seed,
+            )
+        allocated = len(scenario.case.machine.dies)
+        # Fixed-step analysis can contain unsampled queries and unresolved speculative rows.
+        # Distributional callbacks supply SLA-eligible output across their realized strata.
+        tokens = sum(
+            commit_tokens_for_view(view) for group in views.values() for view in group
+            if view.phase == "decode" and view.samples and not view.padding
+            and (view.logical_q_len == 1 or view.draft_advanced_tokens > 0)
+        )
+        wall = evaluation.wall_ns
+        headroom = min((die.usable_hbm_bytes - die.historical_peak_bytes for die in receipt.dies), default=0)
+        return CandidateScore(wall, wall, headroom, True, "unconstrained", "",
+                              tokens * NS_PER_SECOND / (allocated * wall) if allocated and wall else 0.0)
+
+    def evaluate(self, proposal: _BeamProposal, supplied: FullPlanEvaluation | None = None) -> _BeamEntry | None:
+        from mindie_agent.sim.rewrite.schema import plan_sha256
+
+        plan = proposal.plan
+        digest = plan_sha256(plan)
+        if digest in self.seen:
+            return None
+        self.seen.add(digest)
+        self.generated += 1
+        viability = (
+            self.viability_for(digest) if self.viability_for is not None
+            else evaluate_feature_production_viability(
+                digest, workload_mode=self.workload_mode, phase=self.handle.scenario.step.phase,
+            ).viability
+        )
+        rank = _VIABILITY_RANK[viability]
+        if self.shipping and rank == _VIABILITY_RANK["fixed_length_benchmark_only"]:
+            self.rejected += 1
+            self.static_pruned += 1
+            self.covered += 1
+            self.rejection_reasons["benchmark_only"] += 1
+            return None
+        pending = self.unresolved
+        if supplied is not None and (supplied.plan_sha256 != digest or supplied.scenario_digest != self.handle.scenario_digest):
+            raise ModelingError("framework_seed_replay_binding_mismatch")
+        evaluation = self._replay(plan) if supplied is None else supplied
+        if self.unresolved != pending:
+            return None
+        try:
+            score = self._score(proposal, digest, evaluation) if evaluation is not None and _accepted(evaluation) else None
+        except TimeoutError:
+            self.timed_out = True
+            self.unresolved += 1
+            return None
+        if self.unresolved != pending:
+            return None
+        if score is not None and score.tail_status == "unresolved_tail":
+            self.unresolved += 1
+            return None
+        self.covered += 1
+        if evaluation is None or score is None or not score.hbm_fits or score.hbm_headroom_bytes < 0:
+            self.rejected += 1
+            self.rejection_reasons["inadmissible_replay"] += 1
+            return None
+        if (
+            score.expected_step_ns < 0 or score.cvar_p95_ns < score.expected_step_ns
+            or not isfinite(score.passing_output_tps_per_allocated_die)
+            or score.passing_output_tps_per_allocated_die < 0
+        ):
+            raise ModelingError("framework_candidate_score_invalid")
+        return _BeamEntry(plan, evaluation, digest, score, rank, proposal.witnesses)
+
+    def coverage(self) -> SolveCoverageReceipt:
+        receipt = self.controller.finalize(
+            covered_frontier_count=self.covered, unresolved_candidates=self.unresolved,
+            beam_pruned_frontier=self.beam_pruned, candidates_pruned_static=self.static_pruned,
+        )
+        if receipt.status == "complete" and (self.timed_out or self.expired()):
+            return replace(receipt, status="deadline_exceeded")
+        return receipt
+
+
+NS_PER_SECOND = NS_PER_MS * 1000
+
+
+def _beam_proposals(
+    dossier: ScenarioDossier, search: _FrameworkBeam, entry: _BeamEntry, *,
+    track: StackTrack | None, depth: int, fusion_only: bool, branch_width: int,
+) -> Iterable[_BeamProposal]:
+    from mindie_agent.sim.rewrite.oracle import _baseline
+    from mindie_agent.sim.rewrite.schema import (
+        FuseRegion,
+        HoistOrDeduplicate,
+        OpRef,
+        PipelineTiles,
+    )
+
+    base, applied = entry.plan, entry.replay.applied
+    if search.expired():
+        search.timed_out = True
+        search.unresolved += 1
+        return
+    scenario = _baseline(search.handle, base).scenario
+    ops = _unique_ops(op for replica in applied.executable for op in replica.ops)
+    paths = tuple(datapath_for_die(die) for die in scenario.case.machine.dies)
+    candidates, rejections = generate_forward_witness_candidates(
+        scenario, datapath=paths[0], aic_budget=min(p.aic_count for p in paths),
+        aiv_budget=min(p.aiv_count for p in paths),
+        bottleneck_ops={row.op_id: row.duration_ms for row in dossier.bottleneck_ops},
+        compile_memo=search.compile_memo, executable=applied.executable, site_limit=branch_width,
+    )
+    search.rejection_reasons.update(item.reason for item in rejections)
+    deployable_only = track in ("shipping", "proposed", "eager") or fusion_only
+    regions = tuple(c.operations[0] for c in candidates
+                    if len(c.operations) == 1 and isinstance(c.operations[0], FuseRegion))
+    tagged, rejected = tag_discovered_fusions(
+        regions, scenario=scenario, ops=ops, track=track if deployable_only else "shipping",
+    )
+    if deployable_only:
+        search.rejection_reasons.update(rejected)
+        search.static_pruned += len(rejected)
+    tags = dict(tagged)
+    existing = {edit.operation for edit in base.edits}
+
+    def algebraic_edits() -> Iterator[tuple[RewriteOp, ...]]:
+        equivalent: defaultdict[Hashable, list[OpRef]] = defaultdict(list)
+        for op in ops:
+            if op.op_id.startswith("rewrite:"):
+                continue
+            key = _op_contract_key(op)
+            if key is not None:
+                equivalent[key].append(OpRef("atom", op.op_id))
+        for refs in equivalent.values():
+            if len(refs) > 1:
+                yield (HoistOrDeduplicate(tuple(refs)),)
+
+    def tiled_edits() -> Iterator[tuple[RewriteOp, ...]]:
+        for op in ops:
+            if op.family in {"grouped_gemm", "grouped_moe", "mc2"} and not op.op_id.startswith("rewrite:"):
+                yield (PipelineTiles(OpRef("atom", op.op_id), cohort_split="dbo_2cohort"),)
+
+    def stream_plans() -> Iterator[_BeamProposal]:
+        refs = tuple(
+            (handle.op_ids[0], OpRef("result_of", handle.edit_id)) for handle in applied.handles
+            if len(handle.op_ids) == 1 and handle.op_ids[0].startswith("rewrite:")
+        )
+        try:
+            for operation in _stream_candidates(scenario, ops, refs, executable=applied.executable):
+                if operation not in existing:
+                    yield _BeamProposal(_stream_plan(base, f"stream_{depth}", operation), entry.witnesses)
+        except ModelingError as exc:
+            search.rejection_reasons[str(exc).partition(":")[0]] += 1
+
+    def extend(operations: Iterable[tuple[RewriteOp, ...]]) -> Iterable[_BeamProposal]:
+        for bundle in operations:
+            if not any(operation in existing for operation in bundle):
+                plan = append_witness_operations(base, f"beam_{depth}", bundle)
+                yield _BeamProposal(plan, entry.witnesses)
+
+    def physical_witnesses() -> Iterable[_BeamProposal]:
+        for witness in candidates:
+            operations = witness.operations
+            tagged_region = tags.get(operations[0]) if len(operations) == 1 and isinstance(operations[0], FuseRegion) else None
+            if tagged_region is not None:
+                operations = (tagged_region,)
+            elif deployable_only:
+                continue
+            if not any(operation in existing for operation in operations):
+                plan = append_witness_operations(base, f"beam_{depth}", operations)
+                yield _BeamProposal(plan, (*entry.witnesses, witness))
+
+    discovery = physical_witnesses()
+    streams = (discovery,) if fusion_only else (
+        discovery, extend(algebraic_edits()), extend(tiled_edits()), stream_plans(),
+    )
+    # Count the entire discovered frontier, including branches outside the per-parent width.
+    for index, plan in enumerate(_interleave(streams)):
+        search.note_eligible(1)
+        if index < branch_width:
+            yield plan
+        else:
+            search.beam_pruned += 1
+
 
 def solve_framework(
     dossier: ScenarioDossier, *, dual_report: DualSubgradientReport | None = None,
-    dual_program=None, event_dag=None, dual_certificate=None, max_trials: int = DEFAULT_MAX_TRIALS,
-    track_override: str | None = None,
-    initial_seed: tuple[Any, Any] | None = None,
-    stages: tuple[str, ...] = FRAMEWORK_STAGES,
+    dual_program: ResourceChoiceProgram | None = None, event_dag: EventDagSpec | None = None,
+    dual_certificate: OptimalityCertificate | None = None, max_trials: int = DEFAULT_MAX_TRIALS,
+    track_override: StackTrack | None = None,
+    initial_seed: tuple[RewritePlan, FullPlanEvaluation] | None = None,
+    stages: tuple[str, ...] = (),
+    budget_controller: SolveBudgetController | None = None,
+    deadline_mono: float | None = None,
+    optimizer_callback: PlanOptimizerCallback | None = None,
+    replay_binding: BeamReplayBinding | None = None,
+    viability_for: Callable[[str], ProductionViabilityKind] | None = None,
+    workload_mode: WorkloadMode = "variable_length",
+    beam_width: int = DEFAULT_BEAM_WIDTH,
+    beam_depth: int = DEFAULT_BEAM_DEPTH,
+    branch_width: int = DEFAULT_BRANCH_WIDTH,
 ) -> FrameworkSolveResult:
+    """Explore compositions of physically executable edits at a fixed placement.
+
+    Distributional callers bind their callback to the same controller and charge
+    each stratum replay it performs. The inner search charges physical verification
+    here. A supplied seed carries already verified replay evidence. Callers
+    with plan-specific viability evidence can supply its classifier; otherwise
+    the canonical classifier uses the declared workload mode and step phase.
+    """
     from mindie_agent.sim.rewrite.verify import SoundnessInversionError
 
-    search = _TrialSearch(dossier, max_trials, dual_program=dual_program,
-                          event_dag=event_dag, dual_certificate=dual_certificate)
+    del dual_report
+    if min(beam_width, branch_width) < 1 or beam_depth < 0:
+        raise ValueError("beam widths must be positive and depth must be nonnegative")
+    if (optimizer_callback is None) != (replay_binding is None):
+        raise ValueError("distributional scoring requires an exact replay binding")
+    # The ladder's proposed-track invocation requests deployable fusions only.
+    if stages not in ((), ("F1_local_k1",)):
+        raise ValueError(f"unsupported framework search restriction: {stages}")
     unmerge, mainline = _seed_plans(dossier)
-    u_ns = _wall(_field(dossier, "unmerge_eval", "unmerge"))
-    m_ns = _wall(_field(dossier, "mainline_eval", "mainline"))
+    u_ns, m_ns = _wall(dossier.unmerge_eval), _wall(dossier.mainline_eval)
+    initial: tuple[tuple[RewritePlan, FullPlanEvaluation | None], ...]
     if initial_seed is not None:
-        seed_plan, seed_eval = initial_seed
-        search.seed(seed_plan, seed_eval)
+        initial = (initial_seed,)
+        ceiling = initial_seed[1].wall_ns
     elif track_override == "shipping":
-        seed = mainline
-        full = search.try_finalize(seed)
-        if full is None or not _accepted(full) or _wall(full) > m_ns:
-            raise SoundnessInversionError("no fully verified shipping plan meets mainline baseline")
-        search.seed(seed, full)
+        initial, ceiling = ((mainline, None),), m_ns
     else:
-        seed = mainline if m_ns <= u_ns else unmerge
-        full = search.try_finalize(seed)
-        if full is None or not _accepted(full) or _wall(full) > min(m_ns, u_ns):
-            alternate = unmerge if seed == mainline else mainline
-            full = search.try_finalize(alternate)
-            seed = alternate
-        if full is None or not _accepted(full) or _wall(full) > min(m_ns, u_ns):
-            raise SoundnessInversionError("no fully verified plan meets the fastest baseline")
-        search.seed(seed, full)
-        alternate = unmerge if seed == mainline else mainline
-        if alternate != seed:
-            other = search.try_finalize(alternate)
-            if other is not None and _accepted(other):
-                if _wall(other) < _wall(full):
-                    search.seed(alternate, other)
+        seeds = (mainline, unmerge) if m_ns <= u_ns else (unmerge, mainline)
+        initial, ceiling = tuple((seed, None) for seed in dict.fromkeys(seeds, True)), min(m_ns, u_ns)
+    # Legacy max_trials limits new candidates. Shared controllers account for seeds too.
+    seed_replays = sum(evaluation is None for _, evaluation in initial)
+    controller = budget_controller if budget_controller is not None else FrameworkSolveBudget(
+        max_trials + seed_replays, deadline_mono=deadline_mono,
+    )
+    if isinstance(controller, FrameworkSolveBudget):
+        deadline_mono = _evaluation_deadline(deadline_mono, controller.deadline_mono)
+    search = _FrameworkBeam(
+        dossier, controller=controller, callback=optimizer_callback, binding=replay_binding,
+        viability_for=viability_for, workload_mode=workload_mode, shipping=track_override == "shipping",
+        dual_program=dual_program, event_dag=event_dag, dual_certificate=dual_certificate,
+        deadline_mono=deadline_mono,
+    )
+    entries = tuple(entry for plan, evaluation in initial if (entry := search.evaluate(_BeamProposal(plan), evaluation)) is not None)
+    bound = min(entries, key=_beam_wall, default=None)
+    if bound is None or bound.replay.wall_ns > ceiling:
+        coverage = search.coverage()
+        if coverage.status != "complete":
+            raise SolveBudgetExhausted(coverage)
+        raise SoundnessInversionError("no fully verified plan meets the baseline")
+    best = min(entries, key=_beam_key)
+    selected = _select_frontier(entries, beam_width)
+    frontier = selected.entries
+    search.beam_pruned += selected.pruned
+    for depth in range(beam_depth if max_trials or budget_controller is not None else 0):
+        if not frontier or search.timed_out:
+            break
+        if search.expired() or not controller.can_spend_eval():
+            search.unresolved += len(frontier)
+            break
+        branches = tuple(_beam_proposals(
+            dossier, search, entry, track=track_override, depth=depth,
+            fusion_only=bool(stages), branch_width=branch_width,
+        ) for entry in frontier)
+        proposals = tuple({proposal.plan: proposal for proposal in _interleave(branches)}.values())
+        children = []
+        for index, proposal in enumerate(proposals):
+            if search.timed_out or search.expired() or not controller.can_spend_eval():
+                search.unresolved += len(proposals) - index
+                break
+            if (entry := search.evaluate(proposal)) is not None:
+                if entry.replay.wall_ns > ceiling:
+                    search.rejected += 1
+                    search.rejection_reasons["regressive_replay"] += 1
                 else:
-                    search.frontier[alternate.base_graph_sha256] = (alternate, other)
-
-    active_stages = tuple(stages) or FRAMEWORK_STAGES
-    loo_quota = search.remaining // (len(active_stages) + 1)
-    quota = (search.remaining - loo_quota + len(active_stages) - 1) // len(active_stages)
-    before = search.remaining
-    if initial_seed is None:
-        search.loo(mainline, m_ns, quota // 2, consider=True)
-        if _wall(search.best_eval) < m_ns:
-            is_unmerge = search.best_plan.base_graph_sha256 != mainline.base_graph_sha256
-            search.record_seed_transition(
-                "F0_unmerge_rebase" if is_unmerge else "F0_seed_prune",
-                before_ns=m_ns,
-                before_plan=mainline,
-                before_eval=_field(dossier, "mainline_eval", "mainline"),
-                transition_kind="unmerge_rebase" if is_unmerge else "seed_prune",
-            )
-
-    def proposals(base, scenario, stage):
-        entry = search.frontier.get(base.base_graph_sha256)
-        base_applied = getattr(entry[1], "applied", None) if entry is not None else None
-        if base_applied is not None and getattr(base_applied, "executable", None):
-            ops = _unique_ops(op for rank in base_applied.executable for op in rank.ops)
-        else:
-            ops = _unique_ops(op for _, op in _atomic_ops(scenario))
-        if stage == "F3_stream_core":
-            stream_iter = _stream_candidates(scenario, ops)
-            first = next(stream_iter, None)
-            search.note_eligible(1 if first is not None else 0)
-            if first is not None:
-                yield _stream_plan(base, stage, first)
-                for op in stream_iter:
-                    yield _stream_plan(base, stage, op)
-            return
-        operations = tuple(
-            _local_operations(
-                scenario,
-                ops,
-                mainline,
-                track_override=track_override,
-                bottleneck_ops=dict(getattr(dossier, "bottleneck_ops", ()) or ()),
-            )
-            if stage == "F1_local_k1"
-            else _collective_operations(ops, dual_report) if stage == "F2_collective_dbo"
-            else _prefetch_operations(scenario, ops)
+                    best = min(best, entry, key=_beam_key)
+                    bound = min(bound, entry, key=_beam_wall)
+                    children.append(entry)
+                    selected = _select_frontier(children, beam_width)
+                    search.beam_pruned += selected.pruned
+                    children = list(selected.entries)
+                del entry
+        frontier = tuple(children)
+    if bound.replay.wall_ns < (ceiling if initial_seed is not None else m_ns):
+        before_plan, before_eval = initial_seed if initial_seed is not None else (mainline, dossier.mainline_eval)
+        search.seed(bound.plan, bound.replay)
+        search.record_seed_transition(
+            "five_axioms_beam", before_ns=_wall(before_eval), before_plan=before_plan,
+            before_eval=before_eval, transition_kind="",
         )
-        search.note_eligible(len(operations))
-        yield from (_with_operations(base, stage, (op,)) for op in operations)
+    return FrameworkSolveResult(
+        best.plan, best.replay, best.replay.wall_ns, u_ns, m_ns, tuple(search.history), (), search.tried,
+        search_stats=search.stats(), stage_provenance=tuple(search.provenance),
+        coverage_receipt=search.coverage(), upper_bound_plan=bound.plan, upper_bound_eval=bound.replay,
+    )
 
-    for index, stage in enumerate(active_stages):
-        plans = _interleave(proposals(base, scenario, stage) for base, scenario in _search_bases(dossier, search))
-        limit = (search.remaining - loo_quota) // (len(active_stages) - index)
-        if index == 0:
-            limit = max(0, quota - (before - search.remaining))
-        search.stage(stage, plans, limit)
-    impacts = search.loo(search.best_plan, _wall(search.best_eval), search.remaining)
-    return FrameworkSolveResult(search.best_plan, search.best_eval, _wall(search.best_eval),
-                                u_ns, m_ns, tuple(search.history), impacts, search.tried,
-                                search_stats=search.stats(),
-                                stage_provenance=tuple(search.provenance))
+
+_REGION_IMPLEMENTATION = "ascendc.resident_region"
+_REGION_FAMILY = "resident_region"
+
+
+@dataclass(frozen=True, slots=True)
+class PhysicalContraction:
+    """Inserted physical owner and the occurrences whose work it executes."""
+
+    kernel: PhysicalKernelOp
+    members: tuple[PhysicalKernelOp, ...]
+    program: ResidentRegion
+    ports: tuple[tuple[tuple[str, str], str], ...]
+
+
+def replay_physical_trial(
+    parent: OriginStepEvaluation, physical: PhysicalKernelPlan, pipelines: Sequence[FusedPipelineDescriptor],
+    options: ReplayOptions, controller: FrameworkSolveBudget,
+) -> OriginStepEvaluation:
+    """Replay the contraction on the standard typed Engine and project its own measured leaves."""
+    from mindie_agent.sim.rewrite.verify import verify_applied_origin_timing
+
+    if options.isolated:
+        raise ModelingError("canonical_step_isolated_replay_unavailable")
+    if not controller.reserve_eval():
+        raise SolveBudgetExhausted(controller.finalize(covered_frontier_count=0, unresolved_candidates=1))
+    started = monotonic()
+    case = parent.effective_case.value
+    table = CanonicalOriginSpine._replay_primitive_table(physical)
+    deadline = ACTIVE_DEADLINE_MONO
+    token = deadline.set(Slot.of(deadline_value) if (deadline_value := _evaluation_deadline(options.deadline_mono.value if options.deadline_mono.present else None, controller.deadline_mono)) is not None else EMPTY_SLOT)
+    try:
+        check_active_deadline()
+        receipt = CanonicalOriginSpine(case, primitive_table=table).evaluate(
+            physical, parent.request.scope, reuse_periodic_lowering=True,
+        )
+        check_active_deadline()
+        step = _bind_trial_rows(parent, physical, receipt, pipelines)
+        verify_applied_origin_timing(step)
+        check_active_deadline()
+        return step
+    finally:
+        deadline.reset(token)
+        controller.record_reserved_eval(elapsed_ms=(monotonic() - started) * 1000,
+                                        aggregate_rss_bytes=controller.entry_rss_bytes)
+        _reclaim_evaluation_memory()
+
+
+def _bind_trial_rows(
+    parent: OriginStepEvaluation, physical: PhysicalKernelPlan, receipt: EvaluatedOriginReceipt,
+    pipelines: Sequence[FusedPipelineDescriptor],
+) -> OriginStepEvaluation:
+    """Rebind timed occurrences while reusing the parent's fixed workload and transport projection."""
+    from mindie_agent.sim.schema.step import (
+        OpOccurrence,
+        WorkItem,
+        resolve_arch_family_tag,
+    )
+
+    prior = {(row.occurrence.replica, row.occurrence.stage, (row.occurrence.rank.value if row.occurrence.rank.present else None), row.occurrence.op_id): row
+             for row in parent.operators}
+    kernels = {kernel.occurrence_key: kernel for _, group in physical.kernels_by_rank for kernel in group}
+    caller = {(key[0], key[3]): key for key in kernels}
+    rows = []
+    arch_family = resolve_arch_family_tag(parent.effective_case.value)
+    for ordinal, leaf in enumerate(receipt.kernels):
+        kernel = kernels[leaf.occurrence_key]
+        row = prior[leaf.occurrence_key]
+        if not isinstance(row, OriginStepRow):
+            raise ModelingError("framework_origin_step_row_required")
+        output = next(iter(kernel.outputs or kernel.inputs), None)
+        abi = kernel.abi_binding
+        spec = row.op_spec.value if row.op_spec.present else None
+        binding = row.kernel_binding
+        if row.implementation != abi.implementation_id:
+            resolved_binding = CanonicalOriginSpine.resolve_operator_kernel_binding(
+                spec, family=kernel.family, implementation=abi.implementation_id, arch_family=arch_family, abi=abi,
+            )
+            binding = Slot.of(resolved_binding) if resolved_binding is not None else EMPTY_SLOT
+            if spec is not None:
+                spec = replace(spec, family=kernel.family, recipe=abi.implementation_id, kernel_binding=binding)
+        replica, stage, rank, _ = leaf.occurrence_key
+        predecessors = []
+        for dep in (*kernel.data_deps, *kernel.control_deps):
+            key: OccurrenceKey | None = (replica, stage, rank, dep)
+            if key not in kernels:
+                key = caller.get((replica, dep))
+            if key is not None:
+                predecessors.append(OpOccurrence.from_rank_key(key))
+        issued = leaf.issued_work.value_or(kernel.declared_work)
+        work = [WorkItem("cube", "flop", value, EMPTY_SLOT if mode is None else Slot.of(mode)) for mode, value in issued.aic_flops]
+        terms: tuple[tuple[str, WorkUnit, float], ...] = (
+            ("vector", "op", leaf.vector_ops), ("hbm", "bytes", leaf.hbm_total_bytes),
+            ("hbm_read", "bytes", leaf.hbm_read_bytes), ("hbm_write", "bytes", leaf.hbm_write_bytes),
+            ("mte2", "bytes", issued.mte2_aic_bytes + issued.mte2_aiv_bytes),
+            ("mte3", "bytes", issued.mte3_bytes), ("fixpipe", "bytes", issued.fixpipe_bytes),
+        )
+        work.extend(WorkItem(resource, unit, amount, Slot.of(row.dtype) if row.dtype else EMPTY_SLOT)
+                    for resource, unit, amount in terms if amount)
+        work.extend(item for item in row.work if item.resource in {"link", "h2d", "d2h"})
+        if leaf.l2_miss_bytes.status == "present":
+            work.extend((WorkItem("l2_hit", "bytes", leaf.l2_hit_bytes), WorkItem("l2_miss", "bytes", leaf.l2_miss_bytes.value)))
+        rows.append(replace(
+            row, ordinal=ordinal, family=kernel.family, implementation=abi.implementation_id,
+            recipe=abi.implementation_id, shape=output.physical_shape if output is not None else (),
+            dtype=output.dtype if output is not None else "", predecessors=tuple(dict.fromkeys(predecessors, True)),
+            work=tuple(work), start_ms=Metric.present(leaf.start_ns / NS_PER_MS),
+            end_ms=Metric.present(leaf.end_ns / NS_PER_MS), physical_kernel=kernel, evaluated_kernel=leaf,
+            op_spec=Slot.of(spec) if spec is not None else EMPTY_SLOT,
+            kernel_binding=binding,
+        ))
+    live = {row.occurrence for row in rows}
+    live_pipelines = tuple(item for item in pipelines if item.owner in live)
+    return replace(
+        parent, graph_id=physical.physical_plan_sha256, tier="should_achieve",
+        span_ms=receipt.summary.step_span_ns / NS_PER_MS, operators=tuple(rows), pipelines=live_pipelines,
+        evaluated_origin=receipt, physical_plan=physical,
+    )
+
+
+def _occurrence_scope(key: OccurrenceKey) -> tuple[int, int, int]:
+    return key[0], key[1], key[2]
+
+
+def _port_signature(port: TensorPortContract) -> TensorPortContract:
+    return replace(port, port_name="", producer_op_id="", producer_port_name="")
+
+
+def _search_leaf_source(
+    kernel: PhysicalKernelOp, spine: CanonicalOriginSpine, hw: ResolvedHardwareEnv, deadline_mono: float | None,
+) -> LeafExecutionProgram:
+    if deadline_mono is not None and monotonic() >= deadline_mono:
+        raise SimulationDeadlineExceeded("simulation_deadline_exceeded")
+    return spine.lower_kernel(kernel, hw).source
+
+
+def contract_physical_region(
+    members: Sequence[PhysicalKernelOp],
+    users: Mapping[tuple[str, str], Sequence[tuple[str, TensorPortContract]]],
+    leaf_source: Callable[[PhysicalKernelOp], LeafExecutionProgram],
+    hw: ResolvedHardwareEnv, datapath: DatapathCapabilitySpec, *,
+    active_parallelism: str, boundaries: tuple[str, ...], layouts: tuple[str, ...],
+) -> PhysicalContraction:
+    """Bind exact external ports and compile the physical phases on the placed die."""
+    ids = {kernel.occurrence_key[-1]: index for index, kernel in enumerate(members)}
+    outgoing = []
+    transfers = []
+    for index, kernel in enumerate(members):
+        oid = kernel.occurrence_key[-1]
+        for layout, port in zip(kernel.outputs, kernel.output_ports, strict=True):
+            key = oid, port.port_name
+            readers = users[key]
+            private = (
+                kernel.spec.kind not in {"cache_commit", "recurrent", "kv_relayout"}
+                and bool(readers) and all(reader in ids and _port_signature(input_port) == _port_signature(port)
+                                          for reader, input_port in readers)
+            )
+            if private:
+                transfers.append(ResidentTransfer(
+                    index, tuple(dict.fromkeys((ids[reader] for reader, _ in readers), True)), layout.name,
+                    port.physical_bytes, port.dtype,
+                ))
+            if not private and (not readers or any(reader not in ids for reader, _ in readers)):
+                outgoing.append((key, layout, port))
+
+    leaves = tuple(map(leaf_source, members))
+    if not hw.dispatch_envelope.present:
+        raise ModelingError("fuse_region_device_barrier_timing_missing")
+    program = compile_resident_region(
+        datapath, leaves, tuple(transfers), envelope=hw.dispatch_envelope.value, active_parallelism=active_parallelism,
+        boundaries=boundaries, layouts=layouts,
+    )
+    anchor = members[-1]
+    anchor_id = anchor.occurrence_key[-1]
+    renamed = tuple((key, port.port_name if key[0] == anchor_id else layout.name)
+                    for key, layout, port in outgoing)
+    output_ports = tuple(replace(port, port_name=name) for (_, _, port), (_, name) in zip(
+        outgoing, renamed, strict=True
+    ))
+    inputs = tuple(
+        (layout, replace(port, port_name=f"{kernel.occurrence_key[-1]}:{port.port_name}"))
+        for kernel in members for layout, port in zip(kernel.inputs, kernel.input_ports, strict=True)
+        if port.producer_op_id not in ids
+    )
+    abi = ResolvedAbiCapability(_REGION_IMPLEMENTATION, _REGION_IMPLEMENTATION, True, Slot(),
+                                "ascendc", "caller", Slot())
+    source_ids = tuple(dict.fromkeys((
+        atom for kernel in members for atom in kernel.source_logical_ids
+    ), True))
+    kernel = replace(
+        anchor, family=_REGION_FAMILY, abi_binding=abi, source_logical_ids=source_ids,
+        inputs=tuple(layout for layout, _ in inputs), input_ports=tuple(port for _, port in inputs),
+        outputs=tuple(layout for _, layout, _ in outgoing), output_ports=output_ports,
+        workspace_bytes=max(kernel.workspace_bytes for kernel in members), declared_work=ResourceWorkTerms(),
+        data_deps=tuple(dict.fromkeys((dep for kernel in members for dep in kernel.data_deps if dep not in ids), True)),
+        control_deps=tuple(dict.fromkeys((dep for kernel in members for dep in kernel.control_deps if dep not in ids), True)),
+        feature_lineage_ids=tuple(dict.fromkeys((flag for kernel in members for flag in kernel.feature_lineage_ids), True)),
+    )
+    return PhysicalContraction(kernel, tuple(members), program, renamed)
+
+
+def apply_physical_contractions(
+    plan: PhysicalKernelPlan, contractions: Sequence[PhysicalContraction], aliases: Sequence[GraphAlias] = (),
+) -> tuple[PhysicalKernelPlan, tuple[FusedPipelineDescriptor, ...]]:
+    """Apply disjoint region and exact alias edits together, preserving cross-boundary dependencies."""
+    from mindie_agent.sim.ir.bindings import canonical_sha256
+    from mindie_agent.sim.schema.step import FusedPipelineDescriptor, OpOccurrence
+
+    plan.validate_executable_abis()
+    by_member: dict[OccurrenceKey, PhysicalContraction] = {}
+    port_map: dict[tuple[int, int, int, str, str], tuple[str, str]] = {}
+    regions: dict[OccurrenceKey, SealedRegionProgram] = {}
+    pipelines = []
+    for item in contractions:
+        owner = item.kernel.occurrence_key
+        region = item.program
+        pools = {pool: peak for pool, peak, _ in region.proof.pool_peaks}
+        regions[owner] = SealedRegionProgram(
+            region.phases, handoff_ms=0.0, phase_handoffs_ms=Slot.of(region.handoff_ms),
+            memory_delta=MemoryFootprintDelta(
+                workspace_peak_bytes=pools.get("workspace", 0), l1_peak_bytes=pools.get("l1", 0),
+                l0a_peak_bytes=pools.get("l0a", 0), l0b_peak_bytes=pools.get("l0b", 0),
+                l0c_peak_bytes=pools.get("l0c", 0), ub_peak_bytes=pools.get("ub", 0),
+            ),
+        )
+        by_member.update((member.occurrence_key, item) for member in item.members)
+        port_map.update({(*_occurrence_scope(owner), *key): (owner[-1], name) for key, name in item.ports})
+        pipelines.append(FusedPipelineDescriptor(
+            owner=OpOccurrence.from_rank_key(owner), family=item.kernel.family, implementation=_REGION_IMPLEMENTATION,
+            member_op_ids=(owner[-1],), absorbed_source_op_ids=item.kernel.source_logical_ids, phases=(), sources=(),
+            member_occurrences=tuple(OpOccurrence.from_rank_key(member.occurrence_key) for member in item.members),
+        ))
+    alias_by_key = {item.kernel.occurrence_key: item for item in aliases}
+    ranks = []
+    emitted: set[OccurrenceKey] = set()
+    for rank, kernels in plan.kernels_by_rank:
+        result = []
+        for kernel in kernels:
+            occurrence = kernel.occurrence_key
+            if occurrence in alias_by_key:
+                continue
+            if (contraction := by_member.get(occurrence)) is not None:
+                kernel = contraction.kernel
+                if kernel.occurrence_key in emitted:
+                    continue
+                emitted.add(kernel.occurrence_key)
+            prefix = _occurrence_scope(occurrence)
+
+            def dependency(dep: str, prefix: tuple[int, int, int] = prefix) -> str:
+                key = (*prefix, dep)
+                if key in by_member:
+                    return by_member[key].kernel.occurrence_key[-1]
+                return alias_by_key[key].producer_id if key in alias_by_key else dep
+
+            def port_binding(port: TensorPortContract, prefix: tuple[int, int, int] = prefix) -> TensorPortContract:
+                key = (*prefix, port.producer_op_id, port.producer_port_name)
+                if key in port_map:
+                    return replace(port, producer_op_id=port_map[key][0], producer_port_name=port_map[key][1])
+                if alias := alias_by_key.get((*prefix, port.producer_op_id)):
+                    return replace(port, producer_op_id=alias.producer_id, producer_port_name=alias.producer_port)
+                return port
+
+            data = tuple(dict.fromkeys(map(dependency, kernel.data_deps), True))
+            control = tuple(dict.fromkeys(map(dependency, kernel.control_deps), True))
+            inputs = tuple(map(port_binding, kernel.input_ports))
+            result.append(replace(kernel, data_deps=data, control_deps=control, input_ports=inputs)
+                          if (data, control, inputs) != (kernel.data_deps, kernel.control_deps, kernel.input_ports)
+                          else kernel)
+        ranks.append((rank, tuple(result)))
+    _validate_physical_contraction_order(ranks)
+    covered = {kernel.occurrence_key for _, kernels in ranks for kernel in kernels}
+    sealed_regions = {key: program for key, program in plan.sealed_region_programs
+                      if key in covered and key not in by_member}
+    sealed_regions.update(regions)
+    by_rank = tuple(ranks)
+    envelope = plan.execution_envelope
+    if envelope.present:
+        envelope = Slot.of(envelope.value.with_port_bindings(plan.logical_graph_sha256, executable_port_bindings(by_rank)))
+    updated = replace(
+        plan, kernels_by_rank=by_rank, execution_envelope=envelope,
+        sealed_leaf_programs=tuple((key, program) for key, program in plan.sealed_leaf_programs
+                                   if key in covered and key not in by_member),
+        sealed_region_programs=tuple(sealed_regions.items()),
+        capture_segments=tuple(item for item in plan.capture_segments if item[0] in covered),
+        rewrite_plan_digest=canonical_sha256((
+            plan.rewrite_plan_digest, tuple(regions), tuple(alias_by_key),
+            tuple(tuple(kernel.kernel_sha256 for kernel in item.members) for item in contractions),
+        )),
+    )
+    return updated, tuple(pipelines)
+
+
+def _validate_physical_contraction_order(ranks: Sequence[tuple[int, tuple[PhysicalKernelOp, ...]]]) -> None:
+    from graphlib import CycleError, TopologicalSorter
+
+    sorter: TopologicalSorter[tuple[int, str]] = TopologicalSorter()
+    for _, kernels in ranks:
+        previous: dict[tuple[int, int, int, int], tuple[int, str]] = {}
+        for kernel in kernels:
+            replica, stage, rank, op_id = kernel.occurrence_key
+            stream = replica, rank, stage, kernel.stream_id
+            deps = tuple((replica, dep) for dep in (*kernel.data_deps, *kernel.control_deps))
+            if stream in previous:
+                deps = (*deps, previous[stream])
+            key = replica, op_id
+            sorter.add(key, *deps)
+            previous[stream] = key
+    try:
+        tuple(sorter.static_order())
+    except CycleError as exc:
+        raise ModelingError("fuse_region_nonconvex_physical_schedule") from exc
+
+
+def origin_step_executable(step: StepEvaluation) -> tuple[RankOps, ...]:
+    """Read source declarations retained by the evaluated occurrence projection."""
+    by_replica: dict[int, dict[str, OpSpec]] = {}
+    for row in step.operators:
+        if row.op_spec.present:
+            spec = row.op_spec.value
+            by_replica.setdefault(row.occurrence.replica, {}).setdefault(spec.op_id, spec)
+    return tuple(RankOps(replica, tuple(ops.values())) for replica, ops in sorted(by_replica.items()))
+
+
+def capture_physical_step(step: OriginStepEvaluation) -> PhysicalKernelPlan | None:
+    """Bind exact-shape decode capture without rebuilding or padding the workload."""
+    from mindie_agent.sim.ir.bindings import canonical_sha256
+    from mindie_agent.sim.ir.feature_plan import EngineFeatureEssenceIR
+
+    plan = step.physical_plan
+    envelope = plan.hardware_env.dispatch_envelope
+    if not envelope.present or envelope.value.npugraph_issue_ms <= 0 or plan.capture_segments:
+        return None
+    # Capture selection consumes the sealed request geometry and invocation IDs.
+    views = {
+        replica: tuple(RequestView(v.request_id, v.q_len, v.context, v.samples, v.phase, padding=v.padding)
+                       for v in requests)
+        for replica, requests in plan.request_views.items()
+    }
+    if any(
+        not requests or any(view.phase != "decode" or view.padding for view in requests)
+        or len({view.q_len for view in requests}) != 1
+        for requests in views.values()
+    ):
+        return None
+    case = step.effective_case.value
+    runtime = case.runtime
+    essence = runtime.engine_feature_essence.value_or(EngineFeatureEssenceIR())
+    policy = replace(essence.capture, mode="full", mode_by_phase=(("decode", "full"),),
+                     bucket_sets=(), region_overrides=(), fallback_mode="piecewise",
+                     eligibility="all_static_device_ops")
+    runtime = replace(runtime, engine_feature_essence=Slot.of(replace(essence, capture=policy)))
+    executable = tuple(replace(
+        entry, ops=CanonicalOriginSpine.bind_capture_regions(entry.ops, views[entry.replica], runtime),
+    ) for entry in origin_step_executable(step))
+    ranks, segments = CanonicalOriginSpine.project_capture_regions(plan.kernels_by_rank, executable)
+    if not segments:
+        return None
+    mutable_tasks = {
+        (entry.replica, op.op_id) for entry in executable for op in entry.ops
+        if op.capture_replay.requires_mutable_task_update.value_or(False)
+    }
+    by_rank = tuple((rank, tuple(
+        replace(kernel, capture_eligibility=Slot.of(CaptureEligibility(
+            True, kernel.capture_mode, "aclgraph_replay",
+            requires_mutable_task_update=(kernel.occurrence_key[0], kernel.occurrence_key[-1]) in mutable_tasks,
+        ))) if kernel.capture_mode != "eager" else kernel for kernel in kernels
+    )) for rank, kernels in ranks)
+    captured = replace(
+        plan, kernels_by_rank=by_rank, capture_segments=segments,
+        rewrite_plan_digest=canonical_sha256((plan.rewrite_plan_digest, segments)),
+    )
+    return CanonicalOriginSpine.bind_capture_replay(captured, case, executable)
+
+
+
+def private_l2_trial(
+    step: OriginStepEvaluation, *, allow_stream_fences: bool, deadline_mono: float | None = None,
+) -> PhysicalKernelPlan:
+    """Keep a private version in L2 through its sole reader under an ordered replay."""
+    from mindie_agent.sim.ir.bindings import canonical_sha256
+
+    plan = step.physical_plan
+    hw = plan.hardware_env
+    if hw.l2_service_bytes_per_s <= 0:
+        return plan
+    case = step.effective_case.value
+    spine = CanonicalOriginSpine(case, primitive_table=CanonicalOriginSpine._replay_primitive_table(plan))
+    dies = {die.rank: die for die in case.machine.dies}
+    programs: dict[OccurrenceKey, LeafExecutionProgram] = {}
+    sealed = {key for key, _ in (*plan.sealed_leaf_programs, *plan.sealed_region_programs)}
+    ranks = []
+    for rank, kernels in plan.kernels_by_rank:
+        policy = dies[rank].physical_mechanisms.memory_hierarchy
+        path = datapath_for_die(dies[rank])
+        if not policy.write_allocate or not path.memory_access.present:
+            ranks.append((rank, kernels))
+            continue
+        resident_pairs = {}
+        ordered = _ordered_l2_windows(kernels) if not allow_stream_fences else None
+        uses = Counter((port.producer_op_id, port.producer_port_name) for kernel in kernels for port in kernel.input_ports)
+        for producer, consumer in pairwise(kernels):
+            if (
+                producer.occurrence_key in programs
+                or producer.occurrence_key in sealed or consumer.occurrence_key in sealed
+                or _occurrence_scope(producer.occurrence_key) != _occurrence_scope(consumer.occurrence_key)
+                or (ordered is not None and producer.occurrence_key not in ordered)
+                or producer.stream_id != consumer.stream_id
+                or producer.spec.kind not in {"matrix", "vector_norm"} or consumer.spec.kind != "vector_norm"
+                or len(producer.output_ports) != 1 or producer.hccl_group.present or consumer.hccl_group.present
+            ):
+                continue
+            output, = producer.output_ports
+            key = producer.occurrence_key[-1], output.port_name
+            if uses[key] != 1:
+                continue
+            if not any(
+                (port.producer_op_id, port.producer_port_name) == key and _port_signature(port) == _port_signature(output)
+                for port in consumer.input_ports
+            ):
+                continue
+            leaves = tuple(_search_leaf_source(kernel, spine, hw, deadline_mono) for kernel in (producer, consumer))
+            if any(leaf.memory_delta.persistent_delta_bytes or leaf.total_work.aicpu_ms or leaf.total_work.hccl_bytes
+                   or leaf.stream_overlap.wait_events or leaf.stream_overlap.signal_events for leaf in leaves):
+                continue
+            bound = compile_private_l2_edge(
+                leaves[0], leaves[1], output.physical_bytes, usable_bytes=int(policy.effective_l2_bytes),
+                memory_access=path.memory_access,
+            )
+            if bound.present:
+                pair = producer.occurrence_key, consumer.occurrence_key
+                programs.update(zip(pair, bound.value, strict=True))
+                resident_pairs[pair[0]] = pair[1]
+        ranks.append((rank, _order_private_l2_windows(kernels, resident_pairs) if allow_stream_fences else kernels))
+    if not programs:
+        return plan
+    _validate_physical_contraction_order(ranks)
+    return replace(
+        plan, kernels_by_rank=tuple(ranks), sealed_leaf_programs=(*plan.sealed_leaf_programs, *programs.items()),
+        rewrite_plan_digest=canonical_sha256((
+            plan.rewrite_plan_digest, tuple((key, leaf.program_sha256) for key, leaf in programs.items()),
+        )),
+    )
+
+
+def _order_private_l2_windows(
+    kernels: Sequence[PhysicalKernelOp], pairs: Mapping[OccurrenceKey, OccurrenceKey],
+) -> tuple[PhysicalKernelOp, ...]:
+    """Keep foreign streams from evicting a version between its store and load."""
+    tails: dict[tuple[tuple[int, int, int], int], str] = {}
+    pending: dict[tuple[tuple[int, int, int], int], str] = {}
+    result = []
+    streams = {kernel.stream_id for kernel in kernels}
+    consumers = frozenset(pairs.values())
+    for kernel in kernels:
+        key = kernel.occurrence_key
+        domain = _occurrence_scope(key)
+        stream = domain, kernel.stream_id
+        predecessor = pending.pop(stream, None)
+        fence: tuple[str, ...] = (predecessor,) if predecessor is not None else ()
+        if key in pairs:
+            fence += tuple(tail for (prefix, sid), tail in tails.items() if prefix == domain and sid != kernel.stream_id)
+        if key in consumers:
+            for sid in streams - {kernel.stream_id}:
+                pending[domain, sid] = key[-1]
+        if fence:
+            kernel = replace(kernel, control_deps=tuple(dict.fromkeys((*kernel.control_deps, *fence), True)))
+        tails[stream] = key[-1]
+        result.append(kernel)
+    return tuple(result)
+
+
+
+def _ordered_l2_windows(kernels: Sequence[PhysicalKernelOp]) -> set[OccurrenceKey]:
+    """Find adjacent windows already surrounded by dependency barriers to other streams."""
+    if not has_foreign_l2_stream(kernels):
+        return {
+            producer.occurrence_key for producer, consumer in pairwise(kernels)
+            if _occurrence_scope(producer.occurrence_key) == _occurrence_scope(consumer.occurrence_key)
+        }
+    parents: dict[OccurrenceKey, tuple[OccurrenceKey, ...]] = {}
+    previous: dict[tuple[tuple[int, int, int], int], OccurrenceKey] = {}
+    for kernel in kernels:
+        key = kernel.occurrence_key
+        stream = _occurrence_scope(key), kernel.stream_id
+        deps = tuple((*_occurrence_scope(key), dependency) for dependency in (*kernel.data_deps, *kernel.control_deps))
+        parents[key] = (*deps, previous[stream]) if stream in previous else deps
+        previous[stream] = key
+
+    def reaches(source: OccurrenceKey, target: OccurrenceKey) -> bool:
+        pending = [target]
+        seen = set()
+        while pending:
+            key = pending.pop()
+            if key == source:
+                return True
+            if key not in seen:
+                seen.add(key)
+                pending.extend(parents.get(key, ()))
+        return False
+
+    previous.clear()
+    following: defaultdict[tuple[tuple[int, int, int], int], list[OccurrenceKey]] = defaultdict(list)
+    for kernel in reversed(kernels):
+        following[_occurrence_scope(kernel.occurrence_key), kernel.stream_id].append(kernel.occurrence_key)
+    ordered = set()
+    for producer, consumer in pairwise(kernels):
+        key, end = producer.occurrence_key, consumer.occurrence_key
+        stream = _occurrence_scope(key), producer.stream_id
+        following[stream].pop()
+        previous[stream] = key
+        if producer.stream_id != consumer.stream_id or _occurrence_scope(key) != _occurrence_scope(end):
+            continue
+        if (
+            all(reaches(tail, key) for (domain, sid), tail in previous.items()
+                if domain == _occurrence_scope(key) and sid != producer.stream_id)
+            and all(reaches(end, rest[-1]) for (domain, sid), rest in following.items()
+                    if domain == _occurrence_scope(key) and sid != producer.stream_id and rest)
+        ):
+            ordered.add(key)
+    return ordered
+
+
+def has_foreign_l2_stream(kernels: Sequence[PhysicalKernelOp]) -> bool:
+    streams: dict[tuple[int, int, int], int] = {}
+    for kernel in kernels:
+        domain = _occurrence_scope(kernel.occurrence_key)
+        if streams.setdefault(domain, kernel.stream_id) != kernel.stream_id:
+            return True
+    return False

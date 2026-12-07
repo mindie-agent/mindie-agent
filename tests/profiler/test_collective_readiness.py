@@ -40,12 +40,12 @@ import hashlib
 import json
 import sqlite3
 import time
+from contextlib import closing
 from pathlib import Path
 from pathlib import Path as _ArchivePath
 
 import pytest
 import pytest as _archive_pytest
-
 from mindie_agent.profiler.analyze.analyze import analyze_profile
 from mindie_agent.profiler.analyze.collective_readiness import read_collective_readiness
 from mindie_agent.profiler.sources.events import ProfilerError, ProfilerQueryError, Window
@@ -295,7 +295,7 @@ def test_missing_causal_predecessor_and_multi_rank_ordinals(tmp_path: Path) -> N
 
 
 def test_bounded_overlap_caps_and_deadline_enforcement(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path
 ) -> None:
     db_path = _create_readiness_db(tmp_path, 0, op_count=1)
     con = sqlite3.connect(db_path)
@@ -311,18 +311,19 @@ def test_bounded_overlap_caps_and_deadline_enforcement(
     assert len(capped["calls"][0]["observed_overlaps"]) == 32
     assert "overlap_detail_capped" in capped["limitations"]
 
-    # Force expired monotonic clock after initial start -> raises ProfilerQueryError immediately!
-    real_monotonic = time.monotonic
-    calls_made = 0
+    from mindie_agent.profiler.analyze.collective_readiness_db import query_windowed_calls
 
-    def fake_monotonic() -> float:
-        nonlocal calls_made
-        calls_made += 1
-        return real_monotonic() + (1.0 if calls_made > 2 else 0.0)
+    # Start with a real elapsed budget at the same SQLite query boundary.
+    with closing(sqlite3.connect(db_path)) as reader:
+        deadline = time.monotonic() + 0.05
+        time.sleep(0.06)
+        with pytest.raises(ProfilerQueryError, match="collective readiness query exceeded"):
+            query_windowed_calls(
+                reader, db_path.name, ["startNs", "endNs", "connectionId", "deviceId", "opId"],
+                "opId", [(1000, 2000)], set(), deadline=deadline, timeout_s=0.05, max_calls=32,
+            )
 
-    monkeypatch.setattr('mindie_agent.profiler.analyze.collective_readiness.time.monotonic', fake_monotonic)
-    monkeypatch.setattr('mindie_agent.profiler.analyze.collective_readiness_db.time.monotonic', fake_monotonic)
-    with pytest.raises(ProfilerQueryError, match="exceeded"):
+    with pytest.raises(ProfilerQueryError, match="remaining deadline.*minimum SQLite lock budget"):
         read_collective_readiness(tmp_path, timeout_s=0.1)
 
 
@@ -442,22 +443,33 @@ def test_null_connection_id_child_dup_past_truncation_and_segment_tree_speed(
 
 
 def test_report_wide_budget_chunk_pagination_capped_overlap_and_lock_budget(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path
 ) -> None:
     from mindie_agent.profiler.analyze.collective_readiness_db import (
+        MAX_TASKS,
+        MAX_TOTAL_CALLS,
         query_windowed_calls,
         query_windowed_tasks,
     )
 
     # 1. Report-wide MAX_TOTAL_CALLS bounds total retained calls across multiple ranks.
     multi = tmp_path / "multi_budget"
-    _create_readiness_db(multi, 0, op_count=2)
-    _create_readiness_db(multi, 1, op_count=2)
-    monkeypatch.setattr('mindie_agent.profiler.analyze.collective_readiness.MAX_TOTAL_CALLS', 3)
+    per_rank = MAX_TOTAL_CALLS // 2 + 1
+    for rank in range(2):
+        path = multi / f"rank_{rank}" / f"ascend_pytorch_profiler_{rank}.db"
+        path.parent.mkdir(parents=True)
+        with closing(sqlite3.connect(path)) as con, con:
+            con.execute("CREATE TABLE COMMUNICATION_OP("
+                        "opId INTEGER PRIMARY KEY, startNs INT, endNs INT, connectionId INT, deviceId INT)")
+            con.executemany(
+                "INSERT INTO COMMUNICATION_OP VALUES(?, ?, ?, ?, ?)",
+                ((i, i * 10, i * 10 + 5, i, rank) for i in range(per_rank)),
+            )
     capped_report = read_collective_readiness(multi)
-    assert len(capped_report["calls"]) == 3
+    assert len(capped_report["calls"]) == MAX_TOTAL_CALLS
     assert "call_row_budget_reached" in capped_report["limitations"]
-    monkeypatch.undo()
+    assert sum(call["rank_id"] == "rank_0" for call in capped_report["calls"]) == per_rank
+    assert sum(call["rank_id"] == "rank_1" for call in capped_report["calls"]) == MAX_TOTAL_CALLS - per_rank
 
     # 2. 65 disjoint windows with spanning rows across chunk boundary return ALL unique rows.
     chunk_db = tmp_path / "chunk65.db"
@@ -486,7 +498,10 @@ def test_report_wide_budget_chunk_pagination_capped_overlap_and_lock_budget(
     con.commit()
     windows_65 = [(i * 1_000, i * 1_000 + 500) for i in range(65)]
     lims: set[str] = set()
-    monkeypatch.setattr('mindie_agent.profiler.analyze.collective_readiness_db.MAX_TASKS', 5)
+    con.executemany(
+        "INSERT INTO TASK VALUES(150, 250, 4, 0, ?, 1, ?, 10)",
+        ((index, index) for index in range(6, MAX_TASKS + 1)),
+    )
     got_calls = query_windowed_calls(
         con,
         "chunk65.db",
@@ -508,9 +523,9 @@ def test_report_wide_budget_chunk_pagination_capped_overlap_and_lock_budget(
         timeout_s=10.0,
     )
     con.close()
-    monkeypatch.undo()
     assert [int(r["opId"]) for r in got_calls] == [1, 2, 3, 4, 5]
-    assert len(got_tasks) == 5
+    assert len(got_tasks) == MAX_TASKS
+    assert {int(row["globalTaskId"]) for row in got_tasks} == set(range(1, MAX_TASKS + 1))
     assert lims == set()
 
     # 3. Capped overlap scan (>256 overlaps) leaves bound_task_global_id unresolved, never fabricated!
@@ -604,50 +619,37 @@ def test_concurrent_same_connection_op_id_ownership_and_unkeyed_honesty(
     assert narrow["calls"][0]["waits"] == []
 
 
-@_archive_pytest.mark.archive_integration
-@_archive_pytest.mark.skipif(not (_ArchivePath(__file__).parent / "fixtures" / "profiler_core").exists(), reason='stripped Tier-3 archive fixture: fixtures/profiler_core')
-def test_analyze_profile_readiness_timeout_budget_and_failure_degradation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    glm45_db = (
-        Path(__file__).parent
-        / "fixtures"
-        / "profiler_core"
-        / "real_glm45"
-        / "rank_0"
-        / "ASCEND_PROFILER_OUTPUT"
-        / "ascend_pytorch_profiler_0.db"
-    )
-    ok_report = analyze_profile(glm45_db, full_range=True, query_timeout_s=3.0)
+def test_analyze_profile_readiness_timeout_budget_and_failure_degradation(tmp_path: Path) -> None:
+    from test_hccl_physical_analysis import _write_two_rank_packet
+
+    root = _write_two_rank_packet(tmp_path / "capture")
+    (db_path,) = root.glob("rank0/**/ascend_pytorch_profiler_0.db")
+    with closing(sqlite3.connect(db_path)) as con, con:
+        con.executescript("""
+            CREATE TABLE ENUM_HCCL_TRANSPORT_TYPE(id INTEGER PRIMARY KEY, name TEXT);
+            INSERT INTO ENUM_HCCL_TRANSPORT_TYPE VALUES(3, 'UB');
+        """)
+    ok_report = analyze_profile(root, full_range=True, query_timeout_s=3.0)
     assert ok_report["collective_readiness"]["schema"] == "mindie-profiler/collective-readiness/1"
-    assert ok_report["collective_readiness"]["status"] != "error"
+    assert ok_report["collective_readiness"]["status"] == "observed"
 
-    def fail_readiness(*_args: object, **_kwargs: object) -> dict[str, object]:
-        raise ProfilerQueryError("simulated readiness lock timeout")
-
-    monkeypatch.setattr(
-        'mindie_agent.profiler.analyze.collective_readiness.read_collective_readiness', fail_readiness
-    )
+    # Only readiness decodes the transport enum. Primary kernel analysis remains readable.
+    with closing(sqlite3.connect(db_path)) as con, con:
+        con.execute("UPDATE ENUM_HCCL_TRANSPORT_TYPE SET name = CAST(X'FF' AS TEXT)")
     out_json = tmp_path / "degraded_report.json"
-    degraded = analyze_profile(
-        glm45_db, full_range=True, query_timeout_s=3.0, output=out_json
-    )
+    degraded = analyze_profile(root, full_range=True, query_timeout_s=3.0, output=out_json)
     assert out_json.is_file()
     assert degraded["window_accounting"] and degraded["top_hotspot_kernels"]
     assert degraded["collective_readiness"]["status"] == "error"
-    assert "simulated readiness lock timeout" in degraded["collective_readiness"]["error"]
+    assert "Could not decode to UTF-8" in degraded["collective_readiness"]["error"]
     lim_codes = {item["code"] for item in degraded["limitations"]}
     assert "collective_readiness_failed" in lim_codes
     saved = json.loads(out_json.read_text(encoding="utf-8"))
     assert saved["collective_readiness"]["status"] == "error"
 
 
-@_archive_pytest.mark.archive_integration
-@_archive_pytest.mark.skipif(not (_ArchivePath(__file__).parent / "fixtures" / "profiler_core").exists(), reason='stripped Tier-3 archive fixture: fixtures/profiler_core')
-def test_truncated_tasks_suppress_false_binding_cross_conn_predecessor_and_fast_sweep(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from mindie_agent.profiler.analyze.collective_readiness_db import index_call_ownership
+def test_task_row_cap_suppresses_false_binding_in_full_and_windowed_reads(tmp_path: Path) -> None:
+    from mindie_agent.profiler.analyze.collective_readiness_db import MAX_TASKS
 
     # 1. Task truncation (task_row_budget_reached) never turns ambiguity into a false unique binding.
     trunc_root = tmp_path / "trunc_ambig"
@@ -655,8 +657,8 @@ def test_truncated_tasks_suppress_false_binding_cross_conn_predecessor_and_fast_
     con = sqlite3.connect(trunc_db)
     con.execute("DELETE FROM TASK")
     con.executemany(
-        "INSERT INTO TASK VALUES(0, 1, 0, 9, ?, 1, ?, 5)",
-        [(100 + i, 100 + i) for i in range(4)],
+        "INSERT INTO TASK VALUES(900, 1001, 0, 9, ?, 1, ?, 5)",
+        ((100_000 + i, i) for i in range(MAX_TASKS - 1)),
     )
     con.executemany(
         "INSERT INTO TASK VALUES(1000, 2000, 0, 2, ?, ?, ?, 7)",
@@ -665,16 +667,21 @@ def test_truncated_tasks_suppress_false_binding_cross_conn_predecessor_and_fast_
     con.commit()
     con.close()
 
-    monkeypatch.setattr('mindie_agent.profiler.analyze.collective_readiness_db.MAX_TASKS', 5)
     win_res = read_collective_readiness(trunc_root, windows=[(1000, 2000)])
     full_res = read_collective_readiness(trunc_root)
-    monkeypatch.undo()
     assert win_res["calls"][0]["observed_context"]["bound_task_global_id"] is None
     assert full_res["calls"][0]["observed_context"]["bound_task_global_id"] is None
     assert full_res["calls"][0]["service_children"] == []
     assert full_res["calls"][0]["waits"] == []
     assert "task_row_budget_reached" in full_res["limitations"]
     assert "task_row_budget_reached" in full_res["calls"][0]["unknowns"]
+
+@_archive_pytest.mark.archive_integration
+@_archive_pytest.mark.skipif(not (_ArchivePath(__file__).parent / "fixtures" / "profiler_core").exists(), reason='stripped Tier-3 archive fixture: fixtures/profiler_core')
+def test_truncated_tasks_suppress_false_binding_cross_conn_predecessor_and_fast_sweep(
+    tmp_path: Path,
+) -> None:
+    from mindie_agent.profiler.analyze.collective_readiness_db import index_call_ownership
 
     # 2. Real GLM-4.5 Golden Capture resolves cross-connection same-stream predecessor (1055 -> 528),
     # and disjoint windows resolve closer gap predecessor across differing connectionIds.

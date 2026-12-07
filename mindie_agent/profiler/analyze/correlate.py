@@ -25,9 +25,8 @@
   * ACLGraph protection: ``globalTaskId`` rows repeated anywhere in the full
     ``TASK`` table are marked ambiguous.  No wait/PMU value is summed, averaged,
     or attached to one replay.
-  * Device gaps are device-uncovered intervals, not evidence of a slow host by
-    themselves.  ``host_dispatch_gap_ms`` is emitted only for associated host
-    calls and carries its measurement basis.
+  * Device gaps are device-uncovered intervals. Host and device timestamps
+    require a shared clock to measure dispatch latency.
   * Missing optional tables produce limitations, never fabricated zero rows.
   * Host association uniqueness is explicit per edge and selected window;
     repeated connections or ambiguous ancestry remain display-only candidates.
@@ -45,19 +44,28 @@ from __future__ import annotations
 import re
 import sqlite3
 import time
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import closing
 from pathlib import Path
-from statistics import median
-from typing import Any, Iterable, Sequence
+from typing import Any
+
+from mindie_agent.profiler.sources.events import ProfilerQueryError, ProfilerUsageError, Window
+from mindie_agent.profiler.sources.profiler_configs import (
+    DEFAULT_CORRELATION_CONFIG,
+    CorrelationConfig,
+)
+from mindie_agent.profiler.sources.sources_db import _StringResolver, _text
+from mindie_agent.profiler.sources.sql import open_readonly
 
 from .accounting import merge_intervals
 from .correlate_index import HostCorrelationIndex
-from mindie_agent.profiler.sources.events import ProfilerQueryError, ProfilerUsageError, Window
-from .segment import _chrome_device, _chrome_span, iter_chrome_rows, discover_rank_sources, resolve_ranks
-from mindie_agent.profiler.sources.sources_db import _StringResolver, _text
-from mindie_agent.profiler.sources.profiler_configs import CorrelationConfig, DEFAULT_CORRELATION_CONFIG
-from mindie_agent.profiler.sources.sql import open_readonly
+from .segment import (
+    _chrome_device,
+    _chrome_span,
+    discover_rank_sources,
+    iter_chrome_rows,
+    resolve_ranks,
+)
 
 CORRELATION_SCHEMA = "mindie-profiler-correlation/1"
 _HOST_TABLES = ("PYTORCH_API", "MSTX_EVENTS")
@@ -360,7 +368,7 @@ def _gap_intervals(intervals: Sequence[tuple[int, int]], start_ns: int, end_ns: 
     gaps: list[tuple[int, int]] = []
     if merged[0][0] > start_ns:
         gaps.append((start_ns, merged[0][0]))
-    for left, right in zip(merged[:-1], merged[1:]):
+    for left, right in zip(merged[:-1], merged[1:], strict=True):
         if right[0] > left[1]:
             gaps.append((left[1], right[0]))
     if merged[-1][1] < end_ns:
@@ -451,6 +459,11 @@ def correlate_profile(
     if not sources:
         raise ProfilerUsageError("no rank selected")
     limitations: list[dict[str, Any]] = []
+    clock_gap = "unavailable_clock_relation"
+    limitations.append({
+        "code": clock_gap,
+        "detail": "The source provides no common host and device clock mapping. Cross-domain timings are unavailable.",
+    })
     rank_selection = None
     window_provenance = None
     if len(sources) > 1 and ranks is None:
@@ -546,39 +559,33 @@ def correlate_profile(
         matched = 0
         selected = 0
         ambiguous: set[int] = set()
-        dispatch_gaps: list[int] = []
         for task in tasks:
             name = compute_names.get(task["global_task_id"], "") if task["global_task_id"] is not None else ""
             task["kernel_name"] = name
             if pattern is not None and not pattern.search(name or ""):
                 continue
             selected += 1
-            cann, cann_basis, cann_unique, cann_candidates = index.find_cann(task)
-            pytorch, pytorch_basis, pytorch_unique, pytorch_candidates = index.find_pytorch(
-                cann, task)
             global_id = task["global_task_id"]
             count = occurrences.get(global_id, 0) if global_id is not None else 0
             task["global_task_id_occurrences"] = count
             task["ambiguous_global_task_id"] = count > 1
-            if count > 1 and global_id is not None:
+            if count > 1:
                 ambiguous.add(global_id)
+                cann, cann_basis, cann_unique, cann_candidates = None, None, False, 0
+                pytorch, pytorch_basis, pytorch_unique, pytorch_candidates = None, None, False, 0
+            else:
+                cann, cann_basis, cann_unique, cann_candidates = index.find_cann(task)
+                pytorch, pytorch_basis, pytorch_unique, pytorch_candidates = index.find_pytorch(cann, task)
             if pytorch is not None or cann is not None:
                 matched += 1
-            # Runtime launch latency is measured from the CANN API end when it
-            # exists; otherwise the enclosing PYTORCH_API end is the anchor.
             dispatch_host = cann or pytorch
-            if dispatch_host is not None:
-                gap_ns = max(0, task["start_ns"] - dispatch_host["end_ns"])
-                dispatch_gaps.append(gap_ns)
-            else:
-                gap_ns = None
             if len(calls) < call_limit:
                 calls.append(
                     {
                         "kernel_name": name or None,
                         "device_task": {key: value for key, value in task.items() if key != "kernel_name"},
                         "host_stack": _stack_path(pytorch),
-                        "mstx_stack": _stack_path(
+                        "mstx_stack": [] if count > 1 else _stack_path(
                             next(
                                 (
                                     event
@@ -601,8 +608,9 @@ def correlate_profile(
                             "cann": cann_candidates, "pytorch": pytorch_candidates,
                         },
                         "dispatch": {
-                            "host_dispatch_gap_ms": _ms(gap_ns),
-                            "basis": "max(0, task.startNs - associated_host.endNs)" if gap_ns is not None else None,
+                            "host_dispatch_gap_ms": None,
+                            "basis": None,
+                            "clock_relation": clock_gap,
                             "host_duration_ms": (
                                 None
                                 if dispatch_host is None
@@ -666,9 +674,9 @@ def correlate_profile(
                 "matched_task_count": matched,
                 "unmatched_task_count": selected - matched,
                 "unmatched_ratio": round((selected - matched) / selected, 6) if selected else None,
-                "dispatch_gap_ms_p50": _ms(median(dispatch_gaps)) if dispatch_gaps else None,
-                "dispatch_gap_ms_max": _ms(max(dispatch_gaps)) if dispatch_gaps else None,
-                "dispatch_gap_basis": "associated host endNs to device TASK startNs; None when unmatched",
+                "dispatch_gap_ms_p50": None,
+                "dispatch_gap_ms_max": None,
+                "dispatch_gap_basis": clock_gap,
             },
             "correlated_calls": calls,
             "selected_task_count": selected,

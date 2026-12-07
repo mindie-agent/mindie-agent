@@ -16,7 +16,6 @@ import json
 import struct
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
 
 import pytest
 from mindie_agent.core.safetensors_header import read_safetensors_header
@@ -26,6 +25,7 @@ from mindie_agent.debugger.slim_moe import (
     slim_moe_checkpoint,
 )
 from mindie_agent.debugger.triage import triage_ascend_plog
+from mindie_agent.remote.target import MACHINES_SCHEMA_V2, machines_json_path
 from tests.debugger import run_remote_script
 
 
@@ -224,6 +224,7 @@ def test_w3_patrol_003_remote_slim_moe_pure_stdlib_single_and_sharded(tmp_path: 
 def test_w4_dbg_triage_host_root_and_file_forwarding(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
+    loopback_ssh: Path,
 ) -> None:
     """`dbg triage <host> --root/--file` forwards remote paths equivalently to `<host>:<remote_path>`."""
     log_dir = tmp_path / "remote_plogs"
@@ -239,6 +240,17 @@ def test_w4_dbg_triage_host_root_and_file_forwarding(
         newline="\n",
     )
 
+    host = "ascend-a3-host"
+    machines = machines_json_path()
+    machines.parent.mkdir(parents=True, exist_ok=True)
+    machines.write_text(
+        json.dumps({
+            "schema_version": MACHINES_SCHEMA_V2,
+            "machines": {host: {"ssh_host": "192.0.2.10", "ssh_user": "tester", "ssh_port": 2222}},
+        }),
+        encoding="utf-8",
+    )
+
     recorded: list[tuple[str, dict[str, Any]]] = []
 
     def _exec_remote(target: str, script: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -248,8 +260,7 @@ def test_w4_dbg_triage_host_root_and_file_forwarding(
         return json.loads(proc.stdout)
 
     # 1. CLI `dbg triage <host> --root <remote_dir> --json`
-    with patch("mindie_agent.debugger.triage._resolve_default_remote_runner", return_value=_exec_remote):
-        rc_root = cmd_triage(["ascend-a3-host", "--root", str(log_dir), "--json"])
+    rc_root = cmd_triage([host, "--root", str(log_dir), "--json"])
     assert rc_root == 0
     rep_root_env = json.loads(capsys.readouterr().out)
     assert rep_root_env["schema"] == "mindie.result/1"
@@ -257,44 +268,38 @@ def test_w4_dbg_triage_host_root_and_file_forwarding(
     assert rep_root["executed_remotely"] is True
     assert rep_root["root_cause_category"] == "hbm_oom"
     assert rep_root["files_scanned"] == 2
-    assert recorded[-1] == (
-        "ascend-a3-host",
-        {"path": str(log_dir), "latest": 32, "window_sec": 600},
-    )
 
     # 2. CLI `dbg triage <host> --file <remote_file> --json` (equivalent to `<host>:<remote_file>`)
-    with patch("mindie_agent.debugger.triage._resolve_default_remote_runner", return_value=_exec_remote):
-        rc_file = cmd_triage(["ascend-a3-host", "--file", str(log_a), "--json"])
+    rc_file = cmd_triage([host, "--file", str(log_a), "--json"])
     assert rc_file == 0
     rep_file = json.loads(capsys.readouterr().out)["payload"]
     assert rep_file["executed_remotely"] is True
     assert rep_file["root_cause_code"] == "EA0000"
     assert rep_file["files_scanned"] == 1
-    assert recorded[-1] == (
-        "ascend-a3-host",
-        {"path": str(log_a), "files": [str(log_a)], "latest": 32, "window_sec": 600},
-    )
 
     # 3. Multi-file remote forwarding via `--file f1 --file f2`
     rep_multi = triage_ascend_plog(
-        target_spec="ascend-a3-host",
+        target_spec=host,
         files=[str(log_a), str(log_b)],
         remote_runner=_exec_remote,
     )
     assert rep_multi.executed_remotely is True
     assert rep_multi.files_scanned == 2
     assert rep_multi.root_cause_category == "hbm_oom"
-    assert recorded[-1][1]["files"] == [str(log_a), str(log_b)]
+    assert recorded[-1] == (
+        host,
+        {"path": str(log_a), "files": [str(log_a), str(log_b)], "latest": 32, "window_sec": 600},
+    )
 
     # 4. Colon syntax `<host>:<remote_path>` continues to work identically
     rep_colon = triage_ascend_plog(
-        target_spec=f"ascend-a3-host:{log_a}",
+        target_spec=f"{host}:{log_a}",
         remote_runner=_exec_remote,
     )
     assert rep_colon.executed_remotely is True
     assert rep_colon.root_cause_code == "EA0000"
     assert recorded[-1] == (
-        "ascend-a3-host",
+        host,
         {"path": str(log_a), "latest": 32, "window_sec": 600},
     )
 
@@ -310,8 +315,7 @@ def test_w4_dbg_triage_host_root_and_file_forwarding(
     assert local_pos["root_cause_code"] == "EA0000"
 
     # 6. Conflicting remote path specs fail cleanly with unified exit 2 (USAGE_ERROR)
-    with patch("mindie_agent.debugger.triage._resolve_default_remote_runner", return_value=_exec_remote):
-        assert cmd_triage([f"ascend-a3-host:{log_dir}", "--root", str(log_dir)]) == 2
-        assert "Cannot combine" in capsys.readouterr().err
-        assert cmd_triage(["ascend-a3-host", "--root", str(log_dir), "--file", str(log_a)]) == 2
-        assert "Cannot combine" in capsys.readouterr().err
+    assert cmd_triage([f"{host}:{log_dir}", "--root", str(log_dir)]) == 2
+    assert "Cannot combine" in capsys.readouterr().err
+    assert cmd_triage([host, "--root", str(log_dir), "--file", str(log_a)]) == 2
+    assert "Cannot combine" in capsys.readouterr().err

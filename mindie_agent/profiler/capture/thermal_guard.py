@@ -44,9 +44,10 @@ from __future__ import annotations
 import json
 import urllib.parse
 import urllib.request
-from typing import Any, Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any
 
-from mindie_agent.profiler.memory.memory_units import _is_number
+from mindie_agent.profiler.sources.values import is_finite_number as _is_number
 
 TELEMETRY_REVIEW_SCHEMA = "mindie-thermal-guard/1"
 DEFAULT_COVERAGE_THRESHOLD = 1.0
@@ -128,14 +129,7 @@ def _expected_devices(
 
 
 def _device_statistics(window: Mapping[str, Any]) -> list[Mapping[str, Any]]:
-    raw: Any = None
-    value = window.get("devices")
-    if isinstance(value, list) and any(isinstance(item, Mapping) for item in value):
-        raw = value
-    elif isinstance(value, Mapping):
-        raw = value
-    if raw is None:
-        return []
+    raw = window.get("devices")
     if isinstance(raw, Mapping):
         result: list[Mapping[str, Any]] = []
         for key, value in raw.items():
@@ -149,7 +143,9 @@ def _device_statistics(window: Mapping[str, Any]) -> list[Mapping[str, Any]]:
                         item["device_id"] = device_id
                 result.append(item)
         return result
-    return [item for item in raw if isinstance(item, Mapping)]
+    if isinstance(raw, list):
+        return [item for item in raw if isinstance(item, Mapping)]
+    return []
 
 
 def _aggregate_device_statistics(window: Mapping[str, Any], expected: list[int] | None) -> list[Mapping[str, Any]]:
@@ -464,11 +460,9 @@ def review_telemetry_window(
             details={"value": declared_clock},
         ))
         declared_clock = None
-    if isinstance(declared_clock, bool) and declared_clock is False:
+    if declared_clock is False:
         clock_known: bool | None = False
-    elif isinstance(declared_clock, bool) and declared_clock is True:
-        clock_known = True
-    elif observed and all(item["clock_known"] is True for item in observed):
+    elif declared_clock is True or observed and all(item["clock_known"] is True for item in observed):
         clock_known = True
     elif observed and any(item["clock_known"] is False for item in observed):
         clock_known = False

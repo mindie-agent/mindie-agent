@@ -19,33 +19,75 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Hashable, Iterable, Mapping, Sequence, Set
+from dataclasses import dataclass, field
+from typing import TypeAlias, TypedDict, TypeGuard, TypeVar
 
-from ..runtime.contracts import LocalBoundaryToken
+from mindie_agent.sim.ir.bindings import HBM as HBM
+from mindie_agent.sim.ir.bindings import HOST_DRAM as HOST_DRAM
+from mindie_agent.sim.ir.bindings import SSD_NVME as SSD_NVME
+from mindie_agent.sim.ir.bindings import StoragePoolId as StoragePoolId
+from mindie_agent.sim.ir.window_lag import BounceBufferLease as BounceBufferLease
+
+from ..runtime.contracts import Event, LocalBoundaryToken
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _LedgerBoundary(LocalBoundaryToken):
     """A real completed boundary token for legacy name-based grant/reader calls."""
 
 
-@dataclass(frozen=True)
-class _HoldSnapshot:
-    """One consumer's registered backing range, version and binding facts."""
+_HoldBindingValue: TypeAlias = str | int | Event | LocalBoundaryToken | tuple[float | tuple[float, ...], ...] | None
 
+
+@dataclass(frozen=True, slots=True)
+class _HoldBinding:
+    name: str
+    value: _HoldBindingValue
+
+
+@dataclass(frozen=True, slots=True)
+class _HoldSnapshotFields:
     stages: tuple[float, ...]
     host_dram: float
     version: int
-    staging: tuple[float, ...] = ()
-    binding: tuple[tuple[str, object], ...] = ()
+    staging: tuple[float, ...] = field(default_factory=tuple)
+    binding_fields: tuple[_HoldBinding, ...] = ()
     #: The same backing split by physical rank.  Empty keeps the legacy
     #: stage-level call shape; a placement-aware caller fills one row per rank.
     rank_stages: tuple[tuple[float, ...], ...] = ()
     rank_staging: tuple[tuple[float, ...], ...] = ()
 
 
-@dataclass(frozen=True)
+class _HoldSnapshot(_HoldSnapshotFields):
+    """One consumer's registered backing range, version and binding facts."""
+
+    __slots__ = ()
+
+    def __init__(
+        self,
+        stages: tuple[float, ...],
+        host_dram: float,
+        version: int,
+        staging: Sequence[float] = (),
+        binding: tuple[tuple[str, _HoldBindingValue], ...] | None = None,
+        rank_stages: tuple[tuple[float, ...], ...] = (),
+        rank_staging: tuple[tuple[float, ...], ...] = (),
+        *,
+        binding_fields: tuple[_HoldBinding, ...] = (),
+    ) -> None:
+        if binding is not None:
+            binding_fields = tuple(_HoldBinding(name, value) for name, value in binding)
+        _HoldSnapshotFields.__init__(
+            self, stages, host_dram, version, tuple(staging), binding_fields, rank_stages, rank_staging,
+        )
+
+    @property
+    def binding(self) -> tuple[tuple[str, _HoldBindingValue], ...]:
+        return tuple((row.name, row.value) for row in self.binding_fields)
+
+
+@dataclass(frozen=True, slots=True)
 class _PhysicalRef:
     """One holder's reference to an explicit physical allocation.
 
@@ -61,12 +103,12 @@ class _PhysicalRef:
     storage: str
     tier: str
     physical_key: str
-    generation: object
+    generation: Hashable
     ranges: tuple[tuple[float, float], ...]
     host_ranges: tuple[tuple[float, float], ...] = ()
 
 
-def _finite_number(value, name: str) -> float:
+def _finite_number(value: float | Iterable[float], name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{name}_invalid")
     number = float(value)
@@ -75,7 +117,10 @@ def _finite_number(value, name: str) -> float:
     return number
 
 
-def _hashable_generation(value):
+_GenerationInput: TypeAlias = Hashable | Sequence[Hashable] | Mapping[Hashable, Hashable] | Set[Hashable]
+
+
+def _hashable_generation(value: _GenerationInput) -> Hashable:
     try:
         hash(value)
     except TypeError:
@@ -83,7 +128,20 @@ def _hashable_generation(value):
     return value
 
 
-def _half_open_ranges(value, size: float = 0.0) -> tuple[tuple[float, float], ...]:
+_RangeBound = TypeVar("_RangeBound")
+
+
+def _range_pair(item: float | Iterable[_RangeBound], error: str) -> tuple[_RangeBound, _RangeBound]:
+    if isinstance(item, (int, float)):
+        raise ValueError(error)
+    try:
+        lo, hi = item
+    except (TypeError, ValueError) as exc:
+        raise ValueError(error) from exc
+    return lo, hi
+
+
+def _half_open_ranges(value: float | Iterable[float | Iterable[float]] | None, size: float = 0.0) -> tuple[tuple[float, float], ...]:
     """Normalise explicit half-open byte ranges.
 
     Accepts ``None`` (meaning ``[0, size)``), a single number, a flat even
@@ -93,7 +151,9 @@ def _half_open_ranges(value, size: float = 0.0) -> tuple[tuple[float, float], ..
     size = max(0.0, _finite_number(size, "range_size"))
     if value is None:
         return ((0.0, size),) if size > 0.0 else ()
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
+    if type(value) is bool:
+        raise ValueError("range_sequence_invalid")
+    if isinstance(value, (int, float)):
         value = (value,)
     try:
         items = tuple(value)
@@ -115,10 +175,7 @@ def _half_open_ranges(value, size: float = 0.0) -> tuple[tuple[float, float], ..
     else:
         pairs = []
         for item in items:
-            try:
-                lo, hi = item
-            except (TypeError, ValueError) as exc:
-                raise ValueError("range_pair_invalid") from exc
+            lo, hi = _range_pair(item, "range_pair_invalid")
             pairs.append((_finite_number(lo, "range_bound"),
                           _finite_number(hi, "range_bound")))
     result = []
@@ -132,7 +189,7 @@ def _half_open_ranges(value, size: float = 0.0) -> tuple[tuple[float, float], ..
     return tuple(result)
 
 
-def _merge_ranges(ranges) -> tuple[tuple[float, float], ...]:
+def _merge_ranges(ranges: Iterable[tuple[float, float]]) -> tuple[tuple[float, float], ...]:
     ordered = sorted((float(lo), float(hi)) for lo, hi in ranges if hi > lo)
     merged: list[tuple[float, float]] = []
     for lo, hi in ordered:
@@ -143,11 +200,20 @@ def _merge_ranges(ranges) -> tuple[tuple[float, float], ...]:
     return tuple(merged)
 
 
-def _union_bytes(ranges) -> float:
+def _union_bytes(ranges: Iterable[tuple[float, float]]) -> float:
     return float(sum(hi - lo for lo, hi in _merge_ranges(ranges)))
 
 
-def _normalise_owner_spans(raw, width: int) -> tuple[tuple[int, int], ...] | None:
+_OwnerSpanInput: TypeAlias = Iterable[int | Iterable[int | float | str]]
+
+
+def _is_owner_mapping(raw: _OwnerSpanInput | Mapping[str, _OwnerSpanInput | None]) -> TypeGuard[Mapping[str, _OwnerSpanInput | None]]:
+    return isinstance(raw, Mapping)
+
+
+def _normalise_owner_spans(
+    raw: _OwnerSpanInput | Mapping[str, _OwnerSpanInput | None] | None, width: int,
+) -> tuple[tuple[int, int], ...] | None:
     """Normalise the T05 token-owner partition for ``width`` physical ranks.
 
     ``raw`` may be per-rank row counts (implicitly cumulative token spans) or
@@ -157,28 +223,25 @@ def _normalise_owner_spans(raw, width: int) -> tuple[tuple[int, int], ...] | Non
     """
     if raw is None:
         return None
-    if isinstance(raw, Mapping):
+    if _is_owner_mapping(raw):
         raw = raw.get("token_spans") or raw.get("spans") or raw.get("rows")
     if raw is None:
         return None
     items = tuple(raw)
     if len(items) != int(width):
         raise ValueError("memory_token_owner_partition_width_mismatch")
-    if all(isinstance(item, int) and not isinstance(item, bool) for item in items):
-        spans = []
+    counts = tuple(item for item in items if isinstance(item, int) and type(item) is not bool)
+    spans: list[tuple[int, int]] = []
+    if len(counts) == len(items):
         start = 0
-        for count in items:
+        for count in counts:
             if count < 0:
                 raise ValueError("memory_token_owner_partition_negative")
             spans.append((start, start + int(count)))
             start += int(count)
         return tuple(spans)
-    spans = []
     for item in items:
-        try:
-            lo, hi = item
-        except (TypeError, ValueError) as exc:
-            raise ValueError("memory_token_owner_partition_invalid") from exc
+        lo, hi = _range_pair(item, "memory_token_owner_partition_invalid")
         lo, hi = int(lo), int(hi)
         if lo < 0 or hi < lo:
             raise ValueError("memory_token_owner_partition_invalid")
@@ -186,14 +249,41 @@ def _normalise_owner_spans(raw, width: int) -> tuple[tuple[int, int], ...] | Non
     return tuple(spans)
 
 
-@dataclass(frozen=True)
+class CachePageMemberInput(TypedDict):
+    layer: int
+    component: str
+
+
+class CachePageGroupInput(TypedDict, total=False):
+    """Legacy keyword shape consumed by the cache page allocator."""
+
+    layers: Sequence[int]
+    components: Sequence[str]
+    members: Sequence[CachePageMemberInput]
+    tokens_per_page: int
+    bytes_per_layer_page: int
+    bytes_per_group_page: int
+    resident_tokens: int | None
+    max_in_flight_tokens: int
+    recycling_pages: int
+    fixed_pages: int
+    allocation: str
+    metadata_bytes_per_page: int
+    metadata_scan: str
+    auxiliary: bool
+
+
+RankTokenOwners: TypeAlias = tuple[int, ...] | tuple[tuple[int, int], ...]
+
+
+@dataclass(frozen=True, slots=True)
 class MemoryPolicy:
     workspace_bytes: float = 0
     graph_pool_bytes: float = 0
     communication_buffer_bytes: float = 0
     runtime_bytes: float = 0
     derive_workspace: bool = True
-    cache_page_groups: tuple[dict, ...] = ()
+    cache_page_groups: tuple[CachePageGroupInput, ...] = ()
     async_delayed_release_steps: int | None = None
     async_in_flight_lookahead_steps: int | None = None
     async_workspace_buffer_multiplier: float | None = None
@@ -212,7 +302,17 @@ class MemoryPolicy:
     #: per-rank counts or explicit half-open token spans.  ``None`` keeps the
     #: legacy stage-level split; an explicit uneven partition is never
     #: replaced by a stage average or a group minimum.
-    rank_token_owners: tuple | None = None
+    rank_token_owners: RankTokenOwners | None = None
+    storage_pools: tuple[StoragePoolId, ...] = (HBM, HOST_DRAM, SSD_NVME)
+    bounce_buffer_leases: tuple[BounceBufferLease, ...] = ()
+
+    def __post_init__(self) -> None:
+        if len(set(self.storage_pools)) != len(self.storage_pools):
+            raise ValueError("memory_policy_duplicate_storage_pool")
+        for lease in self.bounce_buffer_leases:
+            pool = lease.storage_pool_id.value_or(StoragePoolId(lease.pool.value))
+            if pool not in self.storage_pools:
+                raise ValueError(f"memory_policy_bounce_pool_not_declared:{pool.value}")
 
     @property
     def reserved(self) -> float:

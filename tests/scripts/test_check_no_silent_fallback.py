@@ -117,7 +117,7 @@ def _rules_for(source: str, rel: str = "mindie_agent/sim/sample.py") -> set[str]
         (
             "SFG-006",
             "mindie_agent/sim/hub/evaluator.py",
-            "def evaluate(plan):\n    return _typed_replay(plan) if ok else _legacy_replay(plan)\n",
+            "def evaluate(plan):\n    return build_typed_replay(plan) if ok else _legacy_replay(plan)\n",
         ),
         (
             "SFG-006",
@@ -377,7 +377,6 @@ def test_zero_false_positives_on_legitimate_explicit_patterns(desc: str, rel: st
 def test_cli_json_exit_codes_and_io_errors(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     clean_file = tmp_path / "mindie_agent" / "clean.py"
     clean_file.parent.mkdir(parents=True)
@@ -414,22 +413,14 @@ def test_cli_json_exit_codes_and_io_errors(
     assert rc_enc_txt == 2
     assert "check_no_silent_fallback:" in capsys.readouterr().err
 
-    # Unreadable file (OSError / PermissionError) -> exit 2
-    unreadable = tmp_path / "mindie_agent" / "locked.py"
-    unreadable.write_text("x = 1\n", encoding="utf-8")
-    real_read_text = Path.read_text
-
-    def deny_locked(self: Path, *args: object, **kwargs: object) -> str:
-        if self.name == "locked.py":
-            raise PermissionError(f"permission denied: {self}")
-        return real_read_text(self, *args, **kwargs)  # type: ignore[arg-type]
-
-    monkeypatch.setattr(Path, "read_text", deny_locked)
-    rc_perm = sfg.main(["--root", str(tmp_path), "--path", str(unreadable), "--json"])
+    # Unreadable entry matching *.py (directory named locked.py triggers real OS OSError on read_text) -> exit 2
+    unreadable_pkg = tmp_path / "unreadable_pkg"
+    (unreadable_pkg / "locked.py").mkdir(parents=True)
+    rc_perm = sfg.main(["--root", str(tmp_path), "--path", str(unreadable_pkg), "--json"])
     assert rc_perm == 2
     perm_doc = json.loads(capsys.readouterr().out)
     assert perm_doc["ok"] is False
-    assert "permission denied" in perm_doc["error"]
+    assert "locked.py" in perm_doc["error"]
 
 
 def test_dogfood_self_is_clean_and_multifile_fixture_smoke(

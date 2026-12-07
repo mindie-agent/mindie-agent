@@ -1,7 +1,7 @@
 # Product-orthogonal test taxonomy (Vol 6 §2). Consumed by scripts/check_test_orthogonality.py.
 # Every tests/<domain>/test_*.py must be registered here with non-empty `owns = [...]`.
 schema_version = 1
-domains = ["schema", "runtime", "collectives", "operators", "spine", "serving", "observations", "export", "product", "hygiene"]
+domains = ["schema", "runtime", "collectives", "operators", "spine", "serving", "observations", "export", "product", "hygiene", "spec_oracle"]
 support_dirs = ["_support", "_oracles", "fixtures", "runtime/native"]
 max_lines = 1500
 
@@ -35,9 +35,8 @@ owns = [
   "mindie_sim/prediction/efficiency/exposed_breakdown.py",
   "mindie_sim/prediction/execution/weight_prefetch.py",
   "mindie_sim/prediction/sharding/local_tp.py",
-  "mindie_sim/prediction/operators/recurrent/recover_ssm_work.py",
+  "mindie_agent/sim/prediction/frontend/recurrent_builders.py",
   "mindie_sim/prediction/collectives/startup.py",
-  "mindie_sim/prediction/efficiency/roofline_graph.py",
   "mindie_sim/optimization/dual_bound.py",
   "mindie_sim/rewrite/reload_bounds.py",
 ]
@@ -195,7 +194,7 @@ path = "product/test_law5_silicon_bands.py"
 tier = "tier0"
 owns = [
   "scripts/verify_law5_silicon_bands.py",
-  "mindie_sim/observations/campaign_reconcile.py",
+  "mindie_sim/reconciliation/ruler.py",
 ]
 
 [[module]]
@@ -321,8 +320,8 @@ tier = "tier0"
 owns = [
   "mindie_sim/prediction/operators/linear_attention/_gdn_decode_programs.py",
   "mindie_sim/prediction/operators/linear_attention/gdn_decode.py",
-  "mindie_sim/prediction/operators/linear_attention/gdn_prefill.py",
-  "mindie_sim/prediction/operators/recurrent/recurrent.py",
+  "mindie_agent/sim/prediction/operators/linear_attention/leaf.py",
+  "mindie_agent/sim/prediction/frontend/recurrent_linear_builders.py",
 ]
 
 [[module]]
@@ -331,8 +330,8 @@ tier = "tier0"
 owns = [
   "mindie_sim/prediction/operators/linear_attention/__init__.py",
   "mindie_sim/prediction/operators/linear_attention/common.py",
-  "mindie_sim/prediction/operators/linear_attention/gdn_prefill.py",
-  "mindie_sim/prediction/operators/recurrent/recurrent.py",
+  "mindie_agent/sim/prediction/operators/linear_attention/leaf.py",
+  "mindie_agent/sim/prediction/frontend/recurrent_linear_builders.py",
 ]
 
 # ---------------------------------------------------------------- runtime
@@ -343,3 +342,22 @@ owns = [
   "mindie_sim/prediction/program/invocation.py",
   "mindie_sim/schema/stack.py",
 ]
+
+[[module]]
+path = "cli/test_unified_cli_result_envelope_and_offload.py"
+tier = "tier0"
+owns = [
+  "mindie_sim/cli/__init__.py",
+  "mindie_sim/cli/parser.py",
+  "mindie_sim/cli/options.py",
+]
+
+[[module]]
+path = "spec_oracle/test_closure_oracles.py"
+tier = "tier1"
+owns = ["tests/sim/spec_oracle/closure_manifest.json", "tests/sim/spec_oracle/oracles.py"]
+
+[[module]]
+path = "spec_oracle/test_wave_schedule.py"
+tier = "tier0"
+owns = ["tests/sim/spec_oracle/wave_schedule.py"]

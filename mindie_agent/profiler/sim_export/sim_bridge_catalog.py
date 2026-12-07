@@ -18,9 +18,7 @@
   * No static model geometry, SKU or context-window table lives here. Model
     resolution uses the live catalog or packaged catalog data; hardware resolution queries
     ``mindie_sim.backends.ascend.profiles()`` plus ``HARDWARE_ALIASES``.
-  * Only trace-directory cell-tag shorthands remain local, and they can never
-    shadow a real catalog key. Unknown checkpoints raise instead of fuzzily
-    matching an unrelated model.
+  * Catalog keys and aliases are resolved from catalog declarations.
   * Missing facts stay absent so the export reports a concrete gap; timings are
     stripped from declared structure.
   * Every ``except OSError``/``except Exception`` is preceded by
@@ -36,36 +34,30 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 from collections.abc import Mapping, Sequence
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from mindie_agent.profiler.sources import _dfx_trace
+
 from ...contracts.ascend_identity import HARDWARE_TOPOLOGY_ALIASES, resolve_ascend_sku
+from ...contracts.capture_evidence import (
+    CaptureModeProvenance,
+    ClockSource,
+    DvfsEvidence,
+    ObservedClockSample,
+    positive_clock_mhz,
+)
 from ...core.io import safe_read_bounded
 from ...core.outcome import PreconditionError
+from ..analyze.dvfs_provenance import capture_mode_to_dict, dvfs_to_dict
+from ..sources.capture_bundle import canonicalize_capture_mode
 from ..sources.events import PARSER_VERSION, ProfilerUsageError
 from . import current_sim_export_services
 
 BRIDGE_SCHEMA = "mindie-profiler-sim-bridge/1"
-
-#: Trace-directory abbreviations only. A shorthand can never shadow a real key.
-_CELL_TAG_SHORTHANDS: dict[str, str] = {
-    "qwen330ba3b": "qwen3-30b-a3b",
-    "qwen35": "qwen3.5-35b-a3b",
-    "qwen35moe": "qwen3.5-moe",
-    "qwen36": "qwen3.6-27b",
-    "ds32": "deepseek-v3.2",
-    "dsv32": "deepseek-v3.2",
-    "glm5": "glm-5",
-    "glm51": "glm-5.1",
-    "kimik25": "kimi-k2.5",
-    "kimik3dspark": "kimi-k3-dspark",
-    "bailingv3": "bailing-v3",
-    "longcat": "longcat-flash-lite",
-    "hunyuan": "hunyuan-video-dit",
-}
-
 
 def _compact(value: Any) -> str:
     return re.sub(r"[\s_.-]+", "", str(value).casefold())
@@ -77,7 +69,7 @@ _MODEL_LOOKUP_BY_SERVICE: dict[int, tuple[object, dict[str, str]]] = {}
 @lru_cache(maxsize=1)
 def _packaged_model_lookup() -> dict[str, str]:
     data_dir = Path(__file__).resolve().parents[2] / "sim" / "_data"
-    stems = {
+    keys = {
         path.stem
         for path in sorted((data_dir / "model_configs").glob("*.json"))
         if path.is_file()
@@ -85,12 +77,13 @@ def _packaged_model_lookup() -> dict[str, str]:
     checkpoints = data_dir / "checkpoints" / "curated_checkpoints.json"
     curated = _mapping(_read_json(checkpoints)) if checkpoints.is_file() else {}
     aliases = _mapping(curated.get("model_aliases"))
+    keys.update(_mapping(curated.get("default_checkpoints")))
     lookup = {
         _compact(alias): target
         for alias, target in aliases.items()
-        if target in stems
+        if target in keys
     }
-    lookup.update((_compact(stem), stem) for stem in sorted(stems))
+    lookup.update((_compact(key), key) for key in sorted(keys))
     return lookup
 
 
@@ -121,7 +114,7 @@ def _model_lookup() -> dict[str, str]:
 
 _QUANT_SUFFIX_TOKENS: tuple[str, ...] = (
     "w4a4mxfp4", "w4a8mxfp4", "w4a4c8", "w8a8mxfp8", "w8a8c8",
-    "w8a8dynamic", "w4a8dynamic", "w4a16", "w8a16", "mxfp4", "mxfp8",
+    "w8a8dynamic", "w8a8quarot", "w4a8dynamic", "w4a16", "w8a16", "mxfp4", "mxfp8",
     "hifloat8", "hif8", "w4a4", "w4a8", "w8a8", "fp4e2m1", "fp4",
     "fp8e4m3", "fp8e5m2", "fp8", "int8", "int4", "bf16", "fp16",
 )
@@ -140,6 +133,12 @@ def resolve_sim_model_key(raw: Any) -> str:
     prefix matching is deliberately absent so ``Qwen3-8B`` cannot resolve onto
     an unrelated catalog entry. An unresolved spelling raises.
     """
+    if (resolved := _find_sim_model_key(raw)) is not None:
+        return resolved
+    raise ProfilerUsageError(f"unsupported or unrecognized model {raw!r}")
+
+
+def _find_sim_model_key(raw: Any) -> str | None:
     lookup = _model_lookup()
     value = str(raw).strip().rstrip("/").rsplit("/", 1)[-1]
     synthetic = re.fullmatch(r"synth-(.+)-l\d+-e\d+-k\d+", value, re.I)
@@ -154,8 +153,7 @@ def resolve_sim_model_key(raw: Any) -> str:
         for suffix in suffixes:
             if key.endswith(suffix) and key[:-len(suffix)] in lookup:
                 return lookup[key[:-len(suffix)]]
-        shorthand = _CELL_TAG_SHORTHANDS.get(key)
-        return lookup.get(_compact(shorthand)) if shorthand else None
+        return None
 
     result = exact(value)
     if result is not None:
@@ -164,9 +162,7 @@ def resolve_sim_model_key(raw: Any) -> str:
         result for token in value.split("_")
         if (result := exact(token)) is not None
     }
-    if len(hits) == 1:
-        return hits.pop()
-    raise ProfilerUsageError(f"unsupported or unrecognized model {raw!r}")
+    return hits.pop() if len(hits) == 1 else None
 
 
 _HARDWARE_TOKEN_BOUNDARY = r"(?<![0-9a-z]){}(?![0-9a-z-])"
@@ -257,6 +253,8 @@ def _resolve_hw_token(text: str, *, strict: bool = False) -> str | None:
 
 _JSON_NAMES = {"scene.json": "scene", "run_meta.json": "run_meta", "benchmark_summary.json": "benchmark_summary", "client_cell.json": "client_cell", "capture.json": "capture", "provenance.json": "provenance", "model_config.json": "model_config", "config.json": "model_config", "summary.json": "report", "attribution.json": "report", "analysis.json": "report", "report.json": "report"}
 
+_JSON_NAMES.update(dict.fromkeys(("capture_meta.json", "capture_manifest.json"), "capture_archive"))
+
 _CSV_NAMES = ("op_statistic.csv", "kernel_details.csv", "step_trace_time.csv", "api_statistic.csv")
 
 _SKIP_DIRS = {".git", ".venv", "__pycache__", ".pytest_cache", "node_modules", "dist", "build"}
@@ -287,7 +285,7 @@ def _read_metadata(path: Path, *, root: Path, limit: int, kind: str) -> bytes:
 
 def _decode_metadata_json(data: bytes, path: Path) -> Any:
     try:
-        return json.loads(data.decode("utf-8"))
+        return json.loads(data.decode("utf-8-sig"))
     except (ValueError, RecursionError) as exc:
         raise ProfilerUsageError(f"invalid JSON in {path}: {exc}") from exc
 
@@ -300,7 +298,7 @@ def _read_json(path: Path) -> Any:
 
 def _read_text(path: Path, limit: int = _METADATA_BYTES) -> str:
     return _read_metadata(path, root=path.parent, limit=limit, kind="text").decode(
-        "utf-8", errors="replace"
+        "utf-8-sig", errors="replace"
     )
 
 
@@ -406,27 +404,6 @@ def _strip_timings(value: Any) -> None:
 
 def _mapping(value: Any) -> dict[str, Any]: return dict(value) if isinstance(value, Mapping) else {}
 
-def _diagnostic_filled_values(facts: Mapping[str, Any], case: Mapping[str, Any], gaps: Sequence[str]) -> dict[str, Any]:
-    runtime, workload, model = _mapping(case.get("runtime")), _mapping(facts.get("workload")), _mapping(case.get("model"))
-    values: dict[str, Any] = {}
-    for gap in gaps:
-        if gap.startswith("workload."):
-            key = gap.split(".", 1)[1]
-            defaults = {"batch_size": 1, "seq_len": 4096, "decode_steps": 128, "prefix_len": 0}
-            values[gap] = workload[key] if workload.get(key) is not None else defaults.get(key)
-        elif gap == "machine.hardware":
-            values[gap] = _mapping(case.get("machine")).get("sku")
-        elif gap.startswith("runtime.parallel."):
-            values[gap] = _mapping(runtime.get("parallel")).get(gap.rsplit(".", 1)[-1], 1)
-        elif gap.startswith("runtime."):
-            key = gap.split(".", 1)[1]
-            values[gap] = runtime.get(key)
-        elif gap == "model.missing":
-            values[gap] = {"name": model.get("name"), "layers": model.get("layers")}
-        elif gap == "model.generic_geometry":
-            values[gap] = {k: model.get(k) for k in ("name", "hidden_size", "num_heads", "layers", "intermediate_size", "vocab_size")}
-    return values
-
 def _quantization(override: Any, run_meta: Mapping[str, Any], env: Mapping[str, str], cmd: str, config: Mapping[str, Any], bench: Mapping[str, Any], record: Mapping[str, Any]) -> str | None:
     for exp in (override, record.get("quantization"), record.get("quant"), run_meta.get("quantization"), run_meta.get("quant"), env.get("QUANTIZATION"), env.get("QUANT"), _mapping(bench.get("extra")).get("quantization")):
         if isinstance(exp, str) and exp.strip():
@@ -438,7 +415,7 @@ def _quantization(override: Any, run_meta: Mapping[str, Any], env: Mapping[str, 
             if (norm := _normalize_quant(exp)) is None:
                 raise ProfilerUsageError(f"unsupported or unrecognized quantization: {exp}")
             return norm
-    vals = (cmd, config.get("quantization"), config.get("quant_method"), run_meta.get("model_name"), run_meta.get("weight_path"), env.get("MODEL_NAME"), env.get("WEIGHT_PATH"))
+    vals = (cmd, config.get("quantization"), config.get("quant_method"), run_meta.get("model_name"), run_meta.get("model"), run_meta.get("weight_path"), env.get("MODEL_NAME"), env.get("WEIGHT_PATH"))
     return next((f for v in vals if (f := _normalize_quant(v))), None)
 
 def _validate_case(case: Mapping[str, Any], *, precomposed: bool = False,
@@ -484,38 +461,29 @@ def _validate_case(case: Mapping[str, Any], *, precomposed: bool = False,
         raise ProfilerUsageError(f"invalid simulation case: pp_exceeds_layers:{pp}>{layers}")
     if ep > 1:
         experts = model.get("num_experts", model.get("n_routed_experts"))
-        if model.get("ffn") != "moe" or type(experts) is not int or experts < 2:
+        if model.get("ffn", "moe") != "moe" or type(experts) is not int or experts < 2:
             raise ProfilerUsageError("invalid simulation case: ep_requires_moe_model")
         if experts % ep:
             raise ProfilerUsageError(f"invalid simulation case: ep_not_divisor_of_num_experts:{experts}%{ep}")
-    if diagnostic:
-        return
     services = require_sim_export_services()
-    if validator := getattr(services, "validate_case", None):
-        try:
+    try:
+        if validator := services.validate_case:
             validator(case)
-        except TimeoutError:
-            raise
-        except Exception as exc:
-            raise ProfilerUsageError(f"invalid simulation case: {exc}") from exc
-    else:
-        # The installed adapter exposes canonical Case parsing through the
-        # structure entry point. Disable call expansion for validation.
-        try:
+        else:
+            # Structure export also parses the case. Skip expanding calls.
             services.export_structure(
-                case, phase="prefill", tokens=1, scope="body",
-                expand_calls=False, apply_body_defaults=False,
+                case, phase="prefill", tokens=1, scope="body", expand_calls=False,
             )
-        except TimeoutError:
-            raise
-        except Exception as exc:
-            raise ProfilerUsageError(f"invalid simulation case: {exc}") from exc
+    except TimeoutError:
+        raise
+    except (ValueError, PreconditionError) as exc:
+        raise ProfilerUsageError(f"invalid simulation case: {exc}") from exc
 
 def _first_string(*values: Any) -> str | None: return next((v.strip() for v in values if isinstance(v, str) and v.strip()), None)
 
 def _detect_hardware_spec(override: Any, run_meta: Mapping[str, Any], record: Mapping[str, Any], env: Mapping[str, str], provenance: Mapping[str, Any], cell_tag: str | None, strings: Sequence[str]) -> tuple[str | None, str | None]:
     explicit_preset = _first_string(run_meta.get("topology_preset"), record.get("topology_preset"), env.get("TOPOLOGY_PRESET"), provenance.get("topology_preset"))
-    strict_val = _first_string(run_meta.get("npu_type"), run_meta.get("hardware"), run_meta.get("chip"), record.get("hw"), env.get("NPU_TYPE"))
+    strict_val = _first_string(run_meta.get("hardware_sku"), run_meta.get("sku"), run_meta.get("npu_type"), run_meta.get("hardware"), run_meta.get("chip"), record.get("hw"), env.get("NPU_TYPE"))
     if (ov := _first_string(override)) and (res := _resolve_hw_spec(ov, strict=True)):
         # A bare chip that names the captured SKU keeps the captured node topology;
         # an unparseable captured spelling never vetoes the explicit override.
@@ -549,20 +517,25 @@ def _checkpoint_source(value: Any) -> str | None:
         return f"https://huggingface.co/{slug}"
     return None
 
-def _detect_model(override: Any, run_meta: Mapping[str, Any], record: Mapping[str, Any], env: Mapping[str, str], cmd: str, config: Mapping[str, Any], cell_tag: str | None, strings: Sequence[str]) -> str | None:
+def _detect_model(override: Any, run_meta: Mapping[str, Any], record: Mapping[str, Any], env: Mapping[str, str], cmd: str, config: Mapping[str, Any], cell_tag: str | None, strings: Sequence[str], *, layers: int | None = None) -> str | None:
     if isinstance(override, str) and override.strip():
         return _checkpoint_source(override) or resolve_sim_model_key(override)
-    m_srv = re.search(r"(?:vllm\s+serve|--model|--served-model-name|--weight-path)(?:=|\s+)['\"]?([^\s'\"]+)", cmd)
-    explicit = (run_meta.get("model_name"), run_meta.get("weight_path"), run_meta.get("architecture_override"), record.get("model_name"), record.get("family"), env.get("MODEL_NAME"), env.get("WEIGHT_PATH"), _config_identity(config), m_srv.group(1) if m_srv else None)
+    m_srv = re.search(r"(?:vllm\s+serve|--model-path|--model|--weight-path)(?:=|\s+)['\"]?([^\s'\"]+)", cmd)
+    explicit = (run_meta.get("model_name"), run_meta.get("model"), run_meta.get("model_path"), run_meta.get("weight_path"), run_meta.get("architecture_override"), record.get("model_name"), record.get("family"), env.get("MODEL_NAME"), env.get("WEIGHT_PATH"), _config_identity(config), m_srv.group(1) if m_srv else None)
     for value in explicit:
+        if not isinstance(value, str):
+            continue
+        identity = Path(value).name
+        if layers is not None:
+            identity = re.sub(rf"(?i)[_-](?:{layers}l|l{layers})$", "", identity)
+        canonical = _find_sim_model_key(identity)
+        if canonical and _compact(identity) == _compact(canonical):
+            return canonical
         if checkpoint := _checkpoint_source(value):
             return checkpoint
     for value in (*explicit, cmd, cell_tag, *strings):
-        try:
-            if found := resolve_sim_model_key(value):
-                return found
-        except (ProfilerUsageError, ImportError):
-            continue
+        if found := _find_sim_model_key(value):
+            return found
     return _first_string(*explicit)
 
 def _graph_mode(override: Any, run_meta: Mapping[str, Any], env: Mapping[str, str], launch_mode: str, report: Mapping[str, Any], bench: Mapping[str, Any], record: Mapping[str, Any]) -> tuple[str | None, str | None]:
@@ -583,24 +556,31 @@ def _graph_mode(override: Any, run_meta: Mapping[str, Any], env: Mapping[str, st
     aliases = {
         **dict.fromkeys(("eager", "none"), ("eager", "none")),
         **dict.fromkeys(("full", "aclgraph", "aclgraph_full", "torchair",
-                         "full_decode", "full_decode_only"), ("aclgraph_full", "full")),
+                         "full_decode", "full_decode_only", "decode_only_graph_capture"), ("aclgraph_full", "full")),
         **dict.fromkeys(("piecewise",), ("piecewise", "piecewise")),
+        "full_and_piecewise": ("full_and_piecewise", "full_and_piecewise"),
     }
     if raw.lower() not in aliases:
         raise ProfilerUsageError(f"invalid simulation case: unknown_graph_mode:{raw}")
     return aliases[raw.lower()]
 
 def _hccl_mode(override: Any, run_meta: Mapping[str, Any], env: Mapping[str, str], cmd: str, bench: Mapping[str, Any], record: Mapping[str, Any]) -> str:
-    raw = override or env.get("HCCL_OP_EXPANSION_MODE")
+    raw = override if override is not None else env.get("HCCL_OP_EXPANSION_MODE")
     if raw is None:
         m = re.search(r"HCCL_OP_EXPANSION_MODE\s*=\s*['\"]?([A-Za-z0-9_]+)", cmd)
         raw = m.group(1) if m else _first_string(record.get("hccl_op_expansion_mode"), run_meta.get("hccl_op_expansion_mode"), _mapping(run_meta.get("env")).get("HCCL_OP_EXPANSION_MODE"), _mapping(bench.get("extra")).get("hccl_op_expansion_mode"))
     text = str(raw or "").strip().lower()
-    if text in {"ccu", "ccu_sched"}:
+    if text in {"", "unspecified"}:
+        return "unspecified"
+    if text == "ccu":
         return "ccu_sched"
-    if text in {"ccu_ms", "sdma", "host"}:
+    if text in {"aicpu", "ai_cpu", "ai cpu"}:
+        return "aicpu"
+    if text == "vector":
+        return "aiv"
+    if text in {"aiv", "ccu_sched", "ccu_ms", "sdma", "host", "host_ts"}:
         return text
-    return "aicpu" if ("aicpu" in text or "ai_cpu" in text or "ai cpu" in text) else "aiv" if ("aiv" in text or "vector" in text) else "unspecified"
+    raise ProfilerUsageError(f"invalid simulation case: unknown_hccl_expansion_mode:{raw}")
 
 
 def _first_float(*values: Any) -> float | None:
@@ -609,9 +589,52 @@ def _first_float(*values: Any) -> float | None:
             try:
                 if (num := float(v)) == num and abs(num) != float("inf"):
                     return num
-            except (TypeError, ValueError):
-                pass
+            except (TypeError, ValueError) as exc:
+                _dfx_trace.record_degraded("sim_bridge_numeric_evidence_invalid", str(exc))
     return None
+
+_CLOCK_SAMPLE_SOURCES: dict[str, ClockSource] = {
+    "trace_aicore_freq": "trace_aicore_freq",
+    "db_aicore_freq": "db_aicore_freq",
+    "capture_meta": "capture_meta",
+    "npu_smi": "npu_smi",
+}
+_MAX_C7_CLOCK_SAMPLES = 64
+
+
+def _report_capture_provenance(
+    report: Mapping[str, Any],
+) -> tuple[DvfsEvidence, CaptureModeProvenance, bool | None]:
+    raw_dvfs = _mapping(report.get("dvfs"))
+    raw_status = raw_dvfs.get("status")
+    mhz = positive_clock_mhz(raw_dvfs.get("observed_aicore_freq_mhz"))
+    source = _first_string(raw_dvfs.get("source"))
+    if raw_status == "observed" and mhz is not None and source is not None:
+        samples = []
+        raw_samples = raw_dvfs.get("samples")
+        if isinstance(raw_samples, list):
+            for row in raw_samples[:_MAX_C7_CLOCK_SAMPLES]:
+                sample = _mapping(row)
+                timestamp, die_id = sample.get("timestamp_ns"), sample.get("die_id")
+                sample_mhz = positive_clock_mhz(sample.get("freq_mhz"))
+                sample_source = _CLOCK_SAMPLE_SOURCES.get(str(sample.get("source")))
+                if (type(timestamp) is int and timestamp >= 0 and sample_mhz is not None
+                        and sample_source is not None and (die_id is None or type(die_id) is int and die_id >= 0)):
+                    samples.append(ObservedClockSample(timestamp, sample_mhz, die_id, sample_source))
+        dvfs = DvfsEvidence("observed", mhz, source, tuple(samples))
+    elif not raw_dvfs and (mhz := positive_clock_mhz(report.get("observed_aicore_freq_mhz"))) is not None:
+        dvfs = DvfsEvidence("observed", mhz, "c7_report.observed_aicore_freq_mhz")
+    else:
+        reason = _first_string(raw_dvfs.get("unobserved_reason")) or "no_aicore_freq_evidence"
+        dvfs = DvfsEvidence("unobserved", source=source if raw_status == "unobserved" else None,
+                            unobserved_reason=reason)
+    raw_mode = _mapping(report.get("capture_mode"))
+    canonical = canonicalize_capture_mode(_first_string(raw_mode.get("canonical_mode"))) or "unobserved"
+    mode = CaptureModeProvenance(canonical, _first_string(raw_mode.get("raw_mode")),
+                                 _first_string(raw_mode.get("source")))
+    pipe = report.get("pipe_utilization_present")
+    return dvfs, mode, pipe if isinstance(pipe, bool) else None
+
 
 def _attach_metadata(case: dict[str, Any], facts: Mapping[str, Any], observed: Mapping[str, Any], applied: Sequence[str]) -> None:
     runtime, spec_k, acc_len = case["runtime"], facts["structural"].get("spec_tokens"), _first_float(facts.get("mtp_acceptance_length"))
@@ -621,7 +644,12 @@ def _attach_metadata(case: dict[str, Any], facts: Mapping[str, Any], observed: M
     )
     if bucket_field and not runtime.get(bucket_field):
         metadata["graph_capture_gap"] = bucket_field
-    metadata.update(execution_mode=facts["execution_mode"], hccl_op_expansion_mode=facts["hccl_op_expansion_mode"], observed_profile=dict(observed))
+    metadata.update(execution_mode=facts["execution_mode"], observed_profile=dict(observed))
+    expansion = facts["hccl_op_expansion_mode"]
+    if str(expansion or "").strip().lower() not in {"", "unspecified"}:
+        metadata["hccl_op_expansion_mode"] = expansion
+    else:
+        metadata.pop("hccl_op_expansion_mode", None)
     if acc_len is not None and acc_len > 1.0:
         runtime["mtp_acceptance_length"] = round(float(acc_len), 4)
     if spec_k is not None:
@@ -631,7 +659,7 @@ def _attach_metadata(case: dict[str, Any], facts: Mapping[str, Any], observed: M
             # only and never mutates the composed model.
             aux = _mapping(case["model"].get("auxiliary"))
             metadata.update(
-                draft_mode=(facts.get("spec_method") or metadata.get("draft_mode") or
+                draft_mode=(metadata.get("draft_mode") or facts.get("spec_method") or
                             ("eagle3" if aux.get("eagle3") else
                              "dspark" if aux.get("dspark") and not aux.get("mtp") else "mtp")),
                 draft_proposal_tokens=int(spec_k),
@@ -639,7 +667,44 @@ def _attach_metadata(case: dict[str, Any], facts: Mapping[str, Any], observed: M
     if facts.get("trace_facts"):
         metadata["trace_geometry"] = dict(facts["trace_facts"])
     metadata["profiler_provenance"] = {"schema_version": BRIDGE_SCHEMA, "parser_version": PARSER_VERSION, "source_path": facts.get("source_path"), "source_kind": facts.get("source_kind"), "cell_tag": facts.get("cell_tag"), "extracted_hardware": facts["hardware"], "extracted_model": facts.get("model_override_raw") or facts.get("model"), "execution_mode": facts["execution_mode"], "hccl_op_expansion_mode": facts["hccl_op_expansion_mode"], "overrides_applied": list(applied), "parallel_origins": dict(facts["parallel_origins"]), "no_forward_latency_leakage": True}
-    metadata["bridge_summary"] = {"system": {"hardware": facts["hardware"], "model": facts.get("model"), "quantization": facts.get("quantization") or _mapping(case["model"].get("quant")).get("name") or case["model"].get("quantization"), "execution_mode": facts["execution_mode"], "hccl_op_expansion_mode": facts["hccl_op_expansion_mode"], "spec_tokens": spec_k}, "parallel": dict(facts["parallel"]), "workload": {key: value for key, value in facts["workload"].items() if not str(key).startswith("_")}}
+    dvfs, mode, pipe = facts.get("capture_provenance") or _report_capture_provenance({})
+    compact_dvfs = dvfs_to_dict(dvfs)
+    compact_dvfs.pop("samples")
+    compact_dvfs["sample_count"] = len(dvfs.samples)
+    for section in ("observed_profile", "profiler_provenance"):
+        metadata[section].update(
+            dvfs=dict(compact_dvfs),
+            observed_aicore_freq_mhz=dvfs.observed_aicore_freq_mhz,
+            pipe_utilization_present=pipe,
+            capture_mode=capture_mode_to_dict(mode),
+        )
+    if source_path := facts.get("source_path"):
+        metadata["profiler_provenance"]["source_path"] = Path(source_path).name
+    metadata["profiler_provenance"]["runtime_origins"] = {
+        key: {"source": source} for key, source in facts.get("runtime_origins", {}).items()
+    }
+    metadata["bridge_summary"] = {"system": {"hardware": facts["hardware"], "model": facts.get("model"), "quantization": facts.get("quantization") or _mapping(case["model"].get("quant")).get("name") or case["model"].get("quantization"), "execution_mode": facts["execution_mode"], "spec_tokens": spec_k}, "parallel": dict(facts["parallel"]), "workload": {key: value for key, value in facts["workload"].items() if not str(key).startswith("_")}}
+    if facts.get("quantization_initialization"):
+        metadata["profiler_provenance"]["quantization_initialization"] = facts["quantization_initialization"]
+    for field in ("sequence_parallel", "flashcomm1"):
+        if facts.get(field) is not None:
+            metadata["bridge_summary"]["parallel"]["sp"] = facts[field]
+    if facts.get("spec_method"):
+        metadata["bridge_summary"]["system"]["spec_method"] = facts["spec_method"]
+    if facts.get("image_size") is not None:
+        metadata["bridge_summary"]["workload"]["image_size"] = facts["image_size"]
+    if _mapping(facts.get("model_config")).get("vision_config"):
+        config = _mapping(facts["model_config"])
+        metadata["capture_model_config"] = {
+            key: config[key] for key in ("text_config", "language_config", "llm_config", "vision_config")
+            if key in config
+        }
+    if facts.get("workload_timing"):
+        metadata["workload_timing"] = facts["workload_timing"]
+    if facts.get("profile_step") is not None:
+        metadata["profile_step"] = facts["profile_step"]
+    if "hccl_op_expansion_mode" in metadata:
+        metadata["bridge_summary"]["system"]["hccl_op_expansion_mode"] = expansion
 
 def _first_int(*values: Any) -> int | None:
     return None if (num := _first_float(*values)) is None else int(num)
@@ -655,15 +720,100 @@ def _flatten_record(item: Mapping[str, Any]) -> dict[str, Any]:
         top_k = _first_int(m_mod.get("top_k"), m_mod.get("num_experts_per_tok"))
         sim_fields = {"hw": m_hw.get("sku") or m_hw.get("hardware_key") or m_hw.get("name"), "topology_preset": m_hw.get("topology_preset"), "model_name": m_mod.get("catalog_key") or m_mod.get("name"), "tp": m_par.get("tp", m_rt.get("tp")), "dp": m_par.get("dp", m_rt.get("dp")), "ep": m_par.get("ep", m_rt.get("ep")), "pp": m_par.get("pp", m_rt.get("pp")), "cp": m_par.get("dcp", m_par.get("cp", m_rt.get("cp"))), "pcp": m_par.get("pcp", m_par.get("prefill_context_parallel_size", m_rt.get("pcp"))), "concurrency": len(reqs) if reqs else None, "seq_len": req0.get("prompt_tokens"), "decode_steps": req0.get("output_tokens"), "prefix_len": req0.get("prefix_tokens"), "graph_mode": m_meta.get("execution_mode") or m_rt.get("graph_capture_mode") or m_rt.get("graph_mode"), "hccl_op_expansion_mode": m_meta.get("hccl_op_expansion_mode"), "layers": m_mod.get("layers"), "n_routed_experts": n_exp if (n_exp and n_exp > 0) else None, "num_experts_per_tok": top_k if (top_k and top_k > 0) else None, "spec_tokens": _first_int(m_meta.get("spec_tokens"), m_meta.get("draft_proposal_tokens")), "draft_max_model_len": _first_int(m_meta.get("draft_max_model_len")), "mtp_acceptance_length": _first_float(m_rt.get("mtp_acceptance_length")), "observed_profile": m_meta.get("observed_profile")}
         record.update({k: v for k, v in sim_fields.items() if v is not None})
-        bridge_workload = _mapping(_mapping(_mapping(m_meta.get("bridge_summary")).get("workload")))
+        if "profile_step" in m_meta:
+            record["profile_step"] = m_meta["profile_step"]
+        bridge_workload = _mapping(_mapping(m_meta.get("bridge_summary")).get("workload"))
         if bridge_workload.get("phase") is not None and record.get("phase") is None:
             record["phase"] = bridge_workload["phase"]
-        elif record.get("phase") is None and {"runtime", "slo"} <= set(item):
-            if (output := _first_int(req0.get("output_tokens"))) is not None:
-                record["phase"] = "prefill" if output <= 1 else "decode"
+        elif (record.get("phase") is None and {"runtime", "slo"} <= set(item)
+              and (output := _first_int(req0.get("output_tokens"))) is not None):
+            record["phase"] = "prefill" if output <= 1 else "decode"
     if record.get("hardware") and not record.get("hw"):
         record["hw"] = record["hardware"]
     return record
+
+# vLLM v0.11 EngineArgs OpenAI API server policy and Ascend platform cache policy.
+# https://github.com/vllm-project/vllm/blob/v0.11.0/vllm/engine/arg_utils.py
+# https://github.com/vllm-project/vllm-ascend/blob/v0.11.0/vllm_ascend/platform.py
+_VLLM_API_SERVER_LIMITS = (2048, 256)
+_VLLM_LARGE_DEVICE_API_SERVER_LIMITS = (8192, 1024)
+_VLLM_LARGE_DEVICE_GIB = 70
+_ASCEND_KV_BLOCK_SIZE = 128
+_MINDIE_PREFILL_TOKENS = 8192
+_MINDIE_DECODE_SEQUENCES = 200
+_SGLANG_PREFILL_TOKENS = 16384
+_SGLANG_PREFILL_CHUNKS_BY_MEMORY_GIB = (
+    (20, 2048), (32, 32768), (35, 2048), (60, 4096), (64, 32768),
+    (160, 8192), (float("inf"), 16384),
+)
+
+
+def _command_flags(command: str) -> dict[str, Any]:
+    tokens = shlex.split(command.replace("\\\n", " "))
+    flags = {}
+    for index, token in enumerate(tokens):
+        if token.startswith("--"):
+            key, sep, value = token[2:].partition("=")
+            following = tokens[index + 1] if index + 1 < len(tokens) else ""
+            flags[key.replace("_", "-")] = value if sep else following if following and not following.startswith("--") else True
+    return flags
+
+
+def _stack_defaults(
+    stack: str | None, runtime: dict[str, Any], config: Mapping[str, Any], hardware: str | None,
+    flags: Mapping[str, Any],
+) -> dict[str, str]:
+    if stack is None:
+        return {}
+    # Use the declared total device memory when available. Unversioned Ascend
+    # launches use the vLLM Ascend API-server policy for the supported SKU.
+    from ..abi.hardware_presets import resolve_chip_topology
+
+    model_limit = _first_int(config.get("max_position_embeddings"), config.get("max_sequence_length"))
+    defaults: dict[str, Any] = {"max_model_len": model_limit}
+    if stack == "vllm" and hardware is not None:
+        memory = resolve_chip_topology(hardware).memory_bytes
+        limits = (_VLLM_LARGE_DEVICE_API_SERVER_LIMITS
+                  if memory is not None and memory >= _VLLM_LARGE_DEVICE_GIB * 2**30 else _VLLM_API_SERVER_LIMITS)
+        chunked = runtime.get("enable_chunked_prefill", True)
+        model_limit = runtime.get("max_model_len", model_limit)
+        batched = runtime.get("max_num_batched_tokens", limits[0] if chunked else model_limit)
+        defaults.update(
+            kv_block_size=_ASCEND_KV_BLOCK_SIZE, kv_cache_dtype="auto", enable_chunked_prefill=True,
+            max_num_batched_tokens=batched, max_num_seqs=min(limits[1], batched) if batched else limits[1],
+        )
+    elif stack == "sglang":
+        # SGLang v0.5.5 ServerArgs resolves the live sequence cap from KV memory.
+        # https://github.com/sgl-project/sglang/blob/v0.5.5/python/sglang/srt/server_args.py
+        defaults["kv_cache_dtype"] = "auto"
+        if flags.get("attention-backend") in {None, "ascend"}:
+            defaults["kv_block_size"] = _ASCEND_KV_BLOCK_SIZE
+        chunk = _first_int(flags.get("chunked-prefill-size"))
+        if chunk is None and hardware is not None and (memory := resolve_chip_topology(hardware).memory_bytes):
+            chunk = next(tokens for gib, tokens in _SGLANG_PREFILL_CHUNKS_BY_MEMORY_GIB if memory < gib * 2**30)
+        if chunk is not None:
+            prefill = _first_int(flags.get("max-prefill-tokens")) or _SGLANG_PREFILL_TOKENS
+            defaults["max_num_batched_tokens"] = min(prefill, chunk) if chunk > 0 else prefill
+            defaults["enable_chunked_prefill"] = chunk > 0
+    elif stack == "mindie":
+        # MindIE Service 2.3 ScheduleConfig, Standard_LLM template.
+        # https://www.hiascend.com/doc_center/source/en/mindie/230/LLMframe/llmdev/mindie_service0285.html
+        defaults.update(
+            kv_block_size=_ASCEND_KV_BLOCK_SIZE, enable_chunked_prefill=False,
+            max_num_batched_tokens=_MINDIE_PREFILL_TOKENS, max_num_seqs=_MINDIE_DECODE_SEQUENCES,
+        )
+    origins = {}
+    for key, value in defaults.items():
+        if key not in runtime and value is not None:
+            runtime[key] = value
+            origins[key] = "stack_default"
+    if stack == "sglang" and "chunked-prefill-size" in flags and "enable_chunked_prefill" in origins:
+        origins["enable_chunked_prefill"] = "launch_script"
+    if (stack == "sglang" and "max_num_batched_tokens" in origins
+            and {"chunked-prefill-size", "max-prefill-tokens"} <= flags.keys()):
+        origins["max_num_batched_tokens"] = "launch_script"
+    return origins
+
 
 def _runtime_facts(
     run_meta: Mapping[str, Any], bench: Mapping[str, Any],
@@ -678,10 +828,10 @@ def _runtime_facts(
             sources.append(value)
             sources.extend(value[n] for n in ("runtime", "scheduler", "engine") if isinstance(value.get(n), Mapping))
     int_specs = (
-        ("max_num_seqs", ("max_num_seqs", "max_num_seq", "max_seqs"), ("MAX_NUM_SEQS", "MAX_SEQS"), ("max-num-seqs", "max-seqs")),
-        ("max_num_batched_tokens", ("max_num_batched_tokens", "max_batched_tokens"), ("MAX_NUM_BATCHED_TOKENS",), ("max-num-batched-tokens",)),
-        ("max_model_len", ("max_model_len", "max_sequence_length", "max_seq_len"), ("MAX_MODEL_LEN", "MAX_SEQ_LEN"), ("max-model-len", "max-seq-len")),
-        ("kv_block_size", ("kv_block_size", "block_size", "cache_block_size"), ("KV_BLOCK_SIZE", "BLOCK_SIZE"), ("block-size", "kv-block-size")),
+        ("max_num_seqs", ("max_num_seqs", "max_num_seq", "max_seqs", "maxBatchSize"), ("MAX_NUM_SEQS", "MAX_SEQS"), ("max-num-seqs", "max-seqs", "max-running-requests")),
+        ("max_num_batched_tokens", ("max_num_batched_tokens", "max_batched_tokens", "maxPrefillTokens"), ("MAX_NUM_BATCHED_TOKENS",), ("max-num-batched-tokens",)),
+        ("max_model_len", ("max_model_len", "max_sequence_length", "max_seq_len"), ("MAX_MODEL_LEN", "MAX_SEQ_LEN"), ("max-model-len", "max-seq-len", "context-length")),
+        ("kv_block_size", ("kv_block_size", "block_size", "cache_block_size", "cacheBlockSize"), ("KV_BLOCK_SIZE", "BLOCK_SIZE"), ("block-size", "kv-block-size", "page-size")),
     )
     result: dict[str, Any] = {}
     for key, names, env_names, flags in int_specs:
@@ -694,7 +844,7 @@ def _runtime_facts(
         if value is not None:
             result[key] = value
     for key, names, env_key, flag in (
-        ("enable_chunked_prefill", ("enable_chunked_prefill", "chunked_prefill"), "ENABLE_CHUNKED_PREFILL", "enable-chunked-prefill"),
+        ("enable_chunked_prefill", ("enable_chunked_prefill", "chunked_prefill", "enableSplitFuse"), "ENABLE_CHUNKED_PREFILL", "enable-chunked-prefill"),
         ("async_scheduling", ("async_scheduling",), "ASYNC_SCHEDULING", "async-scheduling"),
     ):
         raw_b = next((s.get(n) for s in sources for n in names if isinstance(s.get(n), (bool, str))), None)
@@ -705,11 +855,21 @@ def _runtime_facts(
             bval = False if re.search(rf"--no-{flag}(?:\s|$)", cmd) else True if re.search(rf"--{flag}(?:\s|$)", cmd) else None
         if bval is not None:
             result[key] = bval
+    if "enable_chunked_prefill" not in result:
+        template = _first_string(*(source.get("templateType") for source in sources))
+        if template in {"Standard", "Mix"}:
+            result["enable_chunked_prefill"] = template == "Mix"
+    if (utilization := _first_float(*(s.get("gpu_memory_utilization") for s in sources))) is not None:
+        if not 0 < utilization <= 1:
+            raise ProfilerUsageError("runtime.gpu_memory_utilization must be in (0, 1]")
+        result["gpu_memory_utilization"] = utilization
     kv_dtype = _first_string(*(s.get("kv_cache_dtype") for s in sources), env.get("KV_CACHE_DTYPE"))
     if kv_dtype is None and (m := re.search(r"--kv-cache-dtype(?:=|\s+)['\"]?([A-Za-z0-9_.-]+)", cmd)):
         kv_dtype = m.group(1)
     if kv_dtype is not None:
         result["kv_cache_dtype"] = kv_dtype
+    elif run_meta.get("dummy_c8_scales"):
+        result["kv_cache_dtype"] = "int8"
     dml = _first_int(*(s.get("draft_max_model_len") for s in sources), *(_mapping(s.get("metadata")).get("draft_max_model_len") for s in sources), *(_mapping(s.get("speculative_config")).get("draft_max_model_len") for s in sources), env.get("DRAFT_MAX_MODEL_LEN"))
     if dml is None and (m := re.search(r"--draft-max-model-len(?:=|\s+)(\d+)", cmd)):
         dml = int(m.group(1))
@@ -728,7 +888,9 @@ def _complete_model_config(config: Mapping[str, Any]) -> bool:
 def _complete_sim_model(model: Mapping[str, Any]) -> bool:
     if isinstance(model.get("layer_plans"), Sequence) and model.get("layer_plans"):
         return True
-    return _complete_model_config(model)
+    if key := model.get("catalog_key"):
+        return _find_sim_model_key(key) is not None
+    return _complete_model_config(_mapping(model.get("hf_config")) or model)
 
 def _model_production_gap(facts: Mapping[str, Any]) -> str | None:
     model = facts.get("model")
@@ -740,15 +902,7 @@ def _model_production_gap(facts: Mapping[str, Any]) -> str | None:
         return None
     if _checkpoint_source(model):
         return None
-    try:
-        resolve_sim_model_key(model)
-    except ProfilerUsageError:
-        return "model.generic_geometry"
-    except ImportError:
-        # Composition reports the missing runtime honestly; a missing catalog
-        # cannot be judged without ``mindie_sim``.
-        return None
-    return None
+    return "model.generic_geometry" if _find_sim_model_key(model) is None else None
 
 def _structural_overrides(run_meta: Mapping[str, Any], env: Mapping[str, str], config: Mapping[str, Any], record: Mapping[str, Any], report: Mapping[str, Any], bench: Mapping[str, Any] = {}, client: Mapping[str, Any] = {}, cmd: str = "") -> dict[str, int]:
     b_sum, b_extra = _mapping(bench.get("summary")), _mapping(bench.get("extra"))
@@ -795,7 +949,7 @@ def _parallel_overrides(
         ("dp", "data_parallel_size", ("DP", "DATA_PARALLEL_SIZE")),
         ("ep", "expert_parallel_size", ("EP", "EXPERT_PARALLEL_SIZE")),
         ("pp", "pipeline_parallel_size", ("PP", "PIPELINE_PARALLEL_SIZE")),
-        ("cp", "context_parallel_size", ("CP", "CONTEXT_PARALLEL_SIZE", "DCP")),
+        ("cp", "decode_context_parallel_size", ("CP", "CONTEXT_PARALLEL_SIZE", "DCP")),
         ("pcp", "prefill_context_parallel_size", ("PCP", "PREFILL_CONTEXT_PARALLEL_SIZE")),
     )
     result: dict[str, int] = {}
@@ -805,7 +959,10 @@ def _parallel_overrides(
         cell_match = re.search(rf"(?<![a-z]){key}[_-]?(\d+)", cell_tag, re.I) if cell_tag else None
         candidates = (
             ("override", overrides.get(key)), ("record", record.get(key)),
-            ("run_meta", declared.get(key, declared.get(f"{key}_size"))),
+            *(("run_meta", declared.get(name)) for name in (
+                key, f"{key}_size", long_key, *(("dcp", "context_parallel_size") if key == "cp" else ()),
+            )),
+            ("capture.launch", _mapping(run_meta.get("launch_parallel")).get(key)),
             *(("environment", env.get(name)) for name in env_keys),
             *(("benchmark", bench.get(name)) for name in (f"{key}_size", f"{key}_parallel_size", long_key)),
             ("client", client.get(f"{key}_size")), ("report.scene", scene.get(key)),
@@ -830,6 +987,7 @@ def _request_records(
 ) -> list[dict[str, Any]]:
     """Preserve real per-request identity/arrival/geometry when declared."""
     candidates = (
+        ("capture.profiled_requests", run_meta.get("profiled_requests")),
         ("client_cell.per_request", client.get("per_request")),
         ("benchmark.requests", bench.get("requests")),
         ("run_meta.workload.requests", _mapping(run_meta.get("workload")).get("requests")),
@@ -854,18 +1012,18 @@ def _request_records(
                 "arrival_ms": _first_float(row.get("arrival_ms"), row.get("arrival"),
                                            row.get("arrive_ms")),
                 "prompt_tokens": _first_float(row.get("prompt_tokens"), row.get("prompt_len"),
-                                            row.get("input_len"), row.get("context_tokens"),
-                                            usage.get("prompt_tokens")),
+                                            usage.get("prompt_tokens"), row.get("input_len"),
+                                            row.get("context_tokens")),
                 "output_tokens": _first_float(row.get("output_tokens"),
                                              row.get("output_len"),
+                                             row.get("completion_tokens"), usage.get("completion_tokens"),
                                              row.get("requested_max_tokens"),
-                                             row.get("decode_steps"), row.get("max_tokens"),
-                                             row.get("completion_tokens"),
-                                             usage.get("completion_tokens")),
-                "prefix_tokens": _first_float(row.get("prefix_tokens"), row.get("prefix_len")),
+                                             row.get("decode_steps"), row.get("max_tokens")),
+                "prefix_tokens": _first_float(row.get("prefix_tokens"), row.get("prefix_len"),
+                                              _mapping(usage.get("prompt_tokens_details")).get("cached_tokens")),
                 **{key: row[key] for key in (
                     "priority", "prefix_cache_key", "media_tokens", "media_encoded",
-                    "chain_id", "gap_ms",
+                    "chain_id", "gap_ms", "replica", "dp_rank", "image_grid_thw", "profile_batch",
                 ) if key in row},
                 **({"text_prompt_tokens": text} if (text := _first_int(
                     row.get("text_prompt_tokens"), row.get("text_tokens"))) is not None else {}),
@@ -879,7 +1037,7 @@ def _request_records(
         return result
     return []
 
-def _request_gaps(requests: Sequence[Any]) -> list[str]:
+def _request_gaps(requests: Sequence[Any], *, require_prefix: bool = True, require_arrival: bool = False) -> list[str]:
     gaps: list[str] = []
     for index, request in enumerate(requests):
         if not isinstance(request, Mapping):
@@ -897,9 +1055,14 @@ def _request_gaps(requests: Sequence[Any]) -> list[str]:
         prefix = _first_float(request.get("prefix_tokens"), request.get("prefix_len"))
         prompt = _first_int(request.get("prompt_tokens"), request.get("prompt_len"),
                             request.get("input_len"))
-        if prefix is None or not prefix.is_integer() or prefix < 0 or (prompt is not None and prefix > prompt):
+        if (prefix is None and require_prefix) or (prefix is not None and (
+            not prefix.is_integer() or prefix < 0 or (prompt is not None and prefix > prompt)
+        )):
             gaps.append(f"workload.requests[{index}].prefix_tokens")
-        if _first_float(request.get("arrival_ms"), request.get("arrival")) is None:
+        arrival = request.get("arrival_ms", request.get("arrival"))
+        if (arrival is not None or require_arrival) and (
+            (timestamp := _first_float(arrival)) is None or timestamp < 0
+        ):
             gaps.append(f"workload.requests[{index}].arrival_ms")
     return gaps
 
@@ -908,10 +1071,15 @@ def _case_request_gaps(value: Mapping[str, Any]) -> list[str]:
     requests = workload.get("requests")
     if not isinstance(requests, Sequence) or isinstance(requests, (str, bytes)) or not requests:
         return ["workload.requests"]
-    return _request_gaps(requests)
+    metadata = _mapping(_mapping(value.get("runtime")).get("metadata"))
+    bridge_workload = _mapping(_mapping(metadata.get("bridge_summary")).get("workload"))
+    return _request_gaps(
+        requests, require_prefix=bridge_workload.get("phase") != "decode",
+        require_arrival=metadata.get("workload_timing") == "arrival_rate",
+    )
 
 def _workload(overrides: Mapping[str, Any], run_meta: Mapping[str, Any], bench: Mapping[str, Any], client: Mapping[str, Any], env: Mapping[str, str], record: Mapping[str, Any], report: Mapping[str, Any], cell_tag: str | None = None, *,
-              trace: Mapping[str, Any] = {}) -> dict[str, Any]:
+              trace: Mapping[str, Any] = {}, flags: Mapping[str, Any] = {}) -> dict[str, Any]:
     declared, summary, scene = _mapping(run_meta.get("workload")), _mapping(bench.get("summary")), _mapping(report.get("scene"))
     design, prof_cfg = _mapping(summary.get("design")) or _mapping(bench.get("design")), _mapping(summary.get("profile"))
     reqs = bench.get("requests") if isinstance(bench.get("requests"), Sequence) and not isinstance(bench.get("requests"), (str, bytes)) else (client.get("per_request") if isinstance(client.get("per_request"), Sequence) and not isinstance(client.get("per_request"), (str, bytes)) else ())
@@ -921,8 +1089,9 @@ def _workload(overrides: Mapping[str, Any], run_meta: Mapping[str, Any], bench: 
         raw_batch = overrides.get("batch_size")
         if raw_batch is not None:
             batch_limit = _first_int(raw_batch)
-            if batch_limit is not None:
-                request_records = request_records[:max(1, batch_limit)]
+            if batch_limit is None or not 1 <= batch_limit <= len(request_records):
+                raise ProfilerUsageError("batch override exceeds the available capture request membership")
+            request_records = request_records[:batch_limit]
         if overrides.get("seq_len") is not None:
             for row in request_records:
                 row["prompt_tokens"] = int(overrides["seq_len"])
@@ -936,32 +1105,64 @@ def _workload(overrides: Mapping[str, Any], run_meta: Mapping[str, Any], bench: 
     if request_records:
         req0 = request_records[0]
     request_count = len(request_records) if request_records else (len(reqs) if reqs else None)
-    batch = _first_int(overrides.get("batch_size"), declared.get("batch_size"), declared.get("concurrency"), summary.get("concurrency"), bench.get("concurrency"), client.get("concurrency"), scene.get("concurrency"), record.get("concurrency"), request_count, env.get("CONCURRENCY"), trace.get("batch_size"))
-    obs_p = next((x[0] for x in (client.get("observed_prompt_tokens"), bench.get("observed_prompt_tokens")) if isinstance(x, Sequence) and not isinstance(x, (str, bytes)) and x), None)
+    batch = _first_int(
+        overrides.get("batch_size"), declared.get("batch_size"), declared.get("batch"),
+        declared.get("concurrency"), run_meta.get("batch_size"), run_meta.get("batch"),
+        run_meta.get("concurrency"), request_count, summary.get("concurrency"),
+        *(source.get("concurrency") for source in (bench, client, scene, record)),
+        env.get("CONCURRENCY"), *(flags.get(key) for key in ("batch", "batch-size", "concurrency")),
+        trace.get("batch_size"),
+    )
+    prompt_keys = ("seq_len", "prompt_len", "prompt_tokens", "input_len", "context_tokens")
+    output_keys = ("decode_steps", "decode_len", "output_len", "output_tokens", "max_tokens")
+    sources = (declared, design, run_meta, bench, client, record, scene)
+    declared_prompt = _first_int(
+        *(source.get(key) for source in sources for key in prompt_keys),
+        env.get("INPUT_LEN"), *(flags.get(key) for key in ("prompt-len", "input-len", "random-input-len")),
+    )
+    declared_output = _first_int(
+        *(source.get(key) for source in sources for key in output_keys),
+        prof_cfg.get("profile_max_tokens"), env.get("OUTPUT_LEN"),
+        *(flags.get(key) for key in ("output-len", "random-output-len", "max-tokens")),
+    )
+    obs_p = next((x[0] for x in (client.get("observed_prompt_tokens"), bench.get("observed_prompt_tokens"))
+                  if isinstance(x, Sequence) and not isinstance(x, (str, bytes)) and x), None)
     pref_suf = next((prefix + suffix for source in (bench, client)
                      if (prefix := _first_int(source.get("prefix_len"))) is not None
                      and (suffix := _first_int(source.get("suffix_len"))) is not None), None)
-    seq = _first_int(overrides.get("seq_len"), declared.get("seq_len"), declared.get("prompt_tokens"), declared.get("input_len"), declared.get("context_tokens"), design.get("seq_len"), design.get("prompt_tokens"), design.get("input_len"), bench.get("prompt_tokens"), client.get("prompt_tokens"), bench.get("seq_len"), client.get("seq_len"), bench.get("input_len"), client.get("input_len"), req0.get("prompt_tokens"), _mapping(req0.get("usage")).get("prompt_tokens"), obs_p, pref_suf, record.get("context_tokens"), record.get("seq_len"), scene.get("seq_len"), env.get("INPUT_LEN"), trace.get("seq_len"))
-    out_tot, n_ok = _first_int(summary.get("out_tokens")), _first_int(summary.get("n_ok"), summary.get("concurrency"), batch)
-    per_req_out = int(round(out_tot / max(1, n_ok or 1))) if (out_tot is not None and out_tot > 0) else None
-    direct_decode = _first_int(overrides.get("decode_steps"), declared.get("decode_steps"), declared.get("output_len"), declared.get("output_tokens"), design.get("decode_steps"), design.get("output_len"), design.get("max_tokens"), prof_cfg.get("profile_max_tokens"), req0.get("output_tokens"), req0.get("requested_max_tokens"), req0.get("completion_tokens"), _mapping(req0.get("usage")).get("completion_tokens"), bench.get("decode_len"), bench.get("output_len"), bench.get("output_tokens"), client.get("decode_len"), client.get("output_len"), client.get("output_tokens"), record.get("decode_steps"), record.get("output_len"), scene.get("decode_steps"), env.get("OUTPUT_LEN"), trace.get("decode_steps"))
-    decode = direct_decode if direct_decode is not None else per_req_out
+    seq = _first_int(
+        overrides.get("seq_len"), req0.get("prompt_tokens"), declared_prompt,
+        _mapping(req0.get("usage")).get("prompt_tokens"), obs_p, pref_suf, trace.get("seq_len"),
+    )
+    decode = _first_int(
+        overrides.get("decode_steps"), req0.get("output_tokens"), declared_output,
+        req0.get("requested_max_tokens"), req0.get("completion_tokens"),
+        _mapping(req0.get("usage")).get("completion_tokens"), trace.get("decode_steps"),
+    )
+    out_tot = _first_int(summary.get("out_tokens"))
+    n_ok = _first_int(summary.get("n_ok"), summary.get("concurrency"), batch)
+    for row in request_records:
+        if row["prompt_tokens"] is None:
+            row["prompt_tokens"] = declared_prompt
+        if row["output_tokens"] is None:
+            row["output_tokens"] = declared_output
     prefix = _first_float(overrides.get("prefix_len"), req0.get("prefix_tokens"), declared.get("prefix_len"), declared.get("shared_tokens"), design.get("prefix_len"), design.get("shared_tokens"), bench.get("shared_tokens"), client.get("shared_tokens"), bench.get("prefix_tokens"), client.get("prefix_tokens"), record.get("prefix_len"), env.get("PREFIX_LEN"), env.get("SHARED_TOKENS"))
+    if prefix is None and flags.get("no-enable-prefix-caching") is True:
+        prefix = 0.0
     if prefix is not None:
         if not prefix.is_integer():
             raise ProfilerUsageError(f"invalid simulation case: invalid_prefix_length:{prefix}")
         prefix = int(prefix)
     if prefix is None and seq is not None and (reuse := _first_float(bench.get("prefix_cache_reuse_ratio"), client.get("prefix_cache_reuse_ratio"))) is not None and 0.0 <= reuse <= 1.0:
         prefix = int(round(seq * reuse))
-    if prefix is not None and any(row.get("prefix_tokens") is None for row in request_records):
-        # A prefix measured on one request is not evidence for the other requests.
-        declared_prefix = _first_int(overrides.get("prefix_len"), declared.get("prefix_len"),
-                                     declared.get("shared_tokens"))
-        if declared_prefix is not None:
-            for row in request_records:
-                if row.get("prefix_tokens") is None:
-                    row["prefix_tokens"] = declared_prefix
-    phase_cands = (overrides.get("phase"), declared.get("phase"), declared.get("mode"), bench.get("phase"), bench.get("mode"), summary.get("phase"), summary.get("mode"), record.get("phase"), record.get("mode"), scene.get("phase"), scene.get("mode"), env.get("PHASE"), env.get("MODE"), trace.get("phase"))
+    declared_prefix = _first_int(overrides.get("prefix_len"), declared.get("prefix_len"),
+                                 declared.get("shared_tokens"))
+    if declared_prefix is None and flags.get("no-enable-prefix-caching") is True:
+        declared_prefix = 0
+    for row in request_records:
+        if row["prefix_tokens"] is None:
+            row["prefix_tokens"] = declared_prefix
+    phase_cands = (overrides.get("phase"), declared.get("phase"), declared.get("mode"), run_meta.get("phase"), bench.get("phase"), bench.get("mode"), summary.get("phase"), summary.get("mode"), record.get("phase"), record.get("mode"), scene.get("phase"), scene.get("mode"), env.get("PHASE"), env.get("MODE"))
     declared_phase = _first_string(overrides.get("phase")) or next(
         (
             value.strip() for value in phase_cands
@@ -970,11 +1171,16 @@ def _workload(overrides: Mapping[str, Any], run_meta: Mapping[str, Any], bench: 
         ),
         None,
     )
-    raw_phase = declared_phase or (
-        "prefill" if cell_tag and "prefill" in cell_tag.lower() else "decode"
-    )
-    phase_low = str(raw_phase).strip().lower()
-    phase = "prefill" if phase_low.startswith("prefill") else "decode" if phase_low.startswith("decode") else phase_low
+    if overrides.get("phase") is not None and overrides["phase"] not in {"prefill", "decode"}:
+        raise ProfilerUsageError("export phase must be prefill or decode")
+    if declared_phase is None and cell_tag:
+        tag_phase = re.search(r"(?:^|_)(prefill|decode)(?:[0-9]|_|$)", cell_tag.lower())
+        if tag_phase:
+            declared_phase = tag_phase[1]
+    if declared_phase is None and request_records and all(row["output_tokens"] for row in request_records):
+        declared_phase = "decode" if any(row["output_tokens"] > 1 for row in request_records) else "prefill"
+    phase_low = (declared_phase or str(trace.get("phase") or "")).lower()
+    phase = "prefill" if phase_low.startswith("prefill") else "decode" if phase_low.startswith("decode") else None
     if batch is not None and not 1 <= batch <= 4096:
         raise ProfilerUsageError(f"invalid simulation case: batch_size_out_of_bounds:{batch}")
     if ((seq is not None and seq < 1) or (decode is not None and decode < 1)
@@ -988,25 +1194,121 @@ def _workload(overrides: Mapping[str, Any], run_meta: Mapping[str, Any], bench: 
         "_explicit": {
             "batch_size": bool(request_records) or batch is not None,
             "seq_len": bool(request_records) or seq is not None,
-            "decode_steps": bool(request_records) or direct_decode is not None,
-            "phase": declared_phase is not None,
+            "decode_steps": bool(request_records) or decode is not None,
+            "phase": phase is not None,
             "requests": bool(request_records),
         },
         "_requests": request_records,
         "_aggregate": {
             "out_tokens": out_tot, "n_ok": n_ok,
-            "per_request_output": per_req_out,
-            "decode_from_aggregate": bool(direct_decode is None and per_req_out is not None),
+            "decode_from_aggregate": decode is None and out_tot is not None,
         },
     }
 
-def _extract_facts(bundle: Mapping[str, Any], overrides: Mapping[str, Any], *, diagnostic: bool = False) -> dict[str, Any]:
+def _archived_run(archive: Mapping[str, Any]) -> dict[str, Any]:
+    """Map capture declarations and profiled request receipts onto bridge inputs."""
+    if not archive:
+        return {}
+    saved = {**archive, **_mapping(archive.get("result"))}
+    features = _mapping(saved.get("features"))
+    batch = _mapping(saved.get("batch_profile"))
+    parallel_meta = _mapping(saved.get("parallel_meta"))
+    parallel = {**{axis: parallel_meta[axis] for axis in _PARALLEL_AXES if axis in parallel_meta},
+                **_mapping(saved.get("parallel_strategy"))}
+    argv = saved.get("serve_argv") or saved.get("argv") or []
+    flags = {}
+    for index, option in enumerate(argv[:-1]):
+        if option.startswith("--"):
+            name, separator, value = option.partition("=")
+            flags[name] = value if separator else argv[index + 1]
+    axes = {"tp": "tensor", "dp": "data", "pp": "pipeline", "cp": "decode-context", "pcp": "prefill-context"}
+    launch_parallel = {}
+    for axis, name in axes.items():
+        if (value := flags.get(f"--{name}-parallel-size")) is not None:
+            launch_parallel[axis] = value
+    devices = saved.get("devices") or saved.get("devices_used")
+    tp = _first_int(parallel.get("tp"), launch_parallel.get("tp"))
+    dp = _first_int(parallel.get("dp"), launch_parallel.get("dp"))
+    if isinstance(devices, list) and tp and dp and tp * dp == len(devices):
+        for axis in ("pp", "pcp"):
+            if axis not in parallel and axis not in launch_parallel:
+                launch_parallel[axis] = 1
+        if len(devices) == 1 and "cp" not in parallel and "cp" not in launch_parallel:
+            launch_parallel["cp"] = 1
+    ep_enabled = parallel.get("ep", "--enable-expert-parallel" in argv if argv else None)
+    if ep_enabled is False:
+        parallel["ep"] = 1
+    elif ep_enabled is True:
+        parallel.pop("ep", None)
+    compilation = _mapping(json.loads(flags["--compilation-config"])) if "--compilation-config" in flags else {}
+    graph_mode = _first_string(features.get("aclgraph_mode"), compilation.get("cudagraph_mode"),
+                               parallel_meta.get("cudagraph_mode"), saved.get("graph_mode"))
+    if "--enforce-eager" in argv or parallel_meta.get("eager") is True:
+        graph_mode = "eager"
+    workload = _mapping(saved.get("workload"))
+    if "num_requests" in batch:
+        workload["batch_size"] = batch["num_requests"]
+    prompts = batch.get("prompt_lengths")
+    if isinstance(prompts, list) and prompts:
+        workload.setdefault("batch_size", len(prompts))
+        if len(set(prompts)) == 1:
+            workload.setdefault("seq_len", prompts[0])
+    if "max_tokens" in batch:
+        workload.setdefault("decode_steps", batch["max_tokens"])
+    if phase := _first_string(saved.get("profiled_phase"), features.get("phase")):
+        workload.setdefault("phase", phase)
+    if batch.get("shared_prefix_tokens") == 0:
+        workload.setdefault("prefix_len", 0)
+    if "--no-enable-prefix-caching" in argv:
+        workload.setdefault("prefix_len", 0)
+    if features.get("prefill_scaling"):
+        workload["phase"] = "prefill"
+    if features.get("prefix_cache") is False or batch.get("prefix_hit_requests") == 0:
+        workload.setdefault("prefix_len", 0)
+    run = {
+        **saved, **parallel_meta, "parallel": parallel, "launch_parallel": launch_parallel,
+        "workload": workload, "graph_mode": graph_mode,
+        "capture_compilation": compilation,
+        "image_size": batch.get("image_size", saved.get("image_size")),
+    }
+    if utilization := flags.get("--gpu-memory-utilization"):
+        run["gpu_memory_utilization"] = float(utilization)
+    for line in (*saved.get("binding_log_excerpt", ()), *saved.get("server_log_highlights", ())):
+        if match := re.search(r"Chunked prefill is enabled with max_num_batched_tokens=(\d+)", line):
+            run["max_num_batched_tokens"] = int(match[1])
+            run["enable_chunked_prefill"] = True
+    if spec := flags.get("--speculative-config"):
+        run["speculative_config"] = _mapping(json.loads(spec))
+    if "--enable-sequence-parallel" in argv:
+        run["sequence_parallel"] = True
+    elif "--no-enable-sequence-parallel" in argv:
+        run["sequence_parallel"] = False
+    if not run.get("profiled_requests"):
+        groups = saved.get("profiled") or []
+        run["profiled_requests"] = [
+            {**request, "profile_batch": f"batch-{index}"}
+            for index, group in enumerate(groups) if isinstance(group, Mapping)
+            for request in group.get("results", ()) if isinstance(request, Mapping)
+        ]
+    return run
+
+
+def _extract_facts(bundle: Mapping[str, Any], overrides: Mapping[str, Any], *,
+                   diagnostic: bool = False, runtime_overrides: Mapping[str, Any] | None = None) -> dict[str, Any]:
     js = bundle.get("json", {})
     raw_rm, bench, client = _mapping(js.get("run_meta")), _mapping(js.get("benchmark_summary")), _mapping(js.get("client_cell"))
-    run_meta = {**{k: v for s in (client, bench) for k, v in s.items() if k not in ("summary", "metrics", "profile")}, **raw_rm}
-    raw_cfg = _mapping(js.get("model_config"))
-    config = {**_mapping(raw_cfg.get("text_config")), **_mapping(raw_cfg.get("language_config")), **_mapping(raw_cfg.get("llm_config")), **raw_cfg}
     capture, provenance = _mapping(js.get("capture")), _mapping(js.get("provenance"))
+    archive = _archived_run(_mapping(js.get("capture_archive")))
+    run_meta = {**{key: value for item in (client, bench) for key, value in item.items()
+                  if key not in ("summary", "metrics", "profile")}, **capture, **raw_rm, **archive}
+    raw_cfg = _mapping(js.get("model_config"))
+    nested_keys = ("text_config", "language_config", "llm_config")
+    config = {**raw_cfg, **{key: value for name in nested_keys
+                           for key, value in _mapping(raw_cfg.get(name)).items()}}
+    if bundle.get("request_log") and not (
+        run_meta.get("profiled_requests") or bench.get("requests") or client.get("per_request")
+    ):
+        client["per_request"] = bundle["request_log"]
     report, record = _mapping(bundle.get("report")), _mapping(bundle.get("case_record"))
     observed = _mapping(bundle.get("source_observed"))
     trace = _mapping(observed.get("_trace_facts"))
@@ -1017,24 +1319,61 @@ def _extract_facts(bundle: Mapping[str, Any], overrides: Mapping[str, Any], *, d
     if not trace.get("tp") and vocab and local_vocab and vocab % local_vocab == 0:
         trace["tp"] = vocab // local_vocab
     env, cmd = dict(bundle.get("env", {})), str(bundle.get("cmd", ""))
+    argv = run_meta.get("serve_argv") or run_meta.get("argv") or run_meta.get("launch_argv")
+    if not cmd and isinstance(argv, list) and all(isinstance(arg, str) for arg in argv):
+        cmd = shlex.join(argv)
+    cmd = cmd or _first_string(run_meta.get("launch_command"), run_meta.get("command")) or ""
+    stack = next((name for name, pattern in (
+        ("vllm", r"(?:^|[\s/])vllm\s+serve\s+|\bvllm\.entrypoints\.openai\.api_server\b"),
+        ("sglang", r"\bsglang\.launch_server\b|(?:^|[\s/])sglang\s+(?:serve\b|--model-path\b)"),
+        ("mindie", r"(?:^|[\s/])mindie(?:-service|service_daemon|serv_daemon|\s+(?:serve|--model|--config))\b"),
+    ) if re.search(pattern, cmd, re.M)), None)
+    command_flags = _command_flags(cmd)
+    if hf_overrides := command_flags.get("hf-overrides"):
+        if not isinstance(hf_overrides, str):
+            raise ProfilerUsageError("--hf-overrides requires a JSON object")
+        config_overrides = _mapping(json.loads(hf_overrides))
+        config.update(config_overrides)
+        for name in nested_keys:
+            merged = {**_mapping(raw_cfg.get(name)), **_mapping(config_overrides.get(name))}
+            if merged:
+                config[name] = merged
+                config.update(merged)
     services = current_sim_export_services()
-    if cmd and not diagnostic and (services is None or services.parse_launch is None):
+    if stack == "vllm" and (services is None or services.parse_launch is None):
         raise ProfilerUsageError("sim_case_incomplete:canonical_launch_parser_required")
-    launch = services.parse_launch(f"{cmd}\n") if cmd and services and services.parse_launch else None
-    if cmd and not diagnostic and launch is None:
-        raise ProfilerUsageError("sim_case_incomplete:canonical_launch_facts_missing")
-    launch_graph = ""
-    launch_parallel = {}
+    launch = (services.parse_launch(f"{cmd}\n")
+              if stack == "vllm" and services and services.parse_launch else None)
+    launch_graph = "eager" if command_flags.get("disable-cuda-graph") is True and stack == "sglang" else ""
+    launch_parallel = {
+        axis: command_flags[flag] for axis, flag in (
+            ("tp", "tensor-parallel-size"), ("dp", "data-parallel-size"), ("pp", "pipeline-parallel-size"),
+            ("cp", "decode-context-parallel-size"), ("pcp", "prefill-context-parallel-size"),
+        ) if flag in command_flags
+    }
+    if stack == "sglang":
+        for axis in ("tp", "dp", "pp", "ep"):
+            if axis not in launch_parallel and (value := command_flags.get(f"{axis}-size")) is not None:
+                launch_parallel[axis] = value
+    if stack == "mindie":
+        backend = _mapping(config.get("BackendConfig"))
+        deployment = _mapping(backend.get("ModelDeployConfig"))
+        models = deployment.get("ModelConfig")
+        checkpoint = _mapping(models[0]) if isinstance(models, list) and len(models) == 1 else {}
+        service_runtime = {**_mapping(backend.get("ScheduleConfig")), "max_model_len": deployment.get("maxSeqLen")}
+        run_meta["runtime"] = {**service_runtime, **_mapping(run_meta.get("runtime"))}
+        if checkpoint.get("modelWeightPath"):
+            run_meta.setdefault("model_path", checkpoint["modelWeightPath"])
     launch_flags = {}
     if launch is not None:
         launch_flags = dict(launch.raw_stack_flags)
         env = {**dict(launch_flags["env_vars"]), **env}
         origins = dict(launch.field_origins)
-        launch_parallel = {
+        launch_parallel.update({
             ("cp" if axis == "dcp" else axis): size
             for axis, size in launch.parallel.to_dict().items()
             if f"parallel.{axis}" in origins or (axis == "cp" and "parallel.dcp" in origins)
-        }
+        })
         launch_graph = ("eager" if "enforce_eager" in origins else
                         _first_string(dict(launch_flags["compilation_config"]).get("cudagraph_mode")) or "")
         if "parallel.ep" in origins:
@@ -1047,20 +1386,29 @@ def _extract_facts(bundle: Mapping[str, Any], overrides: Mapping[str, Any], *, d
             if inferred_ep == 1 and launch_domain > 1:
                 launch_parallel["ep"] = 1
         else:
-            launch_ep_enabled, launch_domain = False, None
+            launch_ep_enabled = False
     else:
-        launch_ep_enabled, launch_domain = False, None
+        launch_ep_enabled = False
     cmd_main = _strip_spec_cmd(cmd)
     strings = _candidate_strings(run_meta, bench, client, capture, provenance, config, report, record, env, cmd_main, bundle.get("source_path"), bundle.get("root"))
     b_sum = _mapping(bench.get("summary"))
-    cell_tag = _first_string(run_meta.get("cell_tag"), run_meta.get("cell"), run_meta.get("tag"), run_meta.get("label"), bench.get("cell"), bench.get("label"), b_sum.get("cell"), b_sum.get("label"), b_sum.get("tag"), client.get("cell"), client.get("label"), record.get("cell"), record.get("label"), record.get("cohort"), _mapping(report.get("scene")).get("label"), provenance.get("run_id"), capture.get("run_id")) or ((Path(str(bundle.get("source_path") or bundle.get("root"))).name or None) if (bundle.get("source_path") or bundle.get("root")) else None)
+    cell_tag = _first_string(run_meta.get("capture_id"), run_meta.get("cell_tag"), run_meta.get("cell"), run_meta.get("tag"), run_meta.get("label"), bench.get("cell"), bench.get("label"), b_sum.get("cell"), b_sum.get("label"), b_sum.get("tag"), client.get("cell"), client.get("label"), record.get("cell"), record.get("label"), record.get("cohort"), _mapping(report.get("scene")).get("label"), provenance.get("run_id"), capture.get("run_id")) or ((Path(str(bundle.get("source_path") or bundle.get("root"))).name or None) if (bundle.get("source_path") or bundle.get("root")) else None)
     execution_mode, graph_capture = _graph_mode(overrides.get("graph_mode"), run_meta, env, launch_graph, report, bench, record)
+    dvfs, capture_mode, pipe = bundle.get("capture_provenance") or _report_capture_provenance(report)
+    if capture_mode.canonical_mode == "unobserved":
+        for field, raw in (("execution_mode", execution_mode), ("graph_capture_mode", graph_capture)):
+            canonical = canonicalize_capture_mode(raw)
+            if canonical is not None and canonical != "unobserved":
+                capture_mode = CaptureModeProvenance(canonical, raw, f"facts.{field}")
+                break
+    if graph_capture is None and capture_mode.canonical_mode not in {"unobserved", "xlite_graph"}:
+        execution_mode, graph_capture = _graph_mode(capture_mode.canonical_mode, {}, {}, "", {}, {}, {})
     acc_len = _first_float(record.get("mtp_acceptance_length"), record.get("acceptance_length"), run_meta.get("mtp_acceptance_length"), _mapping(run_meta.get("workload")).get("mtp_acceptance_length"), _mapping(report.get("scene")).get("mtp_acceptance_length"), bench.get("mtp_acceptance_length"), b_sum.get("mtp_acceptance_length"), env.get("MTP_ACCEPTANCE_LENGTH"))
     scene_chip = _first_string(_mapping(js.get("scene")).get("chip"), _mapping(report.get("scene")).get("chip"))
     capture_chip = _first_string(capture.get("npu_type"), capture.get("chip"), provenance.get("chip"))
     hardware, topology_preset = _detect_hardware_spec(
         overrides.get("chip") or scene_chip or capture_chip, run_meta, record, env, provenance,
-        cell_tag if diagnostic else None, strings if diagnostic else (),
+        None, (),
     )
     spec_options = (_mapping(run_meta.get("speculative_config"))
                     or _mapping(_mapping(run_meta.get("recipe")).get("speculative_config"))
@@ -1070,27 +1418,72 @@ def _extract_facts(bundle: Mapping[str, Any], overrides: Mapping[str, Any], *, d
                                 spec_options.get("method"), env.get("SPEC_METHOD"),
                                 spec_match[1] if spec_match else None)
     structural = _structural_overrides(run_meta, env, config, record, report, bench, client, cmd)
-    if trace.get("layers"):
-        structural.setdefault("layers", trace["layers"])
+    if (spec_tokens := _first_int(spec_options.get("num_speculative_tokens"))) is not None:
+        structural["spec_tokens"] = spec_tokens
     parallel, parallel_origins = _parallel_overrides(
         overrides, run_meta, env, bench, client, report, cell_tag, record,
         trace=trace, profiler_meta=_mapping(js.get("profiler_metadata")),
         launch_parallel=launch_parallel,
     )
+    if trace.get("layers") and parallel.get("pp", 1) == 1:
+        structural.setdefault("layers", trace["layers"])
+    if stack in {"vllm", "sglang"}:
+        for axis in ("tp", "dp", "pp", "cp", "pcp"):
+            if axis not in parallel:
+                parallel[axis], parallel_origins[axis] = 1, "stack_default"
     if "ep" not in parallel and {"tp", "dp", "pcp"} <= parallel.keys():
-        domain = parallel["tp"] * parallel["dp"] * parallel["pcp"]
-        if launch_ep_enabled or (launch_domain == 1 and domain == 1):
-            parallel["ep"] = domain
+        if launch_ep_enabled or command_flags.get("enable-expert-parallel") is True:
+            parallel["ep"] = parallel["tp"] * parallel["dp"] * parallel["pcp"]
             parallel_origins["ep"] = "launch_script:tp*dp*pcp"
+        elif stack in {"vllm", "sglang"}:
+            parallel["ep"], parallel_origins["ep"] = 1, "stack_default"
+    workload = _workload(overrides, run_meta, bench, client, env, record, report, cell_tag,
+                         trace=trace, flags=command_flags)
+    runtime_facts = _runtime_facts(run_meta, bench, client, capture, report, record, env, cmd_main)
+    runtime_overrides = runtime_overrides or {}
+    runtime_facts.update(runtime_overrides)
+    runtime_origins = _stack_defaults(stack, runtime_facts, config, hardware, command_flags)
+    runtime_origins.update(dict.fromkeys(runtime_overrides, "cli_override"))
+    if parallel_origins.get("cp") == "stack_default":
+        runtime_origins["parallel.cp"] = "stack_default"
+    parallel_decl = _mapping(run_meta.get("parallel_strategy"))
+    sequence_parallel = next((value for item in (
+        overrides.get("sp"), run_meta.get("sequence_parallel"), parallel_decl.get("sp"),
+        _mapping(run_meta.get("features")).get("sequence_parallel"), env.get("ENABLE_SEQUENCE_PARALLEL"),
+    ) if (value := _runtime_bool(item)) is not None), None)
+    additional_config = dict(launch_flags.get("additional_config") or ())
+    flashcomm1 = _runtime_bool(additional_config.get("enable_flashcomm1"))
+    if flashcomm1 is not None:
+        runtime_origins["sequence_parallel"] = "launch_script:additional_config.enable_flashcomm1"
+    else:
+        flashcomm1 = _runtime_bool(run_meta.get("flashcomm1_sp"))
+        if flashcomm1 is None:
+            flashcomm1 = _runtime_bool(env.get("VLLM_ASCEND_ENABLE_FLASHCOMM1"))
+    if sequence_parallel is None:
+        if command_flags.get("enable-sequence-parallel") is True:
+            sequence_parallel = True
+        elif command_flags.get("no-enable-sequence-parallel") is True:
+            sequence_parallel = False
+        elif flashcomm1 is None and stack in {"vllm", "sglang"}:
+            sequence_parallel = False
+            runtime_origins["sequence_parallel"] = "stack_default"
+    if overrides.get("sp") is not None and flashcomm1 is not None:
+        flashcomm1, sequence_parallel = overrides["sp"], None
+        runtime_origins["sequence_parallel"] = "cli_override"
     model_override = overrides.get("model")
     custom_model_config = False
     try:
-        model = _detect_model(model_override, run_meta, record, env, cmd_main, config, cell_tag, strings)
+        model = _detect_model(model_override, run_meta, record, env, cmd_main, config, cell_tag, strings,
+                              layers=structural.get("layers"))
+        if model is None and _complete_model_config(config):
+            model = _config_identity(config)
     except ProfilerUsageError:
         if not overrides.get("explicit_model_config") or not isinstance(model_override, str) or "catalog_key" in config or not _complete_model_config(config):
             raise
         model = model_override.strip()
         custom_model_config = True
+    if model and _complete_model_config(config):
+        config.setdefault("name", model)
     return {
         "hardware": hardware,
         "topology_preset": topology_preset,
@@ -1108,14 +1501,26 @@ def _extract_facts(bundle: Mapping[str, Any], overrides: Mapping[str, Any], *, d
         "parallel": parallel,
         "parallel_origins": parallel_origins,
         "execution_mode": execution_mode, "graph_capture_mode": graph_capture,
+        "capture_provenance": (dvfs, capture_mode, pipe),
         "hccl_op_expansion_mode": _hccl_mode(overrides.get("hccl_expansion_mode"), run_meta, env, cmd_main, bench, record),
         "quantization": _quantization(overrides.get("quant"), run_meta, env, cmd_main, config, bench, record),
-        "workload": _workload(overrides, run_meta, bench, client, env, record, report, cell_tag, trace=trace),
-        "runtime_facts": _runtime_facts(run_meta, bench, client, capture, report, record, env, cmd_main),
+        "workload": workload, "runtime_facts": runtime_facts, "runtime_origins": runtime_origins,
+        "profiled_requests": run_meta.get("profiled_requests"),
+        "profile_step": run_meta.get("profile_step") or capture.get("profile_step") or record.get("profile_step"),
+        "image_size": run_meta.get("image_size"),
+        "sequence_parallel": sequence_parallel,
+        "flashcomm1": flashcomm1,
+        "capture_compilation": None if overrides.get("graph_mode") is not None else run_meta.get("capture_compilation"),
+        "capture_graph_mode": None if overrides.get("graph_mode") is not None else run_meta.get("graph_mode"),
+        "quantization_initialization": "dummy_c8_scales" if run_meta.get("dummy_c8_scales") else None,
+        "archived_capture": bool(archive),
+        "serving_stack": stack,
+        "workload_timing": _first_string(run_meta.get("workload_timing"), _mapping(run_meta.get("workload")).get("timing_basis")),
+        "model_config": raw_cfg,
         "cell_tag": cell_tag, "source_kind": bundle.get("source_kind") or "mapping",
         "source_path": bundle.get("source_path"), "config": config,
     }
 
 def _has_explicit_config(facts: Mapping[str, Any]) -> bool:
     cfg = _mapping(facts.get("config"))
-    return bool(not facts.get("model_override") and "catalog_key" not in cfg and _first_int(cfg.get("hidden_size"), cfg.get("d_model"), cfg.get("hidden_dim")) and _first_int(cfg.get("num_attention_heads"), cfg.get("num_heads"), cfg.get("n_heads")))
+    return not facts.get("model_override") and "catalog_key" not in cfg and _complete_model_config(cfg)

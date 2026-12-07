@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
@@ -275,11 +276,44 @@ class NpuDeviceState:
             return 0
         return max(0, self.hbm_total_mb - self.hbm_used_mb)
 
+    @property
+    def is_healthy(self) -> bool:
+        """Return True unless npu-smi reports a hard-unusable fault (Critical/Fault/Error/Offline/Fail)."""
+        return self.health.strip().lower() not in ("critical", "fault", "error", "offline", "fail")
+
+    @property
+    def health_tier(self) -> int:
+        """Admission preference tier: 0=OK, 1=Warning, 2=Alarm/other non-fatal, 3=hard-unusable."""
+        norm = self.health.strip().lower()
+        if norm == "ok":
+            return 0
+        if norm == "warning":
+            return 1
+        if norm in ("critical", "fault", "error", "offline", "fail"):
+            return 3
+        return 2
+
+    @property
+    def health_warning(self) -> str | None:
+        """Non-blocking operator warning for Alarm/Warning dies; None for OK or hard-unusable."""
+        norm = self.health.strip().lower()
+        if norm in ("alarm", "warning"):
+            return f"device {self.phy_id} reports Health={self.health.strip()}; usable in most cases, verify if workload fails"
+        return None
+
     def can_admit_shared(self, requested_per_die_hbm_mb: int) -> bool:
         """Unified SSOT admission check for --shared / allow_external_busy mode."""
-        if self.hbm_probe_error is not None or not self.vram_free_observed:
+        if not self.is_healthy or self.hbm_probe_error is not None or not self.vram_free_observed:
             return False
         return self.hbm_free_mb >= max(0, requested_per_die_hbm_mb)
+
+
+@dataclass(frozen=True, slots=True)
+class RunningContainer:
+    container_id: str
+    name: str
+    image: str
+    status: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -292,6 +326,10 @@ class HostProbeResult:
     hardware: HardwareSummary | None = None
     devices: tuple[NpuDeviceState, ...] = ()
     containers: tuple[str, ...] = ()
+    docker_exit_code: int | None = None
+    docker_stderr: str = ""
+    docker_error_code: Literal["container_list_failed"] | None = None
+    scoped_phy_ids: tuple[int, ...] = ()
     mounts: tuple[MountSpec, ...] = ()
     load_avg: tuple[float, float, float] | None = None
     top_cpu_processes: tuple[str, ...] = ()
@@ -371,6 +409,7 @@ class LeaseRequest:
     estimated_duration_s: float = DEFAULT_ESTIMATED_DURATION_S
     expected_epoch: str = "auto"  # "auto" enables 1-RTT cold submit-acquire
     wait_s: float = 0.0
+    allow_queue: bool = True
     container_name: str | None = None
     gang_id: str | None = None
 
@@ -394,6 +433,20 @@ class LeaseRequest:
                 raise ValueError(
                     f"service port {port} outside [{SERVICE_PORT_MIN}, {SERVICE_PORT_MAX}]"
                 )
+        for field_name, val in (
+            ("heartbeat_ttl_s", self.heartbeat_ttl_s),
+            ("queue_ttl_s", self.queue_ttl_s),
+            ("estimated_duration_s", self.estimated_duration_s),
+        ):
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val <= 0.0:
+                raise ValueError(f"{field_name} must be a finite number > 0, got {val!r}")
+        if (
+            isinstance(self.wait_s, bool)
+            or not isinstance(self.wait_s, (int, float))
+            or not math.isfinite(self.wait_s)
+            or self.wait_s < 0.0
+        ):
+            raise ValueError(f"wait_s must be a finite number >= 0, got {self.wait_s!r}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -438,6 +491,13 @@ class ContinuationRoute:
 
 
 @dataclass(frozen=True, slots=True)
+class LeaseBusyEvidence:
+    ports: bool
+    anchor: bool
+    hw: bool
+
+
+@dataclass(frozen=True, slots=True)
 class LeaseReceipt:
     """Strict mindie-lease-receipt/1 contract consumed by profiler T3 & sim/offload."""
 
@@ -468,12 +528,16 @@ class LeaseReceipt:
     receipt_unconfirmed: bool = False
     receipt_warning: str | None = None
     next: ContinuationRoute | None = None
+    health_warnings: tuple[str, ...] = ()
+    busy_evidence: LeaseBusyEvidence | None = None
+    last_heartbeat_at: float | None = None
 
     def to_receipt_dict(self) -> dict[str, object]:
         """Serialize to canonical mindie-lease-receipt/1 JSON object."""
         raw = asdict(self)
         raw["allowed_phy_ids"] = list(self.allowed_phy_ids)
         raw["service_ports"] = list(self.service_ports)
+        raw["health_warnings"] = list(self.health_warnings)
         raw["nodes"] = [
             {
                 **asdict(n),
@@ -503,6 +567,15 @@ class GangLeaseSpec:
     min_cpu_cores: int | None = None
     min_memory_mb: int | None = None
 
+    def __post_init__(self) -> None:
+        for field_name, val in (
+            ("reservation_ttl_s", self.reservation_ttl_s),
+            ("heartbeat_ttl_s", self.heartbeat_ttl_s),
+            ("estimated_duration_s", self.estimated_duration_s),
+        ):
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val <= 0.0:
+                raise ValueError(f"{field_name} must be a finite number > 0, got {val!r}")
+
 
 @dataclass(frozen=True, slots=True)
 class CompileLeaseSpec:
@@ -514,6 +587,7 @@ class CompileLeaseSpec:
     user_max_jobs: int | None = None  # Clamped via min(user_max_jobs, slots * jobs_per_slot)
     extra_env: Mapping[str, str] = field(default_factory=dict)
     wait_s: float = 0.0
+    allow_queue: bool = True
     estimated_duration_s: float = DEFAULT_ESTIMATED_DURATION_S
     use_container: bool = True
 

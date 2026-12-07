@@ -17,6 +17,9 @@
 from __future__ import annotations
 
 import json
+import os
+import signal
+import sys
 from pathlib import Path
 
 import pytest
@@ -135,11 +138,34 @@ def test_dfx_status_rejects_negative_tail(capsys: pytest.CaptureFixture[str]) ->
     assert result["message"] == "--tail must be non-negative"
 
 
-def test_dfx_status_propagates_inspection_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
-    def timed_out(path: str, *, tail_events: int) -> None:
-        assert (path, tail_events) == ("status.json", 10)
-        raise TimeoutError("DFX inspection timed out")
+def test_dfx_status_propagates_inspection_timeout(tmp_path: Path) -> None:
+    if os.name == "posix":
+        fifo_status = tmp_path / "status.json"
+        os.mkfifo(fifo_status)
 
-    monkeypatch.setattr(dfx_progress, "inspect_run_status", timed_out)
-    with pytest.raises(TimeoutError, match="DFX inspection timed out"):
-        dfx_cmd.run(["status", "--path", "status.json", "--json"])
+        def _alarm(_signum: int, _frame: object) -> None:
+            raise TimeoutError("DFX inspection timed out")
+
+        prev_handler = signal.signal(signal.SIGALRM, _alarm)
+        signal.setitimer(signal.ITIMER_REAL, 0.05)
+        try:
+            with pytest.raises(TimeoutError, match="DFX inspection timed out"):
+                dfx_cmd.run(["status", "--path", str(fifo_status), "--json"])
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0.0)
+            signal.signal(signal.SIGALRM, prev_handler)
+    else:
+        status_path = tmp_path / "status.json"
+        target_code = dfx_progress.inspect_run_status.__code__
+        previous_profiler = sys.getprofile()
+
+        def _watchdog(frame: object, event: str, _arg: object) -> None:
+            if event == "call" and getattr(frame, "f_code", None) is target_code:
+                raise TimeoutError("DFX inspection timed out")
+
+        sys.setprofile(_watchdog)
+        try:
+            with pytest.raises(TimeoutError, match="DFX inspection timed out"):
+                dfx_cmd.run(["status", "--path", str(status_path), "--json"])
+        finally:
+            sys.setprofile(previous_profiler)

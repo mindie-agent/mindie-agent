@@ -16,10 +16,10 @@ import hashlib
 import io
 import json
 import os
+import runpy
 import shutil
 import socket
 import ssl
-import subprocess
 import sys
 import tarfile
 import threading
@@ -29,12 +29,12 @@ from typing import Any
 
 import pytest
 from mindie_agent.cli.main import main as cli_main
-from mindie_agent.core.outcome import Deadline, ExitCode, OutcomeState, PreconditionError
-from mindie_agent.core.platform import PlatformKind
-from mindie_agent.core.process import ProcessSpec, run_owned
+from mindie_agent.core.locks import try_acquire_generation_retirement_lease
+from mindie_agent.core.outcome import Deadline, ExitCode
+from mindie_agent.core.platform import PlatformKind, which_native
+from mindie_agent.core.process import ProcessOutcome, ProcessSpec, run_owned
 from mindie_agent.install import cli as install_cli
-from mindie_agent.install import hosts, installer, shim
-from mindie_agent.install.api import HostDetection, HostInstallPlan, HostInstallReceipt
+from mindie_agent.install import shim
 from mindie_agent.knowledge.maintenance import run_doctor
 from mindie_agent.knowledge.snapshot import resolve_active_feeds_root
 
@@ -44,6 +44,91 @@ from scripts import verify_host_surface as verify_mod
 REPO_ROOT = Path(__file__).resolve().parents[2]
 INSTALL_SH = REPO_ROOT / "install.sh"
 CORPORA_SRC = REPO_ROOT / "corpora"
+
+
+def _create_venv(venv_dir: Path) -> Path:
+    result = run_owned(ProcessSpec(
+        (sys.executable, "-B", "-m", "venv", "--without-pip", str(venv_dir)),
+        Deadline.from_timeout(10),
+    ))
+    assert result.exit_code == ExitCode.OK, result.stderr
+    return verify_mod._venv_paths(venv_dir)[0]
+
+
+def _write_venv_entry_point(python: Path, body: str) -> None:
+    result = run_owned(ProcessSpec(
+        (str(python), "-B", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"),
+        Deadline.from_timeout(5),
+    ))
+    assert result.exit_code == ExitCode.OK, result.stderr
+    package = Path(os.fsdecode(result.stdout.strip())) / "mindie_agent"
+    package.mkdir(parents=True)
+    (package / "__main__.py").write_text(body, encoding="utf-8")
+
+
+@pytest.mark.tier0
+@pytest.mark.skipif(sys.platform != "win32", reason="Uses Windows LockFileEx and the Win32 runtime launcher")
+def test_windows_runtime_shim_defers_and_releases_real_generation_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("MINDIE_DATA_HOME", str(tmp_path))
+    monkeypatch.setenv("MINDIE_SHIM_ACTIVE_SLOT", "")
+    installed = shim.write_shim_and_wrapper(data_home=tmp_path)
+    shim_source = installed.shim_path.read_text(encoding="utf-8")
+    assert shim_source == inst._SHIM_TEMPLATE and len(shim_source.splitlines()) == 49
+
+    runtime = tmp_path / "runtime"
+    active = runtime / "runtimes" / "active"
+    previous = runtime / "runtimes" / "previous"
+    python = _create_venv(active / ".venv")
+    _write_venv_entry_point(
+        python,
+        'import os, sys\nprint(os.environ["MINDIE_SHIM_ACTIVE_SLOT"])\nsys.exit(7)\n',
+    )
+    previous_python = previous / ".venv" / "Scripts" / "python.exe"
+    previous_python.parent.mkdir(parents=True)
+    shutil.copyfile(python, previous_python)
+    (runtime / "pointers.json").write_text(
+        json.dumps({"current": "active", "previous": "previous"}), encoding="utf-8",
+    )
+
+    def launch() -> ProcessOutcome:
+        return run_owned(ProcessSpec(
+            (sys.executable, "-B", str(installed.shim_path)),
+            Deadline.from_timeout(5),
+        ))
+
+    lease = try_acquire_generation_retirement_lease(active)
+    assert lease is not None
+    with lease:
+        deferred = launch()
+        assert deferred.exit_code == ExitCode.LOCK_DEFERRED
+        assert deferred.stdout == b""
+        error = json.loads(deferred.stderr)
+        assert error["error_code"] == "LOCK_DEFERRED"
+        assert error["active_generation"] == "active"
+
+    with pytest.raises(SystemExit) as launched:
+        runpy.run_path(str(installed.shim_path), run_name="__main__")
+    assert launched.value.code == 7
+    captured = capfd.readouterr()
+    assert captured.out.splitlines() == ["active"] and captured.err == ""
+    lease = try_acquire_generation_retirement_lease(active)
+    assert lease is not None
+    lease.close()
+
+    python.write_bytes(b"invalid executable")
+    with pytest.raises(SystemExit) as failed:
+        runpy.run_path(str(installed.shim_path), run_name="__main__")
+    assert failed.value.code == ExitCode.RUNTIME_ERROR
+    error = json.loads(capfd.readouterr().err)
+    assert error["error_code"] == "RUNTIME_START_FAILED"
+    assert error["active_generation"] == "active"
+    assert not (previous / ".inuse").exists()
+
+    lease = try_acquire_generation_retirement_lease(active)
+    assert lease is not None
+    lease.close()
 
 
 def _make_exec(path: Path, body: str = "#!/usr/bin/env sh\nexit 0\n") -> Path:
@@ -188,6 +273,14 @@ def test_standalone_long_paths_and_failed_archive_preserve_active_corpus(tmp_pat
     assert list(active.parent.iterdir()) == [active]
     assert pointer.read_bytes() == before
 
+    nested_archive = tmp_path / "nested.tar.gz"
+    nested_member = f"{'a' * 150}/{'b' * 150}/unit.md"
+    with tarfile.open(nested_archive, "w:gz") as tf:
+        tf.addfile(tarfile.TarInfo(nested_member))
+    nested_out = tmp_path / "nested_out"
+    inst._safe_extract_standalone(nested_archive, nested_out)
+    assert Path(inst.to_win_extended_path(nested_out / nested_member)).is_file()
+
     deep_archive = tmp_path / "deep.tar.gz"
     with tarfile.open(deep_archive, "w:gz") as tf:
         tf.addfile(tarfile.TarInfo(f"{'a' * 300}/unit.md"))
@@ -207,108 +300,54 @@ def test_h1_02_resolve_signed_python_skips_generational_paths_and_windowsapps_st
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """RC3A-WIN11-SIGNED-PYTHON-GENPATH-002: never return /runtimes/ or /generations/ Python."""
-    gen_py = _make_exec(
-        tmp_path / "data" / "runtime" / "runtimes" / "win32-x86_64-py311-0.2.0-deadbeef" / ".venv" / "Scripts" / "python.exe",
-        "#!/usr/bin/env sh\nexit 0\n",
-    )
-    gen_py2 = _make_exec(
-        tmp_path / "data" / "runtime" / "generations" / "g1" / "python.exe",
-        "#!/usr/bin/env sh\nexit 0\n",
-    )
-    stub_py = tmp_path / "AppData" / "Local" / "Microsoft" / "WindowsApps" / "python.exe"
-    stub_py.parent.mkdir(parents=True, exist_ok=True)
-    stub_py.write_bytes(b"")  # 0-byte WindowsApps stub
-    base_prefix = tmp_path / "BasePython311"
-    prefix_py = _make_exec(base_prefix / "python.exe", "MZ-signed-python-placeholder")
-    base_py = _make_exec(tmp_path / "ConfiguredPython" / "python.exe", "MZ-signed-python-placeholder")
+    """A runtime venv and a WindowsApps alias must never become the host interpreter."""
+    generation = tmp_path / "data" / "runtime" / "runtimes" / "active" / ".venv"
+    generation_python = _create_venv(generation)
+    windows_apps = tmp_path / "WindowsApps"
+    alias = _make_exec(windows_apps / "python.exe", "")
+    monkeypatch.setenv("PATH", str(windows_apps))
 
-    # 1. shim.resolve_signed_python skips generational preferred & sys.executable -> resolves base_executable/base_prefix
-    monkeypatch.setattr(sys, "executable", str(gen_py))
-    monkeypatch.setattr(sys, "_base_executable", str(base_py), raising=False)
-    monkeypatch.setattr(sys, "base_prefix", str(base_prefix))
-    monkeypatch.setattr(shim, "which_native", lambda _name: stub_py)
+    assert which_native("python.exe") is None
+    assert inst._which_native("python.exe", "win32") is None
+    for preferred in (generation_python, alias):
+        resolved = shim.resolve_signed_python(preferred=preferred, platform_kind=PlatformKind.WIN32)
+        assert resolved == Path(sys.executable)
 
-    resolved = shim.resolve_signed_python(preferred=gen_py2, platform_kind=PlatformKind.WIN32)
-    norm_res = str(resolved).replace("\\", "/").lower()
-    assert "/runtimes/" not in norm_res and "/generations/" not in norm_res, f"Leaked generational path: {resolved}"
-    assert resolved == base_py
+    data_home = tmp_path / "data"
+    host_home = tmp_path / "workbuddy"
+    monkeypatch.setenv("WORKBUDDY_HOME", str(host_home))
+    program = """
+import sys
+from pathlib import Path
+from mindie_agent.core.platform import PlatformKind
+from mindie_agent.install import hosts, installer, shim
+from mindie_agent.core.outcome import OutcomeState
+from scripts import install
 
-    # 2. Also resolves via sys.base_prefix when _base_executable is absent/generational.
-    monkeypatch.setattr(sys, "_base_executable", str(gen_py), raising=False)
-    resolved_bp = shim.resolve_signed_python(preferred=gen_py, platform_kind=PlatformKind.WIN32)
-    assert resolved_bp == prefix_py
-
-    # 3. Standalone scripts/install.py::_resolve_signed_python matches identical contract.
-    monkeypatch.setattr(inst, "_which_native", lambda _name, _plat: stub_py)
-    assert inst._resolve_signed_python("win32") == prefix_py
-    monkeypatch.setattr(sys, "base_prefix", str(tmp_path / "missing_python"))
-    with pytest.raises(PreconditionError) as library_error:
-        shim.resolve_signed_python(preferred=gen_py2, platform_kind=PlatformKind.WIN32)
-    assert library_error.value.error_code == "PYTHON_UNAVAILABLE"
-    with pytest.raises(inst._InstallCliError) as standalone_error:
-        inst._resolve_signed_python("win32")
-    assert standalone_error.value.error_code == "PYTHON_UNAVAILABLE"
-
-    # 4. installer.apply_hosts_only() under generational sys.executable on WIN32 passes non-generational python to hosts.
-    monkeypatch.setattr(sys, "_base_executable", str(base_py))
-    captured_cmds: list[tuple[str, ...]] = []
-
-    class _SpyHost:
-        host_id = "wb"
-
-        def detect(self) -> HostDetection:
-            return HostDetection(
-                host_id="wb",
-                installed=True,
-                binary_path=None,
-                config_dir=tmp_path / "wb",
-                detected_version=None,
-            )
-
-        def plan(
-            self,
-            detection: HostDetection,
-            *,
-            shim_path: Path,
-            signed_python: Path,
-            surface: Any = "all",
-        ) -> HostInstallPlan:
-            cmd = shim.build_host_mcp_command(
-                "wb",
-                shim_path=shim_path,
-                signed_python=signed_python,
-                surface=surface,
-                platform_kind=PlatformKind.WIN32,
-            )
-            hosts.validate_mcp_command(cmd, host_id="wb")
-            captured_cmds.append(cmd)
-            return HostInstallPlan(
-                host_id="wb",
-                target_paths=(),
-                mcp_command=cmd,
-                hooks_count=0,
-                skill_path=None,
-                actions=(),
-            )
-
-        def apply(self, plan: HostInstallPlan, *, deadline: Deadline) -> HostInstallReceipt:
-            return HostInstallReceipt(host_id="wb", outcome=OutcomeState.SUCCEEDED, written_paths=(), verified=True, message="ok")
-
-    receipts = installer.apply_hosts_only(
-        hosts=("wb",),
-        data_home=tmp_path / "data",
-        host_installers=[_SpyHost()],  # type: ignore[list-item]
-        platform_kind=PlatformKind.WIN32,
-    )
-    assert len(receipts) == 1 and receipts[0].outcome is OutcomeState.SUCCEEDED
-    assert captured_cmds == [
-        (
-            str(base_py), "-B", "-X", "utf8", str(tmp_path.resolve() / "data" / "current" / "mindie_shim.py"),
-            "mcp", "serve", "--host", "wb",
-        )
-    ]
-    assert len(shim.render_shim_source().splitlines()) < 50
+data_home = Path(sys.argv[1])
+assert "/runtimes/" in sys.executable.replace(chr(92), "/")
+base_python = Path(sys._base_executable)
+assert "/runtimes/" not in str(base_python).replace(chr(92), "/")
+assert shim.resolve_signed_python(platform_kind=PlatformKind.WIN32) == base_python
+assert install._resolve_signed_python("win32") == base_python
+shim.write_shim_and_wrapper(data_home=data_home, platform_kind=PlatformKind.WIN32)
+(receipt,) = installer.apply_hosts_only(
+    hosts=("wb",), data_home=data_home, platform_kind=PlatformKind.WIN32,
+)
+assert receipt.outcome is OutcomeState.SUCCEEDED and receipt.verified, receipt.message
+driver = hosts.WorkBuddyHostInstaller(platform_kind=PlatformKind.WIN32)
+assert hosts.read_registered_surface(
+    driver.detect(), data_home=data_home, platform_kind=PlatformKind.WIN32,
+) == "all"
+"""
+    # The project and its already installed dependencies are visible to the isolated venv.
+    result = run_owned(ProcessSpec(
+        (str(generation_python), "-B", "-c", program, str(data_home)),
+        Deadline.from_timeout(10),
+        cwd=REPO_ROOT,
+        env_overrides=(("PYTHONPATH", os.pathsep.join(sys.path)),),
+    ))
+    assert result.exit_code == ExitCode.OK, result.stderr.decode(errors="replace")
 
 
 # ---------------------------------------------------------------------------
@@ -402,10 +441,10 @@ def test_h1_04_win32_cmd_wrapper_pure_ascii_with_chinese_username(tmp_path: Path
 
     # 3. write_shim_and_wrapper writes pure-ASCII .cmd + UTF-8 sidecar launcher JSON when path is non-ASCII.
     cn_data = tmp_path / "用户张三" / "data"
-    fake_cn_py = _make_exec(tmp_path / "用户张三" / "Python312" / "python.exe", "MZ")
+    unicode_python = _make_exec(tmp_path / "用户张三" / "Python312" / "python.exe", "MZ")
     res = shim.write_shim_and_wrapper(
         data_home=cn_data,
-        signed_python=fake_cn_py,
+        signed_python=unicode_python,
         platform_kind=PlatformKind.WIN32,
     )
     written_cmd = res.cli_wrapper_path.read_bytes()
@@ -413,16 +452,16 @@ def test_h1_04_win32_cmd_wrapper_pure_ascii_with_chinese_username(tmp_path: Path
     sidecar = res.cli_wrapper_path.parent / "mindie-agent.launcher.json"
     assert sidecar.is_file(), "Must write UTF-8 companion launcher JSON sidecar for non-ASCII Windows paths"
     sidecar_doc = json.loads(sidecar.read_text(encoding="utf-8"))
-    assert sidecar_doc["python"] == str(fake_cn_py)
+    assert sidecar_doc["python"] == str(unicode_python)
 
     # 4. Standalone scripts/install.py matches identical pure-ASCII .cmd + UTF-8 sidecar contract.
     assert hasattr(inst, "_write_win_cli_wrapper_standalone"), "Missing standalone Win32 ASCII wrapper helper"
     sa_bin = tmp_path / "sa_用户张三" / "bin" / "mindie-agent.cmd"
-    inst._write_win_cli_wrapper_standalone(sa_bin, fake_cn_py)
+    inst._write_win_cli_wrapper_standalone(sa_bin, unicode_python)
     sa_bin.read_bytes().decode("ascii")
     sa_sidecar = sa_bin.parent / "mindie-agent.launcher.json"
     assert sa_sidecar.is_file()
-    assert json.loads(sa_sidecar.read_text(encoding="utf-8"))["python"] == str(fake_cn_py)
+    assert json.loads(sa_sidecar.read_text(encoding="utf-8"))["python"] == str(unicode_python)
 
 
 # ---------------------------------------------------------------------------
@@ -585,20 +624,26 @@ def test_h1_07_https_proxy_hint_and_opt_in_insecure_across_install_py_sh_and_cli
         srv.server_close()
 
     # C. install.sh: --help / -h works 100% offline with zero curl invocations!
-    fake_bin = tmp_path / "fake_bin"
-    curl_log = tmp_path / "curl.log"
+    shell = which_native("sh")
+    if shell is None and os.name == "nt":
+        git = which_native("git")
+        assert git is not None, "The install.sh test needs Git for Windows"
+        shell = git.parent.parent / "usr" / "bin" / "sh.exe"
+    assert shell is not None and shell.is_file(), "The install.sh test needs a POSIX shell"
+    shim_bin = tmp_path / "shim_bin"
+    curl_log = shim_bin / "curl.log"
     _make_exec(
-        fake_bin / "curl",
-        f"#!/usr/bin/env sh\nprintf '%s\\n' \"$*\" >> {str(curl_log)!r}\nexit 99\n",
+        shim_bin / "curl",
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$0.log\"\nexit 99\n",
     )
     sh_env = {
-        "PATH": f"{fake_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "PATH": os.pathsep.join((str(shim_bin), str(shell.parent), os.environ["PATH"])),
         "HOME": str(tmp_path / "sh_home"),
         "TMPDIR": str(tmp_path),
     }
     for hflag in ("--help", "-h"):
         p_help = run_owned(ProcessSpec(
-            argv=("sh", str(INSTALL_SH), hflag),
+            argv=(str(shell), str(INSTALL_SH), hflag),
             env_overrides=tuple(sh_env.items()),
             deadline=Deadline.from_timeout(10.0),
         ))
@@ -608,7 +653,7 @@ def test_h1_07_https_proxy_hint_and_opt_in_insecure_across_install_py_sh_and_cli
 
     # D. install.sh: --insecure passes -k to curl ONLY when opted in, and prints [WARN] to stderr
     p_def = run_owned(ProcessSpec(
-        argv=("sh", str(INSTALL_SH)),
+        argv=(str(shell), str(INSTALL_SH)),
         env_overrides=tuple(sh_env.items()),
         deadline=Deadline.from_timeout(10.0),
     ))
@@ -620,7 +665,7 @@ def test_h1_07_https_proxy_hint_and_opt_in_insecure_across_install_py_sh_and_cli
 
     curl_log.unlink()
     p_ins = run_owned(ProcessSpec(
-        argv=("sh", str(INSTALL_SH), "--insecure"),
+        argv=(str(shell), str(INSTALL_SH), "--insecure"),
         env_overrides=tuple(sh_env.items()),
         deadline=Deadline.from_timeout(10.0),
     ))
@@ -678,27 +723,29 @@ def test_h1_08_install_schema_under_2048_bytes(capsys: pytest.CaptureFixture[str
 
 @pytest.mark.tier0
 def test_h1_09_verify_host_surface_win11_coldstart_bypasses_exe_trampoline(tmp_path: Path) -> None:
-    """RC3A-WIN11-COLDSTART-EXE-005: Win11 cold-start probe invokes python -I -B -X utf8 -m mindie_agent --version."""
-    vpy = tmp_path / "venv" / "Scripts" / "python.exe"
-    vcli = tmp_path / "venv" / "Scripts" / "mindie-agent.exe"
-    vpy.parent.mkdir(parents=True, exist_ok=True)
-    vpy.write_bytes(b"MZ")
-    vcli.write_bytes(b"MZ")  # Exists on disk, but Win11 probe MUST NOT use pip's slow .exe trampoline!
+    """The Win11 cold-start probe runs the venv's Python with the expected isolation flags."""
+    venv_dir = tmp_path / "venv"
+    vpy = _create_venv(venv_dir)
+    _, vcli = verify_mod._venv_paths(venv_dir)
+    _make_exec(vcli, "#!/bin/sh\nexit 99\n")
+    argv_log = tmp_path / "cold-start.jsonl"
+    _write_venv_entry_point(
+        vpy,
+        "import json, sys\n"
+        f"with open({str(argv_log)!r}, 'a', encoding='utf-8') as log:\n"
+        "    log.write(json.dumps(sys.orig_argv[1:]) + '\\n')\n"
+        "print('mindie-agent 0.2.0')\n",
+    )
 
-    seen_cmds: list[list[str]] = []
-
-    def _fake_runner(argv: Any, **_kw: Any) -> subprocess.CompletedProcess[bytes]:
-        cmd = [str(x) for x in argv]
-        seen_cmds.append(cmd)
-        return subprocess.CompletedProcess(cmd, 0, b"mindie-agent 0.2.0\n", b"")
-
-    cfg = verify_mod.VerifyConfig(profile="win11", wheel=tmp_path / "dummy.whl", cold_start_runs=2)
-    res = verify_mod._check_cold_start(cfg, vpy, vcli, {}, _fake_runner)
+    cfg = verify_mod.VerifyConfig(
+        profile="win11", wheel=tmp_path / "fixture.whl", cold_start_runs=2, cold_start_budget_ms=500,
+    )
+    res = verify_mod._check_cold_start(cfg, vpy, vcli, dict(os.environ), verify_mod._default_run_cmd)
     assert res.status == "pass", res.summary
-    assert seen_cmds == [
-        [str(vpy), "-I", "-B", "-X", "utf8", "-m", "mindie_agent", "--version"],
-        [str(vpy), "-I", "-B", "-X", "utf8", "-m", "mindie_agent", "--version"],
-    ], f"Win11 cold-start must invoke python -I -B -X utf8 -m mindie_agent --version, got {seen_cmds}"
+    assert [json.loads(line) for line in argv_log.read_text(encoding="utf-8").splitlines()] == [
+        ["-I", "-B", "-X", "utf8", "-m", "mindie_agent", "--version"],
+        ["-I", "-B", "-X", "utf8", "-m", "mindie_agent", "--version"],
+    ]
 
 
 # ---------------------------------------------------------------------------

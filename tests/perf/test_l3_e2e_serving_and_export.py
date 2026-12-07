@@ -17,6 +17,7 @@ from xml.etree import ElementTree
 from zipfile import ZipFile
 
 import pytest
+from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.contracts.wire import read_bench_plan
 from mindie_agent.integrations.context import guard_resource_write
 from mindie_agent.sim import api, predict, predict_pd, study
@@ -32,7 +33,10 @@ from tests.perf.conftest import DEEPSEEK, KIMI, QWEN_DENSE, QWEN_MOE
 pytestmark = pytest.mark.tier1
 
 NS = {"x": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
-FOUR_SHEETS = ("Summary", "Layer Operator Breakdown", "Memory Quant Calculator", "Pending Kernel Details")
+SIX_SHEETS = (
+    "Summary & Ceiling", "SLA Concurrency Ramp", "Per-Op Trajectory & ABI",
+    "Kernel Breakdown & Regions", "HBM & KV Memory", "Pending & Provenance",
+)
 # d8d3530 CPU-model anchors for the exact geometry declared by Workload. These
 # values measure software drift. L0 and L2 separately preserve silicon provenance.
 DECODE_ANCHORS = {
@@ -68,10 +72,10 @@ def _run_projection(perf, name, writer):
 
 
 def _prepare_matrix(workload, origin, case, request):
-    arm = ParallelArmSpec(arm_id=f"tp{workload.tp}-ep{workload.ep}", dp=workload.dp,
-                          tp=workload.tp, pp=1, ep=workload.ep, num_devices=workload.tp * workload.dp)
+    arm = ParallelArmSpec.create(arm_id=f"tp{workload.tp}-ep{workload.ep}", dp=workload.dp,
+                          tp=workload.tp, pp=1, ep=workload.ep, num_devices=Slot.of(workload.tp * workload.dp))
     nominal = HardwareNominalSpec.from_ascend_profile(workload.chip, profiles()[workload.chip])
-    spec = MatrixSpec(models=(workload.model,), skus=(workload.chip,), phases=(request.phase,),
+    spec = MatrixSpec.create(models=(workload.model,), skus=(workload.chip,), phases=(request.phase,),
                       seq_min=workload.seq_len, seq_max=workload.seq_len,
                       anchor_ladder=(workload.seq_len,), auto_physical_cliffs=False, parallel_arms=(arm,))
     rows, reverse, keys, step, dag = matrix_projection.project_matrix_cell(
@@ -110,16 +114,16 @@ def _verify_xlsx(perf, path, step_us):
     with ZipFile(path) as archive:
         perf.check("ooxml_integrity", None, archive.testzip(), culprit="serialization: XLSX zip CRC")
         metadata = ElementTree.fromstring(archive.read("xl/workbook.xml"))
-        perf.check("workbook_sheets", FOUR_SHEETS,
+        perf.check("workbook_sheets", SIX_SHEETS,
                    tuple(sheet.attrib["name"] for sheet in metadata.findall("./x:sheets/x:sheet", NS)),
                    culprit="serialization: xl/workbook.xml")
         summary = ElementTree.fromstring(archive.read("xl/worksheets/sheet1.xml"))
         value = summary.findtext(f".//x:c[@r='B{SUM_KPI_STEP_ROW}']/x:v", namespaces=NS)
         perf.check("workbook_step_ms", step_us / 1000, float(value), relation="close", abs_tol=1e-6,
                    culprit=f"serialization: XLSX Summary!B{SUM_KPI_STEP_ROW}")
-        sheet = ElementTree.fromstring(archive.read("xl/worksheets/sheet3.xml"))
-        perf.check("memory_calculator_formulas", 0, len(sheet.findall(".//x:f", NS)), relation="gt",
-                   culprit="serialization: XLSX Memory Quant Calculator")
+        sheet = ElementTree.fromstring(archive.read("xl/worksheets/sheet5.xml"))
+        perf.check("memory_rollup_formulas", 0, len(sheet.findall(".//x:f", NS)), relation="gt",
+                   culprit="serialization: XLSX HBM & KV Memory")
 
 
 def _verify_matrix_plan(perf, summary, manifest, bundle, directory):
@@ -179,7 +183,7 @@ def test_compute_once_origin_and_six_projections(workload, tmp_path, perf):
     brief = brief_path.read_bytes()
     perf.check("brief_bytes", 8192, len(brief), relation="lt", culprit="serialization: agent_brief.json")
     perf.check("brief_step_ms", bundle.step_span_us / 1000,
-               json.loads(brief)["kpis_before_vs_after"]["after"]["step_ms"], relation="close",
+               json.loads(brief)["kpis"]["step_span_ns"] / 1_000_000, relation="close",
                culprit="serialization: agent_brief.json after step")
 
     trace = out / "trace_view.json"

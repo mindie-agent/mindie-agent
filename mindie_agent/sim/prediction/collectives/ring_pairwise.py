@@ -31,22 +31,78 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar, Protocol, TypedDict, TypeVar, runtime_checkable
 
+from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.prediction.runtime.engine_types import TaskSubmissionFields
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.hardware_links import MessageFlow
+from mindie_agent.sim.schema.hardware_links import MessageFlow, TransportOptions
+from mindie_agent.sim.schema.operators import OpSpec
 
 from ..communication import CommunicationWork, RoutedMessage
+from .peer_traffic import PeerTraffic
+from .transport import CollectiveTopologySpec, TopologySource, _OnCompletion
+
+if TYPE_CHECKING:
+    from ..engine import Engine, Event
+    from ..program.stages import KernelProgram
+    from ..runtime.stage import Program, ProgramRuntime
+
+    class _CollectiveProgram(Program, Protocol):
+        def validate_path_model(self, path_model: str, /) -> None: ...
+
+    class _CollectiveRecipeContext(Protocol):
+        @property
+        def native_work(self) -> Mapping[str, float]: ...
+
+        @property
+        def minimum_ms(self) -> float: ...
+
+        @property
+        def collective_plan(self) -> Callable[[], _CollectiveProgram] | None: ...
 
 
-def plan_options(recipe, op):
+class CollectivePlanOptions(TypedDict, total=False):
+    max_inflight_per_rank: int | None
+    chunk_bytes: int | None
+    hop_startup_us: float
+    receive_capacity_bytes: Mapping[int, float] | tuple[tuple[int, float], ...]
+    receive_buffer_ids: Mapping[int, str] | tuple[tuple[int, str], ...]
+    receive_capacity_bytes_per_peer: float | None
+    receive_buffer_id: str | None
+    max_physical_chunks: int
+    rail_id: str | int | None
+    transport: TransportOptions
+
+
+@runtime_checkable
+class _PlanOptionsSource(Protocol):
+    @property
+    def plan_options(
+        self,
+    ) -> CollectivePlanOptions | Callable[[OpSpec], CollectivePlanOptions]: ...
+
+
+@runtime_checkable
+class _GroupRailSource(Protocol):
+    @property
+    def rail_id(self) -> int | str | None: ...
+
+
+_RecipeValue = TypeVar("_RecipeValue")
+
+
+def plan_options(recipe: _RecipeValue, op: OpSpec) -> CollectivePlanOptions:
     """A source template may derive its finite peer window from group geometry."""
-    value = getattr(recipe, "plan_options", {})
+    if not isinstance(recipe, _PlanOptionsSource):
+        return {}
+    value = recipe.plan_options
     return value(op) if callable(value) else value
 
 
-def _ready_by_rank(ranks, ready_by_rank):
+def _ready_by_rank(ranks: tuple[int, ...], ready_by_rank: Mapping[int, Event]) -> dict[int, Event]:
     """Require exact event coverage before a joint schedule submits any work."""
     required, supplied = set(ranks), set(ready_by_rank)
     if required != supplied:
@@ -58,7 +114,7 @@ def _ready_by_rank(ranks, ready_by_rank):
     return {rank: ready_by_rank[rank] for rank in ranks}
 
 
-def _joint_complete(engine, name, events, ready, owner):
+def _joint_complete(engine: ProgramRuntime, name: str, events: Iterable[Event], ready: Event, owner: str) -> Event:
     return engine.submit(name + ":complete", after=tuple(events) or (ready,),
                          owner=owner)
 
@@ -69,12 +125,14 @@ class RingGroup:
     rounds: int
     messages: tuple[RoutedMessage, ...]
 
-    def start(self, engine, name, ready, *, owner=""):
+    def start(self, engine: Engine, name: str, ready: Event, *, owner: str = "") -> Event:
         events = self.start_participants(
             engine, name, {rank: ready for rank in self.ranks}, owner=owner)
         return _joint_complete(engine, name, events.values(), ready, owner)
 
-    def start_participants(self, engine, name, ready_by_rank, *, owner=""):
+    def start_participants(
+        self, engine: Engine, name: str, ready_by_rank: Mapping[int, Event], *, owner: str = "",
+    ) -> dict[int, Event]:
         """Per-rank receive-forward completion without a collective-wide gate."""
         initial = _ready_by_rank(self.ranks, ready_by_rank)
         if not self.ranks:
@@ -93,15 +151,14 @@ class RingGroup:
         sends = [initial[rank] for rank in self.ranks]
         arrivals = [initial[rank] for rank in self.ranks]
 
-        def retire(index):
+        def retire(index: int) -> None:
             event = complete[self.ranks[index]]
             predecessor = (index - 1) % count
             if (sent[index] >= self.rounds - 1
-                    and received[predecessor] >= self.rounds - 1):
-                if not event.done:
-                    engine.resolve(event)
+                    and received[predecessor] >= self.rounds - 1 and not event.done):
+                engine.resolve(event)
 
-        def issue(index):
+        def issue(index: int) -> None:
             next_round = issued[index] + 1
             predecessor = (index - 1) % count
             if (next_round >= self.rounds or sent[index] < next_round - 1
@@ -116,30 +173,30 @@ class RingGroup:
                             else (sends[index], arrivals[predecessor]))
             previous = engine.submit(
                 prefix + ":ready", after=dependencies,
-                owner=owner, metadata={"source_rank": message.flow.source,
+                owner=owner, metadata=TaskSubmissionFields({"source_rank": message.flow.source,
                                        "destination_rank": message.flow.destination,
-                                       "round": next_round},
+                                       "round": next_round}),
             )
 
-            def transmitted(event):
+            def transmitted(event: Event) -> None:
                 sent[index] = next_round
                 sends[index] = event
                 retire(index)
                 issue(index)
 
             for hop_index, hop in enumerate(message.hops):
+                completion: _OnCompletion = {"on_complete": transmitted} if hop_index == 0 else {}
                 service = engine.submit(
                     f"{prefix}:hop{hop_index}:service", hop.demand,
                     after=(previous,), owner=owner, coupled=True,
-                    on_complete=transmitted if hop_index == 0 else None,
-                    native_hook=hop_index == 0,
+                    native_hook=hop_index == 0, **completion,
                 )
                 previous = engine.submit(
                     f"{prefix}:hop{hop_index}:arrival", after=(service,),
                     latency=hop.latency_ms, owner=owner,
                 )
 
-            def arrived(event):
+            def arrived(event: Event) -> None:
                 received[index] = next_round
                 arrivals[index] = event
                 receiver = (index + 1) % count
@@ -160,17 +217,19 @@ class RingPlan:
     groups: tuple[RingGroup, ...]
 
     @property
-    def ranks(self):
+    def ranks(self) -> tuple[int, ...]:
         return tuple(sorted({rank for group in self.groups for rank in group.ranks}))
 
-    def start(self, engine, name, ready, *, owner=""):
+    def start(self, engine: Engine, name: str, ready: Event, *, owner: str = "") -> Event:
         events = self.start_participants(
             engine, name, {rank: ready for rank in self.ranks}, owner=owner)
         return _joint_complete(engine, name, events.values(), ready, owner)
 
-    def start_participants(self, engine, name, ready_by_rank, *, owner=""):
+    def start_participants(
+        self, engine: Engine, name: str, ready_by_rank: Mapping[int, Event], *, owner: str = "",
+    ) -> dict[int, Event]:
         _ready_by_rank(self.ranks, ready_by_rank)
-        events = {}
+        events: dict[int, Event] = {}
         for index, group in enumerate(self.groups):
             part = group.start_participants(
                 engine, f"{name}:group{index}",
@@ -185,7 +244,7 @@ class RingPlan:
             raise ModelingError("ring_collective_group_completion_missing")
         return events
 
-    def validate_path_model(self, path_model):
+    def validate_path_model(self, path_model: str) -> None:
         if path_model not in {"direct", "store_forward"}:
             raise ModelingError(
                 f"ring_collective_path_model_unsupported:{path_model}")
@@ -197,21 +256,35 @@ class RingPlan:
 
 
 @dataclass(frozen=True)
-class PairwiseGroup:
-    """Causal alltoall rounds with uniform totals or explicit directed cells."""
-
+class _PairwiseGroupFields:
     ranks: tuple[int, ...]
     volumes: tuple[tuple[int, float], ...]
     rounds: int
-    topology: object = field(repr=False, compare=False)
-    peer_traffic: object | None = field(default=None, repr=False, compare=False)
+    topology: CollectiveTopologySpec = field(repr=False)
+    peer_traffic: PeerTraffic | None = field(default=None, repr=False)
 
-    def start(self, engine, name, ready, *, owner=""):
+
+@dataclass(frozen=True, init=False)
+class PairwiseGroup(_PairwiseGroupFields):
+    """Causal alltoall rounds with uniform totals or explicit directed cells."""
+
+    def __init__(
+        self, ranks: tuple[int, ...], volumes: tuple[tuple[int, float], ...], rounds: int,
+        topology: CollectiveTopologySpec | TopologySource, peer_traffic: PeerTraffic | None = None,
+    ) -> None:
+        _PairwiseGroupFields.__init__(
+            self,
+            ranks, volumes, rounds, CollectiveTopologySpec.snapshot(topology), peer_traffic,
+        )
+
+    def start(self, engine: Engine, name: str, ready: Event, *, owner: str = "") -> Event:
         events = self.start_participants(
             engine, name, {rank: ready for rank in self.ranks}, owner=owner)
         return _joint_complete(engine, name, events.values(), ready, owner)
 
-    def start_participants(self, engine, name, ready_by_rank, *, owner=""):
+    def start_participants(
+        self, engine: Engine, name: str, ready_by_rank: Mapping[int, Event], *, owner: str = "",
+    ) -> dict[int, Event]:
         initial = _ready_by_rank(self.ranks, ready_by_rank)
         if not self.ranks:
             return {}
@@ -242,15 +315,15 @@ class PairwiseGroup:
         next_round = [0] * count
         last_send = [initial[rank] for rank in self.ranks]
         received = [initial[rank] for rank in self.ranks]
-        pending = [{} for _ in range(count)]
+        pending: list[dict[int, Event]] = [{} for _ in range(count)]
 
-        def retire(index):
+        def retire(index: int) -> None:
             if sent_count[index] == rounds and expected_receive[index] == rounds:
                 event = complete[self.ranks[index]]
                 if not event.done:
                     engine.resolve(event)
 
-        def deliver(index, round_index, event):
+        def deliver(index: int, round_index: int, event: Event) -> None:
             """Advance a receiver by contiguous rounds; buffer only early arrivals."""
             if round_index < expected_receive[index]:
                 raise ModelingError("pairwise_collective_receive_round_regressed")
@@ -265,11 +338,12 @@ class PairwiseGroup:
                 retire(index)
                 issue(index)
                 following = expected_receive[index]
-                event = pending[index].pop(following, None)
-                if event is None:
+                next_arrival = pending[index].pop(following, None)
+                if next_arrival is None:
                     return
+                event = next_arrival
 
-        def issue(index):
+        def issue(index: int) -> None:
             round_index = next_round[index]
             if round_index >= rounds or send_busy[index]:
                 return
@@ -291,7 +365,10 @@ class PairwiseGroup:
                 dependencies.extend((last_send[index], received[index]))
             prefix = f"{name}:rank{source}:round{round_index}"
 
-            def dispatched(event, payload=payload):
+            def arrived(event: Event) -> None:
+                deliver(destination_index, round_index, event)
+
+            def dispatched(event: Event) -> None:
                 if not payload:
                     last_send[index] = event
                     sent_count[index] += 1
@@ -301,15 +378,14 @@ class PairwiseGroup:
                     engine.submit(
                         prefix + ":received",
                         after=(event, initial[destination]),
-                        on_complete=lambda arrival: deliver(
-                            destination_index, round_index, arrival),
+                        on_complete=arrived,
                         owner=owner, native_hook=True)
                     return
                 message = self.topology.route_message(MessageFlow(
                     source, destination, payload))
                 previous = event
 
-                def sent(event):
+                def sent(event: Event) -> None:
                     last_send[index] = event
                     sent_count[index] += 1
                     send_busy[index] = False
@@ -317,12 +393,12 @@ class PairwiseGroup:
                     issue(index)
 
                 for hop_index, hop in enumerate(message.hops):
+                    completion: _OnCompletion = {"on_complete": sent} if hop_index == 0 else {}
                     service = engine.submit(
                         f"{prefix}:hop{hop_index}:service",
                         hop.demand, after=(previous,),
                         owner=owner, coupled=True,
-                        on_complete=sent if hop_index == 0 else None,
-                        native_hook=hop_index == 0,
+                        native_hook=hop_index == 0, **completion,
                     )
                     previous = engine.submit(
                         f"{prefix}:hop{hop_index}:arrival", after=(service,),
@@ -332,14 +408,13 @@ class PairwiseGroup:
                 engine.submit(
                     prefix + ":received",
                     after=(previous, initial[destination]),
-                    on_complete=lambda arrival: deliver(
-                        destination_index, round_index, arrival),
+                    on_complete=arrived,
                     owner=owner, native_hook=True)
 
             engine.submit(
                 prefix + ":ready", after=tuple(dependencies), owner=owner,
-                metadata={"source_rank": source, "destination_rank": destination,
-                          "round": round_index},
+                metadata=TaskSubmissionFields({"source_rank": source, "destination_rank": destination,
+                          "round": round_index}),
                 on_complete=dispatched, native_hook=True,
             )
 
@@ -356,17 +431,19 @@ class PairwisePlan:
     startup_application: str = "startup_model"
 
     @property
-    def ranks(self):
+    def ranks(self) -> tuple[int, ...]:
         return tuple(sorted({rank for group in self.groups for rank in group.ranks}))
 
-    def start(self, engine, name, ready, *, owner=""):
+    def start(self, engine: Engine, name: str, ready: Event, *, owner: str = "") -> Event:
         events = self.start_participants(
             engine, name, {rank: ready for rank in self.ranks}, owner=owner)
         return _joint_complete(engine, name, events.values(), ready, owner)
 
-    def start_participants(self, engine, name, ready_by_rank, *, owner=""):
+    def start_participants(
+        self, engine: Engine, name: str, ready_by_rank: Mapping[int, Event], *, owner: str = "",
+    ) -> dict[int, Event]:
         _ready_by_rank(self.ranks, ready_by_rank)
-        events = {}
+        events: dict[int, Event] = {}
         for index, group in enumerate(self.groups):
             part = group.start_participants(
                 engine, f"{name}:group{index}",
@@ -381,14 +458,14 @@ class PairwisePlan:
             raise ModelingError("pairwise_collective_group_completion_missing")
         return events
 
-    def validate_path_model(self, path_model):
+    def validate_path_model(self, path_model: str) -> None:
         if path_model not in {"direct", "store_forward"}:
             raise ModelingError(
                 f"pairwise_collective_path_model_unsupported:{path_model}")
         if path_model == "direct":
             for group in self.groups:
                 volumes = dict(group.volumes)
-                group_rail = getattr(group, "rail_id", None)
+                group_rail = group.rail_id if isinstance(group, _GroupRailSource) else None
                 if group.peer_traffic is not None:
                     if group.peer_traffic.size != len(group.ranks):
                         raise ModelingError(
@@ -426,7 +503,7 @@ class RingCollective:
     path_model: str = "direct"
     algorithm: ClassVar[str] = "ring"
 
-    def lower(self, context):
+    def lower(self, context: _CollectiveRecipeContext) -> KernelProgram:
         from ..program.stages import KernelProgram, Stage
 
         if any(amount for role, amount in context.native_work.items() if role != "link"):
@@ -439,7 +516,7 @@ class RingCollective:
             raise ModelingError("ring_collective_requires_bound_topology")
         plan = context.collective_plan()
         plan.validate_path_model(self.path_model)
-        return KernelProgram((Stage("ring", program=plan),), minimum_ms=context.minimum_ms)
+        return KernelProgram((Stage("ring", program=Slot.of(plan)),), minimum_ms=context.minimum_ms)
 
 
 @dataclass(frozen=True)
@@ -449,7 +526,7 @@ class PairwiseCollective:
     path_model: str = "direct"
     algorithm: ClassVar[str] = "pairwise"
 
-    def lower(self, context):
+    def lower(self, context: _CollectiveRecipeContext) -> KernelProgram:
         from ..program.stages import KernelProgram, Stage
 
         if any(amount for role, amount in context.native_work.items() if role != "link"):
@@ -463,7 +540,7 @@ class PairwiseCollective:
             raise ModelingError("pairwise_collective_requires_bound_topology")
         plan = context.collective_plan()
         plan.validate_path_model(self.path_model)
-        return KernelProgram((Stage("pairwise", program=plan),),
+        return KernelProgram((Stage("pairwise", program=Slot.of(plan)),),
                              minimum_ms=context.minimum_ms)
 
 
@@ -482,12 +559,14 @@ class OneShotGroup:
     messages: tuple[RoutedMessage, ...]
     startup_ms: float = 0.0
 
-    def start(self, engine, name, ready, *, owner=""):
+    def start(self, engine: Engine, name: str, ready: Event, *, owner: str = "") -> Event:
         events = self.start_participants(
             engine, name, {rank: ready for rank in self.ranks}, owner=owner)
         return _joint_complete(engine, name, events.values(), ready, owner)
 
-    def start_participants(self, engine, name, ready_by_rank, *, owner=""):
+    def start_participants(
+        self, engine: Engine, name: str, ready_by_rank: Mapping[int, Event], *, owner: str = "",
+    ) -> dict[int, Event]:
         initial = _ready_by_rank(self.ranks, ready_by_rank)
         if not self.ranks:
             return {}
@@ -540,17 +619,19 @@ class OneShotPlan:
     groups: tuple[OneShotGroup, ...]
 
     @property
-    def ranks(self):
+    def ranks(self) -> tuple[int, ...]:
         return tuple(sorted({rank for group in self.groups for rank in group.ranks}))
 
-    def start(self, engine, name, ready, *, owner=""):
+    def start(self, engine: Engine, name: str, ready: Event, *, owner: str = "") -> Event:
         events = self.start_participants(
             engine, name, {rank: ready for rank in self.ranks}, owner=owner)
         return _joint_complete(engine, name, events.values(), ready, owner)
 
-    def start_participants(self, engine, name, ready_by_rank, *, owner=""):
+    def start_participants(
+        self, engine: Engine, name: str, ready_by_rank: Mapping[int, Event], *, owner: str = "",
+    ) -> dict[int, Event]:
         _ready_by_rank(self.ranks, ready_by_rank)
-        events = {}
+        events: dict[int, Event] = {}
         for index, group in enumerate(self.groups):
             part = group.start_participants(
                 engine, f"{name}:group{index}",
@@ -565,7 +646,7 @@ class OneShotPlan:
             raise ModelingError("oneshot_collective_group_completion_missing")
         return events
 
-    def validate_path_model(self, path_model):
+    def validate_path_model(self, path_model: str) -> None:
         if path_model not in {"direct", "store_forward"}:
             raise ModelingError(
                 f"oneshot_collective_path_model_unsupported:{path_model}")
@@ -575,7 +656,7 @@ class OneShotPlan:
             raise ModelingError(
                 "oneshot_collective_multihop_requires_store_forward_declaration")
 
-    def accounting(self, *, source_ranks=None) -> CommunicationWork:
+    def accounting(self, *, source_ranks: Iterable[int] | None = None) -> CommunicationWork:
         """Derive wire/useful/framing accounting directly from executed messages."""
         sources = (
             None if source_ranks is None
@@ -585,7 +666,7 @@ class OneShotPlan:
         useful: dict[str, float] = {}
         wire: dict[str, float] = {}
         transactions: dict[str, int | None] = {}
-        transaction_frames: dict[str, tuple[int, int]] = {}
+        transaction_frames: dict[str, tuple[int, int] | None] = {}
         count = 0
         routed_useful = 0.0
         physical_wire = 0.0
@@ -645,7 +726,7 @@ class OneShotCollective:
     path_model: str = "store_forward"
     algorithm: ClassVar[str] = "oneshot"
 
-    def lower(self, context):
+    def lower(self, context: _CollectiveRecipeContext) -> KernelProgram:
         from ..program.stages import KernelProgram, Stage
 
         if any(amount for role, amount in context.native_work.items() if role != "link"):
@@ -661,5 +742,5 @@ class OneShotCollective:
             return KernelProgram((), minimum_ms=context.minimum_ms)
         plan = context.collective_plan()
         plan.validate_path_model(self.path_model)
-        return KernelProgram((Stage("oneshot", program=plan),),
+        return KernelProgram((Stage("oneshot", program=Slot.of(plan)),),
                              minimum_ms=context.minimum_ms)

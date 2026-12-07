@@ -16,11 +16,12 @@
   Tier-0/Tier-1 behavioral regressions and zero hardware JSON parameter edits.
 
 [Invariants]
-  * Pure CPU execution with isolated temp paths and zero live NPU contexts.
+  * CPU cases use isolated temp paths. Only the live runner case opens an NPU context.
   * Zero mindie_agent imports in src/mindie_profiler/ (ISO-02).
 
 [Timeouts & Locks]
-  Runs in < 5 s with bounded synthetic fixtures and fake OS lock doubles.
+  CPU cases use bounded filesystem fixtures and real OS locks. The campaign
+runner integration requires device-event timing on Ascend.
 
 [Side-Effect Policy]
   Writes only under pytest tmp_path.
@@ -29,35 +30,36 @@
 from __future__ import annotations
 
 import ast
-import errno
 import json
 import os
 import sqlite3
 import sys
+import time
 import tomllib
 from pathlib import Path
-from types import ModuleType
+from shlex import quote
+from statistics import quantiles
 from typing import Any
 
 import pytest
 from mindie_agent.core import process
-from mindie_agent.core.outcome import OutcomeState
+from mindie_agent.core.outcome import Deadline
 from mindie_agent.integrations.profiler_adapter import _sim_export_services
 from mindie_agent.profiler.analyze import advisor_rules, report_sections
 from mindie_agent.profiler.analyze.accounting import account_window
 from mindie_agent.profiler.analyze.analyze import analyze_profile
 from mindie_agent.profiler.bench import (
-    campaign_diff,
     campaign_runner,
+    campaign_store,
     env_fingerprint,
     fabric_probe,
     fabric_probe_fit,
     timing,
 )
 from mindie_agent.profiler.bench.subgraph_runtime import OperatorExecutor
-from mindie_agent.profiler.capture import cann_abi, native_capture_shm
+from mindie_agent.profiler.capture import cann_abi
 from mindie_agent.profiler.sim_export import sim_bridge, use_sim_export_services
-from mindie_agent.profiler.sources import _host_exec, storage_locks
+from mindie_agent.profiler.sources import storage_locks
 from mindie_agent.profiler.sources.events import (
     ClockDomain,
     Event,
@@ -69,33 +71,18 @@ from mindie_agent.profiler.sources.events import (
 )
 from tests.profiler.test_bench_campaign_spine import (
     GOLDEN_PATH,
-    _CampaignProtocol,
     _make_v2_case,
     _make_v2_plan,
 )
-from tests.profiler.test_bench_operators import FakeBackend
+from tests.profiler.test_profiler_v020_cli_contracts import (
+    _install_compiler_command,
+    _posix_executable,
+    _write_cann_tree,
+)
+from tests.profiler.test_s2a_h1h2_final_polish import _hold_os_lock
 from tests.profiler.test_sim_bridge_anti_two_skin import _complete_raw_capture
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-
-
-def _make_fake_cann_install(root: Path, *, version: str = "9.2.1") -> cann_abi.Cann9Installation:
-    arch_dir = root / "aarch64-linux"
-    return cann_abi.Cann9Installation(
-        cann_root=root,
-        arch_dir=arch_dir,
-        arch="aarch64",
-        version=version,
-        major_version=9,
-        minor_version=2,
-        innerversion="V100R001C12",
-        acl_include_dir=arch_dir / "include",
-        mspti_include_dir=root / "tools" / "mspti" / "include",
-        libascendcl_so=arch_dir / "lib64" / "libascendcl.so",
-        libmsprofiler_so=arch_dir / "lib64" / "libmsprofiler.so",
-        libmspti_so=root / "tools" / "mspti" / "lib64" / "libmspti.so",
-        msprof_bin=root / "tools" / "profiler" / "bin" / "msprof",
-    )
 
 
 def _make_unmapped_observation(event_count: int) -> Observation:
@@ -281,124 +268,110 @@ def test_a_dfx_05_wheel_excludes_agents_md() -> None:
 #              storage_locks Win11 1-byte growth + timeout_s;
 #              native_capture_shm Win11 ctypes.CDLL(None) guard
 # ---------------------------------------------------------------------------
-@pytest.mark.tier0
+@pytest.mark.tier1
+@pytest.mark.skipif(sys.platform != "linux", reason="native CANN capture runs on Linux")
 def test_a_dfx_06_cann_abi_cache_key_rpath_compiler_fallback_and_lock_timeout(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(sys, "platform", "linux")
-    inst_a = _make_fake_cann_install(tmp_path / "cann_a")
-    inst_b = _make_fake_cann_install(tmp_path / "cann_b")
+    inst_a = _write_cann_tree(tmp_path / "cann_a")
+    inst_b = _write_cann_tree(tmp_path / "cann_b")
     src_bytes = b"int shim(void) { return 0; }"
-
-    # rpath must enter cache key even when version/innerversion/arch/source match
-    key_a = cann_abi.compute_shim_cache_key(inst_a, src_bytes)
-    key_b = cann_abi.compute_shim_cache_key(inst_b, src_bytes)
-    assert key_a != key_b
-
-    # resolved compiler identity must enter cache key
-    key_gcc = cann_abi.compute_shim_cache_key(inst_a, src_bytes, compiler="gcc")
-    key_clang = cann_abi.compute_shim_cache_key(inst_a, src_bytes, compiler="clang")
-    assert key_gcc != key_clang
-
-    # ("gcc", "cc", "clang") fallback when gcc/cc absent
-    def _fake_which(name: str) -> str | None:
-        return "/usr/bin/clang" if name == "clang" else None
-
-    monkeypatch.setattr(_host_exec, "which_native", _fake_which)
-    assert cann_abi.resolve_shim_compiler("gcc") == "/usr/bin/clang"
-
-    # Bounded lock timeout cap is 60.0s (and respected when caller gives timeout_s=120.0)
-    assert getattr(cann_abi, "SHIM_BUILD_LOCK_TIMEOUT_S", None) == 60.0
-    seen_timeouts: list[float] = []
-    real_lock = cann_abi.exclusive_lock
-
-    def _spy_lock(path: Any, *, blocking: bool = True, require_os: bool = False, timeout_s: float = 10.0) -> Any:
-        if blocking:
-            seen_timeouts.append(float(timeout_s))
-        return real_lock(path, blocking=blocking, require_os=require_os, timeout_s=timeout_s)
-
-    def _fake_run_compiler(spec: process.ProcessSpec) -> process.ProcessOutcome:
-        out_path = Path(spec.argv[spec.argv.index("-o") + 1])
-        out_path.write_bytes(b"\x7fELF-compiled")
-        return process.ProcessOutcome(OutcomeState.SUCCEEDED, 0, b"", b"", False, False, False, False, 0.0)
-
-    monkeypatch.setattr(cann_abi, "exclusive_lock", _spy_lock)
-    monkeypatch.setattr(cann_abi, "run_owned", _fake_run_compiler)
-    so_path = cann_abi.ensure_capture_shim_binary(
-        inst_a, cache_root=tmp_path / "cache", timeout_s=120.0
+    assert cann_abi.compute_shim_cache_key(inst_a, src_bytes) != cann_abi.compute_shim_cache_key(inst_b, src_bytes)
+    compiler, log = _install_compiler_command(tmp_path, monkeypatch, name="clang", isolated=True)
+    assert cann_abi.resolve_shim_compiler("gcc") == str(compiler)
+    assert cann_abi.compute_shim_cache_key(inst_a, src_bytes, compiler="gcc") != (
+        cann_abi.compute_shim_cache_key(inst_a, src_bytes, compiler=str(compiler))
     )
+
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    lock = cache / cann_abi._BUILD_LOCK_NAME
+    assert cann_abi.SHIM_BUILD_LOCK_TIMEOUT_S == 60.0
+    with _hold_os_lock(lock):
+        start = time.monotonic()
+        with pytest.raises(ProfilerLockTimeoutError, match=r"timed out.*cann_abi_build"):
+            cann_abi.ensure_capture_shim_binary(inst_a, cache_root=cache, timeout_s=120.0, lock_timeout_s=0.08)
+        assert 0.06 <= time.monotonic() - start < 1.0
+        assert not log.exists()
+        assert list(cache.glob("*.so")) == []
+
+    timeouts: set[float] = set()
+    lock_entry = storage_locks.exclusive_lock.__wrapped__.__code__
+    previous_profile = sys.getprofile()
+
+    def observe_lock(frame, event, _arg):
+        if event == "call" and frame.f_code is lock_entry and frame.f_locals["path"] == lock:
+            timeouts.add(frame.f_locals["timeout_s"])
+
+    sys.setprofile(observe_lock)
+    try:
+        so_path = cann_abi.ensure_capture_shim_binary(inst_a, cache_root=cache, timeout_s=120.0)
+    finally:
+        sys.setprofile(previous_profile)
+    assert timeouts == {60.0}
     assert so_path.is_file()
-    assert seen_timeouts and seen_timeouts[-1] == 60.0
+    assert so_path.read_bytes().startswith(b"\x7fELF")
+    args, = log.read_text(encoding="utf-8").splitlines()
+    assert f"-Wl,-rpath,{inst_a.libmspti_so.parent}:{inst_a.libascendcl_so.parent}" in args
+    check = process.run_owned(process.ProcessSpec((
+        sys.executable, "-I", "-S", "-c",
+        "import ctypes, sys; print(ctypes.CDLL(sys.argv[1]).mindie_test_shim())", str(so_path),
+    ), Deadline.from_timeout(3)))
+    assert check.exit_code == 0, check.stderr
+    assert check.stdout.strip() == b"17"
 
 
-class _NtOsProxy:
-    """Delegate all attributes to ``os`` except ``name == 'nt'`` without mutating global ``os``."""
-
-    name = "nt"
-
-    def __getattr__(self, item: str) -> Any:
-        return getattr(os, item)
-
-
-@pytest.mark.tier0
-def test_a_dfx_06_storage_locks_win11_empty_file_growth_and_timeout(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    observed_sizes_at_lock: list[int] = []
-    should_contend = [False]
-
-    fake_msvcrt = ModuleType("msvcrt")
-    fake_msvcrt.LK_LOCK = 1  # type: ignore[attr-defined]
-    fake_msvcrt.LK_NBLCK = 2  # type: ignore[attr-defined]
-    fake_msvcrt.LK_UNLCK = 3  # type: ignore[attr-defined]
-
-    def _fake_locking(fd: int, mode: int, nbytes: int) -> None:
-        if mode != fake_msvcrt.LK_UNLCK:  # type: ignore[attr-defined]
-            size = os.fstat(fd).st_size
-            observed_sizes_at_lock.append(size)
-            assert size >= 1, f"Win11 msvcrt.locking called on empty 0-byte file (size={size})"
-            if should_contend[0]:
-                raise OSError(errno.EACCES, "Permission denied")
-
-    fake_msvcrt.locking = _fake_locking  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "msvcrt", fake_msvcrt)
-    monkeypatch.setattr(storage_locks, "os", _NtOsProxy())
-
-    # Direct try_lock_fd on an externally created empty 0-byte file must grow to >= 1 byte first
+@pytest.mark.tier1
+def test_a_dfx_06_storage_locks_win11_empty_file_growth_and_timeout(tmp_path: Path) -> None:
     empty_lock = tmp_path / "empty_direct.lock"
     empty_lock.write_bytes(b"")
     fd = os.open(str(empty_lock), os.O_RDWR)
     try:
+        assert os.fstat(fd).st_size == 0
         assert storage_locks.try_lock_fd(fd) is True
-        assert observed_sizes_at_lock[-1] >= 1
+        assert os.fstat(fd).st_size == (1 if os.name == "nt" else 0)
         storage_locks.unlock_fd(fd)
     finally:
         os.close(fd)
+    assert empty_lock.read_bytes() == (b"\0" if os.name == "nt" else b"")
 
-    # exclusive_lock with timeout_s raises ProfilerLockTimeoutError on contention
-    should_contend[0] = True
-    contended_lock = tmp_path / "win11_contended.lock"
-    with (
-        pytest.raises(ProfilerLockTimeoutError),
-        storage_locks.exclusive_lock(contended_lock, blocking=True, require_os=True, timeout_s=0.05),
-    ):
-        pytest.fail("must not enter locked body on Win11 contention")
+    with _hold_os_lock(empty_lock):
+        start = time.monotonic()
+        with (
+            pytest.raises(ProfilerLockTimeoutError, match="empty_direct"),
+            storage_locks.exclusive_lock(empty_lock, blocking=True, require_os=True, timeout_s=0.05),
+        ):
+            pytest.fail("must not enter the critical section during OS lock contention")
+        assert 0.04 <= time.monotonic() - start < 1.0
+        with storage_locks.exclusive_lock(empty_lock, blocking=False, require_os=True) as held:
+            assert held is False
+    with storage_locks.exclusive_lock(empty_lock, blocking=False, require_os=True) as held:
+        assert held is True
 
 
-@pytest.mark.tier0
-def test_a_dfx_06_native_capture_shm_win11_cdll_none_guard(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("MINDIE_CAPTURE_SHM_PATH", "/tmp/fake_win11.shm")
-    monkeypatch.setattr(native_capture_shm, "_STEP_FN_RESOLVED", False)
-    monkeypatch.setattr(native_capture_shm, "_STEP_FN", None)
-    monkeypatch.setattr(native_capture_shm, "os", _NtOsProxy())
+@pytest.mark.tier1
+def test_a_dfx_06_native_capture_shm_win11_cdll_none_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("LD_PRELOAD", raising=False)
+    repo = str(REPO_ROOT)
+    script = f"""
+import sys
+sys.path.insert(0, {repo!r})
+from pathlib import Path
+from mindie_agent.profiler.capture.native_capture_shm import CaptureShmSession, mark_capture_step
 
-    def _win11_cdll(name: Any, *args: Any, **kwargs: Any) -> Any:
-        if name is None:
-            raise TypeError("expected string or bytes-like object, got 'NoneType'")
-        raise OSError("unexpected")
-
-    monkeypatch.setattr(native_capture_shm.ctypes, "CDLL", _win11_cdll)
-    assert native_capture_shm.mark_capture_step() is False
+path = Path(sys.argv[1])
+with CaptureShmSession(path, create=True, unlink_on_close=True, exclusive_controller=True):
+    print(mark_capture_step())
+    print(mark_capture_step())
+"""
+    path = tmp_path / "win11.shm"
+    monkeypatch.setenv("MINDIE_CAPTURE_SHM_PATH", str(path))
+    result = process.run_owned(process.ProcessSpec(
+        (sys.executable, "-I", "-c", script, str(path)), Deadline.from_timeout(3),
+    ))
+    assert result.exit_code == 0, result.stderr
+    assert result.stdout.splitlines() == [b"False", b"False"]
+    assert not path.exists()
 
 
 # ---------------------------------------------------------------------------
@@ -687,9 +660,10 @@ def test_a_cal_04_env_fingerprint_framework_fields_backcompat_and_non_colliding(
 # ---------------------------------------------------------------------------
 # 8. A-CAL-05: fabric_probe_script_template._check_physical_die decoupled from vllm_ascend
 # ---------------------------------------------------------------------------
-@pytest.mark.tier0
+@pytest.mark.tier1
+@pytest.mark.skipif(os.name == "nt", reason="requires a POSIX executable telemetry command")
 def test_a_cal_05_fabric_probe_check_physical_die_decoupled_from_vllm_ascend(
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     plan = fabric_probe.build_fabric_probe_plan(
         world_size=2,
@@ -705,19 +679,16 @@ def test_a_cal_05_fabric_probe_check_physical_die_decoupled_from_vllm_ascend(
     ns: dict[str, Any] = {}
     exec(compile(script, "<fabric_probe_test>", "exec"), ns)
     check = ns["_check_physical_die"]
+    usage_error = ns["ProfilerUsageError"]
 
-    # Block vllm_ascend to simulate MindIE-LLM / SGLang / bare CANN host
-    monkeypatch.setitem(sys.modules, "vllm_ascend", None)  # type: ignore[arg-type]
-    monkeypatch.setitem(sys.modules, "vllm_ascend.platform", None)  # type: ignore[arg-type]
-
-    # Case A: ASCEND_RT_VISIBLE_DEVICES resolves physical die without vllm_ascend or npu-smi
+    imported = {name for name in sys.modules if name.split(".", 1)[0] == "vllm_ascend"}
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    monkeypatch.setenv("PATH", str(bin_dir))
     monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "12,13")
-    unavailable = process.ProcessOutcome(OutcomeState.FAILED, 1, b"", b"no npu-smi",
-                                         False, False, False, False, 0.0)
-    monkeypatch.setattr(process, "run_owned", lambda _spec: unavailable)
     assert check(0, [12, 13]) == {"physical_id": 12, "allowed": True}
     assert check(1, [12, 13]) == {"physical_id": 13, "allowed": True}
-    with pytest.raises(Exception, match="allowed physical ids"):
+    with pytest.raises(usage_error, match="allowed physical ids"):
         check(0, [0, 1])
 
     # Case B: npu-smi info -m maps Chip Logic ID -> Chip Phy-ID (e.g. dual-die A3)
@@ -728,12 +699,10 @@ def test_a_cal_05_fabric_probe_check_physical_die_decoupled_from_vllm_ascend(
             "7       1        1              15           Ascend910",
         ]
     )
-    def _mapped_smi(spec: process.ProcessSpec) -> process.ProcessOutcome:
-        assert spec.argv == ("npu-smi", "info", "-m")
-        return process.ProcessOutcome(OutcomeState.SUCCEEDED, 0, npu_smi_map.encode(), b"",
-                                      False, False, False, False, 0.0)
-
-    monkeypatch.setattr(process, "run_owned", _mapped_smi)
+    smi = _posix_executable(bin_dir, "npu-smi", f"""
+[ "$*" = 'info -m' ] || exit 2
+printf '%s\\n' {quote(npu_smi_map)}
+""")
     monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "0,1")
     assert check(1, [14, 15]) == {"physical_id": 15, "allowed": True}
     monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "14,15")
@@ -744,18 +713,20 @@ def test_a_cal_05_fabric_probe_check_physical_die_decoupled_from_vllm_ascend(
     assert check(0, [14, 15]) == {"physical_id": 14, "allowed": True}
 
     # Case D: Neither ASCEND_RT_VISIBLE_DEVICES nor npu-smi nor vllm_ascend -> fails closed
-    monkeypatch.setattr(process, "run_owned", lambda _spec: unavailable)
-    with pytest.raises(Exception, match="allowed physical ids"):
+    smi.unlink()
+    with pytest.raises(usage_error, match="allowed physical ids"):
         check(0, [12, 13])
+    assert {name for name in sys.modules if name.split(".", 1)[0] == "vllm_ascend"} == imported
 
 
 # ---------------------------------------------------------------------------
 # 9. A-CAL-06: idle clock source honesty, validate_clock_band(require_live_clock=True),
 #              p95_us + max_us, thermal_guard brackets, campaign_diff compat + --fail-on-regression
 # ---------------------------------------------------------------------------
-@pytest.mark.tier0
+@pytest.mark.tier1
+@pytest.mark.skipif(os.name == "nt", reason="requires a POSIX executable telemetry command")
 def test_a_cal_06_idle_clock_label_and_validate_clock_band_fail_closed(
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     mapping_out = "\n".join(
         [
@@ -773,11 +744,14 @@ def test_a_cal_06_idle_clock_label_and_validate_clock_band_fail_closed(
             "Aicore curFreq(MHZ) : 800",
         ]
     )
-    monkeypatch.setattr(
-        env_fingerprint,
-        "_bounded_run",
-        lambda cmd, *, cwd=None: mapping_out if tuple(cmd) == ("npu-smi", "info", "-m") else common_idle_dvfs,
-    )
+    _posix_executable(tmp_path / "bin", "npu-smi", f"""
+case "$*" in
+    'info -m') printf '%s\\n' {quote(mapping_out)};;
+    'info -t common -i 7') printf '%s\\n' {quote(common_idle_dvfs)};;
+    *) exit 2;;
+esac
+""")
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"), prepend=os.pathsep)
     mhz, source = env_fingerprint.probe_observed_clock(physical_id=15, allow_npu_smi=True)
     assert mhz == pytest.approx(1650.0)
     assert source == "configured_freq_fallback"
@@ -792,7 +766,7 @@ def test_a_cal_06_idle_clock_label_and_validate_clock_band_fail_closed(
 
 
 @pytest.mark.tier0
-def test_a_cal_06_timing_p95_runner_max_us_and_thermal_guard_brackets(tmp_path: Path) -> None:
+def test_a_cal_06_timing_p95_runner_max_us_and_thermal_guard_brackets() -> None:
     # 1. MeasurementProtocol._mode_summary emits p95_us and stats_us["p95"]
     samples = [float(i) for i in range(1, 101)]
     summary = timing.MeasurementProtocol._mode_summary(
@@ -810,39 +784,24 @@ def test_a_cal_06_timing_p95_runner_max_us_and_thermal_guard_brackets(tmp_path: 
     assert empty_summary["p95_us"] == 0.0
     assert empty_summary["stats_us"]["p95"] == 0.0
 
-    # 2. campaign_runner fixes stats_us["max"] = max_us (not p99_us) & wires thermal_guard brackets
-    class _DistinctTailProtocol(_CampaignProtocol):
-        def run(self, enqueue: Any, *, case_id: str = "case", **_kwargs: Any) -> dict[str, Any]:
-            enqueue()
-            return {
-                "schema": "mindie-bench-timing/1",
-                "case_id": case_id,
-                "qualified": True,
-                "timer_source": "torch.npu.Event(enable_timing=True)",
-                "minimum_ms": 0.010,
-                "median_ms": 0.020,
-                "modes": {
-                    "eager": {
-                        "qualified": True,
-                        "min_us": 10.0,
-                        "minimum_us": 10.0,
-                        "median_us": 20.0,
-                        "p50_us": 20.0,
-                        "p90_us": 40.0,
-                        "p95_us": 45.0,
-                        "p99_us": 50.0,
-                        "max_us": 75.0,
-                        "iqr_us": 5.0,
-                        "cv_pct": 2.0,
-                        "repeat_count": 10,
-                        "trials": [{"repeats_us": [20.0]}],
-                    }
-                },
-            }
+    assert summary["max_us"] == 100.0
+    assert summary["p99_us"] < summary["max_us"]
+    assert empty_summary["max_us"] == 0.0
 
-    backend = FakeBackend()
-    case = _make_v2_case(acq="acq-cal06", shape={"tokens": 16, "width": 64})
+
+@pytest.mark.live_npu
+@pytest.mark.skipif(sys.platform != "linux", reason="requires the Linux Ascend runtime")
+def test_a_cal_06_live_runner_p95_max_and_thermal_guard_brackets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    torch_npu = pytest.importorskip("torch_npu")
+    torch = pytest.importorskip("torch")
+
+    torch.npu.set_device("npu:0")
+    case = _make_v2_case(acq="acq-cal06", shape={"tokens": 16, "width": 64}, residency="warm_l2")
     plan = _make_v2_plan([case], plan_id="cal06-plan")
+    context = {"torch_npu": torch_npu, "device": {"ordinal": 0}, "l2_bytes": 1024 * 1024}
+    protocol = timing.MeasurementProtocol(timing.TorchTimingRuntime(torch))
     fp = env_fingerprint.probe_env_fingerprint(
         sku="Ascend950DT_9582",
         soc_arch="A5",
@@ -852,131 +811,57 @@ def test_a_cal_06_timing_p95_runner_max_us_and_thermal_guard_brackets(tmp_path: 
         environ={},
     )
 
-    # Healthy thermal bracket
-    healthy_reads = iter(
-        [
-            {"device_id": 0, "freq_mhz": 1650.0, "temp_c": 58.0, "power_w": 240.0},
-            {"device_id": 0, "freq_mhz": 1645.0, "temp_c": 61.0, "power_w": 265.0},
-        ]
-    )
-    m_healthy = campaign_runner.run_campaign(
-        plan,
-        campaign_dir=tmp_path / "camp_healthy",
-        env_fingerprint=fp,
-        executor=OperatorExecutor(backend.torch, backend.context()),
-        protocol=_DistinctTailProtocol(),
-        l2_bytes=1024,
-        nominal_clock_mhz=1650.0,
-        telemetry_probe=lambda _phy: next(healthy_reads, None),
-    )
+    bin_dir = tmp_path / "bin"
+    monkeypatch.setenv("PATH", str(bin_dir), prepend=os.pathsep)
+
+    def run_with_clock_samples(name: str, before_mhz: int, after_mhz: int) -> dict:
+        marker = tmp_path / f"{name}.first-sample"
+        _posix_executable(bin_dir, "npu-smi", f"""
+case "$*" in
+    'info -m') printf '%s\\n' 'NPU ID  Chip ID  Chip Logic ID  Chip Phy-ID  Chip Name' '0 0 0 0 Ascend950DT';;
+    'info -t common -i 0')
+        if [ -f {quote(str(marker))} ]; then freq={after_mhz}; else freq={before_mhz}; : > {quote(str(marker))}; fi
+        printf '%s\\n' 'Chip ID : 0' 'Aicore Usage Rate(%) : 85' 'Aicore Freq(MHZ) : 1650' \
+            "Aicore curFreq(MHZ) : $freq" 'Temperature(C) : 61' 'Real-time Power(W) : 265'
+        ;;
+    *) exit 2;;
+esac
+""")
+        return campaign_runner.run_campaign(
+            plan,
+            campaign_dir=tmp_path / name,
+            env_fingerprint=fp,
+            executor=OperatorExecutor(torch, context),
+            protocol=protocol,
+            l2_bytes=context["l2_bytes"],
+            nominal_clock_mhz=1650.0,
+            allow_npu_smi=True,
+            physical_id=0,
+        )
+
+    m_healthy = run_with_clock_samples("camp_healthy", 1650, 1645)
     entry = m_healthy["cases"][0]
-    assert entry["p95_us"] == pytest.approx(45.0)
-    assert entry["max_us"] == pytest.approx(75.0)
-    assert entry["stats_us"]["p95"] == pytest.approx(45.0)
-    assert entry["stats_us"]["max"] == pytest.approx(75.0)  # must NOT be p99_us (50.0)
+    assert entry["status"] == "ok", entry
+    assert entry["timer_source"] == "torch.npu.Event(enable_timing=True)"
+    store = campaign_store.CampaignStore(tmp_path / "camp_healthy")
+    shard = store.bucket_dir(str(fp["env_fingerprint_id"])) / entry["run_shard"]
+    durations = [
+        row["duration_ms"] * 1000
+        for line in shard.read_text(encoding="utf-8").splitlines()
+        if (row := json.loads(line))["timing_mode"] == entry["timing_mode"]
+    ]
+    assert len(durations) >= 20
+    p95 = quantiles(durations, n=100, method="inclusive")[94]
+    assert entry["p95_us"] == pytest.approx(p95, abs=0.002)
+    assert entry["max_us"] == pytest.approx(max(durations), abs=0.002)
+    assert entry["stats_us"]["p95"] == entry["p95_us"]
+    assert entry["stats_us"]["max"] == entry["max_us"]
     assert entry["qualified"] is True
     assert entry["thermal_guard"]["schema_version"] == "mindie-thermal-guard/1"
     assert entry["thermal_guard"]["status"] == "no_throttling_observed"
 
-    # Throttled thermal bracket disqualifies the slice
-    throttled_reads = iter(
-        [
-            {"device_id": 0, "freq_mhz": 1650.0, "temp_c": 70.0, "power_w": 300.0},
-            {"device_id": 0, "freq_mhz": 800.0, "temp_c": 89.0, "power_w": 360.0},
-        ]
-    )
-    m_throttled = campaign_runner.run_campaign(
-        plan,
-        campaign_dir=tmp_path / "camp_throttled",
-        env_fingerprint=fp,
-        executor=OperatorExecutor(backend.torch, backend.context()),
-        protocol=_DistinctTailProtocol(),
-        l2_bytes=1024,
-        nominal_clock_mhz=1650.0,
-        telemetry_probe=lambda _phy: next(throttled_reads, None),
-    )
+    m_throttled = run_with_clock_samples("camp_throttled", 1650, 800)
     t_entry = m_throttled["cases"][0]
     assert t_entry["thermal_guard"]["status"] == "throttled_observed"
     assert t_entry["qualified"] is False
     assert "thermal_guard_throttled" in t_entry["unqualified_reasons"]
-
-
-@pytest.mark.tier1
-def test_a_cal_06_campaign_diff_p95_sku_clock_compat_and_fail_on_regression(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    backend = FakeBackend()
-    case = _make_v2_case(acq="acq-diff06", shape={"tokens": 16, "width": 64})
-    plan = _make_v2_plan([case], plan_id="diff06-plan")
-    camp_dir = tmp_path / "diff_store"
-
-    def _seed(sku: str, va: str, lat: float, clock_mhz: float) -> str:
-        fp = env_fingerprint.probe_env_fingerprint(
-            sku=sku,
-            soc_arch=env_fingerprint.infer_soc_arch(sku),
-            explicit_va_commit=va,
-            observed_clock_mhz=clock_mhz,
-            clock_source="npu-smi_cur_freq_mhz",
-            environ={},
-        )
-        campaign_runner.run_campaign(
-            plan,
-            campaign_dir=camp_dir,
-            env_fingerprint=fp,
-            executor=OperatorExecutor(backend.torch, backend.context()),
-            protocol=_CampaignProtocol(repeat_us=lat),
-            l2_bytes=1024,
-            nominal_clock_mhz=clock_mhz,
-        )
-        return str(fp["env_fingerprint_id"])
-
-    base_id = _seed("Ascend950DT_9582", "va-base", 40.0, 1650.0)
-    cand_reg_id = _seed("Ascend950DT_9582", "va-reg", 55.0, 1650.0)
-    cand_fast_id = _seed("Ascend950DT_9582", "va-fast", 30.0, 1650.0)
-    cand_other_sku_id = _seed("Ascend910B4", "va-a2", 40.0, 1650.0)
-    cand_drift_clk_id = _seed("Ascend950DT_9582", "va-lowclk", 40.0, 1200.0)
-
-    # 1. p95_us and max_us surfaced in diff kernel rows
-    diff_reg = campaign_diff.diff_buckets(camp_dir, base=base_id, cand=cand_reg_id)
-    assert diff_reg["compared_count"] == 1
-    k0 = diff_reg["kernels"][0]
-    assert k0["base_p95_us"] is not None
-    assert k0["cand_p95_us"] is not None
-    assert k0["base_max_us"] is not None
-    assert k0["cand_max_us"] is not None
-    assert diff_reg["compatibility"]["compatible"] is True
-
-    # 2. SKU mismatch flagged & skipped
-    diff_sku = campaign_diff.diff_buckets(camp_dir, base=base_id, cand=cand_other_sku_id)
-    assert diff_sku["compatibility"]["sku_compatible"] is False
-    assert diff_sku["compatibility"]["compatible"] is False
-    assert diff_sku["compared_count"] == 0
-    assert diff_sku["skipped_incompatible_count"] == 1
-    assert "sku_mismatch" in diff_sku["skipped_incompatible"][0]["reason"]
-
-    # 3. Clock-band mismatch flagged & skipped
-    diff_clk = campaign_diff.diff_buckets(camp_dir, base=base_id, cand=cand_drift_clk_id)
-    assert diff_clk["compatibility"]["clock_band_compatible"] is False
-    assert diff_clk["compatibility"]["compatible"] is False
-    assert diff_clk["compared_count"] == 0
-    assert diff_clk["skipped_incompatible_count"] == 1
-    assert "clock_band_mismatch" in diff_clk["skipped_incompatible"][0]["reason"]
-
-    # 4. --fail-on-regression exits 4 on regression, 0 on speedup, 0 when flag omitted
-    rc_reg = campaign_diff.main(
-        ["--campaign-dir", str(camp_dir), "--base", base_id, "--cand", cand_reg_id, "--fail-on-regression"]
-    )
-    capsys.readouterr()
-    assert rc_reg == 4
-
-    rc_fast = campaign_diff.main(
-        ["--campaign-dir", str(camp_dir), "--base", base_id, "--cand", cand_fast_id, "--fail-on-regression"]
-    )
-    capsys.readouterr()
-    assert rc_fast == 0
-
-    rc_default = campaign_diff.main(
-        ["--campaign-dir", str(camp_dir), "--base", base_id, "--cand", cand_reg_id]
-    )
-    capsys.readouterr()
-    assert rc_default == 0

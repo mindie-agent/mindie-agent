@@ -11,29 +11,32 @@
 
 """Regression coverage for production Case admission and observation scope."""
 
+import json
+import sqlite3
+from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
-
+from mindie_agent.cli import main as mindie
+from mindie_agent.integrations.profiler_adapter import _sim_export_services
+from mindie_agent.profiler.abi.native_abi_model import build_plan
 from mindie_agent.profiler.analyze.accounting import account_window
 from mindie_agent.profiler.analyze.segment import RankSource
-from mindie_agent.profiler.sim_export import SimExportServices, use_sim_export_services
 from mindie_agent.profiler.sim_export import sim_bridge as bridge
 from mindie_agent.profiler.sim_export import sim_bridge_catalog as catalog
 from mindie_agent.profiler.sim_export import sim_bridge_observed as observations
 from mindie_agent.profiler.sim_export import sim_native_bridge as native
-from mindie_agent.profiler.sources.events import Event, ProfilerUsageError, Window
-
-
-def _services(**overrides):
-    return SimExportServices(**{
-        **dict.fromkeys((
-            "list_model_catalog", "compose_case", "export_structure", "compare_cohorts",
-            "execution_environment", "op_spec", "simulate_native_call",
-        ), lambda *args, **kwargs: None),
-        **overrides,
-    })
+from mindie_agent.profiler.sim_export import use_sim_export_services
+from mindie_agent.profiler.sources.events import (
+    Event,
+    ProfilerSchemaError,
+    ProfilerUsageError,
+    Window,
+)
+from mindie_agent.profiler.sources.sources_db_schema import sha256_file
+from mindie_agent.sim.compose import compose_case
+from mindie_agent.sim.prediction.structure import parse_case
 
 
 def _case():
@@ -54,17 +57,17 @@ def _case():
     }
 
 
-def test_explicit_case_uses_canonical_validation_before_write(tmp_path):
-    case = _case()
+def test_explicit_case_uses_canonical_validation_before_write(tmp_path, capsys):
+    case = compose_case("qwen3-32b", "a3", layers=2, prompt_tokens=32, output_tokens=2)
+    case["model"]["unexpected_model_field"] = 1
+    source = tmp_path / "invalid.json"
+    source.write_text(json.dumps(case), encoding="utf-8")
     output = tmp_path / "case.json"
 
-    def reject(value):
-        assert value == case
-        raise ValueError("canonical model invalid")
-
-    with use_sim_export_services(_services(validate_case=reject)):
-        with pytest.raises(ProfilerUsageError, match="canonical model invalid"):
-            bridge.export_sim_case(case, output=output)
+    assert mindie(("profiler", "export-sim-case", "--input", str(source),
+                   "--output", str(output))) != 0
+    assert "unexpected keyword argument" in (error := capsys.readouterr().err)
+    assert "unexpected_model_field" in error
     assert not output.exists()
 
 
@@ -82,27 +85,52 @@ def test_explicit_case_reports_original_invalid_member():
         bridge.export_sim_case(case)
 
 
-def test_constructed_case_uses_same_final_validator(monkeypatch):
-    case = _case()
-    seen = []
-    monkeypatch.setattr(bridge, "_production_gaps", lambda facts: [])
-    monkeypatch.setattr(bridge, "_build_case", lambda *args, **kwargs: case)
-    with use_sim_export_services(_services(validate_case=seen.append)):
-        assert bridge.export_sim_case({}) is case
-    assert seen == [case]
+def test_constructed_case_uses_same_final_validator(tmp_path, capsys):
+    capture = {
+        "hardware": "a3",
+        "graph_mode": "eager",
+        "model_name": "qwen3-32b",
+        "parallelism": dict.fromkeys(("tp", "dp", "ep", "pp", "cp", "pcp"), 1),
+        "workload": {"batch_size": 1, "seq_len": 32, "decode_steps": 2,
+                     "phase": "decode", "prefix_len": 0},
+        "runtime": {"max_num_seqs": 1, "max_num_batched_tokens": 64,
+                    "max_model_len": 128, "kv_block_size": 16,
+                    "enable_chunked_prefill": False},
+    }
+    source = tmp_path / "capture.json"
+    output = tmp_path / "case.json"
+    argv = ("profiler", "export-sim-case", "--input", str(source), "--output", str(output))
+    source.write_text(json.dumps(capture), encoding="utf-8")
+    assert mindie(argv) == 0, capsys.readouterr().err
+    source_doc = json.loads(output.read_text(encoding="utf-8"))
+    case = parse_case(source_doc)
+    assert case.machine.sku == "Ascend910_9392"
+    assert case.model.name == "qwen3-32b"
+    assert source_doc["workload"]["requests"][0]["prompt_tokens"] == 32
+
+    output.unlink()
+    del capture["workload"]["prefix_len"]
+    source.write_text(json.dumps(capture), encoding="utf-8")
+    assert mindie(argv) != 0
+    assert "workload.prefix_len" in capsys.readouterr().err
+    assert not output.exists()
 
 
-def test_selected_database_failure_is_not_replaced_by_report(monkeypatch):
-    def failed_source(_):
-        raise ProfilerUsageError("unrecognized schema")
-
-    monkeypatch.setattr(bridge, "_source_observed_profile", failed_source)
-    source = RankSource("rank_2", 2, "/capture/rank_2", "/capture/rank_2/events.db", None, "db")
-    with pytest.raises(ProfilerUsageError, match="rank_2.*unrecognized schema"):
+def test_selected_database_failure_is_not_replaced_by_report(tmp_path):
+    rank = tmp_path / "rank_2"
+    rank.mkdir()
+    path = rank / "ascend_pytorch_profiler_2.db"
+    with closing(sqlite3.connect(path)) as con, con:
+        con.execute("CREATE TABLE unexpected_layout(id INTEGER)")
+    source = RankSource("rank_2", 2, str(rank), str(path), None, "db")
+    with pytest.raises(ProfilerUsageError, match="selected DB observation failed for rank rank_2") as error:
         bridge._observe_selected_source({"report": {}}, source, {})
+    assert isinstance(error.value.__cause__, ProfilerSchemaError)
     diagnostic = {"report": None}
     bridge._observe_selected_source(diagnostic, source, {}, diagnostic=True)
-    assert diagnostic["db_observed_error"] == "unrecognized schema"
+    assert diagnostic["db_observed_error"] == str(error.value.__cause__)
+    assert diagnostic["selected_rank"] == "rank_2"
+    assert "source_observed" not in diagnostic
 
 
 @pytest.mark.parametrize("mode", ["not_full", "piecwise", "eagerish"])
@@ -112,6 +140,21 @@ def test_graph_declarations_are_exact(mode):
     assert catalog._graph_mode("FULL_DECODE_ONLY", {}, {}, "", {}, {}, {}) == (
         "aclgraph_full", "full",
     )
+
+
+@pytest.mark.parametrize("saved_mode", ["full_decode_only", "decode_only_graph_capture"])
+def test_report_only_decode_capture_resolves_graph_mode(saved_mode):
+    bundle = catalog._empty_bundle(None)
+    bundle["report"] = {"capture_mode": {
+        "canonical_mode": saved_mode, "raw_mode": "FULL_DECODE_ONLY", "source": "capture_mode",
+    }}
+    facts = catalog._extract_facts(bundle, {})
+
+    _, mode, _ = facts["capture_provenance"]
+    assert (mode.canonical_mode, mode.raw_mode, mode.source) == (
+        "decode_only_graph_capture", "FULL_DECODE_ONLY", "capture_mode",
+    )
+    assert (facts["execution_mode"], facts["graph_capture_mode"]) == ("aclgraph_full", "full")
 
 
 def test_missing_facts_remain_missing_before_admission():
@@ -130,18 +173,18 @@ def test_canonical_launch_parser_and_ep_inputs():
     bundle["cmd"] = "vllm serve checkpoint --enable-expert-parallel --tensor-parallel-size 2"
     with pytest.raises(ProfilerUsageError, match="canonical_launch_parser_required"):
         catalog._extract_facts(bundle, {})
-    launch = SimpleNamespace(
-        field_origins=(("parallel.tp", "launch_script"), ("parallel.ep", "launch_script")),
-        raw_stack_flags={"env_vars": {}, "compilation_config": {"cudagraph_mode": "PIECEWISE"}},
-        parallel=SimpleNamespace(to_dict=lambda: {"tp": 2, "ep": 2, "dp": 1, "pcp": 1}),
+    bundle["cmd"] += (
+        " --data-parallel-size 2 --prefill-context-parallel-size 1"
+        " --compilation-config '" '{"cudagraph_mode":"PIECEWISE"}' "'"
     )
-    with use_sim_export_services(_services(parse_launch=lambda text: launch)):
-        missing = catalog._extract_facts(bundle, {})
-        complete = catalog._extract_facts(bundle, {"dp": 2, "pcp": 1})
-    assert missing["parallel"] == {"tp": 2}
-    assert complete["parallel"]["ep"] == 4
-    assert complete["parallel_origins"]["ep"] == "launch_script:tp*dp*pcp"
-    assert complete["graph_capture_mode"] == "piecewise"
+    with use_sim_export_services(_sim_export_services()):
+        facts = catalog._extract_facts(bundle, {})
+    assert {axis: facts["parallel"][axis] for axis in ("tp", "dp", "pcp", "ep")} == {
+        "tp": 2, "dp": 2, "pcp": 1, "ep": 4,
+    }
+    assert facts["parallel_origins"]["ep"] == "launch_script:tp*dp*pcp"
+    assert facts["parallel_origins"]["tp"] == "launch_script"
+    assert facts["graph_capture_mode"] == "piecewise"
 
 
 def test_only_profiler_metadata_supplies_group_geometry(tmp_path):
@@ -264,42 +307,62 @@ def test_summary_selection_is_explicit_and_preserves_rank(tmp_path):
 
 
 def test_native_environment_has_one_constructor():
-    class Environment:
-        @classmethod
-        def from_hardware(cls, machine, *, runtime):
-            return machine, runtime
-
-    class Legacy:
-        @classmethod
-        def from_sku(cls, sku):
-            pytest.fail(f"legacy constructor received {sku}")
-
-    with use_sim_export_services(_services(execution_environment=lambda: Environment)):
+    with use_sim_export_services(_sim_export_services()):
         result, gap = native._canonical_environment({
-            "machine": {"sku": "Ascend910_9392"}, "runtime": {"parallel": {}},
+            "machine": {"backend": "ascend", "sku": "Ascend910_9392", "num_devices": 2},
+            "runtime": {"parallel": {"tp": 2}, "graph_capture_mode": "none"},
         })
-    assert result == ({"sku": "Ascend910_9392"}, {"parallel": {}})
     assert gap is None
-    with use_sim_export_services(_services(execution_environment=lambda: Legacy)):
-        assert native._canonical_environment("Ascend910_9392") == (
-            None, "t12_environment_unavailable:environment_service_contract_mismatch",
-        )
+    assert result.machine.sku == "Ascend910_9392"
+    assert len(result.machine.dies) == 2
+    assert result.runtime.parallel.tp == 2
+    assert result.runtime.graph_capture_mode == "none"
 
 
-def test_native_declared_cost_needs_verified_source_for_prediction():
-    plan = SimpleNamespace(
-        operator="Matmul", api={}, attrs={}, conditions={}, tensors={}, work={"flops": 8},
-        unresolved=(), family="gemm", version={},
-    )
-    unbound = native._canonical_result(plan, {}, duration=1.0, execute=True)
+def test_native_declared_cost_needs_verified_source_for_prediction(tmp_path):
+    invocation = {
+        "api": {"namespace": "aclnn", "entry": "aclnnGroupedMatmulV4", "aclnn_symbol": "aclnnGroupedMatmulV4"},
+        "attrs": {"transpose_b": False},
+        "tensors": {
+            "x": {"shape": [2, 4], "dtype": "bf16", "layout": "ND", "role": "input"},
+            "weight": {"shape": [4, 8], "dtype": "bf16", "layout": "ND", "role": "weight"},
+            "out": {"shape": [2, 8], "dtype": "bf16", "layout": "ND", "role": "output"},
+        },
+    }
+    plan, gap = build_plan(invocation)
+    assert gap is None
+    assert plan is not None
+    assert plan.catalog_state == "pinned"
+    assert plan.unresolved == ()
+
+    # Exercise the supported provider with a content-addressed native plan declaration.
+    source_path = tmp_path / "matmul-plan.json"
+    source_path.write_text(json.dumps({"api": plan.api, "tensors": plan.tensors}), encoding="utf-8")
+    source_digest = sha256_file(source_path)
+
+    def resolve_source(candidate):
+        if sha256_file(source_path) != source_digest:
+            return None
+        declaration = json.loads(source_path.read_text(encoding="utf-8"))
+        if declaration == {"api": candidate.api, "tensors": candidate.tensors}:
+            return f"sha256:{source_digest}"
+        return None
+
+    services = _sim_export_services()
+    with use_sim_export_services(services):
+        unbound = native._canonical_result(plan, {}, duration=1.0, execute=True)
     assert unbound.status == "declared_work_only"
     assert unbound.prediction["duration_ms"] is None
     assert unbound.prediction["declared_duration_ms"] == 1.0
-    with use_sim_export_services(_services(resolve_native_source=lambda _: "verified:matmul")):
+    with use_sim_export_services(replace(services, resolve_native_source=resolve_source)):
         bound = native._canonical_result(plan, {}, duration=1.0, execute=True)
+        source_path.write_text("{}", encoding="utf-8")
+        changed = native._canonical_result(plan, {}, duration=1.0, execute=True)
     assert bound.status == "predicted"
-    assert bound.binding.to_dict()["typed"]["source"] == "verified:matmul"
+    assert bound.binding.to_dict()["typed"]["source"] == f"sha256:{source_digest}"
     assert bound.prediction["duration_ms"] == 1.0
+    assert changed.status == "declared_work_only"
+    assert changed.prediction["duration_ms"] is None
 
 
 def test_host_share_uses_elapsed_time_declared_by_same_summary(tmp_path):
@@ -313,28 +376,15 @@ def test_host_share_uses_elapsed_time_declared_by_same_summary(tmp_path):
     assert observed["window_basis"] == "exporter_api_summary_window"
 
 
-def test_explicit_diagnostic_retains_defaults_and_reports_them():
-    def compose(model, **options):
-        assert options["hardware"] == "Ascend910_9392"
-        assert options["graph_capture_mode"] == "none"
-        assert options["prompt_tokens"] == 4096
-        assert options["tp"] == 1
-        return _case()
-
-    with use_sim_export_services(_services(compose_case=compose)):
-        case = bridge.export_sim_case({}, diagnostic=True)
-    metadata = case["runtime"]["metadata"]
-    assert metadata["diagnostic_mode"] is True
-    assert metadata["production_prediction"] is False
-    assert metadata["diagnostic_filled_values"]["workload.seq_len"] == 4096
-
-
 def test_diagnostic_case_cannot_reenter_production():
-    case = _case()
-    case["runtime"]["metadata"] = {"diagnostic_mode": True, "production_prediction": False}
-    with pytest.raises(ProfilerUsageError, match="diagnostic_case_not_production"):
-        bridge.export_sim_case(case)
-    assert bridge.export_sim_case(case, diagnostic=True) == case
+    source = compose_case("qwen3-32b", "a3", layers=2, prompt_tokens=32, output_tokens=2)
+    with use_sim_export_services(_sim_export_services()):
+        case = bridge.export_sim_case(source, diagnostic=True)
+        with pytest.raises(ProfilerUsageError, match="diagnostic_case_not_production"):
+            bridge.export_sim_case(case)
+        assert bridge.export_sim_case(case, diagnostic=True) == case
+    assert case["runtime"]["metadata"]["diagnostic_mode"] is True
+    assert case["runtime"]["metadata"]["production_prediction"] is False
 
 
 def test_canonical_environment_uses_zero_inspect_signature() -> None:

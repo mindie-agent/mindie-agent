@@ -18,16 +18,61 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from functools import lru_cache
+from math import comb
+from typing import Protocol, TypeAlias
 
+from mindie_agent.sim.ir.op_domain_contracts import ExpertAssignmentLedger
+from mindie_agent.sim.ir.op_enums import MoeCommMode
+from mindie_agent.sim.ir.stack_protocol import ForceEplbSourceDescriptor
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.datapath import SourceRef
+from mindie_agent.sim.schema.hardware import Hardware
+from mindie_agent.sim.schema.json_codec import (
+    FrozenJsonMapping,
+    FrozenJsonValue,
+    JsonValue,
+    declared_field,
+)
+from mindie_agent.sim.schema.model_types import LayerPlan
+from mindie_agent.sim.schema.parallel import ParallelSpec
 from mindie_agent.sim.schema.runtime_features import split_routing_features
+from mindie_agent.sim.schema.workload import RequestView
 
 
-def _rank_rows(counts, ep, rank):
+class _SourceGeometry(Protocol):
+    @property
+    def owner(self) -> int: ...
+
+    @property
+    def valid(self) -> tuple[int, ...]: ...
+
+    @property
+    def allocated(self) -> tuple[int, ...]: ...
+
+_RoutingConfigValue: TypeAlias = "JsonValue | FrozenJsonValue"
+_RoutingValue: TypeAlias = "_RoutingConfigValue | None | Mapping[str, _RoutingValue] | Sequence[_RoutingValue]"
+_RoutingView: TypeAlias = RequestView | Mapping[str, _RoutingConfigValue]
+
+
+@dataclass(frozen=True, slots=True)
+class LocalRoutingInputs:
+    """Route facts that are available to a local expert bank."""
+
+    topk_ids: tuple[tuple[int, ...], ...] | None = None
+    source_owners: tuple[int, ...] = ()
+    rank: int | None = None
+    tokens: int | None = None
+    ep: int | None = None
+    shortcut_rows: int = 0
+
+
+def _rank_rows(counts: tuple[int, ...], ep: int, rank: int) -> tuple[int, ...]:
     """Expert rows owned by one EP rank.
 
     Stride across the ledger when ``ep`` does not exceed the expert count.
@@ -58,31 +103,36 @@ class BalancedRouting:
     expected_rows: Fraction | None = None
     shortcut_expert_rows: tuple[int, ...] = ()
 
+    def local_routing_inputs(self) -> LocalRoutingInputs:
+        return LocalRoutingInputs(
+            rank=self.representative_rank, ep=self.ep, shortcut_rows=sum(self.shortcut_expert_rows),
+        )
+
     @property
-    def rows(self):
+    def rows(self) -> int:
         return sum(self.local_expert_rows)
 
     @property
-    def rank_assignment_rows(self):
+    def rank_assignment_rows(self) -> tuple[int, ...]:
         return tuple(sum(_rank_rows(self.expert_rows, self.ep, rank))
                      for rank in range(self.ep))
 
     @property
-    def active(self):
+    def active(self) -> int:
         return sum(value > 0 for value in self.local_expert_rows)
 
     @property
-    def basis(self):
+    def basis(self) -> str:
         return "forced_balanced_integer_counts"
 
-    def _expert_ids(self):
+    def _expert_ids(self) -> tuple[int, ...]:
         """Strided expert ids, or the one replicated expert when EP is wider."""
         count = len(self.expert_rows)
         if self.ep <= count:
             return tuple(range(self.representative_rank, count, self.ep))
         return (self.representative_rank % count,)
 
-    def to_dict(self):
+    def to_dict(self) -> dict[str, _RoutingValue]:
         return {
             "basis": self.basis, "global_tokens": self.global_tokens,
             "global_expert_rows": self.expert_rows,
@@ -112,12 +162,60 @@ class BalancedRouting:
         }
 
 
-def balanced_realization(runtime, layer, *, tokens, valid_tokens, global_tokens,
-                         token_shards=1, valid_source_tokens=None, replica=0, owner=None):
+class ExpertCounts(Protocol):
+    @property
+    def expert_rows(self) -> tuple[int, ...]: ...
+
+
+def expert_assignment_ledger(realization: ExpertCounts | None) -> Slot[ExpertAssignmentLedger]:
+    """Carry the frontend's realized integer counts to the operator."""
+    match realization:
+        case BalancedRouting():
+            return Slot.of(ExpertAssignmentLedger(
+                "forced_balanced_integer_counts", realization.global_tokens,
+                realization.expert_rows, realization.local_expert_rows, realization.rank_assignment_rows,
+                "strided_ep", "uniform_peer_payload", shortcut_expert_rows=realization.shortcut_expert_rows,
+                rank_expert_rows=tuple(_rank_rows(realization.expert_rows, realization.ep, rank)
+                                       for rank in range(realization.ep)),
+            ))
+        case SourceForceEplb():
+            allocated = sum(realization.allocated_by_rank) if realization.allocated_by_rank else (
+                realization.allocated_tokens_per_rank * realization.ep
+            )
+            return Slot.of(ExpertAssignmentLedger(
+                "source_force_eplb_masked_integer_counts", realization.valid_global_tokens,
+                realization.expert_rows, realization.local_expert_rows, tuple(sum(bank) for bank in realization.rank_expert_rows),
+                "contiguous_ep", "source_cursor_and_active_mask_exact_integer_matrix",
+                rank_expert_rows=realization.rank_expert_rows, peer_assignment_rows=realization.peer_assignments,
+                valid_token_rank_counts=realization.valid_tokens_per_rank, allocated_global_tokens=Slot.of(allocated),
+            ))
+        case ExplicitTokenRouting():
+            return Slot.of(ExpertAssignmentLedger(
+                "explicit_token_routing_integer", realization.tokens,
+                realization.expert_rows, realization.local_expert_rows, realization.rank_assignment_rows,
+                "explicit", "integer_token_source_to_physical_ep_destination",
+                rank_expert_rows=realization.rank_expert_rows, peer_assignment_rows=realization.peer_assignments,
+            ))
+        case _:
+            return EMPTY_SLOT
+
+
+def balanced_realization(
+    runtime: Software,
+    layer: LayerPlan,
+    *,
+    tokens: int,
+    valid_tokens: int,
+    global_tokens: int | None,
+    token_shards: int = 1,
+    valid_source_tokens: int | None = None,
+    replica: int = 0,
+    owner: int | None = None,
+) -> BalancedRouting:
     p = runtime.parallel
     if runtime.moe_recipe not in {"alltoall", "tp_join_reduce", "local_expert_reduce"}:
         raise ModelingError("balanced_routing_requires_pcp1_unchunked_alltoall")
-    ep_tp_w = max(1, p.tp // max(1, int(getattr(p, "etp", 1) or 1)))
+    ep_tp_w = max(1, p.tp // p.etp)
     ep_spans_pcp = p.pcp > 1 and p.ep > p.dp * ep_tp_w
     ep_intra_w = ep_tp_w * p.pcp if ep_spans_pcp else ep_tp_w
     ep_spans_dp = p.ep > ep_intra_w
@@ -144,7 +242,10 @@ def balanced_realization(runtime, layer, *, tokens, valid_tokens, global_tokens,
         if not 0 <= owner_idx < p.ep:
             raise ModelingError(f"balanced_routing_owner_out_of_range:{owner_idx}:{p.ep}")
         ranks = (owner_idx,)
-    representative = max(ranks, key=lambda rank: sum(_rank_rows(counts, p.ep, rank)))
+    def assignment_rows(rank: int) -> int:
+        return sum(_rank_rows(counts, p.ep, rank))
+
+    representative = max(ranks, key=assignment_rows)
     local_rows = _rank_rows(counts, p.ep, representative)
     # PCP prefill tokens are already split across PCP ranks. Dividing by the
     # PCP-extended local EP width would shrink dispatch/combine a second time.
@@ -157,7 +258,7 @@ def balanced_realization(runtime, layer, *, tokens, valid_tokens, global_tokens,
         Fraction(sum(counts), p.ep), shortcut_expert_rows=shortcuts)
 
 
-def cohort_padded_tokens(groups, runtime):
+def cohort_padded_tokens(groups: Iterable[Iterable[RequestView]], runtime: Software) -> int:
     """Count every router row, including declared per-replica capture padding."""
     from dataclasses import replace
 
@@ -169,28 +270,40 @@ def cohort_padded_tokens(groups, runtime):
         bucket, _ = GraphPolicy().select(expanded, runtime) if expanded else (None, "none")
         physical = max(valid, bucket or 0)
         sp = runtime.kernels.get("sequence_parallel", {})
-        if sp.get("padding") == "right_to_tp":
+        if isinstance(sp, dict) and sp.get("padding") == "right_to_tp":
             physical += (-physical) % runtime.parallel.tp
         total += physical
     return total
 
 
+_CURSOR_SOURCE = SourceRef(
+    "vllm-project/vllm-ascend",
+    "8c30e4f491f73cba737a1dacc522894e437cdf3d",
+    "vllm_ascend/ops/fused_moe/force_eplb.py",
+    "",
+)
+_MASK_SOURCE = SourceRef(_CURSOR_SOURCE.repository, _CURSOR_SOURCE.revision,
+                         "vllm_ascend/ascend_forward_context.py", "")
+_MASK_SLICE_SOURCE = SourceRef(_CURSOR_SOURCE.repository, _CURSOR_SOURCE.revision,
+                               "vllm_ascend/ops/fused_moe/prepare_finalize.py", "")
+_DISPATCH_MASK_SOURCE = SourceRef(_CURSOR_SOURCE.repository, _CURSOR_SOURCE.revision,
+                                  "vllm_ascend/ops/fused_moe/token_dispatcher.py", "")
 SOURCE = {
-    "repository": "vllm-project/vllm-ascend",
-    "revision": "8c30e4f491f73cba737a1dacc522894e437cdf3d",
-    "cursor": "vllm_ascend/ops/fused_moe/force_eplb.py:130-142",
-    "mask": "vllm_ascend/ascend_forward_context.py:217-226",
-    "mask_slice": "vllm_ascend/ops/fused_moe/prepare_finalize.py:273-284",
-    "dispatch_mask": "vllm_ascend/ops/fused_moe/token_dispatcher.py:127-144,177-186",
+    "repository": _CURSOR_SOURCE.repository,
+    "revision": _CURSOR_SOURCE.revision,
+    "cursor": f"{_CURSOR_SOURCE.relative_path}:130-142",
+    "mask": f"{_MASK_SOURCE.relative_path}:217-226",
+    "mask_slice": f"{_MASK_SLICE_SOURCE.relative_path}:273-284",
+    "dispatch_mask": f"{_DISPATCH_MASK_SOURCE.relative_path}:127-144,177-186",
     "capture_binary_identity": "not_established; explicit_source_scenario",
 }
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class SourceForceEplb:
     expert_rows: tuple[int, ...]
     rank_expert_rows: tuple[tuple[int, ...], ...]
-    peer_assignments: tuple[tuple[int, ...], ...]
+    traffic: tuple[tuple[int, ...], ...]
     valid_tokens_per_rank: tuple[int, ...]
     allocated_tokens_per_rank: int
     top_k: int
@@ -198,43 +311,78 @@ class SourceForceEplb:
     valid_global_tokens: int
     representative_rank: int = 0
     source_partitions: int = 1
-    allocated_by_rank: tuple[int, ...] = ()
+    allocated_by_rank: tuple[()] | tuple[int, *tuple[int, ...]] = ()
+    transport: MoeCommMode = "alltoall"
+    caller_mode: str = "source_cursor"
 
     @property
-    def local_expert_rows(self):
+    def communicator(self) -> tuple[int, ...]:
+        return tuple(range(self.ep))
+
+    @property
+    def sources(self) -> tuple[ForceEplbSourceDescriptor, ...]:
+        allocated = self.allocated_by_rank or (self.allocated_tokens_per_rank,) * self.ep
+        return tuple(
+            ForceEplbSourceDescriptor(rank, rows, valid, self.top_k, self.transport,
+                                      self.ep, len(self.expert_rows) // self.ep)
+            for rank, (rows, valid) in enumerate(zip(allocated, self.valid_tokens_per_rank, strict=True))
+        )
+
+    @property
+    def peer_assignments(self) -> tuple[tuple[int, ...], ...]:
+        return self.traffic
+
+    @property
+    def rank_assignment_rows(self) -> tuple[int, ...]:
+        return tuple(sum(row) for row in self.rank_expert_rows)
+
+    def local_routing_inputs(self) -> LocalRoutingInputs:
+        return LocalRoutingInputs(ep=self.ep)
+
+    @property
+    def local_expert_rows(self) -> tuple[int, ...]:
         return self.rank_expert_rows[self.representative_rank]
 
     @property
-    def valid_local_tokens(self):
+    def valid_local_tokens(self) -> int:
         return self.valid_tokens_per_rank[self.representative_rank]
 
     @property
-    def rows(self):
+    def rows(self) -> int:
         return sum(self.local_expert_rows)
 
     @property
-    def active(self):
+    def active(self) -> int:
         return sum(count > 0 for count in self.local_expert_rows)
 
     @property
-    def basis(self):
+    def basis(self) -> str:
         return "source_force_eplb_masked_integer_counts"
 
-    def payload_matrix(self, row_bytes, *, reverse=False):
+    def payload_matrix(
+        self,
+        row_bytes: int | float,
+        *,
+        reverse: bool = False,
+    ) -> tuple[tuple[int | float, ...], ...]:
         """Local cells have source work but never consume a network link."""
         return tuple(tuple(0 if src == dst else row_bytes * (
             self.peer_assignments[dst][src] if reverse else self.peer_assignments[src][dst])
             for dst in range(self.ep)) for src in range(self.ep))
 
-    def to_dict(self):
+    def to_dict(self) -> dict[str, _RoutingValue]:
         banks = len(self.local_expert_rows)
         return {
             "basis": self.basis, "source": SOURCE,
             "expert_placement": "contiguous_ep",
+            "communicator": self.communicator,
+            "transport": self.transport,
+            "caller_mode": self.caller_mode,
+            "allocated_by_rank": tuple(source.allocated_rows for source in self.sources),
             "global_expert_rows": self.expert_rows,
             "local_expert_rows": self.local_expert_rows,
             "rank_expert_rows": self.rank_expert_rows,
-            "rank_assignment_rows": tuple(map(sum, self.rank_expert_rows)),
+            "rank_assignment_rows": tuple(sum(row) for row in self.rank_expert_rows),
             "peer_assignment_rows": self.peer_assignments,
             "representative_expert_ids": tuple(range(self.representative_rank * banks,
                                                       (self.representative_rank + 1) * banks)),
@@ -257,7 +405,7 @@ class SourceForceEplb:
             "mask": "contiguous_global_valid_prefix; global_bs=0",
         }
 
-    def token_order(self):
+    def token_order(self) -> tuple[tuple[int, tuple[int, ...]], ...]:
         """Expand the declared cursor/mask into concrete local top-k rows.
 
         The expansion is derived from the same source cursor and valid-prefix
@@ -279,8 +427,8 @@ class SourceForceEplb:
                 rows.append((source, tuple(ids)))
         counts = [0] * len(self.expert_rows)
         peer = [[0] * self.ep for _ in range(self.ep)]
-        for source, ids in rows:
-            for expert in ids:
+        for source, ordered_ids in rows:
+            for expert in ordered_ids:
                 counts[expert] += 1
                 peer[source][expert // banks] += 1
         if tuple(counts) != self.expert_rows:
@@ -289,7 +437,12 @@ class SourceForceEplb:
             raise ModelingError("source_force_eplb_token_order_peer_mismatch")
         return tuple(rows)
 
-    def typed_occurrence(self, *, payload_scale_producer, native_top_k=1):
+    def typed_occurrence(
+        self,
+        *,
+        payload_scale_producer: Mapping[str, _RoutingConfigValue],
+        native_top_k: int = 1,
+    ) -> dict[str, _RoutingValue]:
         """One concrete source occurrence for a T12 typed-call binding."""
         if type(native_top_k) is not int or native_top_k < 1:
             raise ModelingError("source_force_eplb_native_top_k_invalid")
@@ -300,6 +453,10 @@ class SourceForceEplb:
             "source": SOURCE,
             "capture_identity": SOURCE["capture_binary_identity"],
             "source_owners": tuple(source for source, _ids in order),
+            "communicator": self.communicator,
+            "transport": self.transport,
+            "caller_mode": self.caller_mode,
+            "allocated_by_rank": tuple(source.allocated_rows for source in self.sources),
             "token_order": tuple(ids for _source, ids in order),
             "token_order_basis": "derived_from_source_cursor",
             "expert_placement": tuple(
@@ -319,22 +476,48 @@ class SourceForceEplb:
 
 FORCE_LEDGER_CACHE_SIZE = 128
 
+class _ForceLedger(Protocol):
+    def __call__(
+        self, experts: int, ep: int, top_k: int, allocated_local_tokens: int,
+        valid_global_tokens: int, tp: int = ..., valid_by_rank: tuple[int, ...] | None = ...,
+        allocated_by_rank: tuple[int, ...] | None = ..., owner: int = ...,
+    ) -> SourceForceEplb: ...
 
-@lru_cache(maxsize=FORCE_LEDGER_CACHE_SIZE)
-def ledger(experts, ep, top_k, allocated_local_tokens, valid_global_tokens, tp=0,
-           valid_by_rank=(), allocated_by_rank=(), owner=0):
+
+_cache_force_ledger: Callable[[_ForceLedger], _ForceLedger] = lru_cache(maxsize=FORCE_LEDGER_CACHE_SIZE)
+
+
+@_cache_force_ledger
+def ledger(
+    experts: int,
+    ep: int,
+    top_k: int,
+    allocated_local_tokens: int,
+    valid_global_tokens: int,
+    tp: int = 0,
+    valid_by_rank: tuple[int, ...] | None = None,
+    allocated_by_rank: tuple[int, ...] | None = None,
+    owner: int = 0,
+) -> SourceForceEplb:
     """Count source cursor residues without expanding token/expert assignments."""
-    if (ep < 2 or experts % ep or not 0 < top_k <= experts
-            or allocated_local_tokens < 0
+    allocated_by_rank = allocated_by_rank or ()
+    if top_k <= 0:
+        raise ModelingError("source_force_eplb_requires_positive_routing_width")
+    if allocated_local_tokens <= 0:
+        raise ModelingError("source_force_eplb_requires_positive_allocated_tokens")
+    if (ep <= 0 or experts % ep or not 0 < top_k <= experts
             or not 0 <= valid_global_tokens <= (sum(allocated_by_rank) if allocated_by_rank
                                                 else allocated_local_tokens * ep)):
         raise ModelingError("source_force_eplb_requires_divisible_banks_and_bounded_valid_prefix")
     banks = experts // ep
+    if not 0 <= owner < ep or (allocated_by_rank and not valid_by_rank):
+        raise ModelingError("source_force_eplb_invalid_rank_ownership")
     if valid_by_rank:
         valid = valid_by_rank
         if (len(valid) != ep or len(allocated_by_rank) != ep
+                or allocated_by_rank[owner] != allocated_local_tokens
                 or sum(valid) != valid_global_tokens
-                or any(not 0 <= n <= w for n, w in zip(valid, allocated_by_rank, strict=False))):
+                or any(not 0 <= n <= w for n, w in zip(valid, allocated_by_rank, strict=True))):
             raise ModelingError("source_force_eplb_invalid_rank_ownership")
     elif 0 < tp < ep and ep % tp == 0:
         groups = ep // tp
@@ -360,54 +543,130 @@ def ledger(experts, ep, top_k, allocated_local_tokens, valid_global_tokens, tp=0
                           tuple(tuple(expert_counts[r*banks:(r+1)*banks]) for r in range(ep)),
                           tuple(map(tuple, traffic)), valid, allocated_local_tokens,
                           top_k, ep, sum(valid), representative_rank=owner,
-                          allocated_by_rank=allocated_by_rank)
+                          allocated_by_rank=(allocated_by_rank[0], *allocated_by_rank[1:]) if allocated_by_rank else ())
 
 
-def select(runtime, layer, *, tokens, valid_tokens, global_tokens,
-           token_shards, valid_source_tokens, replica, source_geometry=None):
+def independent_topk_peak(experts_per_rank: tuple[int, ...], tokens: int, top_k: int) -> Fraction:
+    """Expected peak rank load under independent uniform expert subsets."""
+    experts = sum(experts_per_rank)
+    if not experts_per_rank or min(experts_per_rank) <= 0 or tokens <= 0 or not 0 < top_k <= experts:
+        raise ModelingError("source_force_eplb_invalid_pgf_geometry")
+    coefficients: dict[tuple[int, ...], int] = {(): 1}
+    for bank in experts_per_rank:
+        coefficients = {
+            (*loads, local): weight * comb(bank, local)
+            for loads, weight in coefficients.items()
+            for local in range(min(bank, top_k - sum(loads)) + 1)
+        }
+    one = tuple((loads, weight) for loads, weight in coefficients.items() if sum(loads) == top_k)
+    distribution = {tuple(0 for _ in experts_per_rank): 1}
+    for _ in range(tokens):
+        expanded: Counter[tuple[int, ...]] = Counter()
+        for loads, weight in distribution.items():
+            for local, choices in one:
+                expanded[tuple(a + b for a, b in zip(loads, local, strict=True))] += weight * choices
+        distribution = dict(expanded)
+    return Fraction(sum(max(loads) * weight for loads, weight in distribution.items()),
+                    sum(distribution.values()))
+
+
+def select(
+    runtime: Software,
+    layer: LayerPlan,
+    *,
+    tokens: int,
+    valid_tokens: int,
+    global_tokens: int | None,
+    token_shards: int,
+    valid_source_tokens: int | None,
+    replica: int,
+    source_geometry: _SourceGeometry | None = None,
+) -> SourceForceEplb | None:
     raw = runtime.kernels.get("force_eplb_source")
     if raw is None:
         return None
+    if tokens <= 0:
+        raise ModelingError("source_force_eplb_requires_positive_allocated_tokens")
+    if layer.top_k <= 0:
+        raise ModelingError("source_force_eplb_requires_positive_routing_width")
     if layer.zero_expert_num > 0:
         raise ModelingError("source_force_eplb_unsupported_for_zero_experts")
     p = runtime.parallel
-    logical_routing, _ = split_routing_features(runtime.routing or {})
+    logical_routing, _ = split_routing_features(runtime.routing)
     wrapper = runtime.kernels.get("moe_token_partition")
-    if raw == {"kind": "vllm_ascend_mc2_tp", "global_bs": 0}:
+    def bind(rows: SourceForceEplb, transport: MoeCommMode, caller: str) -> SourceForceEplb:
+        return replace(rows, transport=transport, caller_mode=caller)
+
+    explicit_allgather = raw == {"kind": "ascend_allgather_force_eplb", "global_bs": 0}
+    explicit_alltoall = raw == {"kind": "ascend_alltoall_force_eplb", "global_bs": 0}
+    dp_ep_mc2 = raw == {"kind": "ascend_dp_ep", "global_bs": 0}
+    native = runtime.kernels.get("native_moe_protocol", {})
+    if dp_ep_mc2 and (
+        p.ep < 2 or (p.tp * p.dp) % p.ep or not isinstance(native, dict)
+        or native.get("kind") not in ("arch22_v2_caller", "arch35_fullmesh")
+    ):
+        raise ModelingError("source_force_eplb_requires_explicit_dp_ep_mc2_caller")
+    if explicit_allgather or explicit_alltoall or dp_ep_mc2:
+        if (logical_routing != {"policy": "balanced"} or p.dp < 1 or p.ep < 2
+                or p.cp != 1 or replica < 0
+                or runtime.moe_recipe not in {"allgather", "alltoall"}):
+            raise ModelingError("source_force_eplb_requires_balanced_allgather_caller")
+        transport: MoeCommMode = "mc2" if dp_ep_mc2 else "allgather" if explicit_allgather else "alltoall"
+        caller = "dp_ep" if dp_ep_mc2 else transport
+        if not explicit_allgather and runtime.moe_recipe != "alltoall":
+            raise ModelingError("source_force_eplb_requires_alltoall_communicator")
+        if source_geometry is not None:
+            g = source_geometry
+            return bind(ledger(layer.num_experts, p.ep, layer.top_k, g.allocated[g.owner],
+                               sum(g.valid), p.tp, g.valid, g.allocated, g.owner), transport, caller)
+        total = global_tokens if global_tokens is not None else tokens * p.dp
+        if not 0 <= valid_tokens <= tokens or total < tokens:
+            raise ModelingError("source_force_eplb_requires_declared_caller_valid_prefix")
+        owner = replica * min(p.tp, p.ep) % p.ep
+        rows, extra = divmod(total - tokens, p.ep - 1)
+        allocated = tuple(
+            tokens if rank == owner else rows + int((rank - (rank > owner)) < extra)
+            for rank in range(p.ep)
+        )
+        valid = tuple(valid_tokens if rank == owner else width for rank, width in enumerate(allocated))
+        return bind(ledger(layer.num_experts, p.ep, layer.top_k, tokens, sum(valid),
+                           p.tp, valid, allocated, owner), transport, caller)
+    if raw == {"kind": "ascend_mc2_tp", "global_bs": 0}:
         if (logical_routing != {"policy": "balanced"} or p.dp < 1 or p.ep < p.tp
                 or p.ep % p.tp != 0 or p.ep < 2 or p.cp != 1 or p.pcp < 1
                 or p.pp < 1 or replica < 0
                 or runtime.moe_recipe != "alltoall" or token_shards != 1
-                or not wrapper or wrapper.get("kind") != "vllm_ascend_mc2_tp_slice"
+                or not isinstance(wrapper, dict) or wrapper.get("kind") != "ascend_mc2_tp_slice"
                 or runtime.kernels.get("sequence_parallel")):
             raise ModelingError("source_force_eplb_requires_explicit_mc2_tp_caller")
         if source_geometry is not None:
             g = source_geometry
-            return ledger(layer.num_experts, p.ep, layer.top_k, g.allocated[g.owner],
-                          sum(g.valid), p.tp, g.valid, g.allocated, g.owner)
+            return bind(ledger(layer.num_experts, p.ep, layer.top_k, g.allocated[g.owner],
+                               sum(g.valid), p.tp, g.valid, g.allocated, g.owner), "mc2", "mc2_tp")
         if (global_tokens not in (None, tokens, tokens * (p.ep // p.tp))
                 or not 0 < valid_tokens <= tokens):
             raise ModelingError("source_force_eplb_requires_declared_caller_valid_prefix")
-        return ledger(layer.num_experts, p.ep, layer.top_k,
-                      (tokens + p.tp - 1) // p.tp, valid_tokens * (p.ep // p.tp), p.tp)
-    if raw != {"kind": "vllm_ascend_sp_mc2", "global_bs": 0}:
-        raise ModelingError("force_eplb_source_requires_explicit_vllm_ascend_sp_mc2_global_bs0")
+        return bind(ledger(layer.num_experts, p.ep, layer.top_k,
+                           (tokens + p.tp - 1) // p.tp, valid_tokens * (p.ep // p.tp), p.tp), "mc2", "mc2_tp")
+    if raw != {"kind": "ascend_sp_mc2", "global_bs": 0}:
+        raise ModelingError("force_eplb_source_requires_explicit_ascend_sp_mc2_global_bs0")
     if (logical_routing != {"policy": "balanced"} or p.dp < 1 or p.ep < p.tp
             or p.ep % p.tp != 0 or p.ep < 2 or p.cp != 1 or p.pcp < 1
             or p.pp < 1 or replica < 0
             or runtime.moe_recipe != "alltoall" or token_shards != p.tp
             or wrapper
-            or runtime.kernels.get("native_moe_protocol", {}).get("kind") != "arch35_fullmesh"):
+            or not isinstance(native, dict) or native.get("kind") != "arch35_fullmesh"):
         raise ModelingError("source_force_eplb_requires_sp_dp1_ep_tp_mc2_alltoall")
     if source_geometry is not None:
         g = source_geometry
-        return ledger(layer.num_experts, p.ep, layer.top_k, g.allocated[g.owner],
-                      sum(g.valid), p.tp, g.valid, g.allocated, g.owner)
+        return bind(ledger(layer.num_experts, p.ep, layer.top_k, g.allocated[g.owner],
+                           sum(g.valid), p.tp, g.valid, g.allocated, g.owner), "mc2", "sp_mc2")
     if (valid_source_tokens is None
             or global_tokens not in (None, tokens * p.tp, tokens * p.ep)
             or valid_tokens != min(tokens, valid_source_tokens)):
         raise ModelingError("source_force_eplb_requires_explicit_sp_valid_prefix")
-    return ledger(layer.num_experts, p.ep, layer.top_k, tokens, valid_source_tokens * (p.ep // p.tp), p.tp)
+    return bind(ledger(layer.num_experts, p.ep, layer.top_k, tokens,
+                       valid_source_tokens * (p.ep // p.tp), p.tp), "mc2", "sp_mc2")
 
 
 _BASE_KEYS = {"scope", "layer", "phase", "tokens", "expert_rows"}
@@ -424,26 +683,29 @@ class RoutingRealization:
     #: realizations; a source needing ids must not invent this mapping.
     topk_ids: tuple[tuple[int, ...], ...] | None = None
 
+    def local_routing_inputs(self) -> LocalRoutingInputs:
+        return LocalRoutingInputs(topk_ids=self.topk_ids, tokens=self.tokens)
+
     @property
-    def local_expert_rows(self):
+    def local_expert_rows(self) -> tuple[int, ...]:
         # Explicit histograms currently declare an EP=1 scenario; every bank
         # belongs to this rank. Forced-balance cohorts supply their own slice.
         return self.expert_rows
 
     @property
-    def rows(self):
+    def rows(self) -> int:
         return sum(self.expert_rows)
 
     @property
-    def active(self):
+    def active(self) -> int:
         return sum(value > 0 for value in self.expert_rows)
 
     @property
-    def basis(self):
+    def basis(self) -> str:
         return "declared_integer_counts"
 
-    def to_dict(self):
-        payload = {
+    def to_dict(self) -> dict[str, _RoutingValue]:
+        payload: dict[str, _RoutingValue] = {
             "basis": "declared_integer_counts", "scope": self.scope,
             "layer": self.layer, "phase": self.phase, "tokens": self.tokens,
             "expert_rows": self.expert_rows,
@@ -455,9 +717,16 @@ class RoutingRealization:
         return payload
 
 
-def _explicit_topk_ids(value, *, tokens, top_k, experts, rows):
+def _explicit_topk_ids(
+    value: _RoutingConfigValue,
+    *,
+    tokens: int,
+    top_k: int,
+    experts: int,
+    rows: Sequence[int],
+) -> tuple[tuple[int, ...], ...] | None:
     """Validate ids against the exact declared histogram without inference."""
-    if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
+    if not isinstance(value, (list, tuple)):
         raise ModelingError("routing_realization_topk_ids_must_be_2d_sequence")
     if len(value) != tokens:
         raise ModelingError(
@@ -466,14 +735,15 @@ def _explicit_topk_ids(value, *, tokens, top_k, experts, rows):
     counts = [0] * experts
     result = []
     for token, row in enumerate(value):
-        if isinstance(row, (str, bytes)) or not isinstance(row, (list, tuple)):
+        if not isinstance(row, (list, tuple)):
             raise ModelingError(
                 f"routing_realization_topk_ids_row_must_be_sequence:{token}")
         if len(row) != top_k:
             raise ModelingError(
                 "routing_realization_topk_ids_must_match_top_k:"
                 f"{token}:{len(row)}!={top_k}")
-        seen = set()
+        seen: set[int] = set()
+        ids: list[int] = []
         for expert in row:
             if type(expert) is not int or not 0 <= expert < experts:
                 raise ModelingError(
@@ -484,7 +754,8 @@ def _explicit_topk_ids(value, *, tokens, top_k, experts, rows):
                     f"routing_realization_topk_ids_duplicate_expert:{token}:{expert}")
             seen.add(expert)
             counts[expert] += 1
-        result.append(tuple(row))
+            ids.append(expert)
+        result.append(tuple(ids))
     if tuple(counts) != rows:
         raise ModelingError(
             "routing_realization_topk_ids_must_agree_with_expert_rows:"
@@ -492,22 +763,28 @@ def _explicit_topk_ids(value, *, tokens, top_k, experts, rows):
     return tuple(result)
 
 
-def _balanced_ep_owner(parallel, physical_rank: int, *, replica: int = 0, machine=None) -> int:
+def _balanced_ep_owner(
+    parallel: ParallelSpec,
+    physical_rank: int,
+    *,
+    replica: int = 0,
+    machine: Hardware | None = None,
+) -> int:
     """Resolve one explicit physical rank to its EP-group shard index ``0..ep-1``."""
     from mindie_agent.sim.schema.parallel import GlobalRank, ReplicaLocalRank
 
     del replica
     rank = int(physical_rank)
     ep = max(1, int(parallel.ep))
-    if machine is not None and hasattr(machine, "validate_placement"):
+    if machine is not None:
         rank_map = machine.validate_placement(parallel)
         try:
             return int(rank_map.coord_for_physical_rank(GlobalRank(rank)).ep_rank)
         except ModelingError as exc:
             raise ModelingError(f"balanced_routing_physical_rank_unknown:{rank}") from exc
-    table = getattr(parallel, "rank_table", None)
-    if table is not None:
-        for group in table:
+    table = parallel.rank_table
+    if table.present:
+        for group in table.value:
             if rank in group:
                 return tuple(int(item) for item in group).index(rank)
         raise ModelingError(f"balanced_routing_physical_rank_unknown:{rank}")
@@ -523,17 +800,39 @@ def _balanced_ep_owner(parallel, physical_rank: int, *, replica: int = 0, machin
     return int(coords.index((rep, stage, lane_typed)))
 
 
-def select_realization(runtime, layer, *, phase, tokens, valid_tokens, global_tokens=None,
-                       token_shards=1, valid_source_tokens=None, replica=0, views=None,
-                       physical_rank=None, query_position=None, source_geometry=None,
-                       explicit_physical_rank: bool = False, machine=None):
-    raw, _ = split_routing_features(runtime.routing or {})
-    selected = select(
+def select_realization(
+    runtime: Software,
+    layer: LayerPlan,
+    *,
+    phase: str,
+    tokens: int,
+    valid_tokens: int,
+    global_tokens: int | None = None,
+    token_shards: int = 1,
+    valid_source_tokens: int | None = None,
+    replica: int = 0,
+    views: Iterable[_RoutingView] | None = None,
+    physical_rank: int | None = None,
+    query_position: int | None = None,
+    source_geometry: _SourceGeometry | None = None,
+    explicit_physical_rank: bool = False,
+    machine: Hardware | None = None,
+) -> BalancedRouting | SourceForceEplb | RoutingRealization | ExplicitTokenRouting | None:
+    raw, _ = split_routing_features(runtime.routing)
+    # INV-FORCE-EPLB-AND-SPEC-COMMIT: an explicit caller cannot fall through to balanced routing.
+    if runtime.kernels.get("force_eplb_source") is None and any(
+        key == "force_eplb_mode" and value != "off" for key, value in runtime.metadata
+    ):
+        raise ModelingError("source_force_eplb_requires_caller_descriptor")
+    forced = select(
         runtime, layer, tokens=tokens, valid_tokens=valid_tokens,
         global_tokens=global_tokens, token_shards=token_shards,
         valid_source_tokens=valid_source_tokens, replica=replica, source_geometry=source_geometry)
-    if selected is not None:
-        return selected
+    if forced is not None:
+        transport = declared_field(runtime.metadata, "force_eplb_transport")
+        if transport.present and transport.value != forced.transport:
+            raise ModelingError("source_force_eplb_transport_mismatch")
+        return forced
     if raw.get("policy") == "balanced" and set(raw) == {"policy"}:
         owner = (
             source_geometry.owner if source_geometry is not None
@@ -549,13 +848,15 @@ def select_realization(runtime, layer, *, phase, tokens, valid_tokens, global_to
                                     owner=owner)
     if set(raw) - {"realizations"}:
         raise ModelingError("routing_configuration_requires_explicit_realizations")
-    declarations = raw.get("realizations", ())
-    matching = []
-    for item in declarations:
-        if set(item) - _EXPLICIT_KEYS:
+    declarations = _routing_array(raw.get("realizations", ()), "routing_configuration_requires_explicit_realizations")
+    matching: list[Mapping[str, _RoutingConfigValue]] = []
+    for declaration in declarations:
+        if not isinstance(declaration, (dict, FrozenJsonMapping)):
             raise ModelingError("routing_realization_requires_scope_layer_phase_tokens_counts")
-        if item["scope"] == layer.scope and item["layer"] == layer.index:
-            matching.append(item)
+        if set(declaration) - _EXPLICIT_KEYS:
+            raise ModelingError("routing_realization_requires_scope_layer_phase_tokens_counts")
+        if declaration["scope"] == layer.scope and declaration["layer"] == layer.index:
+            matching.append(declaration)
     if not matching:
         return None
     explicit = [item for item in matching
@@ -569,40 +870,41 @@ def select_realization(runtime, layer, *, phase, tokens, valid_tokens, global_to
         # captured graph may carry a larger physical bucket.  Match the
         # logical rows here and keep the physical capacity for the graph
         # geometry, so a template hit rebinds the current route.
-        logical_tokens = (int(valid_tokens) if valid_tokens is not None
-                          else int(tokens))
+        logical_tokens = valid_tokens
         for item in explicit:
             cohort = bool(item.get("cohort", False))
             if (not cohort and item.get("replica") is not None
-                    and int(item["replica"]) != int(replica)):
+                    and _routing_int(item["replica"]) != int(replica)):
                 continue
             if item.get("phase") != phase:
                 continue
-            if not cohort and int(item.get("tokens", -1)) != logical_tokens:
+            if not cohort and _routing_int(item.get("tokens", -1)) != logical_tokens:
                 continue
             item_position = item.get("query_position")
             if item_position is not None:
                 actual_positions = {
-                    int(_view_field(view, "context", -1))
+                    _view_context(view, -1)
                     for view in actual.values()}
                 if query_position is not None:
                     actual_positions.add(int(query_position))
-                if (int(item_position) not in actual_positions
+                if (_routing_int(item_position) not in actual_positions
                         and not (cohort and query_position is not None
-                                 and int(item_position) == int(query_position))):
+                                 and _routing_int(item_position) == int(query_position))):
                     continue
             request_views = item.get("requests", item.get("request_views"))
             if request_views is not None:
                 if not actual:
                     continue
-                declared = [str(entry.get("request_id", ""))
-                            for entry in request_views if isinstance(entry, Mapping)]
+                if not isinstance(request_views, (list, tuple)):
+                    raise ModelingError("explicit_token_routing_requests_must_be_sequence")
+                records = request_views
+                declared = [str(entry["request_id"]) if "request_id" in entry else ""
+                            for entry in records if isinstance(entry, (dict, FrozenJsonMapping))]
                 if not all(name in actual for name in declared):
                     continue
                 if any(entry.get("query_position") is not None
-                       and int(_view_field(actual[str(entry["request_id"])],
-                                           "context", -1)) != int(entry["query_position"])
-                       for entry in request_views if isinstance(entry, Mapping)):
+                       and _view_context(actual[str(entry["request_id"])], -1) != _routing_int(entry["query_position"])
+                       for entry in records if isinstance(entry, (dict, FrozenJsonMapping))):
                     continue
             selected_explicit.append(item)
         if len(selected_explicit) > 1:
@@ -650,10 +952,11 @@ def select_realization(runtime, layer, *, phase, tokens, valid_tokens, global_to
             f"routing_realization_requires_one_matching_scenario:"
             f"{layer.scope}:{layer.index}:{phase}:{tokens}")
     item = selected[0]
-    rows = tuple(item["expert_rows"])
+    reason = "routing_realization_must_conserve_integer_topk_assignments"
+    rows = _integer_values(_routing_array(item["expert_rows"], reason), reason)
     if (type(item["tokens"]) is not int or type(item["layer"]) is not int
             or len(rows) != layer.num_experts
-            or any(type(count) is not int or not 0 <= count <= tokens for count in rows)
+            or any(not 0 <= count <= tokens for count in rows)
             or sum(rows) != tokens * layer.top_k):
         raise ModelingError("routing_realization_must_conserve_integer_topk_assignments")
     topk_ids = None
@@ -696,23 +999,33 @@ class ExplicitTokenRouting:
     query_positions: tuple[int, ...] = ()
     basis: str = "explicit_token_routing_integer"
 
+    def local_routing_inputs(self) -> LocalRoutingInputs:
+        return LocalRoutingInputs(
+            topk_ids=self.topk_ids, source_owners=self.source_owners, rank=self.representative_rank,
+            tokens=self.tokens, ep=self.ep,
+        )
+
     @property
-    def local_expert_rows(self):
+    def local_expert_rows(self) -> tuple[int, ...]:
         if 0 <= self.representative_rank < len(self.rank_expert_rows):
             return self.rank_expert_rows[self.representative_rank]
         return tuple(0 for _ in range(len(self.expert_rows) // max(1, len(self.peer_assignments))))
 
     @property
-    def ep(self):
+    def traffic(self) -> tuple[tuple[int, ...], ...]:
+        return self.peer_assignments
+
+    @property
+    def ep(self) -> int:
         return len(self.peer_assignments)
 
     @property
-    def local_weight_expert_ids(self):
+    def local_weight_expert_ids(self) -> tuple[int, ...]:
         """Contiguous weight-bank slots owned by the representative rank."""
         return tuple(range(len(self.local_expert_rows)))
 
     @property
-    def representative_expert_ids(self):
+    def representative_expert_ids(self) -> tuple[int, ...]:
         """Logical expert ids in this rank's bank, ordered by physical bank."""
         placed = sorted(
             (bank, expert) for expert, (rank, bank) in enumerate(self.expert_placement)
@@ -720,28 +1033,33 @@ class ExplicitTokenRouting:
         return tuple(expert for _bank, expert in placed)
 
     @property
-    def rows(self):
+    def rows(self) -> int:
         return sum(self.local_expert_rows)
 
     @property
-    def active(self):
+    def active(self) -> int:
         return sum(value > 0 for value in self.local_expert_rows)
 
     @property
-    def rank_assignment_rows(self):
+    def rank_assignment_rows(self) -> tuple[int, ...]:
         return tuple(sum(row[destination] for row in self.peer_assignments)
                      for destination in range(len(self.peer_assignments)))
 
     @property
-    def valid_local_tokens(self):
+    def valid_local_tokens(self) -> int:
         return sum(1 for owner in self.source_owners
                    if owner == self.representative_rank)
 
     @property
-    def source_partitions(self):
+    def source_partitions(self) -> int:
         return 1
 
-    def payload_matrix(self, row_bytes, *, reverse=False):
+    def payload_matrix(
+        self,
+        row_bytes: int | float,
+        *,
+        reverse: bool = False,
+    ) -> tuple[tuple[int, ...], ...]:
         """Integer assignment cells as physical bytes; self cells are local."""
         size = len(self.peer_assignments)
         return tuple(tuple(0 if src == dst else int(row_bytes) * (
@@ -749,7 +1067,7 @@ class ExplicitTokenRouting:
             self.peer_assignments[src][dst])
             for dst in range(size)) for src in range(size))
 
-    def receipt(self):
+    def receipt(self) -> dict[str, _RoutingValue]:
         """Immutable consumed-object coverage for profiler/caller checks."""
         return {
             "basis": self.basis, "scope": self.scope, "layer": self.layer,
@@ -766,7 +1084,7 @@ class ExplicitTokenRouting:
             "peer_assignments": self.peer_assignments,
         }
 
-    def to_dict(self):
+    def to_dict(self) -> dict[str, _RoutingValue]:
         return {
             "basis": self.basis, "scope": self.scope, "layer": self.layer,
             "phase": self.phase, "tokens": self.tokens,
@@ -799,28 +1117,67 @@ class ExplicitTokenRouting:
         }
 
 
-def _norm_views(views):
+def _routing_array(value: _RoutingConfigValue | None, reason: str) -> Sequence[_RoutingConfigValue]:
+    if isinstance(value, (list, tuple)):
+        return value
+    raise ModelingError(reason)
+
+
+def _routing_int(value: _RoutingConfigValue) -> int:
+    if isinstance(value, (str, int, float)):
+        return int(value)
+    raise ModelingError("routing_realization_requires_integer_field")
+
+
+def _integer_values(values: Sequence[_RoutingConfigValue], reason: str) -> tuple[int, ...]:
+    result = []
+    for item in values:
+        if type(item) is not int:
+            raise ModelingError(reason)
+        result.append(item)
+    return tuple(result)
+
+
+def _routing_ranges(value: _RoutingConfigValue) -> tuple[tuple[int, int], ...]:
+    reason = "explicit_token_routing_request_ranges_must_be_pairs"
+    result = []
+    for entry in _routing_array(value, reason):
+        pair = _routing_array(entry, reason)
+        if len(pair) != 2:
+            raise ModelingError(reason)
+        result.append((_routing_int(pair[0]), _routing_int(pair[1])))
+    return tuple(result)
+
+
+def _norm_views(views: Iterable[_RoutingView] | None) -> dict[str, _RoutingView]:
     result = {}
     for view in views or ():
-        getattr_id = getattr(view, "request_id", None)
-        if getattr_id is None and isinstance(view, Mapping):
-            getattr_id = view.get("request_id")
-        if getattr_id is not None:
-            result[str(getattr_id)] = view
+        request_id = view.request_id if isinstance(view, RequestView) else view.get("request_id")
+        if request_id is not None:
+            result[str(request_id)] = view
     return result
 
 
-def _view_field(view, key, default=None):
-    if isinstance(view, Mapping):
-        return view.get(key, default)
-    return getattr(view, key, default)
+def _view_context(view: _RoutingView, default: int) -> int:
+    return view.context if isinstance(view, RequestView) else _routing_int(view.get("context", default))
 
 
 _EXPLICIT_LEDGER_CACHE_SIZE = 128
+_ExplicitLedgerResult = tuple[
+    tuple[int, ...], tuple[tuple[int, ...], ...], tuple[tuple[int, ...], ...], int, int,
+]
+_ExplicitLedger = Callable[
+    [tuple[tuple[int, ...], ...], tuple[tuple[int, int], ...], tuple[int, ...], int, int],
+    _ExplicitLedgerResult,
+]
+_cache_explicit_ledger: Callable[[_ExplicitLedger], _ExplicitLedger] = lru_cache(maxsize=_EXPLICIT_LEDGER_CACHE_SIZE)
 
 
-@lru_cache(maxsize=_EXPLICIT_LEDGER_CACHE_SIZE)
-def _explicit_ledger(topk, placement, source_owners, experts, top_k):
+@_cache_explicit_ledger
+def _explicit_ledger(
+    topk: tuple[tuple[int, ...], ...], placement: tuple[tuple[int, int], ...],
+    source_owners: tuple[int, ...], experts: int, top_k: int,
+) -> _ExplicitLedgerResult:
     """Build the shared cohort matrix once; per-replica projection is cheap."""
     if type(experts) is not int or experts < 1 or type(top_k) is not int or top_k < 1:
         raise ModelingError("explicit_token_routing_requires_positive_expert_geometry")
@@ -839,14 +1196,13 @@ def _explicit_ledger(topk, placement, source_owners, experts, top_k):
     local = experts // ep
     occupied = set()
     for expert, (rank, bank) in enumerate(placement):
-        actual_bank = expert % local if bank is None else bank
-        if not 0 <= actual_bank < local:
+        if not 0 <= bank < local:
             raise ModelingError(
-                f"explicit_token_routing_bank_out_of_range:{expert}:{actual_bank}")
-        if (rank, actual_bank) in occupied:
+                f"explicit_token_routing_bank_out_of_range:{expert}:{bank}")
+        if (rank, bank) in occupied:
             raise ModelingError(
-                f"explicit_token_routing_duplicate_physical_bank:{rank}:{actual_bank}")
-        occupied.add((rank, actual_bank))
+                f"explicit_token_routing_duplicate_physical_bank:{rank}:{bank}")
+        occupied.add((rank, bank))
     rank_rows = [[0] * local for _ in range(ep)]
     expert_rows = [0] * experts
     peer = [[0] * ep for _ in range(ep)]
@@ -867,7 +1223,6 @@ def _explicit_ledger(topk, placement, source_owners, experts, top_k):
                     f"explicit_token_routing_duplicate_expert:{token}:{expert}")
             seen.add(expert)
             rank, bank = placement[expert]
-            bank = expert % local if bank is None else bank
             dst = rank
             expert_rows[expert] += 1
             rank_rows[dst][bank] += 1
@@ -876,7 +1231,7 @@ def _explicit_ledger(topk, placement, source_owners, experts, top_k):
             tuple(tuple(row) for row in peer), ep, local)
 
 
-def _normalize_placement(placement_raw, experts):
+def _normalize_placement(placement_raw: _RoutingConfigValue, experts: int) -> tuple[tuple[int, int], ...]:
     """Resolve the accepted rank / (rank, bank) shorthand once.
 
     The original interface accepts ``[0, [0, 1], 1, ...]`` as well as all
@@ -886,10 +1241,12 @@ def _normalize_placement(placement_raw, experts):
     slots; leaving ``None`` in the stored tuple makes later sorting or slot
     comparison depend on the caller.
     """
-    if len(placement_raw) != experts:
+    placements = _routing_array(placement_raw, "explicit_token_routing_expert_placement_pair_required")
+    if len(placements) != experts:
         raise ModelingError("explicit_token_routing_expert_placement_length_mismatch")
     parsed = []
-    for value in placement_raw:
+    for value in placements:
+        rank: _RoutingConfigValue
         if isinstance(value, (list, tuple)):
             if len(value) != 2:
                 raise ModelingError("explicit_token_routing_expert_placement_pair_required")
@@ -925,8 +1282,16 @@ def _normalize_placement(placement_raw, experts):
     return tuple(concrete)
 
 
-def _explicit_routing(item, layer, phase, tokens, views, replica,
-                      physical_rank=None, query_position=None):
+def _explicit_routing(
+    item: Mapping[str, _RoutingConfigValue],
+    layer: LayerPlan,
+    phase: str,
+    tokens: int,
+    views: Iterable[_RoutingView] | None,
+    replica: int,
+    physical_rank: int | None = None,
+    query_position: int | None = None,
+) -> ExplicitTokenRouting | None:
     """Build one exact token ledger, or None when this item is not explicit.
 
     [Cohesive-Pipeline] Single-pass explicit routing ledger construction over requests, placement, and owners.
@@ -936,18 +1301,20 @@ def _explicit_routing(item, layer, phase, tokens, views, replica,
                                        "source_owner", "query_position")):
         return None
     requests = item.get("requests", item.get("request_views"))
-    request_ids, positions = (), ()
+    request_ids: list[str] = []
+    positions: list[int] = []
     owner_missing = False
     if requests is not None:
         if isinstance(requests, (str, bytes)) or not isinstance(requests, (list, tuple)):
             raise ModelingError("explicit_token_routing_requests_must_be_sequence")
         actual = _norm_views(views)
-        request_ids, positions, topk_rows, owners = [], [], [], []
+        topk_rows: list[tuple[int, ...]] = []
+        owners: list[int] = []
         missing_slices: list[tuple[int, int]] = []
         for entry in requests:
-            if not isinstance(entry, Mapping):
+            if not isinstance(entry, (dict, FrozenJsonMapping)):
                 raise ModelingError("explicit_token_routing_request_must_be_mapping")
-            request_id = str(entry.get("request_id", ""))
+            request_id = str(entry["request_id"]) if "request_id" in entry else ""
             if not request_id:
                 raise ModelingError("explicit_token_routing_request_id_required")
             q_len = entry.get("q_len")
@@ -960,36 +1327,33 @@ def _explicit_routing(item, layer, phase, tokens, views, replica,
             ranges = entry.get("query_ranges", ())
             selected_view = actual.get(request_id)
             if selected_view is not None:
-                if q_len != int(_view_field(selected_view, "q_len", q_len)):
+                actual_q = (selected_view.q_len if isinstance(selected_view, RequestView)
+                            else _routing_int(selected_view.get("q_len", q_len)))
+                if q_len != actual_q:
                     raise ModelingError(
                         f"explicit_token_routing_request_q_len_mismatch:{request_id}")
-                if position is not None and position != int(
-                        _view_field(selected_view, "context", position)):
+                if position is not None and position != _view_context(selected_view, position):
                     raise ModelingError(
                         f"explicit_token_routing_query_position_mismatch:{request_id}")
-                if context is not None and int(_view_field(selected_view, "context", context)) != int(context):
+                if context is not None and _view_context(selected_view, _routing_int(context)) != _routing_int(context):
                     raise ModelingError(
                         f"explicit_token_routing_request_context_mismatch:{request_id}")
-                actual_ranges = tuple((int(a), int(b)) for a, b in
-                                      (_view_field(selected_view, "query_ranges", ()) or ()))
-                declared_ranges = tuple((int(a), int(b)) for a, b in (ranges or ()))
+                actual_ranges = (selected_view.query_ranges if isinstance(selected_view, RequestView)
+                                 else _routing_ranges(selected_view.get("query_ranges") or ()))
+                declared_ranges = _routing_ranges(ranges or ())
                 if declared_ranges and actual_ranges and declared_ranges != actual_ranges:
                     raise ModelingError(
                         f"explicit_token_routing_request_ranges_mismatch:{request_id}")
-            ids = entry.get("topk_ids")
-            single_row = (q_len == 1 and ids is not None
-                          and all(type(value) is int for value in ids))
-            if ids is None or (len(ids) != q_len and not single_row):
-                raise ModelingError(
-                    f"explicit_token_routing_request_topk_rows_required:{request_id}")
-            if q_len == 1 and ids and all(type(value) is int for value in ids):
-                topk_rows.append(tuple(ids))
-            elif len(ids) == q_len and all(
-                    isinstance(row, (list, tuple)) for row in ids):
-                topk_rows.extend(tuple(row) for row in ids)
+            reason = f"explicit_token_routing_request_topk_rows_required:{request_id}"
+            ids = _routing_array(entry.get("topk_ids"), reason)
+            single_row = q_len == 1 and bool(ids) and all(type(value) is int for value in ids)
+            if len(ids) != q_len and not single_row:
+                raise ModelingError(reason)
+            shape_error = f"explicit_token_routing_request_topk_shape_invalid:{request_id}"
+            if single_row:
+                topk_rows.append(_integer_values(ids, shape_error))
             else:
-                raise ModelingError(
-                    f"explicit_token_routing_request_topk_shape_invalid:{request_id}")
+                topk_rows.extend(_integer_values(_routing_array(row, shape_error), shape_error) for row in ids)
             # A request may declare one owner for all rows or per-row owners.
             declared_owners = entry.get("source_owners")
             if declared_owners is not None:
@@ -998,12 +1362,10 @@ def _explicit_routing(item, layer, phase, tokens, views, replica,
                         or len(declared_owners) != q_len):
                     raise ModelingError(
                         f"explicit_token_routing_request_source_owner_count_mismatch:{request_id}")
-                if any(type(value) is not int for value in declared_owners):
-                    raise ModelingError(
-                        f"explicit_token_routing_source_owner_out_of_ep:{request_id}")
-                owners.extend(declared_owners)
+                owners.extend(_integer_values(declared_owners,
+                    f"explicit_token_routing_source_owner_out_of_ep:{request_id}"))
             else:
-                owner = entry.get("source_owner", entry.get("source_rank"))
+                owner: _RoutingConfigValue | None = entry.get("source_owner", entry.get("source_rank"))
                 if owner is None:
                     owner = item.get("source_owner", item.get("source_rank"))
                 if owner is None:
@@ -1029,7 +1391,7 @@ def _explicit_routing(item, layer, phase, tokens, views, replica,
                 if any(type(value) is not int for value in item_owners):
                     raise ModelingError("explicit_token_routing_source_owner_out_of_ep")
                 for lo, hi in missing_slices:
-                    owners[lo:hi] = [int(value) for value in item_owners[lo:hi]]
+                    owners[lo:hi] = [_routing_int(value) for value in item_owners[lo:hi]]
                 owner_missing = False
             else:
                 raise ModelingError(
@@ -1039,25 +1401,26 @@ def _explicit_routing(item, layer, phase, tokens, views, replica,
         topk = tuple(topk_rows)
         source_owners = tuple(owners)
     else:
-        ids = item.get("topk_ids")
-        if ids is None:
-            raise ModelingError("explicit_token_routing_topk_ids_required")
+        reason = "explicit_token_routing_topk_ids_required"
+        ids = _routing_array(item.get("topk_ids"), reason)
         if ids and all(type(value) is int for value in ids):
-            topk = (tuple(ids),)
+            topk = (_integer_values(ids, reason),)
         else:
-            topk = tuple(tuple(row) for row in ids)
-        owners = item.get("source_owners")
-        if owners is None:
+            topk = tuple(_integer_values(_routing_array(row, reason), reason) for row in ids)
+        raw_owners = item.get("source_owners")
+        if raw_owners is None:
             owner = item.get("source_owner", item.get("source_rank"))
             if owner is None:
                 owner_missing = True
-                owner = int(replica)
-            owners = [int(owner)] * len(topk)
-        elif type(owners) is int:
-            owners = [int(owners)] * len(topk)
-        source_owners = tuple(int(value) for value in owners)
-    expected_tokens = (int(item.get("tokens", len(topk)))
-                       if item.get("cohort") else int(tokens))
+                owner = replica
+            source_owners = (_routing_int(owner),) * len(topk)
+        elif type(raw_owners) is int:
+            source_owners = (raw_owners,) * len(topk)
+        else:
+            source_owners = tuple(_routing_int(value) for value in _routing_array(
+                raw_owners, "explicit_token_routing_source_owners_must_be_sequence"))
+    expected_tokens = (_routing_int(item.get("tokens", len(topk)))
+                       if item.get("cohort") else tokens)
     if len(topk) != expected_tokens:
         raise ModelingError(
             f"explicit_token_routing_token_count_mismatch:{len(topk)}!={expected_tokens}")
@@ -1070,12 +1433,12 @@ def _explicit_routing(item, layer, phase, tokens, views, replica,
     if owner_missing and any(rank for rank, _bank in placement):
         raise ModelingError(
             "explicit_token_routing_source_owner_required_for_ep")
-    expert_rows, rank_rows, peer, ep, local = _explicit_ledger(
+    expert_rows, rank_rows, peer, ep, _local = _explicit_ledger(
         topk, placement, source_owners, experts, top_k)
     representative = (physical_rank if physical_rank is not None else
                       item.get("representative_rank",
                                item.get("replica", replica)))
-    representative = int(representative)
+    representative = _routing_int(representative)
     if not 0 <= representative < ep:
         raise ModelingError("explicit_token_routing_representative_rank_invalid")
     # A cohort ledger spans every physical source rank; the selected graph may

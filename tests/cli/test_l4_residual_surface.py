@@ -83,15 +83,15 @@ def test_profiler_metadata_text_and_json(cli, command):
 
 
 @pytest.mark.parametrize(
-    "argv", [("--help",), ("--schema",), ("camodel", "--help"), ("camodel", "--schema")]
+    "argv", [("--help",), ("--schema",), ("fabric-probe", "--help"), ("fabric-probe", "--schema")]
 )
-def test_camodel_public_route(cli, argv):
+def test_profiler_public_route(cli, argv):
     result = cli("profiler", *argv)
     assert result.exit_code == 0 and not result.stderr
-    assert b"camodel" in result.stdout
+    assert b"fabric-probe" in result.stdout
     assert b"mindie-profiler" not in result.stdout
     if argv == ("--schema",):
-        assert "camodel" in json.loads(result.stdout)["subcommands"]
+        assert "fabric-probe" in json.loads(result.stdout)["subcommands"]
 
 
 @pytest.mark.parametrize("placement", [(), ("--target", "ascend-a2-jump")])
@@ -136,7 +136,7 @@ def test_unknown_model_gets_catalog_hint(cli):
     assert "qwen3-32b" in error["message"]
 
 
-def test_camodel_invalid_arguments_have_typed_diagnostics(cli):
-    result = cli("profiler", "camodel", "--nonexistent-flag-xyz", "--json")
+def test_fabric_probe_invalid_arguments_have_typed_diagnostics(cli):
+    result = cli("profiler", "fabric-probe", "--nonexistent-flag-xyz", "--json")
     assert result.exit_code == 2 and not result.stderr
     assert json.loads(result.stdout)["error_code"] == "INVALID_ARGUMENTS"

@@ -30,11 +30,15 @@
 """
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from typing import Protocol
 from dataclasses import replace
-from typing import Any
 
-from mindie_agent.sim.catalog.config import _int, _profile, _require, flatten_config
+from mindie_agent.sim.schema.json_wire import wire_required_integer
+from mindie_agent.sim.schema.json_wire import wire_array, wire_integer, wire_number
+from mindie_agent.sim.ir.total_values import JsonNull, JsonObject, JsonValue
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.catalog.config import _int, _profile, flatten_config
 from mindie_agent.sim.catalog.deepseek import _aux_deepseek, _deepseek_dims, _deepseek_plans
 from mindie_agent.sim.catalog.glm import _aux_glm, _glm_plans
 from mindie_agent.sim.catalog.kimi import _aux_kimi, _kimi_plans
@@ -53,6 +57,7 @@ from mindie_agent.sim.catalog.qwen import (
 )
 from mindie_agent.sim.catalog.vision import _engram, _vision_kimi, _vision_qwen, _vision_v41
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.json_wire import is_wire_null, project_json
 from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
 from mindie_agent.sim.schema.model_types import (
     AuxiliarySpec,
@@ -74,11 +79,25 @@ DEFAULT_CANDIDATE_TOPK_BLOCKS = 2048
 ENGRAM_SOURCE_ROW_BYTES = 264
 
 
-def build_model_spec(key: str, config: Mapping[str, Any]) -> ModelSpec:
+class _NativeCoverage(Protocol):
+    def __call__(
+        self, config: Mapping[str, JsonValue], gaps: Sequence[str], *,
+        plans: Sequence[LayerPlan], quant: QuantSpec,
+    ) -> tuple[tuple[str, JsonValue], ...]: ...
+
+
+def _model_config(config: Mapping[str, JsonValue]) -> tuple[JsonObject, Slot[JsonObject]]:
+    text = config.get("text_config")
+    vision = config.get("vision_config")
+    merged = {**config, **text} if isinstance(text, dict) else dict(config)
+    return merged, Slot.of(vision) if isinstance(vision, dict) else EMPTY_SLOT
+
+
+def build_model_spec(key: str, config: Mapping[str, JsonValue]) -> ModelSpec:
     """Lower one raw config and declare its native auxiliary plans once."""
     from .draft import declare_native_auxiliary_plans
     model = _build_model_spec(key, config)
-    c, _text, _vision = flatten_config(config)
+    c, _vision = _model_config(config)
     facts = dict(model.catalog_facts)
     if "normalization" not in facts and (
             bool(c.get("use_gemma_norm")) or bool(c.get("apply_layernorm_1p"))):
@@ -94,61 +113,63 @@ def build_model_spec(key: str, config: Mapping[str, Any]) -> ModelSpec:
 
 
 def _dispatch_family_adapter(
-    family: str, config: Mapping[str, Any], c: Mapping[str, Any],
-    vision_raw: Any,
-) -> tuple[list[LayerPlan], QuantSpec, str, str, AuxiliarySpec | None, VisionSpec | None, EngramSpec | None]:
+    family: str, config: Mapping[str, JsonValue], c: Mapping[str, JsonValue],
+    vision_raw: Slot[JsonObject],
+) -> tuple[list[LayerPlan], QuantSpec, str, str, Slot[AuxiliarySpec], Slot[VisionSpec], Slot[EngramSpec]]:
     """Select and run the native family adapter for one catalog profile."""
     if family == "deepseek_v41":
         return (
             _deepseek_plans(c, v41=True), _quant_deepseek(c, v41=True), "mla", "moe",
-            _aux_deepseek(c, v41=True, d=_deepseek_dims(c, v41=True)),
-            _vision_v41(config, c) if vision_raw else None, _engram(c),
+            Slot.of(_aux_deepseek(c, v41=True, d=_deepseek_dims(c, v41=True))),
+            Slot.of(_vision_v41(config, c)) if vision_raw.present else EMPTY_SLOT, _engram(c),
         )
     if family == "deepseek_v4":
         return (
             _deepseek_plans(c, v41=False), _quant_deepseek(c, v41=False), "mla", "moe",
-            _aux_deepseek(c, v41=False, d=_deepseek_dims(c, v41=False)), None, None,
+            Slot.of(_aux_deepseek(c, v41=False, d=_deepseek_dims(c, v41=False))), EMPTY_SLOT, EMPTY_SLOT,
         )
     if family == "kimi":
         return (
             _kimi_plans(config), _quant_kimi(c), "mla", "moe",
-            _aux_kimi(c, config), _vision_kimi(config, c) if vision_raw else None, None,
+            Slot.of(_aux_kimi(c, config)), Slot.of(_vision_kimi(config, c)) if vision_raw.present else EMPTY_SLOT, EMPTY_SLOT,
         )
     if family == "kimi_dspark":
         plans = _dspark_plans(c)
         return (
             plans, _quant_bf16(c, name="bf16_dspark"),
-            plans[0].attention if plans else "gqa", "dense", _aux_dspark(c), None, None,
+            plans[0].attention if plans else "gqa", "dense", Slot.of(_aux_dspark(c)), EMPTY_SLOT, EMPTY_SLOT,
         )
     if family == "glm":
-        return (_glm_plans(c), _quant_glm(c), "mla", "moe", _aux_glm(c), None, None)
+        return (_glm_plans(c), _quant_glm(c), "mla", "moe", Slot.of(_aux_glm(c)), EMPTY_SLOT, EMPTY_SLOT)
     if family == "qwen":
         return (
             _qwen_plans(c), _quant_bf16(c, name="bf16_qwen"), "gdn",
-            "moe" if _int(c, "num_experts") else "dense", _aux_qwen(c),
-            _vision_qwen(config, c) if vision_raw else None, _engram(c),
+            "moe" if _int(c, "num_experts") else "dense", Slot.of(_aux_qwen(c)),
+            Slot.of(_vision_qwen(config, c)) if vision_raw.present else EMPTY_SLOT, _engram(c),
         )
     raise ModelingError(f"model_catalog_profile_unsupported:{family}")
 
 
 def _assemble_catalog_facts(
-    *, family: str, config: Mapping[str, Any], c: Mapping[str, Any],
-    plans: Sequence[LayerPlan], quant: QuantSpec, vision_raw: Any,
-    vision: VisionSpec | None, engram: EngramSpec | None,
-    aux: AuxiliarySpec | None, state_bytes: float,
-) -> list[tuple[str, Any]]:
+    *, family: str, config: Mapping[str, JsonValue], c: Mapping[str, JsonValue],
+    plans: Sequence[LayerPlan], quant: QuantSpec, vision_raw: Slot[JsonObject],
+    vision: Slot[VisionSpec], engram: Slot[EngramSpec],
+    aux: Slot[AuxiliarySpec], state_bytes: float,
+) -> list[tuple[str, JsonValue]]:
     """Build the canonical catalog_facts list for one lowered ModelSpec."""
     from .hf_config import declared_context, declared_rope
 
-    facts = [
+    rope: JsonObject = declared_rope(c)
+    context: JsonObject = declared_context(c)
+    facts: list[tuple[str, JsonValue]] = [
         ("profile", family),
         ("model_type", str(c.get("model_type", ""))),
-        ("architectures", tuple(str(v) for v in config.get("architectures", ()) or ())),
+        ("architectures", [str(v) for v in wire_array(config.get("architectures", []) or [], "invalid_architectures")]),
         ("body_layers", len(plans)),
-        ("norm_eps", float(c.get("rms_norm_eps", 1e-6) or 1e-6)),
+        ("norm_eps", wire_number(c.get("rms_norm_eps", 1e-6) or 1e-6, "invalid_rms_norm_eps")),
         ("normalization", _qwen_normalization(c) if family == "qwen" else {}),
         ("native_one_based_attention", family == "kimi"),
-        ("compress_ratios", tuple(int(p.compress_ratio) for p in plans)),
+        ("compress_ratios", [p.compress_ratio for p in plans]),
         ("attention_types", _counts(p.architecture for p in plans)),
         ("ffn_types", _counts(p.ffn for p in plans)),
         ("mla_layers", sum(1 for p in plans if p.attention == "mla")),
@@ -160,27 +181,27 @@ def _assemble_catalog_facts(
         ("moe_layers", sum(1 for p in plans if p.ffn == "moe")),
         ("latent_moe_layers", sum(1 for p in plans if p.expert_latent_size > 0)),
         ("routed_expert_hidden_size", (
-            None if c.get("routed_expert_hidden_size") is None
-            else int(c["routed_expert_hidden_size"])
+            JsonNull.NULL if is_wire_null(c.get("routed_expert_hidden_size", JsonNull.NULL))
+            else wire_integer(c["routed_expert_hidden_size"], "invalid_routed_expert_hidden_size")
         )),
         ("indexer_layers", sum(1 for p in plans if p.indexer)),
         ("indexer_full_layers", sum(1 for p in plans if p.indexer and p.indexer_type in {"full", "c4"})),
         ("indexer_shared_layers", sum(1 for p in plans if p.indexer_type == "shared")),
-        ("mtp_layers", aux.mtp.layers if aux and aux.mtp else 0),
-        ("dspark_layers", aux.dspark.layers if aux and aux.dspark else 0),
+        ("mtp_layers", aux.value.mtp.value.layers if aux.present and aux.value.mtp.present else 0),
+        ("dspark_layers", aux.value.dspark.value.layers if aux.present and aux.value.dspark.present else 0),
         ("num_nextn_predict_layers", _int(c, "num_nextn_predict_layers")),
-        ("dspark_target_layer_ids", tuple(int(v) for v in c.get("dspark_target_layer_ids", ()) or ())),
+        ("dspark_target_layer_ids", [wire_integer(v, "catalog_numeric_value_invalid") for v in wire_array(c.get("dspark_target_layer_ids", []) or [], "invalid_dspark_target_layer_ids")]),
         ("dspark_block_size", _int(c, "dspark_block_size")),
         ("dspark_markov_rank", _int(c, "dspark_markov_rank")),
-        ("engram_layer_ids", tuple(t.layer_id for t in (engram.tables if engram else ()))),
-        ("engram_tables", len(engram.tables) if engram else 0),
-        ("engram_storage_mode", engram.storage_mode if engram else ""),
-        ("engram_runtime_row_bytes", engram.row_bytes if engram else 0),
-        ("engram_source_row_bytes", ENGRAM_SOURCE_ROW_BYTES if engram else 0),
+        ("engram_layer_ids", [t.layer_id for t in engram.value.tables] if engram.present else []),
+        ("engram_tables", len(engram.value.tables) if engram.present else 0),
+        ("engram_storage_mode", engram.value.storage_mode if engram.present else ""),
+        ("engram_runtime_row_bytes", engram.value.row_bytes if engram.present else 0),
+        ("engram_source_row_bytes", ENGRAM_SOURCE_ROW_BYTES if engram.present else 0),
         ("state_bytes_per_request_unsharded", state_bytes),
-        ("vision_config", dict(vision_raw) if isinstance(vision_raw, Mapping) else {}),
-        ("vision_present", vision is not None),
-        ("vision", vision.to_dict() if vision else None),
+        ("vision_config", vision_raw.value_or({})),
+        ("vision_present", vision.present),
+        ("vision", vision.value.to_dict() if vision.present else JsonNull.NULL),
         ("hc_mult", max((p.hc_mult for p in plans), default=0)),
         ("hc_sinkhorn_iters", max((p.hc_sinkhorn_iters for p in plans), default=0)),
         ("hyper_connections", any(p.hyper_connections for p in plans)),
@@ -195,18 +216,19 @@ def _assemble_catalog_facts(
         ("candidate_source_layer_id", _int(c, "candidate_source_layer_id", -1)),
         ("candidate_topk_blocks", _int(c, "candidate_topk_blocks")),
         ("candidate_block_size", _int(c, "candidate_block_size")),
-        ("kv_source_layer_ids", tuple(int(v) for v in c.get("kv_source_layer_ids", ()) or ())),
-        ("index_source_layer_ids", tuple(int(v) for v in c.get("index_source_layer_ids", ()) or ())),
+        ("kv_source_layer_ids", [wire_integer(v, "catalog_numeric_value_invalid") for v in wire_array(c.get("kv_source_layer_ids", []) or [], "invalid_kv_source_layer_ids")]),
+        ("index_source_layer_ids", [wire_integer(v, "catalog_numeric_value_invalid") for v in wire_array(c.get("index_source_layer_ids", []) or [], "invalid_index_source_layer_ids")]),
         ("quantization", quant.to_dict()),
-        ("rope_parameters", declared_rope(c)),
+        ("rope_parameters", rope),
         ("max_position_embeddings",
-         int(declared_context(c).get("max_position_embeddings", 0))),
-        ("mlp_layer_types", tuple(str(v) for v in c.get("mlp_layer_types", ()) or ())),
-        ("layer_types", tuple(str(v) for v in c.get("layer_types", ()) or ())),
-        ("indexer_types", tuple(str(v) for v in c.get("indexer_types", ()) or ())),
+         wire_integer(context["max_position_embeddings"], "invalid_max_position_embeddings")
+         if "max_position_embeddings" in context else 0),
+        ("mlp_layer_types", [str(v) for v in wire_array(c.get("mlp_layer_types", []) or [], "invalid_mlp_layer_types")]),
+        ("layer_types", [str(v) for v in wire_array(c.get("layer_types", []) or [], "invalid_layer_types")]),
+        ("indexer_types", [str(v) for v in wire_array(c.get("indexer_types", []) or [], "invalid_indexer_types")]),
         ("dspark_n_routed_experts", _int(c, "dspark_n_routed_experts")),
         ("dspark_num_experts_per_tok", _int(c, "dspark_num_experts_per_tok")),
-        ("auxiliary", aux.to_dict() if aux else None),
+        ("auxiliary", aux.value.to_dict() if aux.present else JsonNull.NULL),
         ("source_scope", "structural_config_no_latency_labels"),
         ("hc_lowrank", max((p.hc_lowrank for p in plans), default=0)),
     ]
@@ -214,8 +236,8 @@ def _assemble_catalog_facts(
 
 
 def _normalize_family_plans(
-    family: str, c: Mapping[str, Any], plans: list[LayerPlan],
-    engram: EngramSpec | None, coverage_gaps: list[str],
+    family: str, c: Mapping[str, JsonValue], plans: list[LayerPlan],
+    engram: Slot[EngramSpec], coverage_gaps: list[str],
 ) -> list[LayerPlan]:
     """Attach canonical cache, compressor, indexer, shared-owner, and Engram fields."""
     from .composable import shared_owners
@@ -251,8 +273,8 @@ def _normalize_family_plans(
     owner_config = ({k: v for k, v in c.items() if k != "kv_source_layer_ids"}
                     if family == "deepseek_v41" else c)
     plans = shared_owners(owner_config, plans, coverage_gaps)
-    if engram is not None:
-        engram_layers = {table.layer_id for table in engram.tables}
+    if engram.present:
+        engram_layers = {table.layer_id for table in engram.value.tables}
         plans = [
             replace(plan, engram=True) if plan.index in engram_layers else plan
             for plan in plans
@@ -260,9 +282,11 @@ def _normalize_family_plans(
     return plans
 
 
-def _build_model_spec(key: str, config: Mapping[str, Any]) -> ModelSpec:
-    c, _text, vision_raw = flatten_config(config)
+def _build_model_spec(key: str, config: Mapping[str, JsonValue]) -> ModelSpec:
+    c, vision_raw = _model_config(config)
     family = _profile(config, c)
+    if config.get("model_type") == "qwen2_5_vl":
+        family = "standard_qwen"
     if family in {"gemma4", "minimax_m3", "step5"}:
         from .fleet import build_fleet_model
         return build_fleet_model(key, config, family)
@@ -273,7 +297,7 @@ def _build_model_spec(key: str, config: Mapping[str, Any]) -> ModelSpec:
         family, config, c, vision_raw,
     )
     if bool(config.get("language_model_only", c.get("language_model_only", False))):
-        aux = replace(aux, include_vision_weights=False) if aux else AuxiliarySpec(include_vision_weights=False)
+        aux = Slot.of(replace(aux.value_or(AuxiliarySpec()), include_vision_weights=False))
     from .hf_config import (
         declared_weight_dtype,
         native_coverage,
@@ -281,23 +305,26 @@ def _build_model_spec(key: str, config: Mapping[str, Any]) -> ModelSpec:
         resolve_quant,
     )
     coverage_gaps: list[str] = []
-    declared_quant = c.get("quantization_config") or {}
+    raw_quant = c.get("quantization_config")
+    declared_quant = raw_quant if isinstance(raw_quant, dict) else {}
     quant_method = str(declared_quant.get("quant_method", ""))
     if declared_quant and (family == "qwen" or quant_method not in {"fp8", "compressed-tensors"}):
-        quant, quant_gaps = resolve_quant(c)
+        resolve: Callable[[Mapping[str, JsonValue]], tuple[QuantSpec, list[str]]] = resolve_quant
+        quant, quant_gaps = resolve(c)
         coverage_gaps.extend(quant_gaps)
-    quant = resolve_native_formats(quant, c)
+    resolved_quant: QuantSpec = resolve_native_formats(quant, c)
+    quant = resolved_quant
     declared_weight = declared_weight_dtype(c)
     plans = _normalize_family_plans(family, c, plans, engram, coverage_gaps)
     body_layers = len(plans)
     if body_layers <= 0:
         raise ModelingError("model_catalog_body_layers_empty")
-    h = int(_require(c, "hidden_size"))
-    heads = int(_require(c, "num_attention_heads"))
-    head_dim = int(c.get("head_dim", 0) or (h // max(1, heads)))
-    kv_heads = int(c.get("num_key_value_heads", heads) or heads)
-    vocab = int(_require(c, "vocab_size"))
-    intermediate = int(c.get("intermediate_size", 0) or c.get("moe_intermediate_size", 0) or 0)
+    h = wire_required_integer(c, "hidden_size")
+    heads = wire_required_integer(c, "num_attention_heads")
+    head_dim = wire_integer(c.get("head_dim", 0) or (h // max(1, heads)), "invalid_head_dim")
+    kv_heads = wire_integer(c.get("num_key_value_heads", heads) or heads, "invalid_num_key_value_heads")
+    vocab = wire_required_integer(c, "vocab_size")
+    intermediate = wire_integer(c.get("intermediate_size", 0) or c.get("moe_intermediate_size", 0) or 0, "invalid_intermediate_size")
     experts = _int(c, "n_routed_experts", _int(c, "num_experts"))
     top_k = _int(c, "num_experts_per_tok", _int(c, "num_experts_per_token"))
     moe_i = _int(c, "moe_intermediate_size")
@@ -318,42 +345,47 @@ def _build_model_spec(key: str, config: Mapping[str, Any]) -> ModelSpec:
             sliding_window=p.window,
         )
     state_bytes = float(sum(plan.state_bytes_total for plan in plans))
-    if engram is not None and quant is not None:
+    if engram.present:
         storage_mode = str(c.get("engram_storage_mode", quant.engram_table_mode))
         if storage_mode not in {"device_bf16", "device_int8_fp32", "host_fp8_e8m0"}:
             raise ModelingError(f"model_config_engram_storage_mode_unsupported:{storage_mode}")
         quant = replace(quant, engram_table_mode=storage_mode)
-        engram = replace(engram, storage_mode=storage_mode)
+        engram = Slot.of(replace(engram.value, storage_mode=storage_mode))
     resolved_intermediate = intermediate or moe_i
     if resolved_intermediate <= 0:
         raise ModelingError("model_config_intermediate_size_missing")
+    native_dtype = quant.native_format
+    if not native_dtype.strip():
+        raise ModelingError(f"model_catalog_native_dtype_required:{key}")
+    coverage: _NativeCoverage = native_coverage
     model = ModelSpec(
         name=key, layers=body_layers, hidden_size=h, num_heads=heads,
         head_dim=head_dim, intermediate_size=resolved_intermediate,
         vocab_size=vocab, attention=attention, ffn=ffn, num_kv_heads=kv_heads,
-        activation_dtype=str(quant.native_format or "bf16"),
+        activation_dtype=native_dtype,
         weight_dtype=(declared_weight
                       if declared_weight in {"bf16", "fp16", "fp32"}
-                      and not declared_quant else str(quant.native_format or "bf16")),
+                      and not declared_quant else native_dtype),
         kv_dtype=quant.kv_dtype,
-        compute_dtype=str(quant.native_format or "bf16"),
-        norm_eps=float(c.get("rms_norm_eps", 1e-6) or 1e-6),
+        compute_dtype=native_dtype,
+        norm_eps=wire_number(c.get("rms_norm_eps", 1e-6) or 1e-6, "invalid_rms_norm_eps"),
         quantization=quant.name, num_experts=experts, top_k=top_k,
         moe_intermediate_size=moe_i, num_shared_experts=shared,
-        expert_routing=(), mla=mla, layer_plans=tuple(plans),
+        expert_routing=(), mla=Slot.of(mla) if mla is not None else EMPTY_SLOT, layer_plans=tuple(plans),
         state_bytes_per_request=state_bytes,
-        body_layers=body_layers, quant=quant, vision=vision,
+        body_layers=body_layers, quant=Slot.of(quant), vision=vision,
         engram=engram, auxiliary=aux,
         tie_word_embeddings=bool(c.get("tie_word_embeddings", False)),
-        metadata=native_coverage(config, coverage_gaps, plans=plans, quant=quant),
+        metadata=coverage(config, coverage_gaps, plans=plans, quant=quant),
     )
-    if family == "kimi" and c.get("dsa_config"):
+    dsa = c.get("dsa_config")
+    if family == "kimi" and isinstance(dsa, dict) and dsa:
         model = replace(model, metadata=model.metadata + (
             ("cache_allocator", "paired_sfa"),
             ("attention_execution", {
                 "dcp_indexer_sharded": True,
                 "dcp_output_merge": "alltoall", "recurrent_context_sharded": False,
-                "index_rope_dim": int(c["dsa_config"].get("index_rope_dim", 0)),
+                "index_rope_dim": wire_integer(dsa.get("index_rope_dim", 0), "invalid_index_rope_dim"),
             }),
         ))
     facts = _assemble_catalog_facts(
@@ -364,11 +396,11 @@ def _build_model_spec(key: str, config: Mapping[str, Any]) -> ModelSpec:
     return with_weight_facts(with_catalog_facts(model, facts))
 
 
-def _counts(values: Any) -> dict[str, int]:
+def _counts(values: Iterable[str]) -> JsonObject:
     result: dict[str, int] = {}
     for value in values:
         result[str(value)] = result.get(str(value), 0) + 1
-    return result
+    return {key: value for key, value in result.items()}
 
 
 __all__ = ["build_model_spec", "flatten_config", "merge_source"]

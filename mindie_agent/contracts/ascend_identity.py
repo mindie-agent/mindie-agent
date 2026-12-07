@@ -10,9 +10,11 @@
 
 """Ascend hardware names, topology selectors, and compute ISA tokens."""
 
+from __future__ import annotations
+
 import re
 from types import MappingProxyType
-from typing import Literal
+from typing import Literal, cast
 
 ChipFamily = Literal["A2", "A3", "A5", "310P", "unknown"]
 ComputeIsa = Literal["2201", "3510"]
@@ -80,7 +82,8 @@ _SKU_ALIASES = {
 
 
 def _stem(value: str) -> str:
-    return "".join(value.split()).casefold().removeprefix("ascend")
+    compact = "".join(value.split()).casefold()
+    return compact[6:] if compact.startswith("ascend") else compact
 
 
 def normalize_soc_name(value: str, *, hbm_mb: int | None = None) -> str:
@@ -109,6 +112,15 @@ def resolve_ascend_sku(value: str, *, hbm_mb: int | None = None) -> tuple[str, s
     if stem in {"a5", "950", "950dt"} and hbm_mb is not None and hbm_mb >= 130_000:
         sku = "Ascend950DT_9581"
     return sku, topology
+
+
+def ascend_sku_aliases(value: str) -> tuple[str, ...]:
+    """Return the shorthand and topology aliases that select the same catalog SKU."""
+    resolved = resolve_ascend_sku(value)
+    if resolved is None:
+        return ()
+    return tuple(alias for alias in (*_SKU_ALIASES, *HARDWARE_TOPOLOGY_ALIASES)
+                 if alias != _stem(value) and cast(tuple[str, str | None], resolve_ascend_sku(alias))[0] == resolved[0])
 
 
 def detect_chip_family(value: str, *, has_dual_die: bool = False) -> ChipFamily:

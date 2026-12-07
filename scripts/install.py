@@ -31,13 +31,15 @@ P4.1 Receipt Honesty.
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 ALL_HOST_IDS: tuple[str, ...] = ("codex", "cc", "agy", "dsh", "kimi", "wb", "oc", "omp")
 _VALID_HOSTS: frozenset[str] = frozenset(ALL_HOST_IDS)
@@ -52,6 +54,9 @@ MIN_FREE_DISK_BYTES: int = 256 * 1024 * 1024
 MAX_DOWNLOAD_BYTES: int = 128 * 1024 * 1024
 MAX_MANIFEST_BYTES: int = 256 * 1024
 _CHUNK_BYTES: int = 65536
+_WIN_FILE_LOCK_RANGE = (0x7FFF0000, 1)
+# Match core.locks and cover both the launcher's byte zero and the legacy sentinel byte.
+_WIN_GENERATION_LOCK_RANGE = (0, _WIN_FILE_LOCK_RANGE[0] + 1)
 _DRVFS_TYPES: frozenset[str] = frozenset({"9p", "drvfs"})
 _WIN_RESERVED_NAMES: frozenset[str] = frozenset(
     {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
@@ -71,7 +76,7 @@ _HOST_BINARIES: dict[str, tuple[str, ...]] = {
 _MAC_APPLICATIONS_DIR = Path("/Applications")
 _MAC_HOST_BUNDLES = {"agy": "Antigravity.app", "wb": "WorkBuddy.app"}
 _SHIM_TEMPLATE: str = """#!/usr/bin/env python3
-import json, os, pathlib, sys
+import contextlib, ctypes, json, os, pathlib, subprocess, sys
 WIN, Path, _SELF, _MISSING = os.name == "nt", pathlib.Path, pathlib.Path(__file__).resolve(), object(); PLAT = "win32" if WIN else ("darwin" if sys.platform == "darwin" else ("wsl2" if os.environ.get("WSL_DISTRO_NAME") else "linux"))
 def _emit(code, msg, slot=None, rem="Run `mindie update apply --repair` or `mindie update rollback`.", deg=False, fb=None): sys.stderr.write(json.dumps({"schema": "mindie-startup-error/1", "error_code": code, "message": msg, "remediation": rem, "active_generation": slot, "platform": PLAT, "reportable": False, "native_escape_hint": "Continue via native shell/ssh."} | ({"degraded": True, "fallback_slot": fb} if deg else {}), ensure_ascii=False) + "\\n"); sys.stderr.flush()
 def _read_optional(path):
@@ -82,22 +87,19 @@ def _ready_ok(slot_dir):
     if (marker := _read_optional(slot_dir / ".ready")) is _MISSING: return True
     if not isinstance(marker, dict) or not isinstance(pkg := marker.get("pkg"), str) or not pkg.strip() or pkg.startswith(("/", "\\\\")) or ":" in pkg or ".." in (parts := Path(pkg.replace("\\\\", "/")).parts) or parts[-2:] != ("mindie_agent", "__init__.py"): return False
     return (target := (slot_dir / pkg).resolve(strict=True)).is_relative_to(slot_dir.resolve(strict=True)) and target.is_file()
-def _lock_inuse(slot_dir):
-    fd = os.open(str(slot_dir / ".inuse"), os.O_CREAT | (os.O_RDWR if WIN else os.O_RDONLY), 0o644)
-    try:
-        if WIN:
-            import ctypes, msvcrt; k32 = ctypes.WinDLL("kernel32", use_last_error=True); k32.LockFileEx.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
-            if not k32.LockFileEx(msvcrt.get_osfhandle(fd), 1, 0, 1, 0, ctypes.byref((ctypes.c_byte * 32)())): raise OSError("inuse locked")
-        else: import fcntl; fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB); os.set_inheritable(fd, True)
-        return fd
-    except BaseException: os.close(fd); raise
+def _win_lease(k32, handle, slot, *, release=False):
+    fn, flags = (k32.UnlockFileEx, ()) if release else (k32.LockFileEx, (1,)); overlapped = (ctypes.c_uint64 * 4)()
+    fn.argtypes = [ctypes.c_void_p, *([ctypes.c_uint32] * (3 + len(flags))), ctypes.c_void_p]; fn.restype = ctypes.c_int
+    if fn(handle, *flags, 0, 1, 0, ctypes.byref(overlapped)): return
+    if (error := ctypes.get_last_error()) == 33 and not release: _emit("LOCK_DEFERRED", "Runtime slot is locked for retirement.", slot, "Retry after the runtime update completes."); raise SystemExit(11)
+    if not release and error in (1, 50): _emit("LOCK_BACKEND_UNSUPPORTED", f"LockFileEx is unsupported on this storage (winerror={error}).", slot, "Choose a runtime root on lock-capable storage with --data-home or MINDIE_DATA_HOME."); raise SystemExit(10)
+    raise ctypes.WinError(error)
 def _stdio(s):
     try: return s if s.fileno() >= 0 else None
     except (AttributeError, OSError, ValueError): return None
 def main():
-    path = _SELF.parent / "launcher.json"
     try:
-        if (homes := _read_optional(path)) is _MISSING: homes = {}
+        if (homes := _read_optional(path := _SELF.parent / "launcher.json")) is _MISSING: homes = {}
         elif not isinstance(homes, dict) or homes.get("schema") != "mindie-shim-homes/1" or not {"data_home", "python"} <= homes.keys() or any(not isinstance(homes[k], str) or not homes[k].strip() or "\\x00" in homes[k] or not Path(homes[k]).is_absolute() for k in ("data_home", "config_home", "python") if k in homes): raise ValueError("expected an object with absolute path fields")
         data = Path(os.environ.get("MINDIE_DATA_HOME") or homes.get("data_home") or (_SELF.parent.parent if _SELF.parent.name == "current" else (Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData/Local")) if WIN else Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local/share"))) / "mindie-agent")); path = data / "runtime/pointers.json"
         if not isinstance(ptrs := _read_optional(path), dict): raise FileNotFoundError("pointers absent") if ptrs is _MISSING else ValueError("expected an object")
@@ -105,28 +107,36 @@ def main():
     os.environ.update({k: v for k, v in (("MINDIE_DATA_HOME", str(data)), ("MINDIE_CONFIG_HOME", homes.get("config_home"))) if not os.environ.get(k) and v})
     for idx, key in enumerate(("current", "previous")):
         if not isinstance((slot := ptrs.get(key)), str) or not slot or "/" in slot or "\\\\" in slot or slot in (".", ".."): continue
-        slot_dir, py = data / "runtime/runtimes" / slot, data / "runtime/runtimes" / slot / (".venv/Scripts/python.exe" if WIN else ".venv/bin/python")
+        slot_dir = data / "runtime/runtimes" / slot; py = slot_dir / (".venv/Scripts/python.exe" if WIN else ".venv/bin/python"); argv = [str(py), "-I", "-B", "-X", "utf8", "-m", "mindie_agent", *sys.argv[1:]]
         try:
             if not _ready_ok(slot_dir) or not py.is_file() or py.stat().st_size == 0 or (not WIN and not os.access(py, os.X_OK)): continue
-            fd = _lock_inuse(slot_dir); os.environ["MINDIE_SHIM_ACTIVE_SLOT"] = slot; argv = [str(py), "-I", "-B", "-X", "utf8", "-m", "mindie_agent", *sys.argv[1:]]
         except (OSError, ValueError, RuntimeError): continue
-        if idx == 1: os.environ["MINDIE_SHIM_FALLBACK_FROM"] = str(ptrs.get("current") or ""); _emit("RUNTIME_MISSING", f"Active slot broken; fell back to previous={slot}", ptrs.get("current"), "Run `mindie update apply --repair` to repair active slot.", True, slot)
         try:
-            if not WIN: os.environ["MINDIE_INUSE_FD"] = str(fd); os.execv(str(py), argv)
-            import ctypes, subprocess; k32 = ctypes.WinDLL("kernel32", use_last_error=True); k32.GetConsoleWindow.restype = ctypes.c_void_p
-            rc = subprocess.run(argv, stdin=_stdio(sys.stdin), stdout=_stdio(sys.stdout), stderr=_stdio(sys.stderr), close_fds=False, creationflags=0x08000000 if not k32.GetConsoleWindow() else 0).returncode; os.close(fd); raise SystemExit(rc)
-        except KeyboardInterrupt: os.close(fd); raise SystemExit(130)
-        except OSError: os.close(fd); continue
+            with contextlib.ExitStack() as lease:
+                fd = os.open(slot_dir / ".inuse", os.O_CREAT | (os.O_RDWR if WIN else os.O_RDONLY), 0o644); lease.callback(os.close, fd)
+                if WIN: import msvcrt; k32 = ctypes.WinDLL("kernel32", use_last_error=True); handle = msvcrt.get_osfhandle(fd); _win_lease(k32, handle, slot); lease.callback(_win_lease, k32, handle, slot, release=True)
+                else: import fcntl; fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                os.environ["MINDIE_SHIM_ACTIVE_SLOT"] = slot
+                if idx == 1: os.environ["MINDIE_SHIM_FALLBACK_FROM"] = str(ptrs.get("current") or ""); _emit("RUNTIME_MISSING", f"Active slot broken; fell back to previous={slot}", ptrs.get("current"), deg=True, fb=slot)
+                if not WIN: os.set_inheritable(fd, True); os.environ["MINDIE_INUSE_FD"] = str(fd); os.execv(str(py), argv)
+                k32.GetConsoleWindow.restype = ctypes.c_void_p; raise SystemExit(subprocess.run(argv, stdin=_stdio(sys.stdin), stdout=_stdio(sys.stdout), stderr=_stdio(sys.stderr), close_fds=False, creationflags=0x08000000 if not k32.GetConsoleWindow() else 0).returncode)
+        except OSError as exc: deferred = not WIN and isinstance(exc, BlockingIOError); _emit("LOCK_DEFERRED" if deferred else "RUNTIME_START_FAILED", str(exc), slot); raise SystemExit(11 if deferred else 1)
+        except KeyboardInterrupt: raise SystemExit(130)
     _emit("RUNTIME_MISSING", "Neither current nor previous runtime slot is usable.", ptrs.get("current")); raise SystemExit(10)
 if __name__ == "__main__": main()
 """
 
 
 class _InstallCliError(Exception):
-    def __init__(self, message: str, *, exit_code: int = 10, error_code: str = "PRECONDITION_DENIED") -> None:
+    def __init__(
+        self, message: str, *, exit_code: int = 10, error_code: str = "PRECONDITION_DENIED",
+        remediation: str = "", winerror: int | None = None,
+    ) -> None:
         super().__init__(message)
         self.exit_code = exit_code
         self.error_code = error_code
+        self.remediation = remediation
+        self.winerror = winerror
 
 
 def _current_platform() -> str:
@@ -317,6 +327,12 @@ def _is_long_path_error(exc: OSError, target: Path | str) -> bool:
     winerr = getattr(exc, "winerror", None)
     if winerr == 206:
         return True
+    if winerr == 123:  # NTFS can report an overlong component as ERROR_INVALID_NAME.
+        import ntpath
+
+        _, tail = ntpath.splitdrive(_strip_win_extended_prefix(target))
+        components = tail.replace("/", "\\").split("\\")
+        return any(len(part.encode("utf-16-le", "surrogatepass")) > 2 * 255 for part in components)
     return bool(_is_nt_platform() and winerr == 3 and len(str(target)) > 240)
 
 
@@ -355,6 +371,19 @@ def _normalize_win_path_len_str(path: Path | str) -> str:
     return _strip_win_extended_prefix(os.path.abspath(raw))
 
 
+def _check_win_path_length(label: str, path: Path, limit: int) -> None:
+    norm = _normalize_win_path_len_str(path)
+    if len(norm) >= limit:
+        raise _InstallCliError(
+            f"Subprocess path '{label}' exceeds Windows MAX_PATH safe limit "
+            f"({len(norm)} >= {limit} chars, LongPathsEnabled=0): {norm}. "
+            "Remediation: set MINDIE_DATA_HOME to a shorter path (e.g. C:\\mindie) "
+            "or enable Windows LongPathsEnabled=1 in registry.",
+            exit_code=10,
+            error_code="LONG_PATH_EXCEEDED",
+        )
+
+
 def _validate_win_subprocess_paths(
     *,
     venv_dir: Path,
@@ -384,27 +413,9 @@ def _validate_win_subprocess_paths(
         file_checks.append(("uv_bin", uv_bin))
 
     for label, path in dir_checks:
-        norm = _normalize_win_path_len_str(path)
-        if len(norm) >= _WIN_MAX_DIR_PATH:
-            raise _InstallCliError(
-                f"Subprocess directory path '{label}' exceeds Windows MAX_PATH safe limit "
-                f"({len(norm)} >= {_WIN_MAX_DIR_PATH} chars, LongPathsEnabled=0): {norm}. "
-                "Remediation: set MINDIE_DATA_HOME to a shorter path (e.g. C:\\mindie) "
-                "or enable Windows LongPathsEnabled=1 in registry.",
-                exit_code=10,
-                error_code="LONG_PATH_EXCEEDED",
-            )
+        _check_win_path_length(label, path, _WIN_MAX_DIR_PATH)
     for label, path in file_checks:
-        norm = _normalize_win_path_len_str(path)
-        if len(norm) >= _WIN_MAX_PATH:
-            raise _InstallCliError(
-                f"Subprocess executable/file path '{label}' exceeds Windows MAX_PATH limit "
-                f"({len(norm)} >= {_WIN_MAX_PATH} chars, LongPathsEnabled=0): {norm}. "
-                "Remediation: set MINDIE_DATA_HOME to a shorter path (e.g. C:\\mindie) "
-                "or enable Windows LongPathsEnabled=1 in registry.",
-                exit_code=10,
-                error_code="LONG_PATH_EXCEEDED",
-            )
+        _check_win_path_length(label, path, _WIN_MAX_PATH)
 
 
 def _raise_if_long_path_error(exc: OSError, target: Path | str) -> None:
@@ -468,30 +479,56 @@ def _active_https_proxy() -> str | None:
     return None
 
 
+def _probe_python_min_version(cand: Path, min_version: tuple[int, int] = (3, 11)) -> bool:
+
+    try:
+        proc = subprocess.run(
+            [str(cand), "-c", "import sys; sys.stdout.write('%d.%d' % sys.version_info[:2])"],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            creationflags=_win_creationflags(),
+        )
+    except subprocess.TimeoutExpired:
+        return False
+    except TimeoutError:
+        raise
+    except OSError:
+        return False
+    if proc.returncode != 0:
+        return False
+    raw = (proc.stdout or "").strip()
+    parts = raw.split(".")
+    if len(parts) < 2 or not parts[0].isdigit() or not parts[1].isdigit():
+        return False
+    return (int(parts[0]), int(parts[1])) >= min_version
+
+
 def _resolve_signed_python(plat: str) -> Path:
-    candidates: list[Path] = []
+    candidates: list[tuple[Path, bool]] = []
     seen: set[str] = set()
 
-    def _add(cand: Path | str | None) -> None:
+    def _add(cand: Path | str | None, *, from_current_runtime: bool = False) -> None:
         if not cand:
             return
         p = Path(cand)
         key = os.path.normcase(str(p))
         if key not in seen:
             seen.add(key)
-            candidates.append(p)
+            candidates.append((p, from_current_runtime))
 
-    _add(sys.executable)
-    _add(getattr(sys, "_base_executable", None))
+    _add(sys.executable, from_current_runtime=True)
+    _add(getattr(sys, "_base_executable", None), from_current_runtime=True)
     base_prefix = getattr(sys, "base_prefix", None)
     if base_prefix:
         bp = Path(base_prefix)
         if plat == "win32":
-            _add(bp / "python.exe")
+            _add(bp / "python.exe", from_current_runtime=True)
         else:
             _add(bp / "bin" / "python3")
             _add(bp / "bin" / "python")
-    def _usable(cand: Path) -> bool:
+
+    def _usable(cand: Path, *, from_current_runtime: bool = False) -> bool:
         if _is_generational_path(cand):
             return False
         try:
@@ -505,17 +542,43 @@ def _resolve_signed_python(plat: str) -> Path:
             return False
         if plat != "win32" and not os.access(cand, os.X_OK):
             return False
-        return not (
-            plat == "wsl2" and (str(cand).startswith("/mnt/") or _is_wsl_drvfs(cand)) and _is_pe_binary(cand)
-        )
+        if plat == "wsl2" and (str(cand).startswith("/mnt/") or _is_wsl_drvfs(cand)) and _is_pe_binary(cand):
+            return False
+        if from_current_runtime and sys.version_info >= (3, 11):
+            return True
+        return _probe_python_min_version(cand, (3, 11))
 
-    for cand in candidates:
-        if _usable(cand):
+    for cand, from_runtime in candidates:
+        if _usable(cand, from_current_runtime=from_runtime):
             return cand
-    for name in ("python.exe", "python3", "python") if plat == "win32" else ("python3", "python"):
+
+    names = (
+        ("python.exe", "python3.13", "python3.12", "python3.11", "python3", "python")
+        if plat == "win32"
+        else ("python3.13", "python3.12", "python3.11", "python3", "python")
+    )
+    for name in names:
         found = _which_native(name, plat)
         if found is not None and _usable(found):
             return found
+
+    if plat != "win32":
+        std_dirs: list[Path] = [
+            Path("/opt/homebrew/bin"),
+            Path("/usr/local/bin"),
+            Path("/Library/Frameworks/Python.framework/Versions/3.13/bin"),
+            Path("/Library/Frameworks/Python.framework/Versions/3.12/bin"),
+            Path("/Library/Frameworks/Python.framework/Versions/3.11/bin"),
+            Path.home() / ".pyenv" / "shims",
+            Path.home() / ".local" / "bin",
+            Path("/usr/bin"),
+        ]
+        for sdir in std_dirs:
+            for name in ("python3.13", "python3.12", "python3.11", "python3"):
+                cand = sdir / name
+                if _usable(cand):
+                    return cand
+
     raise _InstallCliError("No usable native/signed Python 3.11+ found.", exit_code=10, error_code="PYTHON_UNAVAILABLE")
 
 
@@ -595,9 +658,9 @@ def _parse_hosts(raw_tokens: list[str]) -> tuple[str, ...]:
             tok = part.strip().lower()
             if not tok:
                 continue
-            if tok != "auto" and tok not in _VALID_HOSTS:
+            if tok not in ("all", "auto") and tok not in _VALID_HOSTS:
                 raise _InstallCliError(
-                    f"Unknown host {tok!r}; expected 'auto' or one of {', '.join(ALL_HOST_IDS)}.",
+                    f"Unknown host {tok!r}; expected 'all', 'auto' or one of {', '.join(ALL_HOST_IDS)}.",
                     exit_code=2,
                     error_code="UNKNOWN_HOST",
                 )
@@ -744,6 +807,7 @@ def _parse_cli_args(argv: list[str]) -> dict[str, Any]:
         env_bundle = os.environ.get("MINDIE_BUNDLE_DIR", "").strip()
         if env_bundle:
             opts["bundle_dir"] = Path(env_bundle)
+    opts["hosts"] = _parse_hosts(opts["hosts"])
     return opts
 
 
@@ -760,7 +824,7 @@ def _build_dry_run_plan(opts: dict[str, Any], started: float) -> dict[str, Any]:
     free_bytes = _check_free_disk_bytes(data_home)
     signed_python = _resolve_signed_python(plat)
     gh_hosts = _detect_gh_hosts_readonly(plat)
-    requested_hosts = _parse_hosts(opts["hosts"])
+    requested_hosts = opts["hosts"]
 
     detections: list[dict[str, Any]] = []
     detected_installed: list[str] = []
@@ -781,8 +845,9 @@ def _build_dry_run_plan(opts: dict[str, Any], started: float) -> dict[str, Any]:
     if "auto" in requested_hosts:
         selected_hosts.extend(detected_installed)
     for tok in requested_hosts:
-        if tok != "auto" and tok not in selected_hosts:
-            selected_hosts.append(tok)
+        for host in ALL_HOST_IDS if tok == "all" else (tok,):
+            if host != "auto" and host not in selected_hosts:
+                selected_hosts.append(host)
 
     shim_path = data_home / "current" / "mindie_shim.py"
     wrapper_path = data_home / "bin" / ("mindie-agent.cmd" if plat == "win32" else "mindie-agent")
@@ -1048,8 +1113,6 @@ def _lookup_sha256sum_standalone(entries: dict[str, str], filename: str) -> str 
 
 
 def _win_k32_lock_fns() -> tuple[Any, Any]:
-    import ctypes
-
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
     k32.LockFileEx.argtypes = [
         ctypes.c_void_p,
@@ -1071,6 +1134,51 @@ def _win_k32_lock_fns() -> tuple[Any, Any]:
     return k32.LockFileEx, k32.UnlockFileEx
 
 
+class _WinOverlapped(ctypes.Structure):
+    _fields_ = [
+        ("Internal", ctypes.c_void_p),
+        ("InternalHigh", ctypes.c_void_p),
+        ("Offset", ctypes.c_uint32),
+        ("OffsetHigh", ctypes.c_uint32),
+        ("hEvent", ctypes.c_void_p),
+    ]
+
+
+def _try_standalone_lock(fd: int, *, generation: bool = False) -> bool:
+    if _is_nt_platform():
+        import msvcrt
+
+        lock_fn, _ = _win_k32_lock_fns()
+        offset, length = _WIN_GENERATION_LOCK_RANGE if generation else _WIN_FILE_LOCK_RANGE
+        overlapped = _WinOverlapped(Offset=offset)
+        if lock_fn(msvcrt.get_osfhandle(fd), 3, 0, length, 0, ctypes.byref(overlapped)):
+            return True
+        error = ctypes.get_last_error()
+        if error == 33:  # ERROR_LOCK_VIOLATION
+            return False
+        if error in (1, 50):  # ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED
+            raise _InstallCliError(
+                f"LockFileEx is unsupported on this storage (winerror={error}).",
+                error_code="LOCK_BACKEND_UNSUPPORTED",
+                remediation="Choose a runtime root on lock-capable storage with --data-home or MINDIE_DATA_HOME.",
+                winerror=error,
+            )
+        raise ctypes.WinError(error)
+
+    import errno
+    import fcntl
+
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except TimeoutError:
+        raise
+    except OSError as exc:
+        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+            return False
+        raise
+    return True
+
+
 def _acquire_standalone_lock(lock_path: Path, *, timeout_s: float = 0.0) -> int:
     try:
         os.makedirs(to_win_extended_path(lock_path.parent), exist_ok=True)
@@ -1081,54 +1189,104 @@ def _acquire_standalone_lock(lock_path: Path, *, timeout_s: float = 0.0) -> int:
         _raise_if_long_path_error(exc, lock_path)
         raise
     deadline = time.monotonic() + max(0.0, timeout_s)
+    acquired = False
     try:
-        while True:
-            try:
-                if os.name == "nt":
-                    import ctypes
-                    import msvcrt
-
-                    lock_fn, _ = _win_k32_lock_fns()
-                    ok = lock_fn(msvcrt.get_osfhandle(fd), 3, 0, 1, 0, ctypes.byref((ctypes.c_byte * 32)()))
-                    if not ok:
-                        raise BlockingIOError("lock held")
-                else:
-                    import fcntl
-
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                return fd
-            except (BlockingIOError, OSError):
-                if time.monotonic() >= deadline:
-                    raise _InstallCliError(
-                        f"Lock contention on {lock_path}; another install/update is running.",
-                        exit_code=11,
-                        error_code="LOCK_DEFERRED",
-                    ) from None
-                time.sleep(0.05)
-    except BaseException:
-        os.close(fd)
-        raise
+        while not (acquired := _try_standalone_lock(fd)):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise _InstallCliError(
+                    f"Lock contention on {lock_path}; another install/update is running.",
+                    exit_code=11,
+                    error_code="LOCK_DEFERRED",
+                )
+            time.sleep(min(0.05, remaining))
+        return fd
+    finally:
+        if not acquired:
+            os.close(fd)
 
 
-def _release_standalone_lock(fd: int) -> None:
-    import contextlib
-
+def _release_standalone_lock(fd: int, *, generation: bool = False) -> None:
     try:
-        if os.name == "nt":
-            import ctypes
+        if _is_nt_platform():
             import msvcrt
 
             _, unlock_fn = _win_k32_lock_fns()
-            unlock_fn(msvcrt.get_osfhandle(fd), 0, 1, 0, ctypes.byref((ctypes.c_byte * 32)()))
+            offset, length = _WIN_GENERATION_LOCK_RANGE if generation else _WIN_FILE_LOCK_RANGE
+            overlapped = _WinOverlapped(Offset=offset)
+            if not unlock_fn(msvcrt.get_osfhandle(fd), 0, length, 0, ctypes.byref(overlapped)):
+                raise ctypes.WinError(ctypes.get_last_error())
         else:
             import fcntl
 
             fcntl.flock(fd, fcntl.LOCK_UN)
-    except OSError:
-        pass
     finally:
-        with contextlib.suppress(OSError):
-            os.close(fd)
+        os.close(fd)
+
+
+def _open_retirement_lock(path: Path) -> int:
+    if not _is_nt_platform():
+        return os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+
+    import msvcrt
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.argtypes = [
+        ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+        ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+    ]
+    k32.CreateFileW.restype = ctypes.c_void_p
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    k32.CloseHandle.restype = ctypes.c_int
+    # Open the lease file itself (FILE_FLAG_OPEN_REPARSE_POINT) on a synchronous handle.
+    handle = k32.CreateFileW(to_win_extended_path(path), 0xC0000000, 7, None, 4, 0x00200000, None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    fd = None
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_RDWR | os.O_BINARY | os.O_NOINHERIT)
+        return fd
+    finally:
+        if fd is None and not k32.CloseHandle(handle):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+
+def _collect_standalone_slots(runtimes: Path, trash: Path, protected: set[str | None]) -> None:
+    import stat
+
+    windows = _is_nt_platform()
+    for slot in sorted(Path(to_win_extended_path(runtimes)).iterdir()):
+        if slot.name in protected:
+            continue
+        info = slot.lstat()
+        if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_reparse_tag", 0):
+            continue
+        fd = _open_retirement_lock(slot / ".inuse")
+        acquired = False
+        try:
+            acquired = _try_standalone_lock(fd, generation=True)
+            if not acquired:
+                continue
+            os.makedirs(to_win_extended_path(trash), exist_ok=True)
+            retired = Path(to_win_extended_path(trash / f"{slot.name}.{os.getpid()}.{time.time_ns()}"))
+            if windows:
+                # NTFS prevents renaming a directory containing an open .inuse file.
+                # Detach the interpreter under the lease so stale shim readers cannot launch it.
+                venv = slot / ".venv"
+                if os.path.lexists(venv):
+                    os.rename(venv, retired.with_name(retired.name + ".venv"))
+            else:
+                os.rename(slot, retired)
+        finally:
+            if acquired:
+                _release_standalone_lock(fd, generation=True)
+            else:
+                os.close(fd)
+        if windows:
+            os.rename(slot, retired)
+    trash_path = Path(to_win_extended_path(trash))
+    if trash_path.exists():
+        shutil.rmtree(trash_path)
 
 
 def _resolve_ca_bundle_standalone(explicit: Path | None) -> str | None:
@@ -1606,7 +1764,7 @@ def _extract_corpora_archive_compact_standalone(archive: Path, dest: Path) -> No
 
 def _ingest_corpora_standalone(archive_path: Path, data_home: Path, expected_sha256: str | None = None) -> Path:
     import hashlib
-    from datetime import UTC, datetime
+    from datetime import datetime, timezone
 
     if not archive_path.is_file():
         raise _InstallCliError(f"Corpora archive missing: {archive_path}", exit_code=10, error_code="CORPORA_MISSING")
@@ -1644,7 +1802,7 @@ def _ingest_corpora_standalone(archive_path: Path, data_home: Path, expected_sha
         "release_sha": actual,
         "release_dir": rel_tag,
         "corpus_version": corpus_version,
-        "updated_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),  # noqa: UP017
     }
     _atomic_write_bytes(
         feeds_root / "active-pointer.json",
@@ -1655,7 +1813,6 @@ def _ingest_corpora_standalone(archive_path: Path, data_home: Path, expected_sha
 
 def _warm_kb_snapshot_standalone(python_bin: Path, data_home: Path, env: dict[str, str]) -> bool:
     """Warm `<data_home>/kb/snapshots/` index via installed runtime (non-fatal with warning on failure)."""
-    import subprocess
 
     warm_env = dict(env)
     warm_env["MINDIE_DATA_HOME"] = str(data_home)
@@ -1934,15 +2091,160 @@ def _read_standalone_pointers(path: Path) -> dict[str, Any] | None:
         raise _InstallCliError(f"Invalid runtime pointers at {path}: {exc}", error_code="CONFIG_CORRUPT") from exc
 
 
+class _WheelSet(NamedTuple):
+    platform: str
+    python_abi: str
+    wheel_set_sha256: str
+
+
+def _file_sha256(path: Path) -> str:
+    import hashlib
+
+    with open(to_win_extended_path(path), "rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def _standalone_wheel_set(
+    wheeldir: Path, source: Path | None, checksums: dict[str, str] | None, plat: str, python: Path,
+) -> _WheelSet:
+    import hashlib
+    import platform
+    import re
+
+    sums_paths = [wheeldir / "SHA256SUMS"]
+    if source is not None and source.is_file():
+        sums_paths.append(source.parent / "SHA256SUMS")
+    for path in sums_paths:
+        if path.is_file():
+            checksums = _parse_sha256sums_standalone(path.read_text(encoding="utf-8-sig"))
+            break
+
+    def verify(name: str, digest: str, expected: str | None) -> None:
+        if digest != expected:
+            raise _InstallCliError(
+                f"SHA256SUMS does not match {name}: expected {expected}, got {digest}.",
+                error_code="WHEELHOUSE_CHECKSUM_MISMATCH",
+            )
+
+    pairs = [(wheel.name, _file_sha256(wheel)) for wheel in sorted(wheeldir.glob("*.whl"))]
+    if checksums is not None:
+        archive_sum = None
+        if source is not None and source.is_file():
+            archive_sum = _lookup_sha256sum_standalone(checksums, source.name)
+            if archive_sum is not None:
+                verify(source.name, _file_sha256(source), archive_sum)
+        if (source is not None and archive_sum is None) or any(name.endswith(".whl") for name in checksums):
+            for name, digest in pairs:
+                verify(name, digest, _lookup_sha256sum_standalone(checksums, name))
+
+    arch = platform.machine().strip().lower()
+    platform_key = f"{plat}-{'x86_64' if arch == 'amd64' else arch or 'unknown'}"
+    abi = f"py{sys.version_info.major}{sys.version_info.minor}"
+    if not python.samefile(sys.executable):
+        proc = subprocess.run(
+            [str(python), "-I", "-c", "import sys; print('py%d%d' % sys.version_info[:2])"],
+            capture_output=True, text=True, timeout=5.0, creationflags=_win_creationflags(),
+        )
+        abi = proc.stdout.strip()
+        if proc.returncode != 0 or re.fullmatch(r"py[0-9]+", abi) is None:
+            raise _InstallCliError(f"Could not identify the ABI of {python}.", error_code="PYTHON_UNAVAILABLE")
+    digest = hashlib.sha256(json.dumps(pairs, separators=(",", ":")).encode("utf-8")).hexdigest()
+    return _WheelSet(platform_key, abi, digest)
+
+
+def _require_matching_slot(slot_dir: Path, wheel_set: _WheelSet) -> None:
+    ready_path = to_win_extended_path(slot_dir / ".ready")
+    try:
+        with open(ready_path, encoding="utf-8-sig") as source:
+            ready = json.load(source)
+    except (FileNotFoundError, IsADirectoryError, ValueError) as exc:
+        raise _InstallCliError(
+            f"Cannot read {ready_path}: {exc}. Re-run install with --upgrade to replace the active generation.",
+            error_code="WHEEL_SET_CHANGED",
+        ) from exc
+    if (
+        not isinstance(ready, dict) or ready.get("schema") != "mindie-slot-ready/1"
+        or any(ready.get(key) != value for key, value in wheel_set._asdict().items())
+    ):
+        raise _InstallCliError(
+            "The supplied wheel set does not match the active slot's recorded platform, Python ABI and digest. "
+            "Re-run install with --upgrade to replace the active generation.",
+            error_code="WHEEL_SET_CHANGED",
+        )
+    pkg = ready.get("pkg")
+    if isinstance(pkg, str):
+        path = Path(pkg.replace("\\", "/"))
+        if (
+            not pkg.startswith(("/", "\\")) and ":" not in pkg and ".." not in path.parts
+            and path.parts[-2:] == ("mindie_agent", "__init__.py")
+        ):
+            root = Path(to_win_extended_path(slot_dir)).resolve()
+            target = (root / path).resolve()
+            if target.is_relative_to(root) and target.is_file():
+                return
+    raise _InstallCliError(
+        "The active slot's .ready package entry is unusable. Re-run install with --upgrade to replace it.",
+        error_code="ACTIVE_SLOT_BROKEN",
+    )
+
+
+def _subprocess_detail(result: subprocess.CompletedProcess[bytes]) -> str:
+    stderr = result.stderr.decode("utf-8", errors="replace").strip()
+    stdout = result.stdout.decode("utf-8", errors="replace").strip()
+    return "\n".join(line for line in (stderr, stdout) if line) or f"exit={result.returncode}"
+
+
+def _register_standalone_hosts(
+    hosts: list[str], python: str, data_home: Path, signed_python: Path, surface: str, env: dict[str, str],
+    *, requested: tuple[str, ...],
+) -> tuple[list[dict[str, Any]], str | None]:
+
+    if not hosts:
+        return [], None
+    command = [
+        python, "-I", "-B", "-X", "utf8", "-m", "mindie_agent.install.installer",
+        "--apply-hosts-only", "--data-home", str(data_home), "--signed-python", str(signed_python),
+        "--surface", surface, "--json",
+    ]
+    selection = requested if "all" in requested else hosts
+    for host in selection:
+        command.extend(["--host", host])
+    try:
+        result = subprocess.run(command, env=env, capture_output=True, timeout=60.0, creationflags=_win_creationflags())
+    except (TimeoutError, OSError, subprocess.TimeoutExpired) as exc:
+        return [], f"Could not run host registration: {exc}"
+
+    stderr = result.stderr.decode("utf-8", errors="replace").strip()
+    try:
+        receipts = json.loads(result.stdout)
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        return [], f"Host registration produced invalid receipt JSON: {stderr or exc}"
+    if not isinstance(receipts, list) or not all(
+        isinstance(item, dict) and item.get("host_id") in hosts
+        and isinstance(item.get("outcome"), str) and isinstance(item.get("message"), str)
+        for item in receipts
+    ):
+        return [], "Host registration produced an invalid receipt list."
+    failed = [
+        f"{item['host_id']}: {item['message']}" for item in receipts
+        if item["outcome"] != "succeeded" and not (item["outcome"] == "skipped" and item.get("skipped") is True)
+    ]
+    reported = {item["host_id"] for item in receipts}
+    failed.extend(f"{host}: no registration receipt returned" for host in hosts if host not in reported)
+    if failed:
+        return receipts, "Host registration failed for " + ", ".join(failed)
+    if result.returncode != 0:
+        return receipts, f"Host registration exited {result.returncode}: {stderr}"
+    return receipts, None
+
+
 def _run_standalone_install(opts: dict[str, Any], started: float) -> tuple[int, dict[str, Any]]:
     import hashlib
-    import platform as stdlib_platform
     import re
     import shlex
-    import subprocess
     import tempfile
     import urllib.parse
-    from datetime import UTC, datetime
+    from datetime import datetime, timezone
 
     plan = _build_dry_run_plan(opts, started)
     plat = str(plan["platform"])
@@ -1963,7 +2265,10 @@ def _run_standalone_install(opts: dict[str, Any], started: float) -> tuple[int, 
         isinstance(opts["channel_url"], str) and opts["channel_url"].startswith("file://")
     )
 
+    if _is_nt_platform() and not _win_long_paths_enabled():
+        _check_win_path_length("data_home", data_home, _WIN_MAX_DIR_PATH)
     update_lock_fd = _acquire_standalone_lock(data_home / "runtime" / "update.lock", timeout_s=0.0)
+    unpublished_slot: Path | None = None
     try:
         pointers_path = Path(plan["pointers_path"])
         prior_pointers = _read_standalone_pointers(pointers_path)
@@ -1972,19 +2277,25 @@ def _run_standalone_install(opts: dict[str, Any], started: float) -> tuple[int, 
             raise _InstallCliError("Runtime slots exist without protective pointers.", error_code="CONFIG_CORRUPT")
         tmp_root = Path(tempfile.mkdtemp(prefix="mindie-standalone-install-"))
         try:
-            target_version: str | None = None
-            channel_rev = 1
+            channel_rev = 1 if prior_pointers is None else prior_pointers["channel_revision"] + 1
+            checksums: dict[str, str] | None = None
 
             if bundle_dir is not None:
                 if not bundle_dir.is_dir():
                     raise _InstallCliError(f"Bundle dir not found: {bundle_dir}", exit_code=10, error_code="INCOMPLETE_AIRGAP_BUNDLE")
                 sums_file = bundle_dir / "SHA256SUMS"
-                bundle_sums = _parse_sha256sums_standalone(sums_file.read_text(encoding="utf-8-sig")) if sums_file.is_file() else None
-                if airgap and bundle_sums is None:
+                checksums = _parse_sha256sums_standalone(sums_file.read_text(encoding="utf-8-sig")) if sums_file.is_file() else None
+                if airgap and checksums is None:
                     raise _InstallCliError("Missing SHA256SUMS in --bundle-dir.", exit_code=10, error_code="INCOMPLETE_AIRGAP_BUNDLE")
                 wh_cands = sorted(bundle_dir.glob("mindie-agent-*-wheelhouse*.tar.gz")) + sorted(bundle_dir.glob("*wheelhouse*.zip"))
                 if wheelhouse_src is None:
-                    wheelhouse_src = wh_cands[-1] if wh_cands else (bundle_dir if list(bundle_dir.glob("mindie_agent-*.whl")) else None)
+                    loose_wheels = bundle_dir / "wheelhouse"
+                    if wh_cands:
+                        wheelhouse_src = wh_cands[-1]
+                    elif loose_wheels.is_dir():
+                        wheelhouse_src = loose_wheels
+                    elif any(bundle_dir.glob("mindie_agent-*.whl")):
+                        wheelhouse_src = bundle_dir
                 if wheelhouse_src is None:
                     raise _InstallCliError(f"No wheelhouse found in {bundle_dir}", exit_code=10, error_code="INCOMPLETE_AIRGAP_BUNDLE")
                 if corpora_src is None and not skip_corpora:
@@ -1993,16 +2304,16 @@ def _run_standalone_install(opts: dict[str, Any], started: float) -> tuple[int, 
                         corpora_src = c_cands[-1]
                     elif airgap:
                         raise _InstallCliError("Missing mindie-corpora-*.tar.gz in --bundle-dir.", exit_code=10, error_code="INCOMPLETE_AIRGAP_BUNDLE")
-                if bundle_sums is not None:
+                if checksums is not None:
                     if wheelhouse_src.is_file():
-                        exp_wh = _lookup_sha256sum_standalone(bundle_sums, wheelhouse_src.name)
+                        exp_wh = _lookup_sha256sum_standalone(checksums, wheelhouse_src.name)
                         if exp_wh is None:
                             raise _InstallCliError(f"{wheelhouse_src.name} missing from SHA256SUMS.", exit_code=10, error_code="CHECKSUM_MISMATCH")
-                        act_wh = hashlib.sha256(wheelhouse_src.read_bytes()).hexdigest()
+                        act_wh = _file_sha256(wheelhouse_src)
                         if act_wh != exp_wh:
                             raise _InstallCliError("Wheelhouse SHA-256 mismatch.", exit_code=1, error_code="CHECKSUM_MISMATCH")
                     if corpora_src is not None and corpora_src.is_file():
-                        exp_cp = _lookup_sha256sum_standalone(bundle_sums, corpora_src.name)
+                        exp_cp = _lookup_sha256sum_standalone(checksums, corpora_src.name)
                         if exp_cp is None:
                             raise _InstallCliError(f"{corpora_src.name} missing from SHA256SUMS.", exit_code=10, error_code="CHECKSUM_MISMATCH")
                         corpora_sha = exp_cp
@@ -2060,9 +2371,9 @@ def _run_standalone_install(opts: dict[str, Any], started: float) -> tuple[int, 
                     airgap=airgap,
                     insecure=insecure,
                 ).decode("utf-8-sig")
-                sums_map = _parse_sha256sums_standalone(sums_text)
+                checksums = _parse_sha256sums_standalone(sums_text)
                 wh_name = Path(urllib.parse.unquote(urllib.parse.urlsplit(pkg["wheelhouse_url"]).path)).name
-                sums_wh = _lookup_sha256sum_standalone(sums_map, wh_name)
+                sums_wh = _lookup_sha256sum_standalone(checksums, wh_name)
                 if sums_wh is None or sums_wh != str(pkg["wheelhouse_sha256"]).lower():
                     raise _InstallCliError("Wheelhouse filename/digest mismatch in SHA256SUMS.", exit_code=1, error_code="CHECKSUM_MISMATCH")
                 dl_archive = tmp_root / "wheelhouse.tar.gz"
@@ -2089,7 +2400,7 @@ def _run_standalone_install(opts: dict[str, Any], started: float) -> tuple[int, 
                     corp_sha = str(corp.get("bundle_sha256") or "").lower()
                     if corp_url and corp_sha:
                         corp_name = Path(urllib.parse.unquote(urllib.parse.urlsplit(corp_url).path)).name
-                        sums_cp = _lookup_sha256sum_standalone(sums_map, corp_name)
+                        sums_cp = _lookup_sha256sum_standalone(checksums, corp_name)
                         if sums_cp is None or sums_cp != corp_sha:
                             raise _InstallCliError("Corpora digest mismatch in SHA256SUMS.", exit_code=1, error_code="CHECKSUM_MISMATCH")
                         dl_corp = tmp_root / (corp_name or "corpora.tar.gz")
@@ -2107,10 +2418,15 @@ def _run_standalone_install(opts: dict[str, Any], started: float) -> tuple[int, 
                         corpora_src = dl_corp
                         corpora_sha = corp_sha
 
-            arch = stdlib_platform.machine().strip().lower()
-            arch = "x86_64" if arch == "amd64" else (arch or "unknown")
-            h8 = hashlib.sha256(f"{target_version}|{os.getpid()}|{time.time_ns()}".encode()).hexdigest()[:8]
-            slot_id = f"{plat}-{arch}-py{sys.version_info.major}{sys.version_info.minor}-{target_version}-{h8}"
+            wheel_set = _standalone_wheel_set(wh_dir, wheelhouse_src, checksums, plat, signed_python)
+            reused = prior_pointers is not None and not opts["upgrade"]
+            if reused:
+                slot_id = prior_pointers["current"]
+                channel_rev = prior_pointers["channel_revision"]
+                _require_matching_slot(runtimes_dir / slot_id, wheel_set)
+            else:
+                h8 = hashlib.sha256(f"{target_version}|{os.getpid()}|{time.time_ns()}".encode()).hexdigest()[:8]
+                slot_id = f"{wheel_set.platform}-{wheel_set.python_abi}-{target_version}-{h8}"
             trash_dir = data_home / "runtime" / ".trash"
             slot_dir = runtimes_dir / slot_id
             venv_dir = slot_dir / ".venv"
@@ -2119,38 +2435,17 @@ def _run_standalone_install(opts: dict[str, Any], started: float) -> tuple[int, 
             venv_dir_abs = _strip_win_extended_prefix(os.path.abspath(str(venv_dir)))
             signed_python_abs = _strip_win_extended_prefix(os.path.abspath(str(signed_python)))
             cand_py = venv_dir / ("Scripts/python.exe" if plat == "win32" else "bin/python")
+            if reused and not Path(to_win_extended_path(cand_py)).is_file():
+                raise _InstallCliError(
+                    "The active slot's interpreter is missing. Re-run install with --upgrade to replace it.",
+                    error_code="ACTIVE_SLOT_BROKEN",
+                )
             cand_py_abs = _strip_win_extended_prefix(os.path.abspath(str(cand_py)))
             shim_path = Path(plan["shim_path"])
             wrapper_path = Path(plan["cli_wrapper_path"])
-            uv_bin = None if no_uv else _find_uv_binary_standalone(plat)
+            # Windows 11 Smart App Control (WDAC) blocks unsigned Rust trampolines from `uv venv` (WinError 4551).
+            uv_bin = None if reused or no_uv or plat == "win32" else _find_uv_binary_standalone(plat)
             uv_bin_abs = _strip_win_extended_prefix(os.path.abspath(str(uv_bin))) if uv_bin is not None else None
-
-            _validate_win_subprocess_paths(
-                venv_dir=Path(venv_dir_abs),
-                cand_py=Path(cand_py_abs),
-                signed_python=Path(signed_python_abs),
-                wh_dir=wh_dir_abs,
-                shim_path=shim_path,
-                wrapper_path=wrapper_path,
-                uv_cache=uv_cache,
-                uv_bin=Path(uv_bin_abs) if uv_bin_abs is not None else None,
-            )
-
-            for req_dir in (runtimes_dir, uv_cache):
-                try:
-                    os.makedirs(to_win_extended_path(req_dir), exist_ok=True)
-                except TimeoutError:
-                    raise
-                except OSError as exc:
-                    _raise_if_long_path_error(exc, req_dir)
-                    raise
-            try:
-                os.mkdir(to_win_extended_path(slot_dir))
-            except TimeoutError:
-                raise
-            except OSError as exc:
-                _raise_if_long_path_error(exc, slot_dir)
-                raise
 
             env = _build_slot_install_env(
                 base_env=dict(os.environ),
@@ -2161,67 +2456,80 @@ def _run_standalone_install(opts: dict[str, Any], started: float) -> tuple[int, 
                 insecure=insecure,
             )
             cflags = _win_creationflags()
-            try:
+            if not reused:
+                _validate_win_subprocess_paths(
+                    venv_dir=Path(venv_dir_abs),
+                    cand_py=Path(cand_py_abs),
+                    signed_python=Path(signed_python_abs),
+                    wh_dir=wh_dir_abs,
+                    shim_path=shim_path,
+                    wrapper_path=wrapper_path,
+                    uv_cache=uv_cache,
+                    uv_bin=Path(uv_bin_abs) if uv_bin_abs is not None else None,
+                )
+
+                for req_dir in (runtimes_dir, uv_cache):
+                    try:
+                        os.makedirs(to_win_extended_path(req_dir), exist_ok=True)
+                    except TimeoutError:
+                        raise
+                    except OSError as exc:
+                        _raise_if_long_path_error(exc, req_dir)
+                        raise
+                try:
+                    os.mkdir(to_win_extended_path(slot_dir))
+                except TimeoutError:
+                    raise
+                except OSError as exc:
+                    _raise_if_long_path_error(exc, slot_dir)
+                    raise
+
+                unpublished_slot = slot_dir
                 if uv_bin_abs is not None:
-                    v_proc = subprocess.run(
-                        [uv_bin_abs, "venv", "--no-python-downloads", "--python", signed_python_abs, venv_dir_abs],
-                        env=env, capture_output=True, timeout=120.0, creationflags=cflags,
-                    )
-                    if v_proc.returncode != 0:
-                        err_t = "\n".join(
-                            p for p in (
-                                v_proc.stderr.decode("utf-8", errors="replace").strip(),
-                                v_proc.stdout.decode("utf-8", errors="replace").strip(),
-                            ) if p
-                        ) or f"exit={v_proc.returncode}"
-                        code = "UV_DOWNLOAD_BLOCKED" if "python-build-standalone" in err_t.lower() else "SLOT_BUILD_FAILED"
-                        raise _InstallCliError(f"uv venv failed: {err_t}", exit_code=10, error_code=code)
+                    venv_cmd = [
+                        uv_bin_abs, "venv", "--no-python-downloads", "--python", signed_python_abs, venv_dir_abs,
+                    ]
                     pip_cmd = [
                         uv_bin_abs, "pip", "install", "--offline", "--no-python-downloads", "--native-tls",
                         "--python", cand_py_abs, "--no-index", "--find-links", str(wh_dir_abs), "--only-binary=:all:",
                     ]
                     if (wh_dir_abs / "requirements.txt").is_file():
                         pip_cmd.extend(["--override", "requirements.txt"])
-                    pip_cmd.append("mindie-agent")
-                    p_proc = subprocess.run(
-                        pip_cmd,
-                        cwd=str(wh_dir_abs),
-                        env=env,
-                        capture_output=True,
-                        timeout=180.0,
-                        creationflags=cflags,
-                    )
-                    if p_proc.returncode != 0:
-                        err_t = "\n".join(
-                            p for p in (
-                                p_proc.stderr.decode("utf-8", errors="replace").strip(),
-                                p_proc.stdout.decode("utf-8", errors="replace").strip(),
-                            ) if p
-                        ) or f"exit={p_proc.returncode}"
-                        raise _InstallCliError(f"uv pip install failed: {err_t}", exit_code=10, error_code="SLOT_BUILD_FAILED")
-                    import contextlib
-
-                    with contextlib.suppress(OSError, subprocess.SubprocessError):
-                        subprocess.run([uv_bin_abs, "cache", "prune"], env=env, capture_output=True, timeout=10.0, creationflags=cflags)
+                    backend = "uv"
                 else:
-                    v_proc = subprocess.run([signed_python_abs, "-m", "venv", venv_dir_abs], env=env, capture_output=True, timeout=120.0, creationflags=cflags)
-                    if v_proc.returncode != 0:
-                        err_t = "\n".join(
-                            p for p in (
-                                v_proc.stderr.decode("utf-8", errors="replace").strip(),
-                                v_proc.stdout.decode("utf-8", errors="replace").strip(),
-                            ) if p
-                        ) or f"exit={v_proc.returncode}"
-                        raise _InstallCliError(f"python -m venv failed: {err_t}", exit_code=10, error_code="SLOT_BUILD_FAILED")
-                    p_proc = subprocess.run([cand_py_abs, "-m", "pip", "install", "--no-index", "--find-links", str(wh_dir_abs), "--only-binary=:all:", "--no-build-isolation", "mindie-agent"], env=env, capture_output=True, timeout=180.0, creationflags=cflags)
-                    if p_proc.returncode != 0:
-                        err_t = "\n".join(
-                            p for p in (
-                                p_proc.stderr.decode("utf-8", errors="replace").strip(),
-                                p_proc.stdout.decode("utf-8", errors="replace").strip(),
-                            ) if p
-                        ) or f"exit={p_proc.returncode}"
-                        raise _InstallCliError(f"pip install failed: {err_t}", exit_code=10, error_code="SLOT_BUILD_FAILED")
+                    venv_cmd = [signed_python_abs, "-m", "venv", venv_dir_abs]
+                    pip_cmd = [
+                        cand_py_abs, "-m", "pip", "install", "--no-index", "--find-links", str(wh_dir_abs),
+                        "--only-binary=:all:", "--no-build-isolation",
+                    ]
+                    backend = "python -m"
+                v_proc = subprocess.run(
+                    venv_cmd, env=env, capture_output=True, timeout=120.0, creationflags=cflags,
+                )
+                if v_proc.returncode != 0:
+                    detail = _subprocess_detail(v_proc)
+                    detail_low = detail.lower()
+                    is_wdac = plat == "win32" and (
+                        "4551" in detail_low
+                        or "application control" in detail_low
+                        or "smart app control" in detail_low
+                        or "应用程序控制" in detail
+                    )
+                    if is_wdac:
+                        raise _InstallCliError(
+                            f"{backend} venv blocked by Windows Smart App Control (WinError 4551): {detail}. "
+                            "Use official signed CPython 3.11+ from python.org (`py -3`).",
+                            error_code="WIN_APP_CONTROL_BLOCKED",
+                        )
+                    code = "UV_DOWNLOAD_BLOCKED" if uv_bin_abs and "python-build-standalone" in detail_low else "SLOT_BUILD_FAILED"
+                    raise _InstallCliError(f"{backend} venv failed: {detail}", error_code=code)
+                p_proc = subprocess.run(
+                    [*pip_cmd, "mindie-agent"], cwd=wh_dir_abs, env=env, capture_output=True,
+                    timeout=180.0, creationflags=cflags,
+                )
+                if p_proc.returncode != 0:
+                    backend = "uv pip" if uv_bin_abs else "pip"
+                    raise _InstallCliError(f"{backend} install failed: {_subprocess_detail(p_proc)}", error_code="SLOT_BUILD_FAILED")
 
                 venv_ext = Path(to_win_extended_path(venv_dir))
                 slot_ext = Path(to_win_extended_path(slot_dir))
@@ -2229,41 +2537,45 @@ def _run_standalone_install(opts: dict[str, Any], started: float) -> tuple[int, 
                 if not pkg_hits or not pkg_hits[0].resolve(strict=True).is_relative_to(slot_ext.resolve(strict=True)):
                     raise _InstallCliError("Candidate slot lacks a contained MindIE package.", error_code="SLOT_BUILD_FAILED")
                 rel_pkg = pkg_hits[0].relative_to(slot_ext).as_posix()
-                _atomic_write_bytes(slot_dir / ".ready", (json.dumps({"schema": "mindie-slot-ready/1", "pkg": rel_pkg}, separators=(",", ":")) + "\n").encode("utf-8"))
+                ready = {"schema": "mindie-slot-ready/1", "pkg": rel_pkg, **wheel_set._asdict()}
+                _atomic_write_bytes(
+                    slot_dir / ".ready", (json.dumps(ready, separators=(",", ":")) + "\n").encode("utf-8"),
+                )
 
-                # Candidate probe (Probe A + Probe B)
-                probe_a = subprocess.run(
-                    [cand_py_abs, "-I", "-B", "-X", "utf8", "-c", "import sys,mindie_agent;assert mindie_agent.__version__==sys.argv[1] and 'torch' not in sys.modules and 'torch_npu' not in sys.modules", target_version],
-                    env=env, capture_output=True, timeout=2.0, creationflags=cflags,
+            probe_error = "PROBE_FAILED"
+            probe_remediation = ""
+            if reused:
+                probe_error = "ACTIVE_SLOT_BROKEN"
+                probe_remediation = " Re-run install with --upgrade to replace it."
+            # Exercise the selected runtime before exposing it to hosts.
+            probe_a = subprocess.run(
+                [cand_py_abs, "-I", "-B", "-X", "utf8", "-c", "import sys,mindie_agent;assert mindie_agent.__version__==sys.argv[1] and 'torch' not in sys.modules and 'torch_npu' not in sys.modules", target_version],
+                env=env, capture_output=True, timeout=2.0, creationflags=cflags,
+            )
+            if probe_a.returncode != 0 or probe_a.stdout:
+                raise _InstallCliError(
+                    f"Runtime slot failed Probe A.{probe_remediation}",
+                    exit_code=10 if reused else 1, error_code=probe_error,
                 )
-                if probe_a.returncode != 0 or probe_a.stdout:
-                    raise _InstallCliError("Candidate slot failed Probe A.", exit_code=1, error_code="PROBE_FAILED")
-                mcp_in = (
-                    b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"mindie-probe","version":"1"}}}\n'
-                    b'{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}\n'
+            mcp_in = (
+                b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"mindie-probe","version":"1"}}}\n'
+                b'{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}\n'
+            )
+            probe_b = subprocess.run(
+                [cand_py_abs, "-I", "-B", "-X", "utf8", "-m", "mindie_agent", "mcp", "serve", "--surface", "kb"],
+                input=mcp_in, env=env, capture_output=True, timeout=3.0, creationflags=cflags,
+            )
+            if probe_b.returncode != 0 or not probe_b.stdout or probe_b.stdout[:1] not in (b"{", b"C"):
+                raise _InstallCliError(
+                    f"Runtime slot failed Probe B.{probe_remediation}",
+                    exit_code=10 if reused else 1, error_code=probe_error,
                 )
-                probe_b = subprocess.run(
-                    [cand_py_abs, "-I", "-B", "-X", "utf8", "-m", "mindie_agent", "mcp", "serve", "--surface", "kb"],
-                    input=mcp_in, env=env, capture_output=True, timeout=3.0, creationflags=cflags,
-                )
-                if probe_b.returncode != 0 or not probe_b.stdout or probe_b.stdout[:1] not in (b"{", b"C"):
-                    raise _InstallCliError("Candidate slot failed Probe B.", exit_code=1, error_code="PROBE_FAILED")
-            except BaseException:
-                if os.path.exists(to_win_extended_path(slot_dir)):
-                    os.makedirs(to_win_extended_path(trash_dir), exist_ok=True)
-                    shutil.move(
-                        to_win_extended_path(slot_dir),
-                        to_win_extended_path(trash_dir / f"{slot_id}.{os.getpid()}.{time.time_ns()}"),
-                    )
-                    shutil.rmtree(to_win_extended_path(trash_dir), ignore_errors=True)
-                raise
 
-            if corpora_src is not None and not skip_corpora:
+            if corpora_src is not None and not skip_corpora and (not reused or opts["corpora"] is not None):
                 _ingest_corpora_standalone(corpora_src, data_home, expected_sha256=corpora_sha)
                 _warm_kb_snapshot_standalone(Path(cand_py_abs), data_home, env)
         finally:
-            if os.path.exists(to_win_extended_path(tmp_root)):
-                shutil.rmtree(to_win_extended_path(tmp_root), ignore_errors=True)
+            shutil.rmtree(to_win_extended_path(tmp_root))
 
         # Write 49L shim, current/launcher.json custom-home metadata, and dual CLI wrappers (mindie + mindie-agent)
         homes_path = data_home / "current" / "launcher.json"
@@ -2318,22 +2630,27 @@ def _run_standalone_install(opts: dict[str, Any], started: float) -> tuple[int, 
             _atomic_write_bytes(alias_wrapper_path, wrapper_bytes, mode=0o755)
         exposed_symlinks = _expose_posix_user_bin_symlinks_standalone(data_home, plat)
 
-        # Atomic pointers.json switch under pointers.lock
-        ptr_lock_fd = _acquire_standalone_lock(data_home / "runtime" / "pointers.lock", timeout_s=10.0)
-        try:
-            if _read_standalone_pointers(pointers_path) != prior_pointers:
-                raise _InstallCliError("Runtime pointers changed during install.", error_code="POINTER_CAS_MISMATCH")
-            prior_current = prior_pointers["current"] if prior_pointers is not None else None
-            pointers_payload = {
-                "schema": "mindie-runtime-pointers/1",
-                "current": slot_id,
-                "previous": prior_current if prior_current != slot_id else None,
-                "channel_revision": channel_rev,
-                "updated_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            }
-            _atomic_write_bytes(pointers_path, (json.dumps(pointers_payload, indent=2) + "\n").encode("utf-8"))
-        finally:
-            _release_standalone_lock(ptr_lock_fd)
+        if reused:
+            previous_slot_id = prior_pointers["previous"]
+        else:
+            # Publish the new generation and retire only slots no longer protected by either pointer.
+            previous_slot_id = prior_pointers["current"] if prior_pointers is not None else None
+            ptr_lock_fd = _acquire_standalone_lock(data_home / "runtime" / "pointers.lock", timeout_s=10.0)
+            try:
+                if _read_standalone_pointers(pointers_path) != prior_pointers:
+                    raise _InstallCliError("Runtime pointers changed during install.", error_code="POINTER_CAS_MISMATCH")
+                pointers_payload = {
+                    "schema": "mindie-runtime-pointers/1",
+                    "current": slot_id,
+                    "previous": previous_slot_id,
+                    "channel_revision": channel_rev,
+                    "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),  # noqa: UP017
+                }
+                _atomic_write_bytes(pointers_path, (json.dumps(pointers_payload, indent=2) + "\n").encode("utf-8"))
+                unpublished_slot = None
+                _collect_standalone_slots(runtimes_dir, trash_dir, {slot_id, previous_slot_id})
+            finally:
+                _release_standalone_lock(ptr_lock_fd)
 
         if opts["channel_url"] and not airgap:
             cfg_path = config_home / "config.json"
@@ -2352,52 +2669,6 @@ def _run_standalone_install(opts: dict[str, Any], started: float) -> tuple[int, 
             cfg_doc["channel_url"] = str(opts["channel_url"]).strip()
             _atomic_write_bytes(cfg_path, (json.dumps(cfg_doc, indent=2) + "\n").encode("utf-8"))
 
-        # Opportunistic <=2 generation GC (skip any slot with held .inuse lease).
-        protected = {s for s in (pointers_payload["current"], pointers_payload["previous"]) if s}
-        if os.path.isdir(to_win_extended_path(runtimes_dir)):
-            for entry in sorted(Path(to_win_extended_path(runtimes_dir)).iterdir(), key=lambda p: p.name):
-                if not entry.is_dir() or entry.name in protected:
-                    continue
-                inuse_file = entry / ".inuse"
-                busy = False
-                if os.path.exists(to_win_extended_path(inuse_file)):
-                    try:
-                        fd = os.open(to_win_extended_path(inuse_file), os.O_RDWR)
-                    except TimeoutError:
-                        raise
-                    except OSError:
-                        busy = True
-                    else:
-                        try:
-                            if os.name == "nt":
-                                import ctypes
-                                import msvcrt
-
-                                lock_fn, unlock_fn = _win_k32_lock_fns()
-                                if not lock_fn(msvcrt.get_osfhandle(fd), 3, 0, 1, 0, ctypes.byref((ctypes.c_byte * 32)())):
-                                    busy = True
-                                else:
-                                    unlock_fn(msvcrt.get_osfhandle(fd), 0, 1, 0, ctypes.byref((ctypes.c_byte * 32)()))
-                            else:
-                                import fcntl
-
-                                try:
-                                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                                    fcntl.flock(fd, fcntl.LOCK_UN)
-                                except TimeoutError:
-                                    raise
-                                except OSError:
-                                    busy = True
-                        finally:
-                            os.close(fd)
-                if not busy:
-                    os.makedirs(to_win_extended_path(trash_dir), exist_ok=True)
-                    shutil.move(
-                        to_win_extended_path(entry),
-                        to_win_extended_path(trash_dir / f"{entry.name}.{os.getpid()}.{time.time_ns()}"),
-                    )
-            shutil.rmtree(to_win_extended_path(trash_dir), ignore_errors=True)
-
         # Privacy consent: write default local-only only if missing
         privacy_path = Path(plan["privacy_path"])
         privacy_init = False
@@ -2408,54 +2679,31 @@ def _run_standalone_install(opts: dict[str, Any], started: float) -> tuple[int, 
                 "choice_revision": 1,
                 "scope_key": "global",
                 "project_roots": [],
-                "updated_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),  # noqa: UP017
                 "updated_by": "install",
             }
             _atomic_write_bytes(privacy_path, (json.dumps(privacy_payload, indent=2, sort_keys=True) + "\n").encode("utf-8"), mode=0o600)
             privacy_init = True
 
-        # Delegate 8-host registration to the newly installed slot when hosts.py is packaged.
-        host_receipts: list[dict[str, Any]] = []
-        if any(Path(to_win_extended_path(venv_dir)).rglob("mindie_agent/install/hosts.py")):
-            host_cmd = [
-                cand_py_abs,
-                "-I",
-                "-B",
-                "-X",
-                "utf8",
-                "-m",
-                "mindie_agent.install.installer",
-                "--apply-hosts-only",
-                "--data-home",
-                str(data_home),
-                "--signed-python",
-                str(signed_python),
-                "--surface",
-                str(opts["surface"]),
-                "--json",
-            ]
-            for tok in plan["requested_hosts"]:
-                host_cmd.extend(["--host", tok])
-            h_proc = subprocess.run(host_cmd, env=env, capture_output=True, timeout=60.0, creationflags=cflags)
-            if h_proc.stdout:
-                try:
-                    parsed_hr = json.loads(h_proc.stdout.decode("utf-8", errors="replace"))
-                    if isinstance(parsed_hr, list):
-                        host_receipts = parsed_hr
-                except json.JSONDecodeError:
-                    host_receipts = []
-            if h_proc.returncode != 0:
-                raise _InstallCliError("Host registration failed in newly installed slot.", exit_code=1, error_code="HOST_REGISTRATION_FAILED")
+        env.update(MINDIE_DATA_HOME=str(data_home), MINDIE_CONFIG_HOME=str(config_home))
+        host_receipts, host_error = _register_standalone_hosts(
+            plan["selected_hosts"], cand_py_abs, data_home, signed_python, str(opts["surface"]), env,
+            requested=opts["hosts"],
+        )
 
-        receipt_unconfirmed = False
-        receipt_warning: str | None = None
-        receipt_path = data_home / "cache" / "install-receipt.json"
+        rc = 1 if host_error else 0
+        cache_override = os.environ.get("MINDIE_CACHE_HOME", "").strip() if opts["data_home"] is None else ""
+        cache_home = Path(cache_override).expanduser() if cache_override else data_home / "cache"
+        receipt_path = cache_home / "install-receipt.json"
         receipt_data = {
             "schema": "mindie-install-receipt/1",
-            "outcome": "succeeded",
+            "outcome": "failed" if host_error else "succeeded",
             "dry_run": False,
+            "exit_code": rc,
+            "error_code": "HOST_REGISTRATION_FAILED" if host_error else None,
+            "message": _sanitize_text_urls(host_error) if host_error else f"Runtime ready in slot {slot_id}.",
             "slot_id": slot_id,
-            "previous_slot_id": pointers_payload["previous"],
+            "previous_slot_id": previous_slot_id,
             "version": target_version,
             "channel_revision": channel_rev,
             "privacy_initialized": privacy_init,
@@ -2464,31 +2712,38 @@ def _run_standalone_install(opts: dict[str, Any], started: float) -> tuple[int, 
             "cli_alias_path": str(alias_wrapper_path),
             "exposed_symlinks": exposed_symlinks,
             "host_receipts": host_receipts,
+            "receipt_path": str(receipt_path),
+            "receipt_unconfirmed": False,
+            "receipt_warning": None,
         }
         try:
             _atomic_write_bytes(receipt_path, (json.dumps(receipt_data, indent=2) + "\n").encode("utf-8"))
-        except TimeoutError:
-            raise
         except OSError as exc:
-            receipt_unconfirmed = True
-            receipt_warning = f"Local install receipt write failed ({receipt_path}): {exc}"
+            receipt_data["receipt_path"] = None
+            receipt_data["receipt_unconfirmed"] = True
+            receipt_data["receipt_warning"] = f"Local install receipt write failed ({receipt_path}): {exc}"
 
-        receipt_data["receipt_unconfirmed"] = receipt_unconfirmed
-        receipt_data["receipt_warning"] = receipt_warning
         receipt_data["plan"] = plan
-        return 0, receipt_data
+        return rc, receipt_data
     finally:
-        _release_standalone_lock(update_lock_fd)
+        try:
+            if unpublished_slot is not None:
+                shutil.rmtree(to_win_extended_path(unpublished_slot))
+        finally:
+            _release_standalone_lock(update_lock_fd)
 
 
 def _try_run_library_install(opts: dict[str, Any]) -> tuple[int, dict[str, Any]] | None:
+    from importlib.util import find_spec
+
     if os.environ.get("MINDIE_INSTALL_STANDALONE") == "1":
         return None
-    try:
-        from mindie_agent.core.consent import ConsentTier
-        from mindie_agent.install.installer import InstallOptions, install_mindie_agent
-    except ImportError:
+    if find_spec("mindie_agent") is None:
         return None
+
+    from mindie_agent.core.consent import ConsentTier
+    from mindie_agent.core.outcome import MindieCoreError
+    from mindie_agent.install.installer import InstallOptions, install_mindie_agent
 
     if opts["insecure"]:
         os.environ["MINDIE_INSECURE_TLS"] = "1"
@@ -2498,9 +2753,9 @@ def _try_run_library_install(opts: dict[str, Any]) -> tuple[int, dict[str, Any]]
     allow_file = bool(opts["allow_file_url"]) or (
         isinstance(opts["channel_url"], str) and opts["channel_url"].startswith("file://")
     )
-    receipt = install_mindie_agent(
-        InstallOptions(
-            hosts=tuple(opts["hosts"]) or ("auto",),
+    try:
+        receipt = install_mindie_agent(InstallOptions(
+            hosts=opts["hosts"],
             dry_run=False,
             upgrade=opts["upgrade"],
             wheelhouse_dir=opts["wheelhouse_dir"],
@@ -2518,9 +2773,32 @@ def _try_run_library_install(opts: dict[str, Any]) -> tuple[int, dict[str, Any]]
             index_url=opts["index_url"],
             no_uv=bool(opts["no_uv"]),
             skip_corpora=bool(opts["skip_corpora"]),
-        )
-    )
+        ))
+    except MindieCoreError as exc:
+        raise _InstallCliError(
+            str(exc), exit_code=int(exc.exit_code), error_code=exc.error_code,
+            remediation=exc.remediation, winerror=getattr(exc, "winerror", None),
+        ) from exc
     return int(receipt.exit_code), receipt.to_dict()
+
+
+def _write_install_error(exc: _InstallCliError, *, as_json: bool) -> int:
+    message = _sanitize_text_urls(str(exc))
+    remediation = _sanitize_text_urls(exc.remediation)
+    if as_json:
+        payload = {
+            "outcome": "failed", "error_code": exc.error_code, "message": message, "exit_code": exc.exit_code,
+        }
+        if remediation:
+            payload["remediation"] = remediation
+        if exc.winerror is not None:
+            payload["winerror"] = exc.winerror
+        sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    else:
+        sys.stderr.write(f"install.py [{exc.error_code}]: {message}\n")
+        if remediation:
+            sys.stderr.write(remediation + "\n")
+    return exc.exit_code
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2536,15 +2814,15 @@ def main(argv: list[str] | None = None) -> int:
     try:
         opts = _parse_cli_args(raw_argv)
     except _InstallCliError as exc:
-        sys.stderr.write(f"install.py: {exc}\n")
-        return exc.exit_code
+        return _write_install_error(exc, as_json="--json" in raw_argv)
 
     if opts["help"]:
         sys.stdout.write(
-            "usage: install.py [--host auto|codex|cc|agy|dsh|kimi|wb|oc|omp] [--upgrade] [--dry-run|--dry] [--check-env] "
+            "usage: install.py [--host all|auto|ID[,ID...]]... [--upgrade] [--dry-run|--dry] [--check-env] "
             "[--airgap] [--bundle-dir DIR] [--wheelhouse DIR] [--corpora FILE] [--ca-bundle PEM] [--index-url URL] "
             "[--insecure] [--no-uv] [--skip-corpora] [--channel-url URL] [--privacy TIER] [--surface all|remote|kb|workflow] "
-            "[--json] [--non-interactive]\n"
+            "[--data-home DIR] [--config-home DIR] [--json] [--non-interactive]\n"
+            f"Host IDs are {', '.join(ALL_HOST_IDS)}.\n"
         )
         return 0
 
@@ -2597,37 +2875,28 @@ def main(argv: list[str] | None = None) -> int:
         else:
             rc, payload = _run_standalone_install(opts, started)
     except _InstallCliError as exc:
-        safe_msg = _sanitize_text_urls(str(exc))
-        if opts["json"]:
-            sys.stdout.write(
-                json.dumps(
-                    {"outcome": "failed", "error_code": exc.error_code, "message": safe_msg, "exit_code": exc.exit_code},
-                    ensure_ascii=False,
-                )
-                + "\n"
-            )
-        else:
-            sys.stderr.write(f"install.py [{exc.error_code}]: {safe_msg}\n")
-        return exc.exit_code
-    except Exception as exc:
-        code = getattr(exc, "exit_code", 1)
-        err_code = getattr(exc, "error_code", type(exc).__name__)
-        safe_msg = _sanitize_text_urls(str(exc))
-        if opts["json"]:
-            sys.stdout.write(
-                json.dumps(
-                    {"outcome": "failed", "error_code": err_code, "message": safe_msg, "exit_code": int(code)},
-                    ensure_ascii=False,
-                )
-                + "\n"
-            )
-        else:
-            sys.stderr.write(f"install.py [{err_code}]: {safe_msg}\n")
-        return int(code)
+        return _write_install_error(exc, as_json=opts["json"])
+    except TimeoutError as exc:
+        return _write_install_error(
+            _InstallCliError(str(exc), exit_code=1, error_code="TimeoutError"), as_json=opts["json"],
+        )
+    except (OSError, ValueError, KeyError, ImportError, subprocess.SubprocessError) as exc:
+        return _write_install_error(
+            _InstallCliError(
+                str(exc), exit_code=1, error_code=type(exc).__name__, winerror=getattr(exc, "winerror", None),
+            ),
+            as_json=opts["json"],
+        )
 
     if opts["json"]:
         sys.stdout.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
     else:
+        if rc:
+            sys.stderr.write(f"install.py [{payload['error_code']}]: {payload['message']}\n")
+            if payload.get("receipt_path"):
+                sys.stderr.write(f"  receipt: {payload['receipt_path']}\n")
+        if warning := payload.get("receipt_warning"):
+            sys.stderr.write(f"  warning: {warning}\n")
         plat = _current_platform()
         plan_obj = payload.get("plan") if isinstance(payload.get("plan"), dict) else {}
         data_home = _resolve_data_home(opts["data_home"])
@@ -2650,6 +2919,11 @@ def main(argv: list[str] | None = None) -> int:
             f"  cli:  {cli_alias}",
             f"  hosts: {', '.join(hosts_list) if hosts_list else '(none detected)'}",
         ]
+        lines.extend(
+            f"  {receipt['message']}"
+            for receipt in payload.get("host_receipts", [])
+            if receipt.get("skipped") is True
+        )
         if exposed:
             lines.append(f"  symlinks: {', '.join(str(p) for p in exposed)}")
         if not (bin_on_path or user_bin_on_path):

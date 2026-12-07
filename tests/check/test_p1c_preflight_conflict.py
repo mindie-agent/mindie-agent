@@ -39,7 +39,7 @@ def preflight_model(tmp_path: Path) -> Path:
         encoding="utf-8",
     )
     _write_safetensors(model_dir / "model.safetensors", {
-        "model.layers.0.self_attn.q_proj.weight": ("BF16", [1, 128], bytes(256)),
+        "model.layers.0.self_attn.q_proj.weight": ("BF16", [512, 512], bytes(512 * 512 * 2)),
     })
     return model_dir
 

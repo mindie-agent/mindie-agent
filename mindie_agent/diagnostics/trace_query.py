@@ -36,6 +36,11 @@ from typing import Any, Literal
 
 from mindie_agent.core.observability import record_degraded
 from mindie_agent.core.platform import resolve_diagnostics_root
+from mindie_agent.diagnostics.ring import (
+    has_diagnostic_leaks,
+    project_diagnostic_record,
+    redact_diagnostic_text,
+)
 
 __all__ = (
     "SLOW_VIEW_SCHEMA",
@@ -167,7 +172,14 @@ def _read_regular_slot_lines(path: Path) -> tuple[list[dict[str, Any]], int] | N
             continue
         if isinstance(parsed, dict) and parsed.get("schema") == "mindie-dfx-trace/1":
             try:
+                parsed = project_diagnostic_record(parsed)
+                if has_diagnostic_leaks(parsed):
+                    corrupt += 1
+                    continue
                 _validate_timings(parsed)
+            except RecursionError:
+                corrupt += 1
+                continue
             except ValueError as exc:
                 parsed["_timing_error"] = str(exc)
                 corrupt += 1
@@ -404,7 +416,7 @@ def query_trace(
         return {
             "schema": TRACE_VIEW_SCHEMA,
             "found": None if not coverage_complete else False,
-            "op_id": target,
+            "op_id": redact_diagnostic_text(target),
             "parent_op_id": None,
             "ts_utc": None,
             "surface": None,
@@ -492,7 +504,7 @@ def query_slow_traces(
                 continue
 
         total_ms = float(ev.get("total_ms", 0.0) or 0.0)
-        ev_threshold = float(ev.get("slow_threshold_ms", 5000.0) or 5000.0)
+        ev_threshold = float(ev.get("slow_threshold_ms", 5000.0))
         degraded = bool(ev.get("degraded", False))
         if threshold_ms is not None:
             if total_ms < float(threshold_ms):

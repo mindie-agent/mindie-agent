@@ -30,8 +30,7 @@ from mindie_agent.core.cli_kit import (
 )
 from mindie_agent.core.outcome import OutcomeState
 from mindie_agent.core.result import ToolResult
-from mindie_agent.mcp.router import MCPRouter
-from mindie_agent.mcp.server import create_server
+from mindie_agent.mcp.server import _bound_mcp_result
 from mindie_agent.remote.ops_files import build_head_tail_preview
 
 pytestmark = pytest.mark.tier0
@@ -109,32 +108,22 @@ def test_business_and_read_only_bypass_disk_even_with_an_artifact(tmp_path: Path
     assert artifact.read_bytes() == content
 
 
-def _mcp_tool_result(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, response: dict, *, tool: str = "remote_bash",
-) -> dict:
-    monkeypatch.setattr(MCPRouter, "call_tool", lambda *args, **kwargs: response)
-    req = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool}}
-    out = io.BytesIO()
-    server = create_server(
-        cli_host="dsh", surface="all", data_home=tmp_path, enable_update_check=False,
-        in_stream=io.BytesIO(json.dumps(req).encode("utf-8") + b"\n"), out_stream=out,
-    )
-    assert server.serve() == 0
-    return json.loads(out.getvalue())["result"]
-
-
 @pytest.mark.parametrize("is_error", [False, True])
 def test_mcp_generic_text_spill_and_verbatim_threshold(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, is_error: bool,
+    tmp_path: Path, is_error: bool,
 ) -> None:
     exact = "中" * (AGENT_TEXT_MAX_BYTES // 3)
     content = [{"type": "text", "text": exact}]
     response = {"content": content, "isError": is_error}
-    assert _mcp_tool_result(tmp_path, monkeypatch, response) == response
+    assert _bound_mcp_result(
+        response, op_id="mcp-exact", read_only=False, continuation=None, data_home=tmp_path,
+    ) is response
     assert not (tmp_path / "spills").exists()
 
     content[0]["text"] = LARGE_TEXT
-    result = _mcp_tool_result(tmp_path, monkeypatch, response)
+    result = _bound_mcp_result(
+        response, op_id="mcp-spill", read_only=False, continuation=None, data_home=tmp_path,
+    )
     assert result["isError"] is is_error and result["ephemeral_spill"] is True
     assert Path(result["full_output_path"]).read_bytes() == LARGE_TEXT.encode("utf-8")
     preview = result["content"][0]["text"]
@@ -142,16 +131,15 @@ def test_mcp_generic_text_spill_and_verbatim_threshold(
     assert preview.startswith("BEGIN") and preview.endswith("END") and "(ephemeral)" in preview
 
 
-@pytest.mark.parametrize("tool", ["remote_bash", "remote_read"])
-def test_mcp_structured_error_with_existing_artifact(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool: str,
-) -> None:
+def test_mcp_structured_error_with_existing_artifact(tmp_path: Path) -> None:
     artifact = tmp_path / "existing.json"
     artifact.write_text("original", encoding="utf-8")
     body = {"status": "failed", "error_code": "DEMO", "message": LARGE_TEXT, "summary": {"ok": False},
             "details": {"artifact_path": str(artifact)}}
     response = {"content": [{"type": "text", "text": json.dumps(body, ensure_ascii=False)}], "isError": True}
-    result = _mcp_tool_result(tmp_path, monkeypatch, response, tool=tool)
+    result = _bound_mcp_result(
+        response, op_id="mcp-error", read_only=False, continuation=None, data_home=tmp_path,
+    )
     assert result["isError"] is True
     text = result["content"][0]["text"]
     assert len(text.encode("utf-8")) <= AGENT_TEXT_MAX_BYTES
@@ -166,10 +154,9 @@ def test_mcp_structured_error_with_existing_artifact(
     assert not (tmp_path / "spills").exists()
 
 
-def test_mcp_bounds_combined_text_and_preserves_other_content(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_mcp_bounds_combined_text_and_preserves_other_content(tmp_path: Path) -> None:
     artifact = tmp_path / "stdout.log"
+    artifact.write_text(LARGE_TEXT, encoding="utf-8")
     image = {"type": "image", "data": "aW1hZ2U=", "mimeType": "image/png"}
     text = "中" * 5000
     receipt = json.dumps({"artifact_path": str(artifact)})
@@ -177,7 +164,9 @@ def test_mcp_bounds_combined_text_and_preserves_other_content(
         {"type": "text", "text": text}, image, {"type": "text", "text": text + "\n" + receipt},
     ]}
     response["content"][-1]["artifact_path"] = str(artifact)
-    result = _mcp_tool_result(tmp_path, monkeypatch, response)
+    result = _bound_mcp_result(
+        response, op_id="mcp-mixed", read_only=False, continuation=None, data_home=tmp_path,
+    )
     assert result["content"][1:] == [image]
     assert result["full_output_path"] == str(artifact) and result["ephemeral_spill"] is False
     assert result["content"][0]["text"].endswith(receipt)

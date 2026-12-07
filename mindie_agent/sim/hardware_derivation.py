@@ -18,9 +18,9 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Protocol, TypeAlias, overload, runtime_checkable
 
 from mindie_agent.sim.backends import parse_hardware
 from mindie_agent.sim.schema.common import ModelingError
@@ -32,7 +32,15 @@ from mindie_agent.sim.schema.device_input import (
     _scale_owner_units,
     _scale_rates,
 )
-from mindie_agent.sim.schema.hardware import Hardware
+from mindie_agent.sim.schema.hardware import Device, Hardware
+from mindie_agent.sim.schema.json_wire import (
+    JsonObject,
+    JsonTree,
+    JsonValue,
+    wire_integer,
+    wire_mapping,
+    wire_number,
+)
 
 AXIS_AIC_COUNT = "aic_count"
 AXIS_HBM_PEAK = "hbm_peak_bytes_per_s"
@@ -42,13 +50,16 @@ EXTRAPOLATIONS = frozenset({EXTRAPOLATION_CLAMP})
 
 
 @dataclass(frozen=True)
-class EfficiencyCurve:
-    """One declared efficiency response ``y(x)`` with linear interpolation."""
-
+class _EfficiencyCurveFields:
     axis: str
     knots: tuple[tuple[float, float], ...]
     extrapolation: str = EXTRAPOLATION_CLAMP
     provenance: str = ""
+
+
+@dataclass(frozen=True)
+class EfficiencyCurve(_EfficiencyCurveFields):
+    """One declared efficiency response ``y(x)`` with linear interpolation."""
 
     def __post_init__(self) -> None:
         axis = str(self.axis).strip().lower()
@@ -70,9 +81,7 @@ class EfficiencyCurve:
             if previous is not None and x <= previous:
                 raise ModelingError("efficiency_curve_knots_not_increasing")
             previous = x
-        object.__setattr__(self, "axis", axis)
-        object.__setattr__(self, "extrapolation", extrapolation)
-        object.__setattr__(self, "knots", knots)
+        _EfficiencyCurveFields.__init__(self, axis, knots, extrapolation, self.provenance)
 
     def resolve(self, x: float) -> float:
         """Linear interpolation with explicitly declared clamp extrapolation."""
@@ -98,7 +107,7 @@ class EfficiencyCurve:
                 return left_y + (right_y - left_y) * (value - left_x) / span
         return knots[-1][1]
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> JsonObject:
         return {
             "axis": self.axis,
             "knots": [list(knot) for knot in self.knots],
@@ -107,7 +116,11 @@ class EfficiencyCurve:
         }
 
 
-def coerce_curve(value: Any, *, axis_hint: str = "") -> EfficiencyCurve | None:
+_CurveField: TypeAlias = JsonTree | Iterable[Iterable[float | str]]
+_EfficiencyInput: TypeAlias = EfficiencyCurve | Mapping[str, _CurveField] | JsonTree
+
+
+def coerce_curve(value: _EfficiencyInput, *, axis_hint: str = "") -> EfficiencyCurve | None:
     """Accept an ``EfficiencyCurve``, a mapping declaration, or ``None``."""
     if value is None:
         return None
@@ -119,13 +132,28 @@ def coerce_curve(value: Any, *, axis_hint: str = "") -> EfficiencyCurve | None:
                                ((0.0, float(value)),))
     if isinstance(value, dict):
         axis = value.get("axis", axis_hint)
-        knots = value.get("knots", ())
+        knots: _CurveField = value.get("knots", ())
+        if not isinstance(knots, Iterable):
+            raise TypeError(f"efficiency_curve_knots_invalid:{knots!r}")
         return EfficiencyCurve(
-            axis=axis, knots=tuple(tuple(item) for item in knots),
-            extrapolation=value.get("extrapolation", EXTRAPOLATION_CLAMP),
+            axis=str(axis), knots=tuple(_curve_knot(item) for item in knots),
+            extrapolation=str(value.get("extrapolation", EXTRAPOLATION_CLAMP)),
             provenance=str(value.get("provenance", "")),
         )
     raise ModelingError(f"efficiency_curve_invalid:{value!r}")
+
+
+def _curve_knot(item: _CurveField | Iterable[float | str]) -> tuple[float, float]:
+    if not isinstance(item, Iterable):
+        raise TypeError(f"efficiency_curve_knot_invalid:{item!r}")
+    x, y = item
+    return _curve_coordinate(x), _curve_coordinate(y)
+
+
+def _curve_coordinate(value: JsonTree | Iterable[float | str]) -> float:
+    if isinstance(value, (int, float, str)):
+        return float(value)
+    raise TypeError(f"efficiency_curve_coordinate_invalid:{value!r}")
 
 
 def apply_mte2_ceiling(
@@ -168,7 +196,7 @@ HARDWARE_KEYS = (
 )
 
 
-def _load_base(base: Hardware | Mapping[str, Any] | str) -> Hardware:
+def _load_base(base: Hardware | Mapping[str, JsonValue] | str) -> Hardware:
     if isinstance(base, Hardware):
         return base
     if isinstance(base, Mapping):
@@ -179,8 +207,8 @@ def _load_base(base: Hardware | Mapping[str, Any] | str) -> Hardware:
     raise ModelingError(f"hardware_derivation_base_invalid:{base!r}")
 
 
-def _finite_positive(value: Any, reason: str) -> float:
-    if isinstance(value, bool):
+def _finite_positive(value: _EfficiencyInput, reason: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
         raise ModelingError(reason)
     try:
         result = float(value)
@@ -191,8 +219,8 @@ def _finite_positive(value: Any, reason: str) -> float:
     return result
 
 
-def _positive_count(value: Any, reason: str) -> int:
-    if isinstance(value, bool):
+def _positive_count(value: _EfficiencyInput, reason: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
         raise ModelingError(reason)
     try:
         result = int(value)
@@ -214,7 +242,7 @@ def _exact_scaled(value: int, factor: float, reason: str) -> int:
 
 
 def _resolve_efficiency(
-    value: Any, *, axis_hint: str, aic_count: int, hbm_peak: float,
+    value: _EfficiencyInput, *, axis_hint: str, aic_count: int, hbm_peak: float,
 ) -> tuple[float, dict[str, str]]:
     if value is None:
         return 1.0, {}
@@ -239,10 +267,10 @@ def _resolve_efficiency(
 
 
 def _base_die_hbm_peak(
-    device: Mapping[str, Any], base_assumptions: Mapping[str, str],
+    device: JsonObject, base_assumptions: Mapping[str, str],
     *, device_index: int | None = None,
 ) -> float:
-    current_hbm = float((device.get("rates") or {}).get("hbm", 1.0))
+    current_hbm = wire_number(_device_section(device, "rates").get("hbm", 1.0), "hbm")
     candidates: list[tuple[str, str]] = []
     if device_index is not None:
         candidates.append((
@@ -271,23 +299,29 @@ def physical_hbm_peak_bytes_per_s(hardware: Hardware) -> float:
     return _base_die_hbm_peak(hardware.dies[0].to_dict(), dict(hardware.assumptions), device_index=0)
 
 
+def _device_section(device: JsonObject, key: str) -> JsonObject:
+    if key in device:
+        return wire_mapping(device[key], f"hardware_derivation_invalid_section:{key}")
+    return {}
+
+
 def _strip_derived_instruction_rates(
-    data: dict[str, Any],
-    base_die: Any,
+    data: JsonObject,
+    base_die: Device,
     assumptions: dict[str, str],
     *,
     preserved_rates: frozenset[str] = frozenset(),
 ) -> None:
     """Let the schema recompute aggregate per-owner supplies exactly once."""
-    rates = dict(data.get("rates", {}))
-    units = dict(data.get("resource_units", {}))
+    rates = _device_section(data, "rates")
+    units = _device_section(data, "resource_units")
     base_rates = dict(base_die.rates)
     base_units = dict(base_die.resource_units)
     linked_overrides = frozenset(base_die.linked_rate_overrides) | preserved_rates
     unit_overrides = frozenset(base_die.instruction_unit_overrides)
-    for service in getattr(base_die.compute_arch, "instruction_services", ()):
+    for service in base_die.compute_arch.instruction_services:
         name = service.name
-        if service.resource is not None:
+        if service.resource.present:
             continue
         base_axis_owners = int(
             base_units.get(service.owner_axis, base_die.compute_units) or DEFAULT_DEVICE_COUNT
@@ -300,12 +334,13 @@ def _strip_derived_instruction_rates(
             assumptions[f"derivation.explicit_service_override.{name}"] = "preserved"
             continue
         base_canonical = float(service.per_owner_rate) * base_axis_owners
-        new_owners = int(
-            units.get(service.owner_axis, data.get("compute_units", DEFAULT_DEVICE_COUNT)) or DEFAULT_DEVICE_COUNT
+        new_owners = wire_integer(
+            units.get(service.owner_axis, data.get("compute_units", DEFAULT_DEVICE_COUNT)) or DEFAULT_DEVICE_COUNT,
+            service.owner_axis,
         )
         new_canonical = float(service.per_owner_rate) * new_owners
-        base_current = float(base_rates.get(name, rates[name]))
-        current = float(rates[name])
+        base_current = wire_number(base_rates.get(name, rates[name]), name)
+        current = wire_number(rates[name], name)
         if (abs(base_current - base_canonical) <= TOLERANCE * max(1.0, abs(base_canonical))
                 or abs(current - new_canonical) <= TOLERANCE * max(1.0, abs(new_canonical))):
             rates.pop(name)
@@ -317,8 +352,8 @@ def _strip_derived_instruction_rates(
 
 
 def _derive_single_device(
-    device: dict[str, Any],
-    base_die: Any,
+    device: JsonObject,
+    base_die: Device,
     *,
     device_index: int,
     arch_family: str,
@@ -328,34 +363,34 @@ def _derive_single_device(
     new_aiv: int,
     s_c: float,
     s_v: float,
-    memory_bytes: int | None,
+    memory_bytes: _EfficiencyInput,
     raw_peak: float | None,
     die_hbm_peak: float,
     record_hbm_assumptions: bool,
-    hbm_efficiency: Any,
+    hbm_efficiency: _EfficiencyInput,
     hbm_eta: float,
-    mte2_efficiency: Any,
+    mte2_efficiency: _EfficiencyInput,
     mte2_eta: float,
     ceiling: float | None,
     assumptions: dict[str, str],
 ) -> None:
     """Apply scaled core, buffer, peak, HBM/MTE2 rate and cacheline derivation to one die."""
-    dev_aic = int(device.get("compute_units", 1) or 1)
-    dev_aiv = int((device.get("resource_units") or {}).get("vector", dev_aic))
+    dev_aic = wire_integer(device.get("compute_units", 1) or 1, "compute_units")
+    dev_aiv = wire_integer(_device_section(device, "resource_units").get("vector", dev_aic), "vector")
     device["compute_units"] = new_aic if core_override else dev_aic
-    units = _scale_owner_units(dict(device.get("resource_units", {})), s_c, s_v)
+    units = _scale_owner_units(_device_section(device, "resource_units"), s_c, s_v)
     units["vector"] = new_aiv if core_override else dev_aiv
-    device["buffer_units"] = _scale_buffer_units(device.get("buffer_units", {}), s_c, s_v)
+    device["buffer_units"] = _scale_buffer_units(_device_section(device, "buffer_units"), s_c, s_v)
 
-    aliases = dict(device.get("compute_peak_aliases", {}))
+    aliases = _device_section(device, "compute_peak_aliases")
     alias_keys = set(aliases)
-    peaks = {
-        name: (float(value) * s_c if name not in alias_keys else float(value))
-        for name, value in device.get("compute_peaks", {}).items()
+    peaks: JsonObject = {
+        name: wire_number(value, name) * (s_c if name not in alias_keys else 1.0)
+        for name, value in _device_section(device, "compute_peaks").items()
     }
-    for name, target in list(aliases.items()):
-        if target in peaks:
-            peaks[name] = peaks[target]
+    for name, alias_target in aliases.items():
+        if isinstance(alias_target, str) and alias_target in peaks:
+            peaks[name] = peaks[alias_target]
     if arch_family == A5_FAMILY and MXFP4_ALIAS not in peaks and MXFP4_ALIAS not in aliases:
         target = FP8_E4M3 if FP8_E4M3 in peaks else (FP8_GENERIC if FP8_GENERIC in peaks else None)
         if target is not None:
@@ -366,7 +401,7 @@ def _derive_single_device(
     device["compute_peaks"] = peaks
 
     base_rates = dict(base_die.rates)
-    rates = _scale_rates(dict(device.get("rates", {})), s_c, s_v)
+    rates = _scale_rates(_device_section(device, "rates"), s_c, s_v)
     if memory_bytes is not None:
         device["memory_bytes"] = _positive_count(memory_bytes, "hardware_derivation_memory_invalid")
     if raw_peak is not None:
@@ -393,12 +428,16 @@ def _derive_single_device(
     if mte2_efficiency is not None:
         for name in ("mte2_aic", "mte2_aiv", "mte2"):
             if name in rates:
-                rates[name] = float(rates[name]) * mte2_eta
+                rates[name] = wire_number(rates[name], name) * mte2_eta
     if ceiling is not None:
-        rates = apply_mte2_ceiling(rates, ceiling)
+        split_rates: dict[str, float] = {
+            name: wire_number(rates[name], name)
+            for name in ("mte2", "mte2_aic", "mte2_aiv") if name in rates
+        }
+        rates.update(apply_mte2_ceiling(split_rates, ceiling))
         assumptions["derivation.mte2_ceiling_bytes_per_s"] = repr(ceiling)
     if "mte2_aic" in rates and "mte2_aiv" in rates:
-        split_min = min(float(rates["mte2_aic"]), float(rates["mte2_aiv"]))
+        split_min = min(wire_number(rates["mte2_aic"], "mte2_aic"), wire_number(rates["mte2_aiv"], "mte2_aiv"))
         if "mte2" not in base_rates or math.isclose(
             float(base_rates["mte2"]),
             min(float(base_rates.get("mte2_aic", float("inf"))),
@@ -406,38 +445,41 @@ def _derive_single_device(
         ):
             rates["mte2"] = split_min
         else:
-            rates["mte2"] = min(float(rates["mte2"]), split_min)
+            rates["mte2"] = min(wire_number(rates["mte2"], "mte2"), split_min)
 
-    hbm_scale = float(rates["hbm"]) / float(base_rates["hbm"])
-    for name, mode in device.get("service_modes", {}).items():
+    hbm_scale = wire_number(rates["hbm"], "hbm") / float(base_rates["hbm"])
+    service_modes = _device_section(device, "service_modes")
+    for name, raw_mode in service_modes.items():
+        mode = wire_mapping(raw_mode, f"hardware_derivation_invalid_service_mode:{name}")
         resource = mode.get("resource")
-        if mode.get("rate") is None:
+        if "rate" not in mode:
             continue
+        rate = wire_number(mode["rate"], name)
         if resource == "hbm":
-            mode["rate"] = float(mode["rate"]) * hbm_scale
+            mode["rate"] = rate * hbm_scale
         elif name in DRAM_BOUND_MODES:
-            scaled = float(mode["rate"]) * hbm_scale
-            if resource in rates:
-                scaled = min(scaled, float(rates[resource]))
+            scaled = rate * hbm_scale
+            if isinstance(resource, str) and resource in rates:
+                scaled = min(scaled, wire_number(rates[resource], resource))
             mode["rate"] = scaled
-        elif resource in ("mte2_aic", "mte2_aiv", "mte2") and resource in rates and resource in base_rates:
-            mode["rate"] = float(mode["rate"]) * (float(rates[resource]) / float(base_rates[resource]))
+        elif isinstance(resource, str) and resource in ("mte2_aic", "mte2_aiv", "mte2") and resource in rates and resource in base_rates:
+            mode["rate"] = rate * (wire_number(rates[resource], resource) / float(base_rates[resource]))
         elif resource in AIC_RATE_KEYS:
-            mode["rate"] = float(mode["rate"]) * s_c
+            mode["rate"] = rate * s_c
         elif resource in AIV_RATE_KEYS:
-            mode["rate"] = float(mode["rate"]) * s_v
+            mode["rate"] = rate * s_v
 
-    services = (device.get("compute_arch") or {}).get("instruction_services") or {}
+    services = _device_section(_device_section(device, "compute_arch"), "instruction_services")
     cacheline = services.get(HBM_CACHELINE_SERVICE)
     if isinstance(cacheline, dict) and cacheline.get("clock_hz") is None:
         if HBM_CACHELINE_SERVICE not in base_die.instruction_unit_overrides:
             units.pop(HBM_CACHELINE_SERVICE, None)
-        owners = max(1, int(units.get(HBM_CACHELINE_SERVICE, units.get("vector", new_aiv))))
-        cacheline["per_owner_rate"] = float(rates["hbm"]) / (HBM_CACHELINE_BYTES * owners)
+        owners = max(1, wire_integer(units.get(HBM_CACHELINE_SERVICE, units.get("vector", new_aiv)), HBM_CACHELINE_SERVICE))
+        cacheline["per_owner_rate"] = wire_number(rates["hbm"], "hbm") / (HBM_CACHELINE_BYTES * owners)
         if HBM_CACHELINE_SERVICE not in base_die.linked_rate_overrides:
             rates.pop(HBM_CACHELINE_SERVICE, None)
             assumptions[f"derivation.recomputed_service.{HBM_CACHELINE_SERVICE}"] = "from_owner_supply"
-        cacheline_mode = (device.get("service_modes") or {}).get(HBM_CACHELINE_SERVICE)
+        cacheline_mode = service_modes.get(HBM_CACHELINE_SERVICE)
         if isinstance(cacheline_mode, dict) and HBM_CACHELINE_SERVICE not in base_die.instruction_mode_overrides:
             cacheline_mode.pop("rate", None)
     device["resource_units"] = units
@@ -450,7 +492,7 @@ def _derive_single_device(
 
 
 def derive_hardware_sku(
-    base: Hardware | Mapping[str, Any] | str, *, sku: str,
+    base: Hardware | Mapping[str, JsonValue] | str, *, sku: str,
     aic_count: int | None = None, aiv_count: int | None = None,
     memory_bytes: int | None = None,
     hbm_peak_bytes_per_s: float | None = None,
@@ -460,6 +502,24 @@ def derive_hardware_sku(
     collective_protocols: Mapping[str, str] | None = None,
 ) -> Hardware:
     """Derive one immutable SKU declaration from ``base``."""
+    return _derive_hardware_sku(
+        base, sku=sku, aic_count=aic_count, aiv_count=aiv_count,
+        memory_bytes=memory_bytes, hbm_peak_bytes_per_s=hbm_peak_bytes_per_s,
+        hbm_efficiency=hbm_efficiency, mte2_ceiling_bytes_per_s=mte2_ceiling_bytes_per_s,
+        mte2_efficiency=mte2_efficiency, collective_protocols=collective_protocols,
+    )
+
+
+def _derive_hardware_sku(
+    base: Hardware | Mapping[str, JsonValue] | str, *, sku: str,
+    aic_count: _EfficiencyInput, aiv_count: _EfficiencyInput,
+    memory_bytes: _EfficiencyInput,
+    hbm_peak_bytes_per_s: _EfficiencyInput,
+    hbm_efficiency: _EfficiencyInput,
+    mte2_ceiling_bytes_per_s: _EfficiencyInput,
+    mte2_efficiency: _EfficiencyInput,
+    collective_protocols: Mapping[str, str] | None = None,
+) -> Hardware:
     if not isinstance(sku, str) or not sku.strip():
         raise ModelingError("hardware_derivation_sku_required")
     base_hardware = _load_base(base)
@@ -468,10 +528,12 @@ def derive_hardware_sku(
     if (aic_count is not None or aiv_count is not None) and not base_hardware.homogeneous:
         raise ModelingError("hardware_derivation_requires_per_device_core_mapping")
     data = base_hardware.to_dict()
-    devices = list(data.get("devices", ()))
+    raw_devices = data["devices"]
+    assert isinstance(raw_devices, list)
+    devices = [wire_mapping(device, "hardware_derivation_invalid_device") for device in raw_devices]
     core_override = aic_count is not None or aiv_count is not None
-    base_aic = int(devices[0].get("compute_units", 1) or 1)
-    base_aiv = int((devices[0].get("resource_units") or {}).get("vector", base_aic))
+    base_aic = wire_integer(devices[0].get("compute_units", 1) or 1, "compute_units")
+    base_aiv = wire_integer(_device_section(devices[0], "resource_units").get("vector", base_aic), "vector")
     new_aic = base_aic if aic_count is None else _positive_count(
         aic_count, "hardware_derivation_aic_count_invalid")
     s_c = float(new_aic) / float(base_aic) if core_override else 1.0
@@ -481,7 +543,7 @@ def derive_hardware_sku(
     else:
         new_aiv = _positive_count(aiv_count, "hardware_derivation_aiv_count_invalid")
     s_v = float(new_aiv) / float(base_aiv) if core_override else 1.0
-    base_assumptions: dict[str, str] = dict(data.get("assumptions", {}))
+    base_assumptions: dict[str, str] = dict(base_hardware.assumptions)
     assumptions: dict[str, str] = dict(base_assumptions)
     assumptions.update({
         "derivation.base": base_hardware.sku or base_hardware.name,
@@ -502,7 +564,7 @@ def derive_hardware_sku(
             raw_peak if raw_peak is not None
             else _base_die_hbm_peak(device, base_assumptions, device_index=device_index)
         )
-        die_aic = new_aic if core_override else int(device.get("compute_units", 1) or 1)
+        die_aic = new_aic if core_override else wire_integer(device.get("compute_units", 1) or 1, "compute_units")
         hbm_eta, hbm_provenance = _resolve_efficiency(
             hbm_efficiency, axis_hint=AXIS_HBM_PEAK, aic_count=die_aic,
             hbm_peak=die_hbm_peak)
@@ -540,21 +602,49 @@ def derive_hardware_sku(
     data["name"] = sku
     data["sku"] = sku
     data["hardware_key"] = sku
-    data["assumptions"] = assumptions
+    data["assumptions"] = dict(assumptions)
     if collective_protocols is not None:
         data["collective_protocols"] = dict(collective_protocols)
     return parse_hardware(data)
 
 
-def derived_machine(machine: Any, overrides: Mapping[str, Any]) -> Any:
-    """Apply only explicitly declared hardware overrides to a base machine.
+_Machine: TypeAlias = Hardware | Mapping[str, JsonValue] | str
 
-    An omitted field keeps the parsed machine declaration.  A nonempty scalar
-    override set derives one new immutable ``Hardware``; it never installs a
-    registry entry or mutates the caller's machine.
-    """
-    kwargs = {key: overrides[key] for key in HARDWARE_KEYS if key in overrides}
-    if not kwargs:
+
+@overload
+def derived_machine(machine: Hardware, overrides: Mapping[str, _EfficiencyInput]) -> Hardware: ...
+
+
+@overload
+def derived_machine(machine: _Machine, overrides: Mapping[str, _EfficiencyInput]) -> _Machine: ...
+
+
+def derived_machine(machine: _Machine, overrides: Mapping[str, _EfficiencyInput]) -> _Machine:
+    """Apply explicitly declared overrides without mutating the base machine."""
+    if not any(key in overrides for key in HARDWARE_KEYS):
         return machine
-    sku = str(overrides.get("sku") or getattr(machine, "sku", "") or DEFAULT_SKU)
-    return derive_hardware_sku(machine, sku=sku, **kwargs)
+    sku = str(overrides.get("sku") or _machine_sku(machine) or DEFAULT_SKU)
+    return _derive_hardware_sku(
+        machine, sku=sku,
+        aic_count=overrides.get("aic_count"),
+        aiv_count=overrides.get("aiv_count"),
+        memory_bytes=overrides.get("memory_bytes"),
+        hbm_peak_bytes_per_s=overrides.get("hbm_peak_bytes_per_s"),
+        hbm_efficiency=overrides.get("hbm_efficiency"),
+        mte2_ceiling_bytes_per_s=overrides.get("mte2_ceiling_bytes_per_s"),
+        mte2_efficiency=overrides.get("mte2_efficiency"),
+    )
+
+
+@runtime_checkable
+class _NamedMachine(Protocol):
+    @property
+    def sku(self) -> str: ...
+
+
+def _machine_sku(machine: _Machine) -> str:
+    match machine:
+        case _NamedMachine(sku=sku):
+            return sku
+        case _:
+            return ""

@@ -46,6 +46,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from mindie_agent.contracts.ascend_identity import detect_chip_family
 from mindie_agent.core.cli_kit import AgentArgumentParser, emit_raw_json
 from mindie_agent.core.io import atomic_write_text
 from mindie_agent.profiler.bench.profiles import profile_section as _bench_profile_section
@@ -73,9 +74,14 @@ from mindie_agent.profiler.sources.values import (
 from .fabric_probe_fit import (
     PROFILE_SCHEMA,
     fit_calibrated_fabric_profile,
+    fit_p18_hccl_curves,
     parse_fabric_probe_samples,
 )
-from .fabric_probe_supervisor import render_fabric_probe_script, supervise_probe_processes
+from .fabric_probe_supervisor import (
+    render_fabric_probe_script,
+    run_live_hccl_probe,
+    supervise_probe_processes,
+)
 from .subgraph_runtime import bench_advance, bench_progress, bench_stage
 
 _HELDOUT_FABRIC_BYTES = frozenset(int(v) for v in _bench_profile_section("sku_microbench")["heldout_fabric_bytes"])
@@ -96,7 +102,10 @@ PLAN_SCHEMA = "mindie-fabric-probe-plan/3"
 DEFAULT_SIZES = tuple(2 ** int(exp) for exp in _DEFAULTS["size_exponents"])
 DEFAULT_OPS = ("all_reduce", "all_gather", "reduce_scatter", "all_to_all", "send_recv")
 ALL_TO_ALL_V = "all_to_all_v"
-SUPPORTED_OPS = DEFAULT_OPS + (ALL_TO_ALL_V,)
+LOCAL_COPY = "tensor_copy"
+SUPPORTED_OPS = DEFAULT_OPS + (ALL_TO_ALL_V, LOCAL_COPY)
+_LOCAL_ROUTE = "local_memory"
+_A2_PLACEMENT = "a2_hccs_8p_mesh"
 SMALL_COLLECTIVE_BYTES = int(_DEFAULTS["small_collective_bytes"])
 DEVICE_TIMING_MODES = ("eager", "stream_saturated")
 BLOCKER_TARGET_MS = float(_DEFAULTS["blocker_target_ms"])
@@ -108,6 +117,10 @@ MAX_TIERS = int(_DEFAULTS["max_tiers"])
 
 ROUTE_CLASSES: dict[str, dict[str, Any]] = {
     str(name): dict(entry) for name, entry in _PRESETS["route_classes"].items()
+}
+ROUTE_CLASSES[_LOCAL_ROUTE] = {
+    "hops": 0, "rails": 1, "link": "hbm", "protocol": "device_copy",
+    "alpha_us": 0.0, "beta_ns_per_byte": 0.0,
 }
 PLACEMENT_PRESETS: dict[str, dict[str, Any]] = {
     str(name): dict(entry) for name, entry in _PRESETS["placement_presets"].items()
@@ -174,6 +187,8 @@ def _default_topology(
     world_size: int, ranks_per_node: int, dies_per_package: int, nodes: int
 ) -> list[dict[str, Any]]:
     tiers, ranks = [], list(range(world_size))
+    if world_size == 1:
+        tiers.append({"tier": _LOCAL_ROUTE, "ranks": ranks, "available": True})
     if dies_per_package >= 2 and world_size >= 2:
         tiers.append({"tier": "intra_package_die", "ranks": [0, 1], "available": True})
     if ranks_per_node >= 2:
@@ -214,7 +229,8 @@ def _explicit_topology(topology: Any, world_size: int) -> list[dict[str, Any]]:
         tiers.append({
             "tier": name, "ranks": ranks, **route, "pairs": pairs, "pair_rounds": rounds,
             "rail_pairs": bool(item.get("rail_pairs", False)),
-            "available": len(ranks) >= 2 and bool(item.get("available", True)),
+            "available": len(ranks) >= (1 if name == _LOCAL_ROUTE else 2)
+            and bool(item.get("available", True)),
         })
     return tiers
 
@@ -272,13 +288,15 @@ def _resolve_placement(
 
     def pick(value: Any, key: str, default: int) -> int:
         return (
-            int(value)
+            value
             if value is not None
             else (int(preset[key]) if preset is not None else default)
         )
 
     world = pick(world_size, "world_size", _DEFAULT_WORLD)
-    per_node = pick(ranks_per_node, "ranks_per_node", _DEFAULT_PER_NODE)
+    bounded_count(world, "world_size", 1, _MAX_WORLD)
+    per_node = pick(ranks_per_node, "ranks_per_node", min(world, _DEFAULT_PER_NODE))
+    bounded_count(per_node, "ranks_per_node", 1, _MAX_WORLD)
     dies = pick(dies_per_package, "dies_per_package", _DEFAULT_DIES)
     node_count = (
         pick(nodes, "nodes", 1)
@@ -301,6 +319,23 @@ def _timing_modes(size: int, requested: Any) -> list[str]:
     return modes
 
 
+def _hccl_driver_caps(sku: str | None, driver_version: str | None) -> dict[str, int]:
+    from .l0_presets import evaluate_hardware_guards
+
+    affected_driver = "25.6.rc1"
+    if not ((sku is not None and (sku.upper() == "A5" or detect_chip_family(sku) == "A5"))
+            or (driver_version is not None and affected_driver in driver_version)):
+        return {}
+    caps = {
+        op: guard.max_bytes
+        for op in ("reduce_scatter", "all_gather")
+        for guard in evaluate_hardware_guards("A5", op, driver_version=affected_driver)
+        if guard.max_bytes is not None
+    }
+    caps.update(all_to_all=64 * 1024 * 1024, all_to_all_v=64 * 1024 * 1024)
+    return caps
+
+
 def build_fabric_probe_plan(
     *,
     world_size: int | None = None,
@@ -314,13 +349,20 @@ def build_fabric_probe_plan(
     dies_per_package: int | None = None,
     nodes: int | None = None,
     placement: str | None = None,
+    sku: str | None = None,
     timing_modes: tuple[str, ...] | list[str] | None = None,
     allowed_phy_ids: Sequence[int] | None = None,
     run_id: str | None = None,
+    aicpu_isolation: bool = False,
+    driver_version: str | None = None,
 ) -> dict[str, Any]:
     """Admit affordable HCCL probe work across declared or derived fabric tiers."""
     if topology is not None:
         topology = bounded_mapping(topology, "topology")
+    if (placement is None and topology is None and sku and detect_chip_family(sku) == "A2"
+            and nodes in (None, 1) and world_size in (None, PLACEMENT_PRESETS[_A2_PLACEMENT]["world_size"])
+            and ranks_per_node in (None, PLACEMENT_PRESETS[_A2_PLACEMENT]["ranks_per_node"])):
+        placement = _A2_PLACEMENT
     run_id = str(run_id or os.environ.get("MINDIE_PROBE_RUN_ID") or "")
     phy_ids = None
     if allowed_phy_ids is not None:
@@ -331,10 +373,10 @@ def build_fabric_probe_plan(
     world_size, ranks_per_node, dies_per_package, nodes, preset = _resolve_placement(
         world_size, ranks_per_node, dies_per_package, nodes, placement
     )
-    bounded_count(world_size, "world_size", 2, _MAX_WORLD)
-    bounded_count(ranks_per_node, "ranks_per_node", 1, _MAX_WORLD)
     bounded_count(dies_per_package, "dies_per_package", 1, _MAX_WORLD)
     bounded_count(nodes, "nodes", 1, _MAX_WORLD)
+    if not (nodes - 1) * ranks_per_node < world_size <= nodes * ranks_per_node:
+        raise ProfilerUsageError("fabric probe rank count does not match node placement")
     bounded_count(warmup, "warmup")
     bounded_count(iterations, "iterations", 1)
     duration_s = _finite(duration_s)
@@ -346,10 +388,15 @@ def build_fabric_probe_plan(
     })
     if not size_list:
         raise ProfilerUsageError("fabric probe needs at least one size >= 4 KiB")
-    op_list = list(bounded_sequence(DEFAULT_OPS if ops is None else ops, "ops", len(SUPPORTED_OPS)))
+    default_ops = (LOCAL_COPY,) if world_size == 1 else ("all_reduce",) if world_size == 2 and topology is None else DEFAULT_OPS
+    op_list = list(bounded_sequence(default_ops if ops is None else ops, "ops", len(SUPPORTED_OPS)))
+    caps = _hccl_driver_caps(sku, driver_version)
+    applied_caps = {op: caps[op] for op in op_list if op in caps}
     unknown = [op for op in op_list if op not in SUPPORTED_OPS]
     if unknown:
         raise ProfilerUsageError(f"unknown probe operations: {unknown}")
+    if len(set(op_list)) != len(op_list):
+        raise ProfilerUsageError("fabric probe operations must be unique")
     if ALL_TO_ALL_V in op_list:
         misaligned = [s for s in size_list if s % ALL_TO_ALL_V_ELEMENT_BYTES != 0]
         if misaligned:
@@ -366,8 +413,9 @@ def build_fabric_probe_plan(
     if any(op in {"all_gather", "reduce_scatter", "all_to_all", ALL_TO_ALL_V} for op in op_list):
         factor = 2 if ALL_TO_ALL_V in op_list else 1
         for tier in tiers:
-            bounded_count(max(size_list) * len(tier["ranks"]) * factor, "group buffer bytes",
-                          0, _MAX_GROUP_BUF)
+            for op in set(op_list) & {"all_gather", "reduce_scatter", "all_to_all", ALL_TO_ALL_V}:
+                max_size = max((size for size in size_list if op not in caps or size <= caps[op]), default=0)
+                bounded_count(max_size * len(tier["ranks"]) * factor, "group buffer bytes", 0, _MAX_GROUP_BUF)
     cleanup_s = min(_CLEANUP_MAX_S, max(_CLEANUP_MIN_S, duration_s * _CLEANUP_FRAC))
     measurement_s = max(0.0, duration_s - cleanup_s)
     init_s = INIT_OVERHEAD_US / 1_000_000.0
@@ -389,14 +437,21 @@ def build_fabric_probe_plan(
                                      "status": "unavailable"}
             continue
         for op in op_list:
+            if (op == LOCAL_COPY) != (tier["route"] == _LOCAL_ROUTE):
+                unmeasured.append({"tier": tier["tier"], "op": op, "reason": "incompatible_tier"})
+                continue
             pairs = tier.get("pairs") or _pairs(tier["ranks"])
             participants = len(pairs) * 2 if op == "send_recv" else len(tier["ranks"])
-            if participants < 2:
+            if participants < (1 if op == LOCAL_COPY else 2):
                 unmeasured.append(
                     {"tier": tier["tier"], "op": op, "reason": "insufficient_participants"}
                 )
                 continue
             for size in size_list:
+                if op in caps and size > caps[op]:
+                    unmeasured.append({"tier": tier["tier"], "op": op, "bytes": size,
+                                       "reason": "driver_size_cap", "max_bytes": caps[op]})
+                    continue
                 if op == "all_to_all" and max(1, int(size) // FP32_ELEMENT_BYTES) % len(tier["ranks"]) != 0:
                     unmeasured.append({"tier": tier["tier"], "op": op, "bytes": size,
                                        "reason": "indivisible_group_payload"})
@@ -498,10 +553,12 @@ def build_fabric_probe_plan(
             preset_meta["channel_semantics"] = preset["channel_semantics"]
         if preset and preset.get("legacy_alias_for"):
             preset_meta["legacy_alias_for"] = preset["legacy_alias_for"]
-    seed = [
+    seed: list[Any] = [
         placement, world_size, ranks_per_node, nodes, duration_s, size_list, op_list,
         [(tier["tier"], tier["ranks"]) for tier in tiers],
     ]
+    if applied_caps or aicpu_isolation or driver_version is not None:
+        seed.append((applied_caps, aicpu_isolation, driver_version))
     # Plan v3 IDs also serve as default run IDs. Preserve the original seed bytes.
     plan_id = "fabric-probe-" + hashlib.sha256(json.dumps(seed).encode("utf-8")).hexdigest()
     explicit_run = bool(run_id)
@@ -509,6 +566,9 @@ def build_fabric_probe_plan(
         run_id = plan_id
     return {
         "schema": PLAN_SCHEMA,
+        **({"driver_caps_applied": applied_caps} if applied_caps else {}),
+        **({"driver_version": driver_version} if driver_version is not None else {}),
+        **({"aicpu_isolation": True, "aic_metrics": "PipeUtilization"} if aicpu_isolation else {}),
         "run_id": run_id,
         "explicit_run_id": explicit_run,
         "plan_id": plan_id,
@@ -633,20 +693,22 @@ def validate_plan(plan: Mapping[str, Any]) -> dict[str, Any]:
     for field in ("world_size", "sizes_bytes", "ops", "tiers", "admitted"):
         if field not in plan:
             raise ProfilerUsageError(f"plan missing {field}")
-    world = bounded_count(plan["world_size"], "world_size", 2, _MAX_WORLD)
+    world = bounded_count(plan["world_size"], "world_size", 1, _MAX_WORLD)
     for field in ("ranks_per_node", "dies_per_package", "nodes"):
         bounded_count(plan.get(field, 1), field, 1, _MAX_WORLD)
     bounded_count(plan.get("warmup", 0), "warmup")
     bounded_count(plan.get("max_iterations", 1), "max_iterations", 1)
     for size in bounded_sequence(plan["sizes_bytes"], "sizes", _MAX_SIZES):
         bounded_count(size, "size bytes", _MIN_SIZE, _MAX_SIZE)
-    if any(
-        str(op) not in SUPPORTED_OPS
-        for op in bounded_sequence(plan["ops"], "ops", len(SUPPORTED_OPS))
-    ):
+    ops = bounded_sequence(plan["ops"], "ops", len(SUPPORTED_OPS))
+    if any(str(op) not in SUPPORTED_OPS for op in ops):
         raise ProfilerUsageError("plan contains an unsupported probe operation")
+    if len(set(ops)) != len(ops):
+        raise ProfilerUsageError("fabric probe operations must be unique")
     tiers = _explicit_topology({"tiers": plan["tiers"]}, world)
-    for tier, normalized in zip(plan["tiers"], tiers, strict=False):
+    if len(plan["tiers"]) != len(tiers):
+        raise ValueError("probe plan and normalized topology tier counts differ")
+    for tier, normalized in zip(plan["tiers"], tiers, strict=True):
         group = bounded_count(
             tier.get("group_size", len(normalized["ranks"])), "group_size", 0, world
         )
@@ -681,6 +743,8 @@ def validate_plan(plan: Mapping[str, Any]) -> dict[str, Any]:
     for value in plan.get("allowed_phy_ids") or ():
         bounded_count(value, "allowed physical id", 0, _MAX_RANK)
     for item in bounded_sequence(plan["admitted"], "admitted", _MAX_ADMITTED):
+        if item.get("op") == LOCAL_COPY and (world != 1 or item.get("tier") != _LOCAL_ROUTE):
+            raise ProfilerUsageError("local memory copy requires a single-rank local tier")
         bounded_count(item.get("iterations", 0), "iterations")
         bounded_count(item.get("warmup", plan.get("warmup", 0)), "warmup")
         bounded_count(item.get("bytes"), "size bytes", _MIN_SIZE, _MAX_SIZE)
@@ -760,6 +824,7 @@ def fabric_plan_to_bench_plan_v2(
     reverse_index: dict[str, list[dict[str, Any]]] = {}
     seen_keys: set[tuple[str, str, str]] = set()
     seq = 0
+    stage = "s0_local" if validated["world_size"] == 1 else "s1_joint"
     for item in validated.get("admitted") or ():
         tier = tiers_by_name.get(str(item["tier"]))
         if tier is None:
@@ -772,7 +837,10 @@ def fabric_plan_to_bench_plan_v2(
         route = str(tier["route"])
         link_tier = _fabric_link_tier(route)
         algo = "ring" if "ring" in route else "mesh" if "mesh" in route else "direct"
-        upstream_abi = _FABRIC_UPSTREAM_ABI.get(op, f"hccl{op}")
+        local = op == LOCAL_COPY
+        kind = "operator" if local else "collective"
+        abi_backend = "cann_aclnn" if local else "hccl_mc2"
+        upstream_abi = "aclnnInplaceCopy" if local else _FABRIC_UPSTREAM_ABI[op]
         pairs = [[int(p[0]), int(p[1])] for p in (tier.get("pairs") or ())]
         pair_rounds = [
             [[int(p[0]), int(p[1])] for p in rnd]
@@ -780,6 +848,9 @@ def fabric_plan_to_bench_plan_v2(
         ]
         in_bytes = size * len(ranks) if op == "reduce_scatter" else size
         out_bytes = size * len(ranks) if op == "all_gather" else size
+        shape = {"bytes": size, "group_size": len(ranks), "input_bytes": in_bytes, "output_bytes": out_bytes}
+        if local:
+            shape.update(tokens=1, width=size // FP32_ELEMENT_BYTES)
         warmup_count = int(item.get("warmup", validated.get("warmup", 0)))
         iter_count = max(1, int(item.get("iterations", validated.get("iterations", 1))))
         for mode in modes:
@@ -811,18 +882,13 @@ def fabric_plan_to_bench_plan_v2(
                         op_attrs["pair_rounds"] = pair_rounds
                 key = normalize_canonical_key({
                     "sig_version": 2,
-                    "kind": "collective",
+                    "kind": kind,
                     "sku": resolved_sku,
                     "soc_arch": resolved_arch,
-                    "abi_backend": "hccl_mc2",
+                    "abi_backend": abi_backend,
                     "upstream_abi": upstream_abi,
                     "bench_builder": op,
-                    "canonical_shapes": {
-                        "bytes": size,
-                        "group_size": len(ranks),
-                        "input_bytes": in_bytes,
-                        "output_bytes": out_bytes,
-                    },
+                    "canonical_shapes": shape,
                     "strides": {},
                     "storage_offsets": {},
                     "dtypes": {"input": "fp32", "output": "fp32"},
@@ -840,9 +906,9 @@ def fabric_plan_to_bench_plan_v2(
                     "residency": residency,
                     "quant_meta": {},
                     "op_attrs": op_attrs,
-                    "ordered_rank_placement": ranks,
-                    "link_tiers": [link_tier],
-                    "collective_algorithm": algo,
+                    "ordered_rank_placement": None if local else ranks,
+                    "link_tiers": None if local else [link_tier],
+                    "collective_algorithm": None if local else algo,
                     "split_sizes": splits,
                     "timed_nodes": None,
                     "edges": None,
@@ -856,19 +922,14 @@ def fabric_plan_to_bench_plan_v2(
                 seq += 1
                 node: dict[str, Any] = {
                     "node_id": "n0",
-                    "kind": "collective",
+                    "kind": kind,
                     "builder": op,
                     "op": op,
                     "upstream_abi": upstream_abi,
-                    "abi_backend": "hccl_mc2",
+                    "abi_backend": abi_backend,
                     "dtype": "fp32",
                     "layout": "ND",
-                    "shape": {
-                        "bytes": size,
-                        "group_size": len(ranks),
-                        "input_bytes": in_bytes,
-                        "output_bytes": out_bytes,
-                    },
+                    "shape": shape,
                     "group": str(tier["tier"]),
                     "route": route,
                     "group_ranks": ranks,
@@ -892,12 +953,12 @@ def fabric_plan_to_bench_plan_v2(
                     "case_id": case_id,
                     "canonical_key_digest": digest,
                     "canonical_key": key,
-                    "kind": "collective",
+                    "kind": kind,
                     "level": "L1",
                     "boundary": "device_kernel",
                     "split": "heldout" if size in _HELDOUT_FABRIC_BYTES else "train",
                     "phase": "fabric",
-                    "stage": "s1_joint",
+                    "stage": stage,
                     "capture_mode": key["capture_mode"],
                     "timing_mode": str(mode),
                     "warmup": warmup_count,
@@ -906,6 +967,7 @@ def fabric_plan_to_bench_plan_v2(
                     "clock_operator": "elapsed_span",
                     "work_flops": 0,
                     "work_bytes": size,
+                    "link_payload_bytes": size,
                     "input_bytes": in_bytes,
                     "output_bytes": out_bytes,
                     "group": str(tier["tier"]),
@@ -921,7 +983,7 @@ def fabric_plan_to_bench_plan_v2(
                     "identities": {},
                 })
                 reverse_index[case_id] = []
-    budget_s = float((validated.get("deadline") or {}).get("budget_s") or validated.get("duration_s") or 0.0)
+    budget_s = float(validated["budget_s"])
     return seal_payload(
         {
             "schema": PLAN_V2_SCHEMA,
@@ -929,7 +991,7 @@ def fabric_plan_to_bench_plan_v2(
             "plan_kind": "fabric_tier",
             "sku": resolved_sku,
             "soc_arch": resolved_arch,
-            "stage": "s1_joint",
+            "stage": stage,
             "cache_partition": str(cache_partition),
             "world_size": int(validated["world_size"]),
             "budget_s": budget_s,
@@ -1048,6 +1110,7 @@ def build_fabric_probe_plan_from_args(args: argparse.Namespace) -> dict[str, Any
         duration_s=args.duration_s,
         topology=topology,
         placement=args.placement,
+        sku=args.sku,
         dies_per_package=args.dies_per_package,
         nodes=args.nodes,
         ops=args.ops,
@@ -1055,11 +1118,13 @@ def build_fabric_probe_plan_from_args(args: argparse.Namespace) -> dict[str, Any
         allowed_phy_ids=phy_ids,
         warmup=args.warmup,
         iterations=args.iterations,
-        run_id=getattr(args, "run_id", None),
+        run_id=vars(args).get("run_id"),
+        aicpu_isolation=vars(args).get("aicpu") is True,
+        driver_version=vars(args).get("driver_version"),
     )
 
 
-def main(argv: list[str] | None = None) -> int:
+def build_fabric_probe_parser() -> AgentArgumentParser:
     parser = AgentArgumentParser(
         prog="mindie-profiler fabric-probe", allow_abbrev=False,
         description="Plan, emit, or fit bounded multi-tier HCCL fabric sweeps.",
@@ -1077,14 +1142,58 @@ def main(argv: list[str] | None = None) -> int:
         "--campaign-dir", "--emit-bench-plan", "--sku", "--master-addr",
     ):
         parser.add_argument(flag, default=None)
+    parser.add_argument(
+        "--world-sizes",
+        default=None,
+        help="comma-separated multi-rank world sizes to sweep (e.g. 2,4,8)",
+    )
+    parser.add_argument(
+        "--output-dir",
+        default=None,
+        help="directory for live HCCL probe artifacts, kernel_details.csv, and receipts",
+    )
+    parser.add_argument(
+        "--driver-version",
+        default=None,
+        help="declared HDK driver version for hardware capability caps (e.g. 25.6.rc1)",
+    )
     parser.add_argument("--nnodes", type=int, default=None)
     parser.add_argument("--node-rank", type=int, default=None)
     parser.add_argument("--master-port", type=int, default=None)
+    parser.add_argument(
+        "--aicpu",
+        action="store_true",
+        help="enable AICPU launch-overhead isolation and PipeUtilization profiling for P18 sweeps",
+    )
+    parser.add_argument(
+        "--fit-p18",
+        action="store_true",
+        help="compute P18 collective startup alpha_us, aicpu_launch_us, and algbw_gbps curve fits",
+    )
+    parser.add_argument(
+        "--execute",
+        action="store_true",
+        help="execute the admitted local HCCL sweep live via torchrun on selected physical dies",
+    )
+    parser.add_argument(
+        "--require-idle-dies",
+        action="store_true",
+        help="verify npu-smi info reports no running processes on target dies before launch",
+    )
+    parser.add_argument(
+        "--emit-release-receipt",
+        action="store_true",
+        help="write atomic npu_smi_release_receipt.json after exit confirming zero residual PIDs",
+    )
     parser.add_argument("--allow-cpu-smoke", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--output", "-o", default=None)
     add_lease_arguments(parser)
-    args = parser.parse_args(list(argv or ()))
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_fabric_probe_parser().parse_args(argv)
     try:
         lease_overlay = resolve_lease_overlay(args)
     except LeaseReceiptError as exc:
@@ -1103,7 +1212,7 @@ def main(argv: list[str] | None = None) -> int:
             args.master_port = lease_overlay["master_port"]
         if args.nodes is None and args.placement is None and lease_overlay["nnodes"] > 1:
             args.nodes = lease_overlay["nnodes"]
-    for destination in (args.output, args.plan, args.script, args.emit_bench_plan, args.campaign_dir):
+    for destination in (args.output, args.plan, args.script, args.emit_bench_plan, args.campaign_dir, args.output_dir):
         if destination:
             guard_packaged_resource_write(destination)
     with scoped_lease_env(lease_overlay):
@@ -1120,37 +1229,143 @@ def main(argv: list[str] | None = None) -> int:
             return rc
 
 
+def _fabric_world_sizes(raw: str) -> tuple[int, ...]:
+    try:
+        values = tuple(dict.fromkeys(int(token.strip()) for token in raw.split(",")))
+    except ValueError as exc:
+        raise ProfilerUsageError("--world-sizes requires comma-separated integers") from exc
+    if any(not 2 <= value <= _MAX_WORLD for value in values):
+        raise ProfilerUsageError(f"--world-sizes must be between 2 and {_MAX_WORLD}")
+    return values
+
+
+def _execute_fabric_sweep(args: argparse.Namespace, lease_overlay: Mapping[str, Any] | None) -> int:
+    if args.world_sizes is not None and args.world_size is not None:
+        raise ProfilerUsageError("use either --world-size or --world-sizes")
+    if any((args.samples, args.campaign_dir, args.emit_bench_plan, args.script)):
+        raise ProfilerUsageError("a world-size sweep cannot reuse a standalone script, samples or campaign destination")
+    if args.execute and (args.nnodes not in (None, 1) or args.nodes not in (None, 1)
+                         or args.node_rank not in (None, 0) or args.master_addr not in (None, "127.0.0.1")):
+        raise ProfilerUsageError("the live torchrun sweep is single-node and loopback-only")
+    if args.master_port is not None and not 1 <= args.master_port <= 65535:
+        raise ProfilerUsageError("fabric probe master port must be in 1..65535")
+    sizes = _fabric_world_sizes(args.world_sizes) if args.world_sizes is not None else (args.world_size,)
+    out_root = Path(args.output_dir) if args.output_dir is not None else None
+    if args.execute and not args.dry_run and out_root is None:
+        raise ProfilerUsageError("--execute requires --output-dir")
+    plans = []
+    for world in sizes:
+        altered = argparse.Namespace(**vars(args))
+        altered.world_size = world
+        if args.execute:
+            altered.nodes = 1
+            if world is None:
+                altered.world_size = _DEFAULT_WORLD
+            if altered.ranks_per_node is None:
+                altered.ranks_per_node = altered.world_size
+            if altered.ranks_per_node != altered.world_size:
+                raise ProfilerUsageError("live --ranks-per-node must match the world size")
+            if altered.ops is None:
+                altered.ops = ["all_reduce", "reduce_scatter", "all_gather", "all_to_all"]
+        plan = build_fabric_probe_plan_from_args(altered)
+        if args.execute or args.require_idle_dies or args.emit_release_receipt:
+            plan["require_idle_dies"] = args.execute or args.require_idle_dies
+            plan["emit_release_receipt"] = args.execute or args.emit_release_receipt
+        if args.fit_p18:
+            plan["fit_p18"] = True
+        if lease_overlay is not None:
+            plan["lease"] = lease_receipt_metadata(lease_overlay)
+        plans.append(plan)
+    if args.plan:
+        atomic_write_text(args.plan, json.dumps(plans[0] if len(plans) == 1 else {"plans": plans},
+                                               indent=2, sort_keys=True) + "\n")
+    results = []
+    if args.execute and not args.dry_run and out_root is not None:
+        for plan in plans:
+            directory = out_root / f"world{plan['world_size']}" if len(plans) > 1 else out_root
+            result = run_live_hccl_probe(
+                plan, output_dir=directory, sku=args.sku, driver_version=args.driver_version,
+                master_port=args.master_port, devices=args.devices,
+                require_idle_dies=plan["require_idle_dies"], emit_release_receipt=plan["emit_release_receipt"],
+            )
+            if result.get("physical_verification") is True:
+                plan["physical_verification"] = True
+                plan["topology_label"] = result["topology_label"]
+                plan["topology_source"] = result["topology_source"]
+                if "observed_links" in result:
+                    plan["observed_links"] = result["observed_links"]
+                for tier in plan.get("tiers", ()):
+                    tier["physical_verification"] = True
+                    tier["topology_label"] = result["topology_label"]
+            results.append(result)
+    status = ("ok" if all(result["status"] == "ok" for result in results) else "failed") if results else (
+        "dry_run" if args.dry_run else "admitted" if all(plan["admitted"] for plan in plans) else "unmeasured"
+    )
+    payload = {"status": status, "world_sizes": [plan["world_size"] for plan in plans],
+               "plans": plans, "results": results}
+    if args.output:
+        atomic_write_text(args.output, json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n")
+    else:
+        emit_raw_json(payload, indent=2)
+    return _EXIT_ERR if status == "failed" else 0
+
+
 def _execute_fabric_probe_cli(
     args: argparse.Namespace,
     *,
     lease_overlay: Mapping[str, Any] | None = None,
 ) -> int:
+    options = vars(args)
+    if options.get("execute") or options.get("world_sizes") is not None:
+        return _execute_fabric_sweep(args, lease_overlay)
+    if options.get("require_idle_dies") or options.get("emit_release_receipt"):
+        raise ProfilerUsageError("live die checks require --execute")
+    destinations = {}
+    for flag, value in (
+        ("--output", args.output), ("--plan", args.plan),
+        ("--script", args.script), ("--emit-bench-plan", args.emit_bench_plan),
+    ):
+        if value:
+            path = Path(value).resolve()
+            if path in destinations:
+                raise ProfilerUsageError(f"fabric probe destinations must be distinct: {destinations[path]} and {flag}")
+            destinations[path] = flag
     bench_stage("preflight", item=args.sku or "fabric")
     plan = build_fabric_probe_plan_from_args(args)
+    if args.master_port is not None and not 1 <= args.master_port <= 65535:
+        raise ProfilerUsageError("fabric probe master port must be in 1..65535")
+    nnodes = plan["nodes"] if args.nnodes is None else args.nnodes
+    node_rank = 0 if args.node_rank is None else args.node_rank
+    if nnodes != plan["nodes"] or not 0 <= node_rank < nnodes:
+        raise ProfilerUsageError("fabric probe launcher disagrees with node placement")
     bench_stage("probe_mesh", item=args.samples or args.campaign_dir or "fabric")
     if lease_overlay is not None:
         plan["lease"] = lease_receipt_metadata(lease_overlay)
-    if args.emit_bench_plan:
+    if args.campaign_dir:
+        campaign_dir = Path(args.campaign_dir)
+        if campaign_dir.exists() and not campaign_dir.is_dir():
+            raise ProfilerUsageError(f"bench_campaign_not_directory: {campaign_dir}")
+    bench_plan = None
+    if plan["admitted"] and (args.emit_bench_plan or args.campaign_dir or args.script):
         bench_plan = fabric_plan_to_bench_plan_v2(plan, sku=args.sku or "declared")
+        plan["case_count"] = len(bench_plan["cases"])
+    if args.plan:
+        atomic_write_text(args.plan, json.dumps(plan, indent=2, sort_keys=True, allow_nan=False) + "\n")
+    if args.emit_bench_plan:
+        if bench_plan is None:
+            raise ProfilerUsageError("fabric probe plan was not admitted")
         atomic_write_text(args.emit_bench_plan, json.dumps(bench_plan, indent=2, sort_keys=True, allow_nan=False) + "\n")
     if args.campaign_dir and not args.script and not args.samples:
         from mindie_agent.profiler.bench import campaign_runner
 
-        bench_plan = fabric_plan_to_bench_plan_v2(plan, sku=args.sku or "declared")
-        plan_target = Path(args.emit_bench_plan or args.plan or (Path(args.campaign_dir) / "fabric_bench_plan_v2.json"))
-        atomic_write_text(
-            plan_target,
-            json.dumps(bench_plan, indent=2, sort_keys=True, allow_nan=False) + "\n",
-        )
-        eff_nnodes = int(args.nnodes) if args.nnodes is not None else int(os.environ.get("NNODES") or 1)
-        eff_node_rank = int(args.node_rank) if args.node_rank is not None else int(os.environ.get("NODE_RANK") or 0)
+        if bench_plan is None:
+            raise ProfilerUsageError("fabric probe plan was not admitted")
         cli_argv = [
-            "--plan", str(plan_target),
             "--campaign-dir", str(args.campaign_dir),
-            "--stage", "s1_joint",
+            "--stage", bench_plan["stage"],
             "--world-size", str(int(plan["world_size"])),
-            "--nnodes", str(eff_nnodes),
-            "--node-rank", str(eff_node_rank),
+            "--nnodes", str(nnodes),
+            "--node-rank", str(node_rank),
         ]
         if args.master_addr:
             cli_argv.extend(["--master-addr", str(args.master_addr)])
@@ -1175,7 +1390,7 @@ def _execute_fabric_probe_cli(
             cli_argv.append("--dry-run")
         if args.output:
             cli_argv.extend(["--out", str(args.output)])
-        return campaign_runner.main(cli_argv)
+        return campaign_runner.run_campaign_plan_cli(bench_plan, cli_argv)
     payload: dict[str, Any] = plan
     if args.script:
         payload = emit_fabric_probe_script(
@@ -1184,25 +1399,46 @@ def _execute_fabric_probe_cli(
         if lease_overlay is not None:
             payload = {**payload, "lease": lease_receipt_metadata(lease_overlay)}
     if args.samples:
-        records = parse_fabric_probe_samples(Path(args.samples))
-        bench_advance(args.samples)
-        bench_stage("fit_topology", item=args.samples, items_total=len(records))
-        payload = fit_calibrated_fabric_profile(plan, records)
+        sample_path = Path(args.samples)
+        if options.get("fit_p18"):
+            document = load_cli_json(sample_path) if sample_path.suffix == ".json" else None
+            if isinstance(document, Mapping) and "curves" in document:
+                records = bounded_sequence(document["curves"], "P18 curves", 100_000)
+            else:
+                records = parse_fabric_probe_samples(sample_path)
+            kernel_root = Path(args.output_dir) if args.output_dir else sample_path.parent
+            csv_candidates = (
+                kernel_root / "ASCEND_PROFILER_OUTPUT" / "kernel_details.csv",
+                kernel_root / "kernel_details.csv",
+            )
+            csv_path = next((candidate for candidate in csv_candidates if candidate.is_file()), None)
+            payload = fit_p18_hccl_curves(records, kernel_csv=csv_path)
+        else:
+            records = parse_fabric_probe_samples(sample_path)
+            bench_stage("fit_topology", item=args.samples, items_total=len(records))
+            payload = fit_calibrated_fabric_profile(plan, records)
         bench_advance(args.samples, count=len(records))
         if lease_overlay is not None:
             payload = {**payload, "lease": lease_receipt_metadata(lease_overlay)}
         if args.output is None:
             emit_raw_json(dict(sorted(payload.items())), indent=2)
-            return 0 if payload["status"] == "calibrated" else _EXIT_ERR
-    if args.plan:
-        atomic_write_text(args.plan, json.dumps(plan, indent=2, sort_keys=True, allow_nan=False) + "\n")
+            successful = ("ok", "partial") if options.get("fit_p18") else ("calibrated",)
+            return 0 if payload["status"] in successful else _EXIT_ERR
+    elif (args.allow_cpu_smoke and not args.dry_run and not args.script
+          and lease_overlay is None and plan["world_size"] == 1 and plan["admitted"]):
+        from .campaign_runner import host_memory_copy_smoke
+
+        smoke = host_memory_copy_smoke(plan["admitted"][0]["bytes"])
+        payload = {**plan, **smoke, "rank": 0}
     if args.output:
         text = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False) + "\n"
         atomic_write_text(args.output, text)
     else:
         emit_raw_json(dict(sorted(payload.items())), indent=2)
+    if args.samples and options.get("fit_p18"):
+        return 0 if payload["status"] in ("ok", "partial") else _EXIT_ERR
     ok = (
-        payload.get("status") in {"admitted", "calibrated", "partial", "unmeasured", "ok"}
+        payload.get("status") in {"admitted", "calibrated", "partial", "unmeasured", "ok", "cpu_smoke"}
         or payload.get("syntax_ok") is True
     )
     return 0 if ok else _EXIT_ERR
@@ -1212,9 +1448,9 @@ __all__ = [
     "ALL_TO_ALL_V", "ALL_TO_ALL_V_ELEMENT_BYTES", "BLOCKER_TARGET_MS",
     "DEFAULT_OPS", "DEFAULT_SIZES", "FP32_ELEMENT_BYTES", "PLACEMENT_PRESETS", "PLAN_SCHEMA",
     "PROFILE_SCHEMA", "ROUTE_CLASSES", "SKEW_FRACTION", "SMALL_COLLECTIVE_BYTES",
-    "build_fabric_probe_plan", "build_fabric_probe_plan_from_args",
+    "build_fabric_probe_parser", "build_fabric_probe_plan", "build_fabric_probe_plan_from_args",
     "emit_fabric_probe_script", "fabric_plan_to_bench_plan_v2",
-    "fit_calibrated_fabric_profile", "main", "parse_fabric_probe_samples",
+    "fit_calibrated_fabric_profile", "fit_p18_hccl_curves", "run_live_hccl_probe", "main", "parse_fabric_probe_samples",
     "run_fabric_probe_campaign", "supervise_probe_processes", "validate_plan",
 ]
 

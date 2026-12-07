@@ -40,30 +40,69 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import replace
-from typing import Any
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import (
+    TYPE_CHECKING,
+    Final,
+    Generic,
+    Literal,
+    Protocol,
+    TypeAlias,
+    TypeGuard,
+    TypeVar,
+    Unpack,
+    runtime_checkable,
+)
 
+from mindie_agent.contracts.abi_registry.symbols import (
+    CANN_API_KEY,
+    CANN_CALL_NAMESPACE,
+    CANN_ERROR_TENSOR_DTYPE_REQUIRED,
+    CANN_QUALIFIED_ENTRY_PREFIX,
+)
 from mindie_agent.sim.backends import parse_hardware
+from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+from mindie_agent.sim.ir.bindings import PrimitiveTableBinding
+from mindie_agent.sim.ir.cache_abi import KvChannelQuantization
+from mindie_agent.sim.ir.leaf_linkage import TokenRouteWitness
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonValue, Slot
+from mindie_agent.sim.prediction.program.recipes import ExecutionPrograms, RecipeBinding
+from mindie_agent.sim.primitives.schema import PrimitiveTable
+from mindie_agent.sim.rewrite.template_calibration import (
+    evaluate_formula_kernel as _canonical_evaluate_formula_kernel,
+)
 from mindie_agent.sim.schema.case import Case
 from mindie_agent.sim.schema.datapath import DatapathCapabilitySpec
 from mindie_agent.sim.schema.hardware import Device, Hardware
+from mindie_agent.sim.schema.json_wire import (
+    JsonTree,
+    normalize_json_object,
+    plain_json_object,
+    project_json,
+)
 from mindie_agent.sim.schema.operators import OpSpec
+from mindie_agent.sim.schema.step import HardwareInput, ModelInput
 from mindie_agent.sim.templates.contracts import (
     FormulaKernelEvaluation,
     FormulaKernelSpec,
     FormulaTensorSpec,
-)
-from mindie_agent.sim.templates.fuse_region import (
-    evaluate_formula_kernel as _canonical_evaluate_formula_kernel,
 )
 
 from .contracts import Extension, Provider
 from .environment import ExecutionEnvironment
 from .errors import CapabilityGap, ExtensionError
 
-BINDING_STATE_BOUND = "bound_implementation"
-BINDING_STATE_UNBOUND_FORMULA = "unbound_formula_projection"
+if TYPE_CHECKING:
+    from mindie_agent.sim.prediction.evaluation import ExecutionProgramSelection
+    from mindie_agent.sim.prediction.mechanism import Geometry
+    from mindie_agent.sim.prediction.program.binding import Recipe, RecipeContext
+    from mindie_agent.sim.prediction.program.stages import Program
+    from mindie_agent.sim.public.reporting import _SolveOptions
+
+BINDING_STATE_BOUND: Final = "bound_implementation"
+BINDING_STATE_UNBOUND_FORMULA: Final = "unbound_formula_projection"
 
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 _FULL_HARDWARE_KEYS = ("device", "devices", "dies", "links")
@@ -72,52 +111,230 @@ _GENERIC_MATRIX_PROGRAM = "matmul"
 _GENERIC_GROUPED_RECIPES = frozenset({"balanced_grouped_gate_up", "balanced_grouped_down"})
 _MATRIX_SHAPE_OVERRIDE_KEYS = frozenset({"m", "n", "k", "x_shape", "weight_shape", "tensors"})
 _VECTOR_SHAPE_OVERRIDE_KEYS = frozenset({"rows", "columns", "cols", "hidden", "width", "elements", "x_shape", "shape", "tensors"})
-_KERNEL_IDENTITY_META_KEYS = (
-    "bound_kernel_name", "formula_kernel", "kernel_name", "kernel",
-    "api", "aclnn_symbol", "aclnn_api",
-)
 _BUILDER_PROTOCOL_KEYS = frozenset({
     "include_submission", "input_ready_ms", "invocations", "max_operators",
     "mode", "recipes", "replica", "submission", "trace_limit",
     "profile", "service_id", "external_inputs", "execution", "extensions",
 })
-_ATTN_GEOMETRY_ARG_KEYS = (
-    "batch", "heads", "kv_heads", "query_tokens", "key_tokens",
-    "head_dim", "v_head_dim", "query_dtype", "key_dtype",
-    "value_dtype", "output_dtype", "block_size",
+
+
+_HardwareTarget: TypeAlias = Case | Hardware | Device | DatapathCapabilitySpec
+_HardwareValue: TypeAlias = (
+    None | bool | int | float | str | Sequence["_HardwareValue"] | Mapping[str, "_HardwareValue"]
 )
-_ATTN_GEOMETRY_ATTR_KEYS = ("causal", "sparse_mode", "input_layout")
+_FormulaHardware: TypeAlias = _HardwareTarget | ExecutionEnvironment | str | Mapping[str, _HardwareValue]
+_PrimitiveSource: TypeAlias = PrimitiveTable | PrimitiveTableBinding
+_ArgumentValue: TypeAlias = (
+    JsonValue | None | KvChannelQuantization | TokenRouteWitness
+    | Sequence["_ArgumentValue"] | Mapping[str, "_ArgumentValue"]
+)
+_OpGroup: TypeAlias = tuple["_BindingValue", ...]
+_RankOps: TypeAlias = Mapping[int, "_BindingValue"]
+_OpGroups: TypeAlias = _OpGroup | dict[int, _OpGroup]
+
+
+@runtime_checkable
+class _HasBindingState(Protocol):
+    @property
+    def binding_state(self) -> str: ...
+
+
+@runtime_checkable
+class _HasBoundFlag(Protocol):
+    @property
+    def bound(self) -> bool: ...
+
+
+@runtime_checkable
+class _LowersRecipe(Protocol):
+    def lower(self, context: RecipeContext) -> Program: ...
+
+
+@runtime_checkable
+class _PreparesRecipe(Protocol):
+    def prepare(self, op: OpSpec, geometry: Geometry, /) -> tuple[OpSpec, Recipe]: ...
+
+
+@runtime_checkable
+class _ReplayBook(Protocol):
+    def select(self, op: OpSpec, /) -> RecipeBinding: ...
+    def expand(self, ops: tuple[OpSpec, ...], /) -> tuple[OpSpec, ...]: ...
+
+
+@runtime_checkable
+class _ReplayAttributes(Protocol):
+    @property
+    def recipes(self) -> Mapping[str, RecipeBinding]: ...
+
+    @property
+    def families(self) -> Mapping[str, RecipeBinding]: ...
+
+    @property
+    def programs(self) -> Mapping[str, RecipeBinding]: ...
+
+    @property
+    def default(self) -> RecipeBinding | None: ...
+
+    @property
+    def _explicit_recipes(self) -> Iterable[str]: ...
+
+    @property
+    def _caller_recipes(self) -> Iterable[str]: ...
+
+    @property
+    def _explicit_families(self) -> Iterable[str]: ...
+
+    @property
+    def _caller_programs(self) -> Iterable[str]: ...
+
+    _family_kinds: dict[str, _ArgumentValue]
+
+
+_Attributes = TypeVar("_Attributes")
+
+
+@dataclass(frozen=True, slots=True)
+class _RuntimeType(Generic[_Attributes]):
+    """Anchor a class pattern to the caller's concrete type.
+
+    Class patterns read the requested attributes through ordinary descriptors
+    and dynamic attribute providers, including on Python versions where
+    runtime protocol checks inspect only statically declared members.
+    """
+
+    cls: type[_Attributes]
+
+
+_ReplayInput: TypeAlias = (
+    _ReplayBook | _LowersRecipe | _PreparesRecipe | Mapping[str, "_ReplayInput"] | _ArgumentValue
+)
+_BindingValue: TypeAlias = (
+    OpSpec | FormulaKernelSpec | _ReplayInput | ExecutionEnvironment | Extension | Path
+    | Sequence["_BindingValue"] | Mapping[str, "_BindingValue"] | _RankOps
+)
+_BindingPayload: TypeAlias = dict[str, _BindingValue]
+_NativeBindings: TypeAlias = Mapping[str, _HasBoundFlag | _ArgumentValue]
+
+
+class _Implementation(Protocol):
+    def __call__(
+        self, *, case: Case | ExecutionEnvironment, ops: _BindingValue, **kwargs: _BindingValue,
+    ) -> _BindingValue: ...
+
+
+
+
+
+@dataclass(frozen=True, slots=True)
+class _ReplayFields:
+    book: _ReplayAttributes
+    shape: _RuntimeType[_ReplayAttributes]
+
+    @classmethod
+    def from_book(cls, book: _BindingValue | _ReplayAttributes) -> _ReplayFields:
+        if TYPE_CHECKING:
+            assert isinstance(book, _ReplayAttributes)
+        return cls(book, _RuntimeType(type(book)))
+
+    @property
+    def recipes(self) -> Mapping[str, RecipeBinding]:
+        return self.book.recipes
+
+    @property
+    def families(self) -> Mapping[str, RecipeBinding]:
+        return self.book.families
+
+    @property
+    def programs(self) -> Mapping[str, RecipeBinding]:
+        return self.book.programs
+
+    @property
+    def explicit_recipes(self) -> Iterable[str]:
+        match self.book:
+            case self.shape.cls(_explicit_recipes=names):
+                return names
+        return ()
+
+    @property
+    def caller_recipes(self) -> Iterable[str]:
+        match self.book:
+            case self.shape.cls(_caller_recipes=names):
+                return names
+        return ()
+
+    @property
+    def explicit_families(self) -> Iterable[str]:
+        match self.book:
+            case self.shape.cls(_explicit_families=names):
+                return names
+        return ()
+
+    @property
+    def caller_programs(self) -> Iterable[str]:
+        match self.book:
+            case self.shape.cls(_caller_programs=names):
+                return names
+        return ()
+
+    @property
+    def family_kinds(self) -> Mapping[str, _ArgumentValue]:
+        match self.book:
+            case self.shape.cls(_family_kinds=kinds):
+                return kinds
+        return {}
+
+    @property
+    def default(self) -> RecipeBinding | None:
+        match self.book:
+            case self.shape.cls(default=recipe):
+                return recipe
+        return None
+
+
+def _is_declared_mapping(value: _BindingValue) -> TypeGuard[Mapping[str, _BindingValue]]:
+    # Declarations are read by field name. Rank maps are handled before this path
+    # when an operator group is traversed.
+    return isinstance(value, Mapping)
 
 
 def _resolve_hardware_target(
-    hardware: Any,
-) -> Case | Hardware | Device | DatapathCapabilitySpec:
+    hardware: _FormulaHardware,
+) -> _HardwareTarget:
     """Resolve ``ExecutionEnvironment`` / SKU string / mapping into canonical hardware input."""
     if isinstance(hardware, (Case, Hardware, Device, DatapathCapabilitySpec)):
         return hardware
+    return _resolve_machine_target(hardware)
+
+
+def _resolve_machine_target(
+    hardware: ExecutionEnvironment | str | Mapping[str, _HardwareValue],
+) -> Hardware | Case:
     if isinstance(hardware, ExecutionEnvironment):
         return hardware.machine
+
+    declaration: _HardwareValue = hardware
     if isinstance(hardware, Mapping):
         keys = hardware.keys()
         if {"machine", "model", "workload"} <= keys or {"hardware", "model"} <= keys:
             from mindie_agent.sim.prediction.structure import parse_case
             return parse_case(dict(hardware))
-        hardware = hardware.get("hardware", hardware.get("machine", hardware))
-        if isinstance(hardware, Mapping) and any(k in hardware for k in _FULL_HARDWARE_KEYS):
-            return parse_hardware(dict(hardware))
-    if isinstance(hardware, (str, Mapping)):
+        declaration = hardware.get("hardware", hardware.get("machine", hardware))
+        if isinstance(declaration, Mapping) and any(k in declaration for k in _FULL_HARDWARE_KEYS):
+            return parse_hardware(normalize_json_object(dict(declaration)))
+    if isinstance(declaration, (str, Mapping)):
         # SKU strings / shorthand mappings reuse compose's single machine materializer.
         from mindie_agent.sim.compose import _COMPOSE_OPTION_GROUPS, _materialize_machine
-        options = dict.fromkeys(_COMPOSE_OPTION_GROUPS["machine_options"])
-        return parse_hardware(_materialize_machine(hardware, required_devices=1, **options)[2])
-    raise ExtensionError("formula_kernel_hardware_invalid:" + type(hardware).__name__)
+        options: dict[str, None] = dict.fromkeys(_COMPOSE_OPTION_GROUPS["machine_options"])
+        _, _, machine = _materialize_machine(declaration, required_devices=1, **options)
+        return parse_hardware(normalize_json_object(machine))
+    raise ExtensionError("formula_kernel_hardware_invalid:" + type(declaration).__name__)
 
 
 def evaluate_formula_kernel(
     spec: FormulaKernelSpec,
-    hardware: Any,
+    hardware: _FormulaHardware,
     *,
-    primitive_table: Any = None,
+    primitive_table: _PrimitiveSource | None = None,
     active_aic: int | None = None,
     active_aiv: int | None = None,
 ) -> FormulaKernelEvaluation:
@@ -126,16 +343,16 @@ def evaluate_formula_kernel(
         raise ExtensionError("formula_kernel_requires_FormulaKernelSpec")
     target = _resolve_hardware_target(hardware)
     return _canonical_evaluate_formula_kernel(
-        spec, target, primitive_table=primitive_table,
+        spec, target, primitive_table=Slot.of(primitive_table) if primitive_table is not None else EMPTY_SLOT,
         active_aic=active_aic, active_aiv=active_aiv,
     )
 
 
 def simulate_formula_kernel(
-    spec_or_hardware: Any,
-    hardware_or_spec: Any,
+    spec_or_hardware: FormulaKernelSpec | _FormulaHardware,
+    hardware_or_spec: _FormulaHardware | FormulaKernelSpec,
     *,
-    primitive_table: Any = None,
+    primitive_table: _PrimitiveSource | None = None,
     active_aic: int | None = None,
     active_aiv: int | None = None,
 ) -> FormulaKernelEvaluation:
@@ -146,13 +363,15 @@ def simulate_formula_kernel(
         hardware, spec = spec_or_hardware, hardware_or_spec
     else:
         raise ExtensionError("simulate_formula_kernel_requires_FormulaKernelSpec")
+    if isinstance(hardware, FormulaKernelSpec):
+        raise ExtensionError("formula_kernel_hardware_invalid:" + type(hardware).__name__)
     return evaluate_formula_kernel(
         spec, hardware, primitive_table=primitive_table,
         active_aic=active_aic, active_aiv=active_aiv,
     )
 
 
-def _is_rank_mapping(ops: Any) -> bool:
+def _is_rank_mapping(ops: _BindingValue) -> TypeGuard[_RankOps]:
     return (
         isinstance(ops, Mapping)
         and bool(ops)
@@ -160,7 +379,7 @@ def _is_rank_mapping(ops: Any) -> bool:
     )
 
 
-def _iter_ops_items(ops: Any) -> tuple[Any, ...]:
+def _iter_ops_items(ops: _BindingValue) -> _OpGroup:
     if ops is None:
         return ()
     if _is_rank_mapping(ops):
@@ -173,85 +392,114 @@ def _iter_ops_items(ops: Any) -> tuple[Any, ...]:
     return (ops,)
 
 
-def _is_unbound_op_item(item: Any) -> str | None:
+def _is_unbound_op_item(item: _BindingValue) -> str | None:
     """Return offending kernel/op name if ``item`` represents an unbound Layer-1 formula op."""
     if isinstance(item, FormulaKernelSpec):
         return item.name or "formula_kernel"
     if isinstance(item, OpSpec):
-        meta = dict(item.metadata)
-        if (
-            str(meta.get("binding_state") or "") == BINDING_STATE_UNBOUND_FORMULA
-            or bool(meta.get("unbound_formula_op"))
-        ):
+        lowering = item.execution.lowering
+        binding = lowering.binding_state
+        state = binding.value if binding.present else lowering.implementation.value_or("")
+        if state == BINDING_STATE_UNBOUND_FORMULA:
             return item.op_id or item.family
         return None
-    if isinstance(item, Mapping):
-        meta = item.get("metadata") if isinstance(item.get("metadata"), Mapping) else {}
+    if _is_declared_mapping(item):
+        execution = item.get("execution")
+        lowering_row = execution.get("lowering") if _is_declared_mapping(execution) else None
+        raw_binding = lowering_row.get("binding_state") if _is_declared_mapping(lowering_row) else None
+        raw_state = (
+            raw_binding if isinstance(raw_binding, str) and raw_binding
+            else lowering_row.get("implementation") if _is_declared_mapping(lowering_row) else None
+        )
+        declared = item.get("metadata")
+        fields = declared if _is_declared_mapping(declared) else {}
         if (
-            str(item.get("binding_state") or meta.get("binding_state") or "") == BINDING_STATE_UNBOUND_FORMULA
-            or bool(item.get("unbound_formula_op") or meta.get("unbound_formula_op"))
+            str(raw_state or item.get("binding_state") or fields.get("binding_state") or "")
+            == BINDING_STATE_UNBOUND_FORMULA
+            or bool(item.get("unbound_formula_op") or fields.get("unbound_formula_op"))
         ):
             return str(item.get("op_id") or item.get("name") or "unbound_op")
     return None
 
 
-def _recipe_is_concrete(rec: Any) -> bool:
-    return (
-        rec is not None
-        and getattr(rec, "binding_state", BINDING_STATE_BOUND) != BINDING_STATE_UNBOUND_FORMULA
-    )
+def _recipe_is_concrete(rec: _BindingValue | RecipeBinding | _HasBindingState) -> bool:
+    if rec is None:
+        return False
+    if TYPE_CHECKING:
+        assert isinstance(rec, _HasBindingState)
+    shape = _RuntimeType(type(rec))
+    match rec:
+        case shape.cls(binding_state=state):
+            return state != BINDING_STATE_UNBOUND_FORMULA
+    return True
 
 
-def _book_selects_explicit_recipe(op: OpSpec, book: Any) -> bool:
-    """True iff ``RecipeBook.select(op)`` chooses an explicit concrete caller binding."""
-    caller_recipes = frozenset(getattr(book, "_caller_recipes", ()))
+def _native_binding_is_bound(binding: _HasBoundFlag | _ArgumentValue) -> bool:
+    if binding is None:
+        return False
+    if TYPE_CHECKING:
+        assert isinstance(binding, _HasBoundFlag)
+    shape = _RuntimeType(type(binding))
+    match binding:
+        case shape.cls(bound=bound):
+            return bool(bound)
+    return True
+
+
+def _book_selects_explicit_recipe(op: OpSpec, bindings: _ReplayFields) -> bool:
+    """Check whether replay selects an explicit concrete caller binding."""
+    caller_recipes = frozenset(bindings.caller_recipes)
     if op.recipe and op.recipe in caller_recipes:
-        return _recipe_is_concrete(book.recipes.get(op.recipe))
-    meta = dict(op.metadata)
-    prog_kind = meta.get("program_kind")
-    caller_programs = frozenset(getattr(book, "_caller_programs", ()))
+        return _recipe_is_concrete(bindings.recipes.get(op.recipe))
+    prog_kind = op.execution.lowering.program_kind.text_or("")
+    caller_programs = frozenset(bindings.caller_programs)
     if (
         isinstance(prog_kind, str)
         and prog_kind in caller_programs
         and (prog_kind == op.family or prog_kind != _GENERIC_MATRIX_PROGRAM)
     ):
-        return _recipe_is_concrete(book.programs.get(prog_kind))
-    explicit_families = frozenset(getattr(book, "_explicit_families", ()))
+        return _recipe_is_concrete(bindings.programs.get(prog_kind))
+    explicit_families = frozenset(bindings.explicit_families)
     if op.family in explicit_families and (op.family != "grouped_gemm" or op.recipe in _GENERIC_GROUPED_RECIPES):
-        return _recipe_is_concrete(book.families.get(op.family))
+        return _recipe_is_concrete(bindings.families.get(op.family))
     return False
 
 
-def _item_has_verified_binding(item: Any, recipes: Any = None, native_bindings: Any = None) -> bool:
+def _item_has_verified_binding(
+    item: _BindingValue, recipes: _BindingValue = None,
+    native_bindings: _NativeBindings | None = None,
+) -> bool:
     """Return True only when ``item`` carries a verified concrete binding or recipe."""
     if isinstance(item, FormulaKernelSpec):
         return False
     op_id = item.op_id if isinstance(item, OpSpec) else (
-        str(item.get("op_id") or item.get("name") or "") if isinstance(item, Mapping) else ""
+        str(item.get("op_id") or item.get("name") or "") if _is_declared_mapping(item) else ""
     )
     if op_id and isinstance(native_bindings, Mapping) and op_id in native_bindings:
-        binding = native_bindings[op_id]
-        return binding is not None and bool(getattr(binding, "bound", True))
-    if op_id and isinstance(recipes, Mapping) and op_id in recipes and _recipe_is_concrete(recipes[op_id]):
+        return _native_binding_is_bound(native_bindings[op_id])
+    if op_id and _is_declared_mapping(recipes) and op_id in recipes and _recipe_is_concrete(recipes[op_id]):
         return True
     if isinstance(item, OpSpec):
-        if recipes is not None and not isinstance(recipes, Mapping) and _book_selects_explicit_recipe(item, recipes):
+        if (
+            recipes is not None
+            and not isinstance(recipes, Mapping)
+            and _book_selects_explicit_recipe(item, _ReplayFields.from_book(recipes))
+        ):
             return True
-        meta = dict(item.metadata)
-        if str(meta.get("binding_state") or "") == BINDING_STATE_BOUND and not bool(meta.get("unbound_formula_op")):
+        if item.is_executable_bound:
             return True
     return False
 
 
 def enforce_simulation_binding_guard(
-    ops: Any,
+    ops: _BindingValue,
     *,
     capability: str,
     entry: str,
     allow_unbound_formula: bool = False,
     has_bound_provider: bool = False,
-    recipes: Any = None,
-    native_bindings: Any = None,
+    recipes: _BindingValue = None,
+    native_bindings: _NativeBindings | None = None,
 ) -> None:
     """Hard-lock Simulation Mode (``allow_unbound_formula=False``) against unbound Layer-1 ops.
 
@@ -281,87 +529,139 @@ def enforce_simulation_binding_guard(
             )
 
 
-def _strip_unbound_metadata(op: OpSpec, *, kernel_name: str) -> OpSpec:
-    meta = dict(op.metadata)
-    meta.pop("unbound_formula_op", None)
-    meta["binding_state"] = BINDING_STATE_BOUND
-    meta.setdefault("bound_kernel_name", kernel_name)
-    return replace(op, metadata=tuple(sorted(meta.items())))
+def _mark_formula_binding(
+    op: OpSpec,
+    *,
+    implementation: str,
+    state: Literal["bound_measured", "bound_implementation", "unbound_formula_projection", "unqualified_observation"],
+) -> OpSpec:
+    execution = replace(op.execution, lowering=replace(
+        op.execution.lowering, implementation=Slot.of(implementation), binding_state=Slot.of(state),
+    ))
+    return op.with_execution(execution)
 
 
-def _normalize_recipe_book(recipe: Any, *, slug: str) -> Any:
-    """Normalize a concrete recipe, recipe mapping, or ``RecipeBook``."""
+_RECIPE_DECLARATION_KEYS = ("recipes", "families", "programs", "lowerings")
+
+
+def _is_recipe_declaration(value: Mapping[str, _BindingValue]) -> TypeGuard[Mapping[str, JsonValue]]:
+    # The declaration format reserves section names for the downstream decoder.
+    return any(key in value for key in _RECIPE_DECLARATION_KEYS)
+
+
+def _is_recipe_override_map(value: Mapping[str, _BindingValue]) -> TypeGuard[Mapping[str, Recipe]]:
+    # Unsectioned maps pass the caller's callbacks through to the replay book.
+    return not _is_recipe_declaration(value)
+
+
+def _is_prepared_replay_book(value: _BindingValue) -> TypeGuard[_ReplayBook]:
+    if TYPE_CHECKING:
+        assert isinstance(value, _ReplayBook)
+    shape = _RuntimeType(type(value))
+    match value:
+        case shape.cls(select=select) if callable(select):
+            match value:
+                case shape.cls(expand=expand):
+                    return callable(expand)
+    return False
+
+
+@runtime_checkable
+class _RecipeCallbacks(_LowersRecipe, _PreparesRecipe, Protocol):
+    pass
+
+
+def _is_recipe_callback(value: _BindingValue) -> TypeGuard[Recipe]:
+    # Replay also accepts callbacks that supply the lowering recipe via prepare().
+    if TYPE_CHECKING:
+        assert isinstance(value, _RecipeCallbacks)
+    shape = _RuntimeType(type(value))
+    match value:
+        case shape.cls(lower=lower) if callable(lower):
+            return True
+        case shape.cls(prepare=prepare):
+            return callable(prepare)
+    return False
+
+
+def _normalize_replay_recipes(recipe: _BindingValue, *, slug: str) -> _ReplayBook | None:
+    """Normalize a concrete recipe, mapping, or prepared replay bindings."""
     if recipe is None:
         return None
-    from mindie_agent.sim.prediction.operators.recipe_book import (
-        build_recipe_book,
-        recipe_book_from_mapping,
-    )
-    from mindie_agent.sim.prediction.program import RecipeBook
-    if isinstance(recipe, RecipeBook):
+    if _is_declared_mapping(recipe):
+        if _is_recipe_declaration(recipe):
+            return CanonicalOriginSpine.replay_recipes(Slot.of(recipe))
+        if _is_recipe_override_map(recipe):
+            return CanonicalOriginSpine.replay_recipes(overrides=recipe)
+    if _is_prepared_replay_book(recipe):
         return recipe
-    if isinstance(recipe, Mapping):
-        if any(key in recipe for key in ("recipes", "families", "programs", "lowerings")):
-            return recipe_book_from_mapping(recipe)
-        return build_recipe_book(recipes=dict(recipe))
-    if callable(getattr(recipe, "lower", None)) or callable(getattr(recipe, "prepare", None)):
-        return build_recipe_book(recipes={slug: recipe})
+    if _is_recipe_callback(recipe):
+        return CanonicalOriginSpine.replay_recipes(overrides={slug: recipe})
     raise ExtensionError(f"bind_kernel_implementation_recipe_invalid:{slug}")
 
 
-def _merge_recipe_books(*books: Any) -> Any:
-    """Combine ``RecipeBook`` instances in lowest-to-highest precedence order."""
+def _supports_family_kinds(book: ExecutionProgramSelection) -> TypeGuard[_ReplayAttributes]:
+    # The merged concrete book has an instance dictionary for this legacy field.
+    return isinstance(book, ExecutionPrograms)
+
+
+def _set_family_kinds(
+    book: ExecutionProgramSelection, kinds: dict[str, _ArgumentValue],
+) -> None:
+    if _supports_family_kinds(book):
+        book._family_kinds = kinds
+    else:
+        raise TypeError("recipe overlays require an execution program book")
+
+
+def _merge_replay_recipes(*books: _ReplayBook | None) -> _ReplayBook | None:
+    """Combine replay bindings in lowest-to-highest precedence order."""
     active = [book for book in books if book is not None]
     if not active:
         return None
     if len(active) == 1:
         return active[0]
-    from mindie_agent.sim.prediction.operators.recipe_book import build_recipe_book
-    first = active[0]
-    merged = build_recipe_book(
-        recipes={},
-        families={},
-        programs={},
-        default=getattr(first, "default", None),
-        family_registry=getattr(first, "_family_registry", None),
-    )
+    first = _ReplayFields.from_book(active[0])
+    merged = CanonicalOriginSpine.replay_recipes()
+    assert isinstance(merged, ExecutionPrograms)
     base_recipes = set(merged.recipes)
     base_families = set(merged.families)
     base_programs = set(merged.programs)
     recipes_map = dict(first.recipes)
     families_map = dict(first.families)
     programs_map = dict(first.programs)
-    explicit_recipes = set(getattr(first, "_explicit_recipes", ()))
-    caller_recipes = set(getattr(first, "_caller_recipes", ()))
-    explicit_families = set(getattr(first, "_explicit_families", ()))
-    caller_programs = set(getattr(first, "_caller_programs", ()))
-    family_kinds = dict(getattr(first, "_family_kinds", {}))
-    default = getattr(first, "default", None)
+    explicit_recipes = set(first.explicit_recipes)
+    caller_recipes = set(first.caller_recipes)
+    explicit_families = set(first.explicit_families)
+    caller_programs = set(first.caller_programs)
+    family_kinds = dict(first.family_kinds)
+    default = first.default
     for book in active[1:]:
-        b_explicit_recipes = set(getattr(book, "_explicit_recipes", ()))
-        b_caller_recipes = set(getattr(book, "_caller_recipes", ()))
-        b_explicit_families = set(getattr(book, "_explicit_families", ()))
-        b_caller_programs = set(getattr(book, "_caller_programs", ()))
-        for key, val in book.recipes.items():
+        fields = _ReplayFields.from_book(book)
+        b_explicit_recipes = set(fields.explicit_recipes)
+        b_caller_recipes = set(fields.caller_recipes)
+        b_explicit_families = set(fields.explicit_families)
+        b_caller_programs = set(fields.caller_programs)
+        for key, val in fields.recipes.items():
             if key in b_caller_recipes or key not in caller_recipes and (
                 key not in base_recipes
                 or (key in b_explicit_recipes and key not in explicit_recipes)
                 or key not in recipes_map
             ):
                 recipes_map[key] = val
-        for key, val in book.families.items():
+        for key, val in fields.families.items():
             if key in b_explicit_families or key not in explicit_families and (key not in base_families or key not in families_map):
                 families_map[key] = val
-        for key, val in book.programs.items():
+        for key, val in fields.programs.items():
             if key in b_caller_programs or key not in caller_programs and (key not in base_programs or key not in programs_map):
                 programs_map[key] = val
         explicit_recipes.update(b_explicit_recipes)
         caller_recipes.update(b_caller_recipes)
         explicit_families.update(b_explicit_families)
         caller_programs.update(b_caller_programs)
-        family_kinds.update(getattr(book, "_family_kinds", {}))
-        if getattr(book, "default", None) is not None:
-            default = book.default
+        family_kinds.update(fields.family_kinds)
+        if fields.default is not None:
+            default = fields.book.default
     merged.recipes = recipes_map
     merged.families = families_map
     merged.programs = programs_map
@@ -369,42 +669,35 @@ def _merge_recipe_books(*books: Any) -> Any:
     merged._caller_recipes = frozenset(caller_recipes)
     merged._explicit_families = frozenset(explicit_families)
     merged._caller_programs = frozenset(caller_programs)
-    merged._family_kinds = family_kinds
+    _set_family_kinds(merged, family_kinds)
     merged.default = default
     return merged
 
 
-def _canonical_aclnn_entry(symbol: Any) -> str | None:
+def _canonical_native_entry(symbol: _BindingValue) -> str | None:
     if not isinstance(symbol, str) or not symbol.strip():
         return None
     cleaned = symbol.strip()
-    if cleaned.startswith("aclnn."):
+    if cleaned.startswith(CANN_QUALIFIED_ENTRY_PREFIX):
         cleaned = cleaned.split(".", 1)[1]
-    from mindie_agent.sim.prediction.call_builders import ACLNN_ABI_ALIASES, ACLNN_ABI_REGISTRY
-    if cleaned in ACLNN_ABI_REGISTRY:
-        return cleaned
-    return ACLNN_ABI_ALIASES.get(cleaned)
+    from mindie_agent.sim.prediction.call_builders import NATIVE_ABI_ALIASES, NATIVE_ABI_REGISTRY
+
+    registry: Mapping[str, tuple[str, str, str, str]] = NATIVE_ABI_REGISTRY
+    return NATIVE_ABI_ALIASES.get(cleaned, cleaned if cleaned in registry else None)
 
 
-def _op_aclnn_symbols(op: OpSpec) -> tuple[str, ...]:
-    meta = dict(op.metadata)
-    found: list[str] = []
-    for key in ("aclnn_symbol", "api", "aclnn_api"):
-        val = meta.get(key)
-        if isinstance(val, str) and val.strip():
-            found.append(val.strip())
-    for nc_key in ("native_call", "native_call_binding"):
-        native_call = meta.get(nc_key)
-        if not isinstance(native_call, Mapping):
-            continue
-        api_map = native_call.get("api")
-        if not isinstance(api_map, Mapping):
-            continue
-        for key in ("aclnn_symbol", "entry"):
-            val = api_map.get(key)
-            if isinstance(val, str) and val.strip():
-                found.append(val.strip())
-    return tuple(dict.fromkeys(found))
+def _op_cann_symbols(op: OpSpec) -> tuple[str, ...]:
+    lower = op.execution.lowering
+    native = lower.native_call
+    candidates = (
+        lower.aclnn_symbol.value.value if lower.aclnn_symbol.present else "",
+        lower.api.value_or(""),
+        native.value.abi_id.value_or("") if native.present else "",
+        native.value.implementation.value_or("") if native.present else "",
+        *tuple(kind.value for kind in lower.native_kinds),
+        op.kernel_binding.value.kernel_id if op.kernel_binding.present else "",
+    )
+    return tuple(dict.fromkeys((symbol for symbol in candidates if symbol), False))
 
 
 def _formula_matches_kernel(
@@ -418,100 +711,89 @@ def _formula_matches_kernel(
         return item.resolved_abi_signature() == abi_signature_id
     if item.name == kernel_name:
         return True
-    return resolved_entry is not None and _canonical_aclnn_entry(item.name) == resolved_entry
+    return resolved_entry is not None and _canonical_native_entry(item.name) == resolved_entry
 
 
 def _op_matches_kernel_identity(
     op: OpSpec, *, kernel_name: str, slug: str, abi_signature_id: str,
 ) -> bool:
-    meta = dict(op.metadata)
-    op_abi = str(meta.get("abi_signature_id") or "").strip()
-    if abi_signature_id and op_abi:
-        return op_abi == abi_signature_id
+    if abi_signature_id and op.precision_abi.present and op.precision_abi.value.abi_signature == abi_signature_id:
+        return True
     if op.op_id in {kernel_name, slug} or op.recipe in {kernel_name, slug}:
         return True
-    target_entry = _canonical_aclnn_entry(kernel_name)
-    for key in _KERNEL_IDENTITY_META_KEYS:
-        val = meta.get(key)
-        if not isinstance(val, str) or not val.strip():
-            continue
-        if val.strip() in {kernel_name, slug}:
+    target_entry = _canonical_native_entry(kernel_name)
+    lowering = op.execution.lowering
+    for value in (*_op_cann_symbols(op), lowering.implementation.value_or(""),
+                  lowering.kernel.value.value if lowering.kernel.present else ""):
+        if value in {kernel_name, slug}:
             return True
-        if target_entry is not None and _canonical_aclnn_entry(val) == target_entry:
+        if target_entry is not None and _canonical_native_entry(value) == target_entry:
             return True
     return False
 
 
 def _match_recipe_for_op(
-    op: OpSpec, book: Any, *, kernel_name: str, slug: str, abi_signature_id: str,
+    op: OpSpec, book: _ReplayBook, *, kernel_name: str, slug: str, abi_signature_id: str,
+    require_explicit: bool = False,
 ) -> str | None:
     """Return concrete recipe ID (or current recipe for family/program match), else ``None``."""
-    caller_recipes = frozenset(getattr(book, "_caller_recipes", ()))
-    if op.recipe and op.recipe in caller_recipes and _recipe_is_concrete(book.recipes.get(op.recipe)):
-        return op.recipe
-    if _book_selects_explicit_recipe(op, book):
+    bindings = _ReplayFields.from_book(book)
+    caller_recipes = frozenset(bindings.caller_recipes)
+    for candidate in (op.recipe, op.op_id):
+        if candidate in caller_recipes and _recipe_is_concrete(bindings.recipes.get(candidate)):
+            return candidate
+    if _book_selects_explicit_recipe(op, bindings):
         return op.recipe
     if _op_matches_kernel_identity(
         op, kernel_name=kernel_name, slug=slug, abi_signature_id=abi_signature_id,
     ):
-        for candidate in (op.op_id, kernel_name, slug):
-            if candidate and candidate in caller_recipes and _recipe_is_concrete(book.recipes.get(candidate)):
+        for candidate in (kernel_name, slug):
+            if candidate and candidate in caller_recipes and _recipe_is_concrete(bindings.recipes.get(candidate)):
                 return candidate
+        if require_explicit:
+            return None
         if len(caller_recipes) == 1:
             only = next(iter(caller_recipes))
-            if _recipe_is_concrete(book.recipes.get(only)):
+            if _recipe_is_concrete(bindings.recipes.get(only)):
                 return only
-        if not caller_recipes and _recipe_is_concrete(getattr(book, "default", None)):
+        if not caller_recipes and _recipe_is_concrete(bindings.default):
             return op.recipe
     return None
 
 
 def _bind_formula_atomics(
     atomic_ops: Sequence[OpSpec],
-    book: Any,
+    book: _ReplayBook,
     *,
     kernel_name: str,
     slug: str,
     abi_signature_id: str,
-) -> tuple[OpSpec, ...] | None:
-    caller_recipes = frozenset(getattr(book, "_caller_recipes", ()))
-    fallback_recipe: str | None = None
-    for candidate in (kernel_name, slug):
-        if candidate in caller_recipes and _recipe_is_concrete(book.recipes.get(candidate)):
-            fallback_recipe = candidate
-            break
-    if fallback_recipe is None and len(caller_recipes) == 1:
-        only = next(iter(caller_recipes))
-        if _recipe_is_concrete(book.recipes.get(only)):
-            fallback_recipe = only
-    has_default = not caller_recipes and _recipe_is_concrete(getattr(book, "default", None))
+) -> tuple[OpSpec, ...]:
     bound: list[OpSpec] = []
     for atomic in atomic_ops:
         matched = _match_recipe_for_op(
             atomic, book,
-            kernel_name=kernel_name, slug=slug, abi_signature_id=abi_signature_id,
+            kernel_name=kernel_name, slug=slug, abi_signature_id=abi_signature_id, require_explicit=True,
         )
         if matched is None:
-            if fallback_recipe is not None:
-                matched = fallback_recipe
-            elif has_default:
-                matched = atomic.recipe
-            else:
-                return None
+            bound.append(_mark_formula_binding(
+                atomic, implementation=BINDING_STATE_UNBOUND_FORMULA, state=BINDING_STATE_UNBOUND_FORMULA,
+            ))
+            continue
         updated = replace(atomic, recipe=matched) if matched and matched != atomic.recipe else atomic
-        bound.append(_strip_unbound_metadata(updated, kernel_name=kernel_name))
+        bound.append(_mark_formula_binding(updated, implementation=kernel_name, state=BINDING_STATE_BOUND))
     return tuple(bound)
 
 
 def _bind_recipe_group(
-    items: tuple[Any, ...],
-    book: Any,
+    items: _OpGroup,
+    book: _ReplayBook | None,
     *,
     kernel_name: str,
     slug: str,
     abi_signature_id: str,
-) -> tuple[Any, ...]:
-    converted: list[Any] = []
+) -> _OpGroup:
+    converted: list[_BindingValue] = []
     for item in items:
         if isinstance(item, FormulaKernelSpec):
             if (
@@ -525,9 +807,8 @@ def _bind_recipe_group(
                     item.atomic_ops, book,
                     kernel_name=kernel_name, slug=slug, abi_signature_id=abi_signature_id,
                 )
-                if bound_atomics is not None:
-                    converted.extend(bound_atomics)
-                    continue
+                converted.extend(bound_atomics)
+                continue
             converted.append(item)
             continue
         if isinstance(item, OpSpec) and book is not None:
@@ -537,14 +818,14 @@ def _bind_recipe_group(
             )
             if matched is not None:
                 updated = replace(item, recipe=matched) if matched and matched != item.recipe else item
-                converted.append(_strip_unbound_metadata(updated, kernel_name=kernel_name))
+                converted.append(_mark_formula_binding(updated, implementation=kernel_name, state=BINDING_STATE_BOUND))
                 continue
         converted.append(item)
     return tuple(converted)
 
 
-def _item_matches_aclnn(
-    item: Any,
+def _item_matches_cann(
+    item: _BindingValue,
     *,
     target_symbol: str,
     resolved_entry: str,
@@ -554,11 +835,11 @@ def _item_matches_aclnn(
     abi_signature_id: str,
 ) -> bool:
     if isinstance(item, OpSpec):
-        symbols = _op_aclnn_symbols(item)
+        symbols = _op_cann_symbols(item)
         if symbols:
             return any(
-                sym.removeprefix("aclnn.") == target_symbol.removeprefix("aclnn.")
-                or _canonical_aclnn_entry(sym) == resolved_entry
+                sym.removeprefix(CANN_QUALIFIED_ENTRY_PREFIX) == target_symbol.removeprefix(CANN_QUALIFIED_ENTRY_PREFIX)
+                or _canonical_native_entry(sym) == resolved_entry
                 for sym in symbols
             )
         if item.recipe and item.recipe == target_recipe:
@@ -571,180 +852,137 @@ def _item_matches_aclnn(
             item, kernel_name=kernel_name, abi_signature_id=abi_signature_id,
             resolved_entry=resolved_entry,
         )
-    if isinstance(item, Mapping):
+    if _is_declared_mapping(item):
         raw_sym = (
             item.get("api") or item.get("symbol")
             or item.get("aclnn_symbol") or item.get("entry")
         )
         if isinstance(raw_sym, str) and raw_sym.strip():
             return (
-                raw_sym.strip().removeprefix("aclnn.") == target_symbol.removeprefix("aclnn.")
-                or _canonical_aclnn_entry(raw_sym) == resolved_entry
+                raw_sym.strip().removeprefix(CANN_QUALIFIED_ENTRY_PREFIX) == target_symbol.removeprefix(CANN_QUALIFIED_ENTRY_PREFIX)
+                or _canonical_native_entry(raw_sym) == resolved_entry
             )
         name = str(item.get("op_id") or item.get("name") or "")
         return bool(name) and name in {kernel_name, slug}
     return False
 
 
-def _is_exact_aclnn_op(
+def _is_exact_cann_op(
     op: OpSpec, *, resolved_entry: str, target_recipe: str,
 ) -> bool:
-    from mindie_agent.sim.prediction.call_builders import ACLNN_ABI_SCHEMA
-    meta = dict(op.metadata)
-    if meta.get("aclnn_abi_schema") != ACLNN_ABI_SCHEMA:
-        return False
-    if op.recipe != target_recipe:
-        return False
-    symbols = _op_aclnn_symbols(op)
-    return bool(symbols) and any(
-        _canonical_aclnn_entry(sym) == resolved_entry for sym in symbols
+    lowering = op.execution.lowering
+    native = lowering.native_call.present or lowering.aclnn_symbol.present
+    return native and op.recipe == target_recipe and any(
+        _canonical_native_entry(symbol) == resolved_entry for symbol in _op_cann_symbols(op)
     )
 
 
-def _extract_op_native_evidence(meta: Mapping[str, Any], args: dict[str, Any]) -> None:
-    for nc_key in ("native_call", "native_call_binding"):
-        native_call = meta.get(nc_key)
-        if not isinstance(native_call, Mapping):
-            continue
-        if "source" not in args and isinstance(native_call.get("source"), Mapping):
-            args["source"] = dict(native_call["source"])
-        if "kernels" not in args and native_call.get("kernels") is not None:
-            args["kernels"] = native_call["kernels"]
-    if "source" not in args and isinstance(meta.get("source"), Mapping):
-        args["source"] = dict(meta["source"])
-
-
-def _populate_matrix_aclnn_args(
-    op: OpSpec, meta: Mapping[str, Any], args: dict[str, Any],
-    *, kind: str, override_keys: frozenset[str],
+def _populate_matrix_cann_args(
+    op: OpSpec, args: _BindingPayload, *, kind: str, override_keys: frozenset[str],
 ) -> None:
-    skip_shape = bool(override_keys & _MATRIX_SHAPE_OVERRIDE_KEYS)
-    geom = meta.get("aclnn_geometry")
-    if isinstance(geom, Mapping) and not skip_shape:
-        groups = geom.get("matrix_groups")
-        m_val, n_val, k_val = geom.get("m"), geom.get("n"), geom.get("k")
-        if (
-            kind == "matrix"
-            and isinstance(groups, int) and groups > 1
-            and isinstance(m_val, int) and isinstance(n_val, int) and isinstance(k_val, int)
-            and m_val % groups == 0
-            and "tensors" not in args
-        ):
-            args["x_shape"] = (groups, m_val // groups, k_val)
-            args["weight_shape"] = (groups, k_val, n_val)
-        else:
-            for key in ("m", "n", "k"):
-                if geom.get(key) is not None:
-                    args[key] = geom[key]
-        if kind == "grouped":
-            if geom.get("group_type") is not None:
-                args["group_type"] = geom["group_type"]
-            if meta.get("aclnn_group_list") is not None:
-                args["expert_rows"] = list(meta["aclnn_group_list"])
-            elif groups is not None:
-                args["groups"] = groups
-    elif not skip_shape and "tensors" not in args and len(op.local_shape) == _MATRIX_SHAPE_DIMS:
-        args["m"], args["n"], args["k"] = op.local_shape
-        if kind == "grouped":
-            if meta.get("group_type") is not None:
-                args["group_type"] = meta["group_type"]
-            if meta.get("aclnn_group_list") is not None:
-                args["expert_rows"] = list(meta["aclnn_group_list"])
-            elif meta.get("matrix_groups") is not None:
-                args["groups"] = meta["matrix_groups"]
-    abi = op.precision_abi
-    act_dtype = (abi.input_dtype if abi else "") or meta.get("activation_format") or op.dtype
-    wt_dtype = (abi.weight_dtype if abi else "") or meta.get("weight_format")
-    out_dtype = (abi.output_dtype if abi else "") or meta.get("output_format")
-    if act_dtype:
-        args["activation_dtype"] = act_dtype
-    if wt_dtype:
-        args["weight_dtype"] = wt_dtype
-    if out_dtype:
-        args["output_dtype"] = out_dtype
+    lowering = op.execution.lowering
+    if not override_keys & _MATRIX_SHAPE_OVERRIDE_KEYS and "tensors" not in args:
+        shape = op.local_shape
+        if len(shape) == _MATRIX_SHAPE_DIMS:
+            m, n, k = shape
+            groups = lowering.matrix_groups.value_or(1)
+            if kind == "matrix" and groups > 1 and m % groups == 0:
+                args["x_shape"] = (groups, m // groups, k)
+                args["weight_shape"] = (groups, k, n)
+            else:
+                args["m"], args["n"], args["k"] = m, n, k
+                if kind == "grouped":
+                    if lowering.matrix_group_rows:
+                        args["expert_rows"] = list(lowering.matrix_group_rows)
+                    elif lowering.matrix_groups.present:
+                        args["groups"] = groups
+    abi = op.precision_abi.value if op.precision_abi.present else None
+    activation = op.quant.activation_format
+    for name, value in (
+        ("activation_dtype", (abi.input_dtype if abi else "") or
+         (activation.value.value if activation.present else op.dtype)),
+        ("weight_dtype", (abi.weight_dtype if abi else "") or op.quant.weight_format.text_or("")),
+        ("output_dtype", (abi.output_dtype if abi else "") or op.quant.output_format.text_or("")),
+    ):
+        if value:
+            args[name] = value
 
 
-def _aclnn_args_from_op(
+def _cann_args_from_op(
     op: OpSpec, *, symbol: str, kind: str,
     override_keys: frozenset[str] = frozenset(),
-) -> dict[str, Any]:
-    """Extract actual shapes, dtypes, attrs, and source evidence from one matched ``OpSpec``."""
-    meta = dict(op.metadata)
-    args: dict[str, Any] = {"api": symbol}
+) -> _BindingPayload:
+    """Project an occurrence's typed contracts into public CANN call arguments."""
+    args: _BindingPayload = {"api": symbol}
     if op.phase:
         args["phase"] = op.phase
     if op.dtype:
         args["dtype"] = op.dtype
-    if isinstance(meta.get("tensors"), Mapping):
-        args["tensors"] = dict(meta["tensors"])
-    _extract_op_native_evidence(meta, args)
-    attrs: dict[str, Any] = {}
-    if isinstance(meta.get("attrs"), Mapping):
-        attrs.update(meta["attrs"])
+    lowering = op.execution.lowering
+    source = lowering.native_call.value.source if lowering.native_call.present else EMPTY_SLOT
+    if not source.present:
+        source = lowering.source
+    if source.present:
+        args["source"] = source.value.canonical_fields(project_json)
     if kind in {"matrix", "grouped"}:
-        _populate_matrix_aclnn_args(
-            op, meta, args, kind=kind, override_keys=override_keys,
-        )
+        _populate_matrix_cann_args(op, args, kind=kind, override_keys=override_keys)
     elif kind == "attention":
-        attn_geom = meta.get("attention_geometry")
-        if isinstance(attn_geom, Mapping):
-            for key in _ATTN_GEOMETRY_ARG_KEYS:
-                if attn_geom.get(key) is not None:
-                    args[key] = attn_geom[key]
-            for key in _ATTN_GEOMETRY_ATTR_KEYS:
-                if attn_geom.get(key) is not None:
-                    attrs.setdefault(key, attn_geom[key])
-        elif "tensors" not in args and isinstance(meta.get("attention_tensor_view"), Mapping):
-            view = meta["attention_tensor_view"]
-            tensors = {}
-            for role, skey, dkey in (
-                ("query", "query_shape", "query_dtype"),
-                ("key", "key_shape", "key_dtype"),
-                ("value", "value_shape", "value_dtype"),
-            ):
-                if view.get(skey):
-                    tensors[role] = {"shape": list(view[skey]), "dtype": view.get(dkey) or op.dtype or "bf16"}
+        attention = op.execution.attention
+        if attention.attention_contract.present:
+            geometry = attention.attention_contract.value.geometry
+            args.update(
+                batch_size=geometry.batch_size, query_tokens=geometry.query_tokens,
+                num_heads=geometry.num_q_heads, num_kv_heads=geometry.num_kv_heads,
+                head_dim=geometry.head_dim, output_dtype=geometry.output_dtype,
+                attrs={"causal": geometry.causal},
+            )
+        if attention.attention_tensor_view.present:
+            view = attention.attention_tensor_view.value
+            tensors: _BindingPayload = {}
+            for role, tensor in (("query", view.query), ("key", view.key), ("value", view.value)):
+                if not tensor.present or not tensor.value.shape.present:
+                    continue
+                dtype = tensor.value.dtype.value.value if tensor.value.dtype.present else op.dtype
+                if dtype:
+                    tensors[role] = {"shape": list(tensor.value.shape.value), "dtype": dtype}
+                elif not override_keys & {"dtype", "tensors"}:
+                    raise ExtensionError(CANN_ERROR_TENSOR_DTYPE_REQUIRED.format(op_id=op.op_id, role=role))
             if tensors:
                 args["tensors"] = tensors
-            if view.get("output_dtype"):
-                args["output_dtype"] = view["output_dtype"]
-            if "causal" in view:
-                attrs.setdefault("causal", view["causal"])
+            if view.output.present and view.output.value.dtype.present:
+                args["output_dtype"] = view.output.value.dtype.value.value
     else:
-        if meta.get("input_format"):
-            args["dtype"] = meta["input_format"]
-        if meta.get("output_format"):
-            args["output_dtype"] = meta["output_format"]
-        if not (override_keys & _VECTOR_SHAPE_OVERRIDE_KEYS) and "tensors" not in args and op.local_shape:
+        if op.quant.input_format.present:
+            args["dtype"] = op.quant.input_format.value
+        if op.quant.output_format.present:
+            args["output_dtype"] = op.quant.output_format.value
+        if not override_keys & _VECTOR_SHAPE_OVERRIDE_KEYS and op.local_shape:
             if len(op.local_shape) == 1:
                 args["elements"] = op.local_shape[0]
             else:
-                rows = math.prod(op.local_shape[:-1])
-                cols = op.local_shape[-1]
-                gamma_dtype = str(meta.get("norm_gamma_dtype") or "")
-                act_dtype = str(args.get("dtype") or op.dtype or "bf16")
-                if gamma_dtype and gamma_dtype != act_dtype:
+                rows, cols = math.prod(op.local_shape[:-1]), op.local_shape[-1]
+                norm_dtype = op.quant.norm_parameter_dtype
+                gamma_dtype = norm_dtype.value.value if norm_dtype.present else ""
+                act_dtype = args.get("dtype") or op.dtype
+                if gamma_dtype and act_dtype and gamma_dtype != act_dtype:
                     args["tensors"] = {
                         "x": {"shape": [rows, cols], "dtype": act_dtype},
                         "gamma": {"shape": [cols], "dtype": gamma_dtype},
                     }
                 else:
-                    args["rows"] = rows
-                    args["columns"] = cols
-    if attrs:
-        args["attrs"] = attrs
+                    args["rows"], args["columns"] = rows, cols
     return args
 
 
-def _aclnn_args_from_item(
-    item: Any, *, symbol: str, kind: str, call_kwargs: Mapping[str, Any],
-) -> dict[str, Any]:
+def _cann_args_from_item(
+    item: _BindingValue, *, symbol: str, kind: str, call_kwargs: Mapping[str, _BindingValue],
+) -> _BindingPayload:
     override_keys = frozenset(k for k in call_kwargs if k not in _BUILDER_PROTOCOL_KEYS)
     if isinstance(item, OpSpec):
-        args = _aclnn_args_from_op(item, symbol=symbol, kind=kind, override_keys=override_keys)
+        args = _cann_args_from_op(item, symbol=symbol, kind=kind, override_keys=override_keys)
     elif isinstance(item, FormulaKernelSpec):
         args = {"api": symbol}
-        tensors = {
+        tensors: _BindingPayload = {
             tensor.name: {"shape": list(tensor.shape), "dtype": tensor.dtype}
             for tensor in (*item.inputs, *item.weights, *item.outputs)
             if tensor.shape
@@ -755,7 +993,7 @@ def _aclnn_args_from_item(
             args["dtype"] = item.inputs[0].dtype
         if item.outputs and item.outputs[0].dtype:
             args["output_dtype"] = item.outputs[0].dtype
-    elif isinstance(item, Mapping):
+    elif _is_declared_mapping(item):
         args = {k: v for k, v in item.items() if k not in _BUILDER_PROTOCOL_KEYS}
         args["api"] = symbol
     else:
@@ -763,8 +1001,12 @@ def _aclnn_args_from_item(
     for key, value in call_kwargs.items():
         if key in _BUILDER_PROTOCOL_KEYS:
             continue
-        if key in {"attrs", "tensors"} and isinstance(value, Mapping) and isinstance(args.get(key), Mapping):
-            merged_map = dict(args[key])
+        if (
+            key in {"attrs", "tensors"}
+            and _is_declared_mapping(value)
+            and _is_declared_mapping(existing := args.get(key))
+        ):
+            merged_map = dict(existing)
             merged_map.update(value)
             args[key] = merged_map
         else:
@@ -773,8 +1015,8 @@ def _aclnn_args_from_item(
 
 
 def _map_ops_structure(
-    ops: Any, transform_items: Callable[[tuple[Any, ...]], tuple[Any, ...]],
-) -> Any:
+    ops: _BindingValue, transform_items: Callable[[_OpGroup], _OpGroup],
+) -> _OpGroups:
     """Apply ``transform_items`` while preserving rank-indexed ``{replica: ops}`` maps."""
     if _is_rank_mapping(ops):
         return {
@@ -785,14 +1027,14 @@ def _map_ops_structure(
 
 
 def _prepare_impl_sequence(
-    raw_items: tuple[Any, ...],
-    merged_book: Any,
+    raw_items: _OpGroup,
+    merged_book: _ReplayBook | None,
     *,
     kernel_name: str,
     slug: str,
     abi_signature_id: str,
-) -> tuple[Any, ...]:
-    bound_ops: list[Any] = []
+) -> _OpGroup:
+    bound_ops: list[_BindingValue] = []
     for item in raw_items:
         if not isinstance(item, OpSpec):
             bound_ops.append(item)
@@ -807,29 +1049,29 @@ def _prepare_impl_sequence(
             )
             if matched is not None:
                 updated = replace(item, recipe=matched) if matched and matched != item.recipe else item
-                bound_ops.append(_strip_unbound_metadata(updated, kernel_name=kernel_name))
+                bound_ops.append(_mark_formula_binding(updated, implementation=kernel_name, state=BINDING_STATE_BOUND))
             else:
                 bound_ops.append(item)
         else:
-            bound_ops.append(_strip_unbound_metadata(item, kernel_name=kernel_name))
+            bound_ops.append(_mark_formula_binding(item, implementation=kernel_name, state=BINDING_STATE_BOUND))
     return tuple(bound_ops)
 
 
-def _attach_entry_deps(replacement: tuple[Any, ...], inherited_deps: tuple[str, ...]) -> tuple[Any, ...]:
+def _attach_entry_deps(replacement: _OpGroup, inherited_deps: tuple[str, ...]) -> _OpGroup:
     if not inherited_deps:
         return replacement
     internal_ids = {op.op_id for op in replacement if isinstance(op, OpSpec) and op.op_id}
-    patched: list[Any] = []
+    patched: list[_BindingValue] = []
     for op in replacement:
         if isinstance(op, OpSpec) and not (set(op.deps) & internal_ids):
-            merged_deps = tuple(dict.fromkeys((*inherited_deps, *op.deps)))
+            merged_deps = tuple(dict.fromkeys((*inherited_deps, *op.deps), True))
             patched.append(replace(op, deps=merged_deps))
         else:
             patched.append(op)
     return tuple(patched)
 
 
-def _terminal_op_ids(replacement: tuple[Any, ...]) -> tuple[str, ...]:
+def _terminal_op_ids(replacement: _OpGroup) -> tuple[str, ...]:
     ops = [op for op in replacement if isinstance(op, OpSpec) and op.op_id]
     if not ops:
         return ()
@@ -840,10 +1082,10 @@ def _terminal_op_ids(replacement: tuple[Any, ...]) -> tuple[str, ...]:
 
 
 def _namespace_replacement_ops(
-    replacement: tuple[Any, ...],
+    replacement: _OpGroup,
     prefix: str,
     used_ids: set[str],
-) -> tuple[Any, ...]:
+) -> _OpGroup:
     rename: dict[str, str] = {}
     for op in replacement:
         if isinstance(op, OpSpec) and op.op_id:
@@ -857,7 +1099,7 @@ def _namespace_replacement_ops(
             used_ids.add(cand)
     if not rename:
         return replacement
-    patched: list[Any] = []
+    patched: list[_BindingValue] = []
     for op in replacement:
         if isinstance(op, OpSpec) and op.op_id in rename:
             new_deps = tuple(rename.get(dep, dep) for dep in op.deps)
@@ -868,62 +1110,56 @@ def _namespace_replacement_ops(
 
 
 def _replace_sequence_with_impl(
-    items: tuple[Any, ...],
-    bound_impl_ops: tuple[Any, ...],
+    items: _OpGroup,
+    bound_impl_ops: _OpGroup,
     *,
     kernel_name: str,
     slug: str,
     abi_signature_id: str,
-) -> tuple[Any, ...]:
+) -> _OpGroup:
     impl_by_id = {
         op.op_id: op for op in bound_impl_ops
         if isinstance(op, OpSpec) and op.op_id
     }
-    incoming_ids = {
-        op.op_id for op in items
-        if isinstance(op, OpSpec) and op.op_id
-    }
+    declared_ops = tuple(item if isinstance(item, OpSpec) else None for item in items)
+    incoming_ids = {op.op_id for op in declared_ops if op is not None and op.op_id}
     # Use 1:1 per-op_id mapping only for single-op replacements or when multiple
     # distinct ops in the incoming group already match distinct implementation ops.
     use_per_id = len(bound_impl_ops) == 1 or len(set(impl_by_id) & incoming_ids) > 1
-    match_flags: list[tuple[bool, bool]] = []
-    for item in items:
-        is_per_id = use_per_id and isinstance(item, OpSpec) and item.op_id in impl_by_id
-        is_seq_match = not is_per_id and (
-            (isinstance(item, OpSpec) and (
-                (not use_per_id and item.op_id in impl_by_id)
+    matches: list[tuple[_BindingValue, OpSpec | None, OpSpec | None, bool]] = []
+    for item, op in zip(items, declared_ops, strict=True):
+        replacement = impl_by_id.get(op.op_id) if use_per_id and op is not None else None
+        if op is not None:
+            is_seq_match = replacement is None and (
+                (not use_per_id and op.op_id in impl_by_id)
                 or _op_matches_kernel_identity(
-                    item, kernel_name=kernel_name, slug=slug, abi_signature_id=abi_signature_id,
+                    op, kernel_name=kernel_name, slug=slug, abi_signature_id=abi_signature_id,
                 )
-            ))
-            or (isinstance(item, FormulaKernelSpec) and _formula_matches_kernel(
+            )
+        else:
+            is_seq_match = isinstance(item, FormulaKernelSpec) and _formula_matches_kernel(
                 item, kernel_name=kernel_name, abi_signature_id=abi_signature_id,
-            ))
-        )
-        match_flags.append((is_per_id, is_seq_match))
-    seq_match_count = sum(1 for _, is_seq in match_flags if is_seq)
-    used_ids: set[str] = {
-        item.op_id for item, (_is_per_id, is_seq) in zip(items, match_flags, strict=True)
-        if isinstance(item, OpSpec) and item.op_id and not is_seq
-    }
-    entries: list[tuple[Any, str | None]] = []
+            )
+        matches.append((item, op, replacement, is_seq_match))
+    seq_match_count = sum(1 for _, _, _, is_seq in matches if is_seq)
+    used_ids = {op.op_id for _, op, _, is_seq in matches if op is not None and op.op_id and not is_seq}
+    entries: list[tuple[_BindingValue, str | None]] = []
     id_remap: dict[str, tuple[str, ...]] = {}
     occ_idx = 0
-    for item, (is_per_id, is_seq_match) in zip(items, match_flags, strict=True):
-        if is_per_id:
-            rep_op = impl_by_id[item.op_id]
-            inherited = tuple(dep for dep in item.deps if dep != rep_op.op_id)
+    for item, op, rep_op, is_seq_match in matches:
+        if rep_op is not None and op is not None:
+            inherited = tuple(dep for dep in op.deps if dep != rep_op.op_id)
             if inherited:
-                merged_deps = tuple(dict.fromkeys((*inherited, *rep_op.deps)))
+                merged_deps = tuple(dict.fromkeys((*inherited, *rep_op.deps), True))
                 rep_op = replace(rep_op, deps=merged_deps)
             used_ids.add(rep_op.op_id)
-            entries.append((rep_op, item.op_id))
+            entries.append((rep_op, op.op_id))
             continue
         if is_seq_match:
             occ_idx += 1
-            inherited = item.deps if isinstance(item, OpSpec) else ()
-            source_id = item.op_id if isinstance(item, OpSpec) else None
-            impl_ids = {op.op_id for op in bound_impl_ops if isinstance(op, OpSpec) and op.op_id}
+            inherited = op.deps if op is not None else ()
+            source_id = op.op_id if op is not None else None
+            impl_ids = set(impl_by_id)
             needs_namespace = seq_match_count > 1 or bool(impl_ids & used_ids)
             if needs_namespace:
                 prefix = source_id or f"call{occ_idx}"
@@ -942,7 +1178,7 @@ def _replace_sequence_with_impl(
             entries.append((item, None))
     if not id_remap:
         return tuple(elem for elem, _ in entries)
-    rewritten: list[Any] = []
+    rewritten: list[_BindingValue] = []
     for elem, source_id in entries:
         if isinstance(elem, OpSpec) and elem.deps:
             new_deps: list[str] = []
@@ -954,42 +1190,42 @@ def _replace_sequence_with_impl(
                 else:
                     new_deps.append(dep)
             if changed:
-                rewritten.append(replace(elem, deps=tuple(dict.fromkeys(new_deps))))
+                rewritten.append(replace(elem, deps=tuple(dict.fromkeys(new_deps, True))))
                 continue
         rewritten.append(elem)
     return tuple(rewritten)
 
 
 def _bind_implementation_mapping(
-    ops: Any,
-    implementation: Mapping[str, Any],
+    ops: _BindingValue,
+    implementation: Mapping[str, _BindingValue],
     *,
-    recipe_book: Any,
-    caller_recipes: Any = None,
+    recipe_book: _ReplayBook | None,
+    caller_recipes: _BindingValue = None,
     kernel_name: str,
     slug: str,
     abi_signature_id: str,
-) -> dict[str, Any]:
+) -> _BindingPayload:
     out = dict(implementation)
     caller_book = (
-        _normalize_recipe_book(caller_recipes, slug=slug)
+        _normalize_replay_recipes(caller_recipes, slug=slug)
         if caller_recipes is not None else None
     )
     impl_book = (
-        _normalize_recipe_book(out.get("recipes"), slug=slug)
+        _normalize_replay_recipes(out.get("recipes"), slug=slug)
         if "recipes" in out else None
     )
-    merged_book = _merge_recipe_books(caller_book, recipe_book, impl_book)
+    merged_book = _merge_replay_recipes(caller_book, recipe_book, impl_book)
     if merged_book is not None:
         out["recipes"] = merged_book
     if "ops" not in out and "operators" not in out:
-        out["ops"] = _map_ops_structure(
-            ops,
-            lambda group: _bind_recipe_group(
+        def bind_group(group: _OpGroup) -> _OpGroup:
+            return _bind_recipe_group(
                 group, merged_book,
                 kernel_name=kernel_name, slug=slug, abi_signature_id=abi_signature_id,
-            ),
-        )
+            )
+
+        out["ops"] = _map_ops_structure(ops, bind_group)
         return out
 
     raw_impl_ops = out.get("ops", out.get("operators"))
@@ -1031,46 +1267,50 @@ def _bind_implementation_mapping(
     if not _iter_ops_items(ops):
         out["ops"] = bound_impl_ops
         return out
-    out["ops"] = _map_ops_structure(
-        ops,
-        lambda group: _replace_sequence_with_impl(
+    def replace_group(group: _OpGroup) -> _OpGroup:
+        return _replace_sequence_with_impl(
             group, bound_impl_ops,
             kernel_name=kernel_name, slug=slug, abi_signature_id=abi_signature_id,
-        ),
-    )
+        )
+
+    out["ops"] = _map_ops_structure(ops, replace_group)
     return out
 
 
-def _bind_aclnn_ops(
-    ops: Any,
+def _bind_cann_ops(
+    ops: _BindingValue,
     *,
     target_symbol: str,
-    recipe_book: Any,
+    recipe_book: _ReplayBook | None,
     kernel_name: str,
     slug: str,
     abi_signature_id: str,
-    call_kwargs: Mapping[str, Any],
-) -> dict[str, Any]:
-    from mindie_agent.sim.prediction.call_builders import (
-        _recipes as _aclnn_default_recipes,
-    )
-    from mindie_agent.sim.prediction.call_builders import (
-        build_call,
-        resolve_aclnn_abi,
-    )
-    clean_symbol = target_symbol.strip()
-    if clean_symbol.startswith("aclnn."):
-        clean_symbol = clean_symbol.split(".", 1)[1]
-    resolved_entry, (target_kind, target_recipe, _target_family, _mech) = resolve_aclnn_abi(clean_symbol)
+    call_kwargs: Mapping[str, _BindingValue],
+) -> _BindingPayload:
+    from mindie_agent.sim.prediction.call_builders import _recipes, resolve_native_abi
+
+    from .api_support import _build_call
+
+    resolve_abi: Callable[[str], tuple[str, tuple[str, str, str, str]]] = resolve_native_abi
+    default_recipes: Callable[[str, str], tuple[_ReplayBook, Recipe | None]] = _recipes
+    clean_symbol = _canonical_native_entry(target_symbol) or target_symbol.strip().removeprefix(CANN_QUALIFIED_ENTRY_PREFIX)
+    resolved_entry, (target_kind, target_recipe, _target_family, _mech) = resolve_abi(clean_symbol)
     override_keys = tuple(k for k in call_kwargs if k not in _BUILDER_PROTOCOL_KEYS)
-    default_books: list[Any] = []
+    default_books: list[_ReplayBook] = []
     consumed_overrides = False
 
-    def _lower_group(items: tuple[Any, ...]) -> tuple[Any, ...]:
+    def lower_call(args: _BindingPayload) -> tuple[OpSpec, ...]:
+        built = _build_call({"builder": CANN_CALL_NAMESPACE, "arguments": args})
+        if not isinstance(built.recipes, _ReplayBook):
+            raise TypeError("native call builder requires an execution program book")
+        default_books.append(built.recipes)
+        return built.ops
+
+    def _lower_group(items: _OpGroup) -> _OpGroup:
         nonlocal consumed_overrides
-        lowered: list[Any] = []
+        lowered: list[_BindingValue] = []
         for item in items:
-            if not _item_matches_aclnn(
+            if not _item_matches_cann(
                 item,
                 target_symbol=clean_symbol,
                 resolved_entry=resolved_entry,
@@ -1084,52 +1324,50 @@ def _bind_aclnn_ops(
             if (
                 not override_keys
                 and isinstance(item, OpSpec)
-                and _is_exact_aclnn_op(
+                and _is_exact_cann_op(
                     item, resolved_entry=resolved_entry, target_recipe=target_recipe,
                 )
             ):
-                default_books.append(_aclnn_default_recipes(target_kind, target_recipe)[0])
-                lowered.append(_strip_unbound_metadata(item, kernel_name=kernel_name))
+                default_books.append(default_recipes(target_kind, target_recipe)[0])
+                lowered.append(_mark_formula_binding(item, implementation=kernel_name, state=BINDING_STATE_BOUND))
                 continue
-            args = _aclnn_args_from_item(
+            args = _cann_args_from_item(
                 item, symbol=clean_symbol, kind=target_kind, call_kwargs=call_kwargs,
             )
             if override_keys:
                 consumed_overrides = True
-            built = build_call({"builder": "aclnn", "arguments": args})
-            default_books.append(built.recipes)
-            if isinstance(item, OpSpec) and len(built.ops) == 1:
+            built_ops = lower_call(args)
+            if isinstance(item, OpSpec) and len(built_ops) == 1:
                 rebuilt = replace(
-                    built.ops[0],
+                    built_ops[0],
                     op_id=item.op_id, deps=item.deps, stage=item.stage,
                     layer=item.layer, requests=item.requests, stream=item.stream,
                 )
-                lowered.append(_strip_unbound_metadata(rebuilt, kernel_name=kernel_name))
+                lowered.append(_mark_formula_binding(rebuilt, implementation=kernel_name, state=BINDING_STATE_BOUND))
             else:
                 lowered.extend(
-                    _strip_unbound_metadata(op, kernel_name=kernel_name)
-                    for op in built.ops
+                    _mark_formula_binding(op, implementation=kernel_name, state=BINDING_STATE_BOUND)
+                    for op in built_ops
                 )
         return tuple(lowered)
 
     if not _iter_ops_items(ops) and override_keys:
-        args = _aclnn_args_from_item(
+        args = _cann_args_from_item(
             {}, symbol=clean_symbol, kind=target_kind, call_kwargs=call_kwargs,
         )
         consumed_overrides = True
-        built = build_call({"builder": "aclnn", "arguments": args})
-        default_books.append(built.recipes)
-        result_ops: Any = tuple(
-            _strip_unbound_metadata(op, kernel_name=kernel_name) for op in built.ops
+        result_ops: _OpGroups = tuple(
+            _mark_formula_binding(op, implementation=kernel_name, state=BINDING_STATE_BOUND)
+            for op in lower_call(args)
         )
     else:
         result_ops = _map_ops_structure(ops, _lower_group)
     caller_book = (
-        _normalize_recipe_book(call_kwargs["recipes"], slug=slug)
+        _normalize_replay_recipes(call_kwargs["recipes"], slug=slug)
         if call_kwargs.get("recipes") is not None else None
     )
-    merged = _merge_recipe_books(*default_books, caller_book, recipe_book)
-    payload: dict[str, Any] = {"ops": result_ops}
+    merged = _merge_replay_recipes(*default_books, caller_book, recipe_book)
+    payload: _BindingPayload = {"ops": result_ops}
     if merged is not None:
         payload["recipes"] = merged
     if consumed_overrides:
@@ -1137,18 +1375,40 @@ def _bind_aclnn_ops(
     return payload
 
 
+def _binding_details(
+    spec_or_name: FormulaKernelSpec | str,
+    kernel_name: str,
+    abi_signature_id: str,
+    cann_symbol: str | None,
+    overrides: Mapping[str, _ArgumentValue] | None,
+) -> dict[str, _ArgumentValue]:
+    fields: dict[str, _ArgumentValue] = {
+        "binding_state": BINDING_STATE_BOUND,
+        "bound_kernel_name": kernel_name,
+        "layer": "layer2_bound_implementation",
+    }
+    if isinstance(spec_or_name, FormulaKernelSpec):
+        fields["equations"] = list(spec_or_name.equations)
+        fields["abi_signature_id"] = abi_signature_id
+    if cann_symbol:
+        fields[CANN_API_KEY] = str(cann_symbol)
+    if overrides:
+        fields.update(dict(overrides))
+    return fields
+
+
 def bind_kernel_implementation(
     spec_or_name: FormulaKernelSpec | str,
     *,
-    implementation: Callable[..., Any] | Mapping[str, Any] | None = None,
+    implementation: _Implementation | Mapping[str, _BindingValue] | None = None,
     extension_id: str | None = None,
     version: str = "1.0.0",
     provider_name: str | None = None,
     capability: str = "operator",
-    recipe: Any = None,
-    aclnn_api: str | None = None,
+    recipe: _ReplayInput = None,
+    cann_api: str | None = None,
     aclnn_symbol: str | None = None,
-    metadata: Mapping[str, Any] | None = None,
+    metadata: Mapping[str, _ArgumentValue] | None = None,
     default: bool = True,
 ) -> Extension:
     """Layer-2 SDK: bind a formula kernel or custom op to a real ``Extension`` / ``Provider``.
@@ -1160,7 +1420,7 @@ def bind_kernel_implementation(
     kernel_name = spec_or_name.name if isinstance(spec_or_name, FormulaKernelSpec) else str(spec_or_name or "").strip()
     if not kernel_name:
         raise ExtensionError("bind_kernel_implementation_requires_kernel_name")
-    if implementation is None and recipe is None and not (aclnn_api or aclnn_symbol):
+    if implementation is None and recipe is None and not (cann_api or aclnn_symbol):
         raise ExtensionError(f"bind_kernel_implementation_requires_real_binding:{kernel_name}")
 
     slug = _SLUG_RE.sub("_", kernel_name.lower()).strip("_") or "custom_kernel"
@@ -1170,23 +1430,16 @@ def bind_kernel_implementation(
         spec_or_name.resolved_abi_signature()
         if isinstance(spec_or_name, FormulaKernelSpec) else ""
     )
-    binding_meta: dict[str, Any] = {
-        "binding_state": BINDING_STATE_BOUND,
-        "bound_kernel_name": kernel_name,
-        "layer": "layer2_bound_implementation",
-    }
-    if isinstance(spec_or_name, FormulaKernelSpec):
-        binding_meta["equations"] = list(spec_or_name.equations)
-        binding_meta["abi_signature_id"] = abi_signature_id
-    if aclnn_api or aclnn_symbol:
-        binding_meta["aclnn_api"] = str(aclnn_api or aclnn_symbol)
-    if metadata:
-        binding_meta.update(dict(metadata))
+    binding_details = _binding_details(
+        spec_or_name, kernel_name, abi_signature_id, cann_api or aclnn_symbol, metadata,
+    )
 
     if callable(implementation):
-        purpose = "report" if capability in {"operator", "native", "graph"} and recipe is None and not (aclnn_api or aclnn_symbol) else "builder"
+        purpose = "report" if capability in {"operator", "native", "graph"} and recipe is None and not (cann_api or aclnn_symbol) else "builder"
 
-        def _callable_factory(*, case: Any, ops: Any, **kwargs: Any) -> Any:
+        def _callable_factory(
+            *, case: Case | ExecutionEnvironment, ops: _BindingValue, **kwargs: _BindingValue,
+        ) -> _BindingValue:
             return implementation(case=case, ops=ops, **kwargs)
 
         provider = Provider(
@@ -1197,14 +1450,16 @@ def bind_kernel_implementation(
             version=version,
             default=default,
             description=f"Layer-2 bound implementation for {kernel_name}",
-            metadata=binding_meta,
+            metadata=plain_json_object(normalize_json_object(binding_details)),
         )
-        return Extension(id=ext_id, version=version, providers=(provider,), metadata=binding_meta)
+        return Extension(id=ext_id, version=version, providers=(provider,), metadata=plain_json_object(normalize_json_object(binding_details)))
 
-    normalized_recipe = _normalize_recipe_book(recipe, slug=slug)
-    target_aclnn = str(aclnn_api or aclnn_symbol or "").strip()
+    normalized_recipe = _normalize_replay_recipes(recipe, slug=slug)
+    target_cann = str(cann_api or aclnn_symbol or "").strip()
 
-    def _builder_factory(*, case: Any, ops: Any, **kwargs: Any) -> Mapping[str, Any]:
+    def _builder_factory(
+        *, case: Case | ExecutionEnvironment, ops: _BindingValue, **kwargs: _BindingValue,
+    ) -> _BindingPayload:
         del case
         if isinstance(implementation, Mapping):
             return _bind_implementation_mapping(
@@ -1213,29 +1468,26 @@ def bind_kernel_implementation(
                 caller_recipes=kwargs.get("recipes"),
                 kernel_name=kernel_name, slug=slug, abi_signature_id=abi_signature_id,
             )
-        if target_aclnn:
-            return _bind_aclnn_ops(
+        if target_cann:
+            return _bind_cann_ops(
                 ops,
-                target_symbol=target_aclnn,
+                target_symbol=target_cann,
                 recipe_book=normalized_recipe,
                 kernel_name=kernel_name, slug=slug, abi_signature_id=abi_signature_id,
                 call_kwargs=kwargs,
             )
         caller_book = (
-            _normalize_recipe_book(kwargs["recipes"], slug=slug)
+            _normalize_replay_recipes(kwargs["recipes"], slug=slug)
             if kwargs.get("recipes") is not None else None
         )
-        merged_book = _merge_recipe_books(caller_book, normalized_recipe)
-        return {
-            "ops": _map_ops_structure(
-                ops,
-                lambda group: _bind_recipe_group(
-                    group, normalized_recipe,
-                    kernel_name=kernel_name, slug=slug, abi_signature_id=abi_signature_id,
-                ),
-            ),
-            "recipes": merged_book,
-        }
+        merged_book = _merge_replay_recipes(caller_book, normalized_recipe)
+        def bind_group(group: _OpGroup) -> _OpGroup:
+            return _bind_recipe_group(
+                group, normalized_recipe,
+                kernel_name=kernel_name, slug=slug, abi_signature_id=abi_signature_id,
+            )
+
+        return {"ops": _map_ops_structure(ops, bind_group), "recipes": merged_book}
 
     provider = Provider(
         capability=capability,
@@ -1245,17 +1497,17 @@ def bind_kernel_implementation(
         version=version,
         default=default,
         description=f"Layer-2 recipe/ABI binding for {kernel_name}",
-        metadata=binding_meta,
+        metadata=plain_json_object(normalize_json_object(binding_details)),
     )
-    return Extension(id=ext_id, version=version, providers=(provider,), metadata=binding_meta)
+    return Extension(id=ext_id, version=version, providers=(provider,), metadata=plain_json_object(normalize_json_object(binding_details)))
 
 
 def model_target_ceiling(
-    model: Any,
-    hardware: Any = "a5",
+    model: ModelInput,
+    hardware: HardwareInput = "a5",
     /,
-    **kwargs: Any,
-) -> dict[str, Any]:
+    **kwargs: Unpack[_SolveOptions],
+) -> dict[str, JsonTree]:
     """First-class Modeling Mode entrypoint (``allow_unbound_formula=True``).
 
     Independently solves ``Before (Parallel0, B0)`` (current-stack simulation)
@@ -1267,8 +1519,7 @@ def model_target_ceiling(
     return evaluate_ceiling(model, hardware, **kwargs)
 
 
-
-__all__ = [
+__all__ = (
     "FormulaKernelEvaluation",
     "FormulaKernelSpec",
     "FormulaTensorSpec",
@@ -1277,4 +1528,4 @@ __all__ = [
     "evaluate_formula_kernel",
     "model_target_ceiling",
     "simulate_formula_kernel",
-]
+)

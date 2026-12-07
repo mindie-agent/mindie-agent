@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable, Container, Iterable
 
 from .moe import (
     MOE_FUSION_TYPES,
@@ -26,7 +27,18 @@ from .moe import (
     quant_fusion_contract,
     quant_fusion_scope,
 )
-from .vocabulary import native_tensor_contract, native_tensor_diagnostic
+from .vocabulary import (
+    ContractDiagnostic,
+    ContractProjection,
+    NativeTensorContract,
+    ObservedContract,
+    TensorCapture,
+    TensorSlot,
+    TensorSlots,
+    _slot_dtype_layout,
+    native_tensor_contract,
+    native_tensor_diagnostic,
+)
 
 NORM_GATE = "_layer_norm_fwd_1pass_kernel_npu"
 KIMI_NORM_GATE = "layer_norm_gated_fwd_kernel"
@@ -53,11 +65,11 @@ SITU_MX_SCALE_BLOCK_WIDTH = 64
 QKV_NORM_ROPE_REQUIRED_OUTPUT_SLOTS = 4
 
 
-def _situ_mx_contract(inputs, outputs):
+def _situ_mx_contract(inputs: TensorSlots, outputs: TensorSlots) -> ObservedContract | None:
     if len(inputs) != 1 or len(outputs) != 2:
         return None
     x, (y, scales) = inputs[0], outputs
-    if (len(x[0]) != 2 or x[1:] != ("bf16", "ND")
+    if (len(x[0]) != 2 or _slot_dtype_layout(x) != ("bf16", "ND")
             or x[0][-1] <= 0 or x[0][-1] % SITU_MX_CHANNEL_DIVISOR):
         return None
     rows, width = x[0][0], x[0][-1] // 2
@@ -67,22 +79,22 @@ def _situ_mx_contract(inputs, outputs):
     return "situ_mxquant_active", "SituMxQuant", x, y, scales
 
 
-def _kimi_gated_rows(inputs, outputs):
+def _kimi_gated_rows(inputs: TensorSlots, outputs: TensorSlots) -> ObservedContract | None:
     """The KDA wrapper flattens leading axes and exposes only the primary output."""
     if len(inputs) != 3 or len(outputs) != 1:
         return None
     x, gate, weight = inputs
     if (len(x[0]) < 2 or len(gate[0]) < 2 or not x[0][-1]
             or gate[0][-1] != x[0][-1] or math.prod(gate[0]) != math.prod(x[0])
-            or gate[1:] != x[1:] or outputs[0] != x
-            or weight != ((x[0][-1],), *x[1:])):
+            or _slot_dtype_layout(gate) != _slot_dtype_layout(x) or outputs[0] != x
+            or weight != ((x[0][-1],), *_slot_dtype_layout(x))):
         return None
     rows = math.prod(x[0][:-1])
     return ("gated_norm_active_rows", KIMI_NORM_GATE,
-            ((rows, x[0][-1]), *x[1:]), weight)
+            ((rows, x[0][-1]), *_slot_dtype_layout(x)), weight)
 
 
-def _normalization_slots(kind, inputs, outputs):
+def _normalization_slots(kind: str, inputs: TensorSlots, outputs: TensorSlots) -> bool:
     """Validate the retained native pattern; other valid exporter ABIs stay unknown."""
     if kind == NORM_GATE:
         if len(inputs) != 3 or len(outputs) != 2:
@@ -91,14 +103,14 @@ def _normalization_slots(kind, inputs, outputs):
         y, statistics = outputs
         if len(x[0]) != 2 or weight[0] != (x[0][-1],) or gate != x or y != x:
             return False
-        return (weight[1:] == x[1:]
+        return (_slot_dtype_layout(weight) == _slot_dtype_layout(x)
                 and statistics == ((x[0][0],), "fp32", "ND"))
     if kind == "GemmaRmsNorm":
         if len(inputs) != 2 or len(outputs) != 2:
             return False
         x, weight = inputs
         y, statistics = outputs
-        return (len(x[0]) == 2 and weight == ((x[0][-1],), *x[1:])
+        return (len(x[0]) == 2 and weight == ((x[0][-1],), *_slot_dtype_layout(x))
                 and y == x and statistics == ((x[0][0], 1), "fp32", "ND"))
     if kind == "AddRmsNormBias":
         if len(inputs) != 4 or len(outputs) != 3:
@@ -106,13 +118,13 @@ def _normalization_slots(kind, inputs, outputs):
         x, residual, weight, bias = inputs
         y, statistics, residual_output = outputs
         return (len(x[0]) == 2 and residual == x and y == x and residual_output == x
-                and weight == ((x[0][-1],), *x[1:])
+                and weight == ((x[0][-1],), *_slot_dtype_layout(x))
                 and bias in {((), None, None), weight}
                 and statistics == ((x[0][0], 1), "fp32", "ND"))
     return False
 
 
-def observed_fused_contract(row):
+def observed_fused_contract(row: TensorCapture) -> ObservedContract | None:
     if row.kind not in FUSED_TYPES:
         return None
     contract = native_tensor_contract(row)
@@ -134,29 +146,30 @@ def observed_fused_contract(row):
     return contract if _normalization_slots(row.kind, inputs, outputs) else None
 
 
-def fused_contract_scope(row):
+def fused_contract_scope(row: TensorCapture) -> dict[str, object] | None:
     if row.kind not in FUSED_TYPES:
         return None
-    scope = {
+    semantic_limits = [
+        "Tensor equality does not establish compiled flags, numerical equivalence or layer occurrence.",
+    ]
+    scope: dict[str, object] = {
         "comparison_scope": "native_tensor_slots; scalar_flags_and_tensor_values_not_observed",
         "unobserved_fields": list(UNOBSERVED_FIELDS[row.kind]),
         "basis": "captured_tensor_descriptors",
-        "semantic_limits": [
-            "Tensor equality does not establish compiled flags, numerical equivalence or layer occurrence.",
-        ],
+        "semantic_limits": semantic_limits,
     }
     if row.kind == "SituMxQuant":
         scope["comparison_scope"] = (
             "active_input_output_and_MX_scale_descriptors; "
             "activation_scalar_parameters_and_quantization_mode_not_compared")
-        scope["semantic_limits"].append(
+        semantic_limits.append(
             "The native kind establishes a SiTU/MX boundary; beta, linear_beta and "
             "activate_left require an independent caller declaration and are not inferred from shape.")
     elif row.kind == KIMI_NORM_GATE:
         scope["comparison_scope"] = (
             "active_row_geometry_weight_dtype_and_ND_descriptors; "
             "auxiliary_outputs_and_scalar_flags_not_compared; no_full_native_abi_equality")
-        scope["semantic_limits"].append(
+        semantic_limits.append(
             "The KDA wrapper reshapes x and gate to rows by final feature dimension, "
             "restores the primary output shape, and discards mean/rstd. This comparison "
             "does not alias the Qwen normalization kernel or establish the compiled RMS/gate flags.")
@@ -166,19 +179,19 @@ def fused_contract_scope(row):
         scope["comparison_scope"] = "incomplete_native_output_slots; no_contract_equality"
         scope["required_output_slots"] = QKV_NORM_ROPE_REQUIRED_OUTPUT_SLOTS
         scope["observed_output_slots"] = len(row.output_shapes) if row.output_shapes else 0
-        scope["semantic_limits"].append(
+        semantic_limits.append(
             "The referenced wrapper declares Q/K/V/gate outputs; the retained export cannot identify them.")
     elif row.kind == "AddRmsNormBias":
-        scope["semantic_limits"].append(
+        semantic_limits.append(
             "The fourth slot distinguishes absent beta from a channel-wise affine beta. "
             "Caller-side weight shifts and the checkpoint configuration remain unknown.")
     elif row.kind == "GemmaRmsNorm":
-        scope["semantic_limits"].append(
+        semantic_limits.append(
             "The native Gemma operator identity is retained; it is not aliased to ordinary RmsNorm.")
     return scope
 
 
-def fused_contract_diagnostic(row):
+def fused_contract_diagnostic(row: TensorCapture) -> ContractDiagnostic | None:
     if row.kind not in FUSED_TYPES:
         return None
     descriptor = native_tensor_contract(row)
@@ -262,21 +275,23 @@ _ACTIVATION = _FLOAT | {"int8", "fp8_e4m3"}
 _EMPTY = ((), None, None)
 
 
-def _tensor(slot, rank, dtypes, formats=("ND",)):
+def _tensor(slot: TensorSlot, rank: int, dtypes: Container[str | None], formats: Container[str | None] = ("ND",)) -> bool:
     shape, dtype, layout = slot
     return (len(shape) == rank and all(dim > 0 for dim in shape)
             and dtype in dtypes and layout in formats)
 
 
-def _issue(kind, reason, detail, missing=()):
-    return {
+def _issue(kind: str, reason: str, detail: str, missing: Iterable[str] = ()) -> ContractDiagnostic:
+    issue: ContractDiagnostic = {
         "category": "capture_metadata_missing" if missing else "contract_support_gap",
         "reason": reason, "detail": detail, "operator_type": kind,
-        **({"missing_fields": list(missing)} if missing else {}),
     }
+    if missing:
+        issue["missing_fields"] = list(missing)
+    return issue
 
 
-def _lightning(inputs, outputs):
+def _lightning(inputs: TensorSlots, outputs: TensorSlots) -> ContractProjection:
     kind = "LightningIndexer"
     required = (("input[0].shape", inputs[0]), ("input[1].shape", inputs[1]),
                 ("input[2].shape", inputs[2]), ("output[0].shape", outputs[0]))
@@ -302,7 +317,7 @@ def _lightning(inputs, outputs):
     return ("lightning_indexer_active", kind, (query, weights), cache_head, indices), None
 
 
-def _mla(raw_kind, inputs, outputs):
+def _mla(raw_kind: str, inputs: TensorSlots, outputs: TensorSlots) -> ContractProjection:
     is_v4 = raw_kind in MLA_PROLOG_V4_KINDS
     canonical_kind = (MLA_PROLOG_V4_CANONICAL_KIND if is_v4
                       else MLA_PROLOG_V3_KIND)
@@ -311,8 +326,8 @@ def _mla(raw_kind, inputs, outputs):
     # BF16 rotary values and four FP32 scales in one 656-byte row. Its second
     # cache descriptor is explicitly empty, not missing floating cache data.
     packed = _tensor(inputs[MLA_PACKED_CACHE_INPUT_INDEX], MLA_PACKED_CACHE_RANK, {"int8"})
-    required = [(f"input[{i}].shape", inputs[i])
-                for i in (*range(MLA_PRIMARY_INPUT_COUNT), MLA_PACKED_CACHE_INPUT_INDEX)]
+    primary_indices: tuple[int, ...] = (*range(MLA_PRIMARY_INPUT_COUNT), MLA_PACKED_CACHE_INPUT_INDEX)
+    required = [(f"input[{i}].shape", inputs[i]) for i in primary_indices]
     required += [(f"output[{i}].shape", outputs[i])
                  for i in range(MLA_PRIMARY_OUTPUT_COUNT)]
     if not packed:
@@ -366,7 +381,7 @@ def _mla(raw_kind, inputs, outputs):
             return None, _issue(raw_kind, "unsupported_mla_packed_cache",
                                 "The retained packed ABI requires 512 latent bytes, "
                                 "64 BF16 rotary values, four FP32 scales and an empty second cache.")
-        cache_heads = (((1, MLA_PACKED_CACHE_ROW_WIDTH), "int8", "ND"), _EMPTY)
+        cache_heads: TensorSlots = (((1, MLA_PACKED_CACHE_ROW_WIDTH), "int8", "ND"), _EMPTY)
     else:
         if (cache[0][2:] != (1, latent) or rope_cache[0][2:] != (1, rope_width)
                 or cache[1] != rope_cache[1] or cache[1] != query[1]
@@ -398,7 +413,7 @@ def _mla(raw_kind, inputs, outputs):
             parameters, cache_heads, output_slots), None
 
 
-def _recurrent_gdn(inputs, outputs):
+def _recurrent_gdn(inputs: TensorSlots, outputs: TensorSlots) -> ContractProjection:
     kind = "RecurrentGatedDeltaRule"
     query, key, value, beta, state, lengths, indices, gate = inputs[:8]
     gk, accepted = (_EMPTY, inputs[8]) if len(inputs) == 9 else inputs[8:10]
@@ -433,7 +448,7 @@ def _recurrent_gdn(inputs, outputs):
     return ("recurrent_vector", (tokens, key_heads, heads, dk, dv), sequences, state[1]), None
 
 
-def _chunk_gdn(native):
+def _chunk_gdn(native: NativeTensorContract) -> ContractProjection:
     _, kind, inputs, outputs = native
     query, key, value, beta, workspace, gate = inputs[:6]
     gk, state, lengths, chunks = ((_EMPTY, *inputs[6:]) if len(inputs) == 9 else inputs[6:])
@@ -470,7 +485,7 @@ def _chunk_gdn(native):
     return native, None
 
 
-def subgraph_contract(native):
+def subgraph_contract(native: NativeTensorContract) -> ContractProjection:
     """Return (active contract, issue) after native slot cardinality validation."""
     _, kind, inputs, outputs = native
     if kind == "RecurrentGatedDeltaRule":
@@ -482,7 +497,7 @@ def subgraph_contract(native):
     return _lightning(inputs, outputs)
 
 
-def subgraph_contract_scope(row):
+def subgraph_contract_scope(row: TensorCapture) -> dict[str, object]:
     common = {
         "occurrence_identity": False,
         "unobserved": ["tensor_values", "scalar_dispatch_arguments", "selected_tiling",
@@ -564,7 +579,7 @@ RECURRENT_KDA_INPUT_COUNT = 10
 RECURRENT_KDA_OUTPUT_COUNT = 3
 RECURRENT_KDA_ACCEPTED_TOKENS_INPUT_COUNT = 11
 RECURRENT_KDA_ACCEPTED_TOKENS_OUTPUT_COUNT = 3
-RECURRENT_KDA_REQUIRED_INPUT_SLOTS = (*range(6), 8, 9)
+RECURRENT_KDA_REQUIRED_INPUT_SLOTS: tuple[int, ...] = (*range(6), 8, 9)
 RECURRENT_KDA_GATE_PARAMETER_INPUT_SLOTS = (3, 4, 5, 8, 9)
 RECURRENT_KDA_GATE_RANK = 4
 RECURRENT_KDA_BETA_RANK = 3
@@ -625,11 +640,11 @@ _ATTN_RES_SOURCE_INTERFACE = {
 
 
 
-def _tail(slot, axes=1):
+def _tail(slot: TensorSlot, axes: int = 1) -> TensorSlot:
     return (slot[0][-axes:], slot[1], slot[2])
 
 
-def _missing(kind, inputs, outputs, ins, outs):
+def _missing(kind: str, inputs: TensorSlots, outputs: TensorSlots, ins: Iterable[int], outs: Iterable[int]) -> ContractDiagnostic | None:
     missing = [f"input[{i}].shape" for i in ins if not inputs[i][0]]
     missing += [f"output[{i}].shape" for i in outs if not outputs[i][0]]
     return (_issue(kind, "missing_active_tensor_shapes",
@@ -637,7 +652,7 @@ def _missing(kind, inputs, outputs, ins, outs):
             if missing else None)
 
 
-def _quant_indexer(inputs, outputs):
+def _quant_indexer(inputs: TensorSlots, outputs: TensorSlots) -> ContractProjection:
     kind = QUANT_INDEXER
     missing = _missing(kind, inputs, outputs, QUANT_INDEXER_REQUIRED_INPUT_SLOTS, (0,))
     if missing:
@@ -657,7 +672,7 @@ def _quant_indexer(inputs, outputs):
             or not _tensor(inputs[10], 2, {"int32"})
             or not _tensor(indices, QUANT_INDEXER_INDICES_RANK, {"int32"})
             or weights[0] != query[0][:2] or qscale[0] != weights[0]
-            or kscale[0] != cache[0][:-1] or qscale[1:] != kscale[1:]
+            or kscale[0] != cache[0][:-1] or _slot_dtype_layout(qscale) != _slot_dtype_layout(kscale)
             or query[0][-1] != cache[0][-1]
             or indices[0][:2] != (query[0][0], cache[0][2])):
         return None, _issue(
@@ -669,7 +684,7 @@ def _quant_indexer(inputs, outputs):
             (_tail(cache, 2), _tail(kscale)), indices), None
 
 
-def _hc_pre(inputs, outputs):
+def _hc_pre(inputs: TensorSlots, outputs: TensorSlots) -> ContractProjection:
     kind = "HcPre"
     missing = _missing(kind, inputs, outputs, range(HC_PRE_INPUT_COUNT),
                        range(HC_PRE_OUTPUT_COUNT))
@@ -705,7 +720,7 @@ def _hc_pre(inputs, outputs):
     return ("hyper_connection_active", kind, canonical_inputs, canonical_outputs), None
 
 
-def _hc_post(inputs, outputs):
+def _hc_post(inputs: TensorSlots, outputs: TensorSlots) -> ContractProjection:
     kind = "HcPost"
     missing = _missing(kind, inputs, outputs, range(HC_POST_INPUT_COUNT), (0,))
     if missing:
@@ -730,7 +745,7 @@ def _hc_post(inputs, outputs):
     return ("hyper_connection_active", kind, canonical_inputs, (canonical_inputs[1],)), None
 
 
-def _compressor(inputs, outputs):
+def _compressor(inputs: TensorSlots, outputs: TensorSlots) -> ContractProjection:
     kind = "Compressor"
     missing = _missing(kind, inputs, outputs, range(COMPRESSOR_REQUIRED_INPUT_COUNT),
                        range(COMPRESSOR_OUTPUT_COUNT))
@@ -743,7 +758,7 @@ def _compressor(inputs, outputs):
             or not _tensor(state, COMPRESSOR_STATE_RANK, {"fp32"}) or not _tensor(ape, 2, {"fp32"})
             or not _tensor(norm, 1, _FLOAT | {"fp32"})
             or not all(_tensor(slot, 2, _FLOAT | {"fp32"}) for slot in (sin, cos))
-            or wgate != wkv or wkv[1:] != x[1:] or result[1:] != x[1:]
+            or wgate != wkv or _slot_dtype_layout(wkv) != _slot_dtype_layout(x) or _slot_dtype_layout(result) != _slot_dtype_layout(x)
             or wkv[0][1] != x[0][1] or ape[0][1] != wkv[0][0]
             or state[0][-1] != 2 * wkv[0][0] or outputs[1] != state
             or result[0][-1] != norm[0][0] or wkv[0][0] % norm[0][0]
@@ -758,7 +773,7 @@ def _compressor(inputs, outputs):
             (_tail(sin), _tail(cos)), _tail(result)), None
 
 
-def _recurrent_kda(inputs, outputs):
+def _recurrent_kda(inputs: TensorSlots, outputs: TensorSlots) -> ContractProjection:
     kind = "RecurrentKda"
     missing = _missing(kind, inputs, outputs, RECURRENT_KDA_REQUIRED_INPUT_SLOTS,
                        range(RECURRENT_KDA_OUTPUT_COUNT))
@@ -778,7 +793,7 @@ def _recurrent_kda(inputs, outputs):
             or dt_bias != ((gate[0][-2] * gate[0][-1],), "fp32", "ND")
             or any(not slot[0] or slot[1] not in _FLOAT or slot[2] != "ND"
                    for slot in (*inputs[:3], outputs[0]))
-            or len({slot[1:] for slot in (*inputs[:3], outputs[0])}) != 1
+            or len({_slot_dtype_layout(slot) for slot in (*inputs[:3], outputs[0])}) != 1
             or state[1] not in {"bf16", "fp32"} or state[2] != "ND"
             or outputs[1:] != (state, state)):
         return None, _issue(
@@ -788,17 +803,17 @@ def _recurrent_kda(inputs, outputs):
             "Q/K/V and state backing shapes are not interpreted as active views.")
     return (
         "recurrent_kda_parameters_active", kind, (gate, beta, a_log, dt_bias),
-        tuple(slot[1:] for slot in inputs[:3]), state[1:], outputs[0][1:],
+        tuple(_slot_dtype_layout(slot) for slot in inputs[:3]), _slot_dtype_layout(state), _slot_dtype_layout(outputs[0]),
     ), None
 
 
-_PROJECTORS = {
+_PROJECTORS: dict[str, Callable[[TensorSlots, TensorSlots], ContractProjection]] = {
     QUANT_INDEXER: _quant_indexer, "HcPre": _hc_pre, "HcPost": _hc_post,
     "Compressor": _compressor, "RecurrentKda": _recurrent_kda,
 }
 
 
-def _project(row):
+def _project(row: TensorCapture) -> ContractProjection:
     native = native_tensor_contract(row)
     if native is None:
         return None, native_tensor_diagnostic(row)
@@ -826,13 +841,13 @@ def _project(row):
     return _PROJECTORS[row.kind](inputs, outputs)
 
 
-def observed_fusion_contract(row):
+def observed_fusion_contract(row: TensorCapture) -> ObservedContract | None:
     if row.kind not in FUSION_TYPES:
         return None
     return _project(row)[0]
 
 
-def fusion_contract_diagnostic(row):
+def fusion_contract_diagnostic(row: TensorCapture) -> ContractDiagnostic | None:
     if row.kind not in FUSION_TYPES:
         return None
     contract, issue = _project(row)
@@ -844,7 +859,7 @@ def fusion_contract_diagnostic(row):
     }
 
 
-def fusion_contract_scope(row):
+def fusion_contract_scope(row: TensorCapture) -> dict[str, object] | None:
     if row.kind not in FUSION_TYPES:
         return None
     if row.kind in MOE_FUSION_TYPES:

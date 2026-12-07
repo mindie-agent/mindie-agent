@@ -21,26 +21,45 @@
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from statistics import median
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any
+
 from .compare_acceptance import (
     build_median_tables,
     classify_operator_sequence,
-    compare_run_binding,
 )
-from .compare_metric import metric as _metric, num as _num
-
 from .compare_clock import (
-    COMPARISON_SCHEMA, _BLOCK_ORDER, _LEGACY_ROW_METRICS, _RATIO_METRICS, _ROW_METRICS, _block_declared,
-    _clear_derived, _column_values, _declared_invalid, _declared_mismatch, _dedupe, _lim,
-    _p50_provenance, _structural_reuse,
+    _BLOCK_ORDER,
+    _LEGACY_ROW_METRICS,
+    _RATIO_METRICS,
+    _ROW_METRICS,
+    COMPARISON_SCHEMA,
+    _block_declared,
+    _clear_derived,
+    _column_values,
+    _declared_invalid,
+    _declared_mismatch,
+    _dedupe,
+    _lim,
+    _p50_provenance,
+    _structural_reuse,
 )
 from .compare_evidence import (
-    _block_share_evidence, _block_values, _hierarchy, _local_semantic_blocks,
-    _not_comparable, _semantic_blocks_payload,
+    _block_share_evidence,
+    _block_values,
+    _hierarchy,
+    _local_semantic_blocks,
+    _not_comparable,
+    _semantic_blocks_payload,
 )
+from .compare_metric import metric as _metric
+from .compare_metric import num as _num
+
 
 def _assemble_comparable_diff(*, aligned, applicability, b_rows, baseline, c_rows, candidate, clock_entry, exact, excluded_observations, hard, limits, matching, observation_rows, step_entry, unpaired_observations) -> dict[str, Any]:
+    if applicability.get("report_integrity") == "failed":
+        return _not_comparable(matching, applicability, hard, limits)
     accounting_b = baseline["step_accounting"]
     accounting_c = candidate["step_accounting"]
     assert isinstance(accounting_b, Mapping) and isinstance(accounting_c, Mapping)
@@ -376,9 +395,7 @@ def _assemble_comparable_diff(*, aligned, applicability, b_rows, baseline, c_row
             }
 
             denominator_conflict = False
-            if not definition_ok:
-                denominator_conflict = True
-            elif exact and (
+            if not definition_ok or exact and (
                 b_den_status in {"not_numeric", "inconsistent"}
                 or c_den_status in {"not_numeric", "inconsistent"}
             ):

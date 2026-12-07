@@ -13,16 +13,21 @@
 from __future__ import annotations
 
 import json
+import os
+import sys
 import time
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 from mindie_agent.coord import host_queue_remote as hqr
-from mindie_agent.coord.api import LeaseReceipt
+from mindie_agent.coord.api import LeaseReceipt, LeaseRequest, MachineRecord
+from mindie_agent.coord.host_queue_client import HostQueueClient, LocalHostQueueTransport
+from mindie_agent.coord.machines import load_machines, upsert_machine
 from mindie_agent.core.sqlite import SqlitePolicy, open_database
-from mindie_agent.offload.api import OffloadPolicy, WorkloadTier
+from mindie_agent.offload.api import OffloadPolicy, WorkloadTier, execute_with_auto_lease
 from mindie_agent.offload.router import (
     OffloadRoutingError,
     parse_lease_receipt,
@@ -127,164 +132,69 @@ def test_h1_parse_lease_receipt_rejects_expired_and_inactive_receipts() -> None:
     assert inj.lease_id == "lease-h1-valid"
 
 
-@pytest.mark.tier0
-def test_h1_route_workload_t3_validates_live_hostqueue_before_launch() -> None:
-    """Codex P0 #1: T3 routing MUST verify live HostQueue state, epoch, fence, phy_ids, and expiry."""
-    policy_t3 = OffloadPolicy(
-        tier=WorkloadTier.T3,
-        command_domain="profiler",
-        command_name="capture",
-        requires_npu_lease=True,
+def _local_host_queue(
+    tmp_path: Path, *machines: MachineRecord, now: float | None = None,
+) -> tuple[HostQueueClient, LocalHostQueueTransport]:
+    machines_path = tmp_path / "machines.json"
+    for machine in machines:
+        upsert_machine(machine, path=machines_path)
+    hooks = {"_test_npu_smi_text": _SAMPLE_A2_NPU_SMI, "_test_listening_ports": []}
+    if now is not None:
+        hooks["_test_now"] = now
+    transport = LocalHostQueueTransport(test_hooks=hooks, python_executable=sys.executable)
+    client = HostQueueClient(
+        registry=load_machines(path=machines_path),
+        transport=transport,
+        host_state_dir=str(tmp_path / "queue"),
+        data_home=tmp_path / "coord-data",
     )
-    receipt = _base_lease_dict()
-    now_ts = 2_000_000_000.0
+    return client, transport
 
-    class _FakeHqStatusClient:
-        def __init__(self, status_resp: dict[str, Any]) -> None:
-            self._resp = status_resp
-            self.calls: list[tuple[str, str | None]] = []
 
-        def status(
-            self,
-            host: str,
-            *,
-            lease_id: str | None = None,
-            timeout_s: float = 15.0,
-        ) -> dict[str, Any]:
-            del timeout_s
-            self.calls.append((host, lease_id))
-            return self._resp
+@pytest.mark.tier1
+def test_h1_route_workload_t3_validates_live_hostqueue_before_launch(tmp_path: Path) -> None:
+    policy = OffloadPolicy(WorkloadTier.T3, "profiler", "capture", requires_npu_lease=True)
+    now = 2_000_000_000.0
+    client, transport = _local_host_queue(tmp_path, MachineRecord("asc-01", "ascend.example"), now=now)
+    receipt = client.submit_acquire(LeaseRequest(
+        host_alias="asc-01", owner="alice", mode="exclusive", requested_count=2, heartbeat_ttl_s=120.0,
+    ))
+    assert receipt.state == "active"
+    assert receipt.allowed_phy_ids == (0, 1)
+    assert (tmp_path / "queue" / "queue.sqlite3").is_file()
 
-    # 1. Matching active live lease passes
-    ok_client = _FakeHqStatusClient(
-        {
-            "ok": True,
-            "initialized": True,
-            "coordination_epoch": "ep-h1-001",
-            "leases": [
-                {
-                    "lease_id": "lease-h1-gate-01",
-                    "state": "active",
-                    "fence_token": 7,
-                    "allowed_phy_ids": [0, 1],
-                    "expires_at": now_ts + 120.0,
-                }
-            ],
-        }
-    )
-    decision = route_workload(
-        policy_t3,
-        lease_receipt=receipt,
-        host_queue_client=ok_client,
-        now=now_ts,
-    )
+    decision = route_workload(policy, lease_receipt=receipt, host_queue_client=client, now=now)
     assert decision.location == "remote"
-    assert ok_client.calls == [("asc-01", "lease-h1-gate-01")]
+    assert decision.lease_injection.lease_id == receipt.lease_id
+    assert transport.call_count == 2  # Acquire followed by a live status query.
 
-    # 2. Live state released -> LEASE_NOT_ACTIVE
-    released_client = _FakeHqStatusClient(
-        {
-            "ok": True,
-            "initialized": True,
-            "coordination_epoch": "ep-h1-001",
-            "leases": [
-                {
-                    "lease_id": "lease-h1-gate-01",
-                    "state": "released",
-                    "fence_token": 7,
-                    "allowed_phy_ids": [0, 1],
-                    "expires_at": now_ts + 120.0,
-                }
-            ],
-        }
-    )
-    with pytest.raises(OffloadRoutingError) as exc_rel:
-        route_workload(policy_t3, lease_receipt=receipt, host_queue_client=released_client, now=now_ts)
-    assert exc_rel.value.error_code == "LEASE_NOT_ACTIVE"
+    for stale_receipt, message in (
+        (replace(receipt, fence_token=receipt.fence_token + 1), "fence_token mismatch"),
+        (replace(receipt, coordination_epoch="previous-epoch"), "coordination_epoch mismatch"),
+        (replace(receipt, allowed_phy_ids=(1, 2), ascend_rt_visible_devices="1,2"), "allowed_phy_ids mismatch"),
+    ):
+        with pytest.raises(OffloadRoutingError, match=message) as raised:
+            route_workload(policy, lease_receipt=stale_receipt, host_queue_client=client, now=now)
+        assert raised.value.error_code == "FENCE_MISMATCH"
 
-    # 3. Live lease expired (expires_at <= now) -> LEASE_EXPIRED
-    expired_client = _FakeHqStatusClient(
-        {
-            "ok": True,
-            "initialized": True,
-            "coordination_epoch": "ep-h1-001",
-            "leases": [
-                {
-                    "lease_id": "lease-h1-gate-01",
-                    "state": "active",
-                    "fence_token": 7,
-                    "allowed_phy_ids": [0, 1],
-                    "expires_at": now_ts - 5.0,
-                }
-            ],
-        }
-    )
-    with pytest.raises(OffloadRoutingError) as exc_exp:
-        route_workload(policy_t3, lease_receipt=receipt, host_queue_client=expired_client, now=now_ts)
-    assert exc_exp.value.error_code == "LEASE_EXPIRED"
+    # A later expiry in the saved receipt still requires checking the live deadline.
+    with pytest.raises(OffloadRoutingError, match="Live HostQueue lease") as expired:
+        route_workload(
+            policy,
+            lease_receipt=replace(receipt, expires_at="2099-01-01T00:00:00Z"),
+            host_queue_client=client,
+            now=now + 121.0,
+        )
+    assert expired.value.error_code == "LEASE_EXPIRED"
 
-    # 4. Live fence_token mismatch -> FENCE_MISMATCH
-    fence_client = _FakeHqStatusClient(
-        {
-            "ok": True,
-            "initialized": True,
-            "coordination_epoch": "ep-h1-001",
-            "leases": [
-                {
-                    "lease_id": "lease-h1-gate-01",
-                    "state": "active",
-                    "fence_token": 99,
-                    "allowed_phy_ids": [0, 1],
-                    "expires_at": now_ts + 120.0,
-                }
-            ],
-        }
+    released = client.release(
+        receipt.host_alias, lease_id=receipt.lease_id, coordination_epoch=receipt.coordination_epoch,
+        fence_token=receipt.fence_token, quiet=True,
     )
-    with pytest.raises(OffloadRoutingError) as exc_fence:
-        route_workload(policy_t3, lease_receipt=receipt, host_queue_client=fence_client, now=now_ts)
-    assert exc_fence.value.error_code == "FENCE_MISMATCH"
-
-    # 5. Live coordination_epoch mismatch -> FENCE_MISMATCH
-    epoch_client = _FakeHqStatusClient(
-        {
-            "ok": True,
-            "initialized": True,
-            "coordination_epoch": "ep-different",
-            "leases": [
-                {
-                    "lease_id": "lease-h1-gate-01",
-                    "state": "active",
-                    "fence_token": 7,
-                    "allowed_phy_ids": [0, 1],
-                    "expires_at": now_ts + 120.0,
-                }
-            ],
-        }
-    )
-    with pytest.raises(OffloadRoutingError) as exc_ep:
-        route_workload(policy_t3, lease_receipt=receipt, host_queue_client=epoch_client, now=now_ts)
-    assert exc_ep.value.error_code == "FENCE_MISMATCH"
-
-    # 6. Live allowed_phy_ids reassigned -> FENCE_MISMATCH
-    phy_client = _FakeHqStatusClient(
-        {
-            "ok": True,
-            "initialized": True,
-            "coordination_epoch": "ep-h1-001",
-            "leases": [
-                {
-                    "lease_id": "lease-h1-gate-01",
-                    "state": "active",
-                    "fence_token": 7,
-                    "allowed_phy_ids": [2, 3],
-                    "expires_at": now_ts + 120.0,
-                }
-            ],
-        }
-    )
-    with pytest.raises(OffloadRoutingError) as exc_phy:
-        route_workload(policy_t3, lease_receipt=receipt, host_queue_client=phy_client, now=now_ts)
-    assert exc_phy.value.error_code == "FENCE_MISMATCH"
+    assert released.state == "released"
+    with pytest.raises(OffloadRoutingError, match="state='released'") as inactive:
+        route_workload(policy, lease_receipt=receipt, host_queue_client=client, now=now)
+    assert inactive.value.error_code == "LEASE_NOT_ACTIVE"
 
 
 @pytest.mark.tier0
@@ -547,50 +457,77 @@ def test_t3_route_requires_expiry_and_epoch_in_real_queue_status(tmp_path: Path)
 
 
 @pytest.mark.tier1
+@pytest.mark.skipif(sys.platform != "linux", reason="Requires the Linux fleet probe and POSIX SSH shim")
 def test_t3_auto_selects_only_eligible_fleet_host_and_local_never_acquires(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from mindie_agent.coord import fleet_probe
-    from mindie_agent.coord.api import MachineRecord
-    from mindie_agent.coord.machines import load_machines, upsert_machine
-    from mindie_agent.offload.executor import execute_with_auto_lease
-
-    machines_path = tmp_path / "machines.json"
     cpu = MachineRecord("a-cpu", "cpu.example")
     npu = MachineRecord("b-ascend", "ascend.example")
-    for machine in (cpu, npu):
-        upsert_machine(machine, path=machines_path)
-    registry = load_machines(path=machines_path)
-    probes = []
-    attempts = []
+    client, transport = _local_host_queue(tmp_path, cpu, npu)
+    registry = load_machines(path=tmp_path / "machines.json")
 
-    def transport(machine, _script, _timeout, _cancel):
-        probes.append(machine.alias)
-        npu_info = _SAMPLE_A2_NPU_SMI if machine.alias == npu.alias else "npu-smi missing"
-        npu_rc = 0 if machine.alias == npu.alias else 127
-        return 0, (
-            f"===NPU_SMI===\n{npu_info}\n===NPU_SMI_RC==={npu_rc}\n"
-            "===SYS===\n32\n0.50 0.40 0.30 1/100 10\n"
-            "MemTotal: 67108864 kB\nMemAvailable: 33554432 kB\n"
-        ), ""
-
-    class ReachedLeaseAcquisition(Exception):
-        pass
-
-    def acquire(**request):
-        attempts.append(request)
-        raise ReachedLeaseAcquisition
-
-    monkeypatch.setattr(fleet_probe, "run_probe_via_ssh", transport)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    probe_log = tmp_path / "probed-hosts"
+    inventory = tmp_path / "npu-inventory"
+    inventory.write_text(_SAMPLE_A2_NPU_SMI, encoding="utf-8")
+    for executable, script in (
+        ("ssh", """\
+for arg do
+    [ "$arg" = "-G" ] && exit 0
+    target=${command-}
+    command=$arg
+done
+[ "$command" = 'sh -s' ] || exit 2
+export OFFLOAD_PROBE_HOST="${target##*@}"
+case "$OFFLOAD_PROBE_HOST" in
+    cpu.example|ascend.example) ;;
+    *) exit 2 ;;
+esac
+printf '%s\n' "$OFFLOAD_PROBE_HOST" >> "$OFFLOAD_PROBE_LOG"
+exec /bin/sh -s
+"""),
+        ("npu-smi", """\
+[ "$OFFLOAD_PROBE_HOST" = 'ascend.example' ] || exit 127
+[ "$#" -eq 1 ] && [ "$1" = 'info' ] || exit 1
+exec cat "$OFFLOAD_NPU_INVENTORY"
+"""),
+        ("docker", "exit 127\n"),
+    ):
+        shim = bin_dir / executable
+        shim.write_text("#!/bin/sh\n" + script, encoding="utf-8")
+        shim.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir), prepend=os.pathsep)
+    monkeypatch.setenv("OFFLOAD_PROBE_LOG", str(probe_log))
+    monkeypatch.setenv("OFFLOAD_NPU_INVENTORY", str(inventory))
 
     local = OffloadPolicy(WorkloadTier.T3, "profiler", "capture", target="local", requires_npu_lease=True)
     with pytest.raises(OffloadRoutingError) as raised:
-        execute_with_auto_lease(local, ("capture",), machines=registry, acquire_lease_fn=acquire)
+        execute_with_auto_lease(local, ("capture",), machines=registry, host_queue_client=client)
     assert raised.value.error_code == "T3_LOCAL_TARGET_FORBIDDEN"
-    assert attempts == probes == []
+    assert not probe_log.exists()
+    assert transport.call_count == 0
+    assert not (tmp_path / "queue" / "queue.sqlite3").exists()
+
+    class ReachedJobPreparation(Exception):
+        pass
+
+    def prepare(target, _spec):
+        assert target == npu.alias
+        lease, = client.status(npu.alias)["leases"]
+        assert lease["state"] == "active"
+        assert lease["allowed_phy_ids"] == [0, 1]
+        raise ReachedJobPreparation
+
+    def unexpected_go(*_args):
+        pytest.fail("The fleet selection test stops at job preparation")
 
     auto = OffloadPolicy(WorkloadTier.T3, "profiler", "capture", requires_npu_lease=True)
-    with pytest.raises(ReachedLeaseAcquisition):
-        execute_with_auto_lease(auto, ("capture",), machines=registry, count=2, acquire_lease_fn=acquire)
-    assert sorted(probes) == [cpu.alias, npu.alias]
-    assert [request["host_alias"] for request in attempts] == [npu.alias]
+    with pytest.raises(ReachedJobPreparation):
+        execute_with_auto_lease(
+            auto, ("capture",), machines=registry, count=2, host_queue_client=client,
+            prepare_fn=prepare, go_fn=unexpected_go,
+        )
+    assert sorted(probe_log.read_text(encoding="utf-8").splitlines()) == [npu.ssh_host, cpu.ssh_host]
+    lease, = client.status(npu.alias)["leases"]
+    assert lease["state"] == "released"

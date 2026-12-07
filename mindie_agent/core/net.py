@@ -37,6 +37,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from mindie_agent.core.observability import record_degraded
 from mindie_agent.core.outcome import EffectState, ExitCode, MindieCoreError
 
 if TYPE_CHECKING:
@@ -285,14 +286,13 @@ def is_insecure_tls_enabled(
 
 def _emit_tls_warning(code: str, detail: str) -> None:
     """Emit a single concise stderr [WARN] and DFX record_degraded audit event."""
-    from mindie_agent.core.observability import record_degraded
-
     record_degraded(code, detail)
     try:
         sys.stderr.write(f"[WARN] {code}: {detail}\n")
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        record_degraded("tls_warning_write_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
         return
 
 
@@ -505,13 +505,14 @@ def matches_no_proxy(host: str, no_proxy: str | None) -> bool:
             continue
         if entry == "*":
             return True
-        if "/" in entry and host_ip is not None:
+        if "/" in entry:
             try:
                 net_obj = ipaddress.ip_network(entry, strict=False)
-                if host_ip in net_obj:
-                    return True
             except ValueError:
-                pass
+                record_degraded("no_proxy_cidr_invalid", "Invalid CIDR in NO_PROXY")
+                continue
+            if host_ip is not None and host_ip in net_obj:
+                return True
             continue
         # Strip optional :port on non-IPv6 entries
         if entry.startswith("[") and "]" in entry:
@@ -630,7 +631,8 @@ def _active_https_proxy_for_url(url: str | None, env: Mapping[str, str]) -> str 
     if url:
         try:
             proxies = resolve_proxies_for_url(url, env=env)
-        except EnterpriseNetworkError:
+        except EnterpriseNetworkError as exc:
+            record_degraded("proxy_hint_unavailable", exc.structured.error_code)
             return None
         for proxy_val in proxies.values():
             if proxy_val.strip().lower().startswith("https://"):
@@ -823,8 +825,15 @@ def build_outbound_opener(
                     raise urllib.error.URLError(f"{_redact_error_text(str(reason_obj))} ({hint})") from exc
                 raise
 
+    disallowed_handlers = (
+        urllib.request.FileHandler,
+        urllib.request.DataHandler,
+        urllib.request.FTPHandler,
+    )
     opener = _OutboundOpener()
     for handler in base_opener.handlers:
+        if isinstance(handler, disallowed_handlers):
+            continue
         opener.add_handler(handler)
     return opener
 
@@ -844,6 +853,12 @@ def build_loopback_opener(
 
     class _LoopbackOnlyHandler(urllib.request.BaseHandler):
         handler_order = 100
+
+        def default_open(self, req: urllib.request.Request) -> Any:
+            scheme = urlsplit(req.full_url).scheme.lower()
+            if scheme not in ("http", "https"):
+                raise urllib.error.URLError(f"Disallowed URL scheme: {scheme!r}")
+            return None
 
         def _check(self, req: urllib.request.Request) -> urllib.request.Request:
             host = urlsplit(req.full_url).hostname
@@ -868,13 +883,24 @@ def build_loopback_opener(
         ) -> urllib.request.Request | None:
             raise urllib.error.HTTPError(req.full_url, code, f"Loopback redirect blocked: {msg}", headers, fp)
 
-    return urllib.request.build_opener(
+    base_opener = urllib.request.build_opener(
         urllib.request.ProxyHandler({}),
         _LoopbackOnlyHandler(),
         _NoRedirectHandler(),
         urllib.request.HTTPHandler(),
         urllib.request.HTTPSHandler(context=ssl_ctx),
     )
+    disallowed_handlers = (
+        urllib.request.FileHandler,
+        urllib.request.DataHandler,
+        urllib.request.FTPHandler,
+    )
+    opener = urllib.request.OpenerDirector()
+    for handler in base_opener.handlers:
+        if isinstance(handler, disallowed_handlers):
+            continue
+        opener.add_handler(handler)
+    return opener
 
 
 def _is_forbidden_git_config_entry(key: str, value: str) -> bool:

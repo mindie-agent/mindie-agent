@@ -26,10 +26,10 @@ from mindie_agent.sim.catalog.checkpoint_reader import (
 from mindie_agent.sim.catalog.draft import optional_draft_spec
 from mindie_agent.sim.catalog.weight_layer_terms import layer_weight_terms
 from mindie_agent.sim.catalog.weights import engram_weight_terms, stage_weight_decomposition
+from mindie_agent.sim.prediction.frontend.moe_transport_config import _transport_format
 from mindie_agent.sim.prediction.graph_analysis import analysis_view
 from mindie_agent.sim.prediction.network.peaks import _resolve_speculative_tokens
-from mindie_agent.sim.prediction.operators.attention.common import SFA_V1_ABI, AttentionContract
-from mindie_agent.sim.prediction.operators.moe_transport.moe_transport import _transport_format
+from mindie_agent.sim.prediction.operators.attention.leaf import SFA_V1_ABI, AttentionContract
 from mindie_agent.sim.prediction.scheduler.progress import Progress
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.stacks.vllm_ascend import draft_invocation_count_for_method
@@ -129,8 +129,8 @@ def test_w8a8_dsa_on_each_hardware_variant(hardware):
     attention, = (op for op in ops if op.family == "attention")
     assert indexer.recipe == "quant_lightning_indexer"
     assert attention.local_shape[:2] == (1, 4097)
-    assert dict(attention.metadata)["logical_pairs"] == 2048
-    assert dict(indexer.metadata)["selected_tokens_by_request"] == (2048,)
+    assert attention.execution.attention.logical_pairs.value == 2048
+    assert tuple(row.tokens for row in indexer.execution.token_work.selected_tokens_by_request) == (2048,)
     assert attention.flops > 0 and indexer.hbm_bytes > 0
 
 
@@ -145,7 +145,7 @@ def test_aclgraph_dsa_replay_conserves_exposed_time():
     raw = sim.compose_case("deepseek-v3.2", hardware=DT, tp=2, quant="w8a8", graph_capture_mode="full")
     graphs = sim.target_graphs(raw, phase="decode", tokens=1, context=4096, layer_limit=1)
     entry = next(op for op in graphs[0] if op.op_id == "iteration_input")
-    assert dict(entry.metadata)["graph_replay_scope"] == "full"
+    assert entry.capture.value.graph_replay_scope.value == "full"
     costs = sim.graph_costs(raw, graphs, compact=True)
     duration = costs["duration_ms"]
     assert 0 < costs["bounds"]["combined_ms"] <= duration + 1e-9
@@ -183,31 +183,30 @@ def test_balanced_attention_and_moe_cohorts(dp, tp, ep):
         attn, = (op for op in ops if op.family == "attention" and op.layer == 3)
         assert attn.local_shape[0] == global_batch // dp
         tp_reduce = [op for op in ops if op.layer == 3 and op.family == "allreduce"
-                     and dict(op.metadata).get("group_axis") == "tp"]
+                     and (op.sharding.group_axis.value.value if op.sharding.group_axis.present else None) == "tp"]
         assert bool(tp_reduce) == (tp > 1)
         if tp > 1:
             assert "s0.l3.output_reduce" in {op.op_id for op in tp_reduce}
             assert all(op.link_bytes == 2 * (tp - 1) / tp * (global_batch // dp) * 7168 * 2
                        for op in tp_reduce)
-            assert {dict(op.metadata)["comm_group_size"] for op in tp_reduce
-                    if "comm_group_size" in dict(op.metadata)} == {tp}
+            assert {op.sharding.comm_group_size.value for op in tp_reduce
+                    if op.sharding.comm_group_size.present} == {tp}
         exchange = [op for op in ops if op.layer == 3 and op.link_bytes > 0
-                    and dict(op.metadata).get("group_axis") == "ep"]
+                    and (op.sharding.group_axis.value.value if op.sharding.group_axis.present else None) == "ep"]
         assert len(exchange) == 2
         for op in exchange:
-            metadata = dict(op.metadata)
             if op.family == "mc2_protocol":
-                assert metadata["steps"] + 1 == ep
+                assert op.sharding.steps.value + 1 == ep
             else:
-                assert op.family == "alltoall" and metadata["comm_group_size"] == ep
-        ledger = next(dict(op.metadata)["routing_realization"] for op in ops
-                      if op.layer == 3 and "routing_realization" in dict(op.metadata))
+                assert op.family == "alltoall" and op.sharding.comm_group_size.value == ep
+        ledger = next(op.execution.moe.assignment_ledger.value for op in ops
+                      if op.layer == 3 and op.execution.moe.assignment_ledger.present)
         rows_per_expert = global_batch * 8 // 256
-        assert ledger["basis"] == "forced_balanced_integer_counts"
-        assert ledger["global_tokens"] == global_batch
-        assert ledger["global_expert_rows"] == (rows_per_expert,) * 256
-        assert ledger["rank_assignment_rows"] == (global_batch * 8 // ep,) * ep
-        assert ledger["local_expert_rows"] == (rows_per_expert,) * (256 // ep)
+        assert ledger.basis == "forced_balanced_integer_counts"
+        assert ledger.global_tokens == global_batch
+        assert ledger.global_expert_rows == (rows_per_expert,) * 256
+        assert ledger.rank_assignment_rows == (global_batch * 8 // ep,) * ep
+        assert ledger.local_expert_rows == (rows_per_expert,) * (256 // ep)
     case = sim.parse_case(raw)
     assert _transport_format(case, case.model.layer_plans[3], case.model.hidden_size)["eplb_peak_to_avg"] == 1.0
 
@@ -225,10 +224,10 @@ def test_skewed_transport_and_source_forced_load_balancing():
     kernels["native_moe_protocol"] = {"kind": "arch35_fullmesh"}
     ops = sim.target_operators(raw, phase="decode", tokens=1, context=4096, sequences=17,
                                scope="model", layer_limit=4)
-    ledger = next(dict(op.metadata)["routing_realization"] for op in ops
-                  if op.layer == 3 and "routing_realization" in dict(op.metadata))
-    assert ledger["basis"] == "source_force_eplb_masked_integer_counts"
-    assert sum(ledger["global_expert_rows"]) == 17 * 8
+    ledger = next(op.execution.moe.assignment_ledger.value for op in ops
+                  if op.layer == 3 and op.execution.moe.assignment_ledger.present)
+    assert ledger.basis == "source_force_eplb_masked_integer_counts"
+    assert sum(ledger.global_expert_rows) == 17 * 8
 
 
 def test_v41_pcp_prefill_ring_and_quantized_activation_gather():
@@ -238,9 +237,8 @@ def test_v41_pcp_prefill_ring_and_quantized_activation_gather():
                                scope="model", layer_limit=3)
     by_id = {op.op_id: op for op in ops}
     ring = by_id["s0.l2.pcp_c2_ring_tail_gather"]
-    ring_meta = dict(ring.metadata)
-    assert (ring_meta["pcp_c2_ring_rows"], ring_meta["comm_group_size"], ring.dtype) == (32, 2, "fp32")
-    assert ring.link_bytes == ring_meta["pcp_c2_send_rows"] * 2 * 512 * 4
+    assert (ring.sharding.pcp_c2_ring_rows.value, ring.sharding.comm_group_size.value, ring.dtype) == (32, 2, "fp32")
+    assert ring.link_bytes == ring.sharding.pcp_c2_send_rows.value * 2 * 512 * 4
     weight_gather = by_id["s0.l2.pcp_o_proj_weight_allgather"]
     assert weight_gather.family == "allgather" and weight_gather.stream == "cp_weight_stream"
     assert weight_gather.link_bytes * 2 == weight_gather.local_shape[0]
@@ -262,17 +260,17 @@ def test_v41_mqsmla_dsl_and_projection_pcp_layout(pcp):
     ops = sim.target_operators(raw, phase="decode", tokens=1, context=4096, sequences=4,
                                scope="model", layer_limit=3)
     by_id = {op.op_id: op for op in ops}
-    meta = dict(by_id["s0.l2.mqsmla"].metadata)
-    view = meta["attention_tensor_view"]
-    assert (view["original_cache_row_bytes"], view["compressed_cache_row_bytes"]) == (544, 320)
-    assert meta["mqsmla_geometry"]["topk"] == 512
-    binding = meta["implementation_binding"]
-    assert binding["abi_entry_id"] == "a5_dsl_mixed_quant_sparse_flash_mla"
-    assert binding["abi_verdict_status"] == "admitted_proposed_pr"
+    attention = by_id["s0.l2.mqsmla"]
+    regions = {region.region: region.row_bytes.value for region in attention.execution.attention.cache_representations}
+    assert (regions["window"], regions["compressed_kv"]) == (544, 320)
+    assert attention.execution.attention.sel_topk.value == 512
+    lowering = attention.execution.lowering
+    assert lowering.abi_id.value == "a5_dsl_mixed_quant_sparse_flash_mla"
+    assert lowering.native_call.value.selection.value.basis == "admitted_proposed_pr"
     if pcp > 1:
         gather = by_id["s0.l2.pcp_o_proj_token_allgather"]
         scatter = by_id["s0.l2.pcp_o_proj_reduce_scatter"]
-        assert [dict(op.metadata)["group_axis"] for op in (gather, scatter)] == ["pcp", "pcp"]
+        assert [op.sharding.group_axis.value.value for op in (gather, scatter)] == ["pcp", "pcp"]
         assert gather.link_bytes == 4 * (64 // 2) * 512 * 2
         assert scatter.link_bytes == 4 * 5120 * 2
 
@@ -312,7 +310,7 @@ def test_dcp_sharded_indexer_preserves_topk_and_candidate_exchange():
     assert set(gathered) == {"candidate_gather_ids", "candidate_gather_scores"}
     assert all(op.hbm_bytes == 65536 and op.link_bytes == 0 for op in gathered.values())
     merge = next(op for op in lowered[True] if op.recipe == "candidate_gather")
-    assert dict(merge.metadata)["dcp_degree"] == 2
+    assert merge.sharding.dcp_degree.value == 2
     assert merge.link_bytes == 2 * 2048 * 8
     assert not any(op.recipe in gathered for op in lowered[False])
 
@@ -329,15 +327,15 @@ def test_speculative_verify_and_draft_program(name, method, limit, k, accept):
                                scope="model", layer_limit=limit)
     acceptance, = (op for op in ops if op.family == "acceptance")
     assert acceptance.local_shape == (k,)
-    drafts = [op for op in ops if "draft_step" in dict(op.metadata)]
-    steps = {dict(op.metadata)["draft_step"] for op in drafts}
+    drafts = [op for op in ops if (op.capture.present and op.capture.value.draft_step.present)]
+    steps = {op.capture.value.draft_step.value for op in drafts}
     assert steps == set(range(k if method == "mtp" else 1))
     verify = [op for op in ops if op.family == "attention" and op.phase == "decode"]
     assert any(op.local_shape[0] == k + 1 for op in verify)
     target = [op for op in ops if op.phase == "decode" and not op.op_id.startswith("draft")]
     if name in {"deepseek-v3.2", "glm-5.3"}:
         prolog = next(op for op in target if op.op_id == "s0.l0.mla_prolog.native")
-        assert dict(prolog.metadata)["fusion_tensor_view"]["tokens"] == k + 1
+        assert prolog.execution.attention.query_rows.value == k + 1
         assert any(op.op_id.endswith(".index_store") and op.local_shape[0] == k + 1 for op in target)
     else:
         assert any(op.op_id.endswith(".kv_store") and op.local_shape[0] == k + 1 for op in target)
@@ -402,7 +400,7 @@ def test_dflash_method_requires_a_compatible_block_draft(k, accept):
                            mtp_proposal_tokens=k, mtp_acceptance_length=accept)
     ops = sim.target_operators(raw, phase="decode", tokens=k + 1, context=4096,
                                scope="model", layer_limit=3)
-    assert {dict(op.metadata)["draft_step"] for op in ops if "draft_step" in dict(op.metadata)} == {0}
+    assert {op.capture.value.draft_step.value for op in ops if (op.capture.present and op.capture.value.draft_step.present)} == {0}
 
 
 def test_asymmetric_pd_handoff_conserves_destination_cache():

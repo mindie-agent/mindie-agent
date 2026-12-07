@@ -45,6 +45,8 @@ from mindie_agent.coord.api import (
     MachineRecord,
     NpuDeviceState,
     TopologyStrategy,
+)
+from mindie_agent.coord.api import (
     validate_user_env as validate_user_env,
 )
 
@@ -64,11 +66,6 @@ __all__ = (
 )
 
 NodeRole = Literal["worker", "prefill", "decode"]
-
-_UNHEALTHY_HEALTH_STATES: frozenset[str] = frozenset(
-    {"alarm", "critical", "fault", "error", "unknown"}
-)
-
 
 class TopologyPlanError(ValueError):
     """Raised when topology arguments are invalid or cluster capacity cannot satisfy constraints."""
@@ -175,8 +172,7 @@ def _device_ineligible_reason(
         return f"hbm_probe_error={dev.hbm_probe_error} on phy_id={dev.phy_id}"
     if constraints.require_observed and not dev.vram_free_observed:
         return f"vram_free_observed=False on phy_id={dev.phy_id}"
-    health_norm = dev.health.strip().lower()
-    if health_norm in _UNHEALTHY_HEALTH_STATES:
+    if not dev.is_healthy:
         return f"health={dev.health} on phy_id={dev.phy_id}"
     req_hbm = constraints.effective_hbm_mb
     if constraints.allow_shared:
@@ -374,26 +370,13 @@ def _select_best_generic_window(
     return best_devs
 
 
-def select_devices_for_host(
+def _select_devices_in_pool(
     devices: Sequence[NpuDeviceState],
     count: int,
     chip_family: ChipFamily,
-    *,
-    require_dual_die_pairs: bool = False,
 ) -> tuple[NpuDeviceState, ...] | None:
-    """Choose `count` devices on a single host according to chip-aware placement rules."""
     if count <= 0 or len(devices) < count:
         return None
-
-    if require_dual_die_pairs:
-        if chip_family != "A3" or count % 2 != 0:
-            return None
-        pairs, _ = _extract_a3_sibling_pairs(devices)
-        pair_needed = count // 2
-        if len(pairs) < pair_needed:
-            return None
-        chosen = _select_best_pair_window(pairs, pair_needed)
-        return chosen if len(chosen) == count else None
 
     if chip_family == "A3":
         pairs, singles = _extract_a3_sibling_pairs(devices)
@@ -444,6 +427,58 @@ def select_devices_for_host(
 
     chosen = _select_best_generic_window(devices, count)
     return chosen if len(chosen) == count else None
+
+
+def select_devices_for_host(
+    devices: Sequence[NpuDeviceState],
+    count: int,
+    chip_family: ChipFamily,
+    *,
+    require_dual_die_pairs: bool = False,
+) -> tuple[NpuDeviceState, ...] | None:
+    """Choose `count` devices on a single host prioritizing health tier OK > Warning > Alarm."""
+    if count <= 0 or len(devices) < count:
+        return None
+
+    if require_dual_die_pairs:
+        if chip_family != "A3" or count % 2 != 0:
+            return None
+        pairs, _ = _extract_a3_sibling_pairs(devices)
+        pair_needed = count // 2
+        if len(pairs) < pair_needed:
+            return None
+        chosen_pairs: list[NpuDeviceState] = []
+        for tier in (0, 1, 2):
+            rem_pairs = pair_needed - (len(chosen_pairs) // 2)
+            if rem_pairs <= 0:
+                break
+            tier_pairs = [pr for pr in pairs if max(pr[0].health_tier, pr[1].health_tier) == tier]
+            if not tier_pairs:
+                continue
+            if len(tier_pairs) <= rem_pairs:
+                chosen_pairs.extend(d for pr in tier_pairs for d in pr)
+            else:
+                chosen_pairs.extend(_select_best_pair_window(tier_pairs, rem_pairs))
+        ordered_pairs = tuple(sorted(chosen_pairs, key=lambda d: d.phy_id))
+        return ordered_pairs if len(ordered_pairs) == count else None
+
+    chosen_devs: list[NpuDeviceState] = []
+    for tier in (0, 1, 2):
+        rem = count - len(chosen_devs)
+        if rem <= 0:
+            break
+        tier_devs = [d for d in devices if d.health_tier == tier]
+        if not tier_devs:
+            continue
+        if len(tier_devs) <= rem:
+            chosen_devs.extend(tier_devs)
+        else:
+            picked = _select_devices_in_pool(tier_devs, rem, chip_family)
+            if picked is None:
+                return None
+            chosen_devs.extend(picked)
+    ordered = tuple(sorted(chosen_devs, key=lambda d: d.phy_id))
+    return ordered if len(ordered) == count else None
 
 
 def _build_planned_node(
@@ -838,7 +873,56 @@ def plan_topology(
         )
 
     # strategy == "multi_node_roce"
-    wf = _plan_multi_node_waterfill(eligible, resolved_total, role="worker", rank_offset=0)
+    distinct_families = tuple(dict.fromkeys(eh.chip_family for eh in eligible))
+    has_known_family = any(fam != "unknown" for fam in distinct_families)
+    if allowed_aliases and has_known_family and len(distinct_families) > 1:
+        fam_label = ", ".join(sorted(distinct_families))
+        for eh in eligible:
+            all_shortfalls.append(
+                HostShortfall(
+                    eh.host.alias,
+                    eh.host.canonical_host_id,
+                    f"heterogeneous_chip_family={eh.chip_family} (mixed {fam_label})",
+                )
+            )
+        raise TopologyPlanError(
+            "heterogeneous_chip_family",
+            (
+                "multi_node_roce gang requires a homogeneous chip_family across all hosts "
+                f"(found {fam_label})."
+            ),
+            is_usage_error=True,
+            shortfalls=tuple(all_shortfalls),
+        )
+    if has_known_family and len(distinct_families) > 1:
+        wf = None
+        ranked_families = sorted(
+            distinct_families,
+            key=lambda fam: (
+                fam == "unknown",
+                -sum(len(eh.devices) for eh in eligible if eh.chip_family == fam),
+                distinct_families.index(fam),
+            ),
+        )
+        for fam in ranked_families:
+            fam_hosts = [eh for eh in eligible if eh.chip_family == fam]
+            cand = _plan_multi_node_waterfill(fam_hosts, resolved_total, role="worker", rank_offset=0)
+            if cand is not None:
+                wf = cand
+                break
+        if wf is None and sum(len(eh.devices) for eh in eligible) >= resolved_total:
+            fam_label = ", ".join(sorted(distinct_families))
+            raise TopologyPlanError(
+                "heterogeneous_chip_family",
+                (
+                    f"No single homogeneous chip_family ({fam_label}) has "
+                    f"multi_node_roce capacity for total_count={resolved_total}."
+                ),
+                is_usage_error=False,
+                shortfalls=tuple(all_shortfalls),
+            )
+    else:
+        wf = _plan_multi_node_waterfill(eligible, resolved_total, role="worker", rank_offset=0)
     if wf is None:
         total_avail = sum(len(eh.devices) for eh in eligible)
         for eh in eligible:

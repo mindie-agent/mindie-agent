@@ -21,18 +21,32 @@ from __future__ import annotations
 
 import heapq
 import math
+from enum import Enum
+from typing import Literal
 
+from .coupled import _PairPlan
 from .engine_types import ExecutionError, _Task
 
-_PAIR_MODE_COUPLED_RATES = 3
-_PAIR_MODE_DUAL_SINGLE = 4
-_PAIR_MODE_COUPLED_SCALED = 5
+_PAIR_MODE_COUPLED_RATES: Literal[3] = 3
+_PAIR_MODE_DUAL_SINGLE: Literal[4] = 4
+_PAIR_MODE_COUPLED_SCALED: Literal[5] = 5
+
+
+class _IndependentTask(Enum):
+    ABSENT = 0
 
 
 class _EnginePairFastMixin:
+    busy_ms: dict[str, float]
+    serviced: dict[str, float]
+    _completable: list[int]
+    _completable_seen: set[int]
+    _tasks: dict[int, _Task]
+
     def _step_pair_fast(
-        self, cp_fast, now: float, dt: float,
-        ks: int = 0, ts: _Task | None = None, rs: str = "", rate_s: float = 0.0,
+        self, cp_fast: _PairPlan[int, _Task], now: float, dt: float,
+        ks: int = 0, ts: _Task | _IndependentTask = _IndependentTask.ABSENT,
+        rs: str = "", rate_s: float = 0.0,
     ) -> float:
         busy_ms = self.busy_ms
         serviced = self.serviced
@@ -43,14 +57,13 @@ class _EnginePairFastMixin:
         _nextafter = math.nextafter
         _heappush = heapq.heappush
         _inf = math.inf
-        if ts is not None:
+        if ts is not _IndependentTask.ABSENT:
             if (rate_s) == 0.0:
                 raise ExecutionError(f"service_rate_underflow:{rs}")
             wdt_s = ts.remaining[rs] / rate_s
             if wdt_s < dt:
                 dt = wdt_s
-        mode = cp_fast[0]
-        if mode == _PAIR_MODE_COUPLED_RATES:
+        if cp_fast[0] == _PAIR_MODE_COUPLED_RATES:
             _, kc, tc, c_rates, ku, tu, name_u, rate_u = cp_fast
             rem_c = tc.remaining
             rem_u = tu.remaining
@@ -116,7 +129,7 @@ class _EnginePairFastMixin:
                 if not rem_u and tu.latency <= 0.0:
                     completable_seen.add(ku)
                     heapq.heappush(completable, ku)
-        elif mode == _PAIR_MODE_DUAL_SINGLE:
+        elif cp_fast[0] == _PAIR_MODE_DUAL_SINGLE:
             _, k0, t0, n0, rate0, k1, t1, n1, rate1 = cp_fast
             rem0 = t0.remaining
             rem1 = t1.remaining
@@ -178,7 +191,7 @@ class _EnginePairFastMixin:
                 if t1.latency <= 0.0:
                     completable_seen.add(k1)
                     heapq.heappush(completable, k1)
-        elif mode == _PAIR_MODE_COUPLED_SCALED:
+        elif cp_fast[0] == _PAIR_MODE_COUPLED_SCALED:
             _, kc, tc, c_items, fc, ku, tu, name_u, rate_u = cp_fast
             rem_c = tc.remaining
             rem_u = tu.remaining
@@ -253,7 +266,7 @@ class _EnginePairFastMixin:
                     if tu.latency <= 0.0:
                         completable_seen.add(ku)
                         heapq.heappush(completable, ku)
-        elif mode == 1:
+        elif cp_fast[0] == 1:
             _, ck0, ct0, dem0, f0, ck1, ct1, dem1, f1 = cp_fast
             rem0 = ct0.remaining
             rem1 = ct1.remaining
@@ -332,22 +345,13 @@ class _EnginePairFastMixin:
                 if not rem1 and ct1.latency <= 0.0:
                     completable_seen.add(ck1)
                     heapq.heappush(completable, ck1)
-        elif mode == 0:
+        elif cp_fast[0] == 0:
             _, kc, tc, dem_c, fc, ku, tu, indep_u = cp_fast
             rem_c = tc.remaining
             rem_u = tu.remaining
-            # A coupled resource that finished on an earlier step is removed
-            # from ``rem_c`` but is still declared by ``coupled_demand``.  The
-            # cached declaration is only safe while every declared key is still
-            # live; otherwise fall back to a live-only projection so the
-            # per-resource amounts match the rescaled ``dem_c`` plan.
-            c_info = (tc.prepared.coupled_res_info
-                      if tc.prepared is not None else None)
-            c_iter = (c_info[1]
-                      if (c_info is not None
-                          and len(rem_c) == len(dem_c) == len(c_info[1]))
-                      else tuple((rname, amt) for rname, amt in dem_c.items()
-                                 if rname in rem_c and amt > 0.0))
+            # The solver has already validated the normalized declaration.
+            c_iter = tuple((rname, amt) for rname, amt in dem_c.items()
+                           if rname in rem_c and amt > 0.0)
             if fc:
                 for rname, amt in c_iter:
                     if (amt * fc) == 0.0:
@@ -356,12 +360,12 @@ class _EnginePairFastMixin:
                     if wdt < dt:
                         dt = wdt
             for rname, rate_u in indep_u:
-                remaining = rem_u.get(rname)
-                if remaining is None:
+                remaining_u = rem_u.get(rname)
+                if remaining_u is None:
                     continue
                 if (rate_u) == 0.0:
                     raise ExecutionError(f"service_rate_underflow:{rname}")
-                wdt = remaining / rate_u
+                wdt = remaining_u / rate_u
                 if wdt < dt:
                     dt = wdt
             if not math.isfinite(dt):
@@ -400,19 +404,19 @@ class _EnginePairFastMixin:
             if indep_u:
                 svc_u = tu.service
                 for rname, rate_u in indep_u:
-                    remaining = rem_u.get(rname)
-                    if remaining is None:
+                    remaining_u = rem_u.get(rname)
+                    if remaining_u is None:
                         continue
                     if not fc or rname not in dem_c:
                         busy_ms[rname] += dt
                     scaled = dt * rate_u
-                    if scaled >= remaining:
-                        used = remaining
+                    if scaled >= remaining_u:
+                        used = remaining_u
                         residual = 0.0
                     else:
-                        residual = remaining - scaled
-                        if residual <= 4 * math.ulp(remaining):
-                            used, residual = remaining, 0.0
+                        residual = remaining_u - scaled
+                        if residual <= 4 * math.ulp(remaining_u):
+                            used, residual = remaining_u, 0.0
                         else:
                             used = scaled
                     if rname in svc_u:
@@ -498,7 +502,7 @@ class _EnginePairFastMixin:
                 if not rem1 and ct1.latency <= 0.0:
                     completable_seen.add(ck1)
                     heapq.heappush(completable, ck1)
-        if ts is not None:
+        if ts is not _IndependentTask.ABSENT:
             rem_s = ts.remaining
             remaining_s = rem_s[rs]
             busy_ms[rs] += dt

@@ -45,9 +45,9 @@
       "docs/evidence/c4-environment-correction-validation.json": "46df85bb7c2197b08bf559613eb38b8e91b90680b440b317cc717a019ad262eb",
       "docs/evidence/c4-environment-provenance.json": "b5d2b47ca8219b3955e0e7dfe1079e97653c8bdcb07e9720effdb76292cfd26a",
       "docs/evidence/c4-environment-gates.json": "6d93bc1639e5fad22eb835c10c4d6cffebd70df965d36bf5e8bae3a1ba52908e",
-      "docs/evidence/c4-environment-stage-acceptance.json": "b98443777a4ef8d2f4cc52f824a2ac1e4c1c36f8e27f7c863a64f90c9b49f9df",
-      "docs/evidence/c4-environment-runtime-index.json": "9d358cec7dc3591fbec92ae39ec20d90705bba33967c6e2348e598f8754023fc",
-      "docs/evidence/c4-environment-ablation.json": "d6b1d8383043485212f89657ef43e2c0c29ed04a17f3113d3f9f491747db2d89",
+      "docs/evidence/c4-environment-stage-acceptance.json": "f7a5b900982302fc91a8154b2ba2ec6a497103b536998b49c56383cb0f4f8f0d",
+      "docs/evidence/c4-environment-runtime-index.json": "fd4261f231cb4cdadddad43d9301346b0fe6ef440023381f3b4c3fc4239dde44",
+      "docs/evidence/c4-environment-ablation.json": "9167390c820dc672b6919505521a2d8949ee80ce30a236676cc91d1b145827f1",
       "docs/evidence/c4-applicability-binding.json": "9b6a3825fa0ed9b45b18a6409b58e041eb6eef9416620ab96d24456375494ff2"
     },
     "historical_bytes_unchanged": true

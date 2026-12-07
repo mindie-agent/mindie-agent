@@ -43,6 +43,7 @@ from typing import Any, Literal
 import yaml
 
 from mindie_agent.core.io import atomic_write_text
+from mindie_agent.core.observability import record_degraded
 from mindie_agent.core.outcome import ExitCode, PreconditionError
 from mindie_agent.core.runtime import check_version_specifier
 from mindie_agent.install.api import ALL_HOST_IDS, HostId
@@ -1008,7 +1009,7 @@ def _render_oc_index_mjs(ssot: PluginsSsot, cmd: str, args: list[str]) -> str:
         '    type: "local",\n'
         "    command: [cfg.command, ...cfg.args],\n"
         "    enabled: true,\n"
-        "    timeout: cfg.timeout,\n"
+        "    timeout: { startup: cfg.timeout, catalog: cfg.timeout, execution: cfg.timeout },\n"
         "    environment: cfg.env,\n"
         "  };\n"
         "}\n"
@@ -1324,6 +1325,7 @@ def compile_host_plugin(
             ".claude-plugin/marketplace.json": _dump_json(
                 {
                     "name": "mindie-agent-marketplace",
+                    "owner": {"name": "Ascend MindIE"},
                     "version": cfg.package.version,
                     "plugins": [{"name": cfg.package.name, "version": cfg.package.version, "source": "."}],
                 }
@@ -1337,7 +1339,7 @@ def compile_host_plugin(
                     "license": cfg.package.license,
                     "homepage": cfg.package.homepage,
                     "repository": cfg.package.repository,
-                    "cache-keys": [f"mindie-agent-{cfg.package.version}"],
+                    "author": {"name": "Ascend MindIE"},
                     "mcpServers": "./.mcp.json",
                     "skills": skill_rel_dirs,
                 }
@@ -1760,7 +1762,8 @@ def compile_all_plugins(
                 resolved_stale = stale_path.resolve()
             except TimeoutError:
                 raise
-            except OSError:
+            except OSError as exc:
+                record_degraded("stale_plugin_path_resolve_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
                 continue
             if not resolved_stale.is_relative_to(resolved_out) or resolved_stale == resolved_out:
                 continue
@@ -1768,7 +1771,8 @@ def compile_all_plugins(
                 stale_path.unlink(missing_ok=True)
             except TimeoutError:
                 raise
-            except OSError:
+            except OSError as exc:
+                record_degraded("stale_plugin_unlink_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
                 continue
             parent = stale_path.parent
             while parent != out_root and parent.is_relative_to(out_root):

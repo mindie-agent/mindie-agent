@@ -15,21 +15,26 @@ from __future__ import annotations
 import io
 import json
 import os
+import socket
+import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any
 
 import pytest
 from mindie_agent.core.api import (
     CancellationToken,
+    Deadline,
     EffectState,
     OpTraceSnapshot,
     OutcomeState,
     RequestContext,
+    SpawnSpec,
     SubmissionState,
     new_cancellation_token,
     register_trace_sink,
+    spawn_owned,
     trace_operation,
 )
 from mindie_agent.mcp.api import (
@@ -40,13 +45,20 @@ from mindie_agent.mcp.api import (
     KernelResult,
     RemoteTextResult,
     RemoteWriteOp,
+    SurfaceMode,
 )
 from mindie_agent.mcp.host_detect import resolve_host_session
 from mindie_agent.mcp.router import InProcessKernelExecutor, MCPRouter
 from mindie_agent.mcp.schemas import MAX_TOOLS_LIST_BYTES, build_tool_schemas
 from mindie_agent.mcp.server import create_server
-from mindie_agent.remote import ssh_pool
-from mindie_agent.remote.api import RpcFrame, RpcStreamType
+from mindie_agent.remote.api import AuthProfile, RpcStreamType, TargetSpec
+from mindie_agent.remote.ssh_pool import (
+    RpcConnection,
+    RpcConnectionPool,
+    decode_frame_from_stream,
+    decode_frame_payload,
+    encode_frame,
+)
 
 
 def _jsonl(obj: dict[str, Any]) -> bytes:
@@ -319,7 +331,7 @@ def test_h1_mcp_persistent_session_kb_dedup_and_explain_anti_compaction(
         "---\n"
         f"{long_body}"
     )
-    (unit_dir / "unit-ez9999-mcp-dedup.md").write_text(unit_md, encoding="utf-8")
+    (unit_dir / "unit-ez9999-mcp-dedup.md").write_text(unit_md, encoding="utf-8", newline="\n")
     (feeds_root / "corpus-manifest.json").write_text(
         json.dumps({"schema": "mindie-corpus/3", "corpus_version": "0.2.0"}),
         encoding="utf-8",
@@ -345,8 +357,8 @@ def test_h1_mcp_persistent_session_kb_dedup_and_explain_anti_compaction(
     turn1 = router.call_tool("kb_query", q_args)
     turn2 = router.call_tool("kb_query", q_args)
 
-    assert turn1["isError"] is False
-    assert turn2["isError"] is False
+    assert turn1["isError"] is False, turn1["content"]
+    assert turn2["isError"] is False, turn2["content"]
     t1_text = turn1["content"][0]["text"]
     t2_text = turn2["content"][0]["text"]
     t1_payload = json.loads(t1_text)
@@ -397,6 +409,9 @@ def test_h1_kb_combined_mcp_schema_strictly_le_954_bytes() -> None:
 def _run_mcp_stdio_session(
     cli_host: str,
     calls: list[tuple[int, str, dict[str, Any]]],
+    *,
+    surface: SurfaceMode = "all",
+    data_home: Path | None = None,
 ) -> dict[int, dict[str, Any]]:
     """Run a sequential persistent MCP stdio JSON-RPC session with default InProcessKernelExecutor."""
     in_r, in_w = os.pipe()
@@ -405,12 +420,15 @@ def _run_mcp_stdio_session(
     out_stream = os.fdopen(out_w, "wb", buffering=0)
     reply_stream = os.fdopen(out_r, "rb")
     srv = create_server(
-        cli_host=cli_host,
-        in_stream=in_stream,
-        out_stream=out_stream,
-        enable_update_check=False,
+        cli_host=cli_host, surface=surface, data_home=data_home,
+        in_stream=in_stream, out_stream=out_stream, enable_update_check=False,
     )
-    server_thread = threading.Thread(target=srv.serve, daemon=True)
+
+    def serve() -> None:
+        with in_stream, out_stream:
+            assert srv.serve() == 0
+
+    server_thread = threading.Thread(target=serve, daemon=True)
     server_thread.start()
     results: dict[int, dict[str, Any]] = {}
     try:
@@ -431,7 +449,8 @@ def _run_mcp_stdio_session(
                     "params": {"name": tool_name, "arguments": arguments},
                 }
             )
-            results[int(msg["id"])] = msg
+            assert msg["id"] == req_id
+            results[req_id] = msg
     finally:
         os.close(in_w)
         server_thread.join(timeout=3.0)
@@ -478,6 +497,7 @@ def test_h1_mcp_session_dedup_multi_unit_no_card_backfill_with_and_without_condi
         + ("Verify HCCS/RoCE link stability before adjusting HCCL_EXEC_TIMEOUT. " * 20)
         + "\n",
         encoding="utf-8",
+        newline="\n",
     )
 
     for idx in range(1, 5):
@@ -508,6 +528,7 @@ def test_h1_mcp_session_dedup_multi_unit_no_card_backfill_with_and_without_condi
             + (f"Matched remediation step {idx} for HCCL 507015 collective watchdog timeout. " * 28)
             + "\n",
             encoding="utf-8",
+            newline="\n",
         )
 
     for idx in range(1, 19):
@@ -539,6 +560,7 @@ def test_h1_mcp_session_dedup_multi_unit_no_card_backfill_with_and_without_condi
             + (f"Inspect rank {idx} plog and switch ECN counters for HCCL 507015 timeouts. " * 20)
             + "\n",
             encoding="utf-8",
+            newline="\n",
         )
 
     (feeds_root / "corpus-manifest.json").write_text(
@@ -659,15 +681,16 @@ def test_h1_mcp_ctx02_real_506_unit_corpus_four_turns_and_budgets(
             assert not any(u["ref"] in r1_set for u in t3_payload["units"])
             assert not any(c["ref"] in r1_set for c in t3_payload["cards"])
 
-            # Turn 4: kb_explain anti-compaction re-hydration
-            exp_args: dict[str, Any] = {"refs": [r1_refs[0]]}
+            # Turn 4: request enough tokens to rehydrate the selected unit and its prerequisites.
+            exp_args: dict[str, Any] = {"refs": [r1_refs[0]], "token_budget": 64_000}
             if explain_cond is not None:
                 exp_args["conditions"] = explain_cond
             t4_resp = router.call_tool("kb_explain", exp_args)
             assert t4_resp["isError"] is False
             t4_payload = json.loads(t4_resp["content"][0]["text"])
-            assert len(t4_payload["units"]) == 1
-            assert len(t4_payload["units"][0]["body"]) > 100
+            assert t4_payload["budget_met"] is True
+            [unit] = t4_payload["units"]
+            assert unit["ref"] == r1_refs[0] and len(unit["body"]) > 100
 
         # Default MCP surface exposes zero workflow tools.
         all_tools = build_tool_schemas(
@@ -685,37 +708,28 @@ def test_rt_p2_001_strict_bool_rejects_all_non_bools_zero_disk_writes(tmp_path: 
     data_home = tmp_path / "strict_bool_data"
     bad_bools: tuple[Any, ...] = ("true", "false", "True", "FALSE", "0", "1", 0, 1, 1.0, [], {})
 
-    calls: list[dict[str, Any]] = [
-        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26", "clientInfo": {"name": "codex"}}},
-    ]
-    req_id = 10
-    for bad in bad_bools:
-        calls.append({"jsonrpc": "2.0", "id": req_id, "method": "tools/call", "params": {"name": "mindie_workflow", "arguments": {"action": "start", "workflow": "calibrate-stack", "params": {"profile": "quick", "dry_run": bad}}}})
-        req_id += 1
-        calls.append({"jsonrpc": "2.0", "id": req_id, "method": "tools/call", "params": {"name": "remote_exec_command", "arguments": {"cmd": "echo hi", "tty": bad}}})
-        req_id += 1
-        calls.append({"jsonrpc": "2.0", "id": req_id, "method": "tools/call", "params": {"name": "remote_edit", "arguments": {"path": "/tmp/a.py", "edits": [{"old_string": "a", "new_string": "b", "replace_all": bad}]}}})
-        req_id += 1
-    # Guard Python's isinstance(True, int) pitfall across regular tools and workflow params.
-    calls.append({"jsonrpc": "2.0", "id": 900, "method": "tools/call", "params": {"name": "remote_read", "arguments": {"path": "/tmp/a.py", "offset": True}}})
-    calls.append({"jsonrpc": "2.0", "id": 901, "method": "tools/call", "params": {"name": "kb_query", "arguments": {"query": "hccl", "token_budget": True}}})
-    calls.append({"jsonrpc": "2.0", "id": 902, "method": "tools/call", "params": {"name": "mindie_workflow", "arguments": {"action": "list", "params": {"limit": True}}}})
-    calls.append({"jsonrpc": "2.0", "id": 903, "method": "tools/call", "params": {"name": "mindie_workflow", "arguments": {"action": "abort", "campaign_id": "camp-1", "params": {"wait_s": False}}}})
+    calls: list[tuple[int, str, dict[str, Any]]] = []
+    for index, bad in enumerate(bad_bools):
+        req_id = 10 + 3 * index
+        calls.extend([
+            (req_id, "mindie_workflow", {
+                "action": "start", "workflow": "calibrate-stack", "params": {"profile": "quick", "dry_run": bad},
+            }),
+            (req_id + 1, "remote_exec_command", {"cmd": "echo hi", "tty": bad}),
+            (req_id + 2, "remote_edit", {
+                "path": str(tmp_path / "a.py"),
+                "edits": [{"old_string": "a", "new_string": "b", "replace_all": bad}],
+            }),
+        ])
+    calls.extend([
+        (900, "remote_read", {"path": str(tmp_path / "a.py"), "offset": True}),
+        (901, "kb_query", {"query": "hccl", "token_budget": True}),
+        (902, "mindie_workflow", {"action": "list", "params": {"limit": True}}),
+        (903, "mindie_workflow", {"action": "abort", "campaign_id": "camp-1", "params": {"wait_s": False}}),
+    ])
 
-    in_buf = io.BytesIO(b"".join(_jsonl(c) for c in calls))
-    out_buf = io.BytesIO()
-    srv = create_server(
-        cli_host="codex",
-        surface="all,workflow",
-        in_stream=in_buf,
-        out_stream=out_buf,
-        data_home=data_home,
-        enable_update_check=False,
-    )
-    assert srv.serve() == 0
-    resps = [json.loads(line) for line in out_buf.getvalue().splitlines() if line.strip()]
-    by_id = {r["id"]: r["result"] for r in resps if r.get("id") != 1}
-    assert len(by_id) == len(calls) - 1
+    replies = _run_mcp_stdio_session("codex", calls, surface="all,workflow", data_home=data_home)
+    by_id = {req_id: replies[req_id]["result"] for req_id, _, _ in calls}
     for rid, res in by_id.items():
         assert res["isError"] is True, f"req {rid} should fail strictly"
         body = json.loads(res["content"][0]["text"])
@@ -728,26 +742,24 @@ def test_rt_p2_001_strict_bool_rejects_all_non_bools_zero_disk_writes(tmp_path: 
 def test_rt_p2_015_workflow_dry_run_ephemeral_no_fake_campaign_id(tmp_path: Path) -> None:
     """RT-P2-015: dry_run=True returns campaign_id=None, persisted=False, ephemeral_dry_run=True, next_action."""
     data_home = tmp_path / "dry_run_data"
-    calls = [
-        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
-        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "mindie_workflow", "arguments": {"action": "start", "workflow": "calibrate-stack", "params": {"profile": "quick", "dry_run": True}}}},
-        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "mindie_workflow", "arguments": {"action": "start", "workflow": "calibrate-stack", "campaign_id": "explicit-dry-1", "params": {"profile": "quick", "dry_run": True}}}},
-    ]
-    in_buf = io.BytesIO(b"".join(_jsonl(c) for c in calls))
-    out_buf = io.BytesIO()
-    srv = create_server(
-        cli_host="codex",
+    arguments = {
+        "action": "start",
+        "workflow": "calibrate-stack",
+        "params": {"profile": "quick", "dry_run": True},
+    }
+    replies = _run_mcp_stdio_session(
+        "codex",
+        [
+            (2, "mindie_workflow", arguments),
+            (3, "mindie_workflow", {**arguments, "campaign_id": "explicit-dry-1"}),
+        ],
         surface="workflow",
-        in_stream=in_buf,
-        out_stream=out_buf,
         data_home=data_home,
-        enable_update_check=False,
     )
-    assert srv.serve() == 0
-    resps = {r["id"]: r["result"] for r in (json.loads(line) for line in out_buf.getvalue().splitlines() if line.strip())}
     for rid in (2, 3):
-        assert resps[rid]["isError"] is False
-        body = json.loads(resps[rid]["content"][0]["text"])
+        result = replies[rid]["result"]
+        body = json.loads(result["content"][0]["text"])
+        assert result["isError"] is False, body
         assert body["campaign_id"] is None
         assert body["persisted"] is False
         assert body["ephemeral_dry_run"] is True
@@ -762,22 +774,8 @@ def test_rt_p2_015_workflow_dry_run_ephemeral_no_fake_campaign_id(tmp_path: Path
 
 @pytest.mark.tier1
 def test_rt_p2_022_uniform_mcp_effect_state_parity(
-    remote_kernel: InProcessKernelExecutor, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    remote_kernel: InProcessKernelExecutor, tmp_path: Path, isolate_host_environment: Path,
 ) -> None:
-    decode_frame = ssh_pool.decode_frame_from_stream
-    drop_reply_for: CancellationToken | None = None
-
-    def receive_frame(stream: BinaryIO) -> RpcFrame:
-        while True:
-            frame = decode_frame(stream)
-            token = drop_reply_for
-            if token is None or token.is_cancelled or frame.stream_type is not RpcStreamType.RPC_RESP:
-                return frame
-            metadata, _ = ssh_pool.decode_frame_payload(frame)
-            assert metadata["ok"] is True, metadata
-            token.cancel("worker reply lost after dispatch")
-
-    monkeypatch.setattr(ssh_pool, "decode_frame_from_stream", receive_frame)
     router = MCPRouter(executor=remote_kernel)
     router.bind_session(resolve_host_session(cli_host="codex"))
     (tmp_path / "read.txt").write_text("hello", encoding="utf-8")
@@ -799,20 +797,76 @@ def test_rt_p2_022_uniform_mcp_effect_state_parity(
             assert edit["action"] == "add"
     assert (tmp_path / "added.txt").read_text(encoding="utf-8") == "patched\n"
 
-    for tool, args, effect, outcome, submission in (
-        ("remote_read", {"path": str(tmp_path / "read.txt")}, EffectState.FAILED,
-         OutcomeState.FAILED, SubmissionState.NOT_SENT),
-        ("remote_apply_patch", {"patch": "*** Begin Patch\n*** Add File: lost.txt\n+patched\n*** End Patch\n"},
-         EffectState.UNKNOWN, OutcomeState.UNKNOWN, SubmissionState.UNCERTAIN),
-        ("remote_exec_command", {"cmd": "printf ran > ran.txt", "workdir": str(tmp_path), "confirm": True},
-         EffectState.UNKNOWN, OutcomeState.UNKNOWN, SubmissionState.UNCERTAIN),
-    ):
-        drop_reply_for = new_cancellation_token()
-        response = router.call_tool(tool, args, cancel_token=drop_reply_for)
-        body = json.loads(response["content"][0]["text"])
-        assert response["isError"] is True, body
-        assert body["error_code"] == "rpc_cancelled_in_flight", body
-        assert (body["effect_state"], body["outcome"], body["submission_state"]) == (effect, outcome, submission)
-        assert bool(body.get("reconcile_command")) is (effect is EffectState.UNKNOWN)
+    # Forward the worker's real MDRP frames over a socket. Drop the selected
+    # acknowledgement only after the worker has completed the operation.
+    worker = Path(__file__).resolve().parents[2] / "mindie_agent" / "remote" / "rpc_worker.py"
+    drop_reply_for: CancellationToken | None = None
+
+    def connect(target: TargetSpec, _profile: AuthProfile | None, auth_hash: str, _deadline: Deadline) -> RpcConnection:
+        proc = spawn_owned(SpawnSpec(
+            (sys.executable, "-I", "-u", str(worker)),
+            env_overrides=(
+                ("MINDIE_SUBREAPER_RUN_DIR", str(isolate_host_environment / "sr")),
+                ("MINDIE_REMOTE_LOCK_DIR", str(isolate_host_environment / "locks")),
+            ),
+        ))
+        assert proc.stdin is not None and proc.stdout is not None
+        client, relay = socket.socketpair()
+        stream = client.makefile("rb")
+        client.close()
+
+        def forward() -> None:
+            with relay:
+                while True:
+                    try:
+                        frame = decode_frame_from_stream(proc.stdout)
+                    except (EOFError, ValueError):
+                        return
+                    token = drop_reply_for
+                    if token is not None and not token.is_cancelled and frame.stream_type is RpcStreamType.RPC_RESP:
+                        metadata, _ = decode_frame_payload(frame)
+                        assert metadata["ok"] is True, metadata
+                        token.cancel("worker reply lost after dispatch")
+                    else:
+                        try:
+                            relay.sendall(encode_frame(frame))
+                        except TimeoutError:
+                            raise
+                        except BrokenPipeError:
+                            return
+
+        thread = threading.Thread(target=forward, daemon=True)
+        thread.start()
+        relays.append(thread)
+        return RpcConnection(
+            pool_key=target.pool_key(auth_hash), stdin=proc.stdin, stdout=stream,
+            stderr=proc.stderr, process=proc,
+        )
+
+    relays: list[threading.Thread] = []
+    pool = RpcConnectionPool(connector=connect)
+    router = MCPRouter(executor=InProcessKernelExecutor(rpc_pool=pool))
+    router.bind_session(resolve_host_session(cli_host="codex"))
+    try:
+        for tool, args, effect, outcome, submission in (
+            ("remote_read", {"path": str(tmp_path / "read.txt")}, EffectState.FAILED,
+             OutcomeState.FAILED, SubmissionState.NOT_SENT),
+            ("remote_apply_patch", {"patch": "*** Begin Patch\n*** Add File: lost.txt\n+patched\n*** End Patch\n"},
+             EffectState.UNKNOWN, OutcomeState.UNKNOWN, SubmissionState.UNCERTAIN),
+            ("remote_exec_command", {"cmd": "printf ran > ran.txt", "workdir": str(tmp_path), "confirm": True},
+             EffectState.UNKNOWN, OutcomeState.UNKNOWN, SubmissionState.UNCERTAIN),
+        ):
+            drop_reply_for = new_cancellation_token()
+            response = router.call_tool(tool, args, cancel_token=drop_reply_for)
+            body = json.loads(response["content"][0]["text"])
+            assert response["isError"] is True, body
+            assert body["error_code"] == "rpc_cancelled_in_flight", body
+            assert (body["effect_state"], body["outcome"], body["submission_state"]) == (effect, outcome, submission)
+            assert bool(body.get("reconcile_command")) is (effect is EffectState.UNKNOWN)
+    finally:
+        pool.close_all()
+        for thread in relays:
+            thread.join(timeout=5)
+            assert not thread.is_alive()
     assert (tmp_path / "lost.txt").read_bytes() == b"patched\n"
     assert (tmp_path / "ran.txt").read_bytes() == b"ran"

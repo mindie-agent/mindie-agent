@@ -152,7 +152,7 @@ test("normalizeWinPath strips UNC/extended prefixes and resolves realpathSync.na
   const realTarget = path.join(tmp, "real_dir");
   const linkPath = path.join(tmp, "link_dir");
   fs.mkdirSync(realTarget);
-  fs.symlinkSync(realTarget, linkPath);
+  fs.symlinkSync(realTarget, linkPath, process.platform === "win32" ? "junction" : "dir");
 
   const normalized = normalizeWinPath(path.join(linkPath, "nonexistent", "leaf.txt"));
   const expectedBase = fs.realpathSync.native(realTarget);
@@ -218,8 +218,11 @@ test("filterFakeBinaries filters WindowsApps 0B stubs, non-execs, and WSL2 MZ/PE
   fs.writeFileSync(nativeBin, "#!/bin/sh\nexit 0\n");
   fs.chmodSync(nativeBin, 0o755);
 
+  const wslCandidates = process.platform === "win32"
+    ? [peBin, "/mnt/c/Windows/System32/cmd.exe", nativeBin]
+    : [nonExec, peBin, "/mnt/c/Windows/System32/cmd.exe", nativeBin];
   assert.deepEqual(
-    filterFakeBinaries([nonExec, peBin, "/mnt/c/Windows/System32/cmd.exe", nativeBin], "linux", { isWsl: true }),
+    filterFakeBinaries(wslCandidates, "linux", { isWsl: true }),
     [nativeBin]
   );
 });
@@ -227,22 +230,24 @@ test("filterFakeBinaries filters WindowsApps 0B stubs, non-execs, and WSL2 MZ/PE
 test("resolveStableEntry resolves non-generational shim/bin/python and rejects runtimes/", (t) => {
   const tmp = makeTempDir(t);
   const env = { MINDIE_DATA_HOME: tmp, MINDIE_CONFIG_HOME: path.join(tmp, "cfg") };
+  const tmpPosix = tmp.replace(/\\/g, "/");
+  const linuxEnv = { MINDIE_DATA_HOME: tmpPosix, MINDIE_CONFIG_HOME: path.posix.join(tmpPosix, "cfg") };
 
-  const missing = resolveStableEntry({ env, platform: "linux" });
+  const missing = resolveStableEntry({ env: linuxEnv, platform: "linux" });
   assert.equal(missing.exists, false);
-  assert.equal(missing.command, path.join(tmp, "current", "mindie_shim.py"));
+  assert.equal(missing.command, path.posix.join(tmpPosix, "current", "mindie_shim.py"));
 
   fs.mkdirSync(path.join(tmp, "bin"), { recursive: true });
   fs.writeFileSync(path.join(tmp, "bin", "mindie-agent"), "#!/bin/sh\n");
-  const fromBin = resolveStableEntry({ env, platform: "linux" });
+  const fromBin = resolveStableEntry({ env: linuxEnv, platform: "linux" });
   assert.equal(fromBin.exists, true);
-  assert.equal(fromBin.command, path.join(tmp, "bin", "mindie-agent"));
+  assert.equal(fromBin.command, path.posix.join(tmpPosix, "bin", "mindie-agent"));
 
   fs.mkdirSync(path.join(tmp, "current"), { recursive: true });
   fs.writeFileSync(path.join(tmp, "current", "mindie_shim.py"), "#!/usr/bin/env python3\n");
-  const fromShim = resolveStableEntry({ env, platform: "linux" });
+  const fromShim = resolveStableEntry({ env: linuxEnv, platform: "linux" });
   assert.equal(fromShim.exists, true);
-  assert.equal(fromShim.command, path.join(tmp, "current", "mindie_shim.py"));
+  assert.equal(fromShim.command, path.posix.join(tmpPosix, "current", "mindie_shim.py"));
 
   // Windows never invokes .cmd wrapper; pairs signed python with mindie_shim.py
   const winStub = path.join(tmp, "WindowsApps", "python.exe");

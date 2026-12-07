@@ -20,39 +20,148 @@
 """
 from __future__ import annotations
 
-import heapq
 import math
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import replace
-from functools import partial
-from typing import TYPE_CHECKING, Any
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, replace
+from time import monotonic
+from typing import TYPE_CHECKING, Literal, TypeAlias, TypedDict, TypeGuard
 
-from mindie_agent.sim.prediction.network.analysis import _lower_and_run_graph
-from mindie_agent.sim.prediction.network.peaks import _resolve_speculative_tokens
+from mindie_agent.sim.ir.origin_receipt import MemoryCapacityReceipt
+from mindie_agent.sim.ir.sla_ramp import (
+    SlaCertificationReceipt,
+    SlaIntervalBounds,
+    SlaRampObservation,
+    SlaVerdict,
+    certify_monotone_sla_ramp,
+    certify_non_monotone_sla_ramp,
+    sla_ramp_probe_budget,
+)
+from mindie_agent.sim.ir.total_values import (
+    EMPTY_SLOT,
+    LookupResult,
+    Metric,
+    Slot,
+    scalar_present,
+)
+from mindie_agent.sim.primitives.schema import PrimitiveTable
 from mindie_agent.sim.schema.case import Case as CaseSpec
-from mindie_agent.sim.schema.common import ModelingError, UnmodeledCapabilityError
-from mindie_agent.sim.schema.parallel import GlobalRank
+from mindie_agent.sim.schema.common import ModelingError, SimulationDeadlineExceeded
+from mindie_agent.sim.schema.hardware import Device, Link
+from mindie_agent.sim.schema.hardware_links import CollectiveBandSpec
+from mindie_agent.sim.schema.json_wire import JsonTree, project_json
+from mindie_agent.sim.schema.operators import OpSpec
+from mindie_agent.sim.schema.parallel import GlobalRank, ParallelSpec, RankTable
+from mindie_agent.sim.schema.workload import RequestView
 
 from ..capacity import Memory
-from ..evaluation import check_active_deadline
+from ..evaluation import (
+    ACTIVE_DEADLINE_MONO,
+    ACTIVE_PRIMITIVE_TABLE,
+    ExecutionBindings,
+    check_active_deadline,
+    select_execution_programs,
+)
 from ..graph_analysis import analysis_view
-from ..operator_analysis import target_graphs
 from ..structure import parse_case
-from .analysis import analyze_network_efficiency, scale_case_hardware
-from .attribution import _pkg_attr
 from .capacity_window import (
+    CapacityTotals,
     _prefill_step_token_budget,
     _vram_max_sequences_per_dp,
     _workspace_tokens_for_window,
     apply_sla_baseline_gains,
     capacity_window,
-    select_jointly_feasible_candidate,
 )
-from .peaks import _BOUNDS, _SCALE_KEYS, DEFAULT_OUTPUT_BUDGET, _check_pos_float, _validate_geometry
+from .peaks import (
+    _SCALE_KEYS,
+    DEFAULT_OUTPUT_BUDGET,
+    _check_pos_float,
+    _integer,
+    _number,
+    _record,
+    _resolve_speculative_tokens,
+    _validate_geometry,
+    decode_sla_work_floor,
+    scale_case_hardware,
+)
 
 if TYPE_CHECKING:
     from mindie_agent.sim.ir.origin_receipt import EvaluatedOriginReceipt
+    from mindie_agent.sim.ir.sla_ramp import SlaMetric
+    from mindie_agent.sim.prediction.evaluation import EvaluationContext, ExecutionProgramSelection
     from mindie_agent.sim.schema.step import StepRequest
+
+    from ..collectives.topology import Topology
+
+
+class SlaSizingOptions(TypedDict, total=False):
+    sla_ms: float
+    context: int
+    tokens_per_seq: int | None
+    emitted_tokens_per_seq: float | None
+    max_sequences_per_dp: int
+    phase: str
+    scope: str
+    output_budget: int
+    scenarios: Sequence[Mapping[str, JsonTree]] | None
+    b1_analysis: Mapping[str, JsonTree] | None
+    evaluation_context: EvaluationContext | None
+    deadline_monotonic: float | None
+    sensitivity: str
+    jobs: int | str
+    fast_span_probes: bool
+    base_b_hint: int
+
+
+SlaReportValue: TypeAlias = JsonTree
+_SlaPhase: TypeAlias = Literal["decode", "prefill", "denoise_step"]
+_SlaScope: TypeAlias = Literal["body", "model"]
+_SlaScales: TypeAlias = tuple[float, ...]
+_SearchCaps: TypeAlias = tuple[int | None, int | None, int | None]
+_CapacityWindows: TypeAlias = Callable[[int], tuple[CapacityTotals, CapacityTotals]]
+_CohortHop: TypeAlias = tuple[Hashable, ...]
+_BandFloorInfo: TypeAlias = "tuple[dict[str, float], ExecutionProgramSelection | None, Topology | None]"
+_HardwareFloorCaps: TypeAlias = tuple[
+    float, float, dict[str, float], float, float, float, float, dict[str, float],
+    tuple[Link, ...], _BandFloorInfo,
+]
+
+
+@dataclass(frozen=True, slots=True)
+class _StepSample:
+    step_ms: float
+    step_basis: str
+    fits_hbm: bool
+    unresolved_tail: bool
+    operator_sum_ms: float
+    network_mbu: float | None
+    network_cube_mfu: float | None
+    network_vec_mfu: float | None
+    network_link_util: float | None
+    network_roofline_efficiency: float | None
+    bottleneck_shares: dict[str, float]
+    memory: Slot[MemoryCapacityReceipt] = EMPTY_SLOT
+    step_is_lower_bound: bool = False
+
+
+class SlaSizingReport(TypedDict):
+    schema: str
+    sla_ms: float
+    context: int
+    phase: str
+    scope: str
+    timing_boundary: str
+    included_components: SlaReportValue
+    tokens_per_seq: int
+    emitted_tokens_per_seq: float
+    prefill_tokens_per_seq: int | None
+    decode_emitted_tokens_per_seq: float | None
+    dp: int
+    max_sequences_per_dp: int
+    sla_metric: str
+    solver: dict[str, SlaReportValue]
+    async_scheduling_memory: SlaReportValue
+    scenarios: list[dict[str, SlaReportValue]]
+
 
 DEFAULT_SLA_MS = 30.0
 DEFAULT_SLA_CONTEXT = 126000
@@ -60,17 +169,19 @@ DEFAULT_MAX_SEQUENCES = 256
 #: Counterfactual-set selectors for :func:`solve_sla_sizing`.
 SLA_SENSITIVITY_BASELINE = "baseline"
 SLA_SENSITIVITY_FULL = "full"
-#: A per-sequence marginal step below this is flat (or negative): no secant.
-SECANT_MIN_SLOPE_MS = 1e-9
 _MIN_ROW_LEADING_DIMS = 2
 _US_PER_MS = 1000.0
+_MS_PER_SECOND = 1000.0
 _DUPLEX_HALF_DIVISOR = 2.0
 _MIN_COLL_GROUP_SIZE = 2
 _MIN_COLL_PAIR_GROUP = (0, 1)
 _BAND_FLOOR_COLLECTIVES = ("allgather", "reduce_scatter", "allreduce")
 _BAND_RING_ALGOS = frozenset({"ring", "pairwise"})
+_SLA_METRICS: dict[str, SlaMetric] = {
+    "decode": "tpot_ms", "prefill": "ttft_ms", "denoise_step": "step_latency_ms",
+}
 
-DEFAULT_SLA_SCENARIOS: tuple[dict[str, Any], ...] = (
+DEFAULT_SLA_SCENARIOS: tuple[dict[str, str | float], ...] = (
     {"id": "baseline", "label": "1x HBM, 1x Compute", "hbm_bw_scale": 1.0, "cube_flops_scale": 1.0, "vector_ops_scale": 1.0, "link_bw_scale": 1.0},
     {"id": "2x_hbm", "label": "2x HBM, 1x Compute", "hbm_bw_scale": 2.0, "cube_flops_scale": 1.0, "vector_ops_scale": 1.0, "link_bw_scale": 1.0},
     {"id": "2x_compute", "label": "1x HBM, 2x Cube + 2x Vector", "hbm_bw_scale": 1.0, "cube_flops_scale": 2.0, "vector_ops_scale": 2.0, "link_bw_scale": 1.0},
@@ -79,14 +190,22 @@ DEFAULT_SLA_SCENARIOS: tuple[dict[str, Any], ...] = (
 )
 
 
+def _is_sla_phase(phase: str) -> TypeGuard[_SlaPhase]:
+    return phase in _SLA_METRICS
+
+
+def _is_sla_scope(scope: str) -> TypeGuard[_SlaScope]:
+    return scope in ("body", "model")
+
+
 def solve_sla_sizing(
-    case: CaseSpec | Mapping[str, Any], *, sla_ms: float = DEFAULT_SLA_MS,
+    case: CaseSpec | Mapping[str, JsonTree], *, sla_ms: float = DEFAULT_SLA_MS,
     context: int = DEFAULT_SLA_CONTEXT, tokens_per_seq: int | None = None,
     emitted_tokens_per_seq: float | None = None,
     max_sequences_per_dp: int = DEFAULT_MAX_SEQUENCES, phase: str = "decode",
     scope: str = "model", output_budget: int = DEFAULT_OUTPUT_BUDGET,
-    scenarios: Sequence[Mapping[str, Any]] | None = None, b1_analysis: Mapping[str, Any] | None = None,
-    evaluation_context: Any | None = None,
+    scenarios: Sequence[Mapping[str, JsonTree]] | None = None, b1_analysis: Mapping[str, JsonTree] | None = None,
+    evaluation_context: EvaluationContext | None = None,
     deadline_monotonic: float | None = None,
     sensitivity: str = SLA_SENSITIVITY_FULL,
     jobs: int | str = 1,
@@ -94,8 +213,12 @@ def solve_sla_sizing(
     base_b_hint: int = 1,
     arrival_rps: float | None = None,
     evaluate_step: Callable[[CaseSpec, StepRequest], EvaluatedOriginReceipt] | None = None,
-) -> dict[str, Any]:
-    """Solve SLA-constrained maximum concurrency B*_SLA and throughput across hardware scenarios."""
+) -> SlaSizingReport:
+    """Solve SLA and capacity across hardware scenarios.
+
+    For decode, context is the input length before generated tokens. Throughput
+    uses the midpoint context and the SLA uses the end-of-output context.
+    """
     from ..network.unmodeled_gate import assert_timing_supported
     check_active_deadline()
     _check_pos_float("sla_ms", sla_ms)
@@ -117,6 +240,8 @@ def solve_sla_sizing(
         scenario_source = [DEFAULT_SLA_SCENARIOS[0]]
     else:
         scenario_source = list(DEFAULT_SLA_SCENARIOS)
+    if not scenario_source:
+        raise ModelingError("sla_requires_nonempty_scenarios")
     scenario_list = [dict(scenario) for scenario in scenario_source]
     for scenario in scenario_list:
         if "target_mbu" in scenario:
@@ -124,20 +249,25 @@ def solve_sla_sizing(
         for key in _SCALE_KEYS:
             _check_pos_float(f"scenario_scale_{key}", scenario.get(key, 1.0))
 
-    assert_timing_supported(case, entry="solve_sla_sizing")
     parsed = parse_case(case)
+    assert_timing_supported(parsed, entry="solve_sla_sizing")
     q_tokens, emit_tokens = _resolve_speculative_tokens(
         parsed, output_budget=output_budget, tokens_per_seq=tokens_per_seq,
         emitted_tokens_per_seq=(None if phase == "prefill" else emitted_tokens_per_seq),
-        phase=phase)
+        phase=phase, require_acceptance=True)
     # A prefill step processes its query; the following decode step commits its
     # own accepted tokens.  Keep both quantities: the lifecycle capacity must
     # use the decode commit, never the prompt-processing volume.
-    decode_q_tokens, decode_emit_tokens = _resolve_speculative_tokens(
-        parsed, output_budget=output_budget, tokens_per_seq=None,
-        emitted_tokens_per_seq=(emitted_tokens_per_seq if phase == "prefill" else None),
-        phase="decode")
-    _validate_geometry(phase, q_tokens, context, 1, scope)
+    if phase == "prefill":
+        decode_q_tokens, decode_emit_tokens = _resolve_speculative_tokens(
+            parsed, output_budget=output_budget, tokens_per_seq=None,
+            emitted_tokens_per_seq=emitted_tokens_per_seq, phase="decode", require_acceptance=True)
+    else:
+        decode_q_tokens, decode_emit_tokens = q_tokens, emit_tokens
+    _validate_geometry(phase, q_tokens, context, 1, scope, allow_denoise=True)
+    assert _is_sla_phase(phase) and _is_sla_scope(scope)
+    if emit_tokens is None or decode_emit_tokens is None:
+        raise ModelingError("sla_requires_speculative_acceptance")
     batch_budget = (
         _prefill_step_token_budget(parsed)
         if phase == "prefill"
@@ -152,42 +282,69 @@ def solve_sla_sizing(
     )
     b_max = min(int(max_sequences_per_dp), rt_max_b)
     dp = int(parsed.runtime.parallel.dp)
-    fleet_dp = dp * max(1, int(getattr(parsed.runtime.parallel, "external_dp", 1) or 1))
+    fleet_dp = dp * max(1, int(parsed.runtime.parallel.external_dp or 1))
+    if evaluate_step is None:
+        raise ModelingError("sla_requires_canonical_step_evaluator")
+    table = evaluation_context.bindings.primitive_table if evaluation_context is not None else None
 
+    deadline_slot = ACTIVE_DEADLINE_MONO.get()
+    active_deadline = deadline_slot.value if deadline_slot.present else None
+    if active_deadline is not None:
+        deadline_monotonic = active_deadline if deadline_monotonic is None else min(active_deadline, deadline_monotonic)
+
+    def bound_evaluator(case: CaseSpec, request: StepRequest) -> EvaluatedOriginReceipt:
+        deadline_token = ACTIVE_DEADLINE_MONO.set(Slot.of(deadline_monotonic) if deadline_monotonic is not None else EMPTY_SLOT)
+        table_token = ACTIVE_PRIMITIVE_TABLE.set(table if table is not None else ACTIVE_PRIMITIVE_TABLE.get())
+        try:
+            return evaluate_step(case, request)
+        finally:
+            ACTIVE_PRIMITIVE_TABLE.reset(table_token)
+            ACTIVE_DEADLINE_MONO.reset(deadline_token)
 
     run = _SLASizingRun(
-        parsed, sla_ms=sla_ms, context=context, phase=phase, scope=scope,
+        parsed, sla_ms=sla_ms, context=context,
+        phase=phase, scope=scope,
         output_budget=output_budget, q_tokens=q_tokens, emit_tokens=emit_tokens,
         decode_q_tokens=decode_q_tokens, decode_emit_tokens=decode_emit_tokens,
         b_max=b_max, dp=fleet_dp, unchunkable=unchunkable, base_b_hint=base_b_hint,
-        fast_span_probes=fast_span_probes, evaluation_context=evaluation_context)
+        fast_span_probes=fast_span_probes,
+        arrival_rps=arrival_rps, evaluate_step=bound_evaluator,
+        deadline_monotonic=deadline_monotonic,
+        primitive_table=table if table is not None else ACTIVE_PRIMITIVE_TABLE.get())
 
     results = [run.solve_one(scen) for scen in scenario_list]
     if arrival_rps is not None:
         for result in results:
-            result["finite_arrival"] = run.solve_arrival(result, arrival_rps, evaluate_step)
+            result["finite_arrival"] = run.solve_arrival(result, arrival_rps)
     base_r = next((row for row in results if row["scenario_id"] == "baseline"), None)
     if base_r is None:
-        base_r = next((row for row in results if tuple(row["scales"].values()) == run.baseline_scales), None)
+        base_r = next((row for row in results if tuple(_record(row["scales"]).values()) == run.baseline_scales), None)
     if base_r is None:
         base_r = run.solve_one(DEFAULT_SLA_SCENARIOS[0])
     apply_sla_baseline_gains(results, base_r)
-    async_mem_summary = _sla_async_memory(
-        parsed, base_r, phase, context, q_tokens, emit_tokens,
-        decode_q_tokens, decode_emit_tokens, output_budget)
+    async_mem_summary = (
+        _sla_async_memory(parsed, base_r, phase, context, q_tokens, emit_tokens,
+                          decode_q_tokens, decode_emit_tokens, output_budget)
+        if phase != "denoise_step" else None
+    )
     prefill = phase == "prefill"
     from ..frontend.body_spec import describe_included_components
-    return {"schema": "mindie-sim.hardware-sla/1", "sla_ms": sla_ms, "context": context, "phase": phase, "scope": scope, "timing_boundary": "target_body_only" if scope == "body" else "full_model_step", "included_components": describe_included_components(parsed, scope=scope), "tokens_per_seq": q_tokens, "emitted_tokens_per_seq": emit_tokens, "prefill_tokens_per_seq": q_tokens if prefill else None, "decode_emitted_tokens_per_seq": decode_emit_tokens, "dp": dp, "max_sequences_per_dp": b_max,
-            "solver": {"monotonicity_assumed": False, "b_sla_is_proven_max": False,
-                       "objective": "maximize_throughput_under_sla",
-                       "certified_dual_bound_search": True,
-                       "bounded_non_monotonic_dispatch_probe": True,
+    return {"schema": "mindie-sim.hardware-sla/1", "sla_ms": sla_ms, "context": context, "phase": phase, "scope": scope, "timing_boundary": "target_body_only" if scope == "body" else "full_model_step", "included_components": describe_included_components(parsed, scope=scope), "tokens_per_seq": q_tokens, "emitted_tokens_per_seq": emit_tokens, "prefill_tokens_per_seq": q_tokens if prefill else None, "decode_emitted_tokens_per_seq": decode_emit_tokens if phase != "denoise_step" else None, "dp": dp, "max_sequences_per_dp": b_max,
+            "sla_metric": _SLA_METRICS[phase],
+            "solver": {"monotonicity_assumed": run.monotone_ramp,
+                       "b_sla_is_proven_max": all(row["b_sla_is_proven_max"] for row in results),
+                       "objective": "certify_sla_capacity_and_goodput",
+                       "certified_dual_bound_search": all(_record(row["search"])["certified_optimal"] for row in results),
+                       "bounded_non_monotonic_dispatch_probe": not run.monotone_ramp,
                        "status_interpretation": "feasible_candidate_found_or_explicit_sla_capacity_domain_infeasibility"},
             "async_scheduling_memory": async_mem_summary, "scenarios": results}
 
 
-def _sla_async_memory(parsed, base_r, phase, context, q_tokens, emit_tokens,
-                      decode_q_tokens, decode_emit_tokens, output_budget):
+def _sla_async_memory(
+    parsed: CaseSpec, base_r: Mapping[str, SlaReportValue], phase: str, context: int,
+    q_tokens: int, emit_tokens: float, decode_q_tokens: int, decode_emit_tokens: float,
+    output_budget: int,
+) -> dict[str, SlaReportValue]:
     ws_b1 = _workspace_tokens_for_window(parsed, phase=phase, q_tokens=q_tokens, sequences=1)
     mem_async_b1 = Memory(replace(parsed, runtime=replace(parsed.runtime, async_scheduling=True)), workspace_tokens=ws_b1)
     prefill = phase == "prefill"
@@ -196,6 +353,8 @@ def _sla_async_memory(parsed, base_r, phase, context, q_tokens, emit_tokens,
     seq_sync_len = max(1, (context + q_tokens) if prefill else (context + max(q_tokens, output_budget)))
     seq_lifecycle_len = max(1, (context + q_tokens + max(lifecycle_query, output_budget)) if prefill else seq_sync_len)
     seq_async_len = max(1, seq_lifecycle_len + mem_async_b1.async_in_flight_lookahead_steps * lifecycle_query)
+    b_vram_sync = _integer(base_r["b_vram_max_sync"])
+    b_vram_async = _integer(base_r["b_vram_max_async"])
     if prefill:
         life_ctx = context + q_tokens
         life_sync = _vram_max_sequences_per_dp(parsed, context=life_ctx, tokens_per_seq=lifecycle_query,
@@ -206,7 +365,7 @@ def _sla_async_memory(parsed, base_r, phase, context, q_tokens, emit_tokens,
                                                  async_scheduling=True, phase="decode")
     else:
         life_ctx = context
-        life_sync, life_async = base_r["b_vram_max_sync"], base_r["b_vram_max_async"]
+        life_sync, life_async = b_vram_sync, b_vram_async
     capacity_window_b1 = capacity_window(
         parsed, phase=phase, context=context, tokens_per_seq=q_tokens, sequences=1,
         output_budget=output_budget, emitted_tokens_per_seq=emit_tokens)
@@ -224,8 +383,8 @@ def _sla_async_memory(parsed, base_r, phase, context, q_tokens, emit_tokens,
         "b_vram_max_async": base_r["b_vram_max_async"],
         "b_vram_max_lifecycle_sync": int(life_sync),
         "b_vram_max_lifecycle_async": int(life_async),
-        "b_vram_max_joint_sync": int(min(base_r["b_vram_max_sync"], life_sync)),
-        "b_vram_max_joint_async": int(min(base_r["b_vram_max_async"], life_async)),
+        "b_vram_max_joint_sync": int(min(b_vram_sync, life_sync)),
+        "b_vram_max_joint_async": int(min(b_vram_async, life_async)),
         "delta_b_vram_from_disabling_async": base_r["delta_b_vram_from_disabling_async"],
         "delayed_release_steps_async": mem_async_b1.async_delayed_release_steps,
         "in_flight_lookahead_tokens_async": mem_async_b1.async_in_flight_lookahead_steps * lifecycle_query,
@@ -233,8 +392,8 @@ def _sla_async_memory(parsed, base_r, phase, context, q_tokens, emit_tokens,
         "kv_bytes_per_seq_lifecycle_per_stage": [float(value) for value in mem_async_b1.cache_bytes(seq_lifecycle_len, padded=True)],
         "kv_bytes_per_seq_async_per_stage": [float(value) for value in mem_async_b1.cache_bytes(seq_async_len, padded=True)],
         "async_workspace_overhead_bytes_at_b1_per_stage": [float(value) for value in mem_async_b1.async_workspace],
-        "capacity_window_b1": capacity_window_b1,
-        "lifecycle_capacity_window_b1": lifecycle_capacity_window_b1,
+        "capacity_window_b1": project_json(capacity_window_b1),
+        "lifecycle_capacity_window_b1": project_json(lifecycle_capacity_window_b1),
         "joint_capacity_b1": {
             "supply_bytes": min(capacity_window_b1["supply_bytes"], lifecycle_capacity_window_b1["supply_bytes"]),
             "active_kv_bytes": capacity_window_b1["active_kv_bytes"],
@@ -244,8 +403,8 @@ def _sla_async_memory(parsed, base_r, phase, context, q_tokens, emit_tokens,
             "headroom_bytes": min(capacity_window_b1["headroom_bytes"], lifecycle_capacity_window_b1["headroom_bytes"]),
             "fits": bool(capacity_window_b1["fits"] and lifecycle_capacity_window_b1["fits"]),
         },
-        "hbm_bound_at_baseline": bool(base_r["b_vram_max"] < base_r["b_sla"]),
-        "disabling_async_unlocks_concurrency": bool(base_r["b_vram_max_sync"] > base_r["b_vram_max_async"] and base_r["b_vram_max_async"] < base_r["b_sla"]),
+        "hbm_bound_at_baseline": _integer(base_r["b_vram_max"]) < _integer(base_r["b_sla"]),
+        "disabling_async_unlocks_concurrency": b_vram_sync > b_vram_async and b_vram_async < _integer(base_r["b_sla"]),
     }
 
 
@@ -254,7 +413,7 @@ def _cohort_die_ranks(case: CaseSpec, group: tuple[int, ...]) -> tuple[int, ...]
     return tuple(int(rk) for rk in placement.physical_ranks_for_cohort(group))
 
 
-def _cohort_hw_signature(case: CaseSpec, group: tuple[int, ...]) -> tuple[Any, ...]:
+def _cohort_hw_signature(case: CaseSpec, group: tuple[int, ...]) -> tuple[Hashable, ...]:
     """Canonical die, placement-partition, and routed link-supply signature for one cohort."""
     from ..collectives.topology import Topology
     placement = case.machine.validate_placement(case.runtime.parallel)
@@ -262,8 +421,8 @@ def _cohort_hw_signature(case: CaseSpec, group: tuple[int, ...]) -> tuple[Any, .
     local_idx = {int(rk): idx for idx, rk in enumerate(ranks)}
     die_sigs = tuple(placement.die_for_rank(rk).resource_signature for rk in ranks)
     topo = Topology(case.machine, case.runtime.parallel)
-    node_ids: dict[Any, int] = {}
-    pkg_ids: dict[Any, int] = {}
+    node_ids: dict[int, int] = {}
+    pkg_ids: dict[tuple[int, int], int] = {}
     placement_part = tuple(
         (
             node_ids.setdefault(topo._node_of(rk), len(node_ids)),
@@ -272,16 +431,16 @@ def _cohort_hw_signature(case: CaseSpec, group: tuple[int, ...]) -> tuple[Any, .
         for rk in ranks
     )
     link_alias: dict[str, int] = {}
-    hop_cache: dict[tuple[str, int, int], tuple[Any, ...]] = {}
+    hop_cache: dict[tuple[str, int, int], _CohortHop] = {}
 
-    def _shared_external(lk: Any) -> int:
+    def _shared_external(lk: Link) -> int:
         if (lk.semantics == "shared"
-                or lk.switch_capacity_bytes_per_ms is not None
+                or lk.switch_capacity_bytes_per_ms.present
                 or bool(lk.root_complex_id)):
             return sum(1 for member in lk.members if int(member) not in local_idx)
         return 0
 
-    def _hop_sig(name: str, src: int, dst: int) -> tuple[Any, ...]:
+    def _hop_sig(name: str, src: int, dst: int) -> _CohortHop:
         key = (name, src, dst)
         cached = hop_cache.get(key)
         if cached is not None:
@@ -290,7 +449,7 @@ def _cohort_hw_signature(case: CaseSpec, group: tuple[int, ...]) -> tuple[Any, .
         sig = (
             link_alias.setdefault(name, len(link_alias)),
             str(lk.channel), str(lk.protocol), str(lk.semantics),
-            str(lk.scope), repr(topo.link_rail(name)),
+            str(lk.scope.value if lk.scope.present else None), repr(topo.link_rail(name)),
             float(lk.capacity_at(src)), float(lk.capacity_at(dst)),
             float(lk.capacity_bytes_per_ms), lk.peak_capacity_bytes_per_ms,
             float(lk.bw_utilization), float(lk.propagation_us),
@@ -305,24 +464,23 @@ def _cohort_hw_signature(case: CaseSpec, group: tuple[int, ...]) -> tuple[Any, .
     rail_selectors: tuple[int | str | None, ...] = (
         (None, *distinct_rails) if len(distinct_rails) > 1 else (None,)
     )
-    route_sigs: list[tuple[int, int, str, tuple[Any, ...]]] = []
+    route_sigs: list[tuple[int, int, str, tuple[_CohortHop, ...]]] = []
     for i, src in enumerate(ranks):
         for j, dst in enumerate(ranks):
             if i == j:
                 continue
             for rail_id in rail_selectors:
                 try:
-                    hops = tuple(
-                        _hop_sig(name, h_src, h_dst)
-                        for name, h_src, h_dst in topo.route(src, dst, rail_id=rail_id)
-                    )
+                    route = topo._try_route(src, dst, rail_id=rail_id)
+                    hops = (tuple(_hop_sig(name, h_src, h_dst) for name, h_src, h_dst in route)
+                            if route is not None else (("missing",),))
                 except ValueError:
                     hops = (("missing",),)
                 route_sigs.append((i, j, repr(rail_id), hops))
 
     host_sigs = tuple(sorted(
         (
-            str(lk.channel), str(lk.protocol), str(lk.semantics), str(lk.scope),
+            str(lk.channel), str(lk.protocol), str(lk.semantics), str(lk.scope.value if lk.scope.present else None),
             float(lk.capacity_bytes_per_ms), float(lk.propagation_us),
             tuple(sorted(
                 (local_idx[int(m)], float(lk.capacity_at(int(m))))
@@ -334,7 +492,7 @@ def _cohort_hw_signature(case: CaseSpec, group: tuple[int, ...]) -> tuple[Any, .
         if any(int(member) in local_idx for member in lk.members)
         and (
             len(lk.members) == 1
-            or str(lk.scope or "") in {"host", "h2d", "d2h", "cpu", "pcie"}
+            or lk.scope.value_or("") in {"host", "h2d", "d2h", "cpu", "pcie"}
             or any(tag in str(lk.channel).lower() for tag in ("host", "h2d", "d2h", "pcie", "dma"))
         )
     ))
@@ -363,9 +521,8 @@ def _external_worker_transit_ranks(
     )
     for src, dst in pairs:
         for rail_id in rail_selectors:
-            try:
-                hops = topo.route(src, dst, rail_id=rail_id)
-            except ValueError:
+            hops = topo._try_route(src, dst, rail_id=rail_id)
+            if hops is None:
                 continue
             for _link_name, hop_src, hop_dst in hops:
                 for endpoint in (int(hop_src), int(hop_dst)):
@@ -378,7 +535,7 @@ def _external_worker_transit_ranks(
 def _external_worker_case(case: CaseSpec, ext_idx: int) -> CaseSpec:
     """Project one external DP worker slice ``ext_idx`` onto a single-worker ``Case``."""
     p = case.runtime.parallel
-    ext_dp = max(1, int(getattr(p, "external_dp", 1) or 1))
+    ext_dp = max(1, int(p.external_dp or 1))
     if ext_dp <= 1:
         return case
     dp_inner = max(1, int(p.dp))
@@ -391,13 +548,18 @@ def _external_worker_case(case: CaseSpec, ext_idx: int) -> CaseSpec:
         placement.die_for_rank(rk) for rk in transit_ranks
     )
     worker_links = case.machine.induced_links_for(worker_rank_set | frozenset(transit_ranks))
-    worker_rank_table = None
-    if p.rank_table is not None:
-        worker_rank_table = tuple(
-            group for group in p.rank_table
-            if all(int(r) in worker_rank_set for r in group)
-        ) or None
-    worker_parallel = replace(p, external_dp=1, rank_table=worker_rank_table)
+    worker_rank_table: Slot[RankTable] = EMPTY_SLOT
+    if p.rank_table.present:
+        groups = tuple(group for group in p.rank_table.value if all(int(r) in worker_rank_set for r in group))
+        if groups:
+            worker_rank_table = Slot.of(groups)
+    worker_parallel = ParallelSpec(
+        dp=p.dp, tp=p.tp, ep=p.ep, pp=p.pp, cp=Slot.of(p.cp), pcp=p.pcp, cp_plan=p.cp_plan,
+        expert_tp=p.expert_tp, expert_dp=p.expert_dp, pcp_lane_policy=p.pcp_lane_policy,
+        rank_table=worker_rank_table, enable_dsa_cp=p.enable_dsa_cp,
+        redundant_experts_per_rank=p.redundant_experts_per_rank, external_dp=1,
+        linear_sharding=p.linear_sharding,
+    )
     worker_machine = replace(case.machine, dies=worker_dies, links=worker_links)
     return replace(
         case,
@@ -411,7 +573,7 @@ def _distinct_eval_cohorts(case: CaseSpec) -> tuple[tuple[int, ...], ...]:
     from ..execution.dispatch import cohorts
     p = case.runtime.parallel
     dp_inner = max(1, int(p.dp))
-    ext_dp = max(1, int(getattr(p, "external_dp", 1) or 1))
+    ext_dp = max(1, int(p.external_dp or 1))
     if ext_dp > 1:
         raw_groups: list[tuple[int, ...]] = []
         for ext_idx in range(ext_dp):
@@ -424,8 +586,8 @@ def _distinct_eval_cohorts(case: CaseSpec) -> tuple[tuple[int, ...], ...]:
     if not groups:
         return ()
     if len(groups) == 1:
-        return groups[:1]
-    seen: set[tuple[Any, ...]] = set()
+        return (groups[0],)
+    seen: set[tuple[Hashable, ...]] = set()
     distinct: list[tuple[int, ...]] = []
     for group in groups:
         sig = _cohort_hw_signature(case, group)
@@ -482,13 +644,19 @@ class _SLASizingRun:
     """Own graph and memory reuse, plus the search domain shared by the scenarios."""
 
     def __init__(
-        self, parsed, *, sla_ms, context, phase, scope, output_budget,
-        q_tokens, emit_tokens, decode_q_tokens, decode_emit_tokens,
-        b_max, dp, unchunkable, base_b_hint, fast_span_probes, evaluation_context,
-    ):
+        self, parsed: CaseSpec, *, sla_ms: float, context: int, phase: _SlaPhase, scope: _SlaScope, output_budget: int,
+        q_tokens: int, emit_tokens: float, decode_q_tokens: int, decode_emit_tokens: float,
+        b_max: int, dp: int, unchunkable: bool, base_b_hint: int, fast_span_probes: bool,
+        arrival_rps: float | None,
+        evaluate_step: Callable[[CaseSpec, StepRequest], EvaluatedOriginReceipt] | None,
+        primitive_table: PrimitiveTable | None, deadline_monotonic: float | None,
+    ) -> None:
+        self.deadline_monotonic = deadline_monotonic
         self.parsed = parsed
         self.sla_ms = sla_ms
         self.context = context
+        self.mean_context = context + output_budget // 2 if phase == "decode" else context
+        self.tail_context = context + output_budget if phase == "decode" else context
         self.phase = phase
         self.scope = scope
         self.output_budget = output_budget
@@ -498,23 +666,21 @@ class _SLASizingRun:
         self.decode_emit_tokens = decode_emit_tokens
         self.b_max = b_max
         self.dp = dp
+        self.offered_output_tps = arrival_rps * output_budget if arrival_rps is not None else math.inf
         self.unchunkable = unchunkable
-        self.evaluation_context = evaluation_context
+        self.evaluate_step = evaluate_step
+        self.primitive_table = primitive_table
+        self.monotone_ramp = (
+            fast_span_probes and phase == "decode" and scope == "model" and len(parsed.machine.dies) == 1
+            and q_tokens == 1 and not parsed.runtime.memory
+            and all(not request.prefix_tokens for request in parsed.workload.requests)
+            and all(layer.attention == "gqa" and layer.ffn == "dense" for layer in parsed.model.layer_plans)
+        )
         self.eval_cohorts = _distinct_eval_cohorts(parsed)
-        self.prefill_chunks = _prefill_chunk_schedule(
-            parsed, phase=phase, context=context, q_tokens=q_tokens)
         self._chunks_by_b: dict[int, tuple[tuple[int, int, int], ...]] = {}
         self.scaled_cases: dict[tuple[float, ...], CaseSpec] = {}
-        self.eval_contexts: dict[tuple[float, ...], Any] = {}
-        self.worker_base_cases: dict[int, CaseSpec] = {}
-        self.worker_scaled_cases: dict[tuple[tuple[float, ...], int], CaseSpec] = {}
-        self.worker_eval_contexts: dict[tuple[tuple[float, ...], int], Any] = {}
-        self.floor_caps_cache: dict[tuple[Any, ...], Any] = {}
-        self.graphs_by_b: dict[Any, Any] = {}
         self.vram_by_cap: dict[float, tuple[int, int, int]] = {}
-        self.graph_cache: dict[tuple[tuple[float, ...], int, bool], tuple[Any, CaseSpec, dict[str, Any]]] = {}
-        self.fast_spans = bool(fast_span_probes)
-        self.analysis_cache: dict[tuple[tuple[float, ...], int], dict[str, Any]] = {}
+        self.analysis_cache: dict[tuple[tuple[float, ...], int, int, int], _StepSample] = {}
         self.baseline_scales = tuple(1.0 for _ in _SCALE_KEYS)
         self.base_b_hint = max(1, int(base_b_hint))
         self.domain_cap = b_max
@@ -522,253 +688,157 @@ class _SLASizingRun:
                          if unchunkable else None)
         self.memory_cache: dict[tuple[int, bool | None, float], Memory] = {}
 
+    def _check_deadline(self) -> None:
+        check_active_deadline()
+        if self.deadline_monotonic is not None and monotonic() >= self.deadline_monotonic:
+            raise SimulationDeadlineExceeded("simulation_deadline_exceeded")
+
     def get_scaled(self, s_key: tuple[float, ...]) -> CaseSpec:
         if s_key not in self.scaled_cases:
-            self.scaled_cases[s_key] = scale_case_hardware(self.parsed, **dict(zip(_SCALE_KEYS, s_key, strict=False)))
+            hbm_bw, cube_flops, vector_ops, link_bw, hbm_capacity = s_key
+            self.scaled_cases[s_key] = scale_case_hardware(
+                self.parsed, hbm_bw_scale=hbm_bw, cube_flops_scale=cube_flops,
+                vector_ops_scale=vector_ops, link_bw_scale=link_bw, hbm_capacity_scale=hbm_capacity,
+            )
         return self.scaled_cases[s_key]
 
-    def get_eval_context(self, s_key: tuple[float, ...]) -> Any:
-        if s_key == self.baseline_scales and self.evaluation_context is not None:
-            return self.evaluation_context
-        if s_key not in self.eval_contexts:
-            from ..evaluation import EvaluationContext
-            self.eval_contexts[s_key] = EvaluationContext.create(self.get_scaled(s_key))
-        return self.eval_contexts[s_key]
-
-    def get_worker_base_case(self, ext_idx: int) -> CaseSpec:
-        if ext_idx not in self.worker_base_cases:
-            self.worker_base_cases[ext_idx] = _external_worker_case(self.parsed, ext_idx)
-        return self.worker_base_cases[ext_idx]
-
-    def get_worker_scaled_case(self, s_key: tuple[float, ...], ext_idx: int) -> CaseSpec:
-        key = (s_key, ext_idx)
-        if key not in self.worker_scaled_cases:
-            self.worker_scaled_cases[key] = _external_worker_case(self.get_scaled(s_key), ext_idx)
-        return self.worker_scaled_cases[key]
-
-    def get_worker_eval_context(self, s_key: tuple[float, ...], ext_idx: int) -> Any:
-        key = (s_key, ext_idx)
-        if key not in self.worker_eval_contexts:
-            from ..evaluation import EvaluationContext
-            self.worker_eval_contexts[key] = EvaluationContext.create(self.get_worker_scaled_case(s_key, ext_idx))
-        return self.worker_eval_contexts[key]
-
-    def _chunks_for(self, b: int) -> tuple[tuple[int, int, int], ...]:
+    def _chunks_for(self, b: int, context: int) -> tuple[tuple[int, int, int], ...]:
+        if self.phase != "prefill":
+            return ((context, self.q_tokens, b),)
         b_int = max(1, int(b))
         if b_int not in self._chunks_by_b:
             self._chunks_by_b[b_int] = _prefill_batch_chunk_schedule(
-                self.parsed, phase=self.phase, context=self.context,
+                self.parsed, phase=self.phase, context=context,
                 q_tokens=self.q_tokens, sequences=b_int,
             )
         return self._chunks_by_b[b_int]
 
-    def _run_one_geometry(
-        self, s_key: tuple[float, ...], b: int, *,
-        chunk_ctx: int, chunk_tok: int, multi_chunk: bool, fast: bool,
-    ) -> tuple[Any, CaseSpec, dict[str, Any]]:
-        parsed, phase, scope = self.parsed, self.phase, self.scope
-        graphs_by_b = self.graphs_by_b
-        p = parsed.runtime.parallel
-        dp_inner = max(1, int(p.dp))
-        ext_dp = max(1, int(getattr(p, "external_dp", 1) or 1))
-        context_reuse = self.get_eval_context(s_key)
-        scaled_case = self.get_scaled(s_key)
-        requests = ()
-        if phase == "decode" and scope == "model":
-            templates = parsed.workload.requests
-            requests = tuple(
-                analysis_view(
-                    parsed, f"sla:{index}", chunk_tok, chunk_ctx, scope, phase, index=index,
-                    remaining_output_tokens=max(1, self.output_budget),
-                    prefix_tokens=min(chunk_ctx, templates[index % len(templates)].prefix_tokens) if templates else 0,
-                    prefix_cache_key=templates[index % len(templates)].prefix_cache_key if templates else "",
-                )
-                for index in range(b)
+    def _geometry_receipts(
+        self, s_key: _SlaScales, b: int, *, remaining: int, context: int,
+    ) -> Iterator[tuple[EvaluatedOriginReceipt, MemoryCapacityReceipt, bool]]:
+        from mindie_agent.sim.schema.step import StepRequest
+
+        from ..execution.dispatch import cohorts
+
+        evaluator = self.evaluate_step
+        if evaluator is None:
+            raise ModelingError("sla_requires_canonical_step_evaluator")
+        case = self.get_scaled(s_key)
+        p = case.runtime.parallel
+        def span(receipt: EvaluatedOriginReceipt) -> float:
+            return receipt.summary.step_span_us
+
+        def capacity_rank(memory: MemoryCapacityReceipt) -> tuple[bool, int]:
+            return (
+                memory.fits_hbm,
+                min(memory.headroom_bytes, memory.usable_hbm_budget_bytes - memory.load_peak_hbm_bytes),
             )
-        if len(self.eval_cohorts) <= 1 and ext_dp <= 1:
-            g_key: Any = (b, chunk_ctx, chunk_tok) if multi_chunk else b
-            if g_key not in graphs_by_b:
-                graphs_by_b[g_key] = _pkg_attr("target_graphs", target_graphs)(
-                    parsed, phase=phase, tokens=chunk_tok, context=chunk_ctx,
-                    sequences=b, scope=scope, requests=requests)
-            g, ec, gr = _pkg_attr("_lower_and_run_graph", _lower_and_run_graph)(
-                scaled_case, phase=phase, tokens=chunk_tok, context=chunk_ctx,
-                sequences=b, scope=scope, run_graph=True,
-                lowered_graphs=graphs_by_b[g_key], evaluation_context=context_reuse,
-                fast_span_only=bool(fast))
-            assert gr is not None
-            return g, ec, gr
-        slowest: tuple[Any, CaseSpec, dict[str, Any]] | None = None
-        for group in self.eval_cohorts:
-            g_key = (b, chunk_ctx, chunk_tok, group) if multi_chunk else (b, group)
-            ext_idx = (group[0] // dp_inner) if ext_dp > 1 else 0
-            local_group = tuple(r - ext_idx * dp_inner for r in group) if ext_dp > 1 else group
-            base_case = self.get_worker_base_case(ext_idx) if ext_dp > 1 else parsed
-            run_case = self.get_worker_scaled_case(s_key, ext_idx) if ext_dp > 1 else scaled_case
-            run_ctx = self.get_worker_eval_context(s_key, ext_idx) if ext_dp > 1 else context_reuse
-            if g_key not in graphs_by_b:
-                graphs_by_b[g_key] = _pkg_attr("target_graphs", target_graphs)(
-                    base_case, phase=phase, tokens=chunk_tok, context=chunk_ctx,
-                    sequences=b, scope=scope, cohort=local_group, requests=requests)
-            g, ec, gr = _pkg_attr("_lower_and_run_graph", _lower_and_run_graph)(
-                run_case, phase=phase, tokens=chunk_tok, context=chunk_ctx,
-                sequences=b, scope=scope, run_graph=True,
-                lowered_graphs=graphs_by_b[g_key], evaluation_context=run_ctx,
-                fast_span_only=bool(fast))
-            assert gr is not None
-            if ext_dp > 1:
-                gr = {**gr, "_eval_ext_idx": ext_idx}
-            if slowest is None or float(gr["duration_ms"]) > float(slowest[2]["duration_ms"]):
-                slowest = (g, ec, gr)
-        assert slowest is not None
-        return slowest
 
-    def get_bundle(self, s_key: tuple[float, ...], b: int, *,
-                   fast: bool = False) -> tuple[Any, CaseSpec, dict[str, Any]]:
-        graph_cache = self.graph_cache
-        check_active_deadline()
-        if (s_key, b, fast) not in graph_cache:
-            chunks = self._chunks_for(b)
-            if len(chunks) == 1:
-                chunk_ctx, chunk_tok, chunk_seqs = chunks[0]
-                graph_cache[s_key, b, fast] = self._run_one_geometry(
-                    s_key, chunk_seqs, chunk_ctx=chunk_ctx, chunk_tok=chunk_tok,
-                    multi_chunk=False, fast=fast)
-            else:
-                total_ms = 0.0
-                chunk_bundles: list[tuple[Any, CaseSpec, dict[str, Any]]] = []
-                for chunk_ctx, chunk_tok, chunk_seqs in chunks:
-                    bundle = self._run_one_geometry(
-                        s_key, chunk_seqs, chunk_ctx=chunk_ctx, chunk_tok=chunk_tok,
-                        multi_chunk=True, fast=fast)
-                    total_ms += float(bundle[2]["duration_ms"])
-                    chunk_bundles.append(bundle)
-                last_g, last_ec, last_gr = chunk_bundles[-1]
-                agg_gr = {
-                    **last_gr,
-                    "duration_ms": total_ms,
-                    "chunk_durations_ms": [float(item[2]["duration_ms"]) for item in chunk_bundles],
-                    "_chunk_bundles": chunk_bundles,
-                }
-                graph_cache[s_key, b, fast] = (last_g, last_ec, agg_gr)
-        return graph_cache[s_key, b, fast]
-
-    def get_analysis(self, s_key: tuple[float, ...], b: int) -> dict[str, Any]:
-        phase, q_tokens, context, scope = self.phase, self.q_tokens, self.context, self.scope
-        analysis_cache = self.analysis_cache
-        check_active_deadline()
-        if (s_key, b) not in analysis_cache:
-            ext_dp = max(1, int(getattr(self.parsed.runtime.parallel, "external_dp", 1) or 1))
-            chunks = self._chunks_for(b)
-            if len(chunks) == 1:
-                bundle = self.get_bundle(s_key, b, fast=False)
-                ext_idx = bundle[2].get("_eval_ext_idx") if ext_dp > 1 else None
-                eff_scaled = self.get_worker_scaled_case(s_key, int(ext_idx)) if ext_idx is not None else self.get_scaled(s_key)
-                eff_ctx = self.get_worker_eval_context(s_key, int(ext_idx)) if ext_idx is not None else self.get_eval_context(s_key)
-                analysis_cache[s_key, b] = _pkg_attr("analyze_network_efficiency", analyze_network_efficiency)(
-                    eff_scaled, phase=phase, tokens=q_tokens, context=context,
-                    sequences=b, scope=scope, run_graph=True,
-                    _precomputed_graph=bundle,
-                    evaluation_context=eff_ctx)
-            else:
-                agg_bundle = self.get_bundle(s_key, b, fast=False)
-                chunk_bundles = agg_bundle[2]["_chunk_bundles"]
-                chunk_reports = []
-                for (chunk_ctx, chunk_tok, chunk_seqs), chunk_bundle in zip(chunks, chunk_bundles, strict=False):
-                    c_ext = chunk_bundle[2].get("_eval_ext_idx") if ext_dp > 1 else None
-                    c_scaled = self.get_worker_scaled_case(s_key, int(c_ext)) if c_ext is not None else self.get_scaled(s_key)
-                    c_ctx = self.get_worker_eval_context(s_key, int(c_ext)) if c_ext is not None else self.get_eval_context(s_key)
-                    chunk_reports.append(
-                        _pkg_attr("analyze_network_efficiency", analyze_network_efficiency)(
-                            c_scaled, phase=phase, tokens=chunk_tok,
-                            context=chunk_ctx, sequences=chunk_seqs, scope=scope, run_graph=True,
-                            _precomputed_graph=chunk_bundle,
-                            evaluation_context=c_ctx)
+        for chunk_ctx, chunk_tok, chunk_seqs in self._chunks_for(b, context):
+            receipts: list[EvaluatedOriginReceipt] = []
+            for group in self.eval_cohorts:
+                worker = _external_worker_case(case, group[0] // p.dp)
+                local_group = tuple(replica % p.dp for replica in group)
+                if local_group != cohorts(worker.runtime.parallel, worker.machine)[0]:
+                    raise ModelingError(f"canonical_sla_cohort_selection_unavailable:{group}")
+                views: tuple[RequestView, ...] = ()
+                if self.phase == "decode" and self.scope == "model":
+                    templates = worker.workload.requests
+                    views = tuple(
+                        analysis_view(
+                            worker, f"sla:{i}", chunk_tok, chunk_ctx, self.scope, self.phase,
+                            index=i, remaining_output_tokens=remaining,
+                            prefix_tokens=min(chunk_ctx, templates[i % len(templates)].prefix_tokens) if templates else 0,
+                            prefix_cache_key=templates[i % len(templates)].prefix_cache_key if templates else "",
+                        ) for i in range(chunk_seqs)
                     )
-                total_graph = sum(float(rep["graph_duration_ms"]) for rep in chunk_reports)
-                total_op_sum = sum(float(rep["operator_sum_ms"]) for rep in chunk_reports)
-                safe_g = max(total_graph, 1e-12)
-                def weighted_metric(key: str) -> float:
-                    return sum(float(report[key]) * float(report["graph_duration_ms"])
-                               for report in chunk_reports) / safe_g
-                safe_op = max(total_op_sum, 1e-12)
-                bound_totals = {
-                    bound: sum(
-                        float(rep["breakdown_by_bound"][bound]["total_ms"])
-                        for rep in chunk_reports
-                    )
-                    for bound in _BOUNDS
-                }
-                analysis_cache[s_key, b] = {
-                    **chunk_reports[-1],
-                    "graph_duration_ms": total_graph,
-                    "operator_sum_ms": total_op_sum,
-                    "network_mbu": weighted_metric("network_mbu"),
-                    "network_cube_mfu": weighted_metric("network_cube_mfu"),
-                    "network_vec_mfu": weighted_metric("network_vec_mfu"),
-                    "network_link_util": weighted_metric("network_link_util"),
-                    "network_roofline_efficiency": weighted_metric("network_roofline_efficiency"),
-                    "breakdown_by_bound": {
-                        bound: {
-                            **chunk_reports[-1]["breakdown_by_bound"][bound],
-                            "total_ms": bound_totals[bound],
-                            "share_of_operator_sum": bound_totals[bound] / safe_op,
-                        }
-                        for bound in _BOUNDS
-                    },
-                }
-        return analysis_cache[s_key, b]
+                request = StepRequest(self.phase, chunk_tok, chunk_ctx, chunk_seqs, self.scope, requests=views)
+                receipts.append(evaluator(worker, request))
+            if not receipts:
+                raise ModelingError("canonical_sla_requires_active_cohort")
+            yield (
+                max(receipts, key=span),
+                min((receipt.memory for receipt in receipts), key=capacity_rank),
+                any(receipt.summary.tail_status == "unresolved_tail" for receipt in receipts),
+            )
 
-    def eval_at(self, s_key: tuple[float, ...], b: int, *, full: bool = False) -> dict[str, Any]:
+    @staticmethod
+    def _rejected_step(basis: str) -> _StepSample:
+        return _StepSample(
+            step_ms=0.0, step_basis=basis, fits_hbm=False, unresolved_tail=False,
+            operator_sum_ms=0.0, network_mbu=None, network_cube_mfu=None, network_vec_mfu=None,
+            network_link_util=None, network_roofline_efficiency=None, bottleneck_shares={},
+        )
+
+    def _analysis_key(
+        self, s_key: tuple[float, ...], b: int, remaining: int | None, context: int | None,
+    ) -> tuple[tuple[float, ...], int, int, int]:
+        return (s_key, b, max(1, self.output_budget) if remaining is None else remaining,
+                self.mean_context if context is None else context)
+
+    def eval_at(
+        self, s_key: tuple[float, ...], b: int, *, remaining: int | None = None, context: int | None = None,
+    ) -> _StepSample:
         if self.unchunkable:
-            return {"step_ms": 0.0, "step_basis": "geometry_rejected",
-                    "step_is_lower_bound": False, "operator_sum_ms": 0.0,
-                    "network_mbu": None,
-                    "network_cube_mfu": None, "network_vec_mfu": None,
-                    "network_link_util": None,
-                    "network_roofline_efficiency": None,
-                    "bottleneck_shares": {}}
-        if not full:
-            return {"step_ms": float(
-                self.get_bundle(s_key, b, fast=self.fast_spans)[2]["duration_ms"])}
-        ans = self.get_analysis(s_key, b)
-        shares = {k: ans["breakdown_by_bound"][k]["share_of_operator_sum"] for k in _BOUNDS}
-        return {"step_ms": float(ans["graph_duration_ms"]), "step_basis": "graph_evaluation", "step_is_lower_bound": False, "operator_sum_ms": float(ans["operator_sum_ms"]), "network_mbu": float(ans["network_mbu"]), "network_cube_mfu": float(ans["network_cube_mfu"]), "network_vec_mfu": float(ans["network_vec_mfu"]), "network_link_util": float(ans["network_link_util"]), "network_roofline_efficiency": float(ans["network_roofline_efficiency"]), "bottleneck_shares": shares}
+            return self._rejected_step("geometry_rejected")
+        self._check_deadline()
+        key = self._analysis_key(s_key, b, remaining, context)
+        result = self.analysis_cache.get(key)
+        if result is not None:
+            return result
+        _, _, remaining, context = key
+        chunks = tuple(self._geometry_receipts(s_key, b, remaining=remaining, context=context))
+        receipts = tuple(receipt for receipt, _, _ in chunks)
+        span_us = sum(receipt.summary.step_span_us for receipt in receipts)
+        times_by_bound: dict[str, float] = {}
+        for receipt in receipts:
+            for kernel in receipt.kernels:
+                times_by_bound[kernel.bound_type] = times_by_bound.get(kernel.bound_type, 0.0) + kernel.duration_us
+        total_us = sum(times_by_bound.values())
 
-    def try_step_ok(
-        self, s_key: tuple[float, ...], b: int, *, window_for,
-        seen: set[int] | None = None, checks: dict[int, dict[str, Any]] | None = None,
-        capacity_max: int | None = None,
-    ) -> bool:
-        sla_ms = self.sla_ms
-        if seen is not None:
-            seen.add(int(b))
-        if b > self.domain_cap:
-            return False
-        try:
-            step = float(self.eval_at(s_key, b, full=False)["step_ms"])
-            capacity_pass = True
-            if checks is not None:
-                if window_for is None:
-                    raise ModelingError("sla_capacity_window_provider_not_bound")
-                current_window, lifecycle_window = window_for(int(b))
-                capacity_pass = bool(
-                    (capacity_max is None or b <= capacity_max)
-                    and current_window["fits"] and lifecycle_window["fits"])
-                checks[int(b)] = {
-                    "b": int(b), "step_ms": step,
-                    "sla": {"limit_ms": float(sla_ms), "pass": step <= sla_ms},
-                    "capacity": {"b_vram_max": int(capacity_max or 0),
-                                 "current_fits": bool(current_window["fits"]),
-                                 "lifecycle_fits": bool(lifecycle_window["fits"]),
-                                 "pass": capacity_pass},
-                    "feasible": bool(step <= sla_ms and capacity_pass)}
-            return bool(step <= sla_ms)
-        except UnmodeledCapabilityError:
-            # An unmodeled core is not an infeasible candidate.
-            raise
-        except ModelingError:
-            raise
+        def weighted(values: Iterable[float]) -> float:
+            return (sum(value * receipt.summary.step_span_us
+                        for value, receipt in zip(values, receipts, strict=True)) / span_us if span_us else 0.0)
+
+        result = _StepSample(
+            step_ms=span_us / _US_PER_MS, step_basis="canonical_origin_receipt",
+            fits_hbm=all(memory.fits_hbm for _, memory, _ in chunks),
+            unresolved_tail=any(unresolved for _, _, unresolved in chunks),
+            memory=Slot.of(chunks[0][1]),
+            operator_sum_ms=total_us / _US_PER_MS,
+            network_mbu=weighted(receipt.summary.mbu for receipt in receipts), network_cube_mfu=weighted(receipt.summary.mfu for receipt in receipts),
+            network_vec_mfu=weighted(receipt.summary.vec_mfu for receipt in receipts), network_link_util=weighted(receipt.summary.link_util for receipt in receipts),
+            network_roofline_efficiency=weighted(receipt.summary.overlap_efficiency for receipt in receipts),
+            bottleneck_shares={bound: time / total_us for bound, time in times_by_bound.items()} if total_us else {},
+        )
+        self.analysis_cache[key] = result
+        return result
+
+    def _step_sla_ms(self, step_ms: float) -> float:
+        return step_ms / self.emit_tokens if self.phase == "decode" else step_ms
+
+    def sla_metrics(
+        self, s_key: _SlaScales, b: int, *, remaining: int | None = None,
+    ) -> tuple[SlaVerdict, dict[str, float | None]]:
+        tail = self.eval_at(s_key, b, remaining=remaining, context=self.tail_context)
+        decode = self.phase == "decode"
+        observed = self._step_sla_ms(tail.step_ms)
+        fails = self.unchunkable or observed > self.sla_ms
+        mean = (self.analysis_cache.get(self._analysis_key(s_key, b, remaining, None))
+                if fails else self.eval_at(s_key, b, remaining=remaining))
+        metrics = {
+            "tpot_mean_ctx_ms": self._step_sla_ms(mean.step_ms) if decode and mean is not None else None,
+            "tpot_tail_ctx_ms": observed if decode else None,
+            "step_latency_ms": observed if self.phase == "denoise_step" else None,
+        }
+        if fails:
+            return "FAIL", metrics
+        if mean is None or mean.unresolved_tail or tail.unresolved_tail:
+            return "UNRESOLVED", metrics
+        return "PASS", metrics
+
+    def throughput(self, b: int, step_ms: float) -> float:
+        return b * self.dp * self.emit_tokens * _MS_PER_SECOND / step_ms if step_ms > 0.0 else 0.0
 
     def memory_for(self, tokens: int, async_scheduling: bool | None, scale: float) -> Memory:
         parsed, memory_cache = self.parsed, self.memory_cache
@@ -782,7 +852,9 @@ class _SLASizingRun:
             memory_cache[key] = Memory(base_case, workspace_tokens=int(tokens))
         return memory_cache[key]
 
-    def _scenario_capacity(self, hbm_capacity_scale):
+    def _scenario_capacity(
+        self, hbm_capacity_scale: float,
+    ) -> tuple[tuple[int, int, int], tuple[int, int, int], int, int, _CapacityWindows]:
         parsed, phase, context = self.parsed, self.phase, self.context
         q_tokens, emit_tokens = self.q_tokens, self.emit_tokens
         decode_q_tokens, decode_emit_tokens = self.decode_q_tokens, self.decode_emit_tokens
@@ -815,17 +887,16 @@ class _SLASizingRun:
             life_ctx = context
             verify_tokens = q_tokens
             b_life_sync, b_life_async, b_lifecycle = b_vram_sync, b_vram_async, b_vram
-        window_cache: dict[int, tuple[dict[str, Any], dict[str, Any]]] = {}
+        window_cache: dict[int, tuple[CapacityTotals, CapacityTotals]] = {}
 
-        def rejected_window():
-            empty = {
+        def rejected_window() -> CapacityTotals:
+            return {
                 "supply_bytes": 0.0, "active_kv_bytes": 0.0,
                 "retiring_kv_bytes": 0.0, "workspace_bytes": 0.0,
                 "peak_bytes": 0.0, "headroom_bytes": 0.0, "fits": False,
             }
-            return empty
 
-        def candidate_windows(b: int) -> tuple[dict[str, Any], dict[str, Any]]:
+        def candidate_windows(b: int) -> tuple[CapacityTotals, CapacityTotals]:
             if b in window_cache:
                 return window_cache[b]
             if unchunkable:
@@ -835,7 +906,7 @@ class _SLASizingRun:
                 parsed, phase=phase, context=context, tokens_per_seq=q_tokens,
                 sequences=b, output_budget=output_budget,
                 emitted_tokens_per_seq=emit_tokens, hbm_capacity_scale=hbm_capacity_scale)
-            if phase == "decode":
+            if phase != "prefill":
                 lifecycle_window = current_window
             else:
                 lifecycle_window = capacity_window(
@@ -851,82 +922,183 @@ class _SLASizingRun:
             life_ctx, verify_tokens, candidate_windows,
         )
 
-    def solve_one(self, scen: Mapping[str, Any]) -> dict[str, Any]:
-        check_active_deadline()
-        s_key = tuple(float(scen.get(k, 1.0)) for k in _SCALE_KEYS)
-        hbm_capacity_scale = s_key[-1]
-        current_caps, lifecycle_caps, life_ctx, verify_tokens, candidate_windows = (
-            self._scenario_capacity(hbm_capacity_scale))
-        b_joint = min(current_caps[0], lifecycle_caps[0])
-        unchunkable, sla_ms = self.unchunkable, self.sla_ms
-        parsed = self.parsed
-        b1_ms = (0.0 if unchunkable else
-                 float(self.get_bundle(s_key, 1, fast=self.fast_spans)[2]["duration_ms"]))
-        current_one, lifecycle_one = candidate_windows(1)
-        b1_capacity = bool(b_joint >= 1 and current_one["fits"]
-                           and lifecycle_one["fits"] and not unchunkable)
-        candidate_checks: dict[int, dict[str, Any]] = {
-            1: {"b": 1, "step_ms": b1_ms,
-                "step_basis": ("geometry_rejected" if unchunkable
-                               else "graph_evaluation"),
-                "sla": {"limit_ms": float(sla_ms),
-                        "pass": bool(b1_ms <= sla_ms and not unchunkable)},
-                "capacity": {"b_vram_max": int(b_joint),
-                             "current_fits": bool(current_one["fits"]),
-                             "lifecycle_fits": bool(lifecycle_one["fits"]),
-                             "pass": b1_capacity},
-                "feasible": bool(b1_ms <= sla_ms and b1_capacity)}}
-        evaluated_b: set[int] = set(candidate_checks)
-        eff_max = min(self.b_max, self.domain_cap)
-        bucket_keys = sorted({int(key) for key in (getattr(parsed.runtime, "graph_capture_keys", ()) or ())}
-                             | {int(key) for key in (getattr(parsed.runtime, "piecewise_capture_keys", ()) or ())})
+    def solve_one(self, scen: Mapping[str, SlaReportValue]) -> dict[str, SlaReportValue]:
+        self._check_deadline()
+        s_key = tuple(_number(scen.get(k, 1.0)) for k in _SCALE_KEYS)
+        diffusion = self.phase == "denoise_step"
+        current_caps: _SearchCaps
+        lifecycle_caps: _SearchCaps
+        life_ctx: int | None
+        verify_tokens: int | None
+        candidate_windows: _CapacityWindows
+        if diffusion:
+            current_caps = lifecycle_caps = (None, None, None)
+            life_ctx = verify_tokens = None
+            capacity_upper = self.b_max
+            denoise_windows: dict[int, tuple[CapacityTotals, CapacityTotals]] = {}
 
-        (
-            b_sla, eval_sla, bounded_probes, secant_estimate,
-            certified_optimal, hi_cut,
-        ) = self._search_concurrency(
-            s_key, b1_ms, eff_max, bucket_keys, candidate_checks, evaluated_b,
-            b_joint, candidate_windows)
-        if scen.get("id") == "baseline" and b_sla > 0:
-            self.base_b_hint = b_sla
+            def candidate_windows(b: int) -> tuple[CapacityTotals, CapacityTotals]:
+                if b not in denoise_windows:
+                    denoise_windows[b] = self._denoise_windows(s_key, b)
+                return denoise_windows[b]
+        else:
+            current, lifecycle, life_ctx, verify_tokens, candidate_windows = self._scenario_capacity(s_key[-1])
+            current_caps, lifecycle_caps = current, lifecycle
+            capacity_upper = min(current[0], lifecycle[0])
+
+        allocated_dies = len(self.parsed.machine.dies)
+        offered_per_die = self.offered_output_tps / allocated_dies
+        latency_b = 0
+        physical_floor = (decode_sla_work_floor(
+            self.get_scaled(s_key), context=self.context, primitive_table=self.primitive_table,
+        ) if self.phase == "decode" else None)
+
+        def evaluate(b: int) -> SlaRampObservation:
+            nonlocal latency_b
+            if not all(window["fits"] for window in candidate_windows(b)):
+                return SlaRampObservation("UNCONSTRAINED", Metric.present(False))
+            tail = self.eval_at(s_key, b, context=self.tail_context)
+            if self._step_sla_ms(tail.step_ms) > self.sla_ms:
+                # The mean-context plan can have different workspace requirements.
+                reference_fits = tail.fits_hbm if self.mean_context == self.tail_context or not tail.fits_hbm else None
+                return SlaRampObservation("FAIL", Metric.present(reference_fits) if reference_fits is not None else Metric.unobserved())
+            if not tail.fits_hbm:
+                return SlaRampObservation("UNCONSTRAINED", Metric.present(False))
+            verdict, _ = self.sla_metrics(s_key, b)
+            evaluation = self.eval_at(s_key, b)
+            fits = evaluation.fits_hbm
+            if verdict == "PASS":
+                latency_b = max(latency_b, b)
+            goodput = min(offered_per_die, self.throughput(b, evaluation.step_ms) / allocated_dies)
+            return SlaRampObservation(verdict, Metric.present(fits), scalar_present(goodput) if verdict == "PASS" and fits else Metric.unobserved())
+
+        def evaluate_capacity(b: int) -> bool:
+            return (all(window["fits"] for window in candidate_windows(b))
+                    and self.eval_at(s_key, b, context=self.tail_context).fits_hbm
+                    and self.eval_at(s_key, b).fits_hbm)
+
+        def interval_bounds(lo: int, _hi: int) -> SlaIntervalBounds:
+            lower_ms = self._step_sla_ms(physical_floor.step_ms(lo)) if physical_floor else None
+            return SlaIntervalBounds(
+                sla_lower_bound_ms=Metric.present(lower_ms) if lower_ms is not None else Metric.unobserved(),
+                all_oom=lo > capacity_upper,
+                goodput_upper_bound_tps_per_allocated_die=Metric.present(offered_per_die),
+            )
+
+        if self.monotone_ramp:
+            capacity_upper = min(self.b_max, capacity_upper)
+            resident = self.memory_for(1, None, s_key[-1]).resident_memory_receipt
+            free = resident().dies[0].free_hbm_headroom_bytes
+            per_seq = max(free - resident(sequence_tokens=ctx + 1, batch_per_dp=1).dies[0].free_hbm_headroom_bytes
+                          for ctx in (self.tail_context, self.mean_context))
+            hint = min(capacity_upper, free // per_seq) if per_seq > 0 else capacity_upper
+            if hint > 0 and evaluate_capacity(hint) and (hint == capacity_upper or not evaluate_capacity(hint + 1)):
+                capacity_upper = hint
+
+            latency_samples: dict[int, float] = {}
+
+            def evaluate_latency(b: int) -> SlaRampObservation:
+                if not all(window["fits"] for window in candidate_windows(b)):
+                    return SlaRampObservation("UNCONSTRAINED", Metric.present(False))
+                if physical_floor is not None and self._step_sla_ms(physical_floor.step_ms(b)) > self.sla_ms:
+                    return SlaRampObservation("FAIL", Metric.present(True))
+                tail = self.eval_at(s_key, b, context=self.tail_context)
+                latency_samples[b] = self._step_sla_ms(tail.step_ms)
+                verdict: SlaVerdict = "PASS"
+                if latency_samples[b] > self.sla_ms:
+                    verdict = "FAIL"
+                elif tail.unresolved_tail:
+                    verdict = "UNRESOLVED"
+                return SlaRampObservation(verdict, Metric.present(tail.fits_hbm))
+
+            def bracket_hint(lo: int, hi: int) -> LookupResult[int]:
+                low, high = latency_samples.get(lo), latency_samples.get(hi)
+                if low is None or high is None or not low <= self.sla_ms < high:
+                    return LookupResult.miss()
+                estimate = math.ceil(lo + (hi - lo) * (self.sla_ms - low) / (high - low))
+                return LookupResult.hit(min(hi - 1, max(lo + 1, estimate)))
+
+            certification = certify_monotone_sla_ramp(
+                self.b_max, evaluate_latency, capacity_upper=Slot.of(capacity_upper),
+                evaluate_capacity=evaluate_capacity,
+                bracket_hint=Slot.of(bracket_hint),
+                deadline_monotonic=Slot.of(self.deadline_monotonic) if self.deadline_monotonic is not None else Slot(),
+            )
+            latency_b = certification.b_sla_max
+            if latency_b:
+                verdict, _ = self.sla_metrics(s_key, latency_b)
+                mean = self.eval_at(s_key, latency_b)
+                if verdict == "UNRESOLVED" or not mean.fits_hbm:
+                    certification = replace(certification, sla_verdict="UNRESOLVED", tail_status="unresolved_tail")
+                else:
+                    score = min(offered_per_die, self.throughput(latency_b, mean.step_ms) / allocated_dies)
+                    certification = replace(certification, goodput_tps_per_allocated_die=scalar_present(score))
+        else:
+            certification = certify_non_monotone_sla_ramp(
+                self.b_max, evaluate, sla_target_ms=self.sla_ms, interval_bounds=Slot.of(interval_bounds),
+                initial_batch_per_dp=Slot.of(min(self.base_b_hint, capacity_upper)),
+                evaluate_capacity=Slot.of(evaluate_capacity), capacity_upper=Slot.of(capacity_upper),
+                max_evaluations=Slot.of(sla_ramp_probe_budget(self.b_max)), deadline_monotonic=Slot.of(self.deadline_monotonic) if self.deadline_monotonic is not None else Slot(),
+            )
+        next_b = certification.b_vram_max + 1
+        if (self.phase == "decode" and self.scope == "model"
+                and certification.b_sla_max and certification.b_sla_max + 1 == next_b <= self.b_max
+                and not evaluate_capacity(next_b) and self.sla_metrics(s_key, next_b)[0] == "PASS"):
+            latency_b = max(latency_b, next_b)
+        if scen.get("id") == "baseline" and certification.b_sla_max:
+            self.base_b_hint = certification.b_sla_max
+        if diffusion:
+            current_caps = lifecycle_caps = (certification.b_vram_max, None, None)
         return self._scenario_result(
-            scen, s_key, current_caps, lifecycle_caps, b_joint,
-            life_ctx, verify_tokens, candidate_windows, b1_ms, bucket_keys,
-            candidate_checks, evaluated_b, b_sla, eval_sla, bounded_probes,
-            secant_estimate, certified_optimal=certified_optimal, hi_cut=hi_cut)
+            scen, s_key, current_caps, lifecycle_caps, life_ctx, verify_tokens,
+            candidate_windows, certification, latency_b,
+        )
 
-    def solve_arrival(self, scenario, arrival_rps, evaluate_step):
+    def _denoise_windows(self, s_key: _SlaScales, b: int) -> tuple[CapacityTotals, CapacityTotals]:
+        window: CapacityTotals
+        if self.unchunkable:
+            window = {
+                "supply_bytes": 0, "active_kv_bytes": 0, "retiring_kv_bytes": 0,
+                "workspace_bytes": 0, "peak_bytes": 0, "headroom_bytes": 0, "fits": False,
+            }
+        else:
+            memory = self.eval_at(s_key, b).memory.value
+            peak = max(memory.total_used_bytes, memory.load_peak_hbm_bytes)
+            window = {
+                "supply_bytes": memory.usable_hbm_budget_bytes,
+                "active_kv_bytes": memory.kv_cache_bytes,
+                "retiring_kv_bytes": 0,
+                "workspace_bytes": memory.workspace_bytes,
+                "peak_bytes": peak,
+                "headroom_bytes": memory.usable_hbm_budget_bytes - peak,
+                "fits": memory.fits_hbm,
+            }
+        return window, window
+
+    def solve_arrival(
+        self, scenario: Mapping[str, SlaReportValue], arrival_rps: float,
+    ) -> dict[str, SlaReportValue]:
         """Find the first feasible integer batch satisfying Little's Law."""
-        from mindie_agent.sim.schema.step import StepRequest
-
         remaining = max(0, self.output_budget - 1)
         if not remaining:
             return {"arrival_rps": arrival_rps, "feasible": True, "b": 0, "mean_resident_sequences": 0.0}
         verify_steps = remaining / self.emit_tokens
-        s_key = tuple(scenario["scales"].values())
-        *_, windows = self._scenario_capacity(s_key[-1])
-        limit = min(self.domain_cap, scenario["b_vram_max_joint"])
+        s_key = tuple(map(_number, _record(scenario["scales"]).values()))
+        windows = self._scenario_capacity(s_key[-1])[-1]
+        limit = _integer(scenario["b_vram_max_joint"])
         for b in range(1, limit + 1):
-            check_active_deadline()
+            self._check_deadline()
             if not all(window["fits"] for window in windows(b)):
                 continue
-            if evaluate_step is None:
-                step_ms = self.eval_at(s_key, b)["step_ms"]
-            else:
-                case = self.get_scaled(s_key)
-                views = tuple(
-                    analysis_view(case, f"sla:{i}", self.q_tokens, self.context, self.scope, self.phase,
-                                  index=i, remaining_output_tokens=remaining)
-                    for i in range(b)
-                )
-                request = StepRequest(self.phase, self.q_tokens, self.context, b, self.scope, requests=views)
-                receipt = evaluate_step(case, request)
-                if not receipt.memory.fits_hbm:
-                    continue
-                step_ms = receipt.summary.step_span_us / _US_PER_MS
-            residence_s = verify_steps * step_ms / 1000
+            evaluated = self.eval_at(s_key, b, remaining=remaining)
+            if not evaluated.fits_hbm:
+                continue
+            step_ms = evaluated.step_ms
+            residence_s = verify_steps * step_ms / _MS_PER_SECOND
             mean = arrival_rps * residence_s
-            if step_ms <= self.sla_ms and mean < b * self.dp:
+            tail = self.eval_at(s_key, b, remaining=remaining, context=self.tail_context)
+            verdict, _ = self.sla_metrics(s_key, b, remaining=remaining)
+            if verdict == "PASS" and tail.fits_hbm and mean < b * self.dp:
                 return {
                     "arrival_rps": arrival_rps, "feasible": True, "b": b, "step_ms": step_ms,
                     "mean_resident_sequences": mean, "mean_iteration_wait_ms": step_ms / 2,
@@ -935,41 +1107,43 @@ class _SLASizingRun:
         return {"arrival_rps": arrival_rps, "feasible": False, "b": None, "max_batch_per_dp": limit}
 
     @staticmethod
-    def _collective_band_floor_info(eff_case: CaseSpec, eval_ctx: Any, links: Sequence[Any]):
-        """Return ``(band_floor_ms_by_family, recipe_book, topology)`` sound across all ``b' >= b``."""
-        bindings = getattr(eval_ctx, "bindings", eval_ctx) if eval_ctx is not None else None
-        topo = getattr(bindings, "topology", None) if bindings is not None else None
-        if topo is None or not getattr(topo, "_has_primitive_table", False):
+    def _collective_band_floor_info(
+        eff_case: CaseSpec, eval_ctx: EvaluationContext | ExecutionBindings | None, links: Sequence[Link],
+    ) -> _BandFloorInfo:
+        """Return collective floors, program selection and topology for all ``b' >= b``."""
+        bindings = eval_ctx if isinstance(eval_ctx, ExecutionBindings) or eval_ctx is None else eval_ctx.bindings
+        topo = bindings.topology if bindings is not None else None
+        if topo is None or not topo._has_primitive_table:
             return {}, None, None
-        kernels = getattr(eff_case.runtime, "kernels", None) or {}
+        kernels = eff_case.runtime.kernels
         pos_links = [
             lk for lk in links
-            if float(getattr(lk, "capacity_bytes_per_ms", 0.0) or 0.0) > 0.0
-            and len(getattr(lk, "members", ()) or ()) >= _MIN_COLL_GROUP_SIZE
+            if float(lk.capacity_bytes_per_ms) > 0.0
+            and len(lk.members or ()) >= _MIN_COLL_GROUP_SIZE
         ]
         if not pos_links:
             return {}, None, None
-        all_bands = []
+        all_bands: list[CollectiveBandSpec] = []
+        protocol_bands: Callable[[str], Sequence[CollectiveBandSpec]] = topo.link_protocol_bands
         for lk in pos_links:
-            bands = tuple(topo.link_protocol_bands(lk.name))
+            bands = tuple(protocol_bands(lk.name))
             if not bands:
                 return {}, None, None
             all_bands.extend(bands)
         if not all_bands:
             return {}, None, None
-        p18_col = str(getattr(topo, "_p18_measured_collective", "") or "").strip().lower()
+        p18_col = topo._p18_measured_collective.strip().lower()
         p18_cands_us: list[float] = []
-        for attr in ("p18_startup_us", "p18_eager_startup_us"):
-            val = float(getattr(topo, attr, 0.0) or 0.0)
+        for val in (topo.p18_startup_us, topo.p18_eager_startup_us):
             if val > 0.0:
                 p18_cands_us.append(val)
         p19_cands_us: list[float] = []
-        uncoalesced = bool(getattr(topo, "_p19_uncoalesced_duplex", False))
-        host_sub_us = float(getattr(topo, "_p15_host_submit_us", 0.0) or 0.0)
-        p19_blk = float(getattr(topo, "_p19_duplex_blocked_us", 0.0) or 0.0)
+        uncoalesced = bool(topo._p19_uncoalesced_duplex)
+        host_sub_us = float(topo._p15_host_submit_us or 0.0)
+        p19_blk = float(topo._p19_duplex_blocked_us or 0.0)
         if p19_blk > 0.0:
             p19_cands_us.append(p19_blk / _DUPLEX_HALF_DIVISOR if uncoalesced else p19_blk)
-        p19_egr = float(getattr(topo, "_p19_duplex_eager_us", 0.0) or 0.0)
+        p19_egr = float(topo._p19_duplex_eager_us or 0.0)
         if p19_egr > 0.0:
             egr_floor = (
                 p19_egr / _DUPLEX_HALF_DIVISOR
@@ -984,9 +1158,9 @@ class _SLASizingRun:
             min_ds_us = min(
                 float(topo.collective_device_step_us(
                     fam, _MIN_COLL_PAIR_GROUP,
-                    alpha_us=float(getattr(band, "startup_us", 0.0) or 0.0),
+                    alpha_us=float(band.startup_us or 0.0),
                     stack="graph", phase_count=1, total_rounds=1,
-                    startup_scope=str(getattr(band, "startup_scope", "step") or "step"),
+                    startup_scope=str(band.startup_scope or "step"),
                 ))
                 for band in all_bands
             )
@@ -1002,48 +1176,48 @@ class _SLASizingRun:
                 floors_ms[fam] = floor_us / _US_PER_MS
         if not floors_ms:
             return {}, None, None
-        from ..operators.recipe_book import recipe_book_from_mapping
-        return floors_ms, recipe_book_from_mapping(kernels), topo
+        return floors_ms, select_execution_programs(kernels), topo
 
     @staticmethod
-    def _hardware_floor_caps(eff_case: CaseSpec, eval_ctx: Any = None, *, dies: Sequence[Any] | None = None):
-        dies = tuple(dies) if dies is not None else (getattr(getattr(eff_case, "machine", None), "dies", ()) or ())
-        pt = getattr(eval_ctx, "primitive_table", None) if eval_ctx is not None else None
-        datapath_fn = overlay_fn = None
-        if pt is not None:
-            from mindie_agent.sim.primitives.loader import resolve_sim_rate_overlay as overlay_fn
+    def _hardware_floor_caps(
+        eff_case: CaseSpec, eval_ctx: EvaluationContext | ExecutionBindings | None = None, *,
+        dies: Sequence[Device] | None = None,
+    ) -> _HardwareFloorCaps:
+        from mindie_agent.sim.primitives.loader import resolve_sim_rate_overlay
+        from mindie_agent.sim.schema.datapath import datapath_for_devices
 
-            from ..execution.context import datapath_for_devices as datapath_fn
+        dies = tuple(dies) if dies is not None else eff_case.machine.dies
+        bindings = eval_ctx if isinstance(eval_ctx, ExecutionBindings) or eval_ctx is None else eval_ctx.bindings
+        pt = bindings.primitive_table if bindings is not None else None
         max_hbm_ms = 0.0
         max_vec_ms = 0.0
         max_l2_bytes = 0.0
         cube_peaks_ms: dict[str, float] = {}
-        custom_inv = bool((getattr(eff_case.runtime, "kernels", None) or {}).get("invocations"))
+        custom_inv = bool((eff_case.runtime.kernels).get("invocations"))
         invs_per_die: list[dict[str, float]] = []
-        links = getattr(getattr(eff_case, "machine", None), "links", ()) or ()
-        tchannels = getattr(getattr(eff_case, "machine", None), "transfer_channels", ()) or ()
+        links = eff_case.machine.links
+        tchannels = eff_case.machine.transfer_channels
         for die in dies:
-            rates = dict(getattr(die, "rates", ()) or ())
+            rates = dict(die.rates)
             peaks = dict(die.compute_peaks)
             hbm_s = float(rates.get("hbm", 0.0) or 0.0)
             vec_s = float(rates.get("vector", 0.0) or 0.0)
-            dp = getattr(die, "datapath", None)
-            hbm_r = float(getattr(dp, "hbm_read_bytes_per_s", 0.0) or 0.0) if dp is not None else 0.0
-            hbm_w = float(getattr(dp, "hbm_write_bytes_per_s", 0.0) or 0.0) if dp is not None else 0.0
-            if pt is not None and datapath_fn is not None and overlay_fn is not None:
-                _, dp_eff = datapath_fn((die,), links=links, transfer_channels=tchannels)
-                ov = overlay_fn(pt, dp_eff, sku=die.sku)
+            hbm_r = die.hbm_read_bytes_per_s.value_or(0.0)
+            hbm_w = die.hbm_write_bytes_per_s.value_or(0.0)
+            if pt is not None:
+                _, dp_eff = datapath_for_devices((die,), links=links, transfer_channels=tchannels)
+                ov = resolve_sim_rate_overlay(pt, dp_eff, sku=die.sku)
                 ov_rates = dict(ov.rates)
                 if "hbm" in ov_rates:
                     hbm_s = min(float(ov_rates["hbm"]), hbm_s) if hbm_s > 0.0 else float(ov_rates["hbm"])
                 if "vector" in ov_rates:
                     vec_s = min(float(ov_rates["vector"]), vec_s) if vec_s > 0.0 else float(ov_rates["vector"])
-                if ov.hbm_read_bytes_per_s is not None:
+                if ov.hbm_read_bytes_per_s.present:
                     raw_h = float(rates.get("hbm", 0.0) or 0.0)
-                    hbm_r = min(float(ov.hbm_read_bytes_per_s), raw_h) if raw_h > 0.0 else float(ov.hbm_read_bytes_per_s)
-                if ov.hbm_write_bytes_per_s is not None:
+                    hbm_r = min(float(ov.hbm_read_bytes_per_s.value), raw_h) if raw_h > 0.0 else float(ov.hbm_read_bytes_per_s.value)
+                if ov.hbm_write_bytes_per_s.present:
                     raw_h = float(rates.get("hbm", 0.0) or 0.0)
-                    hbm_w = min(float(ov.hbm_write_bytes_per_s), raw_h) if raw_h > 0.0 else float(ov.hbm_write_bytes_per_s)
+                    hbm_w = min(float(ov.hbm_write_bytes_per_s.value), raw_h) if raw_h > 0.0 else float(ov.hbm_write_bytes_per_s.value)
                 peaks.update(dict(ov.compute_peaks))
             for fmt, val in peaks.items():
                 f_ms = float(val or 0.0) / 1000.0
@@ -1051,11 +1225,12 @@ class _SLASizingRun:
                     cube_peaks_ms[str(fmt).lower()] = f_ms
             max_vec_ms = max(max_vec_ms, vec_s / 1000.0)
             max_hbm_ms = max(max_hbm_ms, max(hbm_s, hbm_r, hbm_w) / 1000.0)
-            max_l2_bytes = max(max_l2_bytes, float(dict(getattr(die, "buffers", ()) or ()).get("l2", 0.0) or 0.0))
+            l2_bytes = next((size for kind, size in die.buffers if kind == "l2"), 0)
+            max_l2_bytes = max(max_l2_bytes, float(l2_bytes))
             if not custom_inv:
                 invs_per_die.append({
-                    str(k): float(getattr(v, "minimum_ms", 0.0) or 0.0)
-                    for k, v in dict(getattr(die, "kernel_invocations", ()) or ()).items()
+                    str(k): float(v.minimum_ms or 0.0)
+                    for k, v in dict(die.kernel_invocations).items()
                 })
         min_inv_by_class: dict[str, float] = {}
         if not custom_inv and invs_per_die and len(invs_per_die) == len(dies):
@@ -1064,14 +1239,14 @@ class _SLASizingRun:
                 min_inv_by_class[cls] = min(m[cls] for m in invs_per_die)
         per_rank_egress: dict[int, float] = {}
         min_link_lat_ms = math.inf
-        has_pos_cap = any(float(getattr(item, "capacity_bytes_per_ms", 0.0) or 0.0) > 0.0 for item in links)
+        has_pos_cap = any(float(item.capacity_bytes_per_ms) > 0.0 for item in links)
         for lk in links:
-            cap = float(getattr(lk, "capacity_bytes_per_ms", 0.0) or 0.0)
-            lat_us = float(getattr(lk, "latency_us", 0.0) or 0.0)
+            cap = float(lk.capacity_bytes_per_ms)
+            lat_us = float(lk.latency_us)
             if cap > 0.0 or not has_pos_cap:
                 min_link_lat_ms = min(min_link_lat_ms, max(0.0, lat_us) / 1000.0)
-            members = tuple(getattr(lk, "members", ()) or ())
-            sem = str(getattr(lk, "semantics", "") or "").lower()
+            members = tuple(lk.members or ())
+            sem = str(lk.semantics or "").lower()
             mult = max(1, len(members) - 1) if (sem == "per_pair" or not sem) and len(members) > 1 else 1
             for r in (members or (0,)):
                 per_rank_egress[int(r)] = per_rank_egress.get(int(r), 0.0) + cap * float(mult)
@@ -1085,7 +1260,7 @@ class _SLASizingRun:
 
     @staticmethod
     def _op_floor_contribution(
-        op: Any,
+        op: OpSpec,
         *,
         b: int,
         inv_b: float,
@@ -1094,7 +1269,7 @@ class _SLASizingRun:
         phase: str,
         context: int,
         runtime_shared_prefix: bool,
-        caps: tuple[Any, ...],
+        caps: _HardwareFloorCaps,
         attn_fams: frozenset[str],
         non_kernel_fams: frozenset[str],
         stage_wb: dict[int, float],
@@ -1112,35 +1287,29 @@ class _SLASizingRun:
         coll_band_floor_ms, floor_recipes, floor_topo = coll_floor_info
         min_cube_inv = min_inv_by_class.get("cube", 0.0)
         min_vec_inv = min_inv_by_class.get("vector", 0.0)
-        st = int(getattr(op, "stage", 0) or 0)
-        sem = getattr(op, "semantic_shape", ()) or ()
-        loc = getattr(op, "local_shape", ()) or ()
+        st = op.stage
+        sem = op.semantic_shape
+        loc = op.local_shape
         sem_scale = (
             min(1.0, float(sem[0]) / float(loc[0]))
             if (sem and loc and float(loc[0]) > 0.0 and float(sem[0]) > 0.0)
             else 1.0
         )
-        md = dict(getattr(op, "metadata", ()) or ())
-        fam = str(getattr(op, "family", "") or "")
-        active_rows = int(md.get("graph_active_query_rows") or (int(b) * max(1, int(q_tokens))))
-        tokens_global = int(md.get("tokens_global") or 0)
-        phys_rows = max(
-            int(md.get("graph_physical_query_rows") or 0),
-            tokens_global,
-            int(graph_sp_padded_rows),
-        )
+        fam = op.family
+        execution = op.execution
+        active_rows = execution.attention.query_rows.value_or(int(b) * max(1, int(q_tokens)))
+        physical_query_rows = op.capture_replay.graph_physical_query_rows.value_or(0)
+        phys_rows = max(physical_query_rows, int(graph_sp_padded_rows))
         if active_rows > 0 and phys_rows > active_rows:
             # Unpadded multi-dim ops (attention, logits) keep leading dim <= active_rows
             # and tokens_global <= active_rows; captured and SP-padded ops carry padded rows.
             op_unpadded = (
-                int(md.get("graph_physical_query_rows") or 0) <= active_rows
-                and tokens_global <= active_rows
+                physical_query_rows <= active_rows
                 if fam == "grouped_gemm"
                 else (
                     len(sem) >= _MIN_ROW_LEADING_DIMS
                     and float(sem[0]) <= float(active_rows)
                     and (not loc or float(loc[0]) <= float(active_rows))
-                    and tokens_global <= active_rows
                 )
             )
             if not op_unpadded:
@@ -1148,24 +1317,14 @@ class _SLASizingRun:
         if (active_rows > 0 and fam != "grouped_gemm"
                 and len(sem) >= _MIN_ROW_LEADING_DIMS and float(sem[0]) > float(active_rows)):
             sem_scale = min(sem_scale, float(active_rows) / float(sem[0]))
-        op_hbm = float(getattr(op, "hbm_bytes", 0.0) or 0.0)
-        wb = float(md.get("packed_weight_bytes") or md.get("weight_bytes") or 0.0)
-        if op_hbm > 0.0 and wb <= 0.0 and fam == "native_fusion":
-            phases = md.get("fusion_phases") or ()
-            if isinstance(phases, Sequence) and not isinstance(phases, (str, bytes)):
-                wb = sum(
-                    float(
-                        ph.get("packed_weight_bytes") or ph.get("weight_bytes")
-                        or dict(ph.get("metadata") or ()).get("packed_weight_bytes")
-                        or dict(ph.get("metadata") or ()).get("weight_bytes")
-                        or 0.0
-                    )
-                    for ph in phases if isinstance(ph, Mapping)
-                )
+        op_hbm = op.hbm_bytes
+        wb = float(op.quant.packed_weight_bytes.value_or(0))
+        if not wb and execution.operands.present:
+            wb = execution.operands.value.weight_bytes.value_or(0.0)
         a_op, c_op, used_gg = 0.0, 0.0, False
         if op_hbm > 0.0 and wb > 0.0:
             w_eff = min(wb, op_hbm)
-            if fam == "grouped_gemm" or md.get("active_experts") is not None:
+            if fam == "grouped_gemm" or execution.moe.expected_active_experts.present:
                 w_eff *= sem_scale
             stage_wb[st] = stage_wb.get(st, 0.0) + w_eff
             if max_hbm_ms > 0.0:
@@ -1178,10 +1337,10 @@ class _SLASizingRun:
                 used_gg = True
         elif (op_hbm > 0.0 and wb <= 0.0 and phase == "decode"
               and context > 0 and fam in attn_fams):
-            kv_b = min(float(md.get("kv_read_bytes") or op_hbm), op_hbm) * sem_scale
-            op_shared_prefix = (
-                runtime_shared_prefix
-                or str(md.get("prefix_cache_mode", "") or "").strip().lower() == "shared"
+            attention = execution.attention
+            kv_b = min(attention.cert_kv_hbm_read_bytes.value_or(op_hbm), op_hbm) * sem_scale
+            op_shared_prefix = runtime_shared_prefix or (
+                attention.attention_contract.present and attention.attention_contract.value.shared_prefix
             )
             if op_shared_prefix:
                 stage_wb[st] = stage_wb.get(st, 0.0) + kv_b
@@ -1191,7 +1350,7 @@ class _SLASizingRun:
                 stage_kv[st] = stage_kv.get(st, 0.0) + kv_b
                 if max_hbm_ms > 0.0:
                     c_op = (kv_b / max_hbm_ms) * inv_b
-        mflops = getattr(op, "matrix_flops", ()) or ()
+        mflops = op.matrix_flops
         c_ms = 0.0
         if mflops and max_cube_ms > 0.0:
             c_ms = sum(
@@ -1200,18 +1359,18 @@ class _SLASizingRun:
                 if float(fl or 0.0) > 0.0
             )
         else:
-            fl = float(getattr(op, "flops", 0.0) or 0.0)
+            fl = op.flops
             if fl > 0.0 and max_cube_ms > 0.0:
-                fmt = str(md.get("compute_format") or getattr(op, "dtype", "") or "").lower()
+                fmt = (op.quant.compute_format.text_or() or op.dtype).lower()
                 c_ms = fl * sem_scale / cube_peaks_ms.get(fmt, max_cube_ms)
         if c_ms > 0.0:
             stage_cube[st] = stage_cube.get(st, 0.0) + c_ms
             if c_ms > a_op + c_op * float(b):
                 a_op, c_op = 0.0, c_ms * inv_b
-        vops = float(getattr(op, "vector_ops", 0.0) or 0.0)
+        vops = op.vector_ops
         if vops > 0.0 and max_vec_ms > 0.0:
             stage_vec[st] = stage_vec.get(st, 0.0) + (vops * sem_scale / max_vec_ms)
-        lbytes = float(getattr(op, "link_bytes", 0.0) or 0.0)
+        lbytes = op.link_bytes
         if lbytes > 0.0 and max_link_ms > 0.0:
             # Full-duplex compulsory send volume across all incident peer links of a die.
             compulsory_link_ms = (0.5 * lbytes * sem_scale) / max_link_ms
@@ -1219,28 +1378,31 @@ class _SLASizingRun:
             coll_fixed_ms = hop_lat_ms
             band_ms = coll_band_floor_ms.get(fam, 0.0)
             if (band_ms > coll_fixed_ms and floor_recipes is not None and floor_topo is not None
-                    and not md.get("collective_startup_mode") and not md.get("megamoe_geometry")):
-                from mindie_agent.sim.prediction.collectives.ring_pairwise import (
-                    plan_options as collective_options,
-                )
+                    and not execution.moe.megamoe_geometry.present):
+                from mindie_agent.sim.prediction.collectives import ring_pairwise
+
+                from ..execution.context import _AlgorithmRecipe, _MeshCapableRecipe
+
                 rec = floor_recipes.select(op)
-                exp_algo = getattr(rec, "algorithm", None)
+                exp_algo = rec.algorithm if isinstance(rec, _AlgorithmRecipe) else None
+                mesh_capable = isinstance(rec, _MeshCapableRecipe) and rec.mesh_capable
                 is_band_rec = (
                     exp_algo in _BAND_RING_ALGOS
-                    or (exp_algo is None and bool(getattr(rec, "mesh_capable", False))
+                    or (exp_algo is None and mesh_capable
                         and not floor_topo.declares_direct_mesh(op, 0))
                 )
-                if is_band_rec and not collective_options(rec, op):
+                if is_band_rec and not ring_pairwise.plan_options(rec, op):
                     coll_fixed_ms = band_ms
             if coll_fixed_ms + compulsory_link_ms > a_op + c_op * float(b):
                 a_op, c_op = coll_fixed_ms, compulsory_link_ms * inv_b
         if (lbytes <= 0.0 and fam not in non_kernel_fams
-                and getattr(op, "coverage", "") != "pool_release"
-                and getattr(op, "source_boundary", "") != "host"
-                and md.get("service_boundary", "device_kernel") == "device_kernel"):
-            pe = md.get("program_execution")
-            exp_cls = md.get("invocation_class") or (pe.get("execution_class") if isinstance(pe, Mapping) else None)
-            if exp_cls and (c_ms > 0.0 or vops > 0.0 or op_hbm > 0.0 or getattr(op, "source_boundary", "") == "kernel"):
+                and op.coverage != "pool_release"
+                and execution.lowering.timing_boundary.value_or("device_kernel") == "device_kernel"):
+            pe = execution.lowering.program_execution
+            exp_cls = execution.lowering.invocation_class.text_or() or (
+                pe.value.execution_class.value if pe.present and pe.value.execution_class.present else ""
+            )
+            if exp_cls and (c_ms > 0.0 or vops > 0.0 or op_hbm > 0.0 or op.source_boundary == "kernel"):
                 inv_min = min_inv_by_class.get(str(exp_cls), 0.0)
             elif not exp_cls:
                 inv_min = max(min_cube_inv if c_ms > 0.0 else 0.0, min_vec_inv if vops > 0.0 else 0.0)
@@ -1250,340 +1412,25 @@ class _SLASizingRun:
                 a_op, c_op = inv_min, 0.0
         return a_op, c_op, used_gg
 
-    def _work_floor_rays(
-        self, s_key: tuple[float, ...], b: int, step_ms: float,
-    ) -> tuple[tuple[float, float], ...]:
-        """Compute monotone affine lower-bound rays ``(fixed_ms, linear_per_seq_ms)`` for ``b' >= b``."""
-        if self.unchunkable or len(self._chunks_for(b)) > 1 or step_ms <= 0.0 or b < 1:
-            return ()
-        cached = self.graph_cache.get((s_key, b, self.fast_spans)) or self.graph_cache.get((s_key, b, False))
-        if cached is None:
-            return ()
-        graphs, eff_case, _gr = cached
-        ops_0 = next(iter(graphs.values()), ()) if isinstance(graphs, Mapping) else ()
-        all_dies = getattr(getattr(eff_case, "machine", None), "dies", ()) or ()
-        if not ops_0 or not all_dies:
-            return ()
-        if len(self.eval_cohorts) > 1 and isinstance(graphs, Mapping):
-            cohort_group = tuple(sorted(int(r) for r in graphs))
-            placement = eff_case.machine.validate_placement(eff_case.runtime.parallel)
-            die_ranks = placement.physical_ranks_for_cohort(cohort_group)
-            dies = tuple(placement.die_for_rank(rk) for rk in die_ranks) or all_dies
-            caps_key: tuple[Any, ...] = (s_key, tuple(int(rk) for rk in die_ranks))
-        elif len(all_dies) > eff_case.runtime.parallel.world_size:
-            placement = eff_case.machine.validate_placement(eff_case.runtime.parallel)
-            die_ranks = placement.active_ranks
-            dies = tuple(placement.die_for_rank(rk) for rk in die_ranks) or all_dies
-            caps_key = (s_key, tuple(int(rk) for rk in die_ranks))
-        else:
-            dies = all_dies
-            caps_key = (s_key, None)
-        caps = self.floor_caps_cache.get(caps_key)
-        if caps is None:
-            caps = self._hardware_floor_caps(eff_case, self.get_eval_context(s_key), dies=dies)
-            self.floor_caps_cache[caps_key] = caps
-        max_hbm_ms = caps[0]
-        max_l2_bytes = caps[6]
-        stage_wb: dict[int, float] = {}
-        stage_gg: dict[int, float] = {}
-        stage_kv: dict[int, float] = {}
-        stage_cube: dict[int, float] = {}
-        stage_vec: dict[int, float] = {}
-        stage_link: dict[int, float] = {}
-        dp_val: dict[str, float] = {}
-        dp_ray: dict[str, tuple[float, float]] = {}
-        dag_used_gg = False
-        attn_fams = frozenset({"attention", "mla_attention", "indexed_attention", "paged_mla_attention"})
-        non_kernel_fams = frozenset({"collective", "barrier", "token_commit", "prefetch", "pool_release"})
-        runtime_shared_prefix = (
-            str(getattr(eff_case.runtime, "prefix_cache_mode", "") or "").strip().lower() == "shared"
-        )
-        inv_b = 1.0 / float(b)
-        graph_sp_padded_rows = max(
-            (int(dict(getattr(op, "metadata", ()) or ()).get("tokens_global") or 0)
-             for op in ops_0),
-            default=0,
-        )
-        for op in ops_0:
-            a_op, c_op, used_gg = self._op_floor_contribution(
-                op, b=b, inv_b=inv_b, q_tokens=self.q_tokens,
-                graph_sp_padded_rows=graph_sp_padded_rows,
-                phase=self.phase, context=self.context,
-                runtime_shared_prefix=runtime_shared_prefix, caps=caps,
-                attn_fams=attn_fams, non_kernel_fams=non_kernel_fams,
-                stage_wb=stage_wb, stage_gg=stage_gg, stage_kv=stage_kv,
-                stage_cube=stage_cube, stage_vec=stage_vec, stage_link=stage_link,
-            )
-            if used_gg:
-                dag_used_gg = True
-            best_v, best_r = 0.0, (0.0, 0.0)
-            for dep in getattr(op, "deps", ()) or ():
-                dv = dp_val.get(dep, 0.0)
-                if dv > best_v:
-                    best_v, best_r = dv, dp_ray[dep]
-            cur_r = (best_r[0] + a_op, best_r[1] + c_op)
-            dp_ray[op.op_id] = cur_r
-            dp_val[op.op_id] = cur_r[0] + cur_r[1] * float(b)
-        rays: list[tuple[float, float]] = []
-        if max_hbm_ms > 0.0:
-            for st in set(stage_wb) | set(stage_gg) | set(stage_kv):
-                gg_b = stage_gg.get(st, 0.0)
-                fixed_b = stage_wb.get(st, 0.0) + max(0.0, gg_b - max_l2_bytes) if gg_b > 0.0 else stage_wb.get(st, 0.0)
-                fixed = fixed_b / max_hbm_ms
-                lin = (stage_kv.get(st, 0.0) / max_hbm_ms) * inv_b
-                if fixed > 0.0 or lin > 0.0:
-                    rays.append((fixed, lin))
-        for stage_map in (stage_cube, stage_vec, stage_link):
-            top = max(stage_map.values(), default=0.0)
-            if top > 0.0:
-                rays.append((0.0, top * inv_b))
-        if dp_val:
-            top_id = max(dp_val, key=dp_val.__getitem__)
-            dag_a, dag_c = dp_ray[top_id]
-            if dag_used_gg and max_hbm_ms > 0.0:
-                dag_a = max(0.0, dag_a - max_l2_bytes / max_hbm_ms)
-            if dag_a > 0.0 or dag_c > 0.0:
-                rays.append((dag_a, dag_c))
-        if not rays:
-            return ()
-        at_b = max(a + c * float(b) for a, c in rays)
-        if not math.isfinite(at_b) or at_b <= 0.0 or at_b > step_ms * (1.0 + 1e-6):
-            return ()
-        return tuple(rays)
-
-    @staticmethod
-    def _eval_rays(rays: tuple[tuple[float, float], ...], b_prime: int) -> float:
-        return max((a + c * float(b_prime) for a, c in rays), default=0.0)
-
-    def _work_floor_ms(
-        self, s_key: tuple[float, ...], b: int, step_ms: float,
-    ) -> float:
-        """Compute monotone physical lower bound on ``step_ms(b')`` for all ``b' >= b``."""
-        rays = self._work_floor_rays(s_key, b, step_ms)
-        return min(self._eval_rays(rays, b), step_ms) if rays else 0.0
-
-    def _ray_sla_cutoff(self, rays: tuple[tuple[float, float], ...], b_eval: int, hi_cut: int) -> int:
-        """Return tightest integer ``b' <= hi_cut`` not certified SLA-infeasible by ``rays``."""
-        sla_ms = float(self.sla_ms)
-        cut = int(hi_cut)
-        domain_floor = max(0, int(b_eval) - 1)
-        for fixed, lin in rays:
-            if fixed > sla_ms:
-                return min(cut, domain_floor)
-            if lin > 0.0:
-                max_b = max(domain_floor, int(math.floor((sla_ms - fixed) / lin + 1e-12)))
-                if max_b < cut:
-                    cut = max_b
-        return cut
-
-    def _certified_upper_cutoff(
-        self, eval_b, floors: dict[int, float], rays_map: dict[int, tuple[tuple[float, float], ...]],
-        eff_max: int, b_joint: int,
-    ) -> int:
-        """Theorem 1: find largest ``b <= eff_max`` not certified SLA-infeasible by ``work_floor``."""
-        sla_ms = float(self.sla_ms)
-        hi_cut = self._ray_sla_cutoff(rays_map.get(1, ()), 1, int(eff_max))
-        if floors[1] > sla_ms:
-            return 0
-        prev_p = 1
-        probe = 2
-        anchor_hi = min(hi_cut, int(b_joint)) if b_joint >= 2 else 0
-        if anchor_hi >= 2:
-            _, fl_a = eval_b(anchor_hi)
-            hi_cut = self._ray_sla_cutoff(rays_map.get(anchor_hi, ()), anchor_hi, hi_cut)
-            if fl_a <= sla_ms:
-                if anchor_hi >= hi_cut:
-                    return hi_cut
-                prev_p = anchor_hi
-                probe = anchor_hi * 2
-            else:
-                lo_c, hi_c = 1, anchor_hi
-                while hi_c - lo_c > 1:
-                    mid_c = (lo_c + hi_c) // 2
-                    _, fl_m = eval_b(mid_c)
-                    hi_cut = self._ray_sla_cutoff(rays_map.get(mid_c, ()), mid_c, hi_cut)
-                    if fl_m > sla_ms:
-                        hi_c = mid_c
-                    else:
-                        lo_c = mid_c
-                return min(hi_cut, lo_c)
-        while probe <= hi_cut:
-            _, fl_p = eval_b(probe)
-            hi_cut = self._ray_sla_cutoff(rays_map.get(probe, ()), probe, hi_cut)
-            if fl_p > sla_ms:
-                lo_c, hi_c = prev_p, probe
-                while hi_c - lo_c > 1:
-                    mid_c = (lo_c + hi_c) // 2
-                    _, fl_m = eval_b(mid_c)
-                    hi_cut = self._ray_sla_cutoff(rays_map.get(mid_c, ()), mid_c, hi_cut)
-                    if fl_m > sla_ms:
-                        hi_c = mid_c
-                    else:
-                        lo_c = mid_c
-                hi_cut = min(hi_cut, lo_c)
-                break
-            prev_p = probe
-            probe *= 2
-        if hi_cut >= 1 and hi_cut not in floors:
-            probe_hi = hi_cut
-            _, fl_hi = eval_b(probe_hi)
-            hi_cut = self._ray_sla_cutoff(rays_map.get(probe_hi, ()), probe_hi, hi_cut)
-            if fl_hi > sla_ms:
-                hi_cut = min(hi_cut, max(0, probe_hi - 1))
-        return hi_cut
-
-    def _search_concurrency(
-        self, s_key, b1_ms, eff_max, bucket_keys, candidate_checks, evaluated_b,
-        b_joint, candidate_windows,
-    ):
-        """Dual-certificate branch-and-bound SLA sizing maximizing throughput ``B / step_ms``."""
-        if self.unchunkable or eff_max < 1:
-            return 0, self.eval_at(s_key, 1, full=True), [], None, True, 0
-
-        sla_ms = float(self.sla_ms)
-        bounded_probes: list[int] = []
-        probed_seen: set[int] = set()
-        floors: dict[int, float] = {}
-        rays_map: dict[int, tuple[tuple[float, float], ...]] = {}
-        best_sla: tuple[float, int] | None = None
-        best_joint: tuple[float, int] | None = None
-
-        def _tps(b_val: int, step_val: float) -> float:
-            return (float(b_val) / step_val) if step_val > 0.0 else math.inf
-
-        def _record_best(b_val: int) -> None:
-            nonlocal best_sla, best_joint
-            rec = candidate_checks.get(b_val)
-            if rec is None:
-                return
-            score = (_tps(b_val, float(rec["step_ms"])), b_val)
-            if bool(rec["sla"]["pass"]) and (best_sla is None or score > best_sla):
-                best_sla = score
-            if bool(rec["feasible"]) and (best_joint is None or score > best_joint):
-                best_joint = score
-
-        def _eval_b(b_val: int) -> tuple[float, float]:
-            check_active_deadline()
-            b_int = int(b_val)
-            if b_int not in candidate_checks:
-                self.try_step_ok(
-                    s_key, b_int, window_for=candidate_windows,
-                    seen=evaluated_b, checks=candidate_checks, capacity_max=b_joint,
-                )
-            if b_int > 1 and b_int not in probed_seen:
-                probed_seen.add(b_int)
-                bounded_probes.append(b_int)
-            step_val = float(candidate_checks[b_int]["step_ms"])
-            if b_int not in floors:
-                rays = self._work_floor_rays(s_key, b_int, step_val)
-                rays_map[b_int] = rays
-                floors[b_int] = min(self._eval_rays(rays, b_int), step_val) if rays else 0.0
-            _record_best(b_int)
-            return step_val, floors[b_int]
-
-        rays_1 = self._work_floor_rays(s_key, 1, float(b1_ms))
-        rays_map[1] = rays_1
-        floors[1] = min(self._eval_rays(rays_1, 1), float(b1_ms)) if rays_1 else 0.0
-        _record_best(1)
-        hi_cut = self._certified_upper_cutoff(
-            _eval_b, floors, rays_map, eff_max, b_joint,
-        )
-        q_tokens = max(1, int(self.q_tokens))
-        split_anchors = sorted({
-            int(raw_b)
-            for bk in bucket_keys
-            for raw_b in (bk, bk // q_tokens)
-            if 2 <= raw_b < hi_cut
-        } | ({int(self.base_b_hint)} if 2 <= self.base_b_hint < hi_cut else set()))
-
-        def _interval_ub(lo_i: int, hi_i: int) -> float:
-            b_top = hi_i - 1
-            fl_top = floors.get(lo_i, 0.0)
-            for b_e, rays_e in rays_map.items():
-                if b_e <= lo_i and rays_e:
-                    val_e = self._eval_rays(rays_e, b_top)
-                    if val_e > fl_top:
-                        fl_top = val_e
-            return math.inf if fl_top <= 0.0 else float(b_top) / fl_top
-
-        def _is_dominated(lo_i: int, hi_i: int) -> bool:
-            if hi_i - lo_i <= 1:
-                return True
-            fl_lo = floors.get(lo_i, 0.0)
-            if fl_lo > sla_ms:
-                return True
-            if fl_lo <= 0.0:
-                return False
-            ub_all = _interval_ub(lo_i, hi_i)
-            sla_dom = best_sla is not None and (
-                ub_all < best_sla[0]
-                or (ub_all <= best_sla[0] and (hi_i - 1) <= best_sla[1])
-            )
-            if not sla_dom:
-                return False
-            if b_joint < 1 or lo_i >= b_joint:
-                return True
-            joint_hi = min(hi_i, b_joint + 1)
-            if joint_hi - lo_i <= 1:
-                return True
-            ub_joint = _interval_ub(lo_i, joint_hi)
-            return best_joint is not None and (
-                ub_joint < best_joint[0]
-                or (ub_joint <= best_joint[0] and (joint_hi - 1) <= best_joint[1])
-            )
-
-        heap: list[tuple[float, int, int, int]] = []
-        if hi_cut >= 2:
-            if hi_cut not in candidate_checks:
-                _eval_b(hi_cut)
-            pts = sorted(b_i for b_i in candidate_checks if 1 <= b_i <= hi_cut)
-            for idx in range(len(pts) - 1):
-                lo_i, hi_i = pts[idx], pts[idx + 1]
-                if not _is_dominated(lo_i, hi_i):
-                    heapq.heappush(heap, (-_interval_ub(lo_i, hi_i), -(hi_i - lo_i), lo_i, hi_i))
-
-        while heap:
-            _neg_ub, _neg_span, lo_i, hi_i = heapq.heappop(heap)
-            hi_eff = min(hi_i, hi_cut + 1)
-            if lo_i >= hi_cut or _is_dominated(lo_i, hi_eff):
-                continue
-            mid = (lo_i + hi_eff) // 2
-            inner_anchors = [a for a in split_anchors if lo_i < a < hi_eff]
-            if inner_anchors:
-                mid = min(inner_anchors, key=lambda a: (abs(a - mid), a))
-            _, fl_m = _eval_b(mid)
-            hi_cut = self._ray_sla_cutoff(rays_map.get(mid, ()), mid, hi_cut)
-            if fl_m > sla_ms:
-                hi_cut = min(hi_cut, mid - 1)
-                if not _is_dominated(lo_i, mid):
-                    heapq.heappush(heap, (-_interval_ub(lo_i, mid), -(mid - lo_i), lo_i, mid))
-                continue
-            if not _is_dominated(lo_i, mid):
-                heapq.heappush(heap, (-_interval_ub(lo_i, mid), -(mid - lo_i), lo_i, mid))
-            hi_next = min(hi_eff, hi_cut + 1)
-            if mid < hi_next and not _is_dominated(mid, hi_next):
-                heapq.heappush(heap, (-_interval_ub(mid, hi_next), -(hi_next - mid), mid, hi_next))
-
-        b_sla = int(best_sla[1]) if best_sla is not None else 0
-        eval_sla = self.eval_at(s_key, b_sla if b_sla > 0 else 1, full=True)
-        return b_sla, eval_sla, bounded_probes, None, True, hi_cut
-
     def _candidate_record(
-        self, b, evaluation, *, scen, s_key, b_joint, b_vram, b_lifecycle,
-        life_ctx, verify_tokens, candidate_windows,
-    ):
+        self, b: int, evaluation: _StepSample, *, scen: Mapping[str, SlaReportValue],
+        s_key: _SlaScales, b_joint: int, b_vram: int | None, b_lifecycle: int | None,
+        life_ctx: int | None, verify_tokens: int | None, candidate_windows: _CapacityWindows,
+    ) -> dict[str, SlaReportValue]:
         phase, context, scope = self.phase, self.context, self.scope
         q_tokens, emit_tokens = self.q_tokens, self.emit_tokens
         output_budget, decode_emit_tokens = self.output_budget, self.decode_emit_tokens
         sla_ms, unchunkable = self.sla_ms, self.unchunkable
-        sla_pass = float(evaluation["step_ms"]) <= sla_ms
+        verdict, metrics = self.sla_metrics(s_key, b)
+        sla_pass = verdict == "PASS"
         current_window, lifecycle_window = candidate_windows(int(b))
         capacity_pass = bool(
-            b <= b_joint and current_window["fits"]
+            b <= b_joint and current_window["fits"] and evaluation.fits_hbm
+            and self.eval_at(s_key, b, context=self.tail_context).fits_hbm
             and lifecycle_window["fits"] and not unchunkable)
         return {
-            "b": int(b), "step_ms": float(evaluation["step_ms"]),
-            "step_basis": evaluation.get("step_basis", "graph_evaluation"),
+            "b": int(b), "step_ms": float(evaluation.step_ms),
+            "step_basis": evaluation.step_basis,
             "input_boundary": {"phase": phase, "tokens": q_tokens, "context": context,
                                "sequences": int(b), "scope": scope,
                                "output_budget": output_budget,
@@ -1594,11 +1441,13 @@ class _SLASizingRun:
                                "decode_emitted_tokens_per_seq": (
                                    decode_emit_tokens if phase == "prefill" else emit_tokens)},
             "hardware": {"scenario_id": scen.get("id", "custom"),
-                         "scales": dict(zip(_SCALE_KEYS, s_key, strict=False))},
-            "plan": {"kind": "target_graphs", "selection": "case_lowering"},
-            "sla": {"limit_ms": float(sla_ms), "pass": bool(sla_pass)},
-            "capacity": {"b_vram_max": int(b_joint), "b_vram_current": int(b_vram),
-                         "b_vram_lifecycle": int(b_lifecycle), "pass": bool(capacity_pass),
+                         "scales": dict(zip(_SCALE_KEYS, s_key, strict=True))},
+            "plan": {"kind": "physical_kernel_plan", "selection": "canonical_origin"},
+            "sla": {"metric": _SLA_METRICS[phase], "limit_ms": float(sla_ms), "pass": sla_pass,
+                    "verdict": verdict},
+            **metrics,
+            "capacity": {"b_vram_max": int(b_joint), "b_vram_current": int(b_vram if b_vram is not None else b_joint),
+                         "b_vram_lifecycle": int(b_lifecycle if b_lifecycle is not None else b_joint), "pass": bool(capacity_pass),
                          "supply_bytes": current_window["supply_bytes"],
                          "active_kv_bytes": current_window["active_kv_bytes"],
                          "retiring_kv_bytes": current_window["retiring_kv_bytes"],
@@ -1622,85 +1471,97 @@ class _SLASizingRun:
                 },
             },
             "feasible": bool(sla_pass and capacity_pass),
-            "source": "full_graph_reevaluation",
-            "network_mbu": evaluation.get("network_mbu"), "network_cube_mfu": evaluation.get("network_cube_mfu"),
-            "network_vec_mfu": evaluation.get("network_vec_mfu"), "network_link_util": evaluation.get("network_link_util"),
-            "network_roofline_efficiency": evaluation.get("network_roofline_efficiency"),
-            "bottleneck_shares": dict(evaluation.get("bottleneck_shares") or {}),
+            "source": "canonical_origin_receipt",
+            "network_mbu": evaluation.network_mbu, "network_cube_mfu": evaluation.network_cube_mfu,
+            "network_vec_mfu": evaluation.network_vec_mfu, "network_link_util": evaluation.network_link_util,
+            "network_roofline_efficiency": evaluation.network_roofline_efficiency,
+            "bottleneck_shares": dict(evaluation.bottleneck_shares),
         }
 
     def _scenario_result(
-        self, scen, s_key, current_caps, lifecycle_caps, b_joint,
-        life_ctx, verify_tokens, candidate_windows, b1_ms, bucket_keys,
-        candidate_checks, evaluated_b, b_sla, eval_sla, bounded_probes,
-        secant_estimate, *, certified_optimal: bool = False, hi_cut: int | None = None,
-    ):
+        self, scen: Mapping[str, SlaReportValue], s_key: _SlaScales,
+        current_caps: _SearchCaps, lifecycle_caps: _SearchCaps,
+        life_ctx: int | None, verify_tokens: int | None, candidate_windows: _CapacityWindows,
+        certification: SlaCertificationReceipt, latency_b: int,
+    ) -> dict[str, SlaReportValue]:
         b_vram, b_vram_sync, b_vram_async = current_caps
         b_lifecycle, b_life_sync, b_life_async = lifecycle_caps
-        b_max, domain_cap, domain_reason = self.b_max, self.domain_cap, self.domain_reason
-        sla_ms, dp, phase = self.sla_ms, self.dp, self.phase
+        b_joint = certification.b_vram_max
+        b_sla, b_feas = certification.b_sla_max, certification.b_goodput_opt
+        dp, phase = self.dp, self.phase
         q_tokens, emit_tokens = self.q_tokens, self.emit_tokens
         decode_emit_tokens = self.decode_emit_tokens
-        eval_at = self.eval_at
-        candidate_record = partial(
-            self._candidate_record, scen=scen, s_key=s_key, b_joint=b_joint,
-            b_vram=b_vram, b_lifecycle=b_lifecycle, life_ctx=life_ctx,
-            verify_tokens=verify_tokens, candidate_windows=candidate_windows)
-        # Probe the capacity ceiling and the latency best as actual candidates even
-        # when neither was reached by the binary path; all checks share this set.
-        for probe in sorted({b_vram, b_sla}):
-            if 0 < probe <= min(b_max, domain_cap) and probe not in candidate_checks:
-                step = float(eval_at(s_key, probe, full=False)["step_ms"])
-                candidate_checks[probe] = {
-                    "b": int(probe), "step_ms": step,
-                    "sla": {"limit_ms": float(sla_ms), "pass": step <= sla_ms},
-                    "capacity": {"b_vram_max": int(b_joint), "b_vram_current": int(b_vram),
-                                 "b_vram_lifecycle": int(b_lifecycle), "pass": probe <= b_joint},
-                    "feasible": bool(step <= sla_ms and probe <= b_joint)}
-                evaluated_b.add(probe)
-        latency_candidate = candidate_record(b_sla, eval_sla) if b_sla > 0 else None
-        feasible_check = select_jointly_feasible_candidate(list(candidate_checks.values()))
-        b_feas = int(feasible_check["b"]) if feasible_check is not None else 0
-        feasible_ev = eval_at(s_key, b_feas, full=True) if b_feas > 0 else None
-        feasible_candidate = (candidate_record(b_feas, feasible_ev)
-                              if feasible_ev is not None else None)
-        if feasible_candidate is not None and not feasible_candidate["feasible"]:
-            feasible_candidate = None
-            b_feas = 0
-        capacity_feasible = b_joint >= 1
-        latency_sla_feasible = bool(latency_candidate is not None and latency_candidate["sla"]["pass"])
-        jointly_feasible = feasible_candidate is not None
-        exhaustive = set(range(1, min(b_max, domain_cap) + 1)) <= set(candidate_checks)
-        domain_certified = bool(exhaustive or certified_optimal)
-        if domain_cap < 1:
+        def eval_at(b: int, *, context: int | None = None) -> _StepSample:
+            return self.eval_at(s_key, b, context=context)
+
+        def candidate_record(b: int, evaluation: _StepSample) -> dict[str, SlaReportValue]:
+            return self._candidate_record(
+                b, evaluation, scen=scen, s_key=s_key, b_joint=b_joint, b_vram=b_vram,
+                b_lifecycle=b_lifecycle, life_ctx=life_ctx, verify_tokens=verify_tokens,
+                candidate_windows=candidate_windows,
+            )
+        b1_fits = all(window["fits"] for window in candidate_windows(1))
+        b1_verdict: SlaVerdict = "UNCONSTRAINED"
+        b1_metrics: dict[str, float | None] = {
+            "tpot_mean_ctx_ms": None, "tpot_tail_ctx_ms": None, "step_latency_ms": None,
+        }
+        b1_mean = None
+        if b1_fits:
+            b1_verdict, b1_metrics = self.sla_metrics(s_key, 1)
+            b1_mean = self.analysis_cache.get(self._analysis_key(s_key, 1, None, None))
+            b1_ref = b1_mean if b1_mean is not None else eval_at(1, context=self.tail_context)
+        else:
+            b1_ref = self._rejected_step("geometry_rejected" if self.unchunkable else "capacity_rejected")
+        b1_ms = b1_ref.step_ms
+        eval_sla = eval_at(b_sla) if b_sla else b1_ref
+        feasible_ev = eval_at(b_feas) if b_feas else None
+        feasible_candidate = candidate_record(b_feas, feasible_ev) if feasible_ev is not None else None
+        if b1_verdict == "PASS":
+            latency_b = max(1, latency_b)
+        latency_candidate = candidate_record(latency_b, eval_at(latency_b)) if latency_b else None
+        jointly_feasible = b_sla > 0
+        if self.domain_cap < 1:
             feasibility_status = "domain_infeasible"
-        elif not capacity_feasible:
+        elif certification.sla_verdict == "UNRESOLVED":
+            feasibility_status = "unresolved"
+        elif not b_joint:
             feasibility_status = "capacity_infeasible"
         elif jointly_feasible:
-            feasibility_status = "feasible" if b_sla <= b_feas else "feasible_capacity_limited"
-        elif latency_candidate is not None:
-            feasibility_status = ("no_jointly_feasible_candidate_in_evaluated_domain" if domain_certified
-                                  else "no_feasible_candidate_in_bounded_search")
+            feasibility_status = "feasible" if b_sla >= latency_b else "feasible_capacity_limited"
+        elif latency_b:
+            feasibility_status = "no_jointly_feasible_candidate_in_evaluated_domain"
         else:
-            feasibility_status = ("sla_infeasible_within_evaluated_domain" if domain_certified
-                                  else "no_feasible_candidate_in_bounded_search")
-        tps_sla = (b_sla * dp * emit_tokens * 1000.0) / eval_sla["step_ms"] if b_sla > 0 else 0.0
-        tps_feas = (b_feas * dp * emit_tokens * 1000.0) / feasible_ev["step_ms"] if jointly_feasible and feasible_ev is not None else 0.0
-        step_basis = eval_sla.get("step_basis", "graph_evaluation") if b_sla > 0 else "graph_evaluation_at_b1_reference"
-        output_network = feasible_ev if (jointly_feasible and feasible_ev is not None) else eval_sla
-        output_network_source = "feasible_candidate" if jointly_feasible else "latency_candidate_not_feasible"
-        selected_b = b_feas if b_feas > 0 else (b_sla if b_sla > 0 else 1)
+            feasibility_status = "sla_infeasible_within_evaluated_domain"
+        tps_sla = self.throughput(b_sla, eval_sla.step_ms)
+        tps_feas = self.throughput(b_feas, feasible_ev.step_ms) if feasible_ev is not None else 0.0
+        step_basis = eval_sla.step_basis
+        if not b_sla and b1_fits:
+            step_basis = ("canonical_origin_receipt_at_b1_reference" if b1_mean is not None
+                          else "canonical_origin_receipt_at_b1_tail_reference")
+        output_network = feasible_ev if feasible_ev is not None else eval_sla
+        output_network_source = "feasible_candidate" if b_feas else "latency_candidate_not_feasible"
+        selected_b = b_feas or b_sla or 1
         selected_current_window, selected_lifecycle_window = candidate_windows(selected_b)
+        metrics = self.sla_metrics(s_key, selected_b)[1] if selected_b != 1 else b1_metrics
+        search_complete = all(result.certified_exhaustive for result in certification.dimension_results)
+        delta_vram = max(0, b_vram_sync - b_vram_async) if b_vram_sync is not None and b_vram_async is not None else None
+        score = certification.goodput_tps_per_allocated_die
         return {
-            "scenario_id": scen.get("id", "custom"), "label": scen.get("label", scen.get("id", "custom")), "scales": dict(zip(_SCALE_KEYS, s_key, strict=False)),
+            "scenario_id": scen.get("id", "custom"), "label": scen.get("label", scen.get("id", "custom")), "scales": dict(zip(_SCALE_KEYS, s_key, strict=True)),
             "b_sla": b_sla, "b_vram_max": b_vram, "b_vram_max_joint": b_joint,
+            "b_sla_max": b_sla, "b_prefix_max": certification.b_prefix_max,
+            "b_goodput_opt": b_feas, "b_sla_certified_global": certification.b_sla_certified_global,
+            "sla_metric": _SLA_METRICS[phase], "sla_verdict": certification.sla_verdict,
+            "tail_status": certification.tail_status, "unresolved_intervals": certification.unresolved_intervals,
+            "goodput_tps_per_allocated_die": score.value if score.status == "present" else None,
+            **metrics,
             "b_vram_max_lifecycle_sync": b_life_sync, "b_vram_max_lifecycle_async": b_life_async,
             "b_vram_max_sync": b_vram_sync, "b_vram_max_async": b_vram_async,
             "prefill_tokens_per_seq": q_tokens if phase == "prefill" else None,
-            "decode_emitted_tokens_per_seq": decode_emit_tokens if phase == "prefill" else emit_tokens,
+            "decode_emitted_tokens_per_seq": decode_emit_tokens if phase != "denoise_step" else None,
             "emitted_tokens_per_seq": emit_tokens,
-            "capacity_window": selected_current_window,
-            "lifecycle_capacity_window": selected_lifecycle_window,
+            "capacity_window": project_json(selected_current_window),
+            "lifecycle_capacity_window": project_json(selected_lifecycle_window),
             "joint_capacity": {
                 "sequences": selected_b,
                 "current_supply_bytes": selected_current_window["supply_bytes"],
@@ -1715,35 +1576,41 @@ class _SLASizingRun:
                 "lifecycle_workspace_bytes": selected_lifecycle_window["workspace_bytes"],
                 "lifecycle_peak_bytes": selected_lifecycle_window["peak_bytes"],
                 "lifecycle_headroom_bytes": selected_lifecycle_window["headroom_bytes"],
-                "fits": bool(selected_current_window["fits"] and selected_lifecycle_window["fits"]),
+                "fits": bool(selected_b <= b_joint and selected_current_window["fits"]
+                             and selected_lifecycle_window["fits"] and output_network.fits_hbm),
             },
-            "delta_b_vram_from_disabling_async": max(0, b_vram_sync - b_vram_async), "hbm_bound": bool(b_joint < b_sla),
-            "b_feasible": b_feas, "domain_max_b": domain_cap, "domain_limit_reason": domain_reason,
-            "sla_feasible": jointly_feasible, "latency_sla_feasible": latency_sla_feasible,
-            "capacity_feasible": capacity_feasible, "jointly_feasible": jointly_feasible, "feasible": jointly_feasible,
+            "delta_b_vram_from_disabling_async": delta_vram, "hbm_bound": bool(b_joint < latency_b),
+            "b_feasible": b_feas, "domain_max_b": self.domain_cap, "domain_limit_reason": self.domain_reason,
+            "sla_feasible": jointly_feasible, "latency_sla_feasible": bool(latency_b),
+            "capacity_feasible": bool(b_joint), "jointly_feasible": jointly_feasible, "feasible": jointly_feasible,
             "feasibility_status": feasibility_status,
-            "b_sla_lower_bound": b_sla, "b_sla_is_proven_max": False,
+            "b_sla_lower_bound": b_sla, "b_sla_is_proven_max": certification.b_sla_certified_global,
             "latency_candidate": latency_candidate, "feasible_candidate": feasible_candidate,
-            "search": {"method": "dual_certificate_branch_and_bound",
-                       "objective": "maximize_throughput_under_sla",
-                       "secant_warmup_probe": secant_estimate,
-                       "monotonicity_assumed": False,
-                       "certified_optimal": bool(certified_optimal),
-                       "certified_upper_cutoff_b": int(hi_cut if hi_cut is not None else min(b_max, domain_cap)),
-                       "non_monotonic_dispatch_detected": bool(
-                           b_sla > 1 and b1_ms > sla_ms),
-                       "non_monotonic_dispatch_check": "dual_certificate_branch_and_bound",
-                       "bounded_dispatch_probes": bounded_probes, "bounded_search_exhaustive": bool(domain_certified),
-                       "evaluated_candidates": sorted(evaluated_b), "b_sla_is_proven_max": False,
-                       "candidate_step_source": "full_graph_reevaluation" if jointly_feasible else "none",
+            "search": {"method": "gallop_and_bisect" if self.monotone_ramp else "non_monotone_branch_and_bound",
+                       "objective": "certify_sla_capacity_and_goodput",
+                       "secant_warmup_probe": None,
+                       "monotonicity_assumed": self.monotone_ramp,
+                       "certified_optimal": search_complete,
+                       "certified_upper_cutoff_b": self.domain_cap,
+                       "non_monotonic_dispatch_detected": bool(b_sla > 1 and b1_verdict == "FAIL"),
+                       "non_monotonic_dispatch_check": None if self.monotone_ramp else "non_monotone_branch_and_bound",
+                       "bounded_dispatch_probes": [b for b in certification.evaluated_batches if b > 1],
+                       "bounded_search_exhaustive": len(certification.evaluated_batches) == self.domain_cap,
+                       "evaluated_candidates": sorted(certification.evaluated_batches),
+                       "b_sla_is_proven_max": certification.b_sla_certified_global,
+                       "dimension_results": [{
+                           "objective": result.objective, "incumbent_b": result.incumbent_b,
+                           "certified_exhaustive": result.certified_exhaustive, "proof_domain": result.proof_domain,
+                           "unresolved_intervals": result.unresolved_intervals,
+                       } for result in certification.dimension_results],
+                       "candidate_step_source": "canonical_origin_receipt" if jointly_feasible else "none",
                        "lower_bound_can_prove_feasibility": False},
             "total_concurrency": b_sla * dp, "total_feasible_concurrency": b_feas * dp,
             "step_basis": step_basis, "step_is_lower_bound": False,
             "step_ms_at_b1": b1_ms,
-            "tps_at_b1": ((dp * emit_tokens * 1000.0) / b1_ms
-                          if b1_ms > 0.0 else 0.0),
-            "step_ms_at_sla": eval_sla["step_ms"], "tps_at_sla": tps_sla,
-            "target_step_tps_at_sla": (b_sla * dp * q_tokens * 1000.0) / eval_sla["step_ms"] if b_sla > 0 else 0.0,
+            "tps_at_b1": self.throughput(1, b1_ms),
+            "step_ms_at_sla": eval_sla.step_ms, "tps_at_sla": tps_sla,
+            "target_step_tps_at_sla": tps_sla * q_tokens / emit_tokens,
             "step_ms_feasible": feasible_candidate["step_ms"] if jointly_feasible and feasible_candidate is not None else None,
             "tps_feasible": tps_feas,
             "feasible_network_mbu": feasible_candidate["network_mbu"] if jointly_feasible and feasible_candidate is not None else None,
@@ -1753,11 +1620,11 @@ class _SLASizingRun:
             "feasible_network_roofline_efficiency": feasible_candidate["network_roofline_efficiency"] if jointly_feasible and feasible_candidate is not None else None,
             "feasible_bottleneck_shares": feasible_candidate["bottleneck_shares"] if jointly_feasible and feasible_candidate is not None else None,
             "network_source": output_network_source,
-            "network_mbu": output_network["network_mbu"], "network_mbu_at_sla": eval_sla["network_mbu"],
-            "network_cube_mfu": output_network["network_cube_mfu"], "network_cube_mfu_at_sla": eval_sla["network_cube_mfu"],
-            "network_vec_mfu": output_network["network_vec_mfu"], "network_vec_mfu_at_sla": eval_sla["network_vec_mfu"],
-            "network_link_util": output_network["network_link_util"], "network_roofline_efficiency": output_network["network_roofline_efficiency"],
-            "bottleneck_shares": output_network["bottleneck_shares"],
+            "network_mbu": output_network.network_mbu, "network_mbu_at_sla": eval_sla.network_mbu,
+            "network_cube_mfu": output_network.network_cube_mfu, "network_cube_mfu_at_sla": eval_sla.network_cube_mfu,
+            "network_vec_mfu": output_network.network_vec_mfu, "network_vec_mfu_at_sla": eval_sla.network_vec_mfu,
+            "network_link_util": output_network.network_link_util, "network_roofline_efficiency": output_network.network_roofline_efficiency,
+            "bottleneck_shares": output_network.bottleneck_shares,
         }
 
 

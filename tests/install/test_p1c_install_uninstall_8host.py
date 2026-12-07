@@ -17,6 +17,7 @@ import hashlib
 import io
 import json
 import os
+import shlex
 import shutil
 import sys
 import tarfile
@@ -29,15 +30,18 @@ from mindie_agent.cli.main import main as cli_main
 from mindie_agent.core.locks import acquire_generation_lease
 from mindie_agent.core.net import sanitize_url
 from mindie_agent.core.outcome import Deadline, ExitCode, OutcomeState, PreconditionError
-from mindie_agent.core.platform import PlatformKind
+from mindie_agent.core.platform import PlatformKind, current_platform
 from mindie_agent.core.process import ProcessSpec, run_owned
 from mindie_agent.core.sqlite import SqlitePolicy, open_database
 from mindie_agent.install import channel, doctor, hosts, installer, plugins_gen, shim, updater
 from mindie_agent.install import cli as install_cli
 from mindie_agent.install.api import ALL_HOST_IDS
+from mindie_agent.knowledge import snapshot
 from scripts.ci import check_enterprise_net_invariants as enterprise_net_gate
 
 from scripts import install as standalone_install
+
+from .test_install_and_updater import _host_command
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 INSTALL_PY = REPO_ROOT / "scripts" / "install.py"
@@ -53,6 +57,78 @@ def _make_exec(path: Path, body: str = "#!/usr/bin/env sh\nexit 0\n") -> Path:
     if os.name != "nt":
         path.chmod(0o755)
     return path
+
+
+def _bootstrap_command() -> tuple[str, ...]:
+    shell = shutil.which("sh")
+    if shell is None and os.name == "nt":
+        git_bin = shutil.which("git")
+        if git_bin:
+            cand = Path(git_bin).resolve().parent.parent / "usr" / "bin" / "sh.exe"
+            if cand.is_file():
+                shell = str(cand)
+    assert shell is not None, "sh is required to test the POSIX bootstrap"
+    return (shell, INSTALL_SH.as_posix())
+
+
+def _make_fake_claude(bin_dir: Path) -> None:
+    _host_command(bin_dir, "claude", '''\
+import json, os, shutil, sys
+from pathlib import Path
+
+cfg = Path(os.environ["CLAUDE_CONFIG_DIR"])
+registry = cfg / "plugins"
+known = registry / "known_marketplaces.json"
+installed = registry / "installed_plugins.json"
+settings = cfg / "settings.json"
+marketplace = "mindie-agent-marketplace"
+identity = "mindie-agent@" + marketplace
+
+def read(path):
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+
+def write(path, document):
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+match sys.argv[1:]:
+    case ["plugin", "validate", bundle]:
+        manifest = Path(bundle) / ".claude-plugin"
+        assert read(manifest / "marketplace.json")["name"] == marketplace
+        assert read(manifest / "plugin.json")["name"] == "mindie-agent"
+    case ["plugin", "marketplace", "add", bundle]:
+        sources = read(known)
+        sources[marketplace] = {"source": {"source": "directory", "path": bundle}}
+        write(known, sources)
+    case ["plugin", "install", "--scope", "user", plugin_id] if plugin_id == identity:
+        bundle = Path(read(known)[marketplace]["source"]["path"])
+        version = read(bundle / ".claude-plugin" / "plugin.json")["version"]
+        cache = registry / "cache" / marketplace / "mindie-agent" / version
+        shutil.copytree(bundle, cache)
+        document = read(installed) or {"version": 2, "plugins": {}}
+        document["plugins"][identity] = [{"scope": "user", "version": version, "installPath": str(cache)}]
+        write(installed, document)
+        config = read(settings)
+        config.setdefault("enabledPlugins", {})[identity] = True
+        write(settings, config)
+    case ["plugin", "list", "--json"]:
+        records = read(installed).get("plugins", {}).get(identity, [])
+        enabled = read(settings).get("enabledPlugins", {}).get(identity, False)
+        print(json.dumps([dict(record, id=identity, enabled=enabled) for record in records]))
+    case ["plugin", "uninstall", "--scope", "user", plugin_id] if plugin_id == identity:
+        document = read(installed)
+        records = document["plugins"].pop(identity)
+        shutil.rmtree(records[0]["installPath"])
+        write(installed, document)
+        config = read(settings)
+        del config["enabledPlugins"][identity]
+        write(settings, config)
+    case ["plugin", "marketplace", "remove", name] if name == marketplace:
+        sources = read(known)
+        del sources[marketplace]
+        write(known, sources)
+    case args:
+        raise SystemExit(f"Unexpected Claude arguments: {args!r}")
+''')
 
 
 def _build_probe_wheel(dest_dir: Path, version: str = "0.2.0") -> Path:
@@ -208,24 +284,33 @@ def test_p1c_01_managed_uninstall_hosts_shims_inuse_and_purge_data(
         encoding="utf-8",
     )
 
-    # Plant mock omp binary
+    # Provide the native Claude and OMP plugin commands in the isolated host environment.
     bin_dir = tmp_path / "host_bins"
-    _make_exec(
-        bin_dir / "omp",
-        f"""#!{sys.executable}
-import json, os, sys
+    _make_fake_claude(bin_dir)
+    _host_command(
+        bin_dir, "omp",
+        """import json, os, sys
 from pathlib import Path
 args = sys.argv[1:]
 omp_home = Path(os.environ["OMP_HOME"])
 omp_home.mkdir(parents=True, exist_ok=True)
 reg = omp_home / "plugins" / "omp-plugins.lock.json"
 reg.parent.mkdir(parents=True, exist_ok=True)
-if len(args) == 3 and args[:2] == ["plugin", "link"]:
-    data = json.loads(reg.read_text(encoding="utf-8")) if reg.is_file() else {{"plugins": {{}}}}
-    data.setdefault("plugins", {{}})["mindie-agent"] = {{"path": args[2]}}
-    reg.write_text(json.dumps(data), encoding="utf-8", newline="\\n")
+if args == ["--version"]:
+    print("19.3.0")
     sys.exit(0)
-raise SystemExit(f"Unexpected OMP arguments: {{args!r}}")
+if len(args) == 3 and args[:2] == ["plugin", "link"]:
+    plugin_dir = Path(args[2]).resolve()
+    package = json.loads((plugin_dir / "package.json").read_text(encoding="utf-8"))
+    assert package["name"] == "@mindie-agent/omp-plugin"
+    data = json.loads(reg.read_text(encoding="utf-8")) if reg.is_file() else {"plugins": {}}
+    data["plugins"][package["name"]] = {"version": package["version"], "enabledFeatures": None, "enabled": True}
+    reg.write_text(json.dumps(data), encoding="utf-8", newline="\\n")
+    link = reg.parent / "node_modules" / "@mindie-agent" / "omp-plugin"
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(plugin_dir, target_is_directory=True)
+    sys.exit(0)
+raise SystemExit(f"Unexpected OMP arguments: {args!r}")
 """,
     )
     native_omp_lock = omp_home / "plugins" / "omp-plugins.lock.json"
@@ -247,6 +332,8 @@ raise SystemExit(f"Unexpected OMP arguments: {{args!r}}")
     )
     assert receipt.outcome is OutcomeState.SUCCEEDED, receipt.message
     assert receipt.update is not None and receipt.update.slot_id is not None
+    omp_link = native_omp_lock.parent / "node_modules" / "@mindie-agent" / "omp-plugin"
+    assert omp_link.is_symlink() and omp_link.resolve() == data_home / "plugins" / "omp"
 
     # Seed user config & campaign data that must survive default uninstall
     (config_home / "machines.json").write_text('{"machines": {"a3": {"ssh_host": "192.0.2.1"}}}\n', encoding="utf-8")
@@ -267,8 +354,8 @@ raise SystemExit(f"Unexpected OMP arguments: {{args!r}}")
     assert rc_dry == 0
     dry_doc = json.loads(capsys.readouterr().out)
     assert dry_doc["dry_run"] is True
-    assert (data_home / "bin" / "mindie").exists()
-    assert (data_home / "bin" / "mindie-agent").exists()
+    wrappers = (shim.cli_alias_wrapper_path_for(data_home), shim.cli_wrapper_path_for(data_home))
+    assert all(path.is_file() for path in wrappers)
 
     # 2. Real uninstall while active_slot_dir holds a live .inuse lease
     with acquire_generation_lease(active_slot_dir):
@@ -283,8 +370,7 @@ raise SystemExit(f"Unexpected OMP arguments: {{args!r}}")
         assert not inactive_slot.exists(), "Inactive slot must be removed"
 
     # Shims & user ~/.local/bin symlinks removed
-    assert not (data_home / "bin" / "mindie").exists()
-    assert not (data_home / "bin" / "mindie-agent").exists()
+    assert all(not path.exists() for path in wrappers)
     assert not (data_home / "current" / "mindie_shim.py").exists()
     assert not (fake_home / ".local" / "bin" / "mindie").exists()
     assert not (fake_home / ".local" / "bin" / "mindie-agent").exists()
@@ -304,6 +390,9 @@ raise SystemExit(f"Unexpected OMP arguments: {{args!r}}")
 
     cc_doc = json.loads((cc_home / ".claude.json").read_text(encoding="utf-8"))
     assert "user_cc" in cc_doc["mcpServers"] and "mindie-agent" not in cc_doc["mcpServers"]
+    cc_registry = cc_home / "plugins"
+    assert json.loads((cc_registry / "installed_plugins.json").read_text(encoding="utf-8"))["plugins"] == {}
+    assert json.loads((cc_registry / "known_marketplaces.json").read_text(encoding="utf-8")) == {}
 
     agy_doc = json.loads((agy_home / "mcp_config.json").read_text(encoding="utf-8"))
     assert "user_agy" in agy_doc["mcpServers"] and "mindie-agent" not in agy_doc["mcpServers"]
@@ -325,7 +414,8 @@ raise SystemExit(f"Unexpected OMP arguments: {{args!r}}")
     assert "user_oc" in oc_doc["mcp"] and "mindie-agent" not in oc_doc["mcp"]
 
     omp_doc = json.loads(native_omp_lock.read_text(encoding="utf-8"))
-    assert "user-omp" in omp_doc["plugins"] and "mindie-agent" not in omp_doc["plugins"]
+    assert omp_doc["plugins"] == {"user-omp": {"path": "/opt/user-omp"}}
+    assert not omp_link.is_symlink()
 
     # 3. After releasing .inuse, --purge-data removes config_home & remaining data_home
     rc_purge = install_cli.run_uninstall_cli(
@@ -385,8 +475,9 @@ def test_p1c_02_dual_shims_posix_python_custom_homes_and_path_output(
     _build_probe_wheel(wh_dir, "0.2.0")
 
     env = {
-        "PATH": os.path.dirname(sys.executable) + os.pathsep + "/usr/bin:/bin",
+        "PATH": str(tmp_path / "empty-path"),
         "HOME": str(fake_home),
+        "USERPROFILE": str(fake_home),
         "TMPDIR": str(tmp_path),
         "MINDIE_INSTALL_STANDALONE": "1",
     }
@@ -408,22 +499,32 @@ def test_p1c_02_dual_shims_posix_python_custom_homes_and_path_output(
         deadline=Deadline.from_timeout(60.0),
     ))
     assert proc.exit_code == ExitCode.OK, (proc.stdout, proc.stderr)
-    assert (custom_data / "bin" / "mindie").is_file()
-    assert (custom_data / "bin" / "mindie-agent").is_file()
-    assert (fake_home / ".local" / "bin" / "mindie").is_symlink()
-    assert (fake_home / ".local" / "bin" / "mindie-agent").is_symlink()
+    alias = shim.cli_alias_wrapper_path_for(custom_data)
+    wrapper = shim.cli_wrapper_path_for(custom_data)
+    assert alias.is_file()
+    assert wrapper.is_file()
+    user_bin = fake_home / ".local" / "bin"
+    if os.name == "nt":
+        assert not user_bin.exists()
+        assert f'$env:PATH = "{wrapper.parent};$env:PATH"'.encode() in proc.stdout
+    else:
+        for installed in (alias, wrapper):
+            user_link = user_bin / installed.name
+            assert user_link.is_symlink()
+            assert user_link.resolve() == installed
+        alias = user_bin / alias.name
+        assert b"export PATH=" in proc.stdout
 
     # Human output must show shim path, export PATH (since not on PATH), and next step (`doctor`)
     assert b"mindie" in proc.stdout
-    assert b"export PATH=" in proc.stdout
     assert b"doctor" in proc.stdout
 
     # Launching BOTH ~/.local/bin/mindie AND current/mindie_shim.py with ZERO MINDIE_* env vars
     # must propagate custom_data & custom_cfg to the slot runtime!
-    bare_env = {"PATH": "/usr/bin:/bin", "HOME": str(fake_home)}
+    bare_env = {"PATH": os.defpath, "HOME": str(fake_home), "USERPROFILE": str(fake_home)}
     for cmd in (
-        [str(fake_home / ".local" / "bin" / "mindie"), "print-homes"],
-        [str(custom_data / "bin" / "mindie-agent"), "print-homes"],
+        [str(alias), "print-homes"],
+        [str(wrapper), "print-homes"],
         [sys.executable, "-B", "-X", "utf8", str(custom_data / "current" / "mindie_shim.py"), "print-homes"],
     ):
         run = run_owned(ProcessSpec(
@@ -481,24 +582,26 @@ def test_p1c_03_channel_precedence_airgap_forwarding_and_ps1_parity(
     # 2. install.sh: MINDIE_BUNDLE_DIR forwards --bundle-dir to install.py AND rejects incomplete bundle before curl!
     fake_bin = tmp_path / "fake_bin"
     curl_flag = tmp_path / "curl.flag"
-    _make_exec(fake_bin / "curl", f"#!/usr/bin/env sh\ntouch {str(curl_flag)!r}\nexit 99\n")
+    _make_exec(fake_bin / "curl", f"#!/bin/sh\ntouch {shlex.quote(curl_flag.as_posix())}\nexit 99\n")
 
     # 2a. Incomplete local bundle via MINDIE_BUNDLE_DIR -> exit 10, zero curl!
     incomplete_bundle = tmp_path / "incomplete_bundle"
     incomplete_bundle.mkdir()
     sh_env_inc = {
-        "PATH": f"{fake_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "PATH": os.pathsep.join((str(fake_bin), os.environ.get("PATH", os.defpath))),
         "HOME": str(tmp_path / "sh_home"),
         "TMPDIR": str(tmp_path),
-        "MINDIE_PYTHON": sys.executable,
-        "MINDIE_BUNDLE_DIR": str(incomplete_bundle),
+        "MINDIE_PYTHON": Path(sys.executable).as_posix(),
+        "MINDIE_BUNDLE_DIR": incomplete_bundle.as_posix(),
+        "MINDIE_RELEASE_BASE_URL": "https://127.0.0.1:1",
     }
     p_inc = run_owned(ProcessSpec(
-        argv=("sh", str(INSTALL_SH)),
+        argv=_bootstrap_command(),
         env_overrides=tuple(sh_env_inc.items()),
         deadline=Deadline.from_timeout(15.0),
     ))
     assert p_inc.exit_code == ExitCode.PRECONDITION_DENIED, p_inc.stderr
+    assert b"INCOMPLETE_AIRGAP_BUNDLE" in p_inc.stderr
     assert not curl_flag.exists(), "Incomplete local bundle must NEVER fall back to online curl!"
 
     # 2b. Complete bundle via MINDIE_BUNDLE_DIR -> forwards --bundle-dir to install.py!
@@ -512,16 +615,17 @@ def test_p1c_03_channel_precedence_airgap_forwarding_and_ps1_parity(
     )
     stub_sha = hashlib.sha256(stub_py.read_bytes()).hexdigest()
     (good_bundle / "SHA256SUMS").write_text(f"{stub_sha}  install.py\n", encoding="utf-8")
-    sh_env_ok = {**sh_env_inc, "MINDIE_BUNDLE_DIR": str(good_bundle)}
+    sh_env_ok = {**sh_env_inc, "MINDIE_BUNDLE_DIR": good_bundle.as_posix()}
     p_fwd = run_owned(ProcessSpec(
-        argv=("sh", str(INSTALL_SH), "--dry-run"),
+        argv=(*_bootstrap_command(), "--dry-run"),
         env_overrides=tuple(sh_env_ok.items()),
         deadline=Deadline.from_timeout(15.0),
     ))
     assert p_fwd.exit_code == ExitCode.OK, p_fwd.stderr
     assert not curl_flag.exists()
     fwd_argv = json.loads(argv_out.read_text(encoding="utf-8"))
-    assert "--bundle-dir" in fwd_argv and str(good_bundle) in fwd_argv
+    assert "--bundle-dir" in fwd_argv
+    assert Path(fwd_argv[fwd_argv.index("--bundle-dir") + 1]) == good_bundle
 
     # 3. install.ps1 parity: LF-only, zero BOM, -h/--help, --insecure/MINDIE_INSECURE_TLS, lowercase proxies,
     #    --bundle-dir forwarding, incomplete bundle rejection, and 0 ENT001 violations!
@@ -564,15 +668,23 @@ def test_p1c_04_offline_corpora_doctor_kb_repair_surface_and_allow_root(
     (rel_dir / "SHA256SUMS").write_text(f"{corp_sha}  {corp_tar.name}\n", encoding="utf-8")
 
     data_upd = tmp_path / "data_upd"
-    upd_res = updater.apply_update(data_home=data_upd, wheelhouse_dir=wh_sub, allow_same_version=True)
-    assert upd_res.outcome is OutcomeState.SUCCEEDED, upd_res.message
+    exit_code = install_cli.run_update(
+        ["apply", "--wheelhouse-dir", str(wh_sub), "--data-home", str(data_upd), "--json"]
+    )
+    update_output = capsys.readouterr().out
+    assert exit_code == ExitCode.OK, update_output
+    assert json.loads(update_output)["outcome"] == "succeeded"
     assert (data_upd / "kb" / "feeds" / "active-pointer.json").is_file(), "updater failed to discover sibling corpora"
 
     # Standalone scripts/install.py also discovers sibling corpora & rejects tampered SHA256SUMS
     data_sa = tmp_path / "data_sa"
     cfg_sa = tmp_path / "cfg_sa"
+    sa_bin = tmp_path / "sa_bin"
+    sa_bin.mkdir()
+    if uv_bin := shutil.which("uv"):
+        shutil.copy2(uv_bin, sa_bin / Path(uv_bin).name)
     sa_env = {
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "PATH": str(sa_bin),
         "HOME": str(tmp_path / "sa_home"),
         "TMPDIR": str(tmp_path),
         "MINDIE_INSTALL_STANDALONE": "1",
@@ -594,7 +706,7 @@ def test_p1c_04_offline_corpora_doctor_kb_repair_surface_and_allow_root(
         env_overrides=tuple(sa_env.items()),
         deadline=Deadline.from_timeout(60.0),
     ))
-    assert p_sa.exit_code == ExitCode.OK, p_sa.stderr
+    assert p_sa.exit_code == ExitCode.OK, (p_sa.stdout, p_sa.stderr)
     assert (data_sa / "kb" / "feeds" / "active-pointer.json").is_file(), "install.py failed to discover sibling corpora"
 
     # 2. doctor honors MINDIE_KB_HOME (not MINDIE_KB_ROOT) and warns when KB units == 0
@@ -607,7 +719,9 @@ def test_p1c_04_offline_corpora_doctor_kb_repair_surface_and_allow_root(
     monkeypatch.setenv("MINDIE_KB_HOME", str(kb_custom))
     monkeypatch.delenv("MINDIE_KB_ROOT", raising=False)
     monkeypatch.delenv("MINDIE_KB_FEEDS_ROOT", raising=False)
-    doc_rep = doctor.run_doctor_checks(data_home=tmp_path / "empty_doc_data", config_home=tmp_path / "empty_doc_cfg", host_installers={})
+    with monkeypatch.context() as no_feed:
+        no_feed.setattr(snapshot, "__file__", str(tmp_path / "mindie_agent" / "knowledge" / "snapshot.py"))
+        doc_rep = doctor.run_doctor_checks(data_home=tmp_path / "empty_doc_data", config_home=tmp_path / "empty_doc_cfg", host_installers={})
     by_name = {c.name: c for c in doc_rep.checks}
     assert "kb=ok" in by_name["sqlite"].details, f"doctor ignored MINDIE_KB_HOME: {by_name['sqlite']}"
     assert "kb_corpora" in by_name and by_name["kb_corpora"].status == "warn"
@@ -656,7 +770,7 @@ def test_p1c_04_offline_corpora_doctor_kb_repair_surface_and_allow_root(
         ["set", "contribute-kb", "--allow-root", str(ws_dir), "--config-home", str(tmp_path / "sh_cfg"), "--json"]
     ) == 0
     sh_doc = json.loads(capsys.readouterr().out)
-    assert str(ws_dir) in sh_doc["record"]["project_roots"]
+    assert os.path.normcase(str(ws_dir)) in sh_doc["record"]["project_roots"]
 
 
 # ---------------------------------------------------------------------------
@@ -683,12 +797,12 @@ def test_p1c_05_all_3_skills_8host_activation_dsh_yaml_and_omp_win_entry(
     # 3a. WorkBuddy detects `codebuddy` binary
     orig_path = os.environ.get("PATH", "")
     cb_bin_dir = tmp_path / "cb_bin"
-    _make_exec(cb_bin_dir / "codebuddy", "#!/usr/bin/env sh\nexit 0\n")
+    codebuddy = _host_command(cb_bin_dir, "codebuddy", "raise SystemExit(0)\n")
     monkeypatch.setenv("PATH", str(cb_bin_dir))
     monkeypatch.delenv("WORKBUDDY_HOME", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path / "empty_home"))
     wb_det = hosts.WorkBuddyHostInstaller().detect()
-    assert wb_det.installed is True and wb_det.binary_path == cb_bin_dir / "codebuddy"
+    assert wb_det.installed is True and wb_det.binary_path == codebuddy
     monkeypatch.setenv("PATH", orig_path)
 
     # 3b. AGY accepts an explicit config home and otherwise uses the current path.
@@ -821,17 +935,18 @@ def test_p1c_06_live_qa_pass1_regressions(
     # 1. RT-LIVE-004: install.sh --wheelhouse-dir <dir> --dry-run runs offline with ZERO curl calls!
     fake_bin = tmp_path / "fake_bin_wh"
     curl_flag = tmp_path / "curl_wh.flag"
-    _make_exec(fake_bin / "curl", f"#!/usr/bin/env sh\ntouch {str(curl_flag)!r}\nexit 99\n")
+    _make_exec(fake_bin / "curl", f"#!/bin/sh\ntouch {shlex.quote(curl_flag.as_posix())}\nexit 99\n")
     wh_drop = tmp_path / "wh_drop" / "wheelhouse"
     wh_drop.mkdir(parents=True)
     sh_env = {
-        "PATH": f"{fake_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "PATH": os.pathsep.join((str(fake_bin), os.environ.get("PATH", os.defpath))),
         "HOME": str(tmp_path / "wh_home"),
         "TMPDIR": str(tmp_path),
-        "MINDIE_PYTHON": sys.executable,
+        "MINDIE_PYTHON": Path(sys.executable).as_posix(),
+        "MINDIE_RELEASE_BASE_URL": "https://127.0.0.1:1",
     }
     p_wh = run_owned(ProcessSpec(
-        argv=("sh", str(INSTALL_SH), "--wheelhouse-dir", str(wh_drop), "--dry-run", "--json"),
+        argv=(*_bootstrap_command(), "--wheelhouse-dir", wh_drop.as_posix(), "--dry-run", "--json"),
         env_overrides=tuple(sh_env.items()),
         deadline=Deadline.from_timeout(15.0),
     ))
@@ -841,10 +956,17 @@ def test_p1c_06_live_qa_pass1_regressions(
 
     # 2. RT-LIVE-005: _find_uv_binary locates ~/.local/bin/uv outside PATH & _format_proc_error surfaces stdout!
     uv_home = tmp_path / "uv_home"
-    local_uv = _make_exec(uv_home / ".local" / "bin" / "uv", "#!/usr/bin/env sh\nexit 0\n")
+    uv_bin_dir = uv_home / ".local" / "bin"
+    if os.name == "nt":
+        uv_bin_dir.mkdir(parents=True)
+        local_uv = uv_bin_dir / "uv.exe"
+        shutil.copyfile(sys.executable, local_uv)
+    else:
+        local_uv = _make_exec(uv_bin_dir / "uv")
     monkeypatch.setenv("HOME", str(uv_home))
-    monkeypatch.setenv("PATH", "/nonexistent_path_for_test")
-    found_uv = updater._find_uv_binary(PlatformKind.LINUX)
+    monkeypatch.setenv("USERPROFILE", str(uv_home))
+    monkeypatch.setenv("PATH", str(tmp_path / "empty-path"))
+    found_uv = updater._find_uv_binary(current_platform())
     assert found_uv == local_uv
 
     failed_venv = run_owned(ProcessSpec(
@@ -957,6 +1079,9 @@ def test_p1c_06_live_qa_pass1_regressions(
     cc_dir.mkdir()
     monkeypatch.setenv("CODEX_HOME", str(codex_dir))
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(cc_dir))
+    bin_dir = tmp_path / "rt3_bin"
+    _make_fake_claude(bin_dir)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
 
     monkeypatch.setenv("MINDIE_OFFLINE", "1")
     r2 = installer.install_mindie_agent(
@@ -968,9 +1093,13 @@ def test_p1c_06_live_qa_pass1_regressions(
     # RT-3 native registrations + all 3 skills verified!
     ctoml = tomllib.loads((codex_dir / "config.toml").read_text(encoding="utf-8"))
     assert "mindie_agent" in ctoml["mcp_servers"]
-    cjson = json.loads((cc_dir / ".claude.json").read_text(encoding="utf-8"))
+    cc_registry = json.loads((cc_dir / "plugins" / "installed_plugins.json").read_text(encoding="utf-8"))
+    (cc_record,) = cc_registry["plugins"]["mindie-agent@mindie-agent-marketplace"]
+    assert cc_record["scope"] == "user"
+    cc_plugin = Path(cc_record["installPath"])
+    cjson = json.loads((cc_plugin / ".mcp.json").read_text(encoding="utf-8"))
     assert "mindie-agent" in cjson["mcpServers"]
-    for hdir in (codex_dir, cc_dir):
+    for hdir in (codex_dir, cc_plugin):
         for sname in ("mindie-agent", "mindie-optimize", "mindie-workflows"):
             assert (hdir / "skills" / sname / "SKILL.md").is_file()
 

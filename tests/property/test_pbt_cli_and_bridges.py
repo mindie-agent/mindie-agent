@@ -17,52 +17,40 @@ import io
 import json
 import os
 import random
-import shlex
-import time
-from collections.abc import Mapping
+import socket
+import stat
+import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
-
 from mindie_agent.cli.main import main as run_mindie_cli
 from mindie_agent.coord import host_queue_client as hq_mod
 from mindie_agent.coord.api import LeaseRequest, MachineRecord
+from mindie_agent.coord.lease_index import default_leases_index_path
 from mindie_agent.core import cli_kit
 from mindie_agent.core.api import (
+    Deadline,
     EffectState,
     ExitCode,
     LockContentionError,
     OutcomeState,
-    PreconditionError,
-    RequestContext,
-    TimeoutBudgetError,
     ToolResult,
     attach_receipt_warning,
 )
 from mindie_agent.core.observability import OpTraceSnapshot, register_trace_sink
+from mindie_agent.core.process import SpawnSpec, spawn_owned
 from mindie_agent.exp import cli as exp_cli
-from mindie_agent.mcp.api import (
-    AdapterFamily,
-    DialectVariant,
-    KernelExecutionError,
-    KernelOp,
-    KernelResult,
-    RemoteBashOp,
-    RemoteExecResult,
-    RemoteJobOp,
-    RemoteJobResult,
-    RemoteTextResult,
-    SubmissionState,
-)
+from mindie_agent.mcp.api import AdapterFamily, DialectVariant, SurfaceMode
 from mindie_agent.mcp.host_detect import resolve_host_session
-from mindie_agent.mcp.router import MCPRouter
+from mindie_agent.mcp.router import InProcessKernelExecutor, MCPRouter
 from mindie_agent.mcp.server import create_server
-from mindie_agent.offload.executor import RemoteExecResult as OffloadRemoteExecResult
-from mindie_agent.offload.router import LocalProbeSnapshot, RemoteHostCandidate, parse_lease_receipt
+from mindie_agent.offload.router import parse_lease_receipt
+from mindie_agent.remote.api import AuthProfile, TargetSpec
+from mindie_agent.remote.ops_files import get_rpc_worker_source
+from mindie_agent.remote.ssh_pool import RpcConnection, RpcConnectionPool
 from mindie_agent.workflows import kernel as wf_kernel
 from mindie_agent.workflows.api import (
-    CampaignNotFoundError,
     CampaignSpec,
     CampaignState,
     StageSpec,
@@ -172,62 +160,6 @@ def _run_cli_captured(argv: list[str]) -> tuple[int, str, str]:
     return rc, buf_out.getvalue(), buf_err.getvalue()
 
 
-class _FakeHqTransport:
-    """In-memory HostQueue transport returning confirmed active/released remote leases."""
-
-    def __init__(self, *, lease_id: str, epoch: str, fence_token: int) -> None:
-        self._lease_id = lease_id
-        self._epoch = epoch
-        self._fence = fence_token
-
-    def invoke(
-        self,
-        machine: MachineRecord,
-        *,
-        payload: Any,
-        host_state_dir: str,
-        request: dict[str, Any],
-        timeout_s: float,
-    ) -> dict[str, Any]:
-        del machine, payload, host_state_dir, timeout_s
-        action = request["action"]
-        state = "released" if action == "release" else "active"
-        if action == "heartbeat":
-            self._fence += 1
-        return {
-            "ok": True,
-            "coordination_epoch": self._epoch,
-            "lease": {
-                "lease_id": self._lease_id,
-                "mode": "exclusive",
-                "state": state,
-                "owner": request.get("owner") or "pbt-owner",
-                "fence_token": self._fence,
-                "allowed_phy_ids": [0],
-                "service_ports": [],
-                "expires_at": time.time() + 3600.0,
-            },
-        }
-
-
-class _OkMcpExecutor:
-    def execute(self, op: KernelOp, ctx: RequestContext) -> KernelResult:
-        if isinstance(op, RemoteBashOp):
-            return RemoteExecResult(
-                op_id=ctx.op_id,
-                status="completed",
-                exit_code=0,
-                job_id=None,
-                stdout="done",
-                stderr="",
-                truncated=False,
-                payload={"ok": True},
-            )
-        if isinstance(op, RemoteJobOp):
-            return RemoteJobResult(op_id=ctx.op_id, action=op.action, payload={"jobs": []})
-        return RemoteTextResult(op_id=ctx.op_id, payload={"ok": True, "content": "ok"})
-
-
 # ---------------------------------------------------------------------------
 # 1. P6 / P4.1 Receipt Honesty Property (ACTIVE GREEN)
 # ---------------------------------------------------------------------------
@@ -236,9 +168,61 @@ class _OkMcpExecutor:
 @pytest.mark.tier1
 def test_pbt_p6_p41_receipt_honesty_across_layers(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
 ) -> None:
     """P6/P4.1: Local receipt/index/spill/mirror bookkeeping failure NEVER turns a succeeded primary op into error."""
+
+    npu_smi = """\
++------------------------------------------------------------------------------------------------+
+| NPU   Name                | Health        | Power(W)    Temp(C)           Hugepages-Usage(page)|
+| Chip                      | Bus-Id        | AICore(%)   Memory-Usage(MB)  HBM-Usage(MB)        |
++===========================+===============+====================================================+
+| 0     910B2               | OK            | 75.0        40                0    / 0             |
+| 0                         | 0000:C1:00.0  | 0           100 / 32768       100  / 65536         |
++===========================+===============+====================================================+
+| No running processes found in NPU 0                                                            |
++===========================+===============+====================================================+
+"""
+    remote_dir = tmp_path / "remote"
+    remote_dir.mkdir()
+    remote_file = remote_dir / "remote.txt"
+    remote_content = "real remote content\n"
+    remote_file.write_bytes(remote_content.encode("utf-8"))
+
+    worker = tmp_path / "rpc_worker.py"
+    worker.write_text(get_rpc_worker_source(), encoding="utf-8")
+
+    def connect_worker(
+        target: TargetSpec, _auth: AuthProfile | None, auth_hash: str, _deadline: Deadline,
+    ) -> RpcConnection:
+        proc = spawn_owned(SpawnSpec((sys.executable, "-I", "-u", str(worker))))
+        assert proc.stdin is not None and proc.stdout is not None
+        return RpcConnection(
+            pool_key=target.pool_key(auth_hash),
+            stdin=proc.stdin, stdout=proc.stdout, stderr=proc.stderr, process=proc,
+        )
+
+    pool = RpcConnectionPool(connector=connect_worker)
+    request.addfinalizer(pool.close_all)
+    executor = InProcessKernelExecutor(rpc_pool=pool)
+    case_idx = 0
+
+    # The worker's direct-read opener requires POSIX directory descriptors and O_NOFOLLOW.
+    if sys.platform == "win32":
+        receipt_tool, receipt_path = "remote_ls", remote_dir
+        file_stat = remote_file.stat()
+        expected_payload: dict[str, Any] = {
+            "count": 1,
+            "truncated": False,
+            "entries": [{
+                "name": remote_file.name, "rel_path": remote_file.name, "type": "file",
+                "size": file_stat.st_size, "mtime_ns": file_stat.st_mtime_ns,
+                "mode": stat.S_IMODE(file_stat.st_mode), "is_symlink": False,
+            }],
+        }
+    else:
+        receipt_tool, receipt_path = "remote_read", remote_file
+        expected_payload = {"content": remote_content}
 
     def _gen(rng: random.Random) -> dict[str, Any]:
         err_kind = rng.choice(("oserror", "permission_error", "lock_contention"))
@@ -249,8 +233,6 @@ def test_pbt_p6_p41_receipt_honesty_across_layers(
             "layer": layer,
             "alias": alias,
             "op_id": f"op_pbt_{rng.randint(1000, 99999)}",
-            "lease_id": f"lease-{rng.randint(100, 9999)}",
-            "fence": rng.randint(1, 50),
             "hq_action": rng.choice(("acquire", "heartbeat", "release")),
             "msg": f"disk bookkeeping fault #{rng.randint(1, 999)}",
         }
@@ -263,8 +245,9 @@ def test_pbt_p6_p41_receipt_honesty_across_layers(
         return OSError(sample["msg"])
 
     def _prop(sample: dict[str, Any]) -> None:
+        nonlocal case_idx
+        case_idx += 1
         layer = sample["layer"]
-        exc = _make_exc(sample)
 
         if layer == "core_result":
             base: ToolResult[dict[str, Any]] = ToolResult(
@@ -284,30 +267,27 @@ def test_pbt_p6_p41_receipt_honesty_across_layers(
             return
 
         if layer == "cli_kit_spill":
-            # Force spill OSError on a succeeded payload exceeding spill_threshold_bytes.
-            def _fail_spill(*_args: Any, **_kwargs: Any) -> Any:
-                raise OSError(sample["msg"])
-
-            with monkeypatch.context() as mp:
-                mp.setattr(cli_kit, "_write_spill_payload", _fail_spill)
-                buf_out = io.StringIO()
-                buf_err = io.StringIO()
-                big_payload = {"ok": True, "summary": "ok", "blob": "x" * 2048}
-                res = ToolResult(
-                    outcome=OutcomeState.SUCCEEDED,
-                    op_id=sample["op_id"],
-                    payload=big_payload,
-                    is_error=False,
-                    exit_code=ExitCode.OK,
-                    effect_state=EffectState.COMPLETED,
-                )
-                rc = cli_kit.emit_tool_result(
-                    res,
-                    as_json=True,
-                    spill_threshold_bytes=128,
-                    stdout=buf_out,
-                    stderr=buf_err,
-                )
+            data_home = tmp_path / f"case-{case_idx}"
+            data_home.mkdir()
+            (data_home / "spills").write_text("occupied", encoding="utf-8")
+            buf_out = io.StringIO()
+            buf_err = io.StringIO()
+            res = ToolResult(
+                outcome=OutcomeState.SUCCEEDED,
+                op_id=sample["op_id"],
+                payload={"ok": True, "summary": "ok", "blob": "x" * 2048},
+                is_error=False,
+                exit_code=ExitCode.OK,
+                effect_state=EffectState.COMPLETED,
+            )
+            rc = cli_kit.emit_tool_result(
+                res,
+                as_json=True,
+                spill_threshold_bytes=128,
+                data_home=data_home,
+                stdout=buf_out,
+                stderr=buf_err,
+            )
             assert rc == 0
             doc = json.loads(buf_out.getvalue())
             assert doc["is_error"] is False
@@ -315,18 +295,23 @@ def test_pbt_p6_p41_receipt_honesty_across_layers(
             assert doc["exit_code"] == 0
             assert doc["receipt_unconfirmed"] is True
             assert isinstance(doc["receipt_warning"], str) and doc["receipt_warning"].strip()
+            assert doc["degraded"] is True
+            assert any(reason["code"] == "spill_write_failed" for reason in doc["degraded_reasons"])
             return
 
         if layer == "mcp_router_server":
             def _fail_receipt(_res: Any) -> None:
-                raise exc
+                raise _make_exc(sample)
 
             # Test both direct MCPRouter and full MCPStdioServer framing.
-            router = MCPRouter(executor=_OkMcpExecutor(), on_receipt=_fail_receipt)
+            router = MCPRouter(executor=executor, on_receipt=_fail_receipt)
             router.bind_session(resolve_host_session(cli_host="dsh"))
-            direct = router.call_tool("remote_bash", {"command": "echo ok"})
-            assert direct["isError"] is False
+            target = "tester@192.0.2.10:22"
+            args = {"path": str(receipt_path), "target": target}
+            direct = router.call_tool(receipt_tool, args)
+            assert direct["isError"] is False, direct
             direct_body = json.loads(direct["content"][0]["text"])
+            assert {key: direct_body[key] for key in expected_payload} == expected_payload
             assert direct_body["receipt_unconfirmed"] is True
             assert isinstance(direct_body["receipt_warning"], str) and direct_body["receipt_warning"].strip()
 
@@ -336,7 +321,7 @@ def test_pbt_p6_p41_receipt_honesty_across_layers(
                         "jsonrpc": "2.0",
                         "id": 1,
                         "method": "tools/call",
-                        "params": {"name": "remote_read", "arguments": {"path": "/tmp/a.py"}},
+                        "params": {"name": receipt_tool, "arguments": args},
                     },
                     separators=(",", ":"),
                 ).encode("utf-8")
@@ -347,14 +332,16 @@ def test_pbt_p6_p41_receipt_honesty_across_layers(
                 cli_host="dsh",
                 in_stream=io.BytesIO(req_line),
                 out_stream=out_bio,
-                executor=_OkMcpExecutor(),
+                executor=executor,
                 on_receipt=_fail_receipt,
                 enable_update_check=False,
+                eof_drain_s=5.0,
             )
             assert srv.serve() == 0
             wire_resp = json.loads(out_bio.getvalue().splitlines()[0])["result"]
-            assert wire_resp["isError"] is False
+            assert wire_resp["isError"] is False, wire_resp
             wire_body = json.loads(wire_resp["content"][0]["text"])
+            assert {key: wire_body[key] for key in expected_payload} == expected_payload
             assert wire_body["receipt_unconfirmed"] is True
             assert isinstance(wire_body["receipt_warning"], str) and wire_body["receipt_warning"].strip()
             return
@@ -366,60 +353,55 @@ def test_pbt_p6_p41_receipt_honesty_across_layers(
                 ssh_user="tester",
                 ssh_port=22,
             )
-            transport = _FakeHqTransport(
-                lease_id=sample["lease_id"],
-                epoch="epoch-pbt-1",
-                fence_token=sample["fence"],
-            )
+            root = tmp_path / f"case-{case_idx}"
+            queue = root / "queue"
+            data_home = root / "data"
             client = hq_mod.HostQueueClient(
-                transport=transport,
-                host_state_dir="/tmp/hq-pbt",
-                data_home=tmp_path / "hq_data",
+                transport=hq_mod.LocalHostQueueTransport(
+                    python_executable=sys.executable,
+                    test_hooks={"_test_npu_smi_text": npu_smi, "_test_listening_ports": []},
+                ),
+                host_state_dir=str(queue),
+                data_home=data_home,
             )
-
-            def _fail_index(*_args: Any, **_kwargs: Any) -> Any:
-                raise exc
-
-            with monkeypatch.context() as mp:
-                mp.setattr(hq_mod, "upsert_lease_entry", _fail_index)
-                mp.setattr(hq_mod, "update_lease_expiry", _fail_index)
-                mp.setattr(hq_mod, "mark_lease_released", _fail_index)
-                if sample["hq_action"] == "acquire":
-                    req = LeaseRequest(host_alias=machine.alias, owner="pbt", requested_count=1)
-                    receipt = client.submit_acquire(req, machine=machine)
-                    assert receipt.state == "active"
-                elif sample["hq_action"] == "heartbeat":
-                    receipt = client.heartbeat(
-                        machine,
-                        lease_id=sample["lease_id"],
-                        coordination_epoch="epoch-pbt-1",
-                        fence_token=sample["fence"],
-                    )
-                    assert receipt.state == "active"
+            lease_request = LeaseRequest(host_alias=machine.alias, owner="pbt", requested_count=1)
+            index = default_leases_index_path(data_home=data_home)
+            index.parent.mkdir(parents=True)
+            action = sample["hq_action"]
+            if action == "acquire":
+                index.mkdir()
+                receipt = client.submit_acquire(lease_request, machine=machine)
+            else:
+                acquired = client.submit_acquire(lease_request, machine=machine)
+                assert acquired.state == "active" and not acquired.receipt_unconfirmed
+                index.unlink()
+                index.mkdir()
+                lease_key = {
+                    "lease_id": acquired.lease_id,
+                    "coordination_epoch": acquired.coordination_epoch,
+                    "fence_token": acquired.fence_token,
+                }
+                if action == "heartbeat":
+                    receipt = client.heartbeat(machine, ttl_s=7200, **lease_key)
+                    assert receipt.expires_at > acquired.expires_at
                 else:
-                    receipt = client.release(
-                        machine,
-                        lease_id=sample["lease_id"],
-                        coordination_epoch="epoch-pbt-1",
-                        fence_token=sample["fence"],
-                        quiet=True,
-                    )
-                    assert receipt.state == "released"
+                    receipt = client.release(machine, quiet=True, **lease_key)
+                assert receipt.lease_id == acquired.lease_id
+            assert receipt.state == ("released" if action == "release" else "active")
             assert receipt.submission_state == "confirmed"
-            assert receipt.lease_id == sample["lease_id"]
             assert receipt.receipt_unconfirmed is True
-            assert isinstance(receipt.receipt_warning, str) and receipt.receipt_warning.strip()
+            assert "leases_index_update_failed" in receipt.receipt_warning
+            assert (queue / "queue.sqlite3").is_file()
+            observed = client.observe_lease(
+                machine, lease_id=receipt.lease_id,
+                coordination_epoch=receipt.coordination_epoch, fence_token=receipt.fence_token,
+            )
+            assert observed.state == receipt.state
+            assert observed.expires_at == receipt.expires_at
             return
 
-        # layer == "workflow_kernel": SQLite commit succeeds, local checkpoint.json mirror fails with OSError.
-        real_atomic_write = wf_kernel.atomic_write_text
-
-        def _fail_checkpoint(path: Path | str, text: str, *args: Any, **kwargs: Any) -> Any:
-            if Path(path).name == "checkpoint.json":
-                raise OSError(sample["msg"])
-            return real_atomic_write(path, text, *args, **kwargs)
-
-        wf_state = tmp_path / "wf_honesty" / sample["op_id"]
+        # SQLite can commit while the checkpoint destination is occupied by a directory.
+        wf_state = tmp_path / f"case-{case_idx}"
         kernel = wf_kernel.CampaignKernel(state_dir=wf_state)
         spec = CampaignSpec(
             workflow_type=WorkflowType.CALIBRATE_STACK,
@@ -428,16 +410,18 @@ def test_pbt_p6_p41_receipt_honesty_across_layers(
             units=(WorkUnitSpec(unit_id="u1", stage_id="S1", unit_order=0, params={"k": 1}),),
         )
 
+        (wf_state / spec.campaign_id / "checkpoint.json").mkdir(parents=True)
+
         def _ok_unit(_ctx: UnitContext) -> UnitExecutionResult:
             return UnitExecutionResult(state=UnitState.SUCCEEDED, summary={"ok": True})
 
-        with monkeypatch.context() as mp:
-            mp.setattr(wf_kernel, "atomic_write_text", _fail_checkpoint)
-            summary = kernel.run(spec, _ok_unit, install_signal_handlers=False)
+        summary = kernel.run(spec, _ok_unit, install_signal_handlers=False)
         assert summary.state is CampaignState.SUCCEEDED
         assert summary.exit_code is ExitCode.OK
         assert summary.receipt_unconfirmed is True
-        assert isinstance(summary.receipt_warning, str) and summary.receipt_warning.strip()
+        assert "checkpoint.json mirror write failed" in summary.receipt_warning
+        persisted = kernel.status(spec.campaign_id)
+        assert persisted is not None and persisted.state is CampaignState.SUCCEEDED
 
     for_all(_gen, _prop, examples=35, name="p6_p41_receipt_honesty_across_layers", shrink=_no_shrink)
 
@@ -450,16 +434,6 @@ def test_pbt_p6_p41_receipt_honesty_across_layers(
 @pytest.mark.tier0
 def test_pbt_rc3a_p1_13_mcp_failure_dfx_trace_honesty(tmp_path: Path) -> None:
     """rc3a P1-13: Whenever an MCP tool call returns isError=True, its recorded DFX trace NEVER has outcome=='succeeded'."""
-    failure_codes = (
-        "remote_timeout",
-        "ssh_unreachable",
-        "command_blocked",
-        "path_denied",
-        "mcp_pool_saturated",
-        "lock_contention",
-        "kb_corrupt",
-    )
-
     def _gen(rng: random.Random) -> dict[str, Any]:
         cli_host, family, _dial = rng.choice(_FAMILIES)
         fail_kind = rng.choice(
@@ -467,13 +441,9 @@ def test_pbt_rc3a_p1_13_mcp_failure_dfx_trace_honesty(tmp_path: Path) -> None:
                 "adapter_unknown_key",
                 "adapter_forbidden_control",
                 "adapter_reserved_key",
-                "kernel_failed",
-                "kernel_unknown",
-                "core_campaign_not_found",
-                "core_precondition",
-                "core_timeout_budget",
-                "raw_timeout",
-                "raw_runtime",
+                "command_blocked",
+                "ssh_refused",
+                "campaign_not_found",
                 "workflow_unknown_param",
                 "workflow_handler_is_error",
             )
@@ -482,7 +452,6 @@ def test_pbt_rc3a_p1_13_mcp_failure_dfx_trace_honesty(tmp_path: Path) -> None:
             "cli_host": cli_host,
             "family": family,
             "fail_kind": fail_kind,
-            "err_code": rng.choice(failure_codes),
             "nonce": rng.randint(1, 99999),
         }
 
@@ -491,75 +460,40 @@ def test_pbt_rc3a_p1_13_mcp_failure_dfx_trace_honesty(tmp_path: Path) -> None:
         register_trace_sink(snapshots.append)
         try:
             fail_kind = sample["fail_kind"]
-            err_code = sample["err_code"]
             nonce = sample["nonce"]
 
-            class _FailingExec:
-                def execute(self, op: KernelOp, ctx: RequestContext) -> KernelResult:
-                    del op, ctx
-                    if fail_kind == "kernel_failed":
-                        raise KernelExecutionError(
-                            f"kernel failed #{nonce}",
-                            error_code=err_code,
-                            submission_state=SubmissionState.NOT_SENT,
-                            outcome=OutcomeState.FAILED,
-                        )
-                    if fail_kind == "kernel_unknown":
-                        raise KernelExecutionError(
-                            f"kernel unknown #{nonce}",
-                            error_code=err_code,
-                            submission_state=SubmissionState.UNCERTAIN,
-                            outcome=OutcomeState.UNKNOWN,
-                        )
-                    if fail_kind == "core_campaign_not_found":
-                        raise CampaignNotFoundError(f"camp-{nonce}")
-                    if fail_kind == "core_precondition":
-                        raise PreconditionError(err_code.upper(), f"precond #{nonce}", "fix it")
-                    if fail_kind == "core_timeout_budget":
-                        raise TimeoutBudgetError(f"bad budget #{nonce}")
-                    if fail_kind == "raw_timeout":
-                        raise TimeoutError(f"timed out #{nonce}")
-                    raise RuntimeError(f"unexpected #{nonce}")
-
             bash_tool = {
-                "canonical": ("remote_bash", {"command": "echo x"}),
-                "claude_wb": ("remote_Bash", {"command": "echo x"}),
-                "agy": ("remote_run_command", {"CommandLine": "echo x"}),
-                "codex": ("remote_exec_command", {"cmd": "echo x"}),
-                "kimi": ("remote_Bash", {"command": "echo x"}),
+                "canonical": ("remote_bash", "command"),
+                "claude_wb": ("remote_Bash", "command"),
+                "agy": ("remote_run_command", "CommandLine"),
+                "codex": ("remote_exec_command", "cmd"),
+                "kimi": ("remote_Bash", "command"),
             }[sample["family"]]
 
-            wf_handler = None
-            surface: Any = "all"
+            surface: SurfaceMode = "all"
             if fail_kind == "adapter_unknown_key":
                 tool_name, tool_args = "kb_query", {"query": "oom", f"bogus_{nonce}": 1}
             elif fail_kind == "adapter_forbidden_control":
-                tool_name, tool_args = bash_tool[0], {**bash_tool[1], "password": "secret"}
+                tool_name, command_arg = bash_tool
+                tool_args = {command_arg: "echo ok", "password": "secret"}
             elif fail_kind == "adapter_reserved_key":
                 tool_name, tool_args = "kb_query", {"query": "oom", "_mindie_bind_id": "forged"}
             elif fail_kind == "workflow_unknown_param":
                 surface = "workflow"
                 tool_name = "mindie_workflow"
-                tool_args = {"action": "list", "params": {f"bogus_wf_{nonce}": True}}
+                tool_args = {"action": "start", "workflow": "calibrate-stack", "params": {f"bogus_wf_{nonce}": True}}
             elif fail_kind == "workflow_handler_is_error":
                 surface = "workflow"
                 tool_name = "mindie_workflow"
-                tool_args = {"action": "list"}
-
-                def _err_wf_handler(_args: Mapping[str, Any], op_id: str) -> dict[str, Any]:
-                    return {
-                        "ok": False,
-                        "isError": True,
-                        "error_code": err_code.upper(),
-                        "message": f"workflow returned error #{nonce}",
-                        "outcome": "failed",
-                        "effect_state": "failed",
-                        "op_id": op_id,
-                    }
-
-                wf_handler = _err_wf_handler
+                tool_args = {"action": "start", "workflow": "model-ceiling"}
+            elif fail_kind == "campaign_not_found":
+                surface = "workflow"
+                tool_name = "mindie_workflow"
+                tool_args = {"action": "abort", "campaign_id": f"missing-{nonce}"}
             else:
-                tool_name, tool_args = bash_tool
+                tool_name, command_arg = bash_tool
+                command = "reboot" if fail_kind == "command_blocked" else "echo ok"
+                tool_args = {command_arg: command, "target": refused_target}
 
             req_bytes = (
                 json.dumps(
@@ -579,24 +513,35 @@ def test_pbt_rc3a_p1_13_mcp_failure_dfx_trace_honesty(tmp_path: Path) -> None:
                 surface=surface,
                 in_stream=io.BytesIO(req_bytes),
                 out_stream=out_bio,
-                executor=_FailingExec(),
-                workflow_handler=wf_handler,
                 data_home=tmp_path / "trace_data",
                 enable_update_check=False,
+                eof_drain_s=5.0,
             )
             assert srv.serve() == 0
             resp = json.loads(out_bio.getvalue().splitlines()[0])["result"]
-            assert resp["isError"] is True
+            assert resp["isError"] is True, resp
             mcp_snaps = [s for s in snapshots if s.surface == "mcp"]
             assert len(mcp_snaps) == 1
             snap = mcp_snaps[0]
-            assert snap.outcome is not OutcomeState.SUCCEEDED
-            assert snap.outcome.value != "succeeded"
-            assert isinstance(snap.error_code, str) and snap.error_code.strip()
+            body = json.loads(resp["content"][0]["text"])
+            assert snap.command_or_tool == tool_name
+            assert snap.outcome is (
+                OutcomeState.UNKNOWN if body.get("outcome") == "unknown" else OutcomeState.FAILED
+            )
+            assert snap.error_code == body["error_code"]
+            if fail_kind == "campaign_not_found":
+                assert snap.error_code.lower() == "campaign_not_found"
+            elif fail_kind == "workflow_handler_is_error":
+                assert snap.error_code == "INVALID_ARGUMENTS"
         finally:
             register_trace_sink(None)
 
-    for_all(_gen, _prop, examples=40, name="rc3a_p1_13_mcp_failure_dfx_trace_honesty", shrink=_no_shrink)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as closed_endpoint:
+        # Keep the port reserved without listening, so real OpenSSH gets a refusal.
+        closed_endpoint.bind(("127.0.0.1", 0))
+        host, port = closed_endpoint.getsockname()
+        refused_target = f"tester@{host}:{port}"
+        for_all(_gen, _prop, examples=40, name="rc3a_p1_13_mcp_failure_dfx_trace_honesty", shrink=_no_shrink)
 
 
 # ---------------------------------------------------------------------------
@@ -662,7 +607,6 @@ def test_pbt_rt_live_014_cli_kit_hyphenated_choice_repair_hint() -> None:
     def _prop(sample: dict[str, Any]) -> None:
         choices: list[str] = sample["hyphenated_choices"]
         bad_choice: str = sample["bad_choice"]
-        argparse_error: str = sample["argparse_error"]
 
         bad_suffixes = {
             f"-{part}"

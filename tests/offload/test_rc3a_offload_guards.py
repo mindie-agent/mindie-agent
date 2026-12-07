@@ -16,7 +16,6 @@ import dataclasses
 import json
 import sys
 from pathlib import Path
-from typing import Any
 
 import pytest
 from mindie_agent.coord.api import MachineRecord
@@ -26,15 +25,18 @@ from mindie_agent.core.api import Deadline, OutcomeState, ProcessSpec, run_owned
 from mindie_agent.offload import api as offload_api
 from mindie_agent.offload import executor, router
 from mindie_agent.remote import remote_job
-from mindie_agent.remote.api import JobAction, RemoteJobRequest, RpcResponse, TargetSpec
-from mindie_agent.remote.ssh_pool import get_rpc_pool
+from mindie_agent.remote.api import JobAction, RemoteJobRequest
 from mindie_agent.remote.target import machines_json_path
-from tests.offload.test_t1p_offload_lease_gate import LOOPBACK_HOST
-from tests.offload.test_t1p_offload_lease_gate import loopback_host_queue as loopback_host_queue
-from tests.remote.test_remote_ops import isolated_env as isolated_env
-from tests.remote.test_remote_ops import loopback_ssh as loopback_ssh
+from tests.offload.test_t1p_offload_lease_gate import LOOPBACK_HOST, install_rpc_ssh_relay
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.mark.tier0
+@pytest.mark.parametrize("module_name", ["nonexistent_pkg.sub.mod", "", "mindie_agent..offload"])
+def test_local_module_probes_reject_missing_or_empty_parts(module_name: str) -> None:
+    assert executor.is_local_external_module_installed(module_name) is False
+    assert router._has_local_module(module_name) is False
 
 
 @pytest.mark.tier1
@@ -131,27 +133,19 @@ def test_execute_with_auto_lease_and_env_only_lease_injection(
 
 @pytest.mark.tier1
 def test_offload_timeout_arithmetic_reaches_the_live_rpc(
-    tmp_path: Path, loopback_ssh: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, loopback_ssh: Path,
 ) -> None:
     upsert_machine(MachineRecord(alias="lab", ssh_host="lab.example"), path=machines_json_path())
-    pool = get_rpc_pool()
-    call_builtin = pool.call_builtin
-    observed: list[tuple[int, int, float]] = []
-
-    def observe_call(
-        target: TargetSpec, op: str, params: dict[str, Any], *, deadline: Deadline, **kwargs: Any,
-    ) -> RpcResponse:
-        if op == "subreaper.exec_fast":
-            observed.append((params["yield_ms"], params["timeout_ms"], deadline.remaining_s()))
-        return call_builtin(target, op, params, deadline=deadline, **kwargs)
-
-    monkeypatch.setattr(pool, "call_builtin", observe_call)
+    journal = tmp_path / "exec-fast.json"
+    # Hold the successful reply until near the end of the 25 s outer RPC budget.
+    install_rpc_ssh_relay(loopback_ssh, journal, "subreaper.exec_fast", response_delay_s=23)
     result = executor._default_remote_runner("lab", "printf 'rpc completed\\n'", str(tmp_path), 10.0)
     assert result.ok and result.exit_code == 0, result
     assert result.stdout == "rpc completed\n"
-    (yield_ms, timeout_ms, remaining_s), = observed
-    assert (yield_ms, timeout_ms) == (5000, 10_000)
-    assert remaining_s >= yield_ms / 1000 + 19
+    assert result.job_id
+    assert json.loads(journal.read_text(encoding="utf-8")) == {
+        "job_id": result.job_id, "yield_ms": 5000, "timeout_ms": 10_000,
+    }
 
 
 @pytest.mark.tier1

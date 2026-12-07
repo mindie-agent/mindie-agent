@@ -16,21 +16,26 @@
   A missing measurement remains a miss; a neighbouring cell is not substituted.
 [Timeouts & Locks] SQLite WAL and a five-second busy timeout on writable open.
   Queries are indexed and bounded; the reader does not load the database.
-[Side-Effect Policy] Only an explicitly writable store can create or edit files.
+[Side-Effect Policy] Writable stores can create or edit files. The ``:memory:``
+  entry point owns a temporary WAL database and removes it on close.
 """
 from __future__ import annotations
 
-from collections import OrderedDict
-from dataclasses import dataclass
 import hashlib
 import json
 import math
-from pathlib import Path
 import sqlite3
 import statistics
-from typing import Any, Mapping
+from collections import OrderedDict
+from collections.abc import Iterator, Mapping
+from contextlib import ExitStack
+from dataclasses import dataclass
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import TracebackType
 
-_SQLITE_BUSY_TIMEOUT_SECONDS = 5.0
+from mindie_agent.core.sqlite import SqlitePolicy, open_database
+from mindie_agent.sim.schema.json_wire import PlainJsonValue
 
 
 @dataclass(frozen=True)
@@ -40,7 +45,7 @@ class PrimitiveKey:
     document: str
 
     @classmethod
-    def from_mapping(cls, value: Mapping[str, Any]) -> PrimitiveKey:
+    def from_mapping(cls, value: Mapping[str, PlainJsonValue]) -> PrimitiveKey:
         required = {"hardware", "implementation", "kernel", "dtype", "shape", "scope"}
         missing = required - value.keys()
         if missing:
@@ -51,9 +56,6 @@ class PrimitiveKey:
     def digest(self) -> str:
         return hashlib.sha256(self.document.encode()).hexdigest()
 
-    def to_dict(self) -> dict[str, Any]:
-        return json.loads(self.document)
-
 
 @dataclass(frozen=True)
 class PrimitiveTiming:
@@ -63,7 +65,7 @@ class PrimitiveTiming:
     maximum_ms: float
     sources: tuple[str, ...]
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, PlainJsonValue]:
         return {
             "duration_ms": self.duration_ms,
             "trials": self.trials,
@@ -78,21 +80,29 @@ class PrimitiveTiming:
 class PrimitiveStore:
     """A small exact-condition store; context management owns its connection."""
 
-    def __init__(self, path: str | Path, *, writable: bool = False):
-        self.writable = writable
-        if str(path) == ":memory:":
-            self.connection = sqlite3.connect(":memory:", timeout=_SQLITE_BUSY_TIMEOUT_SECONDS)
-            self.writable = True
-        elif writable:
-            self.connection = sqlite3.connect(str(path), timeout=_SQLITE_BUSY_TIMEOUT_SECONDS)
-        else:
-            uri = Path(path).expanduser().resolve().as_uri() + "?mode=ro"
-            self.connection = sqlite3.connect(uri, uri=True, timeout=_SQLITE_BUSY_TIMEOUT_SECONDS)
-        self.connection.row_factory = sqlite3.Row
-        self.connection.execute("PRAGMA busy_timeout=5000")
+    def __init__(self, path: str | Path, *, writable: bool = False) -> None:
+        ephemeral = str(path) == ":memory:"
+        self.writable = writable or ephemeral
         self._cache: OrderedDict[str, PrimitiveTiming | None] = OrderedDict()
+        with ExitStack() as resources:
+            db_path = Path(path).expanduser()
+            if ephemeral:
+                directory = resources.enter_context(TemporaryDirectory(prefix="mindie-primitive-"))
+                db_path = Path(directory) / "primitives.sqlite"
+            connection = open_database(db_path, policy=SqlitePolicy(readonly=not self.writable))
+            if connection is None:
+                raise sqlite3.OperationalError(f"primitive_store_missing:{db_path}")
+            resources.callback(connection.close)
+            self.connection = connection
+            self.connection.row_factory = sqlite3.Row
+            self._initialize()
+            self._resources = resources.pop_all()
+
+    def _initialize(self) -> None:
         if self.writable:
-            self.connection.execute("PRAGMA journal_mode=WAL")
+            mode: tuple[str] | None = self.connection.execute("PRAGMA journal_mode").fetchone()
+            if mode is None or str(mode[0]).lower() != "wal":
+                raise sqlite3.OperationalError(f"primitive_store_wal_required:{mode[0] if mode is not None else None}")
             self.connection.execute("""
                 CREATE TABLE IF NOT EXISTS primitive_samples (
                     condition TEXT NOT NULL,
@@ -105,7 +115,6 @@ class PrimitiveStore:
                     PRIMARY KEY (condition, run_id, repeat_index, split)
                 )
             """)
-            self.connection.commit()
         else:
             # Validate the public store contract once, before any simulation.
             self.connection.execute("SELECT condition FROM primitive_samples LIMIT 0")
@@ -113,11 +122,11 @@ class PrimitiveStore:
     def __enter__(self) -> PrimitiveStore:
         return self
 
-    def __exit__(self, *_: Any) -> None:
+    def __exit__(self, *_: type[BaseException] | BaseException | TracebackType | None) -> None:
         self.close()
 
     def close(self) -> None:
-        self.connection.close()
+        self._resources.close()
 
     def record(
         self, key: PrimitiveKey, *, duration_ms: float, run_id: str,
@@ -135,7 +144,7 @@ class PrimitiveStore:
             key.digest, key.document, run_id, repeat_index,
             float(duration_ms), source, split,
         )
-        existing = self.connection.execute(
+        existing: tuple[str, str, str, int, float, str, str] | None = self.connection.execute(
             "SELECT * FROM primitive_samples "
             "WHERE condition=? AND run_id=? AND repeat_index=? AND split=?",
             (key.digest, run_id, repeat_index, split),
@@ -155,7 +164,7 @@ class PrimitiveStore:
             return self._cache[digest]
         # LIMIT applies to observations at one condition, not the whole store.
         # Excessive repeats are a data issue, not a reason to silently truncate.
-        rows = self.connection.execute(
+        rows: list[sqlite3.Row] = self.connection.execute(
             "SELECT run_id,duration_ms,source FROM primitive_samples "
             "WHERE condition=? AND split='train' ORDER BY run_id,repeat_index LIMIT 10001",
             (digest,),
@@ -164,23 +173,31 @@ class PrimitiveStore:
             raise ValueError(f"primitive_condition_repeat_limit:{digest}")
         grouped: dict[str, list[float]] = {}
         for row in rows:
-            grouped.setdefault(row["run_id"], []).append(float(row["duration_ms"]))
+            run_id: str = row["run_id"]
+            duration_ms: float = row["duration_ms"]
+            grouped.setdefault(run_id, []).append(float(duration_ms))
         medians = [statistics.median(values) for values in grouped.values()]
+
+        def sources() -> Iterator[str]:
+            for row in rows:
+                source: str = row["source"]
+                yield str(source)
+
         result = None if not medians else PrimitiveTiming(
             duration_ms=statistics.median(medians),
             trials=len(medians), minimum_ms=min(medians), maximum_ms=max(medians),
-            sources=tuple(sorted({str(row["source"]) for row in rows})),
+            sources=tuple(sorted(set(sources()))),
         )
         self._cache[digest] = result
         if len(self._cache) > 1024:
             self._cache.popitem(last=False)
         return result
 
-    def inventory(self) -> dict[str, Any]:
-        rows = self.connection.execute(
+    def inventory(self) -> dict[str, dict[str, int]]:
+        rows: Iterator[tuple[str, int, int]] = iter(self.connection.execute(
             "SELECT split,COUNT(*),COUNT(DISTINCT condition) "
             "FROM primitive_samples GROUP BY split",
-        )
+        ))
         return {
             split: {"repeats": repeats, "conditions": conditions}
             for split, repeats, conditions in rows

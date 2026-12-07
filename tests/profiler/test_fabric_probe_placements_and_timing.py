@@ -18,11 +18,11 @@
   clean affine ``(h, f)`` route fit.
 
 [Invariants]
-  * No NPU or HCCL rank is created; the emitted script runs against fakes.
+  * Live tests execute the emitted script on Ascend NPU streams and HCCL ranks.
   * Split matrices conserve elements and satisfy ``recv_r[s] = send_s[r]``.
 
 [Timeouts & Locks]
-  Pure in-memory work and one bounded ``exec`` of the generated script.
+  CPU plan checks and bounded live probe subprocesses.
 
 [Side-Effect Policy]
   Writes only pytest ``tmp_path`` files.
@@ -30,14 +30,19 @@
 
 from __future__ import annotations
 
+import ast
 import json
-import types
+import os
+import time
+from textwrap import dedent
 
 import pytest
-
+from fabric_probe_harness import run_ranks, run_torchrun
+from mindie_agent.cli import main
 from mindie_agent.profiler.bench import fabric_probe as probe
 from mindie_agent.profiler.bench.fabric_probe_fit import fit_calibrated_fabric_profile
 from mindie_agent.profiler.sources.events import ProfilerUsageError
+from temp_workspaces import release_temp_workspace
 
 
 def _script_namespace(plan):
@@ -45,6 +50,32 @@ def _script_namespace(plan):
     namespace: dict[str, object] = {"__name__": "fabric_probe_contract"}
     exec(compile(script, "<probe>", "exec"), namespace)
     return namespace
+
+
+@pytest.mark.parametrize(("first", "second"), [("--script", "--output"), ("--plan", "--emit-bench-plan")])
+def test_fabric_probe_rejects_colliding_destinations(tmp_path, capsys, first, second):
+    output = tmp_path / "export"
+    assert main(["profiler", "fabric-probe", "--world-size", "2", "--dry-run", "--json",
+                 first, str(output), second, str(output)]) == 2
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["error_code"] == "INVALID_ARGUMENTS"
+    assert receipt["submission"] == "not_sent"
+    assert "destinations must be distinct" in receipt["message"]
+    assert not output.exists()
+
+
+@pytest.mark.parametrize(("dimensions", "field"), [
+    (("--world-size", "0"), "world_size"),
+    (("--world-size", "2", "--ranks-per-node", "0"), "ranks_per_node"),
+])
+def test_fabric_probe_rejects_zero_placement_dimensions(tmp_path, capsys, dimensions, field):
+    output = tmp_path / "plan.json"
+    assert main(["profiler", "fabric-probe", *dimensions, "--dry-run", "--json", "--plan", str(output)]) == 2
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["error_code"] == "INVALID_ARGUMENTS"
+    assert receipt["submission"] == "not_sent"
+    assert receipt["message"].startswith(f"{field} must be an integer")
+    assert not output.exists()
 
 
 def test_placement_presets_cover_sio_hccs_sw_ring_and_superpod():
@@ -204,191 +235,138 @@ def test_skew_moves_half_of_one_peer_allotment():
     assert sum(skewed) == 100
 
 
-def test_script_never_probes_device_count_and_binds_local_rank_first(tmp_path):
-    plan = probe.build_fabric_probe_plan(world_size=2, ranks_per_node=2,
-                                         sizes=[4096], ops=["all_reduce"],
-                                         topology={"tiers": [
-                                             {"tier": "intra_node_hccs",
-                                              "ranks": [0, 1]}]},
-                                         warmup=1, iterations=2)
-    namespace = _script_namespace(plan)
-    assert "torch.npu.device_count" not in probe.emit_fabric_probe_script(plan)["script"]
-    calls: list[str] = []
-
-    class FakeNpu:
-        Event = None
-
-        def set_device(self, ordinal):
-            calls.append(f"set_device:{ordinal}")
-
-        def device_count(self):  # pragma: no cover - must never be called
-            calls.append("device_count")
-            return 2
-
-        def synchronize(self):
-            calls.append("synchronize")
-
-    torch = types.ModuleType("torch")
-    torch.npu = FakeNpu()
-    torch_npu = types.ModuleType("torch_npu")
-
-    def _stop(**_kwargs):
-        calls.append("init_process_group")
-        raise RuntimeError("stop after the bind")
-
-    distributed = types.ModuleType("torch.distributed")
-    distributed.init_process_group = _stop
-    torch.distributed = distributed
-    import sys
-
-    saved = {name: sys.modules.get(name) for name in
-             ("torch", "torch_npu", "torch.distributed")}
-    sys.modules.update({"torch": torch, "torch_npu": torch_npu,
-                        "torch.distributed": distributed})
-    try:
-        monkey = pytest.MonkeyPatch()
-        monkey.setenv("LOCAL_RANK", "1")
-        monkey.setenv("RANK", "1")
-        monkey.setenv("WORLD_SIZE", "2")
-        try:
-            code = namespace["main"](["--output", str(tmp_path / "out.jsonl"),
-                                      "--abort-file", str(tmp_path / "abort.json")])
-        finally:
-            monkey.undo()
-    finally:
-        for name, module in saved.items():
-            if module is None:
-                sys.modules.pop(name, None)
-            else:
-                sys.modules[name] = module
-    assert code == 3  # the injected init failure is reported, not raised
-    assert calls[0] == "set_device:1"
-    assert "device_count" not in calls
+_TWO_DIES = pytest.mark.skipif(
+    os.environ.get("ASCEND_RT_VISIBLE_DEVICES") != "5,6",
+    reason="HCCL rank tests require live A5 dies 5 and 6",
+)
 
 
-def test_physical_die_allowlist_is_fail_closed_in_the_script():
-    plan = probe.build_fabric_probe_plan(
+@pytest.fixture
+def live_torch():
+    assert os.environ["ASCEND_RT_VISIBLE_DEVICES"] in {"5", "5,6"}
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("torch_npu")
+    torch.npu.set_device(0)
+    yield torch
+    torch.npu.synchronize()
+
+
+def _two_rank_plan(**kwargs):
+    return probe.build_fabric_probe_plan(
         world_size=2, ranks_per_node=2, sizes=[4096], ops=["all_reduce"],
         topology={"tiers": [{"tier": "intra_node_hccs", "ranks": [0, 1]}]},
-        warmup=1, iterations=2)
-    plan["allowed_phy_ids"] = [12, 13]
-    namespace = _script_namespace(plan)
+        warmup=1, iterations=2, **kwargs,
+    )
+
+
+def test_emitted_script_places_local_rank_bind_before_collectives():
+    plan = _two_rank_plan()
+    tree = ast.parse(probe.emit_fabric_probe_script(plan)["script"])
+    main_fn = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main")
+    attributes = [node for node in ast.walk(main_fn) if isinstance(node, ast.Attribute)]
+    assert "device_count" not in {node.attr for node in attributes}
+    bind = next(node for node in ast.walk(main_fn) if isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute) and node.func.attr == "set_device")
+    init = next(node for node in attributes if node.attr == "init_process_group")
+    assert bind.lineno < init.lineno
+    assert len(bind.args) == 1
+    assert isinstance(bind.args[0], ast.Name)
+    assert bind.args[0].id == "local_rank"
+
+
+@pytest.mark.live_npu
+@_TWO_DIES
+def test_script_never_probes_device_count_and_binds_local_rank_first():
+    plan = _two_rank_plan(allowed_phy_ids=[5, 6], duration_s=40)
+    run, results, workspace = run_ranks(plan, live=True, timeout=70)
+    try:
+        assert run.errors == {}
+        assert sorted(results) == [0, 1]
+        rank_records = [records[0] for _, records in results.values()]
+        assert len({record["run_id"] for record in rank_records}) == 1
+        for rank, (code, records) in results.items():
+            assert code == 0, records
+            header = records[0]
+            assert header["rank"] == rank
+            assert header["local_rank"] == rank
+            assert header["physical_die"] == {"physical_id": 5 + rank, "allowed": True}
+            assert any(x.get("op") == "all_reduce" and x.get("validated") for x in records[1:])
+    finally:
+        release_temp_workspace(workspace)
+
+
+def test_physical_die_allowlist_is_fail_closed_in_the_script(monkeypatch):
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "12,13")
+    namespace = _script_namespace(_two_rank_plan(allowed_phy_ids=[12, 13]))
     check = namespace["_check_physical_die"]
-    with pytest.raises(Exception, match="allowed physical ids"):
-        check(0, [12, 13])  # vllm_ascend is absent, so the die is unresolvable
+    with pytest.raises(namespace["ProfilerUsageError"], match="outside the allowed physical ids"):
+        check(2, [12, 13])
     assert check(0, None) == {"physical_id": None, "allowed": None}
 
 
-def test_host_timer_fallback_without_events():
-    plan = probe.build_fabric_probe_plan(world_size=2, ranks_per_node=2,
-                                         sizes=[4096], ops=["all_reduce"],
-                                         topology={"tiers": [
-                                             {"tier": "intra_node_hccs",
-                                              "ranks": [0, 1]}]},
-                                         warmup=1, iterations=2)
-    namespace = _script_namespace(plan)
-    torch = types.SimpleNamespace(npu=types.SimpleNamespace())
+def test_host_timer_fallback_without_events(monkeypatch):
+    monkeypatch.setenv("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
+    torch = pytest.importorskip("torch")
+    namespace = _script_namespace(_two_rank_plan())
     timer = namespace["_new_timer"](torch)
     assert timer["mode"] == "host_fallback"
     host_begin, timed = namespace["_begin"](timer, True)
+    torch.arange(32, device="cpu").sum().item()
     sample = namespace["_finish"](timer, host_begin, timed, True)
     assert timed is False
     assert sample["timing_mode"] == "host_fallback"
-    assert sample["duration_us"] >= 0.0
+    assert sample["duration_us"] > 0.0
+    assert sample["enqueue_us"] is None
+    assert sample["qualified"] is None
 
 
-class FakeEvent:
-    def __init__(self, clock):
-        self.clock = clock
-        self.stamp = None
-
-    def record(self, _stream=None):
-        self.stamp = self.clock.now
-
-    def synchronize(self):
-        return None
-
-    def elapsed_time(self, other):
-        return other.stamp - self.stamp
-
-
-def _device_timer_namespace():
-    namespace = _script_namespace(probe.build_fabric_probe_plan(
-        world_size=2, ranks_per_node=2, sizes=[4096], ops=["all_reduce"],
-        topology={"tiers": [{"tier": "intra_node_hccs", "ranks": [0, 1]}]},
-        warmup=1, iterations=2))
-    return namespace
-
-
-def test_device_timer_blocks_the_measured_stream_and_qualifies_enqueue():
-    namespace = _device_timer_namespace()
-    clock = types.SimpleNamespace(now=0.0)
-
-    class Stream:
-        def __init__(self):
-            self.waits = 0
-
-        def wait_event(self, _event):
-            self.waits += 1
-
-    class Npu:
-        def __init__(self):
-            self.current = Stream()
-            self.blocker = Stream()
-
-        def Event(self, enable_timing=False):
-            return FakeEvent(clock)
-
-        def Stream(self):
-            return self.blocker
-
-        def current_stream(self):
-            return self.current
-
-    torch = types.SimpleNamespace(npu=Npu())
+def _calibrated_device_timer(torch, namespace):
     timer = namespace["_new_timer"](torch)
     assert timer["mode"] == "device_event"
-    namespace["_calibrate_blocker"](torch, timer) if False else None
-    timer.update({"unit": lambda: clock.__setattr__("now", clock.now + 0.05),
-                  "unit_ms": 0.05, "repeats": 50, "calibrated": True})
-    begin, timed = namespace["_begin"](timer, True)
-    assert timed is True
-    assert torch.npu.current.waits == 1  # start dependency on the blocker
-    clock.now += 0.02  # the measured call itself
-    sample = namespace["_finish"](timer, begin, timed, True,
-                                  namespace["_blocker_receipt"](timer)["estimated_ms"])
-    assert sample["timing_mode"] == "stream_saturated"
-    assert sample["duration_us"] == pytest.approx(20.0)
-    assert sample["qualified"] is True
+    # Warm the actual blocker before measuring its single-operation device time.
+    namespace["_calibrate_blocker"](torch, timer)
+    return namespace["_calibrate_blocker"](torch, timer)
+
+
+@pytest.mark.live_npu
+def test_device_timer_blocks_the_measured_stream_and_qualifies_enqueue(live_torch):
+    torch = live_torch
+    namespace = _script_namespace(_two_rank_plan())
+    timer = _calibrated_device_timer(torch, namespace)
     receipt = namespace["_blocker_receipt"](timer)
-    assert receipt["estimated_ms"] == pytest.approx(2.5)
+    assert receipt["unit_ms"] > 0
+    assert receipt["repeats"] > 0
+    assert receipt["calibrated"] is True
+    assert receipt["estimated_ms"] == pytest.approx(receipt["unit_ms"] * receipt["repeats"])
+    assert receipt["estimated_ms"] == pytest.approx(probe.BLOCKER_TARGET_MS, rel=0.05)
     assert receipt["target_ms"] == probe.BLOCKER_TARGET_MS
 
-
-def test_device_timer_disqualifies_when_host_enqueue_exceeds_the_blocker():
-    namespace = _device_timer_namespace()
-    clock = types.SimpleNamespace(now=0.0)
-
-    class Npu:
-        def Event(self, enable_timing=False):
-            return FakeEvent(clock)
-
-        def Stream(self):
-            return types.SimpleNamespace(wait_event=lambda _event: None)
-
-        def current_stream(self):
-            return types.SimpleNamespace(wait_event=lambda _event: None)
-
-    timer = namespace["_new_timer"](types.SimpleNamespace(npu=Npu()))
-    timer.update({"unit": lambda: None, "unit_ms": 1.0, "repeats": 1,
-                  "calibrated": True})
+    data = torch.zeros(65536, dtype=torch.float32, device="npu")
+    data.add_(1)
+    torch.npu.synchronize()
     begin, timed = namespace["_begin"](timer, True)
-    import time
+    data.add_(1)
+    sample = namespace["_finish"](timer, begin, timed, True, receipt["estimated_ms"])
+    assert timed is True
+    assert timer["_blocker_blocked"] is True
+    assert sample["timing_mode"] == "stream_saturated"
+    assert sample["duration_us"] > 0.0
+    assert sample["qualified"] is True, sample
+    assert torch.all(data == 2).item()
 
-    time.sleep(0.003)  # 3 ms of host enqueue beyond the 1 ms blocker
-    clock.now += 0.02
-    sample = namespace["_finish"](timer, begin, timed, True, 1.0)
+
+@pytest.mark.live_npu
+def test_device_timer_disqualifies_when_host_enqueue_exceeds_the_blocker(live_torch):
+    namespace = _script_namespace(_two_rank_plan())
+    timer = _calibrated_device_timer(live_torch, namespace)
+    ms = namespace["_blocker_receipt"](timer)["estimated_ms"]
+    assert timer["calibrated"] is True
+    begin, timed = namespace["_begin"](timer, True)
+    time.sleep(max(0.05, 2 * ms / 1000))
+    sample = namespace["_finish"](timer, begin, timed, True, ms)
+    assert sample["enqueue_us"] > ms * 1000
     assert sample["qualified"] is False
+    assert sample["underrun"] is True
     assert sample["timing_mode"] == "stream_saturated"
 
 
@@ -538,52 +516,71 @@ def test_plan_and_cli_carry_the_physical_die_allowlist(capsys):
     assert payload["allowed_phy_ids"] == [12, 13, 14, 15]
 
 
-class _FakeBuffer:
-    def __init__(self, elements):
-        self._elements = elements
+@pytest.mark.live_npu
+@_TWO_DIES
+def test_call_once_all_to_all_v_sends_unequal_splits_and_waits(tmp_path):
+    script = tmp_path / "probe.py"
+    script.write_text(probe.emit_fabric_probe_script(_two_rank_plan())["script"], encoding="utf-8")
+    worker = tmp_path / "split_worker.py"
+    worker.write_text(dedent("""
+        import datetime
+        import json
+        import os
+        import runpy
+        import sys
+        from pathlib import Path
 
-    def numel(self):
-        return self._elements
+        import torch
+        import torch_npu
+        import torch.distributed as dist
 
+        rank = int(os.environ["RANK"])
+        torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
+        dist.init_process_group("hccl", timeout=datetime.timedelta(seconds=35))
+        try:
+            namespace = runpy.run_path("probe.py")
+            payload, output = namespace["_buffers"](torch, 4096, 2, "all_to_all_v", rank)
+            payload.copy_(torch.arange(1024, dtype=torch.float32, device="npu") + rank * 1024)
+            waits = []
 
-class _FakeWork:
-    def __init__(self):
-        self.waited = 0
+            def record_wait(frame, event, result):
+                if event == "return" and frame.f_code is namespace["_wait_work"].__code__:
+                    work = frame.f_locals["work"]
+                    waits.append({
+                        "distributed_work": isinstance(work, dist.Work),
+                        "waited": result,
+                        "wait_bound_to_work": frame.f_locals["waiter"].__self__ is work,
+                    })
 
-    def wait(self):
-        self.waited += 1
+            sys.setprofile(record_wait)
+            try:
+                finished = namespace["_call_once"](
+                    torch, dist, "all_to_all_v", payload, output, dist.group.WORLD,
+                    None, rank, 0, [0, 1], "skew_circulant",
+                )
+            finally:
+                sys.setprofile(None)
+            Path(f"rank-{rank}.json").write_text(json.dumps({
+                "finished": finished, "waits": waits,
+                "input": payload.cpu().tolist(), "output": output.cpu().tolist(),
+            }), encoding="utf-8")
+        finally:
+            dist.destroy_process_group()
+    """), encoding="utf-8")
+    result = run_torchrun(worker, ranks=2, timeout=65)
+    assert result.exit_code == 0, (result.stdout.decode(), result.stderr.decode())
 
-
-class _FakeDist:
-    def __init__(self):
-        self.calls = []
-
-    def all_to_all_single(self, out, buffer, **kwargs):
-        work = _FakeWork()
-        self.calls.append((out, buffer, kwargs, work))
-        return work
-
-
-def test_call_once_all_to_all_v_sends_unequal_splits_and_waits():
-    namespace = _script_namespace(probe.build_fabric_probe_plan(
-        world_size=8, ranks_per_node=8, sizes=[4096], ops=[probe.ALL_TO_ALL_V],
-        warmup=1, iterations=2))
-    dist = _FakeDist()
-    torch = types.SimpleNamespace()
-    output = _FakeBuffer(1024)
-    payload = _FakeBuffer(1024)
-    finished = namespace["_call_once"](
-        torch, dist, probe.ALL_TO_ALL_V, payload, output, "group", None, 0, 0,
-        [0, 1, 2, 3, 4, 5], "skew_circulant")
-    assert finished is True
-    out, buf, kwargs, work = dist.calls[0]
-    assert out is output and buf is payload
-    assert sum(kwargs["input_split_sizes"]) == 1024
-    assert sum(kwargs["output_split_sizes"]) == 1024
-    assert kwargs["input_split_sizes"] == [
-        namespace["_all_to_all_v_send"](0, 6, 1024, "skew_circulant")[peer]
-        for peer in range(6)]
-    assert work.waited == 1
+    # Each sender retains 768 elements and sends 256 to its peer. The output
+    # concatenates segments in source-rank order.
+    first = json.loads((tmp_path / "rank-0.json").read_text(encoding="utf-8"))
+    second = json.loads((tmp_path / "rank-1.json").read_text(encoding="utf-8"))
+    for rank, record in enumerate((first, second)):
+        assert record["finished"] is True
+        assert record["waits"] == [{"distributed_work": True, "waited": True, "wait_bound_to_work": True}]
+        assert record["input"] == list(range(rank * 1024, (rank + 1) * 1024))
+        assert len(record["output"]) == 1024
+    assert first["output"] == [*range(768), *range(1024, 1280)]
+    assert second["output"] == [*range(768, 1024), *range(1280, 2048)]
 
 
 def test_rail_pair_rounds_are_explicit_and_sequential():
@@ -726,58 +723,32 @@ def test_send_recv_repeats_pair_both_ranks_of_the_same_pair():
     assert conditions and conditions[0]["size_count"] == 2
 
 
-def test_device_timer_runs_the_blocker_on_its_private_stream():
-    namespace = _device_timer_namespace()
-    clock = types.SimpleNamespace(now=0.0)
-    units: list[str] = []
-
-    class Stream:
-        def __init__(self, name):
-            self.name = name
-            self.waits = 0
-
-        def wait_event(self, _event):
-            self.waits += 1
-
-    class Context:
-        def __init__(self, npu, stream):
-            self.npu, self.stream = npu, stream
-
-        def __enter__(self):
-            self.npu.active = self.stream
-
-        def __exit__(self, *_exc):
-            self.npu.active = None
-
-    class Npu:
-        def __init__(self):
-            self.current = Stream("measurement")
-            self.blocker = Stream("blocker")
-            self.active = None
-
-        def Event(self, enable_timing=False):
-            return FakeEvent(clock)
-
-        def Stream(self):
-            return self.blocker
-
-        def current_stream(self):
-            return self.current
-
-        def stream(self, target):
-            return Context(self, target)
-
-    npu = Npu()
-    torch = types.SimpleNamespace(npu=npu)
-    timer = namespace["_new_timer"](torch)
+@pytest.mark.live_npu
+def test_device_timer_runs_the_blocker_on_its_private_stream(live_torch):
+    torch = live_torch
+    namespace = _script_namespace(_two_rank_plan())
+    timer = _calibrated_device_timer(torch, namespace)
     assert timer["torch"] is torch
-    timer.update({"unit": lambda: units.append(npu.active.name),
-                  "unit_ms": 0.05, "repeats": 5, "calibrated": True})
-    _begin, timed = namespace["_begin"](timer, True)
+    assert timer["stream"] == torch.npu.current_stream()
+    assert timer["blocker_stream"] != timer["stream"]
+    streams = []
+    actual_unit = timer["unit"]
+
+    def measured_unit():
+        streams.append(torch.npu.current_stream())
+        actual_unit()
+
+    timer["unit"] = measured_unit
+    begin, timed = namespace["_begin"](timer, True)
+    sample = namespace["_finish"](timer, begin, timed, True,
+                                  namespace["_blocker_receipt"](timer)["estimated_ms"])
     assert timed is True
-    assert units == ["blocker"] * 5  # never the measurement stream
-    assert npu.current.waits == 1
-    assert npu.blocker.waits == 0
+    assert streams == [timer["blocker_stream"]] * timer["repeats"]
+    assert streams
+    assert timer["_blocker_blocked"] is True
+    assert timer["blocker_done"].query() is True
+    assert torch.npu.current_stream() == timer["stream"]
+    assert sample["duration_us"] >= 0
 
 
 def test_default_a2_mesh_ten_second_budget_retains_affordable_combinations():
@@ -802,15 +773,8 @@ def test_equal_all_to_all_requires_a_divisible_group_payload():
         "a2_hccs_mesh_2p", "a2_hccs_mesh_4p", "a2_hccs_mesh_8p"}
     namespace = _script_namespace(plan)
 
-    class FakeBuffer:
-        def fill_(self, _value):
-            return self
-
-    torch = types.SimpleNamespace(
-        zeros=lambda _count, **_kwargs: FakeBuffer(), float32="float32")
-    with pytest.raises(namespace["ProfilerUsageError"],
-                       match="must divide group_size"):
-        namespace["_buffers"](torch, 4096, 6, "all_to_all", 0)
+    with pytest.raises(namespace["ProfilerUsageError"], match="must divide group_size"):
+        namespace["_buffers"](None, 4096, 6, "all_to_all", 0)
 
 
 def test_run_identity_and_held_out_split_are_required_for_calibration():
@@ -878,46 +842,44 @@ def test_send_recv_direct_pair_uses_one_rail_not_the_mesh_fanout():
         50.0, rel=1e-6)
 
 
-def test_distinct_default_launch_run_ids_and_uncalibrated_blocker_disqualification():
-    plan_a = probe.build_fabric_probe_plan(
-        world_size=2, ranks_per_node=2, sizes=[4096, 65536], ops=["all_reduce"],
-        topology={"tiers": [{"tier": "intra_node_hccs", "ranks": [0, 1]}]},
-        warmup=1, iterations=2)
-    plan_b = probe.build_fabric_probe_plan(
-        world_size=2, ranks_per_node=2, sizes=[4096, 65536], ops=["all_reduce"],
-        topology={"tiers": [{"tier": "intra_node_hccs", "ranks": [0, 1]}]},
-        warmup=1, iterations=2)
+@pytest.mark.live_npu
+def test_distinct_default_launch_run_ids_and_uncalibrated_blocker_disqualification(
+    live_torch, tmp_path, monkeypatch,
+):
+    def local_plan():
+        return probe.build_fabric_probe_plan(
+            world_size=1, ranks_per_node=1, sizes=[4096], ops=["tensor_copy"],
+            warmup=1, iterations=2, duration_s=20,
+        )
+
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setenv("WORLD_SIZE", "1")
+    monkeypatch.delenv("MINDIE_PROBE_RUN_ID", raising=False)
+    plan_a, plan_b = local_plan(), local_plan()
     assert plan_a == plan_b
-    ns_a = _script_namespace(plan_a)
-    ns_b = _script_namespace(plan_b)
-    # Two launches without --run-id assign distinct execution _RUN_IDs and sample_ids
-    ns_a["_RUN_ID"] = f"{plan_a['plan_id']}-launcha"
-    ns_b["_RUN_ID"] = f"{plan_b['plan_id']}-launchb"
-    sid_a = ns_a["_sample_id"]("intra_node_hccs", "all_reduce", 4096, 0, 0, None, "eager")
-    sid_b = ns_b["_sample_id"]("intra_node_hccs", "all_reduce", 4096, 0, 0, None, "eager")
-    assert sid_a != sid_b
+    run_ids, sample_ids = [], []
+    for label, plan in (("a", plan_a), ("b", plan_b)):
+        namespace = _script_namespace(plan)
+        output = tmp_path / label
+        assert namespace["main"](["--output", str(output)]) == 0
+        path, = tmp_path.glob(f"{label}.rank0.*.jsonl")
+        header, *records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        run_ids.append(header["run_id"])
+        sample_ids.append(next(item["sample_id"] for item in records if "sample_id" in item))
+    assert run_ids[0] != run_ids[1]
+    assert sample_ids[0] != sample_ids[1]
 
-    namespace = _device_timer_namespace()
-    clock = types.SimpleNamespace(now=0.0)
-
-    class Npu:
-        def Event(self, enable_timing=False):
-            return FakeEvent(clock)
-
-        def Stream(self):
-            return types.SimpleNamespace(wait_event=lambda _event: None)
-
-        def current_stream(self):
-            return types.SimpleNamespace(wait_event=lambda _event: None)
-
-    timer = namespace["_new_timer"](types.SimpleNamespace(npu=Npu()))
-    # Measured 1.1ms * 2 = 2.2ms < 95% of 2.5ms -> calibrated=False, 0 blocker calls
-    timer.update({"unit": lambda: None, "unit_ms": 1.1, "repeats": 2, "calibrated": False})
+    namespace = _script_namespace(_two_rank_plan())
+    timer = namespace["_new_timer"](live_torch)
+    assert timer["calibrated"] is False
     begin, timed = namespace["_begin"](timer, True)
-    clock.now += 0.01
-    sample = namespace["_finish"](timer, begin, timed, True, 2.2)
+    sample = namespace["_finish"](timer, begin, timed, True, 0.0)
+    assert timed is True
+    assert timer["_blocker_ran"] is False
     assert sample["timing_mode"] == "stream_saturated"
     assert sample["qualified"] is False
+    assert sample["underrun"] is True
 
 
 def test_fabric_probe_cli_lease_receipt_injects_phy_ids_and_rejects_conflict(tmp_path, capsys):

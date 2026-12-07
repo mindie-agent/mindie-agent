@@ -18,10 +18,93 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
-from typing import Any
+from collections.abc import Iterable, Mapping, Sequence
+from operator import attrgetter
+from typing import Literal, NotRequired, Protocol, TypeAlias, TypedDict, TypeGuard, cast
 
 from .digest import canonical_sha256
+
+TensorShape: TypeAlias = tuple[int, ...]
+TensorShapes: TypeAlias = tuple[TensorShape, ...]
+TensorLane: TypeAlias = tuple[str, ...]
+TensorSlot: TypeAlias = tuple[TensorShape, str | None, str | None]
+TensorSlots: TypeAlias = tuple[TensorSlot, ...]
+NativeTensorContract: TypeAlias = tuple[Literal["native_tensor_abi"], str, TensorSlots, TensorSlots]
+_ContractValue: TypeAlias = str | int | float | bool | None | tuple["_ContractValue", ...]
+ObservedContract: TypeAlias = tuple[str, _ContractValue, *tuple[_ContractValue, ...]]
+
+
+class TensorCapture(Protocol):
+    """Read-only descriptor lanes from a normalized kernel capture."""
+
+    @property
+    def kind(self) -> str: ...
+    @property
+    def input_shapes(self) -> TensorShapes | None: ...
+    @property
+    def output_shapes(self) -> TensorShapes | None: ...
+    @property
+    def input_dtypes(self) -> TensorLane: ...
+    @property
+    def output_dtypes(self) -> TensorLane: ...
+    @property
+    def input_formats(self) -> TensorLane: ...
+    @property
+    def output_formats(self) -> TensorLane: ...
+
+
+class ContractDiagnostic(TypedDict):
+    category: str
+    reason: str
+    detail: str
+    operator_type: NotRequired[str]
+    direction: NotRequired[str]
+    slot: NotRequired[int]
+    slot_counts: NotRequired[dict[str, int]]
+    fields: NotRequired[list[str]]
+    missing_fields: NotRequired[list[str]]
+    unobserved_fields: NotRequired[list[str]]
+    contract_family: NotRequired[str]
+    near_contracts: NotRequired[list[_NearContract]]
+    required_runtime_evidence: NotRequired[list[str]]
+    recorded_slot_counts: NotRequired[dict[str, int]]
+    source_interface_evidence: NotRequired[dict[str, object]]
+    observed_output_slots: NotRequired[int]
+    required_output_slots: NotRequired[int]
+    captured_descriptor: NotRequired[NativeTensorContract]
+
+
+class _NearContract(TypedDict):
+    contract: ObservedContract
+    differing_fields: list[str]
+
+
+ContractProjection: TypeAlias = tuple[ObservedContract | None, ContractDiagnostic | None]
+
+
+def _slot_dtype_layout(slot: TensorSlot) -> tuple[str | None, str | None]:
+    dtype_layout: tuple[str | None, str | None] = slot[1:]
+    return dtype_layout
+
+
+def _optional_capture_field(row: object, field: str, default: object) -> object:
+    """Read a field that may be absent on partial captures."""
+    try:
+        return cast(object, attrgetter(field)(row))
+    except AttributeError:
+        return default
+
+
+def _is_mapping(value: object) -> TypeGuard[Mapping[object, object]]:
+    return isinstance(value, Mapping)
+
+
+def _is_list_or_tuple(value: object) -> TypeGuard[Sequence[object]]:
+    return isinstance(value, (list, tuple))
+
+
+def _is_sequence(value: object) -> TypeGuard[Sequence[object]]:
+    return isinstance(value, Sequence) and not isinstance(value, (str, bytes))
 
 
 class StructureTargetError(ValueError):
@@ -35,7 +118,7 @@ CARRIER_INLINE_LEAF_DEPTH = 1 << CARRIER_INLINE_LEAF_FLOOR
 _SCALAR_TYPES = (str, int, float, bool, type(None))
 
 
-def _snapshot_structure_carrier(value: Any, name: str = "structure metadata", _depth: int = 0) -> Any:
+def _snapshot_structure_carrier(value: object, name: str = "structure metadata", _depth: int = 0) -> object:
     """Copy one carrier into plain str-keyed containers with bounded depth."""
     if _depth > CARRIER_MAX_NESTING_DEPTH:
         raise ProfilerUsageError(f"{name} exceeds container nesting limit")
@@ -44,8 +127,8 @@ def _snapshot_structure_carrier(value: Any, name: str = "structure metadata", _d
         return value
     inline_leaf = _depth < CARRIER_INLINE_LEAF_DEPTH
     if vtype is dict:
-        out = {}
-        for key, item in value.items():
+        out: dict[str, object] = {}
+        for key, item in cast(dict[object, object], value).items():
             if type(key) is not str:
                 raise ProfilerUsageError(f"{name} keys must be plain strings")
             out[key] = (
@@ -54,14 +137,15 @@ def _snapshot_structure_carrier(value: Any, name: str = "structure metadata", _d
             )
         return out
     if vtype is list or vtype is tuple:
+        items = cast(Sequence[object], value)
         if inline_leaf:
             return [
                 item if type(item) in _SCALAR_TYPES
                 else _snapshot_structure_carrier(item, name, _depth + 1)
-                for item in value
+                for item in items
             ]
-        return [_snapshot_structure_carrier(item, name, _depth + 1) for item in value]
-    if isinstance(value, Mapping):
+        return [_snapshot_structure_carrier(item, name, _depth + 1) for item in items]
+    if _is_mapping(value):
         try:
             _ = len(value)
             out = {}
@@ -76,7 +160,7 @@ def _snapshot_structure_carrier(value: Any, name: str = "structure metadata", _d
             raise
         except (TypeError, ValueError, OverflowError) as exc:
             raise ProfilerUsageError(f"invalid {name} mapping protocol") from exc
-    if isinstance(value, (list, tuple)):
+    if _is_list_or_tuple(value):
         try:
             _ = len(value)
             return [_snapshot_structure_carrier(item, name, _depth + 1) for item in value]
@@ -209,7 +293,7 @@ _CANDIDATE_TOKENS = (
 )
 
 
-def infer_subgraph_candidate(observed_kernel_name=None, observed_op_type=None):
+def infer_subgraph_candidate(observed_kernel_name: object = None, observed_op_type: object = None) -> str | None:
     """Infer one canonical semantic family from an observed operator name only."""
     text = " ".join(str(value) for value in (observed_op_type, observed_kernel_name) if value)
     lowered = text.casefold()
@@ -221,11 +305,11 @@ def infer_subgraph_candidate(observed_kernel_name=None, observed_op_type=None):
 
 def build_unmodeled_onboarding_hint(
     *,
-    observed_kernel_name=None,
-    observed_op_type=None,
-    observed_abi_summary=None,
-    inferred_subgraph_candidate=None,
-):
+    observed_kernel_name: object = None,
+    observed_op_type: object = None,
+    observed_abi_summary: object = None,
+    inferred_subgraph_candidate: object = None,
+) -> dict[str, object]:
     """Build the deterministic single-onboarding-point payload for one gap."""
     candidate = inferred_subgraph_candidate
     if candidate is None:
@@ -244,7 +328,7 @@ def build_unmodeled_onboarding_hint(
 
 
 
-def mismatch_diagnostic(contract, declared):
+def mismatch_diagnostic(contract: ObservedContract, declared: Iterable[ObservedContract]) -> ContractDiagnostic:
     """Explain a declared-contract mismatch without proposing a mapping."""
     family = contract[0]
     same_family = [
@@ -267,7 +351,11 @@ def mismatch_diagnostic(contract, declared):
                   if index >= len(contract) or index >= len(other)
                   or contract[index] != other[index]]
         differences.append((fields, other))
-    differences.sort(key=lambda pair: len(pair[0]))
+
+    def field_count(pair: tuple[list[str], ObservedContract]) -> int:
+        return len(pair[0])
+
+    differences.sort(key=field_count)
     best = differences[0][0]
     same_geometry = [fields for fields, other in differences if other[1] == contract[1]]
     precision_fields = {
@@ -465,11 +553,11 @@ DTYPES = {
 _MISSING = {"", "N/A", "NULL", "UNDEFINED", "DT_UNDEFINED"}
 
 
-def _missing_layout(value):
+def _missing_layout(value: object) -> bool:
     return not isinstance(value, str) or value.strip().upper() in _MISSING
 
 
-def _undefined_dtype(value):
+def _undefined_dtype(value: object) -> bool:
     """True only for an explicitly declared undefined dtype.
 
     ``None`` is a present JSON null (an explicit undefined declaration).
@@ -482,25 +570,25 @@ def _undefined_dtype(value):
     return str(value).strip().upper() in {"UNDEFINED", "DT_UNDEFINED", "NULL"}
 
 
-def _undefined_layout(value):
+def _undefined_layout(value: object) -> bool:
     """True only for an explicitly declared undefined layout spelling."""
     if value is None:
         return True
     return str(value).strip().upper() in {"NULL", "UNDEFINED", "DT_UNDEFINED"}
 
 
-def native_contract_issue(row):
+def native_contract_issue(row: TensorCapture) -> ContractDiagnostic | None:
     """Return a concrete missing/unsupported descriptor reason, or None."""
     for direction in ("input", "output"):
-        shapes = getattr(row, f"{direction}_shapes")
+        shapes = row.input_shapes if direction == "input" else row.output_shapes
         if shapes is None or not shapes:
             return {
                 "category": "capture_metadata_missing", "reason": "missing_tensor_metadata",
                 "detail": "Native tensor ABI requires captured input and output descriptors.",
                 "missing_fields": [f"{direction}_shapes"], "operator_type": row.kind,
             }
-        dtypes = getattr(row, f"{direction}_dtypes")
-        formats = getattr(row, f"{direction}_formats")
+        dtypes = row.input_dtypes if direction == "input" else row.output_dtypes
+        formats = row.input_formats if direction == "input" else row.output_formats
         if len(shapes) != len(dtypes) or len(shapes) != len(formats):
             return {
                 "category": "capture_metadata_missing", "reason": "incomplete_native_tensor_slots",
@@ -509,7 +597,7 @@ def native_contract_issue(row):
                     "shapes": len(shapes), "dtypes": len(dtypes), "formats": len(formats)},
                 "operator_type": row.kind,
             }
-        for index, (shape, dtype, layout) in enumerate(zip(shapes, dtypes, formats, strict=False)):
+        for index, (shape, dtype, layout) in enumerate(zip(shapes, dtypes, formats, strict=True)):
             if any(not isinstance(value, int) or value < 0 for value in shape):
                 return {
                     "category": "capture_metadata_missing", "reason": "unknown_tensor_dimensions",
@@ -533,26 +621,28 @@ def native_contract_issue(row):
     return None
 
 
-def native_tensor_contract(row, *, kind=None):
+def native_tensor_contract(row: TensorCapture, *, kind: str | None = None) -> NativeTensorContract | None:
     """Return full native tensor slots; unknown nonempty dtype names stay literal."""
     if native_contract_issue(row) is not None:
         return None
-    sides = []
+    sides: list[TensorSlots] = []
     for direction in ("input", "output"):
-        slots = []
-        for shape, dtype, layout in zip(
-            getattr(row, f"{direction}_shapes"), getattr(row, f"{direction}_dtypes"),
-            getattr(row, f"{direction}_formats"), strict=False,
-        ):
+        shapes = cast(TensorShapes, row.input_shapes if direction == "input" else row.output_shapes)
+        dtypes = row.input_dtypes if direction == "input" else row.output_dtypes
+        formats = row.input_formats if direction == "input" else row.output_formats
+        if not (len(shapes) == len(dtypes) == len(formats)):
+            return None
+        slots: list[TensorSlot] = []
+        for shape, dtype, layout in zip(shapes, dtypes, formats, strict=True):
             empty = (not shape and _undefined_dtype(dtype)
                      and _undefined_layout(layout))
             slots.append((tuple(shape), None if empty else _norm_dtype(dtype),
                           None if empty else layout))
         sides.append(tuple(slots))
-    return ("native_tensor_abi", kind or row.kind, *sides)
+    return ("native_tensor_abi", kind or row.kind, sides[0], sides[1])
 
 
-def native_tensor_diagnostic(row):
+def native_tensor_diagnostic(row: TensorCapture) -> ContractDiagnostic:
     return native_contract_issue(row) or {
         "category": "tensor_contract_available", "reason": "observed_tensor_contract_available",
         "detail": "All captured native tensor slots are preserved; scalar values and dispatch are not.",
@@ -560,7 +650,7 @@ def native_tensor_diagnostic(row):
     }
 
 
-def _norm_dtype(value):
+def _norm_dtype(value: object) -> str | None:
     """Canonical native dtype for a descriptor or signature; preserve unknown literals."""
     if not isinstance(value, str):
         return None
@@ -570,7 +660,48 @@ def _norm_dtype(value):
     return DTYPES.get(text.upper(), DTYPES.get(text.lower().replace("-", "_"), text))
 
 
-def _slot_inputs(slots, direction):
+class _SlotIssue(TypedDict):
+    reason: str
+
+
+class _AbiIssue(TypedDict):
+    slot: str | list[str]
+    reason: str
+    detail: NotRequired[str]
+
+
+_SlotQuality: TypeAlias = Literal["absent", "invalid", "undefined", "missing", "typed_scalar", "tensor"]
+
+
+class _AbiSlot(TypedDict):
+    position: int
+    present: bool
+    shape: list[object] | None
+    dtype: str | None
+    layout: object
+    dtype_present: bool
+    layout_present: bool
+    dtype_raw: NotRequired[object]
+    layout_raw: NotRequired[object]
+    quality: _SlotQuality
+    issues: list[_SlotIssue]
+
+
+class NativeAbiRecord(TypedDict):
+    schema: str
+    status: Literal["candidate", "incomplete", "complete"]
+    native_operator: str | None
+    inputs: list[_AbiSlot]
+    outputs: list[_AbiSlot]
+    slot_count: dict[str, int]
+    issues: list[_AbiIssue]
+    digest: str | None
+    verified: bool
+    declared_digest: str | None
+    computed_digest: str | None
+
+
+def _slot_inputs(slots: Iterable[object] | None, direction: str) -> tuple[list[_AbiSlot], list[_AbiIssue]]:
     """Normalize every original slot without dropping position/presence.
 
     Records retain the original position, presence flags, raw dtype/layout and
@@ -578,13 +709,13 @@ def _slot_inputs(slots, direction):
     never a deleted position.  ``present=false`` is an explicit absent slot;
     explicit undefined, typed-empty scalar and missing fields remain distinct.
     """
-    records, issues = [], []
+    records: list[_AbiSlot] = []
+    issues: list[_AbiIssue] = []
     for index, slot in enumerate(slots or ()):
-        base = {"position": index}
-        if isinstance(slot, Mapping):
+        if _is_mapping(slot):
             if slot.get("present") is False:
                 records.append({
-                    **base, "present": False, "shape": None, "dtype": None,
+                    "position": index, "present": False, "shape": None, "dtype": None,
                     "layout": None, "dtype_present": False,
                     "layout_present": False, "quality": "absent", "issues": [],
                 })
@@ -604,14 +735,13 @@ def _slot_inputs(slots, direction):
                                   if "layout_present" in slot else True)
             else:
                 layout_raw, layout_present = None, False
-        elif (isinstance(slot, Sequence)
-              and not isinstance(slot, (str, bytes)) and len(slot) == 3):
+        elif _is_sequence(slot) and len(slot) == 3:
             shape_present = True
             shape, dtype_raw, layout_raw = slot
             dtype_present = layout_present = True
         else:
             records.append({
-                **base, "present": True, "shape": None, "dtype": None,
+                "position": index, "present": True, "shape": None, "dtype": None,
                 "layout": None, "dtype_present": False,
                 "layout_present": False, "quality": "invalid",
                 "issues": [{"reason": "tensor_slot_not_a_descriptor"}],
@@ -619,25 +749,27 @@ def _slot_inputs(slots, direction):
             issues.append({"slot": f"{direction}[{index}]",
                            "reason": "tensor_slot_not_a_descriptor"})
             continue
-        slot_issues = []
+        slot_issues: list[_SlotIssue] = []
+        normalized_shape: list[object] | None
         if not shape_present:
             slot_issues.append({"reason": "missing_tensor_shape"})
             shape = None
-        if not isinstance(shape, (list, tuple)) or any(
+        if not _is_list_or_tuple(shape) or any(
             not isinstance(value, int) or isinstance(value, bool) or value < 0
             for value in shape
         ):
             slot_issues.append({"reason": "unknown_tensor_dimensions"})
-            shape = list(shape) if isinstance(shape, (list, tuple)) else None
+            normalized_shape = list(shape) if _is_list_or_tuple(shape) else None
         else:
-            shape = [int(value) for value in shape]
+            normalized_shape = [int(value) for value in cast(Sequence[int], shape)]
         dtype = _norm_dtype(dtype_raw)
         if not dtype_present:
             slot_issues.append({"reason": "missing_dtype"})
         if not layout_present:
             slot_issues.append({"reason": "missing_layout"})
+        quality: _SlotQuality
         if not slot_issues:
-            empty = not shape
+            empty = not normalized_shape
             undefined_dtype = _undefined_dtype(dtype_raw)
             undefined_layout = _undefined_layout(layout_raw)
             if empty and undefined_dtype and undefined_layout:
@@ -656,8 +788,8 @@ def _slot_inputs(slots, direction):
                 quality = "tensor" if not slot_issues else "missing"
         else:
             quality = "missing"
-        record = {
-            **base, "present": True, "shape": shape,
+        record: _AbiSlot = {
+            "position": index, "present": True, "shape": normalized_shape,
             "dtype": dtype if dtype_present else None,
             "layout": layout_raw if layout_present else None,
             "dtype_present": dtype_present, "layout_present": layout_present,
@@ -671,7 +803,7 @@ def _slot_inputs(slots, direction):
     return records, issues
 
 
-def _canonical_slot(record):
+def _canonical_slot(record: _AbiSlot) -> dict[str, object]:
     if record.get("quality") == "absent":
         return {"present": False}
     if record.get("quality") == "undefined":
@@ -685,7 +817,13 @@ def _canonical_slot(record):
     }
 
 
-def native_abi_from_slots(native_operator, inputs, outputs, *, strict_operator=True):
+def native_abi_from_slots(
+    native_operator: object,
+    inputs: Iterable[object] | None,
+    outputs: Iterable[object] | None,
+    *,
+    strict_operator: bool = True,
+) -> NativeAbiRecord:
     """Build one lossless, idempotent ABI qualification from ordered slots.
 
     Every supplied slot position/presence is retained even on failure.  Only a
@@ -716,22 +854,21 @@ def native_abi_from_slots(native_operator, inputs, outputs, *, strict_operator=T
             "issues": issues, "digest": None, "verified": False,
             "declared_digest": None, "computed_digest": None,
         }
-    payload = {
+    digest = canonical_sha256({
         "schema": ABI_SCHEMA, "native_operator": operator,
         "inputs": [_canonical_slot(record) for record in in_slots],
         "outputs": [_canonical_slot(record) for record in out_slots],
-    }
-    digest = canonical_sha256(payload)
+    })
     return {
-        **payload, "status": "complete", "inputs": in_slots,
-        "outputs": out_slots,
+        "schema": ABI_SCHEMA, "native_operator": operator,
+        "inputs": in_slots, "outputs": out_slots, "status": "complete",
         "slot_count": {"inputs": len(in_slots), "outputs": len(out_slots)},
-        "digest": f"sha256:{digest}", "verified": True,
+        "issues": issues, "digest": f"sha256:{digest}", "verified": True,
         "declared_digest": None, "computed_digest": f"sha256:{digest}",
     }
 
 
-def native_abi_from_contract(contract, *, strict_operator=True):
+def native_abi_from_contract(contract: object, *, strict_operator: bool = True) -> NativeAbiRecord | None:
     """Build one native ABI from a declared ordered tensor contract.
 
     Captured cohort contracts use ``["native_tensor_abi", operator, inputs,
@@ -741,7 +878,7 @@ def native_abi_from_contract(contract, *, strict_operator=True):
     contract (``["grouped_matrix", ...]`` or ``["slice_copy", ...]``) is not a
     native ABI and returns ``None`` instead of being promoted to one.
     """
-    if not isinstance(contract, (list, tuple)) or len(contract) != 4:
+    if not _is_list_or_tuple(contract) or len(contract) != 4:
         return None
     if str(contract[0] or "") != "native_tensor_abi":
         return None
@@ -749,21 +886,20 @@ def native_abi_from_contract(contract, *, strict_operator=True):
     inputs, outputs = contract[2], contract[3]
     if not isinstance(operator, str) or not operator.strip():
         return None
-    if not isinstance(inputs, (list, tuple)) or not isinstance(
-            outputs, (list, tuple)):
+    if not _is_list_or_tuple(inputs) or not _is_list_or_tuple(outputs):
         return None
     return native_abi_from_slots(operator, inputs, outputs,
                                  strict_operator=strict_operator)
 
 
-def _row_slots(row, direction):
-    shapes = getattr(row, f"{direction}_shapes", None)
-    dtypes = getattr(row, f"{direction}_dtypes", None)
-    formats = getattr(row, f"{direction}_formats", None)
+def _row_slots(row: object, direction: str) -> list[dict[str, object]] | None:
+    shapes = cast(TensorShapes | None, _optional_capture_field(row, f"{direction}_shapes", None))
+    dtypes = cast(TensorLane | None, _optional_capture_field(row, f"{direction}_dtypes", None))
+    formats = cast(TensorLane | None, _optional_capture_field(row, f"{direction}_formats", None))
     if shapes is None:
         return None
     count = max(len(shapes or ()), len(dtypes or ()), len(formats or ()))
-    slots = []
+    slots: list[dict[str, object]] = []
     for index in range(count):
         dtype = dtypes[index] if dtypes is not None and index < len(dtypes) else None
         layout = formats[index] if formats is not None and index < len(formats) else None
@@ -779,14 +915,14 @@ def _row_slots(row, direction):
     return slots
 
 
-def native_abi_record(row, *, kind=None):
+def native_abi_record(row: object, *, kind: str | None = None) -> NativeAbiRecord:
     """Return observed slots preserving every raw position, or a concrete gap.
 
     Local tensor gaps keep all other known slots; they are never collapsed to
     ``inputs=None``.  The original canonical payload for a fully known record
     remains unchanged so previously retained digests stay stable.
     """
-    operator = kind if kind is not None else getattr(row, "kind", None)
+    operator = kind if kind is not None else cast(str | None, _optional_capture_field(row, "kind", None))
     inputs = _row_slots(row, "input")
     outputs = _row_slots(row, "output")
     if inputs is None and outputs is None:
@@ -801,9 +937,10 @@ def native_abi_record(row, *, kind=None):
             "declared_digest": None, "computed_digest": None,
         }
     abi = native_abi_from_slots(operator, inputs or (), outputs or ())
-    issue = native_contract_issue(row)
+    # A partial capture can qualify only after the ordinary row checks.
+    issue = native_contract_issue(cast(TensorCapture, row))
     if issue is not None:
-        extra = {
+        extra: _AbiIssue = {
             "slot": issue.get("missing_fields") or issue.get("direction") or "abi",
             "reason": issue.get("reason", "incomplete_native_tensor_slots"),
         }
@@ -817,9 +954,9 @@ def native_abi_record(row, *, kind=None):
     return abi
 
 
-def native_abi_digest(record):
+def native_abi_digest(record: object) -> str | None:
     """Return a complete verified digest, or ``None`` for gaps/conflicts."""
-    if not isinstance(record, Mapping):
+    if not _is_mapping(record):
         return None
     if record.get("status") != "complete" or not record.get("verified"):
         return None
@@ -827,9 +964,9 @@ def native_abi_digest(record):
     return digest if isinstance(digest, str) and digest.startswith("sha256:") else None
 
 
-def native_abi_identity(record):
+def native_abi_identity(record: object) -> dict[str, str] | None:
     """Return only the operator and content hash used for exact pairing."""
-    if not isinstance(record, Mapping):
+    if not _is_mapping(record):
         return None
     digest = native_abi_digest(record)
     operator = record.get("native_operator")
@@ -838,18 +975,36 @@ def native_abi_identity(record):
     return {"native_operator": operator, "native_abi_sha256": digest}
 
 
+_StructureRecord: TypeAlias = Mapping[str, object]
+
+
+class _StructureClassification(TypedDict):
+    basis: str
+    common: dict[str, object]
+    occurrence_binding_implied: bool
+
+
 class StructureTargets:
-    def __init__(self, nodes, subgraphs, native_calls=None, *, _validated: bool = False):
+    def __init__(
+        self,
+        nodes: Mapping[str, _StructureRecord],
+        subgraphs: Iterable[_StructureRecord],
+        native_calls: object = None,
+        *,
+        _validated: bool = False,
+    ) -> None:
         if not _validated:
-            nodes = _snapshot_structure_carrier(nodes, "structure nodes")
-            subgraphs = _snapshot_structure_carrier(subgraphs, "structure subgraphs")
+            nodes = cast(Mapping[str, _StructureRecord],
+                         _snapshot_structure_carrier(nodes, "structure nodes"))
+            subgraphs = cast(Iterable[_StructureRecord],
+                             _snapshot_structure_carrier(subgraphs, "structure subgraphs"))
             if native_calls is not None:
                 native_calls = _snapshot_structure_carrier(native_calls, "structure native_calls")
         self.nodes = nodes
-        self.subgraphs = {}
+        self.subgraphs: dict[str, _StructureRecord] = {}
         for record in subgraphs:
-            key = record.get("subgraph_id")
-            members = record.get("node_ids", ())
+            key = cast(str | None, record.get("subgraph_id"))
+            members = cast(Sequence[str], record.get("node_ids", ()))
             if not key or key in nodes or key in self.subgraphs:
                 raise ProfilerUsageError(f"structure subgraph_id missing or duplicated: {key}")
             if not members or len(set(members)) != len(members) or any(
@@ -874,26 +1029,24 @@ class StructureTargets:
                 raise ProfilerUsageError(f"subgraph has inconsistent declared layer: {key}")
             self.subgraphs[key] = record
         self.all = {**nodes, **self.subgraphs}
-        self.native_implementations = defaultdict(list)
-        self.native_calls = defaultdict(list)
-        self.native_call_entries = defaultdict(list)
-        self.native_call_kernels = defaultdict(list)
-        self.native_call_observed = defaultdict(list)
-        self.native_call_alias_names = set()
-        self.native_bindings = {}
-        if native_calls is not None and (
-            not isinstance(native_calls, Sequence) or isinstance(native_calls, (str, bytes))
-        ):
+        self.native_implementations: defaultdict[str, list[str]] = defaultdict(list)
+        self.native_calls: defaultdict[str, list[str]] = defaultdict(list)
+        self.native_call_entries: defaultdict[object, list[str]] = defaultdict(list)
+        self.native_call_kernels: defaultdict[object, list[str]] = defaultdict(list)
+        self.native_call_observed: defaultdict[tuple[str, ...], list[str]] = defaultdict(list)
+        self.native_call_alias_names: set[str] = set()
+        self.native_bindings: dict[str, Mapping[object, object]] = {}
+        if native_calls is not None and not _is_sequence(native_calls):
             raise ProfilerUsageError("structure native_calls must be a sequence of mappings")
-        for record in native_calls or ():
-            if not isinstance(record, Mapping):
+        for binding in native_calls or ():
+            if not _is_mapping(binding):
                 raise ProfilerUsageError("structure native_calls entries must be mappings")
-            node_id = record.get("node_id")
+            node_id = binding.get("node_id")
             if not isinstance(node_id, str) or not node_id or node_id not in self.nodes:
                 raise ProfilerUsageError(
                     f"structure native_calls references unknown node_id: {node_id!r}"
                 )
-            call_id = record.get("call_id")
+            call_id = binding.get("call_id")
             if not isinstance(call_id, str) or not call_id:
                 raise ProfilerUsageError(
                     f"structure native_calls entry for {node_id} requires non-empty call_id"
@@ -903,36 +1056,39 @@ class StructureTargets:
                 raise ProfilerUsageError(
                     f"structure native_calls has conflicting bindings for {node_id}"
                 )
-            self.native_bindings[node_id] = record
+            self.native_bindings[node_id] = binding
             if node_id not in self.native_calls[call_id]:
                 self.native_calls[call_id].append(node_id)
-            api = record.get("api")
-            if api is not None and not isinstance(api, Mapping):
+            api = binding.get("api")
+            if api is not None and not _is_mapping(api):
                 raise ProfilerUsageError(f"structure native_calls api must be a mapping: {node_id}")
-            api = api or {}
-            for entry in (api.get("entry"), api.get("aclnn_symbol"), *(api.get("candidates") or ())):
+            api_mapping: Mapping[object, object] = api or {}
+            for entry in (
+                api_mapping.get("entry"), api_mapping.get("aclnn_symbol"),
+                *cast(Iterable[object], api_mapping.get("candidates") or ()),
+            ):
                 if entry and node_id not in self.native_call_entries[entry]:
                     self.native_call_entries[entry].append(node_id)
-            kernels = record.get("kernels", ())
-            if not isinstance(kernels, Sequence) or isinstance(kernels, (str, bytes)):
+            kernels = binding.get("kernels", ())
+            if not _is_sequence(kernels):
                 raise ProfilerUsageError(
                     f"structure native_calls kernels must be a sequence: {node_id}"
                 )
             for kernel in kernels:
-                if not isinstance(kernel, Mapping):
+                if not _is_mapping(kernel):
                     raise ProfilerUsageError(
                         f"structure native_calls kernel entry must be a mapping: {node_id}"
                     )
                 name = kernel.get("name")
                 if name and node_id not in self.native_call_kernels[name]:
                     self.native_call_kernels[name].append(node_id)
-            aliases = record.get("observed_aliases", ())
-            if not isinstance(aliases, Sequence) or isinstance(aliases, (str, bytes)):
+            aliases = binding.get("observed_aliases", ())
+            if not _is_sequence(aliases):
                 raise ProfilerUsageError(
                     f"structure native_calls observed_aliases must be a sequence: {node_id}"
                 )
             for alias in aliases:
-                if not isinstance(alias, Mapping):
+                if not _is_mapping(alias):
                     raise ProfilerUsageError(
                         f"structure native_calls observed_alias must be a mapping: {node_id}"
                     )
@@ -957,29 +1113,30 @@ class StructureTargets:
                     if alias.get(field):
                         self.native_call_alias_names.add(str(alias[field]))
         for key, target in self.all.items():
-            implementation = target.get("implementation") or {}
-            kinds = set(implementation.get("native_kinds", ()))
+            implementation = cast(_StructureRecord | None, target.get("implementation")) or {}
+            kinds = set(cast(Iterable[str], implementation.get("native_kinds", ())))
             if implementation.get("native_kind"):
-                kinds.add(implementation["native_kind"])
+                kinds.add(cast(str, implementation["native_kind"]))
             for kind in sorted(kinds):
                 self.native_implementations[kind].append(key)
-        self._classification = {}
+        self._classification: dict[tuple[str, ...], _StructureClassification] = {}
 
-    def describe_implementation(self, kind, targets):
+    def describe_implementation(self, kind: str, targets: Iterable[str]) -> dict[str, object]:
         """Describe a declared native boundary without claiming a tensor match."""
-        targets = list(dict.fromkeys(targets))
+        unique_targets: dict[str, None] = dict.fromkeys(targets)
+        targets = list(unique_targets)
         node_ids, subgraph_ids = self.split(targets)
         bindings = [self.native_bindings[key] for key in targets if key in self.native_bindings]
         call_ids = {row["call_id"] for row in bindings if row.get("call_id")}
-        native_call = None
+        native_call: dict[str, object] | None = None
         if len(call_ids) == 1:
             row = bindings[0]
-            api = row.get("api") or {}
+            api = cast(_StructureRecord | None, row.get("api")) or {}
             owner_keys = {
                 (
                     str(self.all.get(key, {}).get("replica")),
                     str(self.all.get(key, {}).get("stage")),
-                    (self.native_bindings[key].get("timing_owner") or {}).get("op_id")
+                    (cast(_StructureRecord | None, self.native_bindings[key].get("timing_owner")) or {}).get("op_id")
                     or self.native_bindings[key].get("op_id")
                     or key,
                 )
@@ -992,9 +1149,9 @@ class StructureTargets:
                 "entry": api.get("entry"),
                 "aclnn_symbol": api.get("aclnn_symbol"),
                 "kernels": [
-                    kernel.get("name")
-                    for kernel in row.get("kernels", ())
-                    if isinstance(kernel, dict) and kernel.get("name")
+                    cast(_StructureRecord, kernel).get("name")
+                    for kernel in cast(Iterable[object], row.get("kernels", ()))
+                    if isinstance(kernel, dict) and cast(_StructureRecord, kernel).get("name")
                 ],
                 "evidence": row.get("evidence") or {},
                 "timing_owner": unique_timing_owner,
@@ -1011,10 +1168,10 @@ class StructureTargets:
             "targets_with_contract": sum(
                 self.all[key].get("contract") is not None for key in targets),
             "event_matchable_targets": sum(
-                self.all[key].get("event_matchable", True) for key in targets),
+                cast(int, self.all[key].get("event_matchable", True)) for key in targets),
             "coverage_kinds": sorted({
-                self.all[key].get("coverage", {}).get(
-                    "kind", "declared_node_boundary" if key in self.nodes else "complete_subgraph")
+                cast(str, cast(_StructureRecord, self.all[key].get("coverage", {})).get(
+                    "kind", "declared_node_boundary" if key in self.nodes else "complete_subgraph"))
                 for key in targets
             }),
             "common": self.classify(targets)["common"],
@@ -1023,29 +1180,30 @@ class StructureTargets:
             "occurrence_binding_implied": False,
         }
 
-    def members(self, key):
-        return self.subgraphs[key]["node_ids"] if key in self.subgraphs else [key]
+    def members(self, key: str) -> Sequence[str]:
+        return cast(Sequence[str], self.subgraphs[key]["node_ids"]) if key in self.subgraphs else [key]
 
-    def enclosing_scopes(self, keys, fields):
+    def enclosing_scopes(self, keys: Iterable[str], fields: Sequence[str]) -> set[tuple[object, ...]]:
         """Keep both sides of a cross-block fusion without duplicating an event."""
-        scopes = set()
+        scopes: set[tuple[object, ...]] = set()
         for key in keys:
             for member in self.members(key):
                 node = self.nodes[member]
-                meta = node.get("operator", {}).get("metadata", {})
-                semantic = {**meta.get("semantic_metadata", {}), **meta}
-                owners = [node, *semantic.get("fused_origin_scopes", ())]
+                operator = cast(_StructureRecord, node.get("operator", {}))
+                meta = cast(_StructureRecord, operator.get("metadata", {}))
+                semantic = {**cast(_StructureRecord, meta.get("semantic_metadata", {})), **meta}
+                owners = [node, *cast(Iterable[_StructureRecord], semantic.get("fused_origin_scopes", ()))]
                 for owner in owners:
                     scope = {**owner, "replica": node.get("replica")}
-                    if (scope.get("layer") is not None and scope["layer"] >= 0
+                    if (scope.get("layer") is not None and cast(int, scope["layer"]) >= 0
                             and scope.get(fields[-1]) is not None):
                         scopes.add(tuple(scope.get(field) for field in fields))
         return scopes
 
-    def scope(self, row):
+    def scope(self, row: _StructureRecord) -> set[str]:
         """Expand a declared evidence scope, preserving full fusion containment."""
-        node_ids = row.get("node_ids", ())
-        subgraph_ids = row.get("subgraph_ids", ())
+        node_ids = cast(Sequence[str], row.get("node_ids", ()))
+        subgraph_ids = cast(Sequence[str], row.get("subgraph_ids", ()))
         if not node_ids and not subgraph_ids:
             raise ProfilerUsageError("evidence scope requires node_ids or subgraph_ids")
         if any(key not in self.nodes for key in node_ids) or any(
@@ -1057,30 +1215,30 @@ class StructureTargets:
             members.update(self.members(key))
         return members | {
             key for key, record in self.subgraphs.items()
-            if set(record["node_ids"]) <= members
+            if set(cast(Iterable[str], record["node_ids"])) <= members
         }
 
-    def split(self, keys):
+    def split(self, keys: Iterable[str]) -> tuple[list[str], list[str]]:
         return (
             [key for key in keys if key in self.nodes],
             [key for key in keys if key in self.subgraphs],
         )
 
-    def classify(self, candidates):
+    def classify(self, candidates: Iterable[str]) -> _StructureClassification:
         """Keep only properties shared by every compatible declared target."""
         key = tuple(candidates)
         if key not in self._classification:
             targets = [self.all[item] for item in candidates]
-            common = {}
+            common: dict[str, object] = {}
             for field in ("block", "role"):
                 values = {target.get(field) for target in targets}
                 if len(values) == 1 and None not in values:
                     common[field] = next(iter(values))
-            structure = dict(targets[0].get("structure", {})) if targets else {}
+            structure = dict(cast(_StructureRecord, targets[0].get("structure", {}))) if targets else {}
             structure = {
                 field: value for field, value in structure.items()
                 if value is not None and all(
-                    target.get("structure", {}).get(field) == value for target in targets
+                    cast(_StructureRecord, target.get("structure", {})).get(field) == value for target in targets
                 )
             }
             if structure:
@@ -1097,16 +1255,17 @@ LAYOUT_BODY_TYPES = {"LayerNormV3", "TransposeBatchMatMul"}
 _FLOAT = {"bf16", "fp16", "fp32"}
 
 
-def _issue(kind, reason, detail):
+def _issue(kind: str, reason: str, detail: str) -> ContractDiagnostic:
     return {"category": "contract_support_gap", "reason": reason,
             "detail": detail, "operator_type": kind}
 
 
-def _project(row):
+def _project(row: TensorCapture) -> ContractProjection:
     issue = native_contract_issue(row)
     if issue is not None:
         return None, issue
-    _, kind, inputs, outputs = native_tensor_contract(row)
+    # The same lanes have just passed native_contract_issue.
+    _, kind, inputs, outputs = cast(NativeTensorContract, native_tensor_contract(row))
     if kind == "LayerNormV3":
         if len(inputs) != 3 or len(outputs) != 3:
             return None, _issue(kind, "unsupported_native_tensor_slots",
@@ -1116,8 +1275,8 @@ def _project(row):
                 or x[1] not in _FLOAT or x[2] != "ND"
                 or gamma[0] != (x[0][-1],) or gamma != beta
                 or gamma[1] not in {x[1], "fp32"} or gamma[2] != "ND" or outputs[0] != x
-                or any(slot[0] != (x[0][0], 1) or slot[1:] != gamma[1:]
-                       for slot in outputs[1:])):
+                or any(slot[0] != (x[0][0], 1) or _slot_dtype_layout(slot) != _slot_dtype_layout(gamma)
+                       for slot in (outputs[1], outputs[2]))):
             return None, _issue(kind, "unsupported_layernorm_geometry",
                                 "Verified LayerNorm has ND rows, matching affine channels, "
                                 "a primary result and mean/rstd in the affine dtype per row.")
@@ -1125,10 +1284,10 @@ def _project(row):
     if len(inputs) != 2 or len(outputs) != 1:
         return None, _issue(kind, "unsupported_native_tensor_slots",
                             "The retained TransposeBatchMatMul boundary has two inputs and one output.")
-    x, weight = inputs
+    x, weight = inputs[0], inputs[1]
     y = outputs[0]
     if (x[1] not in _FLOAT or any(
-            len(slot[0]) != 3 or min(slot[0]) <= 0 or slot[1:] != (x[1], "ND")
+            len(slot[0]) != 3 or min(slot[0]) <= 0 or _slot_dtype_layout(slot) != (x[1], "ND")
             for slot in (x, weight, y))):
         return None, _issue(kind, "unsupported_batch_matrix_geometry",
                             "The supported projection needs rank-three ND inputs and output of the same floating dtype.")
@@ -1144,21 +1303,22 @@ def _project(row):
             x[1], weight[1], y[1]), None
 
 
-def observed_layout_contract(row):
+def observed_layout_contract(row: TensorCapture) -> ObservedContract | None:
     return _project(row)[0] if row.kind in LAYOUT_BODY_TYPES else None
 
 
-def layout_contract_diagnostic(row):
+def layout_contract_diagnostic(row: TensorCapture) -> ContractDiagnostic:
     contract, issue = _project(row)
     if issue is not None:
         return issue
+    projected = cast(ObservedContract, contract)
     return {"category": "supported_contract", "reason": "native_active_projection",
             "detail": "Native tensor descriptors support the declared partial comparison domain.",
-            "operator_type": row.kind, "contract_family": contract[0]}
+            "operator_type": row.kind, "contract_family": projected[0]}
 
 
-def layout_contract_scope(row):
-    scope = {
+def layout_contract_scope(row: TensorCapture) -> dict[str, object]:
+    scope: dict[str, object] = {
         "comparison_scope": ("active_primary_normalization_descriptors"
                              if row.kind == "LayerNormV3" else "canonical_batch_matrix_geometry"),
         "unobserved_fields": ["epsilon", "tensor_values", "module_or_layer_identity"]

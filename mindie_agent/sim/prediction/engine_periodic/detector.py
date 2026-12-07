@@ -22,32 +22,36 @@ import math
 import time
 from collections.abc import Hashable, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import TypedDict, TypeVar
 
 from .frontier import (
+    _ADDITIVE_COUNTERS,
+    Cursor,
     CycleCorrespondence,
     CycleSkip,
     IntervalDelta,
     RunCorrespondence,
     SettledFrontier,
     WindowTile,
-    _ADDITIVE_COUNTERS,
     _advance_periodic_clock,
     _state_difference,
     _state_equal,
 )
-from .interner import CanonicalState, _DEFAULT_INTERNER, metrics
+from .interner import _DEFAULT_INTERNER, CanonicalState, TemplateRef, metrics
 from .snapshots import (
-    PeriodicContractError,
     _ULP_SLOP,
+    FrozenNode,
+    PeriodicContractError,
     _clock_rel_tol,
     _measure_retained,
     _numeric_close,
     _require_float,
     _require_int,
+    _require_run_id,
     _structural_equal,
 )
 
+_CounterKey = TypeVar("_CounterKey")
 
 _DEFAULT_HISTORY_BYTES = 8 * 1024 * 1024
 _FRAME_OVERHEAD = 128
@@ -63,10 +67,10 @@ class _HistoryFrame:
 
     now: float
     epoch: Hashable
-    cursors: tuple
+    cursors: tuple[Cursor, ...]
     sequence: int
     _canonical: CanonicalState | None
-    _raw_snapshot: tuple | None
+    _raw_snapshot: FrozenNode | None
     _state_form: str
     retained_bytes: int
 
@@ -115,13 +119,11 @@ def _interval_retained_bytes(
     if seen is None:
         seen = set()
     owned = _INTERVAL_OVERHEAD
-    for name in (
-        "issued_retired_by_run",
-        *_ADDITIVE_COUNTERS,
-        "per_unit_peaks",
-        "clock_steps",
-    ):
-        owned += _measure_retained(getattr(interval, name), seen=seen)
+    owned += _measure_retained(interval.issued_retired_by_run, seen=seen)
+    for name in _ADDITIVE_COUNTERS:
+        owned += _measure_retained(interval._additive_counter(name), seen=seen)
+    owned += _measure_retained(interval.per_unit_peaks, seen=seen)
+    owned += _measure_retained(interval.clock_steps, seen=seen)
     return owned
 
 
@@ -135,11 +137,42 @@ class _Observation:
 @dataclass(frozen=True)
 class _CycleEvidence:
     period: float
-    tile_strides: Mapping
-    retired_strides: Mapping
+    tile_strides: Mapping[Hashable, int]
+    retired_strides: Mapping[Hashable, int]
     seq_stride: int
     delta: IntervalDelta
     clock_scale: float = 0.0
+
+
+@dataclass(slots=True)
+class _RetainedTemplate:
+    template: TemplateRef
+    observations: int
+
+
+class _DetectorCounters(TypedDict):
+    observations: int
+    skips: int
+    skipped_cycles: int
+    candidate_lags: int
+    fast_state_compares: int
+    exact_state_compares: int
+    self_s: float
+    rejections: dict[str, int]
+
+
+class _DetectorStats(_DetectorCounters):
+    observations_in_history: int
+    history_bytes: int
+    history_bytes_limit: int
+    history_templates: int
+    last_rejection: str
+    interner: dict[str, int]
+    state_metrics: dict[str, int]
+    helper_self_s: float
+    frames: int
+    candidate_count: int
+    rejection_reasons: dict[str, int]
 
 
 class CycleDetector:
@@ -173,14 +206,14 @@ class CycleDetector:
             "history_bytes_limit", history_bytes_limit, minimum=1)
         self._observations: list[_Observation] = []
         self._history_bytes = 0
-        self._history_templates: dict[int, list] = {}
+        self._history_templates: dict[int, _RetainedTemplate] = {}
         self._last_rejection = "initial"
         self._last_difference: str | None = None
         self._last_difference_pair: tuple[_HistoryFrame, _HistoryFrame] | None = None
         self._last_skip: CycleSkip | None = None
         self.observations_seen = 0
         self.skips_returned = 0
-        self._stats = {
+        self._stats: _DetectorCounters = {
             "observations": 0,
             "skips": 0,
             "skipped_cycles": 0,
@@ -221,35 +254,35 @@ class CycleDetector:
         counts = self._stats["rejections"]
         counts[reason] = counts.get(reason, 0) + 1
 
-    def stats(self) -> dict:
+    def stats(self) -> _DetectorStats:
         """Return bounded detector counters and structural-cache evidence."""
-        result = dict(self._stats)
-        result["rejections"] = dict(self._stats["rejections"])
-        result["observations_in_history"] = len(self._observations)
-        result["history_bytes"] = self._history_bytes
-        result["history_bytes_limit"] = self.history_bytes_limit
-        result["history_templates"] = len(self._history_templates)
-        result["last_rejection"] = self._last_rejection
-        result["interner"] = _DEFAULT_INTERNER.stats()
-        result["state_metrics"] = metrics()
-        result["helper_self_s"] = result["self_s"]
-        result["frames"] = result["observations"]
-        result["candidate_count"] = result["candidate_lags"]
-        result["rejection_reasons"] = dict(self._stats["rejections"])
-        return result
+        return {
+            **self._stats,
+            "rejections": dict(self._stats["rejections"]),
+            "observations_in_history": len(self._observations),
+            "history_bytes": self._history_bytes,
+            "history_bytes_limit": self.history_bytes_limit,
+            "history_templates": len(self._history_templates),
+            "last_rejection": self._last_rejection,
+            "interner": _DEFAULT_INTERNER.stats(),
+            "state_metrics": metrics(),
+            "helper_self_s": self._stats["self_s"],
+            "frames": self._stats["observations"],
+            "candidate_count": self._stats["candidate_lags"],
+            "rejection_reasons": dict(self._stats["rejections"]),
+        }
 
     def reset_stats(self) -> None:
-        for key in (
-            "observations",
-            "skips",
-            "skipped_cycles",
-            "candidate_lags",
-            "fast_state_compares",
-            "exact_state_compares",
-        ):
-            self._stats[key] = 0
-        self._stats["self_s"] = 0.0
-        self._stats["rejections"] = {}
+        self._stats = {
+            "observations": 0,
+            "skips": 0,
+            "skipped_cycles": 0,
+            "candidate_lags": 0,
+            "fast_state_compares": 0,
+            "exact_state_compares": 0,
+            "self_s": 0.0,
+            "rejections": {},
+        }
 
     def reset(self) -> None:
         """Forget the private history; the next observe becomes a baseline."""
@@ -270,10 +303,10 @@ class CycleDetector:
         key = id(template)
         entry = self._history_templates.get(key)
         if entry is None:
-            self._history_templates[key] = [template, 1, template.retained_bytes]
+            self._history_templates[key] = _RetainedTemplate(template, 1)
             self._history_bytes += template.retained_bytes
         else:
-            entry[1] += 1
+            entry.observations += 1
 
     def _release_template(self, frame: _HistoryFrame) -> None:
         canonical = frame._canonical
@@ -284,9 +317,9 @@ class CycleDetector:
         entry = self._history_templates.get(key)
         if entry is None:
             return
-        entry[1] -= 1
-        if entry[1] <= 0:
-            self._history_bytes -= entry[2]
+        entry.observations -= 1
+        if entry.observations <= 0:
+            self._history_bytes -= entry.template.retained_bytes
             del self._history_templates[key]
 
     def _store_observation(
@@ -434,20 +467,23 @@ class CycleDetector:
             frames = [self._observations[index].frame for index in indices]
             if not all(self._same_class(frames[0], other) for other in frames[1:]):
                 continue
-            spans = [self._aggregate(left, right) for left, right in zip(indices, indices[1:])]
-            if any(span is None for span in spans):
-                continue
-            first = spans[0]
-            if not all(self._evidence_equal(first, span) for span in spans[1:]):
-                continue
-            self._stats["candidate_lags"] += 1
-            return spans[-1]
+            spans: list[_CycleEvidence] = []
+            for left, right in zip(indices, indices[1:], strict=False):
+                span = self._aggregate(left, right)
+                if span is None:
+                    break
+                spans.append(span)
+            else:
+                first = spans[0]
+                if all(self._evidence_equal(first, span) for span in spans[1:]):
+                    self._stats["candidate_lags"] += 1
+                    return spans[-1]
         return None
 
     @staticmethod
     def _same_phase_class(
-        first: SettledFrontier,
-        second: SettledFrontier,
+        first: SettledFrontier | _HistoryFrame,
+        second: SettledFrontier | _HistoryFrame,
     ) -> bool:
         left = {item.run_id: item for item in first.cursors}
         right = {item.run_id: item for item in second.cursors}
@@ -459,7 +495,7 @@ class CycleDetector:
             for run_id in left
         )
 
-    def _same_class(self, first: SettledFrontier, second: SettledFrontier) -> bool:
+    def _same_class(self, first: _HistoryFrame, second: _HistoryFrame) -> bool:
         if first.epoch != second.epoch:
             return False
         left_canonical = first._canonical
@@ -495,11 +531,12 @@ class CycleDetector:
     ) -> _CycleEvidence | None:
         start = self._observations[start_index].frame
         end = self._observations[end_index].frame
-        parts = [self._observations[index].interval for index in range(start_index + 1, end_index + 1)]
-        if any(part is None for part in parts):
-            return None
-        if any(part.crossed_external_or_opaque for part in parts):
-            return None
+        parts: list[IntervalDelta] = []
+        for index in range(start_index + 1, end_index + 1):
+            part = self._observations[index].interval
+            if part is None or part.crossed_external_or_opaque:
+                return None
+            parts.append(part)
         period = end.now - start.now
         if not math.isfinite(period) or period <= 0:
             return None
@@ -540,11 +577,11 @@ class CycleDetector:
         if not any(issued.values()) or seq_stride == 0:
             return None
 
-        counters = {}
+        counters: dict[str, dict[str, float]] = {}
         for field in _ADDITIVE_COUNTERS:
             amounts: dict[str, list[float]] = {}
             for part in parts:
-                for name, amount in getattr(part, field).items():
+                for name, amount in part._additive_counter(field).items():
                     amounts.setdefault(name, []).append(amount)
             counters[field] = {name: math.fsum(values) for name, values in amounts.items()}
         clock_steps = tuple(dt for part in parts for dt in part.clock_steps)
@@ -555,7 +592,7 @@ class CycleDetector:
             slop=max(_ULP_SLOP, len(clock_steps) * 2),
         ):
             return None
-        peaks: dict[Any, float] = {}
+        peaks: dict[Hashable, float] = {}
         for part in parts:
             for key, value in part.per_unit_peaks.items():
                 peaks[key] = max(peaks.get(key, 0.0), value)
@@ -570,7 +607,10 @@ class CycleDetector:
             allocation_grants=sum(part.allocation_grants for part in parts),
             allocation_last_uses=sum(part.allocation_last_uses for part in parts),
             clock_steps=clock_steps,
-            **counters,
+            service_by_resource=counters["service_by_resource"],
+            busy_by_resource=counters["busy_by_resource"],
+            deliveries_by_counter=counters["deliveries_by_counter"],
+            hbm_accounting=counters["hbm_accounting"],
         )
         return _CycleEvidence(
             period=period,
@@ -624,25 +664,32 @@ class CycleDetector:
             return False
         if any(
             not _numeric_close(a, b, clock_scale=clock_scale, slop=step_slop)
-            for a, b in zip(left.clock_steps, right.clock_steps)
+            for a, b in zip(left.clock_steps, right.clock_steps, strict=True)
         ):
             return False
         rel_tol = _clock_rel_tol(
             clock_scale, min(first.period, second.period), slop=step_slop,
         )
-        for field in (*_ADDITIVE_COUNTERS, "per_unit_peaks"):
-            a, b = getattr(left, field), getattr(right, field)
-            use_clock = clock_scale if field == "busy_by_resource" else 0.0
-            use_rel = 0.0 if field == "busy_by_resource" else rel_tol
-            if a.keys() != b.keys() or any(
-                not _numeric_close(
-                    a[key], b[key],
-                    clock_scale=use_clock, rel_tol=use_rel, slop=step_slop,
+        def amounts_equal(
+            a: Mapping[_CounterKey, float], b: Mapping[_CounterKey, float], *,
+            use_clock: float = 0.0, use_rel: float = rel_tol,
+        ) -> bool:
+            return a.keys() == b.keys() and all(
+                _numeric_close(
+                    a[key], b[key], clock_scale=use_clock, rel_tol=use_rel, slop=step_slop,
                 )
                 for key in a
+            )
+
+        for field in _ADDITIVE_COUNTERS:
+            use_clock = clock_scale if field == "busy_by_resource" else 0.0
+            use_rel = 0.0 if field == "busy_by_resource" else rel_tol
+            if not amounts_equal(
+                left._additive_counter(field), right._additive_counter(field),
+                use_clock=use_clock, use_rel=use_rel,
             ):
                 return False
-        return True
+        return amounts_equal(left.per_unit_peaks, right.per_unit_peaks)
 
     @staticmethod
     def _bounded_cycles(
@@ -673,17 +720,18 @@ class CycleDetector:
             cycles = min(cycles, remaining // stride)
         if not math.isfinite(cycles):
             return 0
+        cycle_count = int(cycles)
         steps = evidence.delta.clock_steps
-        if steps and math.isfinite(stop_at) and _advance_periodic_clock(frame.now, steps, cycles) >= stop_at:
-            low, high = 0, cycles
+        if steps and math.isfinite(stop_at) and _advance_periodic_clock(frame.now, steps, cycle_count) >= stop_at:
+            low, high = 0, cycle_count
             while high - low > 1:
                 mid = (low + high) // 2
                 if _advance_periodic_clock(frame.now, steps, mid) < stop_at:
                     low = mid
                 else:
                     high = mid
-            cycles = low
-        return int(cycles)
+            cycle_count = low
+        return cycle_count
 
     @staticmethod
     def _build_skip(
@@ -694,7 +742,10 @@ class CycleDetector:
         runs: list[RunCorrespondence] = []
         window: list[WindowTile] = []
         offsets: dict[Hashable, int] = {}
-        for cursor in sorted(frame.cursors, key=lambda item: item.run_id):
+        def run_key(cursor: Cursor) -> int | str:
+            return _require_run_id(cursor.run_id)
+
+        for cursor in sorted(frame.cursors, key=run_key):
             stride = evidence.tile_strides[cursor.run_id]
             offset = cycles * stride
             offsets[cursor.run_id] = offset

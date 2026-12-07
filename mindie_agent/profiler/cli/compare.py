@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 import sys
 from collections.abc import Sequence
+from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -43,10 +44,14 @@ from mindie_agent.core.io import sha256_file_with_size
 from mindie_agent.core.outcome import ExitCode
 
 from ..analyze.analyze import analyze_profile
+from ..analyze.analyze_windows import NoAutoStepWindows, resolve_auto_step_windows
 from ..analyze.module_trace import build_module_table
-from ..analyze.segment import load_steps_file
-from ..compare.compare import compare_profiles
+from ..analyze.scene_detector import capture_scene
+from ..analyze.segment import RankSource, load_steps_file, resolve_capture
+from ..compare.compare import COMPARISON_AXES, compare_profiles
+from ..compare.compare_evidence import auto_window_basis
 from ..sources.assets import MAX_JSON_INPUT_BYTES
+from ..sources.capture_bundle import read_capture_evidence
 from ..sources.events import ProfilerError, ProfilerUsageError
 from .main import write_json_report
 
@@ -105,6 +110,10 @@ def _parser() -> argparse.ArgumentParser:
                         help="select post-warmup steady native steps for both raw roots")
     parser.add_argument("--full-range", action="store_true",
                         help="analyze each raw root's full captured range")
+    parser.add_argument("--axis", action="append", choices=COMPARISON_AXES, default=[],
+                        help="declare an experimental change (repeatable)")
+    parser.add_argument("--diff-mode", choices=("strict", "quick"), default="strict",
+                        help="quick mode permits missing binding and input-identity evidence")
     parser.add_argument("--output", help="atomically write comparison JSON")
     return parser
 
@@ -114,25 +123,26 @@ def _file_ref(path: str | None) -> dict[str, Any] | None:
         return None
     source = Path(path).expanduser()
     if not source.is_file():
-        return {"path": str(source), "sha256": None, "size_bytes": None}
+        return {"path": source.name, "sha256": None, "size_bytes": None}
     digest, size = sha256_file_with_size(source)
-    return {"path": str(source), "sha256": digest, "size_bytes": size}
+    return {"path": source.name, "sha256": digest, "size_bytes": size}
 
 
 def _input_evidence(args: argparse.Namespace, side: str, report: dict) -> dict[str, Any]:
     """Retain the raw inputs that produced this side of the comparison."""
 
-    summary = getattr(args, f"{side}_summary")
-    root = getattr(args, f"{side}_root")
+    summary = vars(args)[f"{side}_summary"]
+    root = vars(args)[f"{side}_root"]
     identity = report.get("source_identity") if isinstance(report.get("source_identity"), dict) else {}
     sources = identity.get("sources") if isinstance(identity.get("sources"), list) else []
     return {
         "kind": "summary" if summary else "root",
         "summary": _file_ref(summary),
-        "root": str(Path(root).expanduser()) if root else None,
-        "steps_file": _file_ref(getattr(args, f"{side}_steps_file")),
-        "scene_file": _file_ref(getattr(args, f"{side}_scene_file")),
-        "structure_file": _file_ref(getattr(args, f"{side}_structure_file")),
+        "root": Path(root).name if root else None,
+        "capture_evidence": report.get("capture_evidence"),
+        "steps_file": _file_ref(vars(args)[f"{side}_steps_file"]),
+        "scene_file": _file_ref(vars(args)[f"{side}_scene_file"]),
+        "structure_file": _file_ref(vars(args)[f"{side}_structure_file"]),
         "scene": dict(report.get("scene") or {}) if isinstance(report.get("scene"), dict) else {},
         "source_identity": {
             "source_kind": identity.get("source_kind"),
@@ -142,7 +152,7 @@ def _input_evidence(args: argparse.Namespace, side: str, report: dict) -> dict[s
                 {
                     key: item.get(key)
                     for key in (
-                        "rank_id", "kind", "basename", "path", "sha256",
+                        "rank_id", "kind", "basename", "sha256",
                         "size_bytes", "mtime_ns", "schema_version",
                     )
                 }
@@ -160,34 +170,114 @@ def _structure_object(path: str) -> dict:
     return structure
 
 
+def _bound_scene(archived: dict, provided: dict) -> dict:
+    if not isinstance(provided, dict):
+        raise ProfilerUsageError("expected a scene object")
+    for field in archived.keys() & provided.keys():
+        value = provided[field]
+        if value not in (None, "", "unknown") and value != archived[field]:
+            raise ProfilerUsageError(f"scene.{field} disagrees with saved capture evidence")
+    if not archived and not provided:
+        return {}
+    return {**provided, **archived, "scene_source": "provided"}
+
+
+def _selected_scope(sources: Sequence[RankSource], tp: int | None, dp: int | None) -> dict:
+    replicas: dict[int, list[int]] = {}
+    rank_ids: dict[str, list[str]] = {}
+    if tp is not None:
+        for rank in sources:
+            if rank.local_rank is None or (rank.replica is None and dp != 1):
+                continue
+            replica = rank.replica if rank.replica is not None else 0
+            replicas.setdefault(replica, []).append(rank.local_rank)
+            rank_ids.setdefault(str(replica), []).append(rank.rank_id)
+    complete = bool(replicas) and sum(map(len, replicas.values())) == len(sources) and all(
+        sorted(members) == list(range(tp)) for members in replicas.values()
+    )
+    return {"complete_replicas": sorted(replicas) if complete else [],
+            "participant_count": len(sources), "tensor_parallel_degree": tp,
+            "rank_ids_by_replica": rank_ids if complete else {}}
+
+
+def _rank_local_windows(root: str, sources: Sequence[RankSource], timeout_s: float):
+    """Select independently observed windows without pairing inferred step IDs."""
+    by_rank = {}
+    basis_by_rank = {}
+    table_by_rank = {}
+    for source in sources:
+        windows, provenance = resolve_auto_step_windows(root, (source,), timeout_s=timeout_s)
+        by_rank[source.rank_id] = windows[source.rank_id]
+        basis_by_rank[source.rank_id] = auto_window_basis(provenance)
+        if (table := provenance.get("source_table")) is not None:
+            table_by_rank[source.rank_id] = table
+    bases = set(basis_by_rank.values())
+    basis = bases.pop() if len(bases) == 1 else "mixed_rank_local_windows"
+    return by_rank, {"selection_basis": basis, "source_tables": table_by_rank,
+                     "selection_basis_by_rank": basis_by_rank,
+                     "window_scope": "independent_rank_local_windows", "clock_alignment_declared": False}
+
+
 def _read_side(args: argparse.Namespace, side: str) -> dict:
-    summary = getattr(args, f"{side}_summary")
-    steps = getattr(args, f"{side}_steps_file")
-    scene = getattr(args, f"{side}_scene_file")
-    structure_file = getattr(args, f"{side}_structure_file")
+    summary = vars(args)[f"{side}_summary"]
+    steps = vars(args)[f"{side}_steps_file"]
+    scene = vars(args)[f"{side}_scene_file"]
+    structure_file = vars(args)[f"{side}_structure_file"]
+    root = vars(args)[f"{side}_root"]
+    capture = read_capture_evidence(root or summary)
+    archived_scene = capture_scene(capture)
     if summary:
         if steps or scene:
             raise ProfilerUsageError(f"--{side}-summary already contains its step and scene evidence")
         report = _json_object(summary)
+        if archived_scene:
+            report["scene"] = _bound_scene(archived_scene, report.get("scene") or {})
     else:
         if steps and (args.auto_step or args.full_range):
             raise ProfilerUsageError(
                 f"--{side}-steps-file cannot be combined with --auto-step/--full-range")
-        if not steps and not (args.auto_step or args.full_range):
+        if not steps and not (args.auto_step or args.full_range or args.diff_mode == "quick"):
             raise ProfilerUsageError(
                 f"--{side}-root requires --{side}-steps-file, --auto-step, or --full-range")
-        report = analyze_profile(
-            getattr(args, f"{side}_root"),
-            ranks=args.rank,
-            windows=load_steps_file(steps, unit=args.unit) if steps else None,
-            full_range=bool(args.full_range),
-            auto_step=bool(args.auto_step),
-            source=args.source,
-            scene=_json_object(scene) if scene else ({"mode": "auto"} if args.scene == "auto" else None),
-            max_rows=args.max_rows,
-            query_timeout_s=args.query_timeout_s,
-            csv_timeout_s=args.csv_timeout_s,
-        )
+        declared_scene = _bound_scene(archived_scene, _json_object(scene) if scene else {})
+        bundle = resolve_capture(root, ranks=args.rank, source=args.source) if "tp" in args.axis else None
+        windows_by_rank, window_provenance = None, None
+        try:
+            if bundle is not None and args.auto_step:
+                windows_by_rank, window_provenance = _rank_local_windows(root, bundle.ranks, args.query_timeout_s)
+            report = analyze_profile(
+                root, ranks=args.rank, windows_by_rank=windows_by_rank,
+                windows=load_steps_file(steps, unit=args.unit) if steps else None,
+                full_range=bool(args.full_range),
+                auto_step=True if args.auto_step else None,
+                source=args.source,
+                scene=declared_scene or ({"mode": "auto"} if args.scene == "auto" else None),
+                max_rows=args.max_rows,
+                query_timeout_s=args.query_timeout_s,
+                csv_timeout_s=args.csv_timeout_s,
+            )
+        except NoAutoStepWindows as exc:
+            raise ProfilerUsageError(
+                f"--{side}-root: use --{side}-steps-file or --full-range for capture windows"
+            ) from exc
+        if declared_scene:
+            report["scene"] = {**report["scene"], **declared_scene}
+        if args.full_range or steps:
+            report["comparison_window_basis"] = "whole_capture" if args.full_range else "explicit_steps"
+        if window_provenance is not None:
+            report["window_provenance"] = window_provenance
+        if bundle is not None:
+            report["comparison_rank_scope"] = _selected_scope(
+                bundle.ranks, capture.launch.tp if capture.launch else declared_scene.get("tp"),
+                capture.launch.dp if capture.launch else declared_scene.get("dp"),
+            )
+    if capture.references:
+        report["capture_evidence"] = {
+            "capture_id": capture.capture_id, "model_type": capture.model_type,
+            "sources": [asdict(ref) for ref in capture.references],
+            "elapsed_s": capture.elapsed_s, "clock_mhz": capture.clock_mhz,
+            "requests": [asdict(batch) for batch in capture.requests],
+        }
     if structure_file:
         report["structure"] = _structure_object(structure_file)
     return report
@@ -196,23 +286,17 @@ def _read_side(args: argparse.Namespace, side: str) -> dict:
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     positional = list(args.positional_reports or ())
-    if positional:
-        if len(positional) > 2:
-            print("mindie profiler compare: at most two positional reports are accepted",
-                  file=sys.stderr)
-            return int(ExitCode.USAGE_ERROR)
-        for side, value in zip(("baseline", "candidate"), positional, strict=False):
-            if getattr(args, f"{side}_summary") or getattr(args, f"{side}_root"):
-                print(f"mindie profiler compare: positional {value} conflicts with "
-                      f"--{side}-summary/--{side}-root", file=sys.stderr)
-                return int(ExitCode.USAGE_ERROR)
-            setattr(args, f"{side}_summary", value)
-    for side in ("baseline", "candidate"):
-        if not getattr(args, f"{side}_summary") and not getattr(args, f"{side}_root"):
-            print(f"mindie profiler compare: --{side}-summary or --{side}-root is required",
-                  file=sys.stderr)
-            return int(ExitCode.USAGE_ERROR)
     try:
+        if len(positional) > 2:
+            raise ProfilerUsageError("at most two positional reports are accepted")
+        for side, value in zip(("baseline", "candidate")[:len(positional)], positional, strict=True):
+            if vars(args)[f"{side}_summary"] or vars(args)[f"{side}_root"]:
+                raise ProfilerUsageError(
+                    f"positional {value} conflicts with --{side}-summary/--{side}-root")
+            setattr(args, f"{side}_summary", value)
+        for side in ("baseline", "candidate"):
+            if not vars(args)[f"{side}_summary"] and not vars(args)[f"{side}_root"]:
+                raise ProfilerUsageError(f"--{side}-summary or --{side}-root is required")
         baseline = _read_side(args, "baseline")
         candidate = _read_side(args, "candidate")
         auto_scene = bool(
@@ -222,7 +306,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             baseline,
             candidate,
             auto_scene=auto_scene,
+            diff_mode=args.diff_mode,
+            axes=args.axis,
+            require_binding=args.diff_mode == "strict",
+            require_input_identity=args.diff_mode == "strict",
         )
+        result["diff_mode"] = args.diff_mode
         baseline_structure = baseline.get("structure")
         candidate_structure = candidate.get("structure")
         if isinstance(baseline_structure, dict) and isinstance(candidate_structure, dict):
@@ -269,8 +358,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (ProfilerError, OSError, ValueError) as exc:
         print(f"mindie profiler compare: {exc}", file=sys.stderr)
         return int(ExitCode.USAGE_ERROR)
-    if not result.get("comparable"):
-        return int(ExitCode.DOMAIN_GATE_3)
     if result.get("applicability", {}).get("report_integrity") == "failed":
         return int(ExitCode.DOMAIN_GATE_4)
+    if not result.get("comparable"):
+        if args.diff_mode == "quick" and args.axis and result["status"] == "diagnostic_only":
+            return int(ExitCode.OK)
+        return int(ExitCode.DOMAIN_GATE_3)
     return int(ExitCode.OK)

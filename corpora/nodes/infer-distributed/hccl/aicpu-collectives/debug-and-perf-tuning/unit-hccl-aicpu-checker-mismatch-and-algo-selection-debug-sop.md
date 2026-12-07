@@ -8,7 +8,7 @@ tier: L2
 category: sop
 evidence_strength: software_contract
 status: active
-revision: 1
+revision: 2
 conditions:
   accelerator: ascend
   communication_stack: hccl
@@ -30,7 +30,7 @@ triggers:
   - Notify wait deadlock
   - OpExpansion DAG dump
   - slice offset bisect
-  - CheckParams fallback
+  - selector fallback
 provenance:
   source_type: curated_repo
   source_locator: https://gitcode.com/cann/cannbot-skills/blob/f305e200aa4b1e1fed73cd21ff1f083b8df25a1e/communication/hccl-aicpu-debug/SKILL.md
@@ -47,10 +47,10 @@ When a custom or modified HCCL AICPU collective fails functional verification in
 
 ### Class 1: Algorithm Not Selected (Silent Fallback to Baseline)
 
-1. **Symptom**: Performance or trace matches the legacy algorithm despite setting `HCCL_OP_EXPANSION_MODE=AICPU`.
+1. **Symptom**: Performance or trace matches the legacy algorithm despite setting `HCCL_OP_EXPANSION_MODE=AI_CPU` (supported A2/A3 collectives) or `HCCL_OP_EXPANSION_MODE=AICPU_TS` (Ascend 950).
 2. **Diagnostic Action**:
-   - Enable `export ASCEND_GLOBAL_LOG_LEVEL=1` and grep plog for `SelectAlgo` / `CheckParams`.
-   - Verify whether `CheckParams()` rejected the test's `(rankSize, count, dataType, topoType)` tuple (e.g., `count < rankSize` or non-power-of-two `rankSize`), or whether `HCCL_ALGO_CONFIG` overrode the selector.
+   - Enable `export ASCEND_GLOBAL_LOG_LEVEL=1` and inspect plog selector filtering and selected-executor entries (`selector_engine` engine, topology, executor, and operator filtering).
+   - Verify whether selector preconditions rejected the test's `(rankSize, count, dataType, topoType)` tuple (e.g., `count < rankSize` or non-power-of-two `rankSize`), or whether `HCCL_ALGO` / a communicator-level algorithm setting overrode the selector.
 
 ### Class 2: `OpExpansion` Hang / Notify Deadlock
 

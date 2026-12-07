@@ -15,6 +15,7 @@ from __future__ import annotations
 import csv
 from pathlib import Path
 
+from mindie_agent.contracts.cann_op_taxonomy import classify_cann_op
 from mindie_agent.profiler import analyze_profile
 from mindie_agent.profiler.analyze.classify import (
     EVENT_BLOCKS,
@@ -75,3 +76,15 @@ def test_hc_combine_and_foreach_use_norm_without_changing_moe_combine() -> None:
     assert classify_event(name="aclnnForeachCopy").block == "Copy_Layout"
     assert classify_event(name="aclnnForeachAdamW").block == "Unclassified"
     assert classify_event(name="aclnnMoeCombine").block == "MoE"
+
+
+def test_mqsmla_device_launcher_is_attention() -> None:
+    launcher = (
+        "_Z30kernel_MqsmlaKernel___call___042KernelArgTensor_bfloat16_t_2d_Device_ds_ssS_"
+        "37KernelArgTensor_float_2d_Device_ss_ss43KernelArgTensor_uint8_t_4d_Device_ddss_dsss"
+    )
+    assert classify_cann_op(launcher).family == "Attention_MLA_LinearAttn"
+    assert classify_event(name=launcher).block == "Attention"
+    assert classify_cann_op("kernel_MqsmlaKernel").status == "classified"
+    assert classify_cann_op("kernel_MqsmlaKernelOther").status == "unknown_abi"
+    assert classify_cann_op("SuperKernel").status == "unknown_abi"
